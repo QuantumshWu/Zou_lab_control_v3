@@ -1,11 +1,13 @@
 //! `run.fit` (PLUGIN_PROTOCOL §5): a run's independent fits of many series over one
-//! axis, by the engine a panel's fit uses, with `FitRequest`'s defaults; and the
-//! catalogue of models it takes (`fit_models`).
+//! axis, or of many image patches, by the engine a panel's fit uses, with
+//! `FitRequest`'s defaults; and the catalogue of series models it takes (`fit_models`).
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde_json::{Value, json};
-use zlc_plot::fit::{builtin_fit_models, CellData, FitCell, FitEngine, FitError, FitModelSpec, FitRequest, FitTarget};
+use zlc_plot::fit::spec::{REGULAR_IMAGE_RADIAL, REGULAR_IMAGE_SEPARABLE};
+use zlc_plot::fit::{builtin_fit_models, CellData, CellOutcome, FitCell, FitEngine, FitError, FitModelSpec, FitRequest, FitTarget,
+                    RegularImageFitInput, Samples, UnitRelation};
 use zlc_plot::session::real_values;
 use zlc_plugin_host::wire::Array;
 use zlc_plugin_host::{CallError, ErrorKind, Lent};
@@ -14,6 +16,11 @@ static ENGINE: LazyLock<FitEngine> = LazyLock::new(FitEngine::default);
 
 /// A model fitted over one series axis: what `run.fit` takes.
 fn fits_a_series(model: &FitModelSpec) -> bool { model.targets.contains(&FitTarget::Series) && model.independent_arity == 1 }
+
+/// A model the engine fits over a regular image: what `run.fit`'s `images` take.
+fn fits_an_image(model: &FitModelSpec) -> bool {
+    model.capabilities.contains(REGULAR_IMAGE_RADIAL) || model.capabilities.contains(REGULAR_IMAGE_SEPARABLE)
+}
 
 /// `fit_models`: the models `run.fit` takes.
 pub fn fit_models() -> Value {
@@ -91,9 +98,15 @@ pub fn fit_answer(engine: &FitEngine, model_id: &str, x: &Array, y: &Array, inpu
         trials: trials.as_ref().map(|trials| row(trials, points, cell).into()), selected_indices: None, data_revision: 0,
         warm_start: warm.as_ref().map(|warm| row(warm, count, cell)).filter(|start| start.iter().all(|value| value.is_finite())),
     }).collect();
-    let outcomes = if batch.is_empty() { Vec::new() } else {
+    solved(engine, &model, &batch, cancelled)
+}
+
+/// The batch's answer, a row per cell: one cell's failure is that cell's.
+fn solved(engine: &FitEngine, model: &Arc<FitModelSpec>, batch: &[FitCell], cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<FitAnswer, FitError> {
+    let (cells, count) = (batch.len(), model.parameters.len());
+    let outcomes: Vec<CellOutcome> = if batch.is_empty() { Vec::new() } else {
         let request = FitRequest { cancelled, ..FitRequest::default() };
-        match engine.fit_batch(&model, &batch, &request) {
+        match engine.fit_batch(model, batch, &request) {
             Ok(outcomes) => outcomes,
             Err(FitError::Cancelled) => return Err(FitError::Cancelled),
             Err(error) => vec![Err(error.failure_text()); cells],
@@ -123,19 +136,87 @@ pub fn fit_answer(engine: &FitEngine, model_id: &str, x: &Array, y: &Array, inpu
     Ok(answer)
 }
 
-/// One `run.fit` request `{model, x, y, sigma, sigma_dof, trials, warm}`; a run that stops ends its batch.
-pub fn answer(params: &Value, lent: &Lent, stop: &AtomicBool) -> Result<Value, CallError> {
-    let refused = |message: String| CallError::new(ErrorKind::Refused, message);
-    let optional = |field: &str| (!params[field].is_null()).then(|| lent.array(&params[field])).transpose().map_err(refused);
-    let (x, y) = (lent.array(&params["x"]).map_err(refused)?, lent.array(&params["y"]).map_err(refused)?);
-    let (sigma, sigma_dof, trials, warm) = (optional("sigma")?, optional("sigma_dof")?, optional("trials")?, optional("warm")?);
-    let cancelled = || stop.load(Ordering::Relaxed);
-    let inputs = FitInputs { sigma: sigma.as_ref(), sigma_dof: sigma_dof.as_ref(), trials: trials.as_ref(), warm: warm.as_ref() };
-    match fit_answer(&ENGINE, params["model"].as_str().unwrap_or(""), &x, &y, inputs, Some(&cancelled)) {
-        Ok(answer) => Ok(answer.to_json()),
-        Err(FitError::Cancelled) => Err(CallError::new(ErrorKind::Cancelled, "the run was stopped")),
-        Err(error) => Err(refused(error.failure_text())),
+/// The batch of patches `images` `(cells, height, width)` by an image model. Pixel
+/// `(row, column)` of a patch sits at `origin[cell] + (column, row)` (`origin` `(cells, 2)`,
+/// x then y; null: at `(column, row)`); a non-finite pixel is outside its patch, so
+/// patches cut at a frame's edge are padded with NaN. `warm` `(cells, parameters)` is in
+/// the frame's coordinates, as the answer is: the parameters that are positions on an
+/// axis (`center_x`, `center_y`) move by the origin, the others do not. The patches
+/// share their pixel grid, so the engine solves them as one group.
+pub fn image_answer(engine: &FitEngine, model_id: &str, images: &Array, origin: Option<&Array>, warm: Option<&Array>,
+                    cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<FitAnswer, FitError> {
+    let model = engine.registry.get(model_id).map_err(|error| FitError::value(error.0))?;
+    if !fits_an_image(&model) { return Err(FitError::value(format!("run.fit: {model_id} does not fit an image"))); }
+    let [cells, height, width] = images.shape[..] else {
+        return Err(FitError::value(format!("run.fit: images has shape {:?}, not (cells, height, width)", images.shape)))
+    };
+    if height == 0 || width == 0 { return Err(FitError::value("run.fit: an image patch cannot be empty")); }
+    let count = model.parameters.len();
+    let pixels = reals(images, "images")?;
+    let origin = origin.map(|origin| rows(origin, "origin", cells, 2)).transpose()?;
+    if origin.as_ref().is_some_and(|origin| origin.iter().any(|value| !value.is_finite())) {
+        return Err(FitError::value("run.fit: origin must be finite"));
     }
+    let warm = warm.map(|warm| rows(warm, "warm", cells, count)).transpose()?;
+    // Which axis each parameter is a position on: those an origin moves.
+    let axis: Vec<Option<usize>> = model.parameters.iter().map(|parameter| match (parameter.affine_point, parameter.unit_relation) {
+        (true, UnitRelation::Axis0) => Some(0), (true, UnitRelation::Axis1) => Some(1), _ => None }).collect();
+    let at = |cell: usize| origin.as_ref().map_or([0.0, 0.0], |origin| [origin[2 * cell], origin[2 * cell + 1]]);
+    let (x, y): (Arc<[f64]>, Arc<[f64]>) = ((0..width).map(|column| column as f64).collect(), (0..height).map(|row| row as f64).collect());
+    let area = height * width;
+    let batch: Vec<FitCell> = (0..cells).map(|cell| {
+        let patch = &pixels[cell * area..(cell + 1) * area];
+        let valid_mask = patch.iter().any(|value| !value.is_finite()).then(|| patch.iter().map(|value| value.is_finite()).collect());
+        let mut fitted = FitCell::image(RegularImageFitInput { x: x.clone(), y: y.clone(), observations: Samples::F64(patch.into()),
+                                                                valid_mask, selected_indices: None });
+        let shift = at(cell);
+        fitted.warm_start = warm.as_ref().map(|warm| warm[cell * count..(cell + 1) * count].iter().zip(&axis)
+            .map(|(value, axis)| axis.map_or(*value, |axis| value - shift[axis])).collect::<Vec<f64>>())
+            .filter(|start| start.iter().all(|value| value.is_finite()));
+        fitted
+    }).collect();
+    let mut answer = solved(engine, &model, &batch, cancelled)?;
+    for (cell, values) in answer.values.iter_mut().enumerate() {
+        let shift = at(cell);
+        for (value, axis) in values.iter_mut().zip(&axis) {
+            if let Some(axis) = axis { *value += shift[*axis]; }
+        }
+    }
+    Ok(answer)
+}
+
+/// One `run.fit` request, its arrays read by `array`: a series batch `{model, x, y, sigma,
+/// sigma_dof, trials, warm}` or an image batch `{model, images, origin, warm}`.
+fn respond(params: &Value, array: &dyn Fn(&Value) -> Result<Array, String>, cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<Value, FitError> {
+    let read = |field: &str| array(&params[field]).map_err(FitError::value);
+    let optional = |field: &str| (!params[field].is_null()).then(|| read(field)).transpose();
+    let model = params["model"].as_str().unwrap_or("");
+    let answer = if params["images"].is_null() {
+        let (x, y) = (read("x")?, read("y")?);
+        let (sigma, sigma_dof, trials, warm) = (optional("sigma")?, optional("sigma_dof")?, optional("trials")?, optional("warm")?);
+        let inputs = FitInputs { sigma: sigma.as_ref(), sigma_dof: sigma_dof.as_ref(), trials: trials.as_ref(), warm: warm.as_ref() };
+        fit_answer(&ENGINE, model, &x, &y, inputs, cancelled)?
+    } else {
+        let (origin, warm) = (optional("origin")?, optional("warm")?);
+        image_answer(&ENGINE, model, &read("images")?, origin.as_ref(), warm.as_ref(), cancelled)?
+    };
+    Ok(answer.to_json())
+}
+
+/// One `run.fit` request of a run; a run that stops ends its batch.
+pub fn answer(params: &Value, lent: &Lent, stop: &AtomicBool) -> Result<Value, CallError> {
+    let cancelled = || stop.load(Ordering::Relaxed);
+    match respond(params, &|value| lent.array(value), Some(&cancelled)) {
+        Ok(answer) => Ok(answer),
+        Err(FitError::Cancelled) => Err(CallError::new(ErrorKind::Cancelled, "the run was stopped")),
+        Err(error) => Err(CallError::new(ErrorKind::Refused, error.failure_text())),
+    }
+}
+
+/// The same request from the offline helper (`--plugin-services`, operation `run.fit`), for
+/// work of no run: its arrays inline, nothing to stop it.
+pub fn offline_answer(params: &Value) -> Result<Value, String> {
+    respond(params, &zlc_archive::array_wire::decode, None).map_err(|error| error.failure_text())
 }
 
 #[cfg(test)]
@@ -289,6 +370,58 @@ mod tests {
         let result = fit_answer(&engine, "damped_sine", &array(x, &[points]), &array(y, &[cells, points]), FitInputs::default(), Some(&begun));
         assert!(matches!(result, Err(FitError::Cancelled)));
         assert!(asked.load(Ordering::Relaxed) < 2 * cells, "{asked:?}");
+    }
+
+    /// A spot `[amplitude, offset, radius_x, radius_y, center_x, center_y]` on a 9 x 9 patch whose
+    /// first pixel is at `origin`; pixels with `column >= cut` are not the patch's (NaN).
+    fn spot_patch(truth: &[f64; 6], origin: [f64; 2], cut: usize, state: &mut u64) -> Vec<f64> {
+        (0..9).flat_map(|row| (0..9).map(move |column| (row, column))).map(|(row, column)| {
+            let (x, y) = (origin[0] + column as f64, origin[1] + row as f64);
+            let value = truth[0] * (-((x - truth[4]) / truth[2]).powi(2) - ((y - truth[5]) / truth[3]).powi(2)).exp() + truth[1];
+            if column >= cut { f64::NAN } else { value + 0.01 * noise(state) }
+        }).collect()
+    }
+
+    #[test]
+    fn image_patches_answer_in_the_frames_coordinates() {
+        let engine = FitEngine::default();
+        let truths = [[5.0, 1.0, 1.3, 1.6, 104.3, 57.8], [3.0, 0.5, 1.1, 1.1, 12.6, 200.4], [4.0, 0.0, 1.5, 1.2, 33.2, 41.1], [1.0, 0.0, 1.0, 1.0, 0.0, 0.0]];
+        let origins = [[100.0, 54.0], [9.0, 196.0], [30.0, 37.0], [0.0, 0.0]];
+        // Patch 2 is cut at a frame's edge after six columns; patch 3 has no pixel at all.
+        let cuts = [9, 9, 6, 0];
+        let mut state = 11;
+        let pixels: Vec<f64> = (0..4).flat_map(|cell| spot_patch(&truths[cell], origins[cell], cuts[cell], &mut state)).collect();
+        let images = array(pixels.clone(), &[4, 9, 9]);
+        let origin = array(origins.iter().flatten().copied().collect(), &[4, 2]);
+        let answer = image_answer(&engine, "anisotropic_gaussian_center", &images, Some(&origin), None, None).unwrap();
+        assert_eq!(answer.parameters, ["amplitude", "offset", "radius_x", "radius_y", "center_x", "center_y"]);
+        assert_eq!(answer.success, [true, true, true, false], "{:?}", answer.messages);
+        for cell in 0..3 {
+            for (index, name) in answer.parameters.iter().enumerate() {
+                let (value, error) = (answer.values[cell][index], answer.errors[cell][index]);
+                assert!((value - truths[cell][index]).abs() < 6.0 * error + 1e-9, "cell {cell} {name}: {value} ± {error}, truth {}", truths[cell][index]);
+            }
+        }
+        // The answer is the engine's own fit of the patch at its place in the frame.
+        let model = engine.registry.get("anisotropic_gaussian_center").unwrap();
+        let placed = RegularImageFitInput::new((0..9).map(|column| origins[0][0] + column as f64).collect(), (0..9).map(|row| origins[0][1] + row as f64).collect(),
+                                               pixels[..81].to_vec(), None, None).unwrap();
+        let direct = engine.fit(&model, &FitCell::image(placed), &FitRequest::default()).unwrap();
+        for (index, (value, expected)) in answer.values[0].iter().zip(&direct.parameter_values).enumerate() {
+            assert!((value - expected).abs() <= 1e-6 * expected.abs().max(1.0), "parameter {index}: {value} vs {expected}");
+        }
+        // A warm start is read in the frame's coordinates; a row with a NaN is none.
+        let mut starts: Vec<f64> = truths.iter().flatten().copied().collect();
+        starts[6] = f64::NAN;
+        let warmed = image_answer(&engine, "anisotropic_gaussian_center", &images, Some(&origin), Some(&array(starts, &[4, 6])), None).unwrap();
+        assert_eq!(warmed.success, [true, true, true, false], "{:?}", warmed.messages);
+        assert!((warmed.values[0][4] - answer.values[0][4]).abs() < 1e-6, "{} vs {}", warmed.values[0][4], answer.values[0][4]);
+        // A series model, a wrong shape and a non-finite origin are refused; a Stop ends the batch.
+        assert!(image_answer(&engine, "damped_sine", &images, None, None, None).is_err());
+        assert!(image_answer(&engine, "anisotropic_gaussian_center", &array(pixels.clone(), &[4, 81]), None, None, None).is_err());
+        assert!(image_answer(&engine, "anisotropic_gaussian_center", &images, Some(&array(vec![f64::NAN; 8], &[4, 2])), None, None).is_err());
+        let stopped = || true;
+        assert!(matches!(image_answer(&engine, "anisotropic_gaussian_center", &images, None, None, Some(&stopped)), Err(FitError::Cancelled)));
     }
 
     #[test]

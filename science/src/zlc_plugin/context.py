@@ -474,6 +474,19 @@ class RunContext:
             raise PluginError("cancelled", "the run was stopped")
         return fit_answer(self._request("run.fit", request))
 
+    def fit_images(self, model_id: str, images: Any, *, origin: Any = None, warm: Any = None) -> Any:
+        """One independent fit per patch of ``images`` ``(cells, height, width)`` by an image
+        model of the core's fit engine (``zlc_plugin.fit.image_fit_request``: each patch at its
+        ``origin``, NaN where it has no pixel; ``warm`` and the answer in those coordinates).
+        Answers a ``zlc_plugin.fit.FitAnswer``; the run's Stop ends the batch and raises here."""
+
+        from .fit import fit_answer, image_fit_request
+
+        request = image_fit_request(model_id, images, origin, warm)
+        if self._run.cancel.is_set():
+            raise PluginError("cancelled", "the run was stopped")
+        return fit_answer(self._request("run.fit", request))
+
     def service(self, operation: str, **params: Any) -> Any:
         """Call a native scientific service under this run's lifetime."""
         from .services import call, scope
