@@ -9,8 +9,9 @@ from scipy import ndimage
 from scipy.signal import find_peaks
 from scipy.stats import median_abs_deviation
 
+from zlc_plugin.fit import fit_gaussian_spots
+
 from zlc_atom.nodes.calibration import extract_psf_signals
-from zlc_atom.nodes._framework.spot_fit import fit_gaussian_spot_2d
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,21 @@ _REPORT_EVERY = 16
 
 def _no_checkpoint(message, current, total):
     return None
+
+
+def _patches(images, centres, reach):
+    """The ``(2 reach + 1)``-square patch of ``images[k]`` round integer pixel ``centres[k]`` ``(x, y)``,
+    NaN where it leaves the image, and each patch's origin: what :func:`fit_gaussian_spots` takes."""
+    size = 2 * reach + 1
+    height, width = images[0].shape if len(images) else (0, 0)
+    patches = np.full((len(centres), size, size), np.nan)
+    origin = np.empty((len(centres), 2))
+    for k, ((x, y), image) in enumerate(zip(centres, images)):
+        x0, y0 = x - reach, y - reach
+        ya, yb, xa, xb = max(0, y0), min(height, y0 + size), max(0, x0), min(width, x0 + size)
+        patches[k, ya - y0:yb - y0, xa - x0:xb - x0] = image[ya:yb, xa:xb]
+        origin[k] = x0, y0
+    return patches, origin
 
 
 def _detail(image, radius):
@@ -184,18 +200,12 @@ def _spot_candidates(cube, radius, threshold, sigma, *, valid=None, step=0., max
                 "camera's black level and exposure, or the minimum spacing")
     candidates = []
     reach = max(3, radius + 1)
-    height, width = cube.shape[1:]
-    for k, (t, y, x) in enumerate(seeds):
-        checkpoint(f"Locating spots · {k + 1}/{len(seeds)} candidates", k + 1, len(seeds))
-        y0, y1 = max(0, y-reach), min(height, y+reach+1)
-        x0, x1 = max(0, x-reach), min(width, x+reach+1)
-        patch = cube[t, y0:y1, x0:x1]
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        offset = float(np.percentile(patch, 15))
-        cx, cy, sx, sy, fitted = fit_gaussian_spot_2d(
-            patch, yy, xx, x0=x, y0=y, offset0=offset, amplitude=float(patch.max()-offset))
+    checkpoint(f"Locating spots · {len(seeds)} candidates", 0, len(seeds))
+    patches, origin = _patches([cube[t] for t, _, _ in seeds], [(x, y) for _, y, x in seeds], reach)
+    spots = fit_gaussian_spots(patches, origin)
+    for (t, y, x), fitted, (cx, cy), (sx, sy) in zip(seeds, spots.fitted, spots.centers_xy, spots.sigmas_xy):
         if fitted and abs(cx-x) <= 1.5 and abs(cy-y) <= 1.5:
-            candidates.append(_Spot(cx, cy, sx, sy, t, float(contrast[t, y, x])))
+            candidates.append(_Spot(float(cx), float(cy), float(sx), float(sy), t, float(contrast[t, y, x])))
     return sorted(candidates, key=lambda spot: -spot.height)
 
 
@@ -241,24 +251,18 @@ def _refine_group(spots, cube, radius, checkpoint=_no_checkpoint):
         design = _spatial_model(spots, (height, width))
         flux, *_ = np.linalg.lstsq(design, peak_images, rcond=None)
         residual = peak_images - design @ flux
-        updated = []
-        for i, spot in enumerate(spots):
-            checkpoint(f"Separating neighbouring spots · {i + 1}/{len(spots)}", i + 1, len(spots))
-            if flux[i, i] <= 0:
-                updated.append(spot)
-                continue
-            x, y = round(spot.x), round(spot.y)
-            y0, y1 = max(0, y-reach), min(height, y+reach+1)
-            x0, x1 = max(0, x-reach), min(width, x+reach+1)
-            yy, xx = np.mgrid[y0:y1, x0:x1]
-            own = (residual[:, i] + design[:, i] * flux[i, i]).reshape(height, width)[y0:y1, x0:x1]
-            cx, cy, sx, sy, ok = fit_gaussian_spot_2d(
-                own, yy, xx, x0=spot.x, y0=spot.y, offset0=0., amplitude=own.max(),
-                sigma0=.5*(spot.sx+spot.sy))
+        checkpoint(f"Separating neighbouring spots · {len(spots)} spots", 0, len(spots))
+        # Each spot with light of its own, refitted on its peak frame with its neighbours taken off.
+        own = [i for i in range(len(spots)) if flux[i, i] > 0]
+        patches, origin = _patches(
+            [(residual[:, i] + design[:, i] * flux[i, i]).reshape(height, width) for i in own],
+            [(round(spots[i].x), round(spots[i].y)) for i in own], reach)
+        fits = fit_gaussian_spots(patches, origin)
+        updated = list(spots)
+        for i, ok, (cx, cy), (sx, sy) in zip(own, fits.fitted, fits.centers_xy, fits.sigmas_xy):
+            spot = spots[i]
             if ok and np.hypot(cx-spot.x, cy-spot.y) < 1:
-                updated.append(_Spot(cx, cy, sx, sy, spot.frequency_index, spot.height))
-            else:
-                updated.append(spot)
+                updated[i] = _Spot(float(cx), float(cy), float(sx), float(sy), spot.frequency_index, spot.height)
         displacement = max(np.hypot(a.x-b.x, a.y-b.y) for a, b in zip(spots, updated))
         spots = updated
         if displacement < .01:

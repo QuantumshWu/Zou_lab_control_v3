@@ -15,6 +15,7 @@ import numpy as np
 
 from zlc_data import SITE, AxisId, AxisSpec
 from zlc_durable import strict_json_loads, write_readable_json
+from zlc_plugin.fit import fit_gaussian_spots
 from zlc_plugin.statistics import proportion_interval
 
 from zlc_atom.authoring import AuthoringChoice
@@ -23,8 +24,6 @@ from zlc_atom.devices.camera.contract import READOUT_SCALE, counting_readout
 from .bimodal import (
     fit_bimodal, gaussian_fidelity, optimal_gaussian_threshold, per_site_fidelity,
 )
-from zlc_atom.nodes._framework.spot_fit import fit_gaussian_spot_2d
-
 from .psf import extract_psf_window, gaussian_psf_kernel
 
 
@@ -2544,35 +2543,20 @@ def _measure_readout_weights(
     with np.errstate(invalid="ignore", divide="ignore"):
         fraction = np.where(window_light > 0.0, totals / window_light, np.nan)
 
-    fit_centers: list[tuple[float, float]] = []
-    fit_sigmas: list[tuple[float, float]] = []
-    fit_ok: list[bool] = []
-    for index, center in enumerate(centers):
-        template = template_stack[index]
-        if not usable[index]:
-            fit_centers.append((float(center[0]), float(center[1])))
-            fit_sigmas.append((float("nan"), float("nan")))
-            fit_ok.append(False)
-            continue
-        half = (template.shape[0] - 1) // 2
-        anchor_x = int(round(float(center[0]))) - half
-        anchor_y = int(round(float(center[1]))) - half
-        yy, xx = np.mgrid[
-            anchor_y : anchor_y + template.shape[0],
-            anchor_x : anchor_x + template.shape[1],
-        ]
-        x_fit, y_fit, sigma_x, sigma_y, ok = fit_gaussian_spot_2d(
-            template,
-            yy,
-            xx,
-            x0=float(center[0]),
-            y0=float(center[1]),
-            offset0=0.0,
-            amplitude=float(np.nanmax(template)),
-        )
-        fit_centers.append((x_fit, y_fit))
-        fit_sigmas.append((sigma_x, sigma_y))
-        fit_ok.append(bool(ok))
+    # Each usable template's spot, all in one batch of the core's fit engine. A site
+    # without a usable template, or whose spot will not fit, keeps its detected centre
+    # and has no width.
+    fit_centers = np.array(centers, dtype="<f8")
+    fit_sigmas = np.full((len(centers), 2), np.nan)
+    fit_ok = np.zeros(len(centers), dtype=bool)
+    fitted_sites = np.flatnonzero(usable)
+    if len(fitted_sites):
+        half = (template_stack.shape[1] - 1) // 2
+        origin = np.rint(centers[fitted_sites]) - half
+        spots = fit_gaussian_spots(template_stack[fitted_sites], origin)
+        fit_ok[fitted_sites] = spots.fitted
+        fit_centers[fitted_sites[spots.fitted]] = spots.centers_xy[spots.fitted]
+        fit_sigmas[fitted_sites] = spots.sigmas_xy
 
     return _MeasuredSpots(
         np.ascontiguousarray(normalised, dtype="<f8"),

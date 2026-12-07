@@ -362,7 +362,7 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   subclass's `self._x` and `super()._x` are its own). A package is a module's folder, a
   subpackage another package; modules of one package share their underscore names. A
   helper two packages need gets one public name in its home, or moves to a shared place
-  (`zlc_atom.nodes._framework.spot_fit` holds the Gaussian spot fit).
+  (a spot's Gaussian fit is the core fit engine's, `zlc_plugin.fit.fit_gaussian_spots`).
 - (b) A node that claims a camera for its run previews its frames live through a
   `NodePreviewSpec` on an output of the camera framework's contract `camera.frames`. An
   output of that contract is the framework's frames dataset (`frames_snapshot`: cycle x
