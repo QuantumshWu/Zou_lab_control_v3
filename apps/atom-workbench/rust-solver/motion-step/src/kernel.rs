@@ -631,25 +631,26 @@ fn outer<const CONJ: bool>(l: &Lay, ar: &[f64], ai: &[f64], br: &[f64], bi: &[f6
 }
 
 /// M = rot ∘ Σ_k H_k·gp_k and, given `ga`, A = rot ∘ Σ_k H_k·ga_k over the pair arrays: four pairs a register, the
-/// slots' sums in registers, one pass; given the earlier M, Ω₁ = M − M_prev in the same pass.
+/// slots' sums in registers, one pass; given the earlier M, Ω₁ = M − M_prev in the same pass. The sums over the slots
+/// with an entry on the walk (`walked`: gp's and ga's rows in their order, row j the slot walked[j]); every other
+/// slot's rows are zero and add nothing.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[inline]
-fn pma(npp: usize, hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: Option<(&[f64], &[f64])>, rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), om: Option<((&[f64], &[f64]), (&mut [f64], &mut [f64]))>) {
+fn pma(npp: usize, walked: &[usize], hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: Option<(&[f64], &[f64])>, rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), om: Option<((&[f64], &[f64]), (&mut [f64], &mut [f64]))>) {
     let none: (&[f64], &[f64]) = (&[], &[]);
     match (ga, om) {
-        (Some(ga), Some((prev, om))) => pma_pass::<true, true>(npp, hr, hi, gp, ga, rot, m_out, a_out, prev, om),
-        (Some(ga), None) => pma_pass::<true, false>(npp, hr, hi, gp, ga, rot, m_out, a_out, none, (&mut [], &mut [])),
-        (None, Some((prev, om))) => pma_pass::<false, true>(npp, hr, hi, gp, none, rot, m_out, a_out, prev, om),
-        (None, None) => pma_pass::<false, false>(npp, hr, hi, gp, none, rot, m_out, a_out, none, (&mut [], &mut [])),
+        (Some(ga), Some((prev, om))) => pma_pass::<true, true>(npp, walked, hr, hi, gp, ga, rot, m_out, a_out, prev, om),
+        (Some(ga), None) => pma_pass::<true, false>(npp, walked, hr, hi, gp, ga, rot, m_out, a_out, none, (&mut [], &mut [])),
+        (None, Some((prev, om))) => pma_pass::<false, true>(npp, walked, hr, hi, gp, none, rot, m_out, a_out, prev, om),
+        (None, None) => pma_pass::<false, false>(npp, walked, hr, hi, gp, none, rot, m_out, a_out, none, (&mut [], &mut [])),
     }
 }
 
 /// `pma`'s pass, with A (WITH_A) and Ω₁ (WITH_OM) or without.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[inline(always)]
-fn pma_pass<const WITH_A: bool, const WITH_OM: bool>(npp: usize, hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: (&[f64], &[f64]), rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), prev: (&[f64], &[f64]), om: (&mut [f64], &mut [f64])) {
-    let kc = hr.len();
-    let hi = &hi[..kc];
+fn pma_pass<const WITH_A: bool, const WITH_OM: bool>(npp: usize, walked: &[usize], hr: &[f64], hi: &[f64], gp: (&[f64], &[f64]), ga: (&[f64], &[f64]), rot: (&[f64], &[f64]), m_out: (&mut [f64], &mut [f64]), a_out: (&mut [f64], &mut [f64]), prev: (&[f64], &[f64]), om: (&mut [f64], &mut [f64])) {
+    let kc = walked.len();
     let (gpr, gpi) = (&gp.0[..kc * npp], &gp.1[..kc * npp]);
     let (gar, gai) = if WITH_A { (&ga.0[..kc * npp], &ga.1[..kc * npp]) } else { ga };
     let (rr, ri) = (&rot.0[..npp], &rot.1[..npp]);
@@ -658,9 +659,9 @@ fn pma_pass<const WITH_A: bool, const WITH_OM: bool>(npp: usize, hr: &[f64], hi:
     let (p_r, p_i, o_r, o_i) = if WITH_OM { (&prev.0[..npp], &prev.1[..npp], &mut om.0[..npp], &mut om.1[..npp]) } else { (prev.0, prev.1, om.0, om.1) };
     for q in (0..npp).step_by(LANES) {
         let (mut pr, mut pi, mut qr, mut qi) = (F4::zero(), F4::zero(), F4::zero(), F4::zero());
-        for k in 0..kc {
+        for (j, &k) in walked.iter().enumerate() {
             let (h_r, h_i) = (F4::splat(hr[k]), F4::splat(hi[k]));
-            let o = k * npp + q;
+            let o = j * npp + q;
             let (g_r, g_i) = (F4::load(gpr, o), F4::load(gpi, o));
             pr = h_r.fma(g_r, pr);
             pr = h_i.fnma(g_i, pr);
@@ -1622,6 +1623,10 @@ pub(crate) struct Kernel {
     krank: Vec<usize>,
     fen_n: Vec<f64>,
     fen_s: Vec<f64>,
+    /// The slots with an entry on the walk, ascending: gp's and ga's rows (`allocate`, `pma`).
+    walked: Vec<usize>,
+    /// The rows a slot's G_k·V reaches (`terms`).
+    reached: Vec<bool>,
     /// ‖v_a‖, column a of V in its block (`decompose`).
     colnorm: Vec<f64>,
     /// ‖w_a‖, row a of W = V⁻¹ in its block: |z_a| = |(W x)_a| ≤ ‖w_a‖·‖x‖ at every s.
@@ -1761,18 +1766,32 @@ impl Kernel {
         tmp.clear();
         tmp.resize(nn, C64::ZERO);
         self.terms.clear();
+        let mut reached = std::mem::take(&mut self.reached);
         for (ki, &(gk, nu, ph)) in inp.gk.iter().enumerate() {
+            // G_k·V over G_k's nonzero entries alone (the pairs (p, q) in their order: per row p, q ascending, the same
+            // sums), then W·(G_k·V) over the rows it reaches: a zero entry or row adds an exact zero, so the numbers
+            // are the dense products', at the slot's own entries' cost
+            reached.clear();
+            reached.resize(n, false);
             for &(p, b) in &self.pairs {
-                let mut s = C64::ZERO;
-                for &q in &blocks[self.block_of[p]] {
-                    s = s.mul_add(gk[p * n + q], self.v[q * n + b]);
+                tmp[p * n + b] = C64::ZERO;
+            }
+            for &(p, q) in &self.pairs {
+                let g = gk[p * n + q];
+                if g == C64::ZERO {
+                    continue;
                 }
-                tmp[p * n + b] = s;
+                reached[p] = true;
+                for &b in &blocks[self.block_of[p]] {
+                    tmp[p * n + b] = tmp[p * n + b].mul_add(g, self.v[q * n + b]);
+                }
             }
             for (e, &(a, b)) in self.pairs.iter().enumerate() {
                 let mut s = C64::ZERO;
                 for &p in &blocks[self.block_of[a]] {
-                    s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
+                    if reached[p] {
+                        s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
+                    }
                 }
                 if s == C64::ZERO {
                     continue;
@@ -1783,6 +1802,7 @@ impl Kernel {
             }
         }
         self.tmp = tmp;
+        self.reached = reached;
         let terms = &self.terms;
         fastest_first(terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
         self.rate.clear();
@@ -2228,6 +2248,20 @@ impl Kernel {
                 (self.ga_re[t.ki * npp + pi], self.ga_im[t.ki * npp + pi]) = (t.g.re, t.g.im);
             }
         }
+        // the slots with an entry on the walk, their rows first in the same order: the walk's sums go over them alone
+        self.walked.clear();
+        for k in 0..kc {
+            let row = k * npp..(k + 1) * npp;
+            if self.gp_re[row.clone()].iter().chain(&self.gp_im[row.clone()]).chain(&self.ga_re[row.clone()]).chain(&self.ga_im[row]).any(|x| *x != 0.0) {
+                let j = self.walked.len();
+                if j != k {
+                    for v in [&mut self.gp_re, &mut self.gp_im, &mut self.ga_re, &mut self.ga_im] {
+                        v.copy_within(k * npp..(k + 1) * npp, j * npp);
+                    }
+                }
+                self.walked.push(k);
+            }
+        }
     }
 
     /// The account of the store as it stands, on what the walk saw (`seen`) over the span L from s_from: the entries
@@ -2440,7 +2474,7 @@ impl Kernel {
             wk.rot_r.fill(1.0);
             wk.hr.fill(1.0);
             let (m0, a0) = (self.node_m[..w2].split_at_mut(npp), self.gap_a[..w2].split_at_mut(npp));
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
+            pma(npp, &self.walked, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
             for sm in &self.small {
                 self.gap_a[sm.pi] += sm.g.re;
                 self.gap_a[npp + sm.pi] += sm.g.im;
@@ -2452,7 +2486,7 @@ impl Kernel {
         if self.has_coupling && s0 != 0.0 {
             outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
             let (m0, a0) = (self.node_m[..w2].split_at_mut(npp), self.gap_a[..w2].split_at_mut(npp));
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
+            pma(npp, &self.walked, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), m0, a0, None);
             for (si, sm) in self.small.iter().enumerate() {
                 let now = C64::new(wk.ir[sm.la], wk.ii[sm.la]) * C64::new(wk.er[sm.lb], wk.ei[sm.lb]) * C64::new(wk.hr[sm.ki], wk.hi[sm.ki]);
                 self.small_prev[si] = now;
@@ -2500,7 +2534,7 @@ impl Kernel {
                 let (mp, mc) = (m_before[(i - 1) * w2..].split_at(npp), m_here[..w2].split_at_mut(npp));
                 let ac = self.gap_a[i * w2..(i + 1) * w2].split_at_mut(npp);
                 let om = self.gap_om[i * w2..(i + 1) * w2].split_at_mut(npp);
-                pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), mc, (&mut *ac.0, &mut *ac.1), Some((mp, (&mut *om.0, &mut *om.1))));
+                pma(npp, &self.walked, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), mc, (&mut *ac.0, &mut *ac.1), Some((mp, (&mut *om.0, &mut *om.1))));
                 for (si, sm) in self.small.iter().enumerate() {
                     let now = C64::new(wk.ir[sm.la], wk.ii[sm.la]) * C64::new(wk.er[sm.lb], wk.ei[sm.lb]) * C64::new(wk.hr[sm.ki], wk.hi[sm.ki]);
                     let add = sm.g * self.small_prev[si] * small_series(sm.omega, dt);
@@ -2596,7 +2630,7 @@ impl Kernel {
         if self.has_coupling && dt != 0.0 {
             let mprev = &self.node_m[i * 2 * npp..(i + 1) * 2 * npp];
             outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), None, (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut [], &mut []), Some((mprev.split_at(npp), (&mut wk.om_r, &mut wk.om_i))));
+            pma(npp, &self.walked, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), None, (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut [], &mut []), Some((mprev.split_at(npp), (&mut wk.om_r, &mut wk.om_i))));
             let nsm = self.small.len();
             for (si, sm) in self.small.iter().enumerate() {
                 let add = sm.g * self.node_small[i * nsm + si] * small_series(sm.omega, dt);
@@ -2816,7 +2850,7 @@ impl Kernel {
         if self.has_coupling {
             let mk = &self.node_m[k * 2 * npp..(k + 1) * 2 * npp];
             outer::<false>(l, &wk.ir, &wk.ii, &wk.er, &wk.ei, &mut wk.rot_r, &mut wk.rot_i);
-            pma(npp, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ap_r, &mut wk.ap_i), Some((mk.split_at(npp), (&mut wk.ks_r, &mut wk.ks_i))));
+            pma(npp, &self.walked, &wk.hr, &wk.hi, (&self.gp_re, &self.gp_im), Some((&self.ga_re, &self.ga_im)), (&wk.rot_r, &wk.rot_i), (&mut wk.mc_r, &mut wk.mc_i), (&mut wk.ap_r, &mut wk.ap_i), Some((mk.split_at(npp), (&mut wk.ks_r, &mut wk.ks_i))));
             let dt = sa - self.node_s[k];
             let nsm = self.small.len();
             for (si, sm) in self.small.iter().enumerate() {
