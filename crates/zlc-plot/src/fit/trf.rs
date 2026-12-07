@@ -142,9 +142,8 @@ fn quadratic(information: &[f64], gradient: &[f64], step: &[f64]) -> f64 {
 }
 
 #[inline]
-fn quadratic_line(information: &[f64], gradient: &[f64], direction: &[f64], origin: &[f64], has_origin: bool) -> (f64, f64, f64) {
+fn quadratic_line(information: &[f64], gradient: &[f64], direction: &[f64], origin: &[f64], has_origin: bool, product: &mut [f64]) -> (f64, f64, f64) {
     let n = direction.len();
-    let mut product = [0.0_f64; 8];
     let mut second = 0.0;
     let mut first = 0.0;
     for row in 0..n {
@@ -248,6 +247,27 @@ fn inside_bounds(values: &[f64], step: &[f64], lower: &[f64], upper: &[f64]) -> 
     true
 }
 
+/// The step selection's working vectors, one length per solve (as many as the free parameters).
+struct StepScratch {
+    direct: Vec<f64>,
+    hits: Vec<i32>,
+    reflected_scaled: Vec<f64>,
+    reflected: Vec<f64>,
+    at_bound: Vec<f64>,
+    dummy_hits: Vec<i32>,
+    anti_gradient_scaled: Vec<f64>,
+    anti_gradient: Vec<f64>,
+    product: Vec<f64>,
+}
+
+impl StepScratch {
+    fn new(count: usize) -> Self {
+        let zeros = || vec![0.0_f64; count];
+        Self { direct: zeros(), hits: vec![0; count], reflected_scaled: zeros(), reflected: zeros(), at_bound: zeros(), dummy_hits: vec![0; count],
+               anti_gradient_scaled: zeros(), anti_gradient: zeros(), product: zeros() }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_reflective_step(
     values: &[f64],
@@ -261,9 +281,10 @@ fn select_reflective_step(
     theta: f64,
     step: &mut [f64],
     scaled_step: &mut [f64],
+    scratch: &mut StepScratch,
 ) -> Zr<f64> {
     let count = values.len();
-    let mut direct = [0.0_f64; 8];
+    let StepScratch { direct, hits, reflected_scaled, reflected, at_bound, dummy_hits, anti_gradient_scaled, anti_gradient, product } = scratch;
     for index in 0..count {
         direct[index] = scaling[index] * unconstrained[index];
     }
@@ -274,11 +295,7 @@ fn select_reflective_step(
         }
         return Ok(-quadratic(information, gradient, unconstrained));
     }
-    let mut hits = [0_i32; 8];
     let direct_stride = step_to_bound(values, &direct[..count], lower, upper, &mut hits[..count]);
-    let mut reflected_scaled = [0.0_f64; 8];
-    let mut reflected = [0.0_f64; 8];
-    let mut at_bound = [0.0_f64; 8];
     for index in 0..count {
         reflected_scaled[index] = if hits[index] != 0 { -unconstrained[index] } else { unconstrained[index] };
         direct[index] *= direct_stride;
@@ -287,7 +304,6 @@ fn select_reflective_step(
         reflected[index] = scaling[index] * reflected_scaled[index];
     }
     let to_radius = positive_intersection(unconstrained, &reflected_scaled[..count], radius)?;
-    let mut dummy_hits = [0_i32; 8];
     let to_bound = step_to_bound(&at_bound[..count], &reflected[..count], lower, upper, &mut dummy_hits[..count]);
     let reflected_stride = pmin(to_bound, to_radius);
     let (reflected_lower, reflected_upper) = if reflected_stride > 0.0 {
@@ -297,7 +313,7 @@ fn select_reflective_step(
     };
     let reflected_value;
     if reflected_lower <= reflected_upper {
-        let (second, first, constant) = quadratic_line(information, gradient, &reflected_scaled[..count], unconstrained, true);
+        let (second, first, constant) = quadratic_line(information, gradient, &reflected_scaled[..count], unconstrained, true, product);
         let (stride, value) = minimize_quadratic(second, first, reflected_lower, reflected_upper, constant)?;
         reflected_value = value;
         for index in 0..count {
@@ -313,8 +329,6 @@ fn select_reflective_step(
     }
     let direct_value = quadratic(information, gradient, unconstrained);
 
-    let mut anti_gradient_scaled = [0.0_f64; 8];
-    let mut anti_gradient = [0.0_f64; 8];
     let mut norm_squared = 0.0;
     for index in 0..count {
         anti_gradient_scaled[index] = -gradient[index];
@@ -329,7 +343,7 @@ fn select_reflective_step(
         let to_radius = div(radius, norm_squared.sqrt())?;
         let to_bound = step_to_bound(values, &anti_gradient[..count], lower, upper, &mut dummy_hits[..count]);
         let maximum = if to_bound < to_radius { theta * to_bound } else { to_radius };
-        let (second, first, _constant) = quadratic_line(information, gradient, &anti_gradient_scaled[..count], &anti_gradient_scaled[..count], false);
+        let (second, first, _constant) = quadratic_line(information, gradient, &anti_gradient_scaled[..count], &anti_gradient_scaled[..count], false, product);
         let (stride, value) = minimize_quadratic(second, first, 0.0, maximum, 0.0)?;
         anti_gradient_stride = stride;
         anti_gradient_value = value;
@@ -687,6 +701,7 @@ pub fn solve_seed(
     let mut intermediate = vec![0.0; n];
     let mut eigenvalues: Vec<f64> = vec![0.0; n];
     let mut eigenvectors: Vec<f64> = vec![0.0; n * n];
+    let mut step_scratch = StepScratch::new(n);
 
     let mut initialized = false;
     let mut radius = 1.0;
@@ -798,7 +813,7 @@ pub fn solve_seed(
                 alpha = trust_eigh(selected, &eigenvalues, &eigenvectors, &projected_gradient, radius, alpha, &mut unconstrained)?;
             }
             first = false;
-            let predicted = select_reflective_step(&values, &trust_information, &scaled_gradient, &mut unconstrained, &scaling, radius, lower, upper, theta, &mut step, &mut scaled_step)?;
+            let predicted = select_reflective_step(&values, &trust_information, &scaled_gradient, &mut unconstrained, &scaling, radius, lower, upper, theta, &mut step, &mut scaled_step, &mut step_scratch)?;
             for index in 0..n {
                 trial[index] = values[index] + step[index];
             }
