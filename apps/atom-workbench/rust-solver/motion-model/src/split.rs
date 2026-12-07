@@ -547,6 +547,7 @@ pub(crate) fn choose(split: &mut Split, certified: &Certified, plan: &FoldPlan, 
     let per_slot = |k: usize| (certified.cells[k].len() as f64) * n * (2.0 * plan.beats.len() as f64 + channels as f64 + 1.0) * COMPLEX;
     let mut work = Work::default();
     let mut best: Option<(f64, usize, SplitBound)> = None;
+    let mut least = f64::INFINITY;
     for q in 0..=pairs.len() {
         let mut folded = vec![true; slots.len()];
         for &p in &order[..q] {
@@ -557,6 +558,7 @@ pub(crate) fn choose(split: &mut Split, certified: &Certified, plan: &FoldPlan, 
         let bound = SplitBound { boxes: certified.boxes.iter().map(|t| box_bound(t, &folded, &labs, gone)).collect() };
         work += Work((certified.boxes.len() * slots.len() * slots.len()) as f64);
         let d = bound.distance(duration);
+        least = smaller(least, d);
         let w = base + (0..slots.len()).filter(|&k| folded[k]).map(per_slot).sum::<f64>();
         let measure = w * factor(&Account { distance: d, ..*account }, y, duration, 1.0);
         if measure.is_finite() && best.as_ref().is_none_or(|b| measure < b.0) {
@@ -564,8 +566,7 @@ pub(crate) fn choose(split: &mut Split, certified: &Certified, plan: &FoldPlan, 
         }
     }
     let Some((_, q, bound)) = best else {
-        let all = SplitBound { boxes: certified.boxes.iter().map(|t| box_bound(t, &vec![true; slots.len()], &labs, gone)).collect() };
-        *split = Split::refused(format!("拆块误差界 D = {:.2e} 超出目标 {POPULATION_TARGET:.0e} 的余量（W 因子，阶 {ORDER}）", all.distance(duration)));
+        *split = Split::refused(format!("拆块误差界 D 最小 {least:.2e}（各种折法里），超出目标 {POPULATION_TARGET:.0e} 的余量（W 因子，阶 {ORDER}）"));
         return (None, work);
     };
     let mut folded: Vec<usize> = order[q..].iter().flat_map(|&p| pairs[p].iter().map(|&k| slots[k])).collect();
