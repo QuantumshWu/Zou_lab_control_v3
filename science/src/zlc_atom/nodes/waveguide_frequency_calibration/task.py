@@ -8,6 +8,7 @@ from tempfile import TemporaryFile
 import time
 
 import numpy as np
+from zlc_data import SPATIAL_X, SPATIAL_Y
 
 from zlc_atom.devices.camera import CameraAcquisitionMode
 from zlc_atom.nodes._framework.pulse import check_cancelled
@@ -41,12 +42,8 @@ class ScanSettings:
     stop_mode: str = "intensity"
     intensity_tolerance_percent: float | None = 2.
     frequency_tolerance_hz: int | None = None
-    #: The camera's exposure and ROI, as a camera measurement points them: a blank keeps the camera's own.
+    #: The camera's exposure, as a camera measurement points it: a blank keeps the camera's own.
     exposure_seconds: float | None = None
-    roi_x: int | None = None
-    roi_y: int | None = None
-    roi_width: int | None = None
-    roi_height: int | None = None
 
     def __post_init__(self):
         if self.stop_hz <= self.start_hz:
@@ -76,21 +73,48 @@ class ScanSettings:
 
 
 class WaveguideFrequencyCalibration:
-    def __init__(self, addressing, addressing_key, camera, camera_key, settings):
+    def __init__(self, addressing, addressing_key, camera, camera_key, settings, roi_source=""):
         self.addressing = addressing
         self.addressing_key = addressing_key
         self.camera = camera
         self.camera_key = camera_key
         self.settings = settings
+        #: The region dataset whose rectangle is the camera's ROI; empty: the full sensor.
+        self.roi_source = roi_source
 
-    def _camera(self, context):
+    def _roi(self, context):
+        """The camera's ROI (x, y, width, height): the sensor rectangle the chosen region dataset covers, else
+        the full sensor.
+
+        Read once, by name, before the camera is armed: only the geometry of its event -- the sensor
+        pixels its two spatial axes carry, as a camera's frames carry them -- never its values.  The step
+        past the last pixel is the binning of the frames it was cut from.
+        """
+        if not self.roi_source:
+            height, width = self.camera.working_point().sensor_shape_yx
+            return 0, 0, int(width), int(height)
+        read = context.read(self.roi_source, mode="event")
+        camera = next((entry["run_record"] for entry in read.lineage
+                       if "camera" in ((entry.get("run_record") or {}).get("named_devices") or {})), None)
+        if camera is None:
+            raise ValueError(f"{self.roi_source} is not cut from camera frames, so it names no camera ROI")
+        if camera["named_devices"]["camera"] != self.camera_key:
+            raise ValueError(f"{self.roi_source} is cut from the frames of {camera['named_devices']['camera']}, "
+                             f"not of {self.camera_key}")
+        axes = {axis.role: axis for axis in read.snapshot.block.schema.cell_domain.axes}
+        spatial = (axes.get(SPATIAL_X), axes.get(SPATIAL_Y))
+        if any(axis is None or axis.coordinates is None
+               or getattr(axis.coordinate_frame, "value", axis.coordinate_frame) != "sensor_pixel_xy" for axis in spatial):
+            raise ValueError(f"{self.roi_source} has no x and y axes in sensor pixels, so it names no camera ROI")
+        step_y, step_x = camera["device_snapshots"]["camera"]["binning_yx"]
+        x, y = (axis.coordinates for axis in spatial)
+        return int(x[0]), int(y[0]), int(x[-1]) - int(x[0]) + int(step_x), int(y[-1]) - int(y[0]) + int(step_y)
+
+    def _camera(self, context, roi):
         """The camera node every camera task acquires through, pointed at this scan's exposure and ROI."""
-        settings = self.settings
         # Counts, not photoelectrons: the saturation check reads the sensor's own digital ceiling.
-        request = CameraMeasurementRequest(
-            self.camera_key, settings.exposure_seconds,
-            (settings.roi_x, settings.roi_y, settings.roi_width, settings.roi_height),
-            repeat=0, frames_per_cycle=1, photoelectrons=False)
+        request = CameraMeasurementRequest(self.camera_key, self.settings.exposure_seconds, roi,
+                                           repeat=0, frames_per_cycle=1, photoelectrons=False)
         return CameraMeasurementNode(camera=self.camera, request=request, producer=context.instance_id,
                                      generation=context.generation)
 
@@ -105,9 +129,12 @@ class WaveguideFrequencyCalibration:
     def _run_record(self, camera):
         """The camera's own run record, with this scan's settings beside its parameters."""
         settings = {key: value for key, value in asdict(self.settings).items()
-                    if value is not None and key not in ("exposure_seconds", "roi_x", "roi_y", "roi_width", "roi_height")}
+                    if value is not None and key != "exposure_seconds"}
         inactive = "frequency_tolerance_hz" if self.settings.stop_mode == "intensity" else "intensity_tolerance_percent"
         settings.pop(inactive, None)
+        if self.roi_source:
+            # Where the ROI came from; the rectangle itself is the camera's working point above.
+            settings["roi_dataset"] = self.roi_source
         record = camera.run_record
         return {**record, "parameters": {**record["parameters"], **settings},
                 "named_devices": {**record["named_devices"], "addressing": self.addressing_key}}
@@ -165,7 +192,7 @@ class WaveguideFrequencyCalibration:
     def execute(self, context):
         settings = self.settings
         check_cancelled(context)
-        camera = self._camera(context)
+        camera = self._camera(context, self._roi(context))
         timeout = float(self.camera.timeout)
         context.record_devices(wait=True)
         # One live acquisition for the whole sweep, exactly as Camera Measurement's live view runs.

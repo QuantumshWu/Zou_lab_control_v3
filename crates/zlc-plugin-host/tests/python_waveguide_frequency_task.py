@@ -4,21 +4,26 @@ The camera is acquired as every camera task acquires it (``CameraMeasurementNode
 terminal evidence are the native capture rules, so the plugin services executable must be reachable
 (``ZLC_NATIVE_EXECUTABLE`` or a built ``zlc-desktop.exe``).
 """
+import gc
 import json
 from pathlib import Path
 from dataclasses import replace
 import sys
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest import mock
+import weakref
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "science" / "src"))
 from zlc_atom.devices.camera import contract
 from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
-from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE, SCHEMA
+from zlc_atom.nodes.camera.measurement import pixel_axes
+from zlc_data import CoordinateFrameId
+from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE, ROI_FROM_DATASET, SCHEMA
 from zlc_atom.nodes.waveguide_frequency_calibration.task import ScanSettings, WaveguideFrequencyCalibration
 from zlc_plugin.context import RunStatement
 from zlc_plugin.figures import figure_request
@@ -111,6 +116,9 @@ class Context:
         self.plots = {}
         self.artifacts = self
         self.commits = []
+        #: Region datasets by signal (each a function making its read), and every read asked.
+        self.datasets = {}
+        self.reads = []
         # What run.begin states, by the host's own rule.
         self.statement = RunStatement()
 
@@ -130,6 +138,10 @@ class Context:
 
     def set_run_record(self, facts):
         return self.statement.set_record(facts)
+
+    def read(self, signal, *, mode="event", width=None):
+        self.reads.append((signal, mode))
+        return self.datasets[signal]()
 
     def declare_output(self, name, schema, *, storage="latest"):
         self.statement.declare(name, (schema, storage))
@@ -164,6 +176,30 @@ class Context:
 
 def values(output):
     return np.asarray(output.snapshot.block.as_segment()[0])
+
+
+class Untouchable:
+    """Anything but the named attributes is the dataset's data, which the task must never read."""
+
+    def __init__(self, **allowed):
+        self.__dict__.update(allowed)
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the region dataset's {name} was read")
+
+
+def region(origin_yx, shape_yx, *, camera="cam1", binning_yx=(1, 1), frame="sensor_pixel_xy"):
+    """A read of a region dataset cut from a camera's frames: its cell axes are the frames' sensor pixels it kept,
+    its parent the frames' publication with their run record (``RunContext.read``'s lineage)."""
+    point = SimpleNamespace(roi_origin_yx=origin_yx, binning_yx=binning_yx)
+    axes = tuple(replace(axis, coordinate_frame=CoordinateFrameId(frame)) if frame != "sensor_pixel_xy" else axis
+                 for axis in pixel_axes(point, shape_yx, producer="camera_panel"))
+    schema = SimpleNamespace(cell_domain=SimpleNamespace(axes=axes))
+    record = {"named_devices": {"camera": camera}, "device_snapshots": {"camera": {"binning_yx": list(binning_yx)}}}
+    return lambda: Untouchable(key={"signal": "@logic/frames_panel/roi_frame"}, metadata={},
+                               lineage=({"key": {"signal": "camera_measurement/camera.frames"}, "run_record": record,
+                                         "event_record": None},),
+                               snapshot=Untouchable(block=Untouchable(schema=schema)))
 
 
 class Rested(unittest.TestCase):
@@ -266,30 +302,77 @@ class CalibrationTaskTest(Rested):
         found = json.loads(Path(result["artifact_path"]).read_text())["sites"]
         self.assertEqual([row["measured_peak_hz"] for row in found], [132, 177])
 
-    def test_area_drawn_on_the_frames_sets_the_camera_roi_and_keeps_sensor_coordinates(self):
-        from zlc_plugin.host import declared_selection_patch
-        selection = {"plot_kind": "image", "selector_kind": "area", "ranges": [
-            {"axis": "waveguide_test.frames.cell.1.spatial-x", "lower": 21., "upper": 52.},
-            {"axis": "waveguide_test.frames.cell.0.spatial-y", "lower": 13., "upper": 48.}]}
-        # The selection context the core gives: the run's one camera snapshot spread at the top.
-        patch = declared_selection_patch(LOGIC_NODE, {"selection": selection, "draft": {}, "context": {
-            "sensor_shape_yx": list(SENSOR), "binning_yx": [1, 1]}})
-        self.assertEqual(patch, {"roi_x": 21, "roi_y": 13, "roi_width": 32, "roi_height": 36})
-        self.task.settings = replace(self.settings, **patch, stop_mode="intensity", intensity_tolerance_percent=2.)
-        result = self.task.execute(self.context)
+    def test_the_rectangle_of_a_chosen_region_dataset_is_the_camera_roi_and_its_data_is_never_read(self):
+        signal = "@logic/frames_panel/roi_frame"
+        self.context.datasets[signal] = region((13, 21), (36, 32))
+        made = []
+        def read(signal, **options):
+            made.append(Context.read(self.context, signal, **options))
+            return made[-1]
+        self.context.read = read
+        # Built as a Start builds it: the switch on, the dataset chosen as its input.
+        draft = {"amplitude": 240, "start_hz": 100, "stop_hz": 190, "minimum_gap_hz": 40, "tone_index": 3,
+                  "settle_seconds": 0., "min_distance_px": 6, "radius_px": 2, ROI_FROM_DATASET: True}
+        task = LOGIC_NODE.build(addressing=self.card, addressing_key="card1", camera=self.camera, camera_key="cam1",
+                                source_signal=signal, **draft)
+        result = task.execute(self.context)
         row, = json.loads(Path(result["artifact_path"]).read_text())["sites"]
         self.assertTrue(row["converged"])
-        self.assertLessEqual(row["loss_bound_percent"], 2.)
         self.assertAlmostEqual(row["sensor_x_px"], 34, delta=.1)
         self.assertAlmostEqual(row["sensor_y_px"], 26, delta=.1)
-        point = self.camera.working_point()
-        self.assertEqual(self.context.record["device_snapshots"]["camera"]["roi_origin_yx"], list(point.roi_origin_yx))
-        self.assertEqual(values(self.context.committed("frames")[0]).shape, (1, 1, *point.frame_shape_yx))
-        self.assertEqual(self.context.plots["discovery"]["data"]["data"]["values"].shape, (1, 1, *point.frame_shape_yx))
-        self.assertEqual(self.card.frequency, 99)
+        # The camera was asked for the dataset's rectangle, from its first sensor pixel to one past its last
+        # (x, y, width, height); it read it on its own ROI grid, which covers it.
+        self.assertEqual(self.context.record["parameters"]["roi_xywh"], [21, 13, 32, 36])
+        camera = self.context.record["device_snapshots"]["camera"]
+        (top, left), (height, width) = camera["roi_origin_yx"], camera["roi_shape_yx"]
+        self.assertTrue(top <= 13 and left <= 21 and top + height >= 49 and left + width >= 53, camera)
+        self.assertEqual(values(self.context.committed("frames")[0]).shape, (1, 1, height, width))
+        # Named once in the run record, where it came from; read once, at the start, and let go.
+        self.assertEqual(self.context.record["parameters"]["roi_dataset"], signal)
+        self.assertEqual(self.context.reads, [(signal, "event")])
+        held = [weakref.ref(read) for read in made]
+        made.clear()
+        gc.collect()
+        self.assertTrue(all(reference() is None for reference in held), "the task keeps the dataset's read")
+        # Off, the same choice names nothing: the full sensor, no read, no record of it.
+        self.context = Context(self.context.run_directory, self.card)
+        self.context.datasets[signal] = region((13, 21), (36, 32))
+        task = LOGIC_NODE.build(addressing=self.card, addressing_key="card1", camera=self.camera, camera_key="cam1",
+                                source_signal=signal, **{**draft, ROI_FROM_DATASET: False})
+        task.execute(self.context)
+        self.assertEqual(self.context.reads, [])
+        self.assertEqual(self.context.record["device_snapshots"]["camera"]["roi_shape_yx"], list(SENSOR))
+        self.assertNotIn("roi_dataset", self.context.record["parameters"])
+
+    def test_a_region_dataset_of_another_camera_or_off_the_sensor_is_refused_before_any_frame(self):
+        signal = "@logic/frames_panel/roi_frame"
+        cases = {"cut from the frames of cam2, not of cam1": region((13, 21), (36, 32), camera="cam2"),
+                 "no x and y axes in sensor pixels": region((13, 21), (36, 32), frame="image_pixel_xy")}
+        self.task.roi_source = signal
+        for reason, dataset in cases.items():
+            with self.subTest(reason):
+                self.context.datasets[signal] = dataset
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.task.execute(self.context)
+                self.assertEqual(self.card.frequencies, [])
+                self.assertEqual(self.context.commits, [])
+                self.assertFalse(self.camera.capture_state())
+
+    def test_the_dataset_input_is_asked_for_only_while_the_switch_is_on(self):
+        # The core refuses a Start whose enabled dataset input names nothing ("ROI must be selected": the
+        # workbench test an_input_a_switch_enables_must_be_chosen_while_it_is_on); this is the input it reads.
+        node = LOGIC_NODE.descriptor("zlc_atom")["node"]
+        self.assertEqual([{key: item[key] for key in ("name", "delivery", "consumer", "enabled_when")} for item in node["inputs"]],
+                         [{"name": "roi", "delivery": "latest", "consumer": "plugin", "enabled_when": [ROI_FROM_DATASET, [True]]}])
+        field = next(field for field in SCHEMA.fields if field.name == ROI_FROM_DATASET)
+        self.assertIs(field.default, False)
+        self.assertFalse({"roi_x", "roi_y", "roi_width", "roi_height"} & {field.name for field in SCHEMA.fields})
+        self.assertEqual(LOGIC_NODE.selection_mappings, ())
 
     def test_roi_too_small_for_a_spot_is_refused_before_any_frame(self):
-        self.task.settings = replace(self.settings, roi_x=40, roi_y=40, roi_width=4, roi_height=4)
+        signal = "@logic/frames_panel/roi_frame"
+        self.context.datasets[signal] = region((40, 40), (4, 4))
+        self.task.roi_source = signal
         with self.assertRaisesRegex(ValueError, "camera ROI"):
             self.task.execute(self.context)
         # Known once the camera is armed, before the card is started.

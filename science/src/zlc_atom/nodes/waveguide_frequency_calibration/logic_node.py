@@ -2,14 +2,14 @@
 from dataclasses import replace
 from functools import lru_cache
 
-from zlc_plugin import DeviceRequirement, NodeKind, NodeType
+from zlc_plugin import DatasetInput, DeviceRequirement, NodeKind, NodeType
 from zlc_plugin.figures import AxisRef
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
 from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT, AWGS, CHANNELS, INT32_MAX
 from zlc_atom.devices.camera import CAMERA_PROTECTED_FIELDS
 from zlc_atom.nodes._framework.descriptor import ArtifactOutputSpec, NodePreviewSpec
-from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA, IMAGE_AREA_TO_ROI, ROI_FIELD_NAMES
+from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA
 from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
 from zlc_data.units import DEFAULT_UNITS
 
@@ -32,18 +32,14 @@ def _frequency_units():
 
 
 def _editor_facts(values, resources, devices, source, bundle, artifacts):
-    facts = {"editor": "stack", "editors": [], "unit_choices": {"Hz": _frequency_units()}}
-    camera = (devices or {}).get("camera")
-    if camera is not None:
-        point = camera.working_point()
-        facts["analysis_roi"] = {"sensor_shape_yx": list(point.sensor_shape_yx), "binning_yx": list(point.binning_yx)}
-    return facts
+    return {"editor": "stack", "editors": [], "unit_choices": {"Hz": _frequency_units()}}
 
 
-#: The camera is pointed as a camera measurement points it: the same exposure and ROI fields, a blank keeping
-#: the camera's own value.
-_CAMERA_FIELDS = tuple(replace(field, group="Camera") for field in CAMERA_MEASUREMENT_SCHEMA.fields
-                       if field.name in ("exposure_seconds", *ROI_FIELD_NAMES))
+#: The camera's exposure is pointed as a camera measurement points it, a blank keeping the camera's own.
+_EXPOSURE = replace(next(field for field in CAMERA_MEASUREMENT_SCHEMA.fields if field.name == "exposure_seconds"),
+                    group="Camera")
+#: On, the camera's ROI is the rectangle of the region dataset chosen as this node's input; off, the full sensor.
+ROI_FROM_DATASET = "roi_from_dataset"
 
 SCHEMA = AuthoringSchema((
     # The waveguide is driven from the card's second output (AWG1) on the bench; no device fact says which.
@@ -65,16 +61,25 @@ SCHEMA = AuthoringSchema((
                      enabled_when=("stop_mode", ("frequency",))),
     AuthoringField("settle_seconds", "float", "Settle after changing frequency", 0.02, minimum=0,
                    unit="s", group="Camera", description="Each exposure starts after this delay."),
-    *_CAMERA_FIELDS,
+    _EXPOSURE,
+    AuthoringField(ROI_FROM_DATASET, "bool", "ROI from an ROI dataset", False, group="Camera",
+                   description="On: the camera reads only the rectangle of the chosen region dataset (an area drawn "
+                               "on a panel of this camera's frames publishes one), read once at Start. Off: the full sensor."),
     AuthoringField("min_distance_px", "int", "Joint fit neighbourhood", 5, unit="pixel", minimum=1, group="Spot detection"),
     AuthoringField("threshold_sigma", "float", "Discovery threshold (noise σ)", 5., minimum=0.01, group="Spot detection"),
     AuthoringField("radius_px", "int", "Integration radius", 2, unit="pixel", minimum=1, group="Spot detection"),
-), validator=lambda values: ScanSettings(**values))
+), validator=lambda values: _settings(values))
 
 
-def _build(*, addressing, addressing_key, camera, camera_key, **values):
-    settings = ScanSettings(**SCHEMA.project_values(values))
-    return WaveguideFrequencyCalibration(addressing, addressing_key, camera, camera_key, settings)
+def _settings(values):
+    return ScanSettings(**{name: value for name, value in values.items() if name != ROI_FROM_DATASET})
+
+
+def _build(*, addressing, addressing_key, camera, camera_key, source_signal="", **values):
+    authored = SCHEMA.project_values(values)
+    # The input is enabled, so chosen, only while the switch is on (the core refuses a Start without it).
+    roi_source = str(source_signal or "").strip() if authored[ROI_FROM_DATASET] else ""
+    return WaveguideFrequencyCalibration(addressing, addressing_key, camera, camera_key, _settings(authored), roi_source)
 
 
 LOGIC_NODE = NodeType(
@@ -85,8 +90,9 @@ LOGIC_NODE = NodeType(
         DeviceRequirement("addressing.tone", "addressing", ("configuration",)),
         DeviceRequirement("camera.adapter", "camera", CAMERA_PROTECTED_FIELDS),
     ),
+    # Read once at Start for its rectangle, by name: a 'latest' input keeps no subscription.
+    input_specs=(DatasetInput("roi", None, "latest", enabled_when=(ROI_FROM_DATASET, (True,))),),
     outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP, COARSE_CURVES),
-    selection_mappings=(IMAGE_AREA_TO_ROI,),
     editor_facts=_editor_facts,
     node_previews=(NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
                    NodePreviewSpec(DISCOVERY_MAP, "image"),

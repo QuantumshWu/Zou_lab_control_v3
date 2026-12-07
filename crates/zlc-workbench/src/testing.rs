@@ -1311,6 +1311,29 @@ mod tests {
         assert_eq!(workbench.node(&node).unwrap().draft.values.get("frames_per_cycle").cloned().unwrap_or(json!(1)), json!(1));
     }
 
+    /// A dataset input a switch enables (the waveguide calibration's ROI dataset): while the switch is on,
+    /// a Start without a chosen dataset is refused, saying so; off, nothing is asked for.
+    #[test]
+    fn an_input_a_switch_enables_must_be_chosen_while_it_is_on() {
+        let mut catalog = catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id": "calibration", "kind": "node", "label": "Calibration",
+            "parameters": [{"name": "roi_from_dataset", "type": "bool", "label": "ROI from an ROI dataset", "default": false}],
+            "node": {"node_kind": "task", "inputs": [{"name": "roi", "delivery": "latest", "enabled_when": ["roi_from_dataset", [true]]}],
+                     "outputs": [{"name": "frames"}],
+                     "devices": [{"capability": "camera.adapter", "argument": "camera", "protected_fields": []}]}}));
+        let (_root, mut workbench, _calls, mut host) = rig("switched-input", catalog);
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "calibration", "device_keys": {"camera": "mot_camera"}}));
+        let issues = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["issues"].to_string();
+        let picker = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["source_label"].clone();
+        assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
+        assert_eq!(picker(&workbench, &host), Value::Null, "off, no source row is drawn");
+        apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "values": {"roi_from_dataset": true}})).unwrap();
+        assert!(issues(&workbench, &host).contains("ROI must be selected"), "{}", issues(&workbench, &host));
+        assert_eq!(picker(&workbench, &host), "ROI", "on, the source row asks for it");
+        apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "source_signal": "@logic/frames_panel/roi_frame"})).unwrap();
+        assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
+    }
+
     /// v2 _active_differs: a failed device and changed simulation settings are an Apply, not a Shut down.
     #[test]
     fn a_failed_device_and_changed_simulation_are_applied() {
