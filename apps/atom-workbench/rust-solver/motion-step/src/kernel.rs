@@ -1996,6 +1996,21 @@ impl Kernel {
             if !(wsum + rsum <= room) {
                 break;
             }
+            let w = if ti < nt { terms[self.tord[ti]].omega.re.abs() } else { 0.0 };
+            let ck = if ki < nk { self.kfreq[self.kord[ki]].abs() } else { 0.0 };
+            while pk < np && self.pkey[self.pkord[pk]] > c {
+                pk += 1;
+            }
+            // the cost without the Filon entries (each part of the cost below at least its part here, the parts
+            // nonnegative): a cap it does not undercut is passed over before the Filon count is made
+            let mut m0 = table.gauss_points(0.5 * tau * (ck + 2.0 * w + decay));
+            if !self.on_piece {
+                m0 = m0.max(table.interp_points(0.5 * tau * (ck + decay)));
+            }
+            let m0f = m0 as f64;
+            if !(WALK_CYCLES * m0f * (40.0 + (nk - ki) as f64) + m0f * m0f < best_cost) {
+                continue;
+            }
             // the kick entries off the nodes that leave the kick: the most, smallest first, whose sum fits what is
             // left (binary lifting on the Fenwick sums)
             let (mut left, mut pos, mut k) = (room - wsum - rsum, 0usize, 0.0f64);
@@ -2010,18 +2025,11 @@ impl Kernel {
                 step >>= 1;
             }
             let nf = ki as f64 - k;
-            let w = if ti < nt { terms[self.tord[ti]].omega.re.abs() } else { 0.0 };
-            let ck = if ki < nk { self.kfreq[self.kord[ki]].abs() } else { 0.0 };
-            while pk < np && self.pkey[self.pkord[pk]] > c {
-                pk += 1;
-            }
             // a piece read from the walk by partial weights needs the kick entries' phases interpolated; a piece with
             // its own rule (`on_piece`) the Gauss rule alone
             let turns = [0.5 * tau * (ck + 2.0 * w + decay), if !self.on_piece { 0.5 * tau * (ck + decay) } else { 0.0 }, if nf > 0.0 { 0.5 * tau * (2.0 * w + decay) } else { 0.0 }];
-            let mut m = table.gauss_points(turns[0]);
-            if !self.on_piece {
-                m = m.max(table.interp_points(turns[1]));
-            }
+            // the Gauss turn's and the kick phases' points are m0's
+            let mut m = m0;
             if nf > 0.0 {
                 m = m.max(table.interp_points(turns[2]));
             }
