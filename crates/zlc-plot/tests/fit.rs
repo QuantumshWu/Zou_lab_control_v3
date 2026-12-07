@@ -56,30 +56,6 @@ fn floats(value: &Value) -> Vec<f64> {
     value.as_array().expect("array").iter().map(float).collect()
 }
 
-/// An image's samples in their own dtype (`{"u2": ...}`); an older golden's
-/// float64 copy of an integer plane (`storage: "integer"`) as the integer
-/// type its values fit.
-fn samples(value: &Value, storage: &Value) -> Samples {
-    let (code, packed) = value.as_object().and_then(|o| o.iter().next()).expect("one dtype");
-    let bytes = base64(packed.as_str().unwrap());
-    match code.as_str() {
-        "f8" if storage == "integer" => {
-            let values: Vec<f64> = bytes.chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
-            if values.iter().all(|&v| (0.0..=65535.0).contains(&v)) {
-                values.iter().map(|&v| v as u16).collect::<Vec<u16>>().into()
-            } else {
-                values.iter().map(|&v| v as i16).collect::<Vec<i16>>().into()
-            }
-        }
-        "f8" => bytes.chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f64>>().into(),
-        "f4" => bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>().into(),
-        "u1" => bytes.to_vec().into(),
-        "u2" => bytes.chunks(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u16>>().into(),
-        "i2" => bytes.chunks(2).map(|c| i16::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i16>>().into(),
-        other => panic!("image dtype {other}"),
-    }
-}
-
 fn ints(value: &Value) -> Vec<i64> {
     if let Some(packed) = value.get("i8") {
         return base64(packed.as_str().unwrap()).chunks(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
@@ -127,15 +103,6 @@ fn cell(value: &Value) -> FitCell {
     // Warm starts are whole previous solutions.
     let warm = (!value["warm"].is_null()).then(|| floats(&value["warm"]["positional"]));
     let revision = value["revision"].as_i64().unwrap();
-    if let Some(image) = value.get("image") {
-        let mask = if image["mask"].is_null() { None } else { Some(image["mask"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect()) };
-        let indices = if image["indices"].is_null() { None } else { Some(ints(&image["indices"])) };
-        let input = RegularImageFitInput::new(floats(&image["x"]), floats(&image["y"]), samples(&image["observations"], &image["storage"]), mask, indices).unwrap();
-        let mut cell = FitCell::image(input);
-        cell.data_revision = revision;
-        cell.warm_start = warm;
-        return cell;
-    }
     let coordinates: Vec<Vec<f64>> = value["coordinates"].as_array().unwrap().iter().map(floats).collect();
     let mut cell = FitCell::points(coordinates, floats(&value["observations"]));
     if !value["sigma"].is_null() {
@@ -258,22 +225,8 @@ fn poisson_fisher(engine: &FitEngine, got: &FitResult, cell: &FitCell) -> Vec<f6
 /// and this port does not.  `fisher`: a histogram fit's inverse Fisher
 /// information, whose correlation its covariance carries (within
 /// `COVARIANCE_BOUND`) on its profile intervals' half-widths.
-#[allow(clippy::too_many_arguments)]
-fn compare_covariance(name: &str, want: &Value, got: &FitResult, fisher: Option<&[f64]>, image: bool, report: &mut Report, problems: &mut Vec<String>, rounded: &mut bool) -> bool {
+fn compare_covariance(name: &str, want: &Value, got: &FitResult, fisher: Option<&[f64]>, report: &mut Report, problems: &mut Vec<String>, rounded: &mut bool) -> bool {
     let (want_errors, want_covariance) = (floats(&want["errors"]), floats(&want["covariance"]));
-    if image {
-        for (label, wanted, values) in [("error", &want_errors, &got.standard_errors), ("covariance", &want_covariance, &got.covariance)] {
-            let mismatched: Vec<usize> = (0..wanted.len()).filter(|&i| !same_bits(wanted[i], values[i])).collect();
-            if !mismatched.is_empty() {
-                let i = mismatched[0];
-                problems.push(format!("{label} {} entries differ, first [{i}] {:e} vs {:e}", mismatched.len(), wanted[i], values[i]));
-            }
-        }
-        if want["covariance_valid"].as_bool().unwrap() != got.covariance_valid {
-            problems.push("covariance validity differs".into());
-        }
-        return false;
-    }
     match (want["covariance_valid"].as_bool().unwrap(), got.covariance_valid) {
         (true, false) => {
             problems.push("the port lost a covariance the oracle has".into());
@@ -356,7 +309,7 @@ fn scaled_deviation(want: f64, got: f64, error: f64) -> f64 {
     (want - got).abs() / scale
 }
 
-fn compare_result(engine: &FitEngine, name: &str, local: usize, want: &Value, got: &FitResult, cell: &FitCell, image: bool, report: &mut Report) {
+fn compare_result(engine: &FitEngine, name: &str, local: usize, want: &Value, got: &FitResult, cell: &FitCell, report: &mut Report) {
     report.checked += 1;
     let mut problems: Vec<String> = Vec::new();
     if want["model"] != got.model.model_id {
@@ -377,7 +330,7 @@ fn compare_result(engine: &FitEngine, name: &str, local: usize, want: &Value, go
     }
     let mut rounded = false;
     let fisher = (got.model.counted() && got.covariance_valid).then(|| poisson_fisher(engine, got, cell));
-    let determined = compare_covariance(name, want, got, fisher.as_deref(), image, report, &mut problems, &mut rounded);
+    let determined = compare_covariance(name, want, got, fisher.as_deref(), report, &mut problems, &mut rounded);
     if determined {
         report.determined_cells.push(format!("{name}[{local}]"));
     }
@@ -494,7 +447,7 @@ fn run_cases(data: &Value, histograms: bool) -> Report {
                 for (local, outcome) in outcomes.iter().enumerate() {
                     match (&results[local], &failures[local], outcome) {
                         (want, Value::Null, Ok(got)) if !want.is_null() => {
-                            compare_result(&engine, name, local, want, got, &cells[local], case["cells"][local].get("image").is_some(), &mut report);
+                            compare_result(&engine, name, local, want, got, &cells[local], &mut report);
                         }
                         (_, Value::String(message), Err(got)) => {
                             report.checked += 1;
@@ -562,8 +515,8 @@ fn captured_session_histogram_fits_match_the_oracle() {
     settle("captured histogram cells", &run_cases(&data, true), 30);
 }
 
-/// The large sets kept outside the repository (big frames, the unbinned
-/// robust fit, every captured session fit): set `ZLC_FIT_GOLDEN_LARGE` to
+/// The large sets kept outside the repository (the unbinned robust fit,
+/// every captured session fit): set `ZLC_FIT_GOLDEN_LARGE` to
 /// one or more files (`;`-separated) the generators wrote.
 #[test]
 fn large_fits_match_the_oracle() {
@@ -619,7 +572,7 @@ fn run_evaluations(data: &Value, histograms: bool) -> Report {
             match (got, &results[local]) {
                 (Some(got), want) if !want.is_null() => {
                     let cell = cell(&record["targets"][local]["cell"]);
-                    compare_result(&engine, name, local, want, got, &cell, record["targets"][local]["cell"].get("image").is_some(), &mut report)
+                    compare_result(&engine, name, local, want, got, &cell, &mut report)
                 }
                 (None, Value::Null) => {
                     report.checked += 1;

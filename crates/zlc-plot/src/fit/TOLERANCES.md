@@ -8,7 +8,7 @@ numba's LAPACK, NumPy's own SciPy-OpenBLAS 0.3.31 for `numpy.linalg`, MSVC UCRT
 libm) -- on the same machine; see "CPU dependence" for what changes elsewhere.
 
 **Result: every class below that asks for bit-exact agreement has it; no
-non-zero tolerance is in use for any compiled-lane or regular-image output.**
+non-zero tolerance is in use for any compiled-lane output.**
 
 ## What the screen shows, and why that bounds every tolerance
 
@@ -34,39 +34,33 @@ the numeric tolerance says.
 | Cold seeds, data-derived bounds, histogram confinement, sigma weights, binned sufficient statistics, peak finding, Poisson deviance residuals, `_authored_seed` / candidate de-duplication | bit-exact | bit-exact (see "Reductions" for the sorts, sums and medians) |
 | Warm starts | a warm start is a whole previous solution (what the product passes: `tuple(result.parameter_values)`), checked as `_initial_values` checks a row | exact.  A *partial* (named) warm start -- which made Python complete it with its Python-lane initializer -- is not reachable from the product and is not accepted (see "Open gaps") |
 | Trust-region solve (compiled lane): free parameters, cost, raw RSS, status, `nfev`, `njev`, iterations, winning seed | bit-exact | bit-exact |
-| Covariance, standard errors, `covariance_valid` (compiled lane: `dgeqrf` of the scaled Jacobian, `dgesdd` of R) | a deliberate departure: R's columns are equilibrated before the SVD and the rank is read per parameter ("Identifiable covariance" below); the oracle's values within 1e-9 of `sqrt(c_ii c_jj)` where it called the fit full rank.  Histogram (Poisson) fits: a second departure, profile-likelihood half-widths on the Fisher correlation ("Counts and proportions" below): the correlation within the same 1e-9 of the Fisher one at the fitted parameters, each error its interval's half-width | curves and images: worst 6.2e-11 over `fit.json`, `fit_captured.json` and its evaluations; histograms: correlation worst 8.3e-15 (69 cells and evaluation targets); `fit_large.json` and `captured.json` are not in the repository and were not re-run |
+| Covariance, standard errors, `covariance_valid` (compiled lane: `dgeqrf` of the scaled Jacobian, `dgesdd` of R) | a deliberate departure: R's columns are equilibrated before the SVD and the rank is read per parameter ("Identifiable covariance" below); the oracle's values within 1e-9 of `sqrt(c_ii c_jj)` where it called the fit full rank.  Histogram (Poisson) fits: a second departure, profile-likelihood half-widths on the Fisher correlation ("Counts and proportions" below): the correlation within the same 1e-9 of the Fisher one at the fitted parameters, each error its interval's half-width | curves: worst 6.2e-11 over `fit.json`, `fit_captured.json` and its evaluations; histograms: correlation worst 8.3e-15 (69 cells and evaluation targets); `fit_large.json` and `captured.json` are not in the repository and were not re-run |
 | Reduced chi-square, final fitted values and residuals, `parameter_units`, `batch_revision`, array lengths | bit-exact | bit-exact |
 | BIC gain (`evidence`), reduction verdict, settled one-population parameters | bit-exact | bit-exact |
 | Classifier threshold, fractions, fidelity (`_bimodal_classifier_metrics`), component curves | bit-exact | bit-exact |
-| Regular-image fits (`_fit_radial`): crop, proxy subsample, seeds, both stages, RSS, status, solver diagnostics, deferred per-pixel arrays | bit-exact target, 1e-9 interim bound | bit-exact (u8/u16/i16/f32/f64 storage, masks, crops, NaN samples, every robust loss through the striped objective, radial and anisotropic, up to 1200x1920 and 2048-wide frames) |
-| Regular-image covariance (`_covariance_from_information`: NumPy `eigh` of the normalised information, then a matmul) | bit-exact where the oracle calls the information full rank (the same arithmetic); per-parameter below its tolerance ("Identifiable covariance") | bit-exact before the departure; the full-rank arithmetic is unchanged |
 | Unit crossings of parameters and errors, expression parse and text (`fit_expression_target` / `fit_expression_text`) | exact bits / exact text | exact (8 unit contexts, every model; CPython's `float(str)` -- any Unicode decimal digit, Unicode spaces, underscores --, `str.strip` and `repr(str)` from CPython's own Unicode 15.1 tables: `crate::pystr`) |
 | Target resolution (`resolve_fit_target`, `fit_request_target`, `prepare_fit_request`) | exact (structure, values, failure text) | exact (6720 resolutions: 8 unit contexts x 3 previous requests x 2 previous expression failures) |
-| `evaluate_fit` (per-target results, failure texts, units; only cancellation propagates) | exact | exact (2804 targets of 221 session evaluations) |
+| `evaluate_fit` (per-target results, failure texts, units; only cancellation propagates) | exact | exact (every session evaluation of the captured sets below) |
 | Success / failure classification of every cell (result vs failure message, status code, message text) | exact | exact |
-| Cancellation | the same checks, in the same order, at the same points | exact: check counts equal Python's (single Gaussian 4, bimodal 8, 64-cell bimodal 134, 256-cell Gaussian 259, camera frame 9, circular mask 17), and every cancel-after-k case matches |
+| Cancellation | the same checks, in the same order, at the same points | exact: check counts equal Python's (single Gaussian 4, bimodal 8, 64-cell bimodal 134, 256-cell Gaussian 259), and every cancel-after-k case matches |
 | Deadlines | the same clock starts (per `_fit_compiled_batch`, per image batch) and propagation (`FitDeadlineExceeded` is a `TimeoutError`: it fails a mixed batch's image cell, not the batch) | exact semantics; *which* call runs out of time is wall-clock, so a faster port can finish where Python times out |
 | Fallback solver for models with no compiled descriptor (SciPy `least_squares` lane) | semantics exact (seed set, candidate ranking and tie rule, invalid-residual sentinel, warm shortcut, covariance rank test, now per parameter on equilibrated columns as in the compiled lane); numbers: relative 1e-8 of `max(|p|, sigma_p)` on converged well-posed fits | the port solves with the compiled lane's TRF, not SciPy's (an SVD of the full Jacobian per step), so iterates differ in the last bits; its covariance step (`np.linalg.svd(J, full_matrices=False)`) was reproduced bit for bit before the identifiable covariance (below) equilibrated its columns.  No registered model reaches this lane; it exists for caller-built models |
 
 Evidence for the "measured" column (all run by `cargo test --release --test
 fit --test fit_api`; the large sets with `ZLC_FIT_GOLDEN_LARGE`):
 
-- `tests/data/fit.json`: 207 synthetic cells over all 13 models, failures,
-  binned curves, every robust loss, warm starts, regular images in five
-  storages with masks, crops and NaN samples, camera frames (120x192 u16:
-  cold, warm, circular and holed masks, anisotropic with every loss),
-  facet batches including the masked union-grid layout -- every value
+- `tests/data/fit.json`: 171 synthetic cells over 11 curve and histogram
+  models, failures, binned curves, every robust loss, warm starts, facet
+  batches including the masked union-grid layout -- every value
   bit-exact, worst deviation 0, the covariance as its row above.  Every result also compares its units,
   batch revision, array lengths and the solver row its parameters came from.
-- `golden_fit/fit_large.json`: 8 large cells (9001-point binned, 512x512
-  images, 1200x1920 u16 camera frames cold/warm/circle/anisotropic/soft_l1)
-  -- bit-exact.
-- `golden_fit/captured.json`: every fit and every `evaluate_fit` the recorded
-  sessions (corpus and recbase replays) made, 222 calls / 2805 cells and
-  221 evaluations / 2804 targets -- all bit-exact; a stratified sample (one
-  case per model, kind, storage, mask, loss, initial, bounds, warm and
-  outcome: 48 strata, every one the full set has; 17 evaluations) is
-  committed as `tests/data/fit_captured.json`.
+- `golden_fit/fit_large.json`: the 9001-point unbinned robust fit --
+  bit-exact.
+- `golden_fit/captured.json`: every fit and every `evaluate_fit` of the
+  curve and histogram models the recorded sessions (corpus and recbase
+  replays) made -- all bit-exact; a stratified sample (one case per model,
+  kind, loss, initial, bounds, warm and outcome: 39 strata, every one the
+  full set has; 14 evaluations) is committed as `tests/data/fit_captured.json`.
 - `tests/data/fit_api.json`: 27 non-ASCII expressions per model and context,
   780 `float(str)` and 2612 `repr(str)` probes, 6720 resolutions -- exact.
 - 600 LAPACK probe matrices, 120 `ddot` probes, 286 `dgemm` probes (every
@@ -76,8 +70,8 @@ fit --test fit_api`; the large sets with `ZLC_FIT_GOLDEN_LARGE`):
   their definitions across the kernel's chunk and tail seams (widths to
   5000, odd heights, NaN samples, masks).
 - An independent review re-ran these and 2510 fresh synthetic cells, 3456
-  facet, 624 BIC, 1854 degenerate (subnormal and 1e-150-scaled data), 288
-  cancellation, 72 anisotropic-probe and 16 camera-frame cells: all
+  facet, 624 BIC, 1854 degenerate (subnormal and 1e-150-scaled data) and
+  288 cancellation cells: all
   bit-exact (after the fixes listed in the commit history), except the
   partial warm starts the port no longer accepts.
 - The scalar fallback of every vectorised loop (CPUs without AVX/FMA) is
@@ -141,8 +135,8 @@ can differ only when the Python operand lies within 1e-8 of the threshold.
 
 ## Iteration counts
 
-Compared exactly wherever the solve is bit-exact (the compiled lane and the
-regular-image route).  Not compared on the fallback lane.
+Compared exactly wherever the solve is bit-exact (the compiled lane).  Not
+compared on the fallback lane.
 
 ## Stalled regular-image solves (a deliberate departure)
 
@@ -154,8 +148,7 @@ goes on with the amplitude and offset solved out (variable projection, the
 Schur complement of the information on the linear pair).  This is a
 single Gaussian drawn onto one atom of a many-spot frame: the oracle creeps
 there for thousands of iterations, often to the evaluation budget, and
-stops unconverged.  Every solve that settles within 100 iterations -- every
-golden and captured case -- is bit-exact as before.  On 120 live 372x460
+stops unconverged.  On 120 live 372x460
 frames of the 5x7 virtual array: the 7 the oracle left unconverged converge,
 1.8-12% lower in cost; 37 that it converged slowly reach the same minimum
 (cost within 3e-11, parameters within 6.2e-5 relative, the flat directions
@@ -168,12 +161,10 @@ neighbouring atom of equal cost (+4.5e-6).
 (`spots.rs`): Gaussian spots with a shared offset and shared radii, each pixel
 the spots averaged over its own area (erf differences), as a camera pixel
 collects them; the radial model is the anisotropic one with `R_y` read from
-`R_x`'s parameter. The oracle sampled the Gaussian at each pixel's centre, so a
-spot's fitted width carried the pixel's own (variance `sigma^2 + 1/12` px^2):
-every regular-image record of the golden and captured sets (radial and
-anisotropic, the stalled-solve frames above) now differs from it by that
-change of model, and the image models no longer fit coordinate points (their
-point kernels and the fallback lane's seeds are gone). The engine keeps its
+`R_x`'s parameter; they fit images only. The oracle sampled the Gaussian at
+each pixel's centre, so a spot's fitted width carried the pixel's own
+(variance `sigma^2 + 1/12` px^2). The reference sets hold no record of these
+models; `spots::tests` holds the kernel to its definition. The engine keeps its
 route: proxy and refinement, the closed form with its axis-Gram information,
 the stalled-solve variable projection (now over the offset and every height).
 
@@ -334,10 +325,7 @@ golden records (`tests/fit.rs`) in the last bits: worst 6.2e-11 of
 singular that is not, validity differs: the test names those records
 (`curve_fit_release_recapture`, `histogram_fits`, `gauss_constant`), as it
 names the noise-free ones the floor moves (`gauss_clean`,
-`exponential_fixed_tau`; their errors stay at rounding).  The regular-image
-route already normalised its information by the diagonal: where the oracle
-calls it full rank its arithmetic is unchanged, and those records are still
-compared to the bit.
+`exponential_fixed_tau`; their errors stay at rounding).
 
 ## CPU dependence (decision)
 
