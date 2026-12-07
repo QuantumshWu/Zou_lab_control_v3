@@ -168,8 +168,8 @@ thread_local! {
     static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
-/// The node's deviation x (a share of its largest generator value most_H and jump element most_L, every element
-/// within x·most of its kind) carried through S (module `split` documentation): with δ_H = x·most_H, δ_L = x·most_L,
+/// The node's deviation x (a share of the generator value most_H and jump element most_L its maker read it against,
+/// every element within x·most of its kind) carried through S (module `split` documentation): with δ_H = x·most_H, δ_L = x·most_L,
 /// |δS| ≤ (δ_H + 2|S|δ_H)/(|den| − 2δ_H) per entry (its V and both diagonals moved), a product's target moves by
 /// Σ ½(|δS||V| + |S|δ_H + |δS|δ_H), a dressing's by Σ (δ_L|S| + |L||δS| + δ_L|δS|); x′ = x + the largest move over
 /// its kind's most. `per_entry` the entries' (|den|, |S|) and room for |δS|; every modulus taken once (an entry's per
@@ -214,9 +214,11 @@ fn carry_deviation(lay: &SplitLayout, per_entry: (&[f64], &[f64], &mut Vec<f64>)
 /// velocity (ħ/m)κ, q the entry's wave, `SplitLayout::waves`), and ∇S_k = ∇S⁰_k by §6.2 on every folded beat;
 /// ½(S_k V_k′ − V_k′ S_k) on κ(k, k′) with the product rule's gradient; every between-parts element zero (all slots, all
 /// gradients); the channels dressed L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S, given per (class, part) by the layout; the
-/// node's deviation carried through S (`carry_deviation`); the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
+/// node's deviation carried through S (`carry_deviation`) on `most` (most_H, most_L): the sizes the node's maker read its
+/// deviation against (the table node's `most` before the frame's diagonal, the point fold's after it), so that x·most
+/// is the absolute bound the maker guarantees; the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
 /// (`Node::finish_decay` on the layout's per-part pairs). Work: counted.
-pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> Work {
+pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most: (f64, f64)) -> Work {
     assert!(split.split, "split_into on a model that does not split");
     let lay = &split.layout;
     let n = layout.n;
@@ -266,13 +268,11 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         }
         count += s.len() * 16;
         if carry {
-            let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
-            let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
             let [x0, x1] = node.deviation;
-            let y0 = carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, (most_h, most_l), x0, (&mut *products, &mut *dressings));
-            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, (most_h, most_l), x1, (&mut *products, &mut *dressings)) };
+            let y0 = carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, most, x0, (&mut *products, &mut *dressings));
+            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, most, x1, (&mut *products, &mut *dressings)) };
             node.deviation = [y0, y1];
-            count += (sn2 + node.jump.len()) + 4 * (lay.product_terms.len() + lay.dressing.len()) * if x1 == x0 { 1 } else { 2 };
+            count += 4 * (lay.product_terms.len() + lay.dressing.len()) * if x1 == x0 { 1 } else { 2 };
         }
         for &(t, si, v, sign) in &lay.product_terms {
             let (t, si, v) = (t as usize, si as usize, v as usize);

@@ -49,12 +49,13 @@
 //! the decay Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) made once. ∇S is ∇S⁰ (the iṠ term's own gradient is a second
 //! derivative of the envelope over den, the next order). The node's deviation is carried through S (a table's or the
 //! point fold's error on V and d reaches S over the denominator): x′ = x + the largest error the products and
-//! dressings carry, over the node's largest generator value and jump element.
+//! dressings carry, over the sizes its maker read x against (`most`: the table node's before the frame's exact
+//! diagonal).
 
 use crate::fold::FoldPlan;
-use crate::structure::{exact, norm_bound, CellBounds, Structure};
+use crate::structure::{exact, CellBounds, Structure};
 use crate::tables::{Kinematics, Reach};
-use motion_core::{larger, smaller, Vec3, Work, COMPLEX};
+use motion_core::{smaller, Vec3, Work};
 use std::collections::BTreeMap;
 
 /// One structural element between parts as `parts_gap` takes it (spec §6.3).

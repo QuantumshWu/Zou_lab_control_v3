@@ -827,7 +827,7 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     work += match split {
         Some(sp) if sp.split => {
             let layout = node.layout.clone();
-            crate::split::split_into_flat(sp, &layout, node)
+            crate::split::split_into_flat(sp, &layout, node, (most_h, most_l))
         }
         _ => node.finish_decay(),
     };

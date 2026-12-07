@@ -73,7 +73,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
 fn split_into_flat_folds_between_parts() {
     let (g, delta, gamma) = (0.01, 2.0, 0.3);
     let (mut node, layout, split) = flat_two_level(g, delta, gamma);
-    split_into_flat(&split, &layout, &mut node);
+    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
     let gen = node.generator(0).to_vec();
     assert_eq!(gen[1], C64::ZERO);
     assert_eq!(gen[2], C64::ZERO);
@@ -96,22 +96,40 @@ fn split_into_flat_folds_between_parts() {
 }
 
 /// `split_into_flat` carries the node's deviation x through S (`carry_deviation`): on the two-level node, with
-/// δ_H = x·Δ (most_H = Δ), δ_L = x·√γ and |δS| = (δ_H + 2(g/Δ)δ_H)/(Δ − 2δ_H), the dressing's move over √γ is the larger,
+/// δ_H = x·Δ (most_H = Δ, the maker's), δ_L = x·√γ and |δS| = (δ_H + 2(g/Δ)δ_H)/(Δ − 2δ_H), the dressing's move over √γ is the larger,
 /// x′ = x + x·g/Δ + |δS|(1 + x); a node without deviation keeps none.
 #[test]
 fn split_into_flat_carries_the_deviation_through_s() {
     let (g, delta, gamma, x) = (0.01, 2.0, 0.3, 1e-3);
     let (mut node, layout, split) = flat_two_level(g, delta, gamma);
     node.deviation = [x, x];
-    split_into_flat(&split, &layout, &mut node);
+    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
     let dh = x * delta;
     let ds = (dh + 2.0 * (g / delta) * dh) / (delta - 2.0 * dh);
     let expected = x + x * g / delta + ds * (1.0 + x);
     assert!((node.deviation[0] - expected).abs() < 1e-15 * expected, "{:?} vs {expected}", node.deviation);
     assert_eq!(node.deviation[0], node.deviation[1]);
     let (mut none, layout, split) = flat_two_level(g, delta, gamma);
-    split_into_flat(&split, &layout, &mut none);
+    split_into_flat(&split, &layout, &mut none, (delta, gamma.sqrt()));
     assert_eq!(none.deviation, [0.0; 2]);
+}
+
+/// `split_into_flat` reads the deviation against the maker's `most`, not the node's largest element (a table node
+/// reads it before the frame's exact diagonal): with x = 0.5 on most_H = 0.1 the move is finite, δ_H = 0.05 < Δ/2,
+/// where the node's own largest (Δ) would close the denominator (δ_H = Δ/2).
+#[test]
+fn split_into_flat_carries_on_the_makers_most() {
+    let (g, delta, gamma, x, most_h) = (0.01, 2.0, 0.3, 0.5, 0.1);
+    let (mut node, layout, split) = flat_two_level(g, delta, gamma);
+    node.deviation = [x, x];
+    split_into_flat(&split, &layout, &mut node, (most_h, gamma.sqrt()));
+    let dh = x * most_h;
+    let ds = (dh + 2.0 * (g / delta) * dh) / (delta - 2.0 * dh);
+    let products = (ds * g + (g / delta) * dh + ds * dh) / most_h;
+    let dressing = x * g / delta + ds * (1.0 + x);
+    let expected = x + products.max(dressing);
+    assert!(node.deviation[0].is_finite());
+    assert!((node.deviation[0] - expected).abs() < 1e-14 * expected, "{:?} vs {expected}", node.deviation);
 }
 
 /// `split_into_flat` divides in the step's frame and carries the motion (module `split` documentation): with the node
@@ -125,7 +143,7 @@ fn split_into_flat_takes_the_step_frame_and_the_motion() {
     split.layout.hbar_over_mass = hm;
     split.layout.waves = vec![[-q, 0.0, 0.0], [q, 0.0, 0.0]];
     node.kappa = [kappa, 0.0, 0.0];
-    split_into_flat(&split, &layout, &mut node);
+    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
     let v = hm * kappa;
     let den = delta + q * v;
     let s0 = g / den;
