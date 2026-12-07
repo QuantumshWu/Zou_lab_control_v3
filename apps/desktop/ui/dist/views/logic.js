@@ -219,13 +219,14 @@ export class LogicEditorView {
         if (this.roiChoices.length === 1)
             copy(this.roiChoices[0]);
         else
-            new Menu(this.roiChoices.map(area => ({ label: area.panel, action: () => copy(area) }))).openBelow(this.copyArea.root);
+            new Menu(this.roiChoices.map(area => ({ label: area.label, action: () => copy(area) }))).openBelow(this.copyArea.root);
     });
     clearArea = command("Full frame", () => this.intents.editDraft(this.id, {
         values: { roi_x: null, roi_y: null, roi_width: null, roi_height: null },
     }, "analysis ROI"));
-    roiActions = element("div", "form-actions");
-    roiRow = formRow("Image area", this.roiActions);
+    // A setting row's commands stand in its control cell, on its line (a form's closing .form-actions row, put
+    // here, kept its section gap above them: the commands 4 px below the row's words).
+    roiRow = formRow("Image area", this.copyArea.root, this.clearArea.root);
     /** The node's own editors. */
     editors;
     /** Why the node's editor model could not be had for this draft (`editor_facts_error`). */
@@ -235,7 +236,6 @@ export class LogicEditorView {
     constructor(id, intents) {
         this.id = id;
         this.intents = intents;
-        this.roiActions.append(this.copyArea.root, this.clearArea.root);
         const header = element("div", "logic-editor-header");
         const titleRow = element("div", "logic-editor-title");
         this.title.root.classList.add("heading");
@@ -406,7 +406,7 @@ export class LogicEditorView {
                 this.roiChoices = this.intents.cameraAreas?.(row.device_keys.camera ?? "", model.facts.analysis_roi) ?? [];
                 this.copyArea.disabled = Boolean(locked) || this.roiChoices.length === 0;
                 this.copyArea.title = this.roiChoices.length ? "Use the selected rectangle on a sensor image from this camera"
-                    : "Draw an Area on an image panel showing this camera's frames, then use it here";
+                    : "Draw an Area on a panel showing this camera's frames (an image, or a grid of its frames), then use it here";
                 this.clearArea.disabled = Boolean(locked) || ["roi_x", "roi_y", "roi_width", "roi_height"].every(name => row.values[name] == null);
                 place(this.roiRow);
             }

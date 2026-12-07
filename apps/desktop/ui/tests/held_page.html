@@ -3,6 +3,7 @@
 <title>A held page says why once</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../dist/scale.js"></script>
+<script src="visual_invariants.js"></script>
 <pre id="result">pending</pre>
 <script type="module">
 // Run with tools/test_ui.ps1. While a running task owns the console a node's page says so
@@ -91,7 +92,49 @@ try {
     const [area] = cameraAreas([panel], [producer], 'cam0', geometry);
     assert(JSON.stringify(area.values) === JSON.stringify({roi_x:20, roi_y:5, roi_width:11, roi_height:9}), 'flipped sensor axes and binning');
     assert(!cameraAreas([panel], [producer], 'cam1', geometry).length, 'area on wrong camera');
-    assert(!cameraAreas([{...panel, kind:'curve'}], [producer], 'cam0', geometry).length, 'curve is not a sensor image');
+    // A curve of the frames plots no rectangle of them: one spatial axis along x, the other a group.
+    const curve = {...panel, kind: 'curve', controls: [{section: 'semantic', name: 'fate:cell_data:frame.spatial-x', value: 'x'},
+                                                         {section: 'semantic', name: 'fate:cell_data:frame.spatial-y', value: 'group'}]};
+    assert(!cameraAreas([curve], [producer], 'cam0', geometry).length, 'curve is not a sensor image');
+  });
+  await check('an area on a facet grid of the camera\'s frames (Camera Measurement\'s own preview) is a sensor rectangle too: Use image area… takes it', async () => {
+    // Camera Measurement's preview: a facet grid of its frames, each cell an image in sensor pixels (the camera's ROI
+    // offset in its coordinates), the area drawn in its second facet; binned 2 along x.
+    const producer = {...row, node_id: 'meas', outputs: [{signal: 'meas-frames', contract: 'camera.frames'}]};
+    const geometry = {sensor_shape_yx: [1024, 1280], binning_yx: [1, 2]};
+    const grid = {id: 'panel-4', title: 'Camera frames', kind: 'facet_grid', frame: {width: 640, height: 480, sequence: 3}, source_signal: 'meas-frames',
+      controls: [{section: 'semantic', name: 'fate:cell_data:camera.spatial-x', value: 'x'}, {section: 'semantic', name: 'fate:cell_data:camera.spatial-y', value: 'y'},
+                 {section: 'semantic', name: 'fate:point:camera.frame', value: 'facet'}],
+      target: {selectors: [{kind: 'area', value: {x: [140.7, 100.2], y: [300.5, 260]}, revision: 2, facet_index: 1}]}};
+    const image = {id: 'image1', title: 'Sensor', kind: 'image', frame: {width: 64, height: 48, sequence: 1}, source_signal: 'meas-frames',
+      controls: [{section: 'semantic', name: 'fate:cell_data:camera.spatial-x', value: 'x'}, {section: 'semantic', name: 'fate:cell_data:camera.spatial-y', value: 'y'}],
+      target: {selectors: [{kind: 'area', value: {x: [10, 20], y: [5, 9]}, revision: 1, facet_index: null}]}};
+    const areas = cameraAreas([grid, image], [producer], 'cam0', geometry);
+    const want = {roi_x: 101, roi_y: 260, roi_width: 41, roi_height: 41};
+    assert(JSON.stringify(areas.map(area => [area.label, area.values])) === JSON.stringify([['Camera frames · facet 2', want], ['Sensor', {roi_x: 10, roi_y: 5, roi_width: 12, roi_height: 5}]]),
+      `areas: ${JSON.stringify(areas)}`);
+    // The node's page: the button open, its menu naming the panel and the facet, the facet's area sent as the ROI.
+    const sent = [];
+    const node = {...row, node_id: 'wfc', name: 'Waveguide calibration', type_id: 'waveguide_frequency_calibration',
+      controls: ['roi_x', 'roi_y', 'roi_width', 'roi_height'].map(name => ({name, label: name, kind: 'integer', value: null, allow_none: true})),
+      values: {roi_x: null, roi_y: null, roi_width: null, roi_height: null}, editor_facts: {analysis_roi: geometry}};
+    const calibration = new LogicEditorView('wfc', new Proxy({}, {get: (_, name) => name === 'cameraAreas'
+      ? (camera, shape) => cameraAreas([grid, image], [producer], camera, shape)
+      : (...args) => { if (name === 'editDraft') sent.push(args[1]); return sent.length; }}));
+    document.body.append(calibration.root);
+    calibration.update(node, projectRow(node), {active: false, owns: false});
+    const use = [...calibration.root.querySelectorAll('button')].find(button => button.textContent.trim() === 'Use image area…');
+    assert(use && !use.disabled, 'Use image area… held with an area on a facet grid of this camera\'s frames');
+    use.click();
+    const menu = document.querySelector('.menu:popover-open');
+    const items = [...menu.querySelectorAll('.menu-item')];
+    assert(JSON.stringify(items.map(item => item.textContent)) === JSON.stringify(['Camera frames · facet 2', 'Sensor']), `menu: ${items.map(item => item.textContent)}`);
+    items[0].click();
+    assert(JSON.stringify(sent.at(-1)) === JSON.stringify({values: want}), `sent: ${JSON.stringify(sent.at(-1))}`);
+    // What looks right with the page's ROI row (visual_invariants.js), then the page goes.
+    const failures = window.visualInvariants?.check(calibration.root) ?? [];
+    assert(!failures.length, failures.join(' | '));
+    calibration.root.remove();
   });
   document.getElementById('result').textContent = JSON.stringify({passed: true, count: results.length, results});
 } catch (error) {
