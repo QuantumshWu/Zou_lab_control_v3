@@ -162,6 +162,21 @@ frames of the 5x7 virtual array: the 7 the oracle left unconverged converge,
 the cost tolerance leaves); 2 reach a different, lower minimum; 1 lands on a
 neighbouring atom of equal cost (+4.5e-6).
 
+## Gaussian image models: one pixel-averaged spot kernel (a deliberate departure)
+
+`anisotropic_gaussian_center` and `radial_gaussian_center` read one kernel
+(`spots.rs`): Gaussian spots with a shared offset and shared radii, each pixel
+the spots averaged over its own area (erf differences), as a camera pixel
+collects them; the radial model is the anisotropic one with `R_y` read from
+`R_x`'s parameter. The oracle sampled the Gaussian at each pixel's centre, so a
+spot's fitted width carried the pixel's own (variance `sigma^2 + 1/12` px^2):
+every regular-image record of the golden and captured sets (radial and
+anisotropic, the stalled-solve frames above) now differs from it by that
+change of model, and the image models no longer fit coordinate points (their
+point kernels and the fallback lane's seeds are gone). The engine keeps its
+route: proxy and refinement, the closed form with its axis-Gram information,
+the stalled-solve variable projection (now over the offset and every height).
+
 ## The Lorentzian doublet (a deliberate departure)
 
 The oracle's symmetric Lorentzian doublet (one width and one height for both

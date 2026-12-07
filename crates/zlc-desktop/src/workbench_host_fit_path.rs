@@ -196,8 +196,9 @@ fn spot_run(stage: &Stage, node: &str, values: Value, stop_after: Option<Duratio
 }
 
 /// `run.fit` with `images` inside a run (`zlc_plugin.fit.fit_gaussian_spots` through
-/// `RunContext.fit_images`) answers what the offline helper answers on the same patches, one of
-/// them cut by a frame's edge; a Stop during a large batch ends the run stopped, promptly.
+/// `RunContext.fit_images`), and with `centers` (`fit_spot_groups` through `RunContext.fit_spots`),
+/// answers what the offline helper answers on the same patches, one of them cut by a frame's
+/// edge; a Stop during a large batch ends the run stopped, promptly.
 #[test]
 fn image_fits_in_a_run_answer_as_the_offline_helper_and_stop() {
     let Some(stage) = stage() else { return };
@@ -215,7 +216,7 @@ fn image_fits_in_a_run_answer_as_the_offline_helper_and_stop() {
     let patches = numbers(&answered["patches"]);
     assert_eq!(patches.len(), 4 * 81);
     assert_eq!(patches.iter().filter(|value| value.is_nan()).count(), 27, "the third patch is cut after six columns");
-    let offline = crate::run_fit::offline_answer(&json!({"model": "anisotropic_gaussian_center", "images": wire(patches, &[4, 9, 9]),
+    let offline = crate::run_fit::offline_answer(&json!({"model": "anisotropic_gaussian_center", "images": wire(patches.clone(), &[4, 9, 9]),
                                                          "origin": wire(numbers(&answered["origin"]), &[4, 2])})).unwrap();
     let (centers, sigmas) = (numbers(&answered["centers"]), numbers(&answered["sigmas"]));
     for cell in 0..4 {
@@ -223,6 +224,20 @@ fn image_fits_in_a_run_answer_as_the_offline_helper_and_stop() {
         let row = numbers(&offline["values"][cell]);
         assert_eq!(centers[2 * cell..2 * cell + 2], row[4..6], "patch {cell}: centre");
         assert_eq!(sigmas[2 * cell..2 * cell + 2], [row[2] / 2f64.sqrt(), row[3] / 2f64.sqrt()], "patch {cell}: sigma");
+    }
+    // The same patches as groups: one spot and a padding row each, centres within a pixel of their start.
+    let starts = numbers(&answered["starts"]);
+    let reach = |by: f64| starts.iter().map(|start| start + by).collect::<Vec<f64>>();
+    let groups = crate::run_fit::offline_answer(&json!({"images": wire(patches, &[4, 9, 9]), "origin": wire(numbers(&answered["origin"]), &[4, 2]),
+                                                        "centers": wire(starts.clone(), &[4, 2, 2]), "radius": wire(vec![1.2 * 2f64.sqrt(); 2], &[2]),
+                                                        "center_lower": wire(reach(-1.0), &[4, 2, 2]), "center_upper": wire(reach(1.0), &[4, 2, 2])})).unwrap();
+    let (centers, sigmas) = (numbers(&answered["group_centers"]), numbers(&answered["group_sigmas"]));
+    for cell in 0..4 {
+        assert_eq!((answered["group_fitted"][cell].as_bool(), groups["success"][cell].as_bool()), (Some(true), Some(true)), "group {cell}: {:?}", groups["messages"]);
+        let value = |name: &str| numbers(&groups["values"][name][cell]);
+        assert_eq!(centers[2 * cell..2 * cell + 2], [value("center_x")[0], value("center_y")[0]], "group {cell}: centre");
+        assert!(value("center_x")[1].is_nan(), "group {cell}: the padding row");
+        assert_eq!(sigmas[2 * cell..2 * cell + 2], [value("radius_x")[0] / 2f64.sqrt(), value("radius_y")[0] / 2f64.sqrt()], "group {cell}: sigma");
     }
 
     let (outcome, _, error, seconds) = spot_run(&stage, "many", json!({"cells": 20000, "answer": false}), Some(Duration::from_millis(50)));

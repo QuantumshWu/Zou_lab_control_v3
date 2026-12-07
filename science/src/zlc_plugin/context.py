@@ -487,6 +487,19 @@ class RunContext:
             raise PluginError("cancelled", "the run was stopped")
         return fit_answer(self._request("run.fit", request))
 
+    def fit_spots(self, images: Any, centers: Any, *, origin: Any = None, **spots: Any) -> Any:
+        """Each patch of ``images`` a group of Gaussian spots fitted together by the core's fit
+        engine (``zlc_plugin.fit.spot_fit_request``: ``centers`` start each spot, in the frame's
+        coordinates as the answer is). Answers a ``zlc_plugin.fit.SpotsAnswer``; the run's Stop
+        ends the batch and raises here."""
+
+        from .fit import spot_fit_request, spots_answer
+
+        request = spot_fit_request(images, centers, origin, **spots)
+        if self._run.cancel.is_set():
+            raise PluginError("cancelled", "the run was stopped")
+        return spots_answer(self._request("run.fit", request))
+
     def service(self, operation: str, **params: Any) -> Any:
         """Call a native scientific service under this run's lifetime."""
         from .services import call, scope

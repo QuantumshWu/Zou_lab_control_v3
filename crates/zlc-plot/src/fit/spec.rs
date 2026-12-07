@@ -7,11 +7,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::models::Kernel;
+use super::spots::SpotLayout;
 use super::num::{nextafter, str_list_repr, str_repr, PI};
 
 pub const DOMAIN_ANCHORED: &str = "domain_anchored";
-pub const REGULAR_IMAGE_RADIAL: &str = "regular_image_radial";
-pub const REGULAR_IMAGE_SEPARABLE: &str = "regular_image_separable";
 
 /// The authored fit target fields (`FIT_TARGET_FIELDS`).
 pub const FIT_TARGET_FIELDS: [&str; 9] = ["model", "expression", "selector_kind", "fixed", "initial", "bounds", "options", "fit_all_facets", "min_bic_gain"];
@@ -336,6 +335,8 @@ pub trait CustomModel: Send + Sync + std::fmt::Debug {
 pub enum Evaluator {
     Builtin(Kernel),
     Custom(Arc<dyn CustomModel>),
+    /// Gaussian spots on a regular image, read through the layout (`spots.rs`).
+    Spots(SpotLayout),
 }
 
 /// One fit model.
@@ -449,6 +450,12 @@ impl FitModelSpec {
                 return refuse(format!("ellipse glyph names unknown parameters: {}", str_list_repr(&unknown)));
             }
         }
+        if let Evaluator::Spots(layout) = &evaluator {
+            let read = |index: usize| layout.source().contains(&index);
+            if independent_arity != 2 || layout.source().iter().any(|&index| index >= parameters.len()) || !(0..parameters.len()).all(read) {
+                return refuse(format!("fit model {}: its spot layout must read every parameter of a two-axis model", str_repr(&model_id)));
+            }
+        }
         if let Some(reduction) = &reduction {
             let name_set: BTreeSet<String> = names.iter().map(|s| s.to_string()).collect();
             if reduction.wide_names() != name_set {
@@ -498,7 +505,15 @@ impl FitModelSpec {
     pub fn kernel(&self) -> Option<Kernel> {
         match &self.evaluator {
             Evaluator::Builtin(kernel) => Some(*kernel),
-            Evaluator::Custom(_) => None,
+            Evaluator::Custom(_) | Evaluator::Spots(_) => None,
+        }
+    }
+
+    /// How a Gaussian image model reads the spot kernel; `None` for every other model.
+    pub fn spot_layout(&self) -> Option<&SpotLayout> {
+        match &self.evaluator {
+            Evaluator::Spots(layout) => Some(layout),
+            _ => None,
         }
     }
 
@@ -899,9 +914,10 @@ fn build_builtins() -> Vec<Arc<FitModelSpec>> {
                 parameter("center_y", Axis1, Real, r"$y_0$", true),
             ],
             "center_x",
-            Evaluator::Builtin(Kernel::Anisotropic),
+            // [B, R_x, R_y, A, x_0, y_0], slot for slot.
+            Evaluator::Spots(SpotLayout::new(vec![1, 2, 3, 0, 4, 5])),
             image.clone(),
-            Some(r"$f(x,y)=A e^{-((x-x_0)^2/R_x^2+(y-y_0)^2/R_y^2)}+B$"),
+            Some(r"$f(x,y)=A\,\langle e^{-((x-x_0)^2/R_x^2+(y-y_0)^2/R_y^2)}\rangle_{\mathrm{pixel}}+B$"),
             FitPresentationSpec {
                 components: vec![],
                 ellipse_glyph: Some(FitEllipseGlyphSpec {
@@ -911,7 +927,7 @@ fn build_builtins() -> Vec<Arc<FitModelSpec>> {
             },
             Some(vec![Axis0, Axis1]),
             vec![],
-            &[REGULAR_IMAGE_SEPARABLE],
+            &[],
             None,
         ),
         FitModelSpec::new(
@@ -926,9 +942,10 @@ fn build_builtins() -> Vec<Arc<FitModelSpec>> {
                 FitParameterSpec::new("center_y", Axis1, Real, Some(r"$y_0$"), true, Some(Axis0), None).expect("built-in parameter"),
             ],
             "center_x",
-            Evaluator::Builtin(Kernel::Radial),
+            // The anisotropic spot with R_y read from R_x's parameter.
+            Evaluator::Spots(SpotLayout::new(vec![1, 2, 2, 0, 3, 4])),
             image.clone(),
-            Some(r"$f(x,y)=A e^{-((x-x_0)^2+(y-y_0)^2)/R^2}+B$"),
+            Some(r"$f(x,y)=A\,\langle e^{-((x-x_0)^2+(y-y_0)^2)/R^2}\rangle_{\mathrm{pixel}}+B$"),
             FitPresentationSpec {
                 components: vec![],
                 ellipse_glyph: Some(FitEllipseGlyphSpec {
@@ -938,7 +955,7 @@ fn build_builtins() -> Vec<Arc<FitModelSpec>> {
             },
             Some(vec![Axis0, Axis0]),
             vec![FitTarget::Image],
-            &[REGULAR_IMAGE_RADIAL],
+            &[],
             None,
         ),
     ];
@@ -950,6 +967,30 @@ fn build_builtins() -> Vec<Arc<FitModelSpec>> {
 }
 
 static BUILTINS: LazyLock<Vec<Arc<FitModelSpec>>> = LazyLock::new(build_builtins);
+
+/// `N` Gaussian spots on one image with a shared offset and widths, fitted together (a run's
+/// `run.fit` of spot groups; not in the catalogue): `[offset, radius_x, radius_y, (amplitude_k,
+/// center_x_k, center_y_k) for each spot]`, the slots of the kernel in order.
+pub fn gaussian_spots(spots: usize) -> Arc<FitModelSpec> {
+    use ParameterDomain::{Positive, Real};
+    use UnitRelation::{Axis0, Axis1, Value};
+    static MODELS: LazyLock<std::sync::Mutex<Vec<Arc<FitModelSpec>>>> = LazyLock::new(Default::default);
+    let mut models = MODELS.lock().expect("spot models");
+    while models.len() < spots {
+        let n = models.len() + 1;
+        let mut parameters = vec![parameter("offset", Value, Real, r"$B$", true), parameter("radius_x", Axis0, Positive, r"$R_x$", false), parameter("radius_y", Axis1, Positive, r"$R_y$", false)];
+        for k in 0..n {
+            for (name, relation, domain, letter, affine) in [("amplitude", Value, Real, "A", false), ("center_x", Axis0, Real, "x", true), ("center_y", Axis1, Real, "y", true)] {
+                let symbol = format!("{letter}_{k}");
+                parameters.push(FitParameterSpec::new(&format!("{name}_{k}"), relation, domain, Some(&format!("${letter}_{{{k}}}$")), affine, None, Some(&symbol)).expect("spot parameter"));
+            }
+        }
+        let model = FitModelSpec::new("gaussian_spots", "Gaussian spots", 2, parameters, "offset", Evaluator::Spots(SpotLayout::in_order(n)), vec![FitTarget::Image], None,
+                                      FitPresentationSpec::default(), Some(vec![Axis0, Axis1]), vec![], &[], None).expect("spot group model");
+        models.push(Arc::new(model));
+    }
+    models[spots.max(1) - 1].clone()
+}
 
 /// `builtin_fit_models()`: the catalogue, built once.
 pub fn builtin_fit_models() -> Vec<Arc<FitModelSpec>> { BUILTINS.clone() }

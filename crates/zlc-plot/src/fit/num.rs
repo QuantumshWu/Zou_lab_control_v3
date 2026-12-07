@@ -85,6 +85,8 @@ unsafe extern "C" {
     fn c_lgamma(x: f64) -> f64;
     #[link_name = "erf"]
     fn c_erf(x: f64) -> f64;
+    #[link_name = "erfc"]
+    fn c_erfc(x: f64) -> f64;
     #[link_name = "pow"]
     fn c_pow(x: f64, y: f64) -> f64;
 }
@@ -96,6 +98,10 @@ pub fn lgamma(x: f64) -> f64 { unsafe { c_lgamma(x) } }
 /// UCRT `erf` -- what CPython 3.13's `math.erf` and numba call.
 #[inline]
 pub fn erf(x: f64) -> f64 { unsafe { c_erf(x) } }
+
+/// UCRT `erfc`: `1 - erf(x)` without its cancellation in the upper tail.
+#[inline]
+pub fn erfc(x: f64) -> f64 { unsafe { c_erfc(x) } }
 
 /// UCRT `pow` -- CPython's `float ** float` and NumPy's general power.
 #[inline]

@@ -168,8 +168,6 @@ impl Kernel {
             Kernel::Exponential => prepare_exponential(coords, observations, valid, seeds),
             Kernel::Saturation => prepare_saturation(coords, observations, valid, seeds, lower, upper),
             Kernel::ReleaseRecapture => prepare_release_recapture(coords, observations, valid, seeds),
-            Kernel::Radial => prepare_radial(coords, observations, valid, seeds, lower, upper),
-            Kernel::Anisotropic => prepare_anisotropic(coords, observations, valid, seeds, lower, upper),
         }
     }
 }
@@ -892,99 +890,9 @@ fn offset_and_floor(values: &[f64]) -> (f64, f64) {
     (offset, noise_floor(values, offset))
 }
 
-fn radial_seed(compact: &[Scratch<f64>], values: &[f64], (offset, mut floor): (f64, f64), sign: f64, output: &mut [f64]) -> Zr<()> {
-    let (x, y) = (&compact[0], &compact[1]);
-    let mut total = 0.0;
-    let mut x_moment = 0.0;
-    let mut y_moment = 0.0;
-    for _attempt in 0..2 {
-        total = 0.0;
-        x_moment = 0.0;
-        y_moment = 0.0;
-        for index in 0..values.len() {
-            let weight = pmax(sign * (values[index] - offset) - floor, 0.0);
-            total += weight;
-            x_moment += x[index] * weight;
-            y_moment += y[index] * weight;
-        }
-        if total > 0.0 {
-            break;
-        }
-        floor = 0.0;
-    }
-    let (center_x, center_y, radius);
-    if total <= 0.0 {
-        center_x = numba_mean(x);
-        center_y = numba_mean(y);
-        radius = pmax(array_span(x), array_span(y)) / 4.0;
-    } else {
-        center_x = div(x_moment, total)?;
-        center_y = div(y_moment, total)?;
-        let mut moment = 0.0;
-        for index in 0..values.len() {
-            let weight = pmax(sign * (values[index] - offset) - floor, 0.0);
-            let delta_x = x[index] - center_x;
-            let delta_y = y[index] - center_y;
-            moment += weight * (delta_x * delta_x + delta_y * delta_y);
-        }
-        radius = pmax(div(moment, total)?.sqrt(), EPSILON);
-    }
-    let (low, high) = minimum_maximum(values);
-    let mut amplitude = if sign > 0.0 { high - offset } else { low - offset };
-    if amplitude == 0.0 {
-        amplitude = sign * (high - low);
-    }
-    output[0] = amplitude;
-    output[1] = offset;
-    output[2] = radius;
-    output[3] = center_x;
-    output[4] = center_y;
-    Ok(())
-}
-
-#[inline]
-fn resolved_width(width: f64, step: f64) -> f64 { pmax(width, 0.5 * step) }
-
-fn prepare_radial(coords: &Axes, observations: &[f64], valid: &[bool], seeds: &mut Seeds, lower: &mut [f64], upper: &mut [f64]) -> Zr<i64> {
-    let (compact, values) = compact_observations(coords, observations, valid);
-    if values.is_empty() || (0 < seeds.rows && seeds.rows < 2) {
-        return Ok(0);
-    }
-    let mut rows = [[0.0_f64; 5]; 2];
-    let centre = offset_and_floor(&values);
-    radial_seed(&compact, &values, centre, 1.0, &mut rows[0])?;
-    radial_seed(&compact, &values, centre, -1.0, &mut rows[1])?;
-    let step = pmin(unique_step(&compact[0]), unique_step(&compact[1]));
-    rows[0][2] = resolved_width(rows[0][2], step);
-    rows[1][2] = resolved_width(rows[1][2], step);
-    let (xlow, xhigh) = minimum_maximum(&compact[0]);
-    let (ylow, yhigh) = minimum_maximum(&compact[1]);
-    let (low, high) = minimum_maximum(&values);
-    let value_range = high - low;
-    let radius_low = pmax(pmin(rows[0][2], rows[1][2]) / 10.0, EPSILON);
-    let radius_high = pmax(rows[0][2], rows[1][2]) * 10.0;
-    lower[0] = pmax(lower[0], -4.0 * value_range);
-    upper[0] = pmin(upper[0], 4.0 * value_range);
-    lower[1] = pmax(lower[1], low - value_range);
-    upper[1] = pmin(upper[1], high + value_range);
-    lower[2] = pmax(lower[2], radius_low);
-    upper[2] = pmin(upper[2], radius_high);
-    lower[3] = pmax(lower[3], xlow);
-    upper[3] = pmin(upper[3], xhigh);
-    lower[4] = pmax(lower[4], ylow);
-    upper[4] = pmin(upper[4], yhigh);
-    if seeds.rows == 0 {
-        return Ok(0);
-    }
-    for (row, values) in rows.iter().enumerate() {
-        for (column, &value) in values.iter().enumerate() {
-            seeds.set(row, column, value);
-        }
-    }
-    Ok(2)
-}
-
-fn anisotropic_seed(compact: &[Scratch<f64>], values: &[f64], (offset, mut floor): (f64, f64), sign: f64, output: &mut [f64]) -> Zr<()> {
+/// One spot's moments with the light of `sign` (a bright spot or a dark one):
+/// `[amplitude, offset, radius_x, radius_y, center_x, center_y]`.
+fn spot_seed(compact: &[Scratch<f64>], values: &[f64], (offset, mut floor): (f64, f64), sign: f64, output: &mut [f64; 6]) -> Zr<()> {
     let (x, y) = (&compact[0], &compact[1]);
     let mut total = 0.0;
     let mut x_moment = 0.0;
@@ -1032,24 +940,25 @@ fn anisotropic_seed(compact: &[Scratch<f64>], values: &[f64], (offset, mut floor
     if amplitude == 0.0 {
         amplitude = sign * (high - low);
     }
-    output[0] = amplitude;
-    output[1] = offset;
-    output[2] = radius_x;
-    output[3] = radius_y;
-    output[4] = center_x;
-    output[5] = center_y;
+    *output = [amplitude, offset, radius_x, radius_y, center_x, center_y];
     Ok(())
 }
 
-fn prepare_anisotropic(coords: &Axes, observations: &[f64], valid: &[bool], seeds: &mut Seeds, lower: &mut [f64], upper: &mut [f64]) -> Zr<i64> {
+#[inline]
+fn resolved_width(width: f64, step: f64) -> f64 { pmax(width, 0.5 * step) }
+
+/// The cold seeds of one Gaussian spot on an image's points, from their moments: a bright spot and a
+/// dark one, each `[amplitude, offset, radius_x, radius_y, center_x, center_y]`, and the range each of
+/// those the moments allow (`(lower, upper)`); `None` without a valid point.
+pub fn spot_moments(coords: &Axes, observations: &[f64], valid: &[bool]) -> Zr<Option<([[f64; 6]; 2], [(f64, f64); 6])>> {
     let (compact, values) = compact_observations(coords, observations, valid);
-    if values.is_empty() || (0 < seeds.rows && seeds.rows < 2) {
-        return Ok(0);
+    if values.is_empty() {
+        return Ok(None);
     }
     let mut rows = [[0.0_f64; 6]; 2];
     let centre = offset_and_floor(&values);
-    anisotropic_seed(&compact, &values, centre, 1.0, &mut rows[0])?;
-    anisotropic_seed(&compact, &values, centre, -1.0, &mut rows[1])?;
+    spot_seed(&compact, &values, centre, 1.0, &mut rows[0])?;
+    spot_seed(&compact, &values, centre, -1.0, &mut rows[1])?;
     let (step_x, step_y) = (unique_step(&compact[0]), unique_step(&compact[1]));
     for row in rows.iter_mut() {
         row[2] = resolved_width(row[2], step_x);
@@ -1059,31 +968,9 @@ fn prepare_anisotropic(coords: &Axes, observations: &[f64], valid: &[bool], seed
     let (ylow, yhigh) = minimum_maximum(&compact[1]);
     let (low, high) = minimum_maximum(&values);
     let value_range = high - low;
-    let radius_x_low = pmin(rows[0][2], rows[1][2]);
-    let radius_x_high = pmax(rows[0][2], rows[1][2]);
-    let radius_y_low = pmin(rows[0][3], rows[1][3]);
-    let radius_y_high = pmax(rows[0][3], rows[1][3]);
-    lower[0] = pmax(lower[0], -4.0 * value_range);
-    upper[0] = pmin(upper[0], 4.0 * value_range);
-    lower[1] = pmax(lower[1], low - value_range);
-    upper[1] = pmin(upper[1], high + value_range);
-    lower[2] = pmax(lower[2], pmax(radius_x_low / 10.0, EPSILON));
-    upper[2] = pmin(upper[2], radius_x_high * 10.0);
-    lower[3] = pmax(lower[3], pmax(radius_y_low / 10.0, EPSILON));
-    upper[3] = pmin(upper[3], radius_y_high * 10.0);
-    lower[4] = pmax(lower[4], xlow);
-    upper[4] = pmin(upper[4], xhigh);
-    lower[5] = pmax(lower[5], ylow);
-    upper[5] = pmin(upper[5], yhigh);
-    if seeds.rows == 0 {
-        return Ok(0);
-    }
-    for (row, values) in rows.iter().enumerate() {
-        for (column, &value) in values.iter().enumerate() {
-            seeds.set(row, column, value);
-        }
-    }
-    Ok(2)
+    let radius = |column: usize| (pmax(pmin(rows[0][column], rows[1][column]) / 10.0, EPSILON), pmax(rows[0][column], rows[1][column]) * 10.0);
+    let ranges = [(-4.0 * value_range, 4.0 * value_range), (low - value_range, high + value_range), radius(2), radius(3), (xlow, xhigh), (ylow, yhigh)];
+    Ok(Some((rows, ranges)))
 }
 
 fn prepare_release_recapture(coords: &Axes, observations: &[f64], valid: &[bool], seeds: &mut Seeds) -> Zr<i64> {

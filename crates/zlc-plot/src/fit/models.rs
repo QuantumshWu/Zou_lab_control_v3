@@ -45,8 +45,6 @@ pub enum Kernel {
     Exponential,
     Saturation,
     ReleaseRecapture,
-    Radial,
-    Anisotropic,
 }
 
 impl Kernel {
@@ -54,16 +52,9 @@ impl Kernel {
         match self {
             Kernel::Histogram | Kernel::Poisson | Kernel::Exponential | Kernel::Saturation => 3,
             Kernel::Lorentzian | Kernel::Gaussian | Kernel::ReleaseRecapture => 4,
-            Kernel::Damped | Kernel::Radial => 5,
-            Kernel::Bimodal | Kernel::PoissonBimodal | Kernel::Anisotropic => 6,
+            Kernel::Damped => 5,
+            Kernel::Bimodal | Kernel::PoissonBimodal => 6,
             Kernel::LorentzianDoublet => 7,
-        }
-    }
-
-    pub fn arity(self) -> usize {
-        match self {
-            Kernel::Radial | Kernel::Anisotropic => 2,
-            _ => 1,
         }
     }
 
@@ -71,7 +62,7 @@ impl Kernel {
     pub fn max_candidates(self) -> usize {
         match self {
             Kernel::Gaussian | Kernel::Histogram | Kernel::Bimodal | Kernel::Poisson | Kernel::PoissonBimodal => 1,
-            Kernel::Lorentzian | Kernel::Exponential | Kernel::Radial | Kernel::Anisotropic => 2,
+            Kernel::Lorentzian | Kernel::Exponential => 2,
             Kernel::Damped | Kernel::Saturation => 3,
             Kernel::ReleaseRecapture => 4,
             Kernel::LorentzianDoublet => 8,
@@ -553,41 +544,6 @@ impl Kernel {
                 row[3] = amplitude * derivative_frequency;
                 Ok(amplitude * survival + offset)
             }
-            Kernel::Radial => {
-                let (amplitude, offset, radius, center_x, center_y) = (p[0], p[1], p[2], p[3], p[4]);
-                let delta_x = coords.at(0, point) - center_x;
-                let delta_y = coords.at(1, point) - center_y;
-                let squared = delta_x * delta_x + delta_y * delta_y;
-                let radius2 = radius * radius;
-                let shape = div(-squared, radius2)?.exp();
-                if want {
-                    row[0] = shape;
-                    row[1] = 1.0;
-                    row[2] = div(amplitude * shape * 2.0 * squared, radius2 * radius)?;
-                    row[3] = div(amplitude * shape * 2.0 * delta_x, radius2)?;
-                    row[4] = div(amplitude * shape * 2.0 * delta_y, radius2)?;
-                }
-                Ok(offset + amplitude * shape)
-            }
-            Kernel::Anisotropic => {
-                let (amplitude, offset, radius_x, radius_y, center_x, center_y) = (p[0], p[1], p[2], p[3], p[4], p[5]);
-                let delta_x = coords.at(0, point) - center_x;
-                let delta_y = coords.at(1, point) - center_y;
-                let delta_x2 = delta_x * delta_x;
-                let delta_y2 = delta_y * delta_y;
-                let radius_x2 = radius_x * radius_x;
-                let radius_y2 = radius_y * radius_y;
-                let shape = (-(div(delta_x2, radius_x2)? + div(delta_y2, radius_y2)?)).exp();
-                if want {
-                    row[0] = shape;
-                    row[1] = 1.0;
-                    row[2] = div(amplitude * shape * 2.0 * delta_x2, radius_x2 * radius_x)?;
-                    row[3] = div(amplitude * shape * 2.0 * delta_y2, radius_y2 * radius_y)?;
-                    row[4] = div(amplitude * shape * 2.0 * delta_x, radius_x2)?;
-                    row[5] = div(amplitude * shape * 2.0 * delta_y, radius_y2)?;
-                }
-                Ok(offset + amplitude * shape)
-            }
         }
     }
 
@@ -955,8 +911,6 @@ impl Kernel {
             Kernel::Exponential => run!(Kernel::Exponential, 3),
             Kernel::Saturation => run!(Kernel::Saturation, 3),
             Kernel::ReleaseRecapture => run!(Kernel::ReleaseRecapture, 4),
-            Kernel::Radial => run!(Kernel::Radial, 5),
-            Kernel::Anisotropic => run!(Kernel::Anisotropic, 6),
         }
     }
 }

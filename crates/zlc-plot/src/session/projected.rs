@@ -20,7 +20,7 @@ use crate::configuration::value::{Value, ValueMap};
 use crate::fit::engine::evaluate_model;
 use crate::fit::classifier::evaluate_component;
 use crate::fit::param_units::{FitParameterUnits, FitQuantityUnits};
-use crate::fit::radial::{RegularImageFitInput, Samples};
+use crate::fit::spots::{RegularImageFitInput, Samples};
 use crate::fit::{FitModelSpec, FitParameterDisplay, FitResult, FitTarget, UnitRelation};
 use crate::interaction::controller::SelectorSnapshot;
 use crate::kinds::{AxisDomain, AxisRef, PlotKind};
@@ -689,8 +689,7 @@ impl FitProjection {
             model_id: model.model_id.clone(),
             targets: model.targets.iter().map(|target| target.value().to_owned()).collect(),
             arity: model.independent_arity,
-            regular_image: model.capabilities.contains(crate::fit::spec::REGULAR_IMAGE_RADIAL)
-                || model.capabilities.contains(crate::fit::spec::REGULAR_IMAGE_SEPARABLE),
+            regular_image: model.spot_layout().is_some(),
             relations: model.coordinate_relations.iter().map(|relation| relation.value().to_owned()).collect(),
             selector_kind: kind.map(fit_selector_kind),
         };

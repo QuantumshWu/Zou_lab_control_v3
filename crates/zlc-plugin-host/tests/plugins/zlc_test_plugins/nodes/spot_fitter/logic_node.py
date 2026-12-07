@@ -1,14 +1,16 @@
 """A node for the application's tests: fits Gaussian spots on synthetic patches inside its run,
-by ``zlc_plugin.fit.fit_gaussian_spots`` (``run.fit`` with ``images``).
+by ``zlc_plugin.fit.fit_gaussian_spots`` (``run.fit`` with ``images``) and as groups by
+``zlc_plugin.fit.fit_spot_groups`` (``run.fit`` with ``centers``).
 
 ``cells`` 9 x 9 patches of one spot each, the third cut by a frame's edge after six columns
-(NaN beyond); answers the patches, their origins and what the fit gave. ``answer`` false
+(NaN beyond); answers the patches, their origins and what the fit gave, and the same patches fitted
+as groups started on each spot's whole pixel with a padding row, centres within a pixel. ``answer`` false
 answers nothing of them (a batch too large to send back, there to be stopped)."""
 
 import numpy as np
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_plugin import NodeKind, NodeType
-from zlc_plugin.fit import fit_gaussian_spots
+from zlc_plugin.fit import fit_gaussian_spots, fit_spot_groups
 
 SCHEMA = AuthoringSchema((AuthoringField("cells", "int", "Patches", 4, minimum=1),
                           AuthoringField("answer", "bool", "Answer the fits", True)))
@@ -45,8 +47,12 @@ class SpotFitter:
         spots = fit_gaussian_spots(images, origin)
         if not self.answer:
             return {"fitted": int(spots.fitted.sum())}
+        starts = np.full((self.cells, 2, 2), np.nan)
+        starts[:, 0] = np.rint(origin + 4.0)
+        groups = fit_spot_groups(images, origin, starts, sigma=1.2, center_reach=1.0)
         return {"patches": [listed(patch) for patch in images], "origin": origin.tolist(), "centers": listed(spots.centers_xy),
-                "sigmas": listed(spots.sigmas_xy), "fitted": spots.fitted.tolist()}
+                "sigmas": listed(spots.sigmas_xy), "fitted": spots.fitted.tolist(), "starts": [listed(cell) for cell in starts],
+                "group_centers": listed(groups.centers_xy[:, 0]), "group_sigmas": listed(groups.sigmas_xy), "group_fitted": groups.fitted.tolist()}
 
 
 LOGIC_NODE = NodeType("spot_fitter", NodeKind.MEASUREMENT, SCHEMA, description="Fits Gaussian spots inside its run.",

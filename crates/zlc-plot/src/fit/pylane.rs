@@ -8,11 +8,11 @@
 //! only the index of the largest bin is used, which agrees except where two
 //! bins' magnitudes tie to rounding.
 
-use super::models::{Axes, Kernel, MAD_TO_SIGMA};
-use super::num::{nextafter, numpy_median, numpy_sum, pmax, pmin, str_list_repr, EPSILON, PI, TINY};
+use super::models::{Axes, Kernel};
+use super::num::{nextafter, numpy_median, numpy_sum, pmax, str_list_repr, EPSILON, PI, TINY};
 use super::prepare::Seeds;
 use super::result::{Bounds, FitError, ParamValues};
-use super::shared::{histogram_step, min_max, span, unique_sorted};
+use super::shared::{histogram_step, min_max, span};
 use super::spec::{Evaluator, FitModelSpec};
 
 fn argmax(values: &[f64]) -> usize {
@@ -315,18 +315,6 @@ fn init_exponential(x: &[f64], y: &[f64]) -> Vec<f64> {
     vec![amplitude, offset, decay_time]
 }
 
-fn signal_weights(values: &[f64], offset: f64, sign: f64) -> Vec<f64> {
-    let deviation: Vec<f64> = values.iter().map(|v| sign * (v - offset)).collect();
-    let absolute: Vec<f64> = values.iter().map(|v| (v - offset).abs()).collect();
-    let scale = numpy_median(&absolute) * MAD_TO_SIGMA;
-    let floor = scale * (2.0 * (values.len().max(2) as f64).ln()).sqrt();
-    let weights: Vec<f64> = deviation.iter().map(|d| pmax_np(d - floor, 0.0)).collect();
-    if numpy_sum(&weights) > 0.0 {
-        return weights;
-    }
-    deviation.iter().map(|&d| pmax_np(d, 0.0)).collect()
-}
-
 fn pmax_np(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -337,66 +325,7 @@ fn pmax_np(a: f64, b: f64) -> f64 {
     }
 }
 
-fn sample_step(values: &[f64]) -> f64 {
-    let ordered = unique_sorted(values);
-    if ordered.len() < 2 {
-        return EPSILON;
-    }
-    numpy_median(&ordered.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f64>>())
-}
-
 fn weighted_sum(a: &[f64], w: &[f64]) -> f64 { numpy_sum(&a.iter().zip(w).map(|(x, w)| x * w).collect::<Vec<f64>>()) }
-
-fn radial_seed(x: &[f64], y: &[f64], values: &[f64], sign: f64) -> Vec<f64> {
-    let offset = numpy_median(values);
-    let weights = signal_weights(values, offset, sign);
-    let total = numpy_sum(&weights);
-    let (cx, cy, radius);
-    if total <= 0.0 {
-        cx = numpy_sum(x) / x.len() as f64;
-        cy = numpy_sum(y) / y.len() as f64;
-        radius = pmax(span(x), span(y)) / 4.0;
-    } else {
-        cx = weighted_sum(x, &weights) / total;
-        cy = weighted_sum(y, &weights) / total;
-        let terms: Vec<f64> = (0..x.len()).map(|i| weights[i] * ((x[i] - cx) * (x[i] - cx) + (y[i] - cy) * (y[i] - cy))).collect();
-        radius = pmax((numpy_sum(&terms) / total).sqrt(), 0.5 * pmin(sample_step(x), sample_step(y)));
-    }
-    let (low, high) = min_max(values);
-    let mut amplitude = if sign > 0.0 { high - offset } else { low - offset };
-    if amplitude == 0.0 {
-        amplitude = sign * value_range(values);
-    }
-    vec![amplitude, offset, radius, cx, cy]
-}
-
-fn anisotropic_seed(x: &[f64], y: &[f64], values: &[f64], sign: f64) -> Vec<f64> {
-    let offset = numpy_median(values);
-    let weights = signal_weights(values, offset, sign);
-    let total = numpy_sum(&weights);
-    let (cx, cy, mut rx, mut ry);
-    if total <= 0.0 {
-        cx = numpy_sum(x) / x.len() as f64;
-        cy = numpy_sum(y) / y.len() as f64;
-        rx = span(x) / 4.0;
-        ry = span(y) / 4.0;
-    } else {
-        cx = weighted_sum(x, &weights) / total;
-        cy = weighted_sum(y, &weights) / total;
-        let tx: Vec<f64> = (0..x.len()).map(|i| weights[i] * ((x[i] - cx) * (x[i] - cx))).collect();
-        let ty: Vec<f64> = (0..y.len()).map(|i| weights[i] * ((y[i] - cy) * (y[i] - cy))).collect();
-        rx = (numpy_sum(&tx) / total).sqrt();
-        ry = (numpy_sum(&ty) / total).sqrt();
-    }
-    rx = pmax(rx, 0.5 * sample_step(x));
-    ry = pmax(ry, 0.5 * sample_step(y));
-    let (low, high) = min_max(values);
-    let mut amplitude = if sign > 0.0 { high - offset } else { low - offset };
-    if amplitude == 0.0 {
-        amplitude = sign * value_range(values);
-    }
-    vec![amplitude, offset, rx, ry, cx, cy]
-}
 
 /// The compiled preparation's seeds (`_saturation_candidates`,
 /// `_release_recapture_candidates`) and bounds (`_compiled_bounds`).
@@ -517,14 +446,6 @@ pub fn builtin_candidates(model: &FitModelSpec, coords: &[Vec<f64>], values: &[f
             }
             seeds
         }
-        Kernel::Radial => {
-            let plus = radial_seed(x, &coords[1], values, 1.0);
-            if first_only { vec![plus] } else { vec![plus, radial_seed(x, &coords[1], values, -1.0)] }
-        }
-        Kernel::Anisotropic => {
-            let plus = anisotropic_seed(x, &coords[1], values, 1.0);
-            if first_only { vec![plus] } else { vec![plus, anisotropic_seed(x, &coords[1], values, -1.0)] }
-        }
     };
     Ok(if first_only { candidates.into_iter().take(1).collect() } else { candidates })
 }
@@ -534,9 +455,10 @@ pub fn has_candidates(model: &FitModelSpec) -> bool {
     match &model.evaluator {
         Evaluator::Builtin(kernel) => matches!(
             kernel,
-            Kernel::Lorentzian | Kernel::LorentzianDoublet | Kernel::Damped | Kernel::Exponential | Kernel::Saturation | Kernel::ReleaseRecapture | Kernel::Radial | Kernel::Anisotropic
+            Kernel::Lorentzian | Kernel::LorentzianDoublet | Kernel::Damped | Kernel::Exponential | Kernel::Saturation | Kernel::ReleaseRecapture
         ),
         Evaluator::Custom(custom) => custom.candidates(&[], &[]).is_some(),
+        Evaluator::Spots(_) => false,
     }
 }
 
@@ -563,6 +485,7 @@ pub fn compiled_bounds(model: &FitModelSpec, coords: &[Vec<f64>], values: &[f64]
 fn model_initializer(model: &FitModelSpec, coords: &[Vec<f64>], values: &[f64]) -> Result<Vec<f64>, FitError> {
     match &model.evaluator {
         Evaluator::Builtin(_) => builtin_initializer(model, coords, values),
+        Evaluator::Spots(_) => Err(FitError::type_error(format!("{} fits regular images only", model.model_id))),
         Evaluator::Custom(custom) => {
             let first = model.anchored_axis(&coords[0]);
             let mut axes: Vec<&[f64]> = vec![&first];
@@ -623,14 +546,14 @@ pub fn initial_candidates(model: &FitModelSpec, coords: &[Vec<f64>], values: &[f
         _ => None,
     };
     let candidates_available = match &model.evaluator {
-        Evaluator::Builtin(_) => has_candidates(model),
+        Evaluator::Builtin(_) | Evaluator::Spots(_) => has_candidates(model),
         Evaluator::Custom(custom) => custom.candidates(&[], &[]).is_some() || true,
     };
     if !candidates_available || (initial.is_some() && guess.is_none()) {
         return Ok(vec![initial_values(model, coords, values, initial)?]);
     }
     let candidates = match &model.evaluator {
-        Evaluator::Builtin(_) => builtin_candidates(model, coords, values, false)?,
+        Evaluator::Builtin(_) | Evaluator::Spots(_) => builtin_candidates(model, coords, values, false)?,
         Evaluator::Custom(custom) => {
             let first = model.anchored_axis(&coords[0]);
             let mut axes: Vec<&[f64]> = vec![&first];

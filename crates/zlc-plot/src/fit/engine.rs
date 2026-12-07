@@ -14,14 +14,17 @@ use super::models::{loss_code, support_edges, Axes, Kernel, Likelihood, Objectiv
 use super::num::{numpy_sum, pmax, Zr};
 use super::prepare::Seeds;
 use super::profile::{interval_covariance, Profile};
-use super::radial::{self, RegularImageFitInput};
+use super::spots::{self, RegularImageFitInput};
 use super::result::{Bounds, ErrorBasis, FitError, FitOptions, FitResult, ObservationArrays, ParamValues, SolveDiagnostics};
 use super::shared::{
     authored_seed, binned_curve_statistics, check_proportions, deviance_residuals, finite_points, fixed_parameter_partition, histogram_bounds, kept, observation_count,
     observation_likelihood, sigma_weights, solver_bounds, too_few_points,
 };
-use super::spec::{default_fit_registry, FitModelRegistry, FitModelSpec, Pin, DOMAIN_ANCHORED, REGULAR_IMAGE_RADIAL, REGULAR_IMAGE_SEPARABLE};
+use super::spec::{default_fit_registry, FitModelRegistry, FitModelSpec, Pin, DOMAIN_ANCHORED};
 use super::trf::{self, CellObjective, FinalizeError, STATUS_INVALID, STATUS_MAX_NFEV, STATUS_NO_CANDIDATE};
+
+/// What a model that is not a Gaussian image model answers a regular image.
+const NOT_AN_IMAGE_MODEL: &str = "this model does not fit a regular image";
 
 /// The input of one cell.
 #[derive(Debug, Clone)]
@@ -216,11 +219,14 @@ impl FitEngine {
             if cell.selected_indices.is_some() {
                 return Err(FitError::type_error("regular-image selected_indices belong inside RegularImageFitInput"));
             }
-            if !(model.capabilities.contains(REGULAR_IMAGE_RADIAL) || model.capabilities.contains(REGULAR_IMAGE_SEPARABLE)) {
-                return Err(FitError::value("this model does not declare a regular-image capability"));
+            if model.spot_layout().is_none() {
+                return Err(FitError::value(NOT_AN_IMAGE_MODEL));
             }
-            let outcome = radial::fit_regular_separable_images(model, &[image.clone()], &[cell.data_revision], request, &[cell.warm_start.clone()], &options)?;
+            let outcome = spots::fit_regular_images(model, &[image.clone()], &[cell.data_revision], request, &[cell.warm_start.clone()], &options)?;
             return outcome.into_iter().next().unwrap_or_else(|| Err("regular-image fit failed".into())).map_err(FitError::Value);
+        }
+        if model.spot_layout().is_some() {
+            return Err(FitError::type_error(format!("{} fits regular images only", model.model_id)));
         }
         if let CellData::Points { observations: None, .. } = &cell.data {
             return Err(FitError::type_error("observations are required for coordinate-array fitting"));
@@ -242,6 +248,18 @@ impl FitEngine {
             return Err(FitError::value("fit batch cannot be empty"));
         }
         let options = request.options();
+        if model.spot_layout().is_some() && cells.iter().all(|c| matches!(c.data, CellData::Image(_))) {
+            if cells.iter().any(|c| c.sigma.is_some()) {
+                return Err(FitError::type_error("regular-image fitting has no per-point sigma channel"));
+            }
+            if cells.iter().any(|c| c.selected_indices.is_some()) {
+                return Err(FitError::type_error("regular-image selected_indices belong inside RegularImageFitInput"));
+            }
+            let images: Vec<Arc<RegularImageFitInput>> = cells.iter().map(|c| if let CellData::Image(i) = &c.data { i.clone() } else { unreachable!() }).collect();
+            let revisions: Vec<i64> = cells.iter().map(|c| c.data_revision).collect();
+            let warm: Vec<Option<Vec<f64>>> = cells.iter().map(|c| c.warm_start.clone()).collect();
+            return spots::fit_regular_images(model, &images, &revisions, request, &warm, &options);
+        }
         let kernel = self.compiled_kernel(model);
         let Some(kernel) = kernel else {
             let mut outcomes = Vec::with_capacity(cells.len());
@@ -254,37 +272,18 @@ impl FitEngine {
             }
             return Ok(outcomes);
         };
-        let image_capable = model.capabilities.contains(REGULAR_IMAGE_RADIAL) || model.capabilities.contains(REGULAR_IMAGE_SEPARABLE);
-        if image_capable && cells.iter().all(|c| matches!(c.data, CellData::Image(_))) {
-            if cells.iter().any(|c| c.sigma.is_some()) {
-                return Err(FitError::type_error("regular-image fitting has no per-point sigma channel"));
-            }
-            if cells.iter().any(|c| c.selected_indices.is_some()) {
-                return Err(FitError::type_error("regular-image selected_indices belong inside RegularImageFitInput"));
-            }
-            let images: Vec<Arc<RegularImageFitInput>> = cells.iter().map(|c| if let CellData::Image(i) = &c.data { i.clone() } else { unreachable!() }).collect();
-            let revisions: Vec<i64> = cells.iter().map(|c| c.data_revision).collect();
-            let warm: Vec<Option<Vec<f64>>> = cells.iter().map(|c| c.warm_start.clone()).collect();
-            return radial::fit_regular_separable_images(model, &images, &revisions, request, &warm, &options);
-        }
         let mut outcomes: Vec<Option<CellOutcome>> = vec![None; cells.len()];
         let mut compiled_cells = Vec::new();
         for (index, cell) in cells.iter().enumerate() {
             match &cell.data {
                 CellData::Points { .. } => compiled_cells.push(index),
-                CellData::Image(image) => {
+                CellData::Image(_) => {
                     let outcome = if cell.sigma.is_some() {
                         Err("regular-image fitting has no per-point sigma channel".to_string())
                     } else if cell.selected_indices.is_some() {
                         Err("regular-image selected_indices belong inside RegularImageFitInput".to_string())
-                    } else if !image_capable {
-                        Err("this model does not declare a regular-image capability".to_string())
                     } else {
-                        match radial::fit_regular_separable_images(model, &[image.clone()], &[cell.data_revision], request, &[cell.warm_start.clone()], &options) {
-                            Ok(mut v) => v.remove(0),
-                            Err(FitError::Cancelled) => return Err(FitError::Cancelled),
-                            Err(error) => Err(error.failure_text()),
-                        }
+                        Err(NOT_AN_IMAGE_MODEL.to_string())
                     };
                     outcomes[index] = Some(outcome);
                 }
@@ -769,6 +768,7 @@ pub fn evaluate_model(model: &FitModelSpec, coords: &[Vec<f64>], params: &[f64])
             let axes = if coords.len() == 1 { Axes::one(&first) } else { Axes::two(&first, &coords[1]) };
             Ok(kernel.value_jacobian(&axes, params, false)?.0)
         }
+        super::spec::Evaluator::Spots(_) => Err(FitError::type_error(format!("{} is evaluated on regular images only", model.model_id))),
         super::spec::Evaluator::Custom(custom) => {
             let first = model.anchored_axis(&coords[0]);
             let mut axes: Vec<&[f64]> = vec![&first];

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::blas;
-use super::radial::STRIPE_ROWS;
+use super::spots::STRIPE_ROWS;
 
 /// An image's samples, row-major, in their own storage type.
 #[derive(Debug, Clone)]
@@ -406,39 +406,50 @@ fn products_of<T: Sample>(s: &[T], reference: f64, width: usize, height: usize, 
     out
 }
 
-/// `_compiled_regular_residual_rss` on the centred plane: per stripe the
-/// residuals `amplitude y x + offset - observed` fed straight into `ddot`'s
-/// sixteen FMA lanes (and its plain tail), the stripes (in parallel) added
-/// in order.
-pub fn residual_rss(samples: &Samples, reference: f64, amplitude: f64, offset: f64, x_basis: &[f64], y_basis: &[f64]) -> f64 {
-    with_samples!(samples, |s| residual_rss_of(s, reference, amplitude, offset, x_basis, y_basis))
+/// The residual sum of squares on the centred plane of the spots `(amplitude, x, y)` over
+/// `offset`: per stripe the residuals `sum_k amplitude_k y_k x_k + offset - observed` fed straight
+/// into `ddot`'s sixteen FMA lanes (and its plain tail), the stripes (in parallel) added in order.
+pub fn residual_rss(samples: &Samples, reference: f64, offset: f64, spots: &[(f64, &[f64], &[f64])]) -> f64 {
+    with_samples!(samples, |s| residual_rss_of(s, reference, offset, spots))
 }
 
-fast!(stripe_rss<T>(s: &[T], reference: f64, amplitude: f64, offset: f64, x_basis: &[f64], y_basis: &[f64], start: usize) -> f64 {
-    let width = x_basis.len();
-    let stop = y_basis.len().min(start + STRIPE_ROWS);
+fast!(stripe_rss<T>(s: &[T], reference: f64, offset: f64, spots: &[(f64, &[f64], &[f64])], start: usize) -> f64 {
+    let width = spots[0].1.len();
+    let stop = spots[0].2.len().min(start + STRIPE_ROWS);
     let length = (stop - start) * width;
     let blocked = length & !15;
     // Residuals `e..` of the stripe, row piece by row piece (a function,
     // not a closure, so it compiles with the caller's features).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn fill<T: Sample>(s: &[T], reference: f64, amplitude: f64, offset: f64, x_basis: &[f64], y_basis: &[f64], start: usize, from: usize, out: &mut [f64]) {
-        let width = x_basis.len();
+    fn fill<T: Sample>(s: &[T], reference: f64, offset: f64, spots: &[(f64, &[f64], &[f64])], start: usize, from: usize, out: &mut [f64]) {
+        let width = spots[0].1.len();
         let (mut e, mut filled) = (from, 0);
         while filled < out.len() {
             let (row, column) = (start + e / width, e % width);
             let take = (width - column).min(out.len() - filled);
-            let scaled = amplitude * y_basis[row];
+            let piece = &mut out[filled..filled + take];
+            // The model spot by spot, each a scaled row of its `x` (straight vector passes).
+            let (amplitude, x, y) = spots[0];
+            let scaled = amplitude * y[row];
+            for (value, &x) in piece.iter_mut().zip(&x[column..column + take]) {
+                *value = scaled * x;
+            }
+            for &(amplitude, x, y) in &spots[1..] {
+                let scaled = amplitude * y[row];
+                for (value, &x) in piece.iter_mut().zip(&x[column..column + take]) {
+                    *value += scaled * x;
+                }
+            }
             let observed = &s[row * width + column..row * width + column + take];
-            for ((value, &x), &v) in out[filled..filled + take].iter_mut().zip(&x_basis[column..column + take]).zip(observed) {
-                *value = scaled * x + offset - (v.value() - reference);
+            for (value, &v) in piece.iter_mut().zip(observed) {
+                *value = *value + offset - (v.value() - reference);
             }
             e += take;
             filled += take;
         }
     }
-    let fill = |from: usize, out: &mut [f64]| fill(s, reference, amplitude, offset, x_basis, y_basis, start, from, out);
+    let fill = |from: usize, out: &mut [f64]| fill(s, reference, offset, spots, start, from, out);
     const PIECE: usize = 2048;
     let mut buffer = [0.0_f64; PIECE];
     let mut lanes = [0.0_f64; 16];
@@ -457,9 +468,9 @@ fast!(stripe_rss<T>(s: &[T], reference: f64, amplitude: f64, offset: f64, x_basi
     dot
 });
 
-fn residual_rss_of<T: Sample>(s: &[T], reference: f64, amplitude: f64, offset: f64, x_basis: &[f64], y_basis: &[f64]) -> f64 {
-    let starts: Vec<usize> = (0..y_basis.len()).step_by(STRIPE_ROWS).collect();
-    let stripe = |start: usize| stripe_rss::call(s, reference, amplitude, offset, x_basis, y_basis, start);
+fn residual_rss_of<T: Sample>(s: &[T], reference: f64, offset: f64, spots: &[(f64, &[f64], &[f64])]) -> f64 {
+    let starts: Vec<usize> = (0..spots[0].2.len()).step_by(STRIPE_ROWS).collect();
+    let stripe = |start: usize| stripe_rss::call(s, reference, offset, spots, start);
     let parts: Vec<f64> = if s.len() >= PARALLEL_SAMPLES { starts.par_iter().map(|&start| stripe(start)).collect() } else { starts.iter().map(|&start| stripe(start)).collect() };
     let mut rss = 0.0;
     for part in parts {
