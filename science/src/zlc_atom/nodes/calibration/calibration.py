@@ -1926,6 +1926,7 @@ def _accumulate_run(
     spot_sigma: float,
     detection_sigma: float,
     electrons_per_count: float | None = None,
+    stopped: Callable[[], None] = lambda: None,
 ) -> _RunEvidence:
     """Read the run once, keeping every quantity a later step could want.
 
@@ -1962,10 +1963,14 @@ def _accumulate_run(
     # Frames are filtered many at a time, in blocks sized by memory rather than
     # by frame count: one SciPy call over a block costs a fraction of one call
     # per frame, and filtering makes two more copies of whatever it is given,
-    # which for a run of 2048-square frames must not be the whole run.
+    # which for a run of 2048-square frames must not be the whole run.  A Stop
+    # is read between blocks, and a block's time is set by its bytes, so 16 MB
+    # (about 0.35 s here) answers one within the host's grace; 64 MB took
+    # 1.4 s a block, and the 200-frame search took the same 7 s with either.
     per_frame_bytes = max(1, int(np.prod(stack.shape[1:]))) * 8
-    block = max(1, min(int(stack.shape[0]), int(64_000_000 // per_frame_bytes)))
+    block = max(1, min(int(stack.shape[0]), int(16_000_000 // per_frame_bytes)))
     for start in range(0, int(stack.shape[0]), block):
+        stopped()
         frames = np.asarray(stack[start : start + block], dtype=float)
         total_image += np.sum(frames, axis=0)
         smoothed = ndimage.gaussian_filter(
@@ -2307,6 +2312,19 @@ def _place_candidates(
     return selected, centers_list
 
 
+def _stop_check(should_stop: Callable[[], bool] | None) -> Callable[[], None]:
+    """What an analysis step calls between its parts: raises once the run's Stop is pressed."""
+
+    if should_stop is None:
+        return lambda: None
+
+    def stopped() -> None:
+        if should_stop():
+            raise InterruptedError("the calibration analysis was stopped")
+
+    return stopped
+
+
 def detect_sites(
     frames: object,
     *,
@@ -2314,6 +2332,7 @@ def detect_sites(
     detection_sigma: float = 6.0,
     measurement_radius: int = 0,
     electrons_per_count: float | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> SiteMap:
     """Find the traps in a run of frames, and say where each one is.
 
@@ -2344,7 +2363,11 @@ def detect_sites(
     ``electrons_per_count`` describes these input numbers: 1 for electrons,
     the camera's conversion for raw counts, None for an unknown conversion.
     Unknown units do not license assuming one count is one photon.
+    ``should_stop`` is read between blocks of the run: a Stop raises
+    ``InterruptedError`` there (see :func:`calibrate`).
     """
+
+    stopped = _stop_check(should_stop)
 
     # The frames' own dtype: the run is filtered in blocks, each widened to
     # float as it is read, so the whole run is never held as float64.
@@ -2374,11 +2397,13 @@ def detect_sites(
 
     evidence = _accumulate_run(
         stack, spot_sigma=spot_sigma, detection_sigma=detection_sigma,
-        electrons_per_count=electrons_per_count,
+        electrons_per_count=electrons_per_count, stopped=stopped,
     )
+    stopped()
     admission = _admission_thresholds(
         stack, evidence, detection_sigma=detection_sigma
     )
+    stopped()
     ranked, change_z = _candidate_peaks(
         evidence,
         admission,
@@ -2865,8 +2890,15 @@ def calibrate(
     detection_sigma: float = 6.0,
     electrons_per_count: float | None = None,
     site_map_filter: Callable[[SiteMap, np.ndarray], SiteMap] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> CalibrationResult:
-    """Discover sites and fit all readout models from one complete capture."""
+    """Discover sites and fit all readout models from one complete capture.
+
+    ``should_stop`` is the run's Stop, read between the analysis's steps and
+    between blocks of the site search, the one step that grows with the run:
+    a Stop raises ``InterruptedError`` within one of them, so an operator who
+    stops a long calibration while it analyses is not kept waiting for it.
+    """
 
     if not isinstance(default_model_kind, ReadoutModelKind):
         raise TypeError("default_model_kind must be ReadoutModelKind")
@@ -2883,6 +2915,7 @@ def calibrate(
     if site_map_filter is not None and not callable(site_map_filter):
         raise TypeError("site_map_filter must be callable or None")
 
+    stopped = _stop_check(should_stop)
     references = _coerce_reference_stack(reference_frames, frame_contract)
     shorts = _coerce_short_stack(short_frames, frame_contract)
     if references.shape[0] != shorts.shape[0] or not references.shape[0] or not references.shape[1]:
@@ -2904,7 +2937,9 @@ def calibrate(
         # box, and the PSF box with the background ring round it.  A place that
         # cannot carry all of them is not a site THIS calibration can use.
         measurement_radius=measurement_radius,
+        should_stop=should_stop,
     )
+    stopped()
     if site_map_filter is not None:
         candidate_count = site_map.n_sites
         site_map = site_map_filter(site_map, reference_average)
@@ -2939,6 +2974,7 @@ def calibrate(
         )
         for site in range(len(centers))
     )
+    stopped()
     bright = np.zeros_like(reference_label_signals, dtype=bool)
     fit_ok = np.zeros(len(centers), dtype=bool)
     for site, fit in enumerate(fits):
@@ -2971,6 +3007,7 @@ def calibrate(
         radius=psf_half_width,
         padding=psf_padding,
     )
+    stopped()
     per_site_weights = spots.weights
     psf_boxes = spots.boxes
     psf_fit_centers = spots.fit_centers
@@ -3059,6 +3096,7 @@ def calibrate(
     models: list[ReadoutModel] = []
     model_reports: dict[str, dict[str, Any]] = {}
     for kind, extractor, parameters, diagnostics in feature_specs:
+        stopped()
         short_signals = extractor(shorts)
         model, model_report = _fit_readout_model(
             kind=kind,

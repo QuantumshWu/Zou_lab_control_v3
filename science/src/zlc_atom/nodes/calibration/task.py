@@ -1479,6 +1479,7 @@ class CalibrationTask:
             detection_sigma=self.request.detection_sigma,
             electrons_per_count=electrons_per_count,
             site_map_filter=site_map_filter,
+            should_stop=None if context is None else context.cancel_requested,
         )
 
     def _site_map_filter(
