@@ -183,8 +183,10 @@ class CalibrationTaskTest(Rested):
     def test_every_exposure_is_live_and_the_response_image_grows_during_the_sweep(self):
         self.task.execute(self.context)
         frames = self.context.committed("frames")
-        # One camera frame per commanded frequency, published as the camera measurement publishes its monitor.
-        self.assertEqual(len(frames), len(self.card.frequencies))
+        # The camera's monitor, armed again after each commanded frequency, publishes every frame it takes:
+        # one stream, its revisions running on across the arms.
+        self.assertGreaterEqual(len(frames), len(self.card.frequencies))
+        self.assertEqual([frame.snapshot.ref.revision.value for frame in frames], list(range(1, len(frames) + 1)))
         self.assertEqual(values(frames[0]).shape, (1, 1, *SENSOR))
         responses = self.context.committed("response_image")
         self.assertGreater(len(responses), 2)
@@ -242,11 +244,15 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(self.context.plots["discovery"]["data"]["data"]["values"].shape, (1, 1, *point.frame_shape_yx))
         self.assertEqual(self.card.frequency, 99)
 
-    def test_roi_too_small_for_a_spot_does_not_start_the_card(self):
+    def test_roi_too_small_for_a_spot_is_refused_before_any_frame(self):
         self.task.settings = replace(self.settings, roi_x=40, roi_y=40, roi_width=4, roi_height=4)
         with self.assertRaisesRegex(ValueError, "camera ROI"):
             self.task.execute(self.context)
-        self.assertEqual(self.card.frequencies, [])
+        # Known once the camera is armed at the first frequency; refused before a frame, both devices restored.
+        self.assertEqual(self.card.frequencies, [100])
+        self.assertEqual(self.context.commits, [])
+        self.assertFalse(self.camera.capture_state())
+        self.assertEqual(self.card.frequency, 99)
 
     def test_overlapping_windows_share_exposures_and_flag_close_peaks(self):
         self.camera.facet.resonances = (131, 138)

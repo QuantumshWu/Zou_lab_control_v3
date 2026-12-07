@@ -263,6 +263,7 @@ class Lifecycle(unittest.TestCase):
                 events = []
                 if kind.startswith('camera'):
                     node = object.__new__(CameraMeasurementNode)
+                    node._actual_working_point = None
                     node._request = types.SimpleNamespace(repeat=1 if kind == 'camera' else 0, frames_per_cycle=1)
                     node.camera = types.SimpleNamespace(finish_record_capture=lambda: events.append('close'))
                     if kind == 'camera':
@@ -297,6 +298,7 @@ class Lifecycle(unittest.TestCase):
 
         node = object.__new__(CameraMeasurementNode)
         node._request = types.SimpleNamespace(repeat=0, frames_per_cycle=1, trigger_channel=None)
+        node._actual_working_point = None
         events = []
         node._configure_for_run = lambda: events.append('configure')
         node._buffer_frame_count = lambda point: 28
@@ -315,7 +317,10 @@ class Lifecycle(unittest.TestCase):
         ctx = types.SimpleNamespace(instance_id='cam', generation='test', record_devices=snapshot, commit_live=None,
                                     set_run_record=lambda record: record, report_ready=lambda: events.append('ready'),
                                     cancel_requested=lambda: next(polls))
-        capture = types.SimpleNamespace(_revision=1, poll=lambda: events.append('read'), close=lambda: events.append('disarm'))
+        def read():
+            events.append('read')
+            node._monitor_revision += 1
+        capture = types.SimpleNamespace(poll=read, close=lambda: events.append('disarm'))
         with patch('zlc_atom.nodes.camera.measurement.MonitorCapture', return_value=capture):
             self.assertEqual(node.execute(ctx), {'cycles': 1})
         self.assertEqual(events, ['configure', 'snapshot', 'armed', 'free-running', 'ready', 'read', 'disarm'])

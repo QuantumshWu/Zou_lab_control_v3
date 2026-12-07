@@ -10,8 +10,8 @@ import time
 import numpy as np
 
 from zlc_atom.devices.camera import CameraAcquisitionMode
-from zlc_atom.nodes._framework.pulse import CANCELLED, check_cancelled
-from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT, CameraMeasurementNode, CameraMeasurementRequest
+from zlc_atom.nodes._framework.pulse import check_cancelled
+from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
 from .adaptive import refine_peak
 from .analysis import fit_scan_sites, measured_peak
 from .outputs import DISCOVERY_MAP, coarse_outputs, declare_coarse_curves, modulation_response, response_output, save_results
@@ -91,13 +91,16 @@ class WaveguideFrequencyCalibration:
             self.camera_key, settings.exposure_seconds,
             (settings.roi_x, settings.roi_y, settings.roi_width, settings.roi_height),
             repeat=0, frames_per_cycle=1, photoelectrons=False)
-        return CameraMeasurementNode(camera=self.camera, request=request, producer=context.instance_id)
+        return CameraMeasurementNode(camera=self.camera, request=request, producer=context.instance_id,
+                                     generation=context.generation)
 
-    @staticmethod
-    def _require_free_running(point):
+    def _require_usable(self, point):
+        """What the scan asks of the camera as armed, before any frame is waited for."""
         # The scan fires no trigger: only a camera that exposes on its own can see each frequency.
         if point.acquisition_mode != CameraAcquisitionMode.FREE_RUNNING.value:
             raise ValueError("Select a camera with a free-running monitor mode for the waveguide scan")
+        if min(point.frame_shape_yx) < 2 * self.settings.radius_px + 3:
+            raise ValueError("The camera ROI must include a spot and its background")
 
     def _run_record(self, camera):
         """The camera's own run record, with this scan's settings beside its parameters."""
@@ -113,33 +116,43 @@ class WaveguideFrequencyCalibration:
         settings = self.settings
         check_cancelled(context)
         camera = self._camera(context)
-        point = camera.configure_steps(generation=context.generation)
-        if min(point.frame_shape_yx) < 2 * settings.radius_px + 3:
-            raise ValueError("The camera ROI must include a spot and its background")
+        timeout = float(self.camera.timeout)
         context.record_devices(wait=True)
         session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
-        frames = 0
+        steps = 0
 
         def expose(frequency, *, response=None):
-            """One frame at this frequency, published as the camera's frames (and the response so far)."""
-            nonlocal frames
+            """A frame exposed at this frequency: the camera's monitor armed after the step publishes it."""
+            nonlocal steps
             check_cancelled(context)
             self.addressing.set_scan_frequency(session, int(frequency))
             deadline = time.monotonic() + settings.settle_seconds
             while (remaining := deadline - time.monotonic()) > 0:
                 check_cancelled(context)
                 time.sleep(min(0.05, remaining))
-            cycle = camera.take_step(should_stop=context.cancel_requested, after_arm=self._require_free_running)
-            if cycle is None:
-                raise RuntimeError(CANCELLED)
-            frames += 1
-            if frames == 1:
-                context.set_run_record(self._run_record(camera))
-            frame = np.asarray(cycle[0].image)
-            outputs = {CAMERA_FRAMES_OUTPUT.name: camera.step_output(cycle, frames)}
+            capture = camera.monitor(commit_live=context.commit_live,
+                                     after_arm=lambda: self._require_usable(camera.actual_working_point))
+            try:
+                if not steps:
+                    # Frozen at the first arm; a run states its record and its outputs before the first commit.
+                    context.set_run_record(self._run_record(camera))
+                    declare_coarse_curves(context, camera.actual_working_point)
+                deadline = time.monotonic() + timeout
+                while (record := capture.poll()) is None:
+                    check_cancelled(context)
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"No camera frame within {timeout:g} s at {frequency} Hz")
+            except BaseException as error:
+                try:
+                    capture.close(drain=False)
+                except BaseException as cleanup:
+                    error.add_note(f"camera cleanup also failed: {cleanup}")
+                raise
+            capture.close(drain=False)
+            steps += 1
+            frame = np.asarray(record.image)
             if response is not None:
-                outputs[DISCOVERY_MAP.name] = response(frame)
-            context.commit_live(outputs)
+                context.commit_live({DISCOVERY_MAP.name: response(frame)})
             return frame
 
         try:
@@ -177,9 +190,6 @@ class WaveguideFrequencyCalibration:
             else:
                 np.minimum(minimum, frame, out=minimum)
                 np.maximum(maximum, frame, out=maximum)
-            if not revision:
-                # The curves come after the sweep: a run declares every output before its first commit.
-                declare_coarse_curves(context, camera.actual_working_point)
             revision += 1
             published = response_output(context, camera.actual_working_point, modulation_response(minimum, maximum),
                                         revision)

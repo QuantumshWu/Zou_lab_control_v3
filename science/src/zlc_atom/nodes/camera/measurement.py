@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from time import monotonic, time_ns
 
@@ -601,7 +601,6 @@ class MonitorCapture:
         self.terminal: CameraCaptureTerminalRecord | None = None
         self.latest_record: CameraFrameRecord | None = None
         self._pending_records: list[CameraFrameRecord] = []
-        self._revision = 0
         self._commit_live = commit_live
 
     def poll(self) -> CameraFrameRecord | None:
@@ -627,13 +626,13 @@ class MonitorCapture:
         if record.source_ordinal in self.node._capture_group_ends:
             cycle = tuple(pending)
             pending.clear()
-            self._revision += 1
+            self.node._monitor_revision += 1
             self._commit_live(
                 {
                     CAMERA_FRAMES_OUTPUT.name: _monitor_cycle_output(
                         self.node,
                         cycle,
-                        self._revision,
+                        self.node._monitor_revision,
                     )
                 }
             )
@@ -839,6 +838,7 @@ class CameraMeasurementNode:
         request: CameraMeasurementRequest,
         producer: str = "camera_measurement",
         record_received: Callable[[CameraFrameRecord], None] | None = None,
+        generation: object | None = None,
     ) -> None:
         if not isinstance(camera, CameraAdapter):
             raise TypeError("camera must implement CameraAdapter")
@@ -855,9 +855,11 @@ class CameraMeasurementNode:
         self.instance_id = str(producer).strip()
         if not self.instance_id:
             raise ValueError("producer must be non-empty")
-        self._generation: object | None = None
-        #: The receive buffer of each step of a stepped acquisition (``configure_steps``).
-        self._step_buffer_frames: int | None = None
+        #: The run its publications belong to: a task's own when it acquires through this node, else
+        #: the run ``execute`` is given.
+        self._generation: object | None = generation
+        #: The revision of the last cycle a monitor published: one stream across every arm of the run.
+        self._monitor_revision = 0
         #: The event schema a finite run's canonical schema was built from,
         #: and that canonical schema (``_finite_cycle_output``).
         self._canonical: tuple[DatasetSchema, DatasetSchema] | None = None
@@ -1195,7 +1197,7 @@ class CameraMeasurementNode:
                     error.add_note(f"camera cleanup also failed: {cleanup}")
                 raise
             capture.close()
-            return {"cycles": capture._revision}
+            return {"cycles": self._monitor_revision}
         capture = self.prepare(should_stop=context.cancel_requested, after_arm=context.record_devices)
         try:
             self._run_record = context.set_run_record(self.run_record)
@@ -1258,86 +1260,31 @@ class CameraMeasurementNode:
         capture.close()
         return {"cycles": capture.published, "incomplete_cycles": capture.incomplete, "frames_dropped": capture.dropped}
 
-    def configure_steps(self, *, generation: object) -> CameraWorkingPoint:
-        """Point the camera for a stepped acquisition, unarmed: the readback once pointed.
-
-        A task that changes the apparatus between cycles -- a tone stepped, then
-        an exposure of what it does -- cannot keep one capture armed across its
-        steps: a free-running camera would hand it frames exposed before the
-        step.  It points the camera here once (ROI and exposure, as every
-        measurement points it) and takes each cycle with :meth:`take_step`,
-        which arms as the monitor arms and disarms when the cycle is in.  The
-        run record is frozen at the first step's arm, where the monitor freezes
-        it: what the camera does armed (free-running or not) is known there.
-        """
-
-        if self.request.repeat != 0 or self.aligned:
-            raise ValueError("a stepped acquisition arms as the monitor does (request.repeat 0, no trigger lane)")
-        self._generation = generation
-        point = self._configure_for_run()
-        self._step_buffer_frames = self._buffer_frame_count(point)
-        return point
-
-    def take_step(
-        self,
-        *,
-        should_stop: Callable[[], bool] | None = None,
-        after_arm: Callable[[CameraWorkingPoint], object] | None = None,
-    ) -> tuple[CameraFrameRecord, ...] | None:
-        """One cycle exposed from now on, at the point :meth:`configure_steps` set.
-
-        Armed as the monitor arms, so a free-running camera needs no trigger;
-        read through :meth:`read_records` (the run's unit, its validation, its
-        journal line per frame) and disarmed with the device's evidence, as
-        the monitor is.  ``after_arm`` sees the armed working point before any
-        frame is waited for.  None when ``should_stop`` said stop first.
-        """
-
-        buffer_frames = self._step_buffer_frames
-        if buffer_frames is None:
-            raise RuntimeError("a stepped acquisition is configured (configure_steps) before its first step")
-        size = self.frames_per_cycle
-        timeout = float(self.camera.timeout)
-        # Each arm counts its frames from zero again.
-        self._next_record_ordinal = 0
-        self._capture_group_ends = frozenset()
-        self.camera.arm(None, source_group_sizes=None if size == 1 else (size,),
-                        buffer_frame_count=buffer_frames, timeout=timeout)
-        try:
-            point = self.camera.working_point()
-            if self._actual_working_point is None:
-                self._freeze_working_point(point)
-                self._run_record["acquisition"] = {"buffer_frame_count": buffer_frames}
-            elif point != self._actual_working_point:
-                raise RuntimeError("camera working point changed between the steps of one acquisition")
-            if after_arm is not None:
-                after_arm(point)
-            capture = FiniteCapture(self, repeat=1, frames_per_cycle=size, timeout=timeout, should_stop=should_stop)
-            cycle = capture.next_cycle()
-        except BaseException as error:
-            try:
-                self.camera.finish_record_capture()
-            except BaseException as cleanup:
-                error.add_note(f"camera cleanup also failed: {cleanup}")
-            raise
-        terminal = self.camera.finish_record_capture()
-        # A free-running camera goes on exposing until it is disarmed: the frames past the cycle are its own.
-        terminal_evidence(terminal, expected=self._next_record_ordinal, stopped=True, group_size=size)
-        return cycle
-
-    def step_output(self, cycle: Sequence[CameraFrameRecord], revision: int) -> LiveDatasetOutput:
-        """A step's cycle as this run's frames output: the monitor's publication, each step a revision."""
-
-        return _monitor_cycle_output(self, cycle, revision)
-
     def monitor(self, *, commit_live: Callable[..., object], before_arm: Callable[[], object] | None = None,
                 after_arm: Callable[[], object] | None = None) -> MonitorCapture:
-        """Arm a repeat-zero capture that publishes every complete cycle."""
+        """Arm a repeat-zero capture that publishes every complete cycle.
+
+        The run's first arm points the camera (ROI, exposure) and freezes its
+        working point and run record.  A task that changes the apparatus
+        between frames -- a tone stepped, then a frame of what it does -- closes
+        the capture and arms again on the same node, so that every frame it
+        reads was exposed after the step: the camera is not pointed again, the
+        new arm counts its frames from zero, a working point that changed is
+        refused, and the published revisions go on from the last arm's.
+        """
 
         cycle_size = self.frames_per_cycle
         if self.request.repeat != 0:
             raise ValueError("monitor requires request.repeat equal to zero")
-        point = self._configure_for_run()
+        frozen = self._actual_working_point
+        if frozen is None:
+            point = self._configure_for_run()
+            self._monitor_revision = 0
+        else:
+            point = frozen
+            # Each arm numbers its frames from zero again.
+            self._next_record_ordinal = 0
+            self._capture_group_ends = frozenset()
         buffer_frames = self._buffer_frame_count(point)
         timeout = float(self.camera.timeout)
         if before_arm is not None:
@@ -1349,8 +1296,15 @@ class CameraMeasurementNode:
                 buffer_frame_count=buffer_frames,
                 timeout=timeout,
             )
-            self._freeze_working_point(self.camera.working_point())
-            self._run_record["acquisition"] = {"buffer_frame_count": buffer_frames}
+            armed = self.camera.working_point()
+            if frozen is None:
+                self._freeze_working_point(armed)
+                self._run_record["acquisition"] = {"buffer_frame_count": buffer_frames}
+            elif armed != frozen:
+                changed = ", ".join(item.name for item in fields(frozen)
+                                    if getattr(armed, item.name) != getattr(frozen, item.name))
+                raise RuntimeError(f"the camera's {changed} changed between two arms of one run; its frames "
+                                   "would no longer be one acquisition")
             if after_arm is not None:
                 after_arm()
             return MonitorCapture(self.camera, node=self, commit_live=commit_live)

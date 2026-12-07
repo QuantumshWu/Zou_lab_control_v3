@@ -74,6 +74,7 @@ class Capture(unittest.TestCase):
         node._record_received = None
         node._next_record_ordinal = 0
         node._capture_group_ends = frozenset()
+        node._monitor_revision = 0
         reads = []
         batches = iter([records, ()])
         def read(count, **options): reads.append(count); return next(batches)
@@ -88,6 +89,36 @@ class Capture(unittest.TestCase):
         self.assertEqual(validate.call_count, 1, "neither per-record grouping nor empty polls issue a service call")
         self.assertEqual([data["frames"] for data in output], [(0, 1), (2, 3)])
         self.assertEqual([r.source_ordinal for r in capture._pending_records], [4])
+
+    def test_camera_monitor_arms_again_in_one_run_and_refuses_a_changed_working_point(self):
+        import numpy as np
+        from zlc_atom.devices.camera import contract
+        from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
+        from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
+        device = VirtualCamera(VirtualCameraConfig(frame_shape_yx=(16, 16), exposure_seconds=1e-3),
+                               frame_source=lambda exposure, roi: np.zeros((roi[3], roi[2]), dtype=np.int64),
+                               free_running=True)
+        self.addCleanup(device.close)
+        node = CameraMeasurementNode(camera=device, producer="cam", generation="run", request=CameraMeasurementRequest(
+            "cam", None, None, repeat=0, frames_per_cycle=1, photoelectrons=False))
+        published = []
+        with mock.patch.object(contract, "CAPTURE_REST_SECONDS", 0.0):
+            records = []
+            for _ in range(2):
+                # A step of the apparatus, then a capture armed after it: each arm counts its frames from zero.
+                capture = node.monitor(commit_live=published.append)
+                while capture.poll() is None:
+                    pass
+                capture.close(drain=False)
+                records.append(node.run_record)
+            revisions = [outputs["frames"].snapshot.ref.revision.value for outputs in published]
+            self.assertGreaterEqual(len(revisions), 2)
+            self.assertEqual(revisions, list(range(1, len(revisions) + 1)), "one stream across both arms")
+            self.assertIs(records[0], records[1], "the run record is frozen at the run's first arm")
+            device.set_exposure_seconds(2e-3)
+            with self.assertRaisesRegex(RuntimeError, "exposure_seconds changed between two arms"):
+                node.monitor(commit_live=published.append)
+        self.assertFalse(device.capture_state())
 
     def test_native_groups_and_terminal_evidence_distinguish_complete_and_partial_cycles(self):
         validate_group([4, 5], start=4, size=2)
