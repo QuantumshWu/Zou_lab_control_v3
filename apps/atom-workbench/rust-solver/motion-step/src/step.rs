@@ -365,15 +365,23 @@ impl Step {
         let reference_gradient = reference.force_at(&rh);
         // The slots with any number at this node (the rest are empty in the model's structure).
         let nonzero = |m: &[C64]| m.iter().any(|z| *z != C64::ZERO);
-        // and the active ones (k > 0 with a generator or gradient number), each slot's matrices scanned once
+        // and the active ones (k > 0 with a generator or gradient number), each slot's matrices scanned once: those
+        // with a gradient number first (`kicked` of them, in slot order), then those with a generator number alone --
+        // the kick's slots are the first ones (`StepIn::grads`): a slot whose gradient is all zero adds nothing to the
+        // kick and takes no kick entry
         used.clear();
         active.clear();
+        let mut kicked = 0;
         for k in 0..slots {
-            let moves = nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)));
+            let pushes = (0..3).any(|i| nonzero(mid.gradient(i, k)));
+            let moves = pushes || nonzero(mid.generator(k));
             if k == 0 || moves || nonzero(mid.decay(k)) {
                 used.push(k);
             }
-            if k > 0 && moves {
+            if k > 0 && pushes {
+                active.insert(kicked, k);
+                kicked += 1;
+            } else if k > 0 && moves {
                 active.push(k);
             }
         }
@@ -425,7 +433,7 @@ impl Step {
         }
         let mut grads: Vec<[&[C64]; 3]> = retyped(grads_list);
         grads.push([mid.gradient(0, 0), mid.gradient(1, 0), mid.gradient(2, 0)]);
-        for &k in &active {
+        for &k in &active[..kicked] {
             grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
         }
         // The kernel's one input for the whole step: [0, τ] from the step's start state, the slots' phases at s = 0.

@@ -384,9 +384,11 @@ pub(crate) struct StepIn<'a> {
     pub blocks: &'a [Vec<usize>],
     /// G_0 + diag(Doppler), n × n
     pub g0: &'a [C64],
-    /// The coupling slots (k ≥ 1 with a number): generator, rate ν_k in time from the step's start, phase P_k at s = 0.
+    /// The coupling slots (k ≥ 1 with a number), those with a gradient number first: generator, rate ν_k in time from
+    /// the step's start, phase P_k at s = 0.
     pub gk: Vec<(&'a [C64], f64, C64)>,
-    /// The kick's forms per summed slot (0 first, then the coupling slots in order): per axis ∂_iG (n × n).
+    /// The kick's forms per summed slot (0 first, then the coupling slots with a gradient number, the first
+    /// `grads.len() − 1` of `gk`; a slot whose gradient is all zero has no kick entry): per axis ∂_iG (n × n).
     pub grads: Vec<[&'a [C64]; 3]>,
     pub tau: f64,
     pub x0: &'a [C64],
@@ -1856,7 +1858,7 @@ impl Kernel {
         for &(a, b) in &self.pairs {
             let d = (self.lam[a] - self.lam[b]).re;
             self.kfreq.push(d);
-            self.kfreq.extend(inp.gk.iter().map(|g| d + g.1));
+            self.kfreq.extend(inp.gk[..slots - 1].iter().map(|g| d + g.1));
         }
         fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
         self.pkey.clear();
