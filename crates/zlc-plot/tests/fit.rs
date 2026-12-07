@@ -762,13 +762,19 @@ fn plane_passes_match_their_definitions() {
             let want = blas::dgemv_t(width, height, 1.0, &view, 0, 0, &vectors[k]);
             assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "products {height}x{width} vector {k}");
         }
-        let mut want_rss = 0.0;
+        // One spot, and two (each spot's scaled row added in turn, then the offset and the sample).
+        let y_other: Vec<f64> = y_basis.iter().rev().copied().collect();
+        let (mut want_rss, mut want_pair) = (0.0, 0.0);
         for start in (0..height).step_by(64) {
             let stop = height.min(start + 64);
             let residuals: Vec<f64> = (start * width..stop * width).map(|p| 800.0 * y_basis[p / width] * vectors[0][p % width] + 0.5 - centred[p]).collect();
             want_rss += blas::ddot(&residuals, &residuals);
+            let residuals: Vec<f64> = (start * width..stop * width)
+                .map(|p| 800.0 * y_basis[p / width] * vectors[0][p % width] + 300.0 * y_other[p / width] * vectors[1][p % width] + 0.5 - centred[p]).collect();
+            want_pair += blas::ddot(&residuals, &residuals);
         }
-        assert_eq!(residual_rss(&samples, reference, 800.0, 0.5, &vectors[0], &y_basis).to_bits(), want_rss.to_bits(), "rss {height}x{width}");
+        assert_eq!(residual_rss(&samples, reference, 0.5, &[(800.0, &vectors[0], &y_basis)]).to_bits(), want_rss.to_bits(), "rss {height}x{width}");
+        assert_eq!(residual_rss(&samples, reference, 0.5, &[(800.0, &vectors[0], &y_basis), (300.0, &vectors[1], &y_other)]).to_bits(), want_pair.to_bits(), "two-spot rss {height}x{width}");
         let mask: Vec<bool> = (0..height * width).map(|i| i % 11 != 3).collect();
         for (plane, mask) in [(Samples::from(floats.clone()), None), (Samples::from(floats.clone()), Some(&mask[..])), (samples.clone(), Some(&mask[..]))] {
             let usable = |p: usize| mask.is_none_or(|m| m[p]) && plane.get(p).is_finite();
