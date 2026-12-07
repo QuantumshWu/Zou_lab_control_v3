@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import numpy as np
 from scipy import ndimage
 from scipy.signal import find_peaks
@@ -66,17 +67,47 @@ class SpatialFit:
                 self.site_review[i].append(note)
 
 
+#: The standard deviation of a reading rounded to whole counts: no camera reads finer than its own step.
+_QUANTIZATION = 1 / np.sqrt(12)
+#: How many candidate fits or frames pass between two progress reports (Stop is asked at every one).
+_REPORT_EVERY = 16
+
+
+def _no_checkpoint(message, current, total):
+    return None
+
+
 def _detail(image, radius):
     smooth = ndimage.gaussian_filter(image, 0.8)
     return smooth - ndimage.gaussian_filter(smooth, max(2., 2. * radius))
 
 
-def _response_windows(response, radius, sigma, neighbourhood):
+@lru_cache(maxsize=8)
+def _detail_gain(radius):
+    """How much of an independent per-pixel scatter survives :func:`_detail` (its kernel's root sum of squares)."""
+    half = int(np.ceil(4 * max(2., 2. * radius))) + 4
+    delta = np.zeros((2 * half + 1, 2 * half + 1))
+    delta[half, half] = 1.
+    return float(np.sqrt(np.sum(_detail(delta, radius) ** 2)))
+
+
+def _detection_level(detail, valid, sigma, step, radius):
+    """``sigma`` noise widths above the typical detail, measured where the camera really measured.
+
+    A pixel the camera clipped (at its black level or its ceiling) in any coarse frame reads the same
+    number whatever the light did, so it says nothing about the noise: counted, the half of a Mono8
+    field sitting at 0 made the scatter a twentieth of a count.  The scatter is bounded below by the
+    rounding to whole counts, and the level by one count, which is the smallest change a camera reads.
+    """
+    values = detail[valid] if valid is not None and valid.any() else detail.ravel()
+    noise = max(float(median_abs_deviation(values, axis=None, scale="normal")), step * _QUANTIZATION * _detail_gain(radius))
+    return max(float(np.median(values)) + sigma * noise, step)
+
+
+def _response_windows(response, radius, sigma, neighbourhood, valid, step):
     detail = _detail(response, radius)
-    median = np.median(detail)
-    noise = median_abs_deviation(detail, axis=None, scale="normal")
     floor = max(np.finfo(np.float32).eps * float(np.max(response)), 0.0)
-    threshold = max(median + sigma * noise, floor)
+    threshold = max(_detection_level(detail, valid, sigma, step, radius), floor)
     active = detail > threshold
     if not active.any():
         return [], threshold
@@ -96,24 +127,66 @@ def _response_windows(response, radius, sigma, neighbourhood):
             return windows, threshold
 
 
-def _spot_candidates(cube, radius, threshold, sigma):
-    """A spot can be visible at a single frequency even when its neighbour wins in the projection."""
-    contrast = np.stack([_detail(frame, radius) for frame in cube])
-    noise = median_abs_deviation(contrast, axis=(1, 2), scale="normal")
-    levels = np.maximum(threshold, np.median(contrast, axis=(1, 2)) + sigma * noise)
+def _places(seeds, shape):
+    """How many separate places the seeds stand at: a seed one pixel from another is the same place."""
+    mask = np.zeros(shape, dtype=bool)
+    for _t, y, x in seeds:
+        mask[y, x] = True
+    return ndimage.label(mask, structure=np.ones((3, 3), bool))[1]
+
+
+def _spot_candidates(cube, radius, threshold, sigma, *, valid=None, step=0., max_resonances=None,
+                     checkpoint=_no_checkpoint):
+    """A spot can be visible at a single frequency even when its neighbour wins in the projection.
+
+    The cheap tests come first -- a level above the measured noise, a 3-D local maximum, a prominence
+    in its own frequency trace, and light in its integration aperture above that aperture's measured
+    noise -- and only the seeds that pass them are fitted.  Seeds at more separate
+    places than the band and the minimum spacing can hold resonances are not light but noise: the run
+    stops there and says so, instead of fitting each.
+    """
+    count_frames = len(cube)
+    contrast = np.empty(cube.shape, dtype=np.float32)
+    levels = np.empty(count_frames)
+    for t, frame in enumerate(cube):
+        if t % _REPORT_EVERY == 0:
+            checkpoint("Locating spots · frames", t, count_frames)
+        contrast[t] = _detail(frame, radius)
+        levels[t] = max(threshold, _detection_level(contrast[t], valid, sigma, step, radius))
     maxima = ((contrast > levels[:, None, None]) &
               (contrast == ndimage.maximum_filter(contrast, size=(3, 3, 3))))
     labels, count = ndimage.label(maxima, structure=np.ones((3, 3, 3), bool))
-    candidates = []
-    for t, y, x in ndimage.maximum_position(contrast, labels, np.arange(1, count + 1)):
+    # The noise a pixel really shows across the sweep (most pixels see no spot at most frequencies),
+    # never less than the rounding to whole counts.  A camera clipped at its black level shows less
+    # than its read noise here, and a lone count or two of it is no spot: the aperture test reads the
+    # light a spot of this radius would put in it.
+    pixel_noise = max(float(np.median(cube.std(axis=0))), step * _QUANTIZATION)
+    background = np.median(cube, axis=(1, 2))
+    seeds = []
+    for k, (t, y, x) in enumerate(ndimage.maximum_position(contrast, labels, np.arange(1, count + 1))):
+        if k % (16 * _REPORT_EVERY) == 0:
+            checkpoint("Locating spots · checking seeds", k, count)
         # A profile that merely rises and falls with read noise on the flank of a strong peak
         # is not independent evidence. Require prominence above the measured discovery floor.
         trace = contrast[:, y, x]
         peaks, _ = find_peaks(np.r_[-np.inf, trace, -np.inf], prominence=max(threshold, levels[t]) * .65)
         if not np.any(np.abs(peaks - 1 - t) <= 1):
             continue
-        reach = max(3, radius + 1)
-        height, width = cube.shape[1:]
+        box = cube[t, max(0, y-radius):y+radius+1, max(0, x-radius):x+radius+1]
+        if box.sum() - box.size * background[t] > sigma * pixel_noise * np.sqrt(box.size):
+            seeds.append((t, y, x))
+    if max_resonances is not None and seeds:
+        places = _places(seeds, cube.shape[1:])
+        if places > max_resonances:
+            raise ValueError(
+                f"{places} separate places brighten somewhere in the sweep, but the band and the minimum spacing "
+                f"between resonances hold at most {max_resonances}: they are noise, not waveguides. Check the "
+                "camera's black level and exposure, or the minimum spacing")
+    candidates = []
+    reach = max(3, radius + 1)
+    height, width = cube.shape[1:]
+    for k, (t, y, x) in enumerate(seeds):
+        checkpoint(f"Locating spots · {k + 1}/{len(seeds)} candidates", k + 1, len(seeds))
         y0, y1 = max(0, y-reach), min(height, y+reach+1)
         x0, x1 = max(0, x-reach), min(width, x+reach+1)
         patch = cube[t, y0:y1, x0:x1]
@@ -157,7 +230,7 @@ def _core_pixels(spots, shape):
     return cores
 
 
-def _refine_group(spots, cube, radius):
+def _refine_group(spots, cube, radius, checkpoint=_no_checkpoint):
     """Alternate a joint linear flux fit with local centre fits on neighbour-subtracted peak frames."""
     if len(spots) < 2:
         return spots
@@ -170,6 +243,7 @@ def _refine_group(spots, cube, radius):
         residual = peak_images - design @ flux
         updated = []
         for i, spot in enumerate(spots):
+            checkpoint(f"Separating neighbouring spots · {i + 1}/{len(spots)}", i + 1, len(spots))
             if flux[i, i] <= 0:
                 updated.append(spot)
                 continue
@@ -192,13 +266,48 @@ def _refine_group(spots, cube, radius):
     return spots
 
 
+def _resolvable(spots, shape, notes, fit, origin):
+    """The spots whose profiles a joint fit can tell apart; the stronger of each unresolvable pair stays.
+
+    The normalised profiles' Gram matrix is formed once; each removal reads its sub-matrix, so the
+    test costs one product over the pixels, not one decomposition over them per removed spot.
+    """
+    design = _spatial_model(spots, shape)
+    normalized = design / np.linalg.norm(design, axis=0)
+    gram = normalized.T @ normalized
+    background = list(range(len(spots), design.shape[1]))
+    keep = list(range(len(spots)))
+    while keep:
+        columns = keep + background
+        eigenvalues = np.linalg.eigvalsh(gram[np.ix_(columns, columns)])
+        # The condition number of the profiles is the root of their Gram matrix's.
+        if (design.shape[0] >= len(columns) and eigenvalues[0] > 0
+                and eigenvalues[-1] <= 100 ** 2 * eigenvalues[0]):
+            break
+        if len(keep) == 1:
+            spot = spots[keep[0]]
+            fit.review.append(f"Unresolved optical profile at frame pixel ({spot.x+origin[1]:.1f}, {spot.y+origin[0]:.1f})")
+            keep.clear()
+            break
+        # Spots are ordered by seeding contrast, so the first in the pair is the stronger.
+        i, j = np.unravel_index(np.argmax(np.triu(gram[np.ix_(keep, keep)], 1)), (len(keep), len(keep)))
+        notes[keep[i]] = ["Unresolved overlapping optical profiles: a unique site frequency cannot be assigned"]
+        del keep[j]
+    return [spots[k] for k in keep], [notes[k] for k in keep]
+
+
 def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
-                   min_distance_px: int, threshold_sigma: float, radius_px: int) -> SpatialFit:
+                   min_distance_px: int, threshold_sigma: float, radius_px: int,
+                   max_resonances: int | None = None, checkpoint=_no_checkpoint) -> SpatialFit:
     """Fit frequency-localized optical centres in the active parts of a coarse sweep.
 
     The image pair is the pixelwise max-minus-min and minimum of these same frames. Only
     the candidate regions are retained across the sweep. Centres are fitted in the exposure
     where each candidate peaks. The fitted spatial profiles then separate flux on later frames.
+
+    ``max_resonances`` is how many resonances the band can hold at the operator's minimum
+    spacing; ``checkpoint(message, current, total)`` is called inside every long loop, to
+    report progress and to raise when the run is stopped.
     """
     response = np.asarray(response_image, dtype=np.float32)
     baseline = np.asarray(minimum_image)
@@ -211,19 +320,33 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         raise ValueError("coarse frequencies must be finite, distinct and increasing")
     if min_distance_px < 1 or radius_px < 1 or not np.isfinite(threshold_sigma) or threshold_sigma <= 0:
         raise ValueError("invalid discovery threshold, radius or spot separation")
-    windows, cut = _response_windows(response, radius_px, threshold_sigma, min_distance_px)
     fit = SpatialFit()
+    valid, step = None, 0.
+    if baseline.dtype.kind in "iu":
+        # A camera counts in whole steps between its black level and its ceiling.
+        digital = np.iinfo(baseline.dtype)
+        step = 1.
+        valid = (baseline > digital.min) & (baseline.astype(np.float32) + response < digital.max)
+        if np.median(baseline) <= digital.min:
+            fit.review.append(
+                f"Black level clips the background: {np.mean(baseline <= digital.min):.0%} of the pixels read "
+                f"{digital.min} counts in some coarse frame, so the noise there and spots dimmer than the black "
+                "level are not measurable. Raise the camera's black level (offset)")
+    windows, cut = _response_windows(response, radius_px, threshold_sigma, min_distance_px, valid, step)
     if not windows:
         return fit
     cubes = [np.empty((len(frequencies), *response[w].shape), dtype=np.float32) for w in windows]
     for t, frame in zip(range(len(frequencies)), frames, strict=True):
+        if t % _REPORT_EVERY == 0:
+            checkpoint("Locating spots · reading the sweep", t, len(frequencies))
         if np.shape(frame) != response.shape:
             raise ValueError("a coarse frame changed shape")
         for w, cube in zip(windows, cubes):
             np.subtract(frame[w], baseline[w], dtype=np.float32, out=cube[t])
 
     for w, cube in zip(windows, cubes):
-        candidates = _spot_candidates(cube, radius_px, cut, threshold_sigma)
+        candidates = _spot_candidates(cube, radius_px, cut, threshold_sigma, valid=None if valid is None else valid[w],
+                                      step=step, max_resonances=max_resonances, checkpoint=checkpoint)
         spots = []
         unresolved = set()
         for candidate in candidates:
@@ -245,27 +368,15 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         y0, x0 = w[0].start, w[1].start
         if not spots:
             continue
-        spots = _refine_group(spots, cube, radius_px)
+        spots = _refine_group(spots, cube, radius_px, checkpoint)
         notes = [["Unresolved spatial centre: separate frequency peaks share the same optical profile"]
                  if i in unresolved else [] for i in range(len(spots))]
         # When two fitted profiles cannot be separated, retain their stronger observed centre as
         # one ambiguous feature. Other independently measurable centres in this rectangle still get a row.
-        while spots:
-            design = _spatial_model(spots, cube.shape[1:])
-            normalized = design / np.linalg.norm(design, axis=0)
-            if design.shape[0] >= design.shape[1] and np.linalg.cond(normalized) <= 100:
-                break
-            if len(spots) == 1:
-                fit.review.append(f"Unresolved optical profile at frame pixel ({spots[0].x+x0:.1f}, {spots[0].y+y0:.1f})")
-                spots.clear()
-                break
-            profiles = normalized[:, :len(spots)]
-            # Spots are ordered by seeding contrast, so the first in the pair is the stronger.
-            i, j = np.unravel_index(np.argmax(np.triu(profiles.T @ profiles, 1)), (len(spots), len(spots)))
-            notes[i] = ["Unresolved overlapping optical profiles: a unique site frequency cannot be assigned"]
-            del spots[j], notes[j]
+        spots, notes = _resolvable(spots, cube.shape[1:], notes, fit, (y0, x0))
         if not spots:
             continue
+        design = _spatial_model(spots, cube.shape[1:])
         indices = list(range(len(fit.sites), len(fit.sites)+len(spots)))
         region = _Region(w, indices, np.linalg.pinv(design)[:len(spots)], baseline[w].copy(),
                          _core_pixels(spots, cube.shape[1:]))

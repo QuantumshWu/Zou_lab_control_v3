@@ -57,6 +57,11 @@ class ScanSettings:
             raise ValueError("Peak frequency error radius must be at least 1 Hz")
 
     @property
+    def max_resonances(self):
+        """How many resonances the band holds at the minimum spacing between them."""
+        return (self.stop_hz - self.start_hz) // self.minimum_gap_hz + 1
+
+    @property
     def tolerance(self):
         return self.intensity_tolerance_percent if self.stop_mode == "intensity" else self.frequency_tolerance_hz
 
@@ -158,6 +163,12 @@ class WaveguideFrequencyCalibration:
         published = None
         revision = 0
 
+        def checkpoint(message, current, total):
+            # The analysis between two exposures is a stage of the run like any other: it says where
+            # it is, and a Stop ends it there.
+            check_cancelled(context)
+            context.report_progress(message, current=current, total=total)
+
         def response(frame):
             """The frame folded into the running extremes, and the response image they make so far."""
             nonlocal minimum, maximum, published, revision
@@ -197,9 +208,11 @@ class WaveguideFrequencyCalibration:
                 image = modulation_response(minimum, maximum)
                 fit = fit_scan_sites(image, minimum, frequencies, replay(frequencies),
                                      min_distance_px=settings.min_distance_px,
-                                     threshold_sigma=settings.threshold_sigma, radius_px=settings.radius_px)
+                                     threshold_sigma=settings.threshold_sigma, radius_px=settings.radius_px,
+                                     max_resonances=settings.max_resonances, checkpoint=checkpoint)
                 curves = np.empty((len(frequencies), len(fit.sites)))
                 for index, frame in enumerate(replay(frequencies) if fit.sites else ()):
+                    checkpoint("Measuring the coarse curves", index + 1, len(frequencies))
                     curves[index] = fit.signals(frame)
                 # A peak that fits inside one or two samples warns that other sites
                 # might have fallen BETWEEN samples. Interleave the entire band, not

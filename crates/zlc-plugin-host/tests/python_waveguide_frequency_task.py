@@ -290,6 +290,19 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(self.card.frequency, 99)
         self.assertEqual(self.context.plots, {})
 
+    def test_stop_during_spot_location_ends_the_run_at_once(self):
+        stopped = []
+        def stop_while_locating(message, **position):
+            if message.startswith("Locating spots") and not stopped:
+                stopped.append(time.monotonic())
+                self.context.stop = True
+        self.context.report_progress = stop_while_locating
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.task.execute(self.context)
+        self.assertLess(time.monotonic() - stopped[0], 1.)
+        self.assertEqual(self.card.frequency, 99)
+        self.assertEqual(self.context.plots, {})
+
 
 class ExternalOnlyCamera(Rested):
     def test_external_only_camera_refused_and_restored(self):
@@ -342,6 +355,27 @@ class CameraQualityRows(Rested):
         self.assertIn("saturation", " ".join(clipped["review"]).lower())
         self.assertTrue(healthy["converged"], healthy["review"])
         self.assertNotIn("saturation", " ".join(healthy["review"]).lower())
+
+    def test_black_level_at_zero_finds_the_real_spots_quickly_and_says_the_background_is_clipped(self):
+        # A Mono8 camera whose black level sits at 0: more than half the field reads 0, the read noise is
+        # under one count, and three waveguides brighten at their own frequencies.
+        card = Card()
+        device = camera(card, dtype="|u1")
+        self.addCleanup(device.close)
+        facet = device.facet
+        facet.background, facet.read_noise, facet.static = 0., .6, (4, 4)
+        facet.centres = [(34, 26), (86, 56), (120, 110)]
+        facet.resonances, facet.peaks = (120, 150, 180), (60., 60., 60.)
+        settings = ScanSettings(start_hz=100, stop_hz=200, minimum_gap_hz=20, awg=1, tone_index=3,
+                                amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
+                                radius_px=2, intensity_tolerance_percent=8.)
+        started = time.monotonic()
+        document = self.run_task(device, card, settings)
+        self.assertLess(time.monotonic() - started, 20.)
+        np.testing.assert_allclose([(s["sensor_x_px"], s["sensor_y_px"]) for s in document["sites"]],
+                                   facet.centres, atol=.3)
+        self.assertEqual([s["measured_peak_hz"] for s in document["sites"]], [120, 150, 180])
+        self.assertIn("Black level clips the background", " ".join(document["review"]))
 
 
 if __name__ == "__main__":
