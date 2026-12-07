@@ -9,7 +9,7 @@ from scipy import ndimage
 from scipy.signal import find_peaks
 from scipy.stats import median_abs_deviation
 
-from zlc_plugin.fit import fit_gaussian_spots
+from zlc_plugin.fit import fit_gaussian_spots, pixel_gaussian
 
 from zlc_atom.nodes.calibration import extract_psf_signals
 
@@ -210,10 +210,12 @@ def _spot_candidates(cube, radius, threshold, sigma, *, valid=None, step=0., max
 
 
 def _spatial_model(spots, shape):
+    """Each spot's profile as its fit drew it (averaged over each pixel), normalised to unit flux,
+    and a shared planar background."""
     yy, xx = np.indices(shape)
     psfs = []
     for spot in spots:
-        psf = np.exp(-.5 * (((xx-spot.x)/spot.sx)**2 + ((yy-spot.y)/spot.sy)**2))
+        psf = pixel_gaussian(shape, (spot.x, spot.y), (spot.sx, spot.sy))
         psfs.append((psf / psf.sum()).ravel())
     # A shared planar background absorbs slowly varying illumination and a uniform offset per frame.
     columns = [*psfs, np.ones(xx.size)]

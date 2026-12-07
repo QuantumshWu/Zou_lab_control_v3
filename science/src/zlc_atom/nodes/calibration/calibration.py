@@ -15,7 +15,7 @@ import numpy as np
 
 from zlc_data import SITE, AxisId, AxisSpec
 from zlc_durable import strict_json_loads, write_readable_json
-from zlc_plugin.fit import fit_gaussian_spots
+from zlc_plugin.fit import fit_gaussian_spots, fit_spot_groups
 from zlc_plugin.statistics import proportion_interval
 
 from zlc_atom.authoring import AuthoringChoice
@@ -1737,78 +1737,63 @@ def _background_scatter(
     )
 
 
-def _refine_center_subpixel(
-    image: np.ndarray, peaks_xy: np.ndarray, index: int, spot_sigma: float,
-) -> tuple[tuple[float, float], tuple[float, float] | None]:
-    """Fit a centre and the local PSF widths on raw photon data.
+def _refine_centers_subpixel(
+    image: np.ndarray, peaks_xy: np.ndarray, spot_sigma: float,
+) -> list[tuple[tuple[float, float], tuple[float, float] | None]]:
+    """Fit every candidate's centre and the local PSF widths on raw photon data, in one batch.
 
     The band-pass locates candidates, not Gaussian centres: its neighbouring
-    positive lobes and negative rings are not the camera PSF. Neighbours here
-    are measured candidates, never an inferred lattice. Only this site's
-    centre is returned; local nuisance fits do not replace other identities.
-    Widths are measurements only when the fit succeeds away from their bounds.
+    positive lobes and negative rings are not the camera PSF. Each candidate's
+    patch is one group of spots (``fit_spot_groups``): the candidate and its
+    measured neighbours, never an inferred lattice, with a shared offset and
+    shared widths, each centre within a pixel of its candidate and each height
+    at or above zero. Only the candidate's own centre is returned; local
+    nuisance fits do not replace other identities. Widths are measurements only
+    when the fit succeeds away from their bounds; the centre only when its own
+    height and centre are away from theirs, else the core centroid.
     """
-    from scipy.optimize import least_squares
-    from scipy.special import erf
 
     height, width = image.shape
-    x_int, y_int = map(int, peaks_xy[index])
     half = max(4, int(np.ceil(4.0 * spot_sigma)))
-    x0, x1 = max(0, x_int - half), min(width, x_int + half + 1)
-    y0, y1 = max(0, y_int - half), min(height, y_int + half + 1)
-    cut = np.asarray(image[y0:y1, x0:x1], dtype=float)
-    local = np.flatnonzero(np.all(abs(peaks_xy - peaks_xy[index]) <= half + 2 * spot_sigma, axis=1))
-    anchors = peaks_xy[local].astype(float)
-    count = len(local)
-    if cut.size <= 3 * count + 3 or not np.isfinite(cut).all():
-        return _core_centroid(image, x_int, y_int), None
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    background = float(np.median(cut))
-    sigma = float(np.clip(spot_sigma, .2, 4.))
-    amplitudes = np.maximum(image[anchors[:, 1].astype(int), anchors[:, 0].astype(int)] - background, 1e-6)
-    initial = np.r_[background, sigma, sigma, amplitudes * (2 * np.pi * sigma ** 2), anchors[:, 0], anchors[:, 1]]
-    lower = np.r_[-np.inf, .2, .2, np.zeros(count), anchors[:, 0] - 1, anchors[:, 1] - 1]
-    upper = np.r_[np.inf, 4., 4., np.full(count, np.inf), anchors[:, 0] + 1, anchors[:, 1] + 1]
-
-    def model(parameters):
-        offset, sx, sy = parameters[:3]
-        amplitude, cx, cy = np.split(parameters[3:], 3)
-        lx = (xx[None] - .5 - cx[:, None, None]) / sx
-        ux = lx + 1 / sx
-        ly = (yy[None] - .5 - cy[:, None, None]) / sy
-        uy = ly + 1 / sy
-        qx = .5 * (erf(ux / np.sqrt(2)) - erf(lx / np.sqrt(2)))
-        qy = .5 * (erf(uy / np.sqrt(2)) - erf(ly / np.sqrt(2)))
-        exl, exu = np.exp(-.5 * lx * lx) / np.sqrt(2 * np.pi), np.exp(-.5 * ux * ux) / np.sqrt(2 * np.pi)
-        eyl, eyu = np.exp(-.5 * ly * ly) / np.sqrt(2 * np.pi), np.exp(-.5 * uy * uy) / np.sqrt(2 * np.pi)
-        weighted = amplitude[:, None, None]
-        shape = qx * qy
-        jacobian = np.column_stack((np.ones(cut.size),
-            np.sum(weighted * qy * (lx * exl - ux * exu) / sx, axis=0).ravel(),
-            np.sum(weighted * qx * (ly * eyl - uy * eyu) / sy, axis=0).ravel(),
-            shape.reshape(count, -1).T,
-            (weighted * qy * (exl - exu) / sx).reshape(count, -1).T,
-            (weighted * qx * (eyl - eyu) / sy).reshape(count, -1).T))
-        return (offset + np.sum(weighted * shape, axis=0) - cut).ravel(), jacobian
-
-    measured_sigma = None
-    try:
-        fit = least_squares(lambda p: model(p)[0], initial, jac=lambda p: model(p)[1],
-                            bounds=(lower, upper), x_scale="jac", max_nfev=100)
-        if (fit.success and np.all(np.isfinite(fit.x[1:3]))
-                and not np.any(fit.active_mask[1:3])):
-            # A duplicate's centre can hit its anchor bound while the shared
-            # local PSF is still measured well; do not discard that width.
-            measured_sigma = (float(fit.x[1]), float(fit.x[2]))
+    size = 2 * half + 1
+    answers: list = [None] * len(peaks_xy)
+    groups = []
+    for index in range(len(peaks_xy)):
+        x_int, y_int = map(int, peaks_xy[index])
+        x0, x1 = max(0, x_int - half), min(width, x_int + half + 1)
+        y0, y1 = max(0, y_int - half), min(height, y_int + half + 1)
+        cut = np.asarray(image[y0:y1, x0:x1], dtype=float)
+        local = np.flatnonzero(np.all(abs(peaks_xy - peaks_xy[index]) <= half + 2 * spot_sigma, axis=1))
+        if cut.size <= 3 * len(local) + 3 or not np.isfinite(cut).all():
+            answers[index] = _core_centroid(image, x_int, y_int), None
+            continue
+        groups.append((index, local, (x_int, y_int), (x0, x1, y0, y1), cut))
+    if not groups:
+        return answers
+    patches = np.full((len(groups), size, size), np.nan)
+    origin = np.empty((len(groups), 2))
+    centers = np.full((len(groups), max(len(local) for _, local, *_ in groups), 2), np.nan)
+    for row, (index, local, (x_int, y_int), (x0, x1, y0, y1), cut) in enumerate(groups):
+        origin[row] = x_int - half, y_int - half
+        patches[row, y0 - (y_int - half):y1 - (y_int - half), x0 - (x_int - half):x1 - (x_int - half)] = cut
+        centers[row, :len(local)] = peaks_xy[local]
+    fits = fit_spot_groups(patches, origin, centers, sigma=float(np.clip(spot_sigma, .2, 4.)), sigma_bounds=(.2, 4.),
+                           center_reach=1.0, nonnegative=True)
+    for row, (index, local, (x_int, y_int), _, _) in enumerate(groups):
+        fitted = bool(fits.fitted[row])
+        # A duplicate's centre can hit its anchor bound while the shared
+        # local PSF is still measured well; do not discard that width.
+        widths = (fits.sigmas_xy[row] if fitted and np.all(np.isfinite(fits.sigmas_xy[row]))
+                  and not fits.sigmas_at_bound[row] else None)
+        measured = None if widths is None else (float(widths[0]), float(widths[1]))
         own = int(np.flatnonzero(local == index)[0])
-        columns = np.asarray((3 + count + own, 3 + 2 * count + own))
-        centre = fit.x[columns]
-        if (fit.success and np.all(np.isfinite(centre))
-                and not fit.active_mask[3 + own] and not np.any(fit.active_mask[columns])):
-            return (float(centre[0]), float(centre[1])), measured_sigma
-    except (ValueError, RuntimeError, np.linalg.LinAlgError):
-        pass
-    return _core_centroid(image, x_int, y_int), measured_sigma
+        centre = fits.centers_xy[row, own]
+        if (fitted and np.all(np.isfinite(centre))
+                and not fits.amplitudes_at_bound[row, own] and not fits.centers_at_bound[row, own]):
+            answers[index] = (float(centre[0]), float(centre[1])), measured
+        else:
+            answers[index] = _core_centroid(image, x_int, y_int), measured
+    return answers
 
 
 def _core_centroid(image: np.ndarray, x_int: int, y_int: int) -> tuple[float, float]:
@@ -2214,8 +2199,7 @@ def _place_candidates(
             covered.update((peak[0] + dy, peak[1] + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
     while peaks:
         peaks_xy = np.asarray(peaks).reshape(-1, 2)[:, ::-1]
-        fitted = [_refine_center_subpixel(image, peaks_xy, index, spot_sigma)
-                  for index in range(len(peaks))]
+        fitted = _refine_centers_subpixel(image, peaks_xy, spot_sigma)
         kept = []
         # The kept representatives whose core was measured, as rows.
         cores, core_widths, measured = np.empty((len(fitted), 2)), np.empty((len(fitted), 2)), 0
@@ -2885,10 +2869,8 @@ def calibrate(
             # the retained sites. Reuse the same raw-image localisation once.
             anchors = np.rint(site_map.centers_xy)
             centers = np.array(site_map.centers_xy, copy=True)
-            for index in range(site_map.n_sites):
-                center, _widths = _refine_center_subpixel(
-                    reference_average, anchors, index, detection_spot_sigma
-                )
+            refined = _refine_centers_subpixel(reference_average, anchors, detection_spot_sigma)
+            for index, (center, _widths) in enumerate(refined):
                 if box_fits(center, measurement_radius, reference_average.shape):
                     centers[index] = center
             site_map = replace(site_map, centers_xy=centers)
