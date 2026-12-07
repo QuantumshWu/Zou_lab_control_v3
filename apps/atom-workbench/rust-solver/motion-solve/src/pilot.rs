@@ -453,16 +453,31 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let costs: Vec<Vec<f64>> = taus.iter().zip(&missing).map(|(&tau, numbers)| predicted_work(levels, tau, numbers)).collect();
         let specs: Vec<(&[u64], f64, &[f64])> = (0..taus.len()).map(|l| (&missing[l][..], taus[l], &costs[l][..])).collect();
         // Each chunk with the reused runs before its last, in the numbers' order.
-        let works = runner.run_levels(model, &specs, &mut |l, chunk| {
+        let works = runner.run_levels(model, &specs, &mut |chunks| {
             let clock = trace::on().then(std::time::Instant::now);
-            let tally = levels.get_mut(&taus[l].to_bits()).expect("made above");
-            let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
-            let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused[l].next_if(|r| r.0.start.trajectory < last)).collect();
-            runs.extend(chunk);
-            runs.sort_by_key(|r| r.0.start.trajectory);
-            tally.add(runs);
+            // Per level its chunk with the reused runs before its last, in the numbers' order
+            let added: Vec<(usize, Vec<(Trajectory, Outcome)>)> = chunks
+                .into_iter()
+                .map(|(l, chunk)| {
+                    let last = chunk.last().map_or(u64::MAX, |r| r.0.start.trajectory);
+                    let mut runs: Vec<(Trajectory, Outcome)> = std::iter::from_fn(|| reused[l].next_if(|r| r.0.start.trajectory < last)).collect();
+                    runs.extend(chunk);
+                    runs.sort_by_key(|r| r.0.start.trajectory);
+                    (l, runs)
+                })
+                .collect();
+            // each into its level's tally, the levels' tallies side by side (each its own: at most one chunk a level)
+            let levels_in: Vec<usize> = added.iter().map(|(l, _)| *l).collect();
+            let mut tallies: Vec<(usize, &mut Tally)> = levels.iter_mut().filter_map(|(key, t)| levels_in.iter().position(|&l| taus[l].to_bits() == *key).map(|i| (i, t))).collect();
+            tallies.sort_by_key(|(i, _)| *i);
+            assert_eq!(tallies.len(), added.len(), "a tally a level");
+            tallies.into_par_iter().zip(added.into_par_iter()).for_each(|((_, tally), (_, runs))| tally.add(runs));
+            // then each level's interim result, in the levels' order
             let account = errors.borrow();
-            interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox);
+            for l in levels_in {
+                let tally = levels.get(&taus[l].to_bits()).expect("made above");
+                interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox);
+            }
             if let Some(c) = clock {
                 folded.set(folded.get() + c.elapsed().as_secs_f64());
             }

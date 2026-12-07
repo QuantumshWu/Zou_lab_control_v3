@@ -148,14 +148,16 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     // τ₀ and 2τ₀ run together (`Runner::run_levels`), the τ₀ runs first (twice the steps).
     let mut paired = Vec::new();
     let costs = [vec![2.0; numbers.len()], vec![1.0; numbers.len()]];
-    let works = runner.run_levels(model, &[(&numbers, tau, &costs[0]), (&numbers, 2.0 * tau, &costs[1])], &mut |level, chunk| {
-        if level == 1 {
-            paired.extend(chunk);
-            return;
+    let works = runner.run_levels(model, &[(&numbers, tau, &costs[0]), (&numbers, 2.0 * tau, &costs[1])], &mut |chunks| {
+        for (level, chunk) in chunks {
+            if level == 1 {
+                paired.extend(chunk);
+                continue;
+            }
+            runs.extend(chunk.iter().cloned());
+            fine.add(chunk);
+            interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
         }
-        runs.extend(chunk.iter().cloned());
-        fine.add(chunk);
-        interim(runner, &accounting, &assembly, &fine, tau, &mut progress, outbox)
     });
     let mut work = works[0];
     work += works[1];

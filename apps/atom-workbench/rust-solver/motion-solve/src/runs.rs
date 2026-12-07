@@ -114,7 +114,7 @@ impl<'a> Runner<'a> {
     /// another's, not each level's tail alone before a barrier. The queue's order and the threads change no result:
     /// each run lands by its place, the groups are drawn and the work summed per level, per chunk, as `run_chunked`
     /// does level after level. Work: per level `run_chunked`'s.
-    pub fn run_levels(&self, model: &Model, levels: &[(&[u64], f64, &[f64])], fold: &mut dyn FnMut(usize, Vec<(Trajectory, Outcome)>)) -> Vec<Work> {
+    pub fn run_levels(&self, model: &Model, levels: &[(&[u64], f64, &[f64])], fold: &mut dyn FnMut(Vec<(usize, Vec<(Trajectory, Outcome)>)>)) -> Vec<Work> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
         let threads = rayon::current_num_threads().max(1);
@@ -126,9 +126,10 @@ impl<'a> Runner<'a> {
         }
         let mut works = vec![Work::default(); levels.len()];
         let batches = parts.iter().map(|p| p.len()).max().unwrap_or(0);
-        // The batch before's chunks, folded before the next batch starts: `fold` sees the same chunks in the same order,
-        // each batch's before the next's, only sooner than after the last; its own parallel work (`Tally::add`) has
-        // the whole pool, never a batch's queue ahead of it.
+        // The batch before's chunks, folded before the next batch starts: `fold` sees the same chunks in the same order
+        // (a batch's together, at most one a level, in the levels' order), each batch's before the next's, only sooner
+        // than after the last; its own parallel work (`Tally::add`, the levels side by side) has the whole pool, never a
+        // batch's queue ahead of it.
         let mut ended: Vec<(usize, Vec<(Trajectory, Outcome)>)> = Vec::new();
         for k in 0..batches {
             // The batch's jobs (level, place in its chunk), the longest predicted first.
@@ -144,8 +145,8 @@ impl<'a> Runner<'a> {
                 parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
             let next = AtomicUsize::new(0);
             let before = std::mem::take(&mut ended);
-            for (l, runs) in before {
-                fold(l, runs);
+            if !before.is_empty() {
+                fold(before);
             }
             rayon::in_place_scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -174,8 +175,8 @@ impl<'a> Runner<'a> {
                 ended.push((l, runs));
             }
         }
-        for (l, runs) in ended {
-            fold(l, runs);
+        if !ended.is_empty() {
+            fold(ended);
         }
         works
     }

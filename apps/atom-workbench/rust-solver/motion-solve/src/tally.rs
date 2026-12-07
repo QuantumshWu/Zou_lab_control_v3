@@ -129,18 +129,26 @@ impl Tally {
             }
         }
         if let Some(paths) = &mut self.paths {
-            for (trajectory, outcome) in &runs {
-                let points = self.times.iter().filter(|&&t| t > 0.0).map_while(|&t| reading_at(outcome, t).map(|r| (t, r.r, r.kappa))).collect();
-                let lost = match outcome.fate {
-                    Fate::Lost { t } => Some(t),
-                    _ => None,
-                };
-                paths.push(Path { number: trajectory.start.trajectory, points, lost });
-            }
+            // each run's path by itself on the pool, gathered in the runs' order
+            let times = &self.times;
+            let made: Vec<Path> = runs
+                .par_iter()
+                .map(|(trajectory, outcome)| {
+                    let points = times.iter().filter(|&&t| t > 0.0).map_while(|&t| reading_at(outcome, t).map(|r| (t, r.r, r.kappa))).collect();
+                    let lost = match outcome.fate {
+                        Fate::Lost { t } => Some(t),
+                        _ => None,
+                    };
+                    Path { number: trajectory.start.trajectory, points, lost }
+                })
+                .collect();
+            paths.extend(made);
         }
-        for (trajectory, mut outcome) in runs {
+        // the readings let go on the pool (each run's its own)
+        let mut runs = runs;
+        runs.par_iter_mut().for_each(|(_, outcome)| outcome.readings = Vec::new());
+        for (trajectory, outcome) in runs {
             debug_assert!(self.runs.last().is_none_or(|l| l.0.start.trajectory < trajectory.start.trajectory), "the runs in their numbers' order");
-            outcome.readings = Vec::new();
             self.runs.push((trajectory, outcome));
         }
     }
