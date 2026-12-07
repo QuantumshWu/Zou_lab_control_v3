@@ -31,6 +31,14 @@ thread_local! {
     static TABLE_POINT: std::cell::RefCell<(FoldPoint, Vec<Option<(motion_core::C64, [motion_core::C64; 3])>>)> = std::cell::RefCell::new((FoldPoint::default(), Vec::new()));
 }
 
+/// Tables bought and not yet attached (`Model::purchase`, `Model::attach`).
+pub struct Purchase {
+    plan: Option<Arc<Plan>>,
+    work: Work,
+    /// The purchase's wall seconds, for the trace line alone.
+    seconds: f64,
+}
+
 /// One P's run model (spec §7).
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -341,17 +349,28 @@ impl Model {
     /// fold that fails while buying is `Err` with its reason, the model's tables left as they were (the solve goes on
     /// with them, FINAL §2.3). Work: the purchase's.
     pub fn buy(&mut self, walked: &Walked) -> Result<Work, String> {
+        let bought = self.purchase(walked)?;
+        Ok(self.attach(bought))
+    }
+    /// `buy` in its two halves: the purchase, which reads the model alone (so anything else that reads it, the reported
+    /// trap, runs beside it), and `attach`, which puts the tables in front. `buy` is the two in a row.
+    pub fn purchase(&self, walked: &Walked) -> Result<Purchase, String> {
         let clock = motion_core::trace::on().then(std::time::Instant::now);
         let (plan, work) = self.with_side(|side| buy_tables(side, walked))?;
-        let bought = plan.is_some();
+        Ok(Purchase { plan, work, seconds: clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) })
+    }
+    /// The purchase's tables put in front of those bought before (`buy`). Work: the purchase's.
+    pub fn attach(&mut self, bought: Purchase) -> Work {
+        let Purchase { plan, work, seconds } = bought;
+        let any = plan.is_some();
         if let Some(p) = plan {
             self.plans.insert(0, p);
         }
         motion_core::trace::line("tables", || {
-            let what = if bought { self.plans[0].describe() } else { "none bought".to_string() };
-            format!("{what}; work {:.3e}; {:.2} s", work.0, clock.map_or(0.0, |c| c.elapsed().as_secs_f64()))
+            let what = if any { self.plans[0].describe() } else { "none bought".to_string() };
+            format!("{what}; work {:.3e}; {seconds:.2} s", work.0)
         });
-        Ok(work)
+        work
     }
     /// The node at (r, κ, t) from the model's pool (spec 13 §8, §9): off the first tables, the latest bought first,
     /// that read its point (each refusal counted), or the point fold where all refuse or none were bought. Guarantee: the split applied when the model splits; with

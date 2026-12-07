@@ -119,26 +119,33 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.clusters = setup.atom.clusters.iter().map(|c| c.states.clone()).collect();
     let duration = *request.times_us.last().unwrap();
     let mut g = build_g(&setup, duration)?;
-    let (reported, _) = setup.reported(&g)?;
+    // The wide tables (13 §2.3): bought before any node is walked, on the reach's bound -- the escape momentum, s from 0
+    // -- so the scout's nodes are read off tables, and later every node the scout's tables do not cover. Where they cannot
+    // be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes). The purchase
+    // reads the model alone, and so does the reported trap (the RS point's, not the tables'): the two run side by side,
+    // the tables attached after.
+    let (wide, reported) = rayon::join(
+        || {
+            let t1 = Instant::now();
+            (g.purchase(&Walked::bound(g.reach().kappa_escape)), t1.elapsed())
+        },
+        || setup.reported(&g),
+    );
+    let (reported, _) = reported?;
+    let (wide, bought) = wide;
+    let wide = wide.map(|p| g.attach(p)).unwrap_or_else(|why| {
+        record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
+        motion_core::Work(0.0)
+    });
     let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
-    record.stage_times_ms.push(("建模".into(), ms(started)));
+    record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));
 
-    // F, the model error's 32-state model, is a function of the setup alone: built on its own thread beside the wide
-    // purchase, the scout and the purchase (each of which runs on the pool), and handed to the pilot.
+    // F, the model error's 32-state model, is a function of the setup alone: built on its own thread beside the scout
+    // and the purchase (each of which runs on the pool), and handed to the pilot.
     let (model, scouted, f) = std::thread::scope(|scope| -> Result<_, String> {
         let f = scope.spawn(|| model_error::build_f_timed(&setup, duration));
-        // The wide tables (13 §2.3): bought before any node is walked, on the reach's bound -- the escape momentum, s from
-        // 0 -- so the scout's nodes are read off tables, and later every node the scout's tables do not cover. Where they
-        // cannot be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes).
-        let t1 = Instant::now();
-        let wide = g.buy(&Walked::bound(g.reach().kappa_escape)).unwrap_or_else(|why| {
-            record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
-            motion_core::Work(0.0)
-        });
-        let bought = t1.elapsed();
-
         let t0 = Instant::now();
         let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
         refuse_if_all_failed(&scouted.runs, &schedule)?;

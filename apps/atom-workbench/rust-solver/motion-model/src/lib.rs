@@ -24,7 +24,7 @@ pub use fold::{
     LegSum, Rs, SegmentShape, Table, TableTarget, Tweezer,
 };
 pub use memory::memory_at;
-pub use model::Model;
+pub use model::{Model, Purchase};
 pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes, Probing};
 pub use split::{parts_gap, GapElement, Split, SplitLayout, SplitRecord};
 pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};
