@@ -29,8 +29,9 @@ zlc_plugin.fit._MODELS = {'line': {'id': 'line', 'label': 'Line', 'parameters': 
     {'name': 'slope', 'unit_relation': 'inverse_axis_0'}, {'name': 'offset', 'unit_relation': 'value'}]}}
 
 
-def fake_fit(model, x, y, sigma=None, warm=None, sigma_dof=None):
-    """A straight line per row; a row with under three points fails."""
+def fake_fit(model, x, y, sigma=None, warm=None, sigma_dof=None, trials=None):
+    """A straight line per row; a row with under three points fails. These rows are means, not proportions."""
+    assert trials is None
     assert model == 'line' and y.shape[1] == x.size and (sigma is None or sigma.shape == y.shape)
     assert (sigma_dof is None) == (sigma is None) and (sigma_dof is None or sigma_dof.shape == y.shape)
     cells = y.shape[0]
