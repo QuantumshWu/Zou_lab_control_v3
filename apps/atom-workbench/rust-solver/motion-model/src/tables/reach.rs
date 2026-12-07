@@ -8,9 +8,15 @@
 //! - Per column, with R_c = A_c⁻¹ at the box's centre and N = E·|R_c|: where every row sum of N is below 1,
 //!   |R| ≤ |R_c|·Σ_k N^k elementwise (the Neumann series of (1 + ΔR_c)⁻¹; its spectral radius is below N's row-sum
 //!   norm) and the column's amplitude bound is |R_c|·y, y = Σ_k N^k·|X| summed until no entry changes (to round-off).
-//! - A box where some column's N is not so is halved while the largest row sum still falls against its parent box's;
-//!   where it no longer falls (a true singularity on the reach) or the box cannot be halved in floating point, the
-//!   failing columns' bounds on that box are infinite. The boxes are common to all columns.
+//! - A box where some column's N is not so is halved while halving can still make it so: N = E·|R_c| with E = h·|e − G_s|
+//!   + (δ_c + drift)·1 + wobble, and halving shrinks the first part alone, so the series can converge on a small enough
+//!   box only where the part that does not shrink, N₀ = ((δ_c + drift)·1 + wobble)·|R_c|, has every row sum below 1. A
+//!   failing box is halved while every failing column's N₀ is so at its centre; where some column's is not (no box,
+//!   however small, around that centre bounds it: a true singularity of the series on the reach) or the box cannot be
+//!   halved in floating point, the failing columns' bounds on that box are infinite. The boxes are common to all
+//!   columns. (Until 12-07 a box was halved only while the largest row sum fell against its parent's: a damped
+//!   resonance near the box's centre raises |R_c| on the first halving, so the rule stopped there with infinite bounds
+//!   that halving further would have made finite -- pgc1d's box [0, 0.5].)
 //! - It gives every folded block amplitude's elementwise upper bound.
 
 use motion_core::larger;
@@ -75,9 +81,9 @@ fn neumann_sum(n: &[f64], x: &[f64]) -> (Vec<f64>, Work) {
     }
 }
 
-/// One column on one box: its bounds (d entries) and N's largest row sum; none where A_c is singular (the box holds
-/// the singularity: its row sum infinite).
-fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_escape: f64) -> (Option<Vec<f64>>, f64, Work) {
+/// One column on one box: its bounds (d entries) and N's largest row sum, and N₀'s (the part of N halving does not
+/// shrink, module documentation); none where A_c is singular (the box holds the singularity: both row sums infinite).
+fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_escape: f64) -> (Option<Vec<f64>>, f64, f64, Work) {
     let d = block.b.rows;
     let (s_c, h) = (0.5 * (s_lo + s_hi), 0.5 * (s_hi - s_lo));
     let z = col.z + col.energy_slope * s_c;
@@ -89,14 +95,14 @@ fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_
         a.data[i * d + i] += C64::real(z);
     }
     let mut work = Work((d * d) as f64 * (2.0 + MOVED) + d as f64);
-    let Ok((lu, w)) = Lu::factor(&a) else { return (None, f64::INFINITY, work) };
+    let Ok((lu, w)) = Lu::factor(&a) else { return (None, f64::INFINITY, f64::INFINITY, work) };
     work += w;
     let (inverse, w) = lu.inverse();
     work += w;
     let r_abs: Vec<f64> = inverse.data.iter().map(|z| z.abs()).collect();
     work += Work((d * d) as f64 * (DIVISION + 3.0));
     if r_abs.iter().any(|v| !v.is_finite()) {
-        return (None, f64::INFINITY, work);
+        return (None, f64::INFINITY, f64::INFINITY, work);
     }
     // E = h·|e_a·1 − G_s| + (δ_c(s_hi) + drift)·1 + wobble.
     let scalar = col.doppler * kappa_escape * s_hi.sqrt() + col.drift;
@@ -127,13 +133,17 @@ fn column(block: &super::Affine, col: &ReachColumn, s_lo: f64, s_hi: f64, kappa_
     work += Work((d * d * d) as f64);
     let worst = (0..d).map(|i| n[i * d..(i + 1) * d].iter().sum::<f64>()).fold(0.0, larger);
     if !(worst < 1.0) {
-        return (None, worst, work);
+        // N₀'s row sums: (δ_c + drift)·Σ_j |R_c|[i, j] + Σ_k wobble[i, k]·Σ_j |R_c|[k, j].
+        let rows: Vec<f64> = (0..d).map(|k| r_abs[k * d..(k + 1) * d].iter().sum::<f64>()).collect();
+        let fixed = (0..d).map(|i| scalar * rows[i] + (0..d).map(|k| col.wobble[i * d + k] * rows[k]).sum::<f64>()).fold(0.0, larger);
+        work += Work((2 * d * d) as f64);
+        return (None, worst, fixed, work);
     }
     let (y, w) = neumann_sum(&n, &col.coupling);
     work += w;
     let bound: Vec<f64> = (0..d).map(|i| (0..d).map(|k| r_abs[i * d + k] * y[k]).sum()).collect();
     work += Work((d * d) as f64);
-    (Some(bound), worst, work)
+    (Some(bound), worst, 0.0, work)
 }
 
 /// `Reach::of` on the fold's side `t` (module documentation). Work: every box's columns, counted.
@@ -183,14 +193,15 @@ impl Reach {
 fn boxes_of(blocks: &[super::Affine], columns: &[ReachColumn], length: usize, kappa_escape: f64) -> Result<(Reach, Work), String> {
     let mut work = Work(0.0);
     let mut boxes = Vec::new();
-    let mut stack = vec![(0.0_f64, 1.0_f64, f64::INFINITY)];
-    while let Some((lo, hi, parent)) = stack.pop() {
+    let mut stack = vec![(0.0_f64, 1.0_f64)];
+    while let Some((lo, hi)) = stack.pop() {
         let mut bounds = vec![0.0_f64; length];
-        let (mut worst, mut held) = (0.0_f64, true);
+        // N₀'s largest row sum over the failing columns (module documentation): halving can help while it is below 1.
+        let (mut fixed, mut held) = (0.0_f64, true);
         for col in columns {
-            let (bound, w, wk) = column(&blocks[col.block], col, lo, hi, kappa_escape);
+            let (bound, _, f, wk) = column(&blocks[col.block], col, lo, hi, kappa_escape);
             work += wk;
-            worst = worst.max(w);
+            fixed = larger(fixed, f);
             let d = blocks[col.block].b.rows;
             match bound {
                 Some(b) => {
@@ -207,11 +218,11 @@ fn boxes_of(blocks: &[super::Affine], columns: &[ReachColumn], length: usize, ka
             }
         }
         let mid = 0.5 * (lo + hi);
-        if held || !(parent.is_infinite() || worst < parent) || !(mid > lo && mid < hi) {
+        if held || !(fixed < 1.0) || !(mid > lo && mid < hi) {
             boxes.push(IntensityBox { s_lo: lo, s_hi: hi, kappa_max: kappa_escape * hi.sqrt(), amplitude_bounds: bounds });
         } else {
-            stack.push((mid, hi, worst));
-            stack.push((lo, mid, worst));
+            stack.push((mid, hi));
+            stack.push((lo, mid));
         }
     }
     boxes.sort_by(|p, q| p.s_lo.total_cmp(&q.s_lo));
