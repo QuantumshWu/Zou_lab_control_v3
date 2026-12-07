@@ -68,19 +68,6 @@ pub const CHECKPOINT: Duration = Duration::from_secs(60);
 /// The random streams' seed (`random::Stream`). Source: the contract -- one request is reproduced bit for bit, so the
 /// seed is fixed (a request carries no seed).
 pub const SEED: u64 = 0;
-/// The ratio of successive changes past which the exact fold maps again (`16_refold_paths.md` §3). Source: the plan,
-/// PLAN l.362–365 -- at 0.4 the next map's error q/(1 − q) reaches two thirds of the last change [prototype
-/// s:refold.rs l.715–717].
-pub const MAP_AGAIN: f64 = 0.4;
-/// Anderson's window from the second map on (`16_refold_paths.md` §3). Source: the plan, PLAN l.362–365: Anderson(5)
-/// [prototype s:refold.rs l.719–720].
-pub const ANDERSON: usize = 5;
-/// The whole Anderson windows without a new least change past which an iteration has stopped converging
-/// (`16_refold_paths.md` §3): 4·(`ANDERSON` + 1) steps (Walker–Ni's window restarts). Source: the prototype
-/// [s:refold.rs l.859–879]. It moves speed alone, never an error: a map called stalled leaves τ_mem infinite
-/// (`memory_at`), and the split's prior then takes the whole run as its horizon (`split::choose_terms`, min(T, τ_mem)),
-/// the bound that folds the fewest terms; too small a count costs a slower model, too large the stalled iterations.
-pub const STALLED_WINDOWS: usize = 4;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Physical constants (SI 2019: h, k_B and c exact) and the solver's conversions.

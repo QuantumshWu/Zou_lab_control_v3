@@ -44,7 +44,7 @@
 //! **Conventions**: a beat slot's value is the rest frequency of its lab vector (`fold/slots.rs`), never with Doppler;
 //! the photon frequency's F_e is the carrier generator's value ν, the excited states' frame frequency
 //! (`photon_frequency`); the tweezer's focus field goes to the lab axes by the atom's one map (`Atom::lab_map`); the
-//! node's `fast_noise` is left None (the step makes the explicit model's K_f at its middle by `riccati`).
+//! node's `fast_noise` is left None.
 
 use motion_core::larger;
 mod atoms;

@@ -795,51 +795,6 @@ impl Drop for NodeRef {
     }
 }
 
-/// A dense point node (`PointNode`) as a flat node (tests only: the tests that build their nodes by hand or compare the two
-/// paths): its own layout with every channel component dense (n² entries), the decay copied per slot, the lift's
-/// values with zero gradients; classes by the point node's channels' class index, each `class` given.
-#[cfg(test)]
-impl Node {
-    pub(crate) fn from_point(old: &crate::node::PointNode, class: Class) -> Node {
-        let n = old.dimension;
-        let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value, wave: [0.0; 3] }).collect();
-        let mut classes: Vec<ClassLayout> = Vec::new();
-        let mut jump = Vec::new();
-        let mut jump_grad = Vec::new();
-        for ch in &old.channels {
-            while classes.len() <= ch.class {
-                classes.push(ClassLayout { class: class.clone(), components: Vec::new() });
-            }
-            for part in &ch.components {
-                let start = jump.len() as u32;
-                let mut entries = Vec::with_capacity(n * n);
-                for b in 0..n {
-                    for a in 0..n {
-                        entries.push((b as u16, a as u16));
-                        jump.push(part.value.data[b * n + a]);
-                        jump_grad.push(std::array::from_fn(|i| if part.gradient[i].rows == n { part.gradient[i].data[b * n + a] } else { C64::ZERO }));
-                    }
-                }
-                classes[ch.class].components.push(ComponentLayout { axis: ch.axis as u8, slot: part.slot as u32, reference: 0, start, end: jump.len() as u32, entries });
-            }
-        }
-        let n_q = if old.lift.data.is_empty() { 0 } else { old.lift.rows };
-        let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new(), uid: Default::default() });
-        let mut node = Node::template(&layout);
-        node.elements.copy_from_slice(&old.elements);
-        for (k, d) in old.decay.iter().enumerate() {
-            node.decay[k * n * n..(k + 1) * n * n].copy_from_slice(&d.data);
-        }
-        node.jump = jump;
-        node.jump_grad = jump_grad;
-        if n_q > 0 {
-            node.lift = old.lift.data.clone();
-        }
-        node.work = old.work;
-        node
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
