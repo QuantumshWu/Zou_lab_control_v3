@@ -241,7 +241,7 @@ spawned -> ready -> open -> (idle <-> running) -> closing -> closed
 | prepare (node) | `query {instance, name: "prepare_run", values, devices, resources, source_signal}` | projects and builds a candidate with read-only device proxies; the active run is untouched | `{prepared: token}` |
 | discard (node) | `run.discard {instance, prepared}` | releases an unstarted candidate; idempotent | `{}` |
 | start (node) | `run.start {instance, run, prepared?, values, devices, resources, source_signal, run_directory, origin}` | consumes the prepared candidate and binds its proxies to the acquired run; without a token, builds on the run thread for direct SDK clients | `{run}` immediately; terminal via tokenized `run.begin_terminal` / `run.finish` requests |
-| stop (node) | event `run.stop {instance, run}` | sets the run's cancel flag | none |
+| stop (node) | event `run.stop {instance, run}` | sets the run's cancel flag; a run that has not left 2 s later is stopped by the host (section 4) | none |
 | told (node) | event `run.watched {instance, run, watch, told: {value} or {error}}` | a read the run watches (`ctx.watch`) changed: its newest answer, kept for the run | none |
 | health | `ping` | answered by the reader thread (proves the interpreter and GIL are alive) | `{}` |
 | catalogue (process) | `describe {packages}` | imports every leaf module on a thread of its own | the descriptor document (section 2) |
@@ -329,6 +329,22 @@ handled by the reader thread and never wait for the lane. A node's `execute` run
 run thread, so `query`, `run.stop` and device-call replies stay responsive while
 a run is in progress. Long operations take bounded timeouts and check
 `ctx.cancel_requested()` (v2's rule: a blocking read is interrupted between reads).
+
+The host enforces Stop (`zlc_plugin.host._Stopper`). `STOP_GRACE_SECONDS` (2 s) after a
+Stop -- counted from the end of the core request or device call under way when it came --
+a run still running gets `RunStopped` raised in its thread (`PyThreadState_SetAsyncExc`),
+again every 2 s until it leaves; it ends `stopped`, its `finally` blocks run. The grace
+is ten times the slowest cooperative poll in the framework (the 0.2 s delivery wait;
+camera reads and settles poll every 50 ms), so a node that checks lands well inside
+it, and about as long as an operator waits before pressing Stop again. It never lands
+inside a request to the core, a device call, an arena allocation or `seal_terminal`
+(once sealed, the run is the core's and no longer stopped); a call the run makes after
+the grace is refused at once with `RunStopped`. While the run is handling an exception
+(an `except` or `finally` under way) it waits four graces, so cleanup is not cut short
+by the first. The exception lands between bytecodes: a C call under way (a numpy SVD)
+finishes first. The run's error then says `Stop was not answered within 2 s; the host
+stopped the run at <node module:line (function)>`, the innermost line of the node's
+package; the console ends the run with `<node> stopped: <that>` (a warning), once.
 A device type may name adapter calls its adapter answers concurrently
 (`DeviceType(concurrent=(...))`, descriptor `concurrent`): an `spi` request for a
 named method, a `command` of a named command, or `make_safe` when it is named, runs
@@ -914,7 +930,7 @@ the handle. Catalogue/discovery/resolve together admit four calls per process.
 Overload is an explicit `refused` reply, never an unbounded thread or queue.
 
 On expiry the caller gets `timeout`. A callee already executing is not interrupted (a running operation stops cooperatively, through
-its bounded timeouts or the run's `run.stop`). An instance that leaves a request
+its bounded timeouts or the run's `run.stop`; a run's own code that does not is stopped by the host, section 4). An instance that leaves a request
 unanswered for deadline + 5 s is **unresponsive**: the core marks it failed, seals
 its running generation as failed with that reason and tells the process `abandon`;
 the process and its other instances carry on. A new Open is explicitly refused while

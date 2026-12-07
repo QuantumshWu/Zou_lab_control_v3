@@ -502,14 +502,19 @@ class RunContext:
         ``partial`` says the committed data is a cut-short prefix.
         """
 
-        decision = self._request("run.begin_terminal", {"accept_stop": bool(accept_stop), "partial": bool(partial)})
+        from .host import _guarded
+
         run = self._run
-        with run.lock:
-            # Cached acknowledgement only: the core arbitrates Stop vs terminal.
-            run.terminal_token = str(decision["token"])
-            run.sealed = True
-            run.stop_accepted = bool(decision["stop_accepted"])
-            run.partial = bool(decision["partial"])
+        # One guarded step (host ``_Stopper``): the run knows it is sealed before a Stop's
+        # interrupt could land after the core sealed it.
+        with _guarded():
+            decision = self._request("run.begin_terminal", {"accept_stop": bool(accept_stop), "partial": bool(partial)})
+            with run.lock:
+                # Cached acknowledgement only: the core arbitrates Stop vs terminal.
+                run.terminal_token = str(decision["token"])
+                run.sealed = True
+                run.stop_accepted = bool(decision["stop_accepted"])
+                run.partial = bool(decision["partial"])
 
     def register_partial_exit_writer(self, writer: Any) -> None:
         """The Task's one writer of what a stopped or failed run leaves: called

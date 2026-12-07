@@ -495,6 +495,44 @@ fn a_run_asks_for_fits_on_lent_arrays_and_its_stop_ends_them() {
     host.shutdown();
 }
 
+/// A Stop the node's code never looks at still ends its run, stopped, within the plugin host's grace
+/// (`zlc_plugin.host.STOP_GRACE_SECONDS`, 2 s) and the C call under way: its `finally` still asks
+/// the core its cleanup, and the run's end says where the host stopped it. Before the host enforced
+/// Stop, neither run ended.
+#[test]
+fn a_stop_the_node_ignores_is_enforced_by_the_host() {
+    let Some((host, _runtime, _safe, events)) = host() else { return };
+    host.open("unheeding", "unheeding", json!({}), json!({})).unwrap();
+    for (mode, bound) in [("python", 3.5), ("numpy", 8.0)] {
+        let run = host.start_run("unheeding", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({"mode": mode}),
+            devices: Default::default(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator, resources: json!({}),
+            source_signal: None, run_directory: None, outputs: Default::default(), record_devices: false }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let stopped = std::time::Instant::now();
+        host.stop_run("unheeding", &run).unwrap();
+        let mut cleaned = false;
+        let (outcome, error) = loop {
+            match events.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{mode}: the run did not end within 30 s of its Stop")) {
+                HostEvent::Request { run: id, ticket, op, params, .. } if id == run => {
+                    assert_eq!((op.as_str(), &params["command"]), ("core", &json!("cleanup")));
+                    cleaned = true;
+                    host.respond(ticket, Ok(json!({})));
+                }
+                HostEvent::RunFinished { run: id, outcome, error, .. } if id == run => break (outcome, error),
+                HostEvent::Failed { reason, .. } => panic!("plugin failed: {reason}"),
+                _ => {}
+            }
+        };
+        let took = stopped.elapsed().as_secs_f64();
+        assert_eq!(outcome, "stopped", "{mode}: {error:?}");
+        assert!(took < bound, "{mode}: ended {took:.2} s after its Stop");
+        assert!(cleaned, "{mode}: its finally ran");
+        let said = error.as_ref().and_then(|error| error["message"].as_str()).unwrap_or_default();
+        assert!(said.contains("the host stopped the run at zlc_test_plugins.nodes.unheeding.logic_node:"), "{mode}: {said}");
+    }
+    host.shutdown();
+}
+
 /// A device a run only reads is handed to it without a claim: it may call what the device lists as
 /// reads and nothing else, and the device stays free for whoever holds or uses it.
 #[test]

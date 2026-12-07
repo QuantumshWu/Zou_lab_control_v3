@@ -12,6 +12,7 @@ run on threads of their own.
 from __future__ import annotations
 
 from collections import Counter
+import ctypes
 import inspect
 import itertools
 import json
@@ -149,41 +150,50 @@ class Process:
     # --------------------------------------------------------------- sending
 
     def send(self, message: dict[str, Any]) -> None:
-        self.channel.send(message)
+        # A frame half written would end the channel: a stopped run is never interrupted inside one.
+        with _guarded():
+            self.channel.send(message)
 
     def reply(self, identity: int, result: Any = None, *, error: BaseException | None = None,
               kind: str | None = None, plain: bool = False) -> None:
-        if error is not None:
-            self.send({"t": "res", "id": identity, "error": error_payload(error, kind=kind)})
-            return
-        value, blocks = self.encode(result, plain=plain)
-        self.send({"t": "res", "id": identity, "ok": value, "blocks": blocks})
+        with _guarded():
+            if error is not None:
+                self.send({"t": "res", "id": identity, "error": error_payload(error, kind=kind)})
+                return
+            value, blocks = self.encode(result, plain=plain)
+            self.send({"t": "res", "id": identity, "ok": value, "blocks": blocks})
 
     def event(self, op: str, params: dict[str, Any], *, plain: bool = False) -> None:
-        value, blocks = self.encode(params, plain=plain)
-        self.send({"t": "evt", "op": op, "p": value, "blocks": blocks})
+        with _guarded():
+            value, blocks = self.encode(params, plain=plain)
+            self.send({"t": "evt", "op": op, "p": value, "blocks": blocks})
 
     def request(self, op: str, params: dict[str, Any], *, deadline_ms: int | None = None) -> Any:
-        """Ask the core and wait for its answer; remote errors are raised here."""
+        """Ask the core and wait for its answer; remote errors are raised here.
 
-        identity = next(self._ids)
-        pending = _Pending()
-        with self._pending_lock:
-            if self._closed:
-                raise PluginError("cancelled", "the plugin channel is closing")
-            self._pending[identity] = pending
-        value, blocks = self.encode(params)
-        message: dict[str, Any] = {"t": "req", "id": identity, "op": op, "p": value, "blocks": blocks}
-        if deadline_ms is not None:
-            message["deadline_ms"] = int(deadline_ms)
-        self.send(message)
-        pending.event.wait()
-        answer = pending.message
-        assert answer is not None
-        if "error" in answer:
-            _discard_frame(self, answer)
-            raise_remote(answer["error"])
-        return _decode_frame(self, answer, "ok")
+        On a run thread the whole round trip is one guarded call (``_Stopper``): a stopped
+        run is interrupted before it asks or after its answer, never while a device or the
+        core acts on its request -- that call ends by its own deadline or the core's Stop."""
+
+        with _guarded():
+            identity = next(self._ids)
+            pending = _Pending()
+            with self._pending_lock:
+                if self._closed:
+                    raise PluginError("cancelled", "the plugin channel is closing")
+                self._pending[identity] = pending
+            value, blocks = self.encode(params)
+            message: dict[str, Any] = {"t": "req", "id": identity, "op": op, "p": value, "blocks": blocks}
+            if deadline_ms is not None:
+                message["deadline_ms"] = int(deadline_ms)
+            self.send(message)
+            pending.event.wait()
+            answer = pending.message
+            assert answer is not None
+            if "error" in answer:
+                _discard_frame(self, answer)
+                raise_remote(answer["error"])
+            return _decode_frame(self, answer, "ok")
 
     def release_lease(self, lease: int) -> None:
         """Called by a read's finalizer: only enqueues."""
@@ -517,6 +527,8 @@ class Instance:
         self.description = _Description()
         #: ``device=<identity>``: how this device's own log lines end (v2 identity_token).
         self.log_token: str | None = None
+        #: The module its type was declared in (``open``'s ``module``): a stopped run names where in its own code it was.
+        self.module = ""
         self.runs: dict[str, Run] = {}
         self.prepared: dict[str, tuple[object, dict[str, Any]]] = {}
         self.lane: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=_LANE_REQUESTS + 1)
@@ -551,7 +563,7 @@ class Instance:
             # Open/SDK call, nor miss a handle that Open has not returned yet.
             runs = list(self.runs.values())
             for run in runs:
-                run.cancel.set()
+                run.stop(force=True)
             for run in runs:
                 run.thread.join()
             try:
@@ -590,7 +602,7 @@ class Instance:
     def abandon(self) -> None:
         self.abandoned = True
         for run in list(self.runs.values()):
-            run.cancel.set()
+            run.stop(force=True)
         try:
             self.lane.put_nowait(None)  # one reserved control slot; never block the reader
         except queue.Full:
@@ -727,7 +739,7 @@ class Instance:
     def shutdown(self, *, wait: bool = True) -> None:
         self._shutdown_requested.set()
         for run in list(self.runs.values()):
-            run.cancel.set()
+            run.stop(force=True)
         try:
             self.lane.put_nowait(None)  # one reserved control slot; never block the reader
         except queue.Full:
@@ -738,9 +750,7 @@ class Instance:
     def stop_run(self, run: str) -> None:
         current = self.runs.get(run)
         if current is not None:
-            with current.lock:
-                if not current.sealed:
-                    current.cancel.set()
+            current.stop()
 
     def device(self) -> DeviceType:
         if not isinstance(self.declared, DeviceType) or self.adapter is None:
@@ -785,6 +795,7 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     instance.close_device()
     declared = find(str(params["type_id"]), str(params["module"]))
     instance.declared = declared
+    instance.module = str(params["module"])
     if isinstance(declared, DeviceType):
         values = _projected(declared.project, params.get("parameters"))
         instance.values = values
@@ -859,7 +870,7 @@ def _configure(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
 def _close(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     runs = list(instance.runs.values())
     for run in runs:
-        run.cancel.set()
+        run.stop(force=True)
     for run in runs:
         run.thread.join(timeout=10.0)
         if run.thread.is_alive():
@@ -1291,6 +1302,251 @@ def _proxy_class(tokens: tuple[str, ...], tunable: bool, reads: tuple[str, ...] 
     return _PROXY_CLASSES[key]
 
 
+#: How long a stopped run has to leave by itself before the host stops it (seconds; ``_Stopper``).
+#:
+#: A run that honours Stop sees it within its slowest poll: a camera read slice (50 ms,
+#: ``zlc_atom.nodes.camera.measurement``), a settle loop's 50 ms, a processor's wait for its next
+#: delivery (0.2 s, ``Run._process``).  The rest of a device or core call that was under way when
+#: Stop came is not counted: such a call ends by its own deadline or by the core's Stop, and the
+#: run then still sees Stop and leaves as it means to (its stopped prefix sealed, its device left
+#: as it should be).  Two seconds is ten times the slowest of those polls, so the interpreter lock
+#: held by the other instances of this process cannot cut a cooperative stop short; and it is
+#: about as long as an operator waits after Stop before pressing it again.
+STOP_GRACE_SECONDS = 2.0
+#: How often the host looks whether a stopped run has left.
+_STOP_TICK_SECONDS = 0.05
+
+_SET_ASYNC_EXC = ctypes.pythonapi.PyThreadState_SetAsyncExc
+_SET_ASYNC_EXC.argtypes = (ctypes.c_ulong, ctypes.py_object)
+_SET_ASYNC_EXC.restype = ctypes.c_int
+#: The same call with a null exception: clears one raised but not yet delivered.
+_CLEAR_ASYNC_EXC = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p)(("PyThreadState_SetAsyncExc", ctypes.pythonapi))
+
+#: The run thread's own stopper (``_guarded``).
+_RUN_THREAD = threading.local()
+#: Run threads whose node code runs, by thread id: who an interrupt landed in.
+_STOPPERS: dict[int, "_Stopper"] = {}
+
+
+class RunStopped(BaseException):
+    """A run's Stop, raised by the host in a run whose code did not leave by itself within
+    :data:`STOP_GRACE_SECONDS` of its own time (``_Stopper``).
+
+    A ``BaseException``, as ``KeyboardInterrupt`` is: a node's ``except Exception`` around a fit
+    must not take it for that fit's failure and go on to the next one.  ``finally`` blocks run
+    as for any exception, so a device is left as its run's cleanup leaves it.
+    """
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*(args or (f"the run did not leave within {STOP_GRACE_SECONDS:g} s of its Stop; the host stopped it",)))
+        # Raised by the interpreter where the run's code was: it is the frame below this one.
+        stopper = _STOPPERS.get(threading.get_ident())
+        if stopper is not None:
+            stopper.delivered(sys._getframe(1))
+
+
+class _Unguarded:
+    """The guard of a thread that is no run's: nothing to hold off."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+
+_UNGUARDED = _Unguarded()
+
+
+def _guarded() -> "_Stopper | _Unguarded":
+    """What holds off a Stop's interrupt on this thread while it is in a call to the core or a send."""
+
+    return getattr(_RUN_THREAD, "stopper", None) or _UNGUARDED
+
+
+def _where(frame: Any) -> str:
+    """``module:line (function)`` of one frame."""
+
+    return f"{frame.f_globals.get('__name__', '?')}:{frame.f_lineno} ({frame.f_code.co_name})"
+
+
+#: How much longer a run may stay inside an ``except`` or ``finally`` block once it is due to be
+#: stopped (``_Stopper``): a handler that long is not its cleanup.
+_HANDLER_GRACE_FACTOR = 3
+
+
+class _Stopper:
+    """Makes a run's Stop end the run whatever its code does (PLUGIN_PROTOCOL §7).
+
+    Stop sets the run's cancel flag, and a run that honours it leaves.  One that does not --
+    a loop of fits that never looks at the flag -- is stopped by the host: once
+    :data:`STOP_GRACE_SECONDS` have passed since the Stop, :class:`RunStopped` is raised in its
+    thread at its next bytecode, and again whenever that long has passed since the last one
+    landed (an ``except BaseException`` or a finalizer swallowed it).  A C call runs to its end
+    first (one SVD), and the exception lands when it returns.
+
+    Never interrupted:
+
+    - a call to the core or a send (``Process.request``, ``Process.send``: a device call, a fit,
+      a read): *guarded*.  An interrupt raised just before one is withdrawn and raised again
+      after it.  The rest of a call under way at the Stop is not counted in the grace; calls the
+      run makes after the Stop are (a loop of device calls that never looks at Stop is stopped);
+    - an ``except`` or ``finally`` block, for :data:`_HANDLER_GRACE_FACTOR` grace periods more:
+      a run leaving by an exception -- the host's or its own -- runs its cleanup whole (a tone
+      scan ended, a camera disarmed);
+    - before the node's code begins and after it has returned (the terminal handshake, the exit
+      writer), and once the run is sealed (``seal_terminal``: its terminal commit is not
+      cancellable).
+
+    The run then ends as any stopped run: ``finally`` blocks run, the core decides ``stopped``.
+    It says once that the host stopped it: its ``stopped`` outcome carries the error
+    :meth:`ending` -- where the run's own code was when the first interrupt landed -- which the
+    operator reads as the run's end line and the journal keeps with the run's end.
+    """
+
+    def __init__(self, run: "Run") -> None:
+        self._run = run
+        self._lock = threading.RLock()
+        self._thread_id: int | None = None
+        self._open = False
+        self._closed = False
+        self._guards = 0
+        self._armed = False
+        #: When the grace began: the Stop, the end of the call under way at the Stop, or the last landing (None: not yet).
+        self._since: float | None = None
+        #: Raised and not yet landed.
+        self._pending = False
+        self.interrupts = 0
+        #: Where the run's code was when the first interrupt landed: (its node's own frame, the innermost one).
+        self.landed: tuple[str, str] | None = None
+
+    # ------------------------------------------------------------- the run thread
+
+    def open(self) -> None:
+        """The node's own code begins on this thread."""
+
+        with self._lock:
+            self._thread_id = threading.get_ident()
+            _STOPPERS[self._thread_id] = self
+            self._open = True
+
+    def close(self) -> None:
+        """The node's own code has returned: nothing is raised in this thread from now on."""
+
+        with self._lock:
+            self._open, self._closed = False, True
+            if self._thread_id is not None:
+                _STOPPERS.pop(self._thread_id, None)
+                if self._pending:
+                    _CLEAR_ASYNC_EXC(self._thread_id, None)
+                    self._pending = False
+
+    def __enter__(self) -> "_Stopper":
+        with self._lock:
+            if self._guards == 0 and self._overdue(sys.exc_info()[1] is not None):
+                # A run overdue that goes to make another call is stopped here, before it asks:
+                # a loop of calls is never between two of them when the watcher looks.
+                self._pending = True
+                self.interrupts += 1
+                raise RunStopped()
+            self._guards += 1
+            try:
+                if self._pending:
+                    # Raised but not landed: withdrawn, and raised again once the call is over.
+                    _CLEAR_ASYNC_EXC(self._thread_id, None)
+                    self._pending = False
+            except BaseException:
+                self._guards -= 1
+                raise
+        return self
+
+    def _overdue(self, handling: bool) -> bool:
+        """Whether the run is due to be stopped now (lock held): see the class docstring."""
+
+        if not self._armed or not self._open or self._closed or self._pending or self._since is None:
+            return False
+        with self._run.lock:
+            if self._run.sealed:
+                return False
+        waited = time.monotonic() - self._since
+        return waited >= STOP_GRACE_SECONDS and (not handling or waited >= (1 + _HANDLER_GRACE_FACTOR) * STOP_GRACE_SECONDS)
+
+    def __exit__(self, *_exc: object) -> bool:
+        with self._lock:
+            self._guards -= 1
+            if self._guards == 0 and self._armed and self._since is None:
+                self._since = time.monotonic()  # the call under way at the Stop is over
+        return False
+
+    def delivered(self, frame: Any) -> None:
+        """An interrupt landed in ``frame`` (called from :class:`RunStopped` on the run thread)."""
+
+        with self._lock:
+            if not self._pending:
+                return
+            self._pending = False
+            self._since = time.monotonic()
+            if self.landed is None:
+                # The SDK's own frames (a call stopped before it asked) say nothing of the run.
+                while frame.f_back is not None and str(frame.f_globals.get("__name__", "")).startswith("zlc_plugin."):
+                    frame = frame.f_back
+                own = innermost = _where(frame)
+                package = self._run.instance.module.rpartition(".")[0]
+                walk = frame
+                while package and walk is not None:
+                    name = str(walk.f_globals.get("__name__", ""))
+                    if name == package or name.startswith(package + "."):
+                        own = _where(walk)
+                        break
+                    walk = walk.f_back
+                self.landed = (own, innermost)
+
+    # ------------------------------------------------------------- Stop
+
+    def arm(self) -> None:
+        """The run was asked to stop: watch that it leaves (idempotent)."""
+
+        with self._lock:
+            if self._armed:
+                return
+            self._armed = True
+            self._since = None if self._guards else time.monotonic()
+        threading.Thread(target=self._enforce, name=f"zlc-stop-{self._run.instance.name}", daemon=True).start()
+
+    def _enforce(self) -> None:
+        run = self._run
+        while True:
+            if run.thread.ident is None:  # armed between the run's registration and its start
+                time.sleep(_STOP_TICK_SECONDS)
+                continue
+            run.thread.join(_STOP_TICK_SECONDS)
+            if not run.thread.is_alive():
+                return
+            with self._lock:
+                with run.lock:
+                    sealed = run.sealed
+                if sealed or self._closed:
+                    return  # a terminal commit is never interrupted; a returned run needs none
+                if self._guards or not self._overdue(sys._current_exceptions().get(self._thread_id) is not None):
+                    continue
+                if _SET_ASYNC_EXC(self._thread_id, RunStopped) == 1:
+                    self._pending = True
+                    self.interrupts += 1
+
+    def ending(self, failure: BaseException | None) -> dict[str, Any] | None:
+        """How a stopped run says it was stopped by the host (``run.finish``'s error of a
+        ``stopped`` run): where its own code was, with the traceback the interrupt left; None
+        when the run left by itself."""
+
+        if self.landed is None:
+            return None
+        own, innermost = self.landed
+        inside = "" if innermost == own else f", inside {innermost}"
+        payload = error_payload(failure if isinstance(failure, RunStopped) else RunStopped(), kind="cancelled")
+        payload["message"] = f"Stop was not answered within {STOP_GRACE_SECONDS:g} s; the host stopped the run at {own}{inside}"
+        return payload
+
+
 class Run:
     """One Start..terminal of a node instance, on its own thread."""
 
@@ -1318,6 +1574,20 @@ class Run:
         #: The reads it watches (ctx.watch), by name: what the core last told of each.
         self.watches: dict[str, Any] = {}
         self.thread = threading.Thread(target=self._main, name=f"zlc-run-{instance.name}", daemon=True)
+        #: What ends this run when its Stop is not answered (``_Stopper``).
+        self.stopper = _Stopper(self)
+
+    def stop(self, *, force: bool = False) -> None:
+        """Stop this run: its cancel flag, and the host's interrupt should its code not
+        leave by itself (``_Stopper``). A sealed run's terminal commit is never
+        interrupted; only ``force`` (its instance closing or its channel gone) still
+        sets the flag of a sealed run, as it always did."""
+
+        with self.lock:
+            if self.sealed and not force:
+                return
+            self.cancel.set()
+        self.stopper.arm()
 
     def deliver(self, identity: int, params: dict[str, Any]) -> None:
         """Queue one delivery for the run thread, which answers it; refuse one that comes after the end."""
@@ -1433,7 +1703,11 @@ class Run:
     def _main(self) -> None:
         process = self.instance.process
         intent, result, failure = "success", None, None
+        _RUN_THREAD.stopper = self.stopper
         try:
+            # From here until the node's own code has returned, a Stop it does not answer is
+            # enforced (``_Stopper``).
+            self.stopper.open()
             node = self.prepared_node
             if node is None:
                 values = _projected(self.declared.project, self.params.get("values"))
@@ -1457,6 +1731,15 @@ class Run:
             intent, failure = "invalid", invalid.cause
         except BaseException as error:  # noqa: BLE001 -- cleanup runs before the terminal
             intent, failure = "error", error
+        # The node's code is over: nothing interrupts the terminal handshake, the exit writer
+        # or the finish. An interrupt raised as it returned is moot (its Stop is the core's to
+        # record), and the one place it can land is this call.
+        for _attempt in range(3):
+            try:
+                self.stopper.close()
+                break
+            except RunStopped:
+                continue
         try:
             decision = self.context._request("run.begin_terminal", {
                 "accept_stop": True, "partial": self.partial, "finalizing": True, "intent": intent,
@@ -1467,6 +1750,9 @@ class Run:
             error = None
             if failure is not None and outcome != "stopped":
                 error = error_payload(failure, kind="invalid") if intent == "invalid" else error_payload(failure)
+            elif outcome == "stopped":
+                # Only a Stop the host had to enforce says how it ended (the operator's line, the journal's run end).
+                error = self.stopper.ending(failure)
             if self.exit_failure is not None:
                 error = error_payload(self.exit_failure)
             # Finish is the core's restart barrier. Retire the local runner and
@@ -1550,7 +1836,9 @@ def allocate(shape: tuple[int, ...] | int, dtype: Any) -> Any:
     arena = process().arena
     if arena is None:
         raise RuntimeError("the plugin host has not completed its handshake")
-    return arena.allocate(shape, dtype)
+    # The arena's books change under one lock: a stopped run is not interrupted halfway through them.
+    with _guarded():
+        return arena.allocate(shape, dtype)
 
 
 def main() -> int:
