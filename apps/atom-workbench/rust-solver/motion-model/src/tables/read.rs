@@ -997,9 +997,12 @@ fn interpolation(fold: &FoldPlan, tables: &Tables, piece: usize, point: &Point, 
         let leg = matches!(fam.kind, crate::fold::FamilyKind::Leg);
         let at = mods.len();
         for j in 0..if leg { 1 } else { terms } {
+            // |c| as √(re² + im²), no `hypot` call: these moduli are of order one (no overflow), and a modulus that
+            // underflows adds below the sum's last place
+            let modulus = |c: C64| (c.re * c.re + c.im * c.im).sqrt();
             mods.push((0..r).fold((0.0, 0.0), |(a, b), k| {
                 let (v, g) = sc.phi[f][j * r + k];
-                (a + v.abs(), b + g.iter().map(|x| x.abs()).fold(0.0, larger))
+                (a + modulus(v), b + g.iter().map(|&x| modulus(x)).fold(0.0, larger))
             }));
         }
         sc.moduli_at.resize(fold.families.len(), 0);
