@@ -575,6 +575,40 @@ fn bmv(l: &Lay, xr: &[f64], xi: &[f64], vr: &[f64], vi: &[f64], or_: &mut [f64],
     }
 }
 
+/// Two independent `bmv`s side by side, o1 = X1·v1 and o2 = X2·v2: each register's sums the one `bmv` makes, in its
+/// order (the same numbers); the two chains interleaved, so each waits less on its own last multiply-add.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn bmv2(l: &Lay, x1: (&[f64], &[f64]), v1: (&[f64], &[f64]), o1: (&mut [f64], &mut [f64]), x2: (&[f64], &[f64]), v2: (&[f64], &[f64]), o2: (&mut [f64], &mut [f64])) {
+    for b in 0..l.nb {
+        let (m, so, po) = (l.size[b], l.soff[b], l.poff[b]);
+        let (avr, avi) = (&v1.0[so..so + m], &v1.1[so..so + m]);
+        let (bvr, bvi) = (&v2.0[so..so + m], &v2.1[so..so + m]);
+        for r0 in (0..m).step_by(LANES) {
+            let k = (m - r0).min(LANES);
+            let (mut ar, mut ai, mut br_, mut bi_) = (F4::zero(), F4::zero(), F4::zero(), F4::zero());
+            for c in 0..m {
+                let (pr, pi) = (F4::splat(avr[c]), F4::splat(avi[c]));
+                let (qr, qi) = (F4::splat(bvr[c]), F4::splat(bvi[c]));
+                let (cr, ci) = (F4::load_n(x1.0, po + c * m + r0, k), F4::load_n(x1.1, po + c * m + r0, k));
+                let (dr, di) = (F4::load_n(x2.0, po + c * m + r0, k), F4::load_n(x2.1, po + c * m + r0, k));
+                ar = cr.fma(pr, ar);
+                br_ = dr.fma(qr, br_);
+                ar = ci.fnma(pi, ar);
+                br_ = di.fnma(qi, br_);
+                ai = cr.fma(pi, ai);
+                bi_ = dr.fma(qi, bi_);
+                ai = ci.fma(pr, ai);
+                bi_ = di.fma(qr, bi_);
+            }
+            ar.store_n(o1.0, so + r0, k);
+            ai.store_n(o1.1, so + r0, k);
+            br_.store_n(o2.0, so + r0, k);
+            bi_.store_n(o2.1, so + r0, k);
+        }
+    }
+}
+
 /// out(r, c) = a_r·b_c per block (b_c conjugated when CONJ), four rows at a time, each four rows' a once for every
 /// column. The rows' groups from the last: a last group's extra lanes land on the next column's first rows, which the
 /// first group writes after it (`F4::store_n`).
@@ -717,12 +751,11 @@ fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: 
 /// the dense output's booking of its partial gaps, `TAYLOR`).
 fn second_term(l: &Lay, a: (&[f64], &[f64]), b: (&[f64], &[f64]), f: f64, yr: &[f64], yi: &[f64], sc: &mut AdvScratch) {
     let ns = l.ns;
-    let AdvScratch { w2r, w2i, v1r, v1i, v2r, v2i, .. } = sc;
-    // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2)
-    bmv(l, a.0, a.1, yr, yi, v1r, v1i);
-    bmv(l, b.0, b.1, v1r, v1i, w2r, w2i);
-    bmv(l, b.0, b.1, yr, yi, v1r, v1i);
-    bmv(l, a.0, a.1, v1r, v1i, v2r, v2i);
+    let AdvScratch { w2r, w2i, v1r, v1i, v2r, v2i, ur, ui, .. } = sc;
+    // w2 = A_b(A_a y), v2 = A_a(A_b y), then w2 = f(w2 − v2): the two inner products side by side (A_b y in u, which
+    // the Taylor terms after write before they read), then the two outer ones
+    bmv2(l, a, (yr, yi), (v1r, v1i), b, (yr, yi), (ur, ui));
+    bmv2(l, b, (v1r, v1i), (w2r, w2i), a, (ur, ui), (v2r, v2i));
     for j in 0..ns {
         w2r[j] = f * (w2r[j] - v2r[j]);
         w2i[j] = f * (w2i[j] - v2i[j]);
@@ -753,6 +786,24 @@ fn difference(a: &[f64], b: &[f64], out: &mut [f64]) {
     for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
         *o = x - y;
     }
+}
+
+/// `node_rest` without and with `gap` at once (the two products by V side by side, `bmv2`): the same two numbers.
+fn node_rests(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch) -> (f64, f64) {
+    let ns = l.ns;
+    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, w2r, w2i, tr, ti, v2r, v2i } = sc;
+    for j in 0..ns {
+        ur[j] = wk.er[j] * acc_r[j] - wk.ei[j] * acc_i[j];
+        ui[j] = wk.er[j] * acc_i[j] + wk.ei[j] * acc_r[j];
+        tr[j] = wk.er[j] * w2r[j] - wk.ei[j] * w2i[j];
+        ti[j] = wk.er[j] * w2i[j] + wk.ei[j] * w2r[j];
+    }
+    bmv2(l, (v_r, v_i), (ur, ui), (v1r, v1i), (v_r, v_i), (tr, ti), (v2r, v2i));
+    let rest = |a: &[f64], b: &[f64]| {
+        let d: f64 = a[..ns].iter().zip(&b[..ns]).map(|(a, b)| a * a + b * b).sum();
+        2.0 * (d / nrm.max(f64::MIN_POSITIVE)).sqrt()
+    };
+    (rest(v1r, v1i), rest(v2r, v2i))
 }
 
 /// Node i's pair arrays in a pair store (2·npp a node, `LANES` places after the last): its real and imaginary parts,
@@ -2384,8 +2435,7 @@ impl Kernel {
             if self.has_coupling {
                 // the node's rest, and that of a dense reading inside the gap before it: the gap's start node's rest
                 // and the gap's second Magnus term, which a partial gap leaves out (`TAYLOR`)
-                let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
-                let o2 = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true);
+                let (r, o2) = node_rests(l, &self.v_r, &self.v_i, wk, nrm, ad);
                 self.walk_err = self.walk_err.max(r).max(prev_rest + o2);
                 prev_rest = r;
             }
@@ -2726,8 +2776,7 @@ impl Kernel {
                 let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
                 if self.has_coupling {
                     // the node's rest, and a dense reading's inside the gap before it (`TAYLOR`)
-                    let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
-                    let o2 = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true);
+                    let (r, o2) = node_rests(l, &self.v_r, &self.v_i, wk, nrm, ad);
                     rest = rest.max(r).max(prev + o2);
                     prev = r;
                 }
