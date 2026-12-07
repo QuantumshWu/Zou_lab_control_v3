@@ -30,6 +30,8 @@ class Card:
         self.frequency = 99
         self.scan = None
         self.frequencies = []
+        #: (monotonic time just after the change, frequency) of every change, the first being the idle one.
+        self.history = [(float("-inf"), self.frequency)]
 
     def begin_tone_scan(self, awg, tone, amplitude):
         assert (awg, tone, amplitude) == (1, 3, 240) and self.scan is None
@@ -39,7 +41,12 @@ class Card:
     def set_scan_frequency(self, session, frequency):
         assert session == self.scan
         self.frequency = frequency
+        self.history.append((time.monotonic(), frequency))
         self.frequencies.append(frequency)
+
+    def at(self, moment):
+        """The frequency the card played at this moment."""
+        return [frequency for changed, frequency in self.history if changed <= moment][-1]
 
     def end_tone_scan(self, session):
         assert self.scan == session
@@ -62,6 +69,9 @@ class Facet:
         self.centres = [(34, 26), (86, 56)]
         self.static = (100, 62)  # a brighter static pixel has no frequency contrast
         self.rng = np.random.default_rng(7)
+        #: When each frame (by ordinal) was rendered: its exposure had ended, and the camera starts the
+        #: next one's only after this render returns and the frame is queued.
+        self.ended = []
 
     def __call__(self, exposure, roi):
         x, y, width, height = roi
@@ -76,7 +86,9 @@ class Facet:
                 image += peak * np.exp(-((frequency - centre) / self.width_hz)**2) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
         if self.read_noise:
             image += self.rng.normal(0., self.read_noise, image.shape)
-        return np.rint(image).astype(np.int64)
+        image = np.rint(image).astype(np.int64)
+        self.ended.append(time.monotonic())
+        return image
 
 
 def camera(card, *, free_running=True, dtype="<u2"):
@@ -202,6 +214,29 @@ class CalibrationTaskTest(Rested):
         self.assertEqual((record["parameters"]["start_hz"], record["parameters"]["awg"]), (100, 1))
         self.assertFalse(record["parameters"]["photoelectrons"])
 
+    def test_frames_delivered_before_or_during_a_change_are_never_used(self):
+        # The camera runs free through the sweep; each frame is rendered with the frequency the card plays
+        # when its exposure ends, and the one before it ended when this one's exposure began.
+        taken = []
+        choose = WaveguideFrequencyCalibration._frame_after_change
+        def recorded(context, capture, settle_seconds, timeout):
+            record = choose(context, capture, settle_seconds, timeout)
+            taken.append((record.source_ordinal, self.card.frequency, self.card.history[-1][0]))
+            return record
+        with mock.patch.object(WaveguideFrequencyCalibration, "_frame_after_change", staticmethod(recorded)):
+            self.task.execute(self.context)
+        ended = self.camera.facet.ended
+        self.assertEqual(len(taken), len(self.card.frequencies))
+        for ordinal, frequency, changed in taken:
+            began = ended[ordinal - 1]
+            self.assertGreaterEqual(began, changed, f"frame {ordinal} began exposing before the change")
+            self.assertEqual(self.card.at(began), frequency)
+        # Frames from before a change were taken by the camera and published live -- just never used.
+        published = {frame.snapshot.ref.revision.value for frame in self.context.committed("frames")}
+        stale = [ordinal for ordinal in range(1, len(ended)) if ordinal + 1 in published
+                 and any(changed > ended[ordinal - 1] and changed <= ended[ordinal] for changed, _ in self.card.history[1:])]
+        self.assertTrue(stale, "the sweep must have seen frames exposed across a change")
+
     def test_output_defaults_to_awg1(self):
         self.assertEqual(next(field for field in SCHEMA.fields if field.name == "awg").default, 1)
 
@@ -248,8 +283,8 @@ class CalibrationTaskTest(Rested):
         self.task.settings = replace(self.settings, roi_x=40, roi_y=40, roi_width=4, roi_height=4)
         with self.assertRaisesRegex(ValueError, "camera ROI"):
             self.task.execute(self.context)
-        # Known once the camera is armed at the first frequency; refused before a frame, both devices restored.
-        self.assertEqual(self.card.frequencies, [100])
+        # Known once the camera is armed, before the card is started.
+        self.assertEqual(self.card.frequencies, [])
         self.assertEqual(self.context.commits, [])
         self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
@@ -319,7 +354,7 @@ class ExternalOnlyCamera(Rested):
         with TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "free-running"):
                 WaveguideFrequencyCalibration(card, "card1", device, "cam1", settings).execute(Context(Path(tmp), card))
-        self.assertEqual(card.frequencies, [100])
+        self.assertEqual(card.frequencies, [])
         self.assertFalse(device.capture_state())
         self.assertEqual(card.frequency, 99)
 

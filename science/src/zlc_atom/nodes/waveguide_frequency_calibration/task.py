@@ -112,55 +112,104 @@ class WaveguideFrequencyCalibration:
         return {**record, "parameters": {**record["parameters"], **settings},
                 "named_devices": {**record["named_devices"], "addressing": self.addressing_key}}
 
+    @staticmethod
+    def _frame_after_change(context, capture, settle_seconds, timeout):
+        """The first frame the camera can only have exposed after the change and the settle that followed it.
+
+        The camera runs free and its monitor publishes every frame; a frame delivered before the settle
+        ended, and the one in flight when it ended, are not used.  Counted by the capture's ordinals,
+        which the monitor has already checked are contiguous:
+
+        - after the settle, poll until one poll takes a single new frame: the host's queue was then
+          empty, every frame up to it (ordinal b) was delivered by then;
+        - frame b+1 may have been exposing during the change: dropped;
+        - frame b+2 (or any later one) is taken.
+
+        This rests on one condition: at most one frame is in flight (exposing or in transfer, not yet
+        delivered) at any moment -- the camera's transfer keeps up and it queues no frames of its own.
+        The host side is checked here (the single-frame poll); the camera side cannot be: no frame
+        record says how many frames the camera holds (``produced_count`` is the frame's own ordinal + 1
+        on every adapter), and arrival gaps are blurred by the transfer at short exposures.
+        """
+        def stamp(record):
+            return None if record.timestamp_seconds is None else (record.timestamp_seconds, record.timestamp_microseconds)
+
+        settled = time.monotonic() + settle_seconds
+        while time.monotonic() < settled:
+            check_cancelled(context)
+            capture.poll()  # the settle is live: every frame the camera takes meanwhile is published
+        latest = capture.latest_record
+        last = -1 if latest is None else latest.source_ordinal
+        drained = None
+        deadline = time.monotonic() + timeout
+        while True:
+            check_cancelled(context)
+            record = capture.poll()
+            if record is None:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"No camera frame within the camera's {timeout:g} s timeout")
+                continue
+            # A frame arrived: the timeout is how long a FRAME may take.
+            deadline = time.monotonic() + timeout
+            arrived, last = record.source_ordinal - last, record.source_ordinal
+            if drained is None:
+                if arrived == 1:
+                    drained = record
+                continue
+            if record.source_ordinal >= drained.source_ordinal + 2:
+                before, after = stamp(drained), stamp(record)
+                if before is not None and after is not None and after <= before:
+                    raise RuntimeError("the camera stamped a later frame's exposure no later than an earlier one's")
+                return record
+
     def execute(self, context):
         settings = self.settings
         check_cancelled(context)
         camera = self._camera(context)
         timeout = float(self.camera.timeout)
         context.record_devices(wait=True)
-        session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
-        steps = 0
+        # One live acquisition for the whole sweep, exactly as Camera Measurement's live view runs.
+        capture = camera.monitor(commit_live=context.commit_live,
+                                 after_arm=lambda: self._require_usable(camera.actual_working_point))
+        polled = time.monotonic()
+
+        def keep_up():
+            """Between steps, take what the camera delivered (and publish it) so its queue never fills."""
+            nonlocal polled
+            if time.monotonic() - polled > 0.05:
+                capture.poll()
+                polled = time.monotonic()
 
         def expose(frequency, *, response=None):
-            """A frame exposed at this frequency: the camera's monitor armed after the step publishes it."""
-            nonlocal steps
+            """A frame exposed at this frequency, after its settle."""
+            nonlocal polled
             check_cancelled(context)
             self.addressing.set_scan_frequency(session, int(frequency))
-            deadline = time.monotonic() + settings.settle_seconds
-            while (remaining := deadline - time.monotonic()) > 0:
-                check_cancelled(context)
-                time.sleep(min(0.05, remaining))
-            capture = camera.monitor(commit_live=context.commit_live,
-                                     after_arm=lambda: self._require_usable(camera.actual_working_point))
-            try:
-                if not steps:
-                    # Frozen at the first arm; a run states its record and its outputs before the first commit.
-                    context.set_run_record(self._run_record(camera))
-                    declare_coarse_curves(context, camera.actual_working_point)
-                deadline = time.monotonic() + timeout
-                while (record := capture.poll()) is None:
-                    check_cancelled(context)
-                    if time.monotonic() > deadline:
-                        raise RuntimeError(f"No camera frame within {timeout:g} s at {frequency} Hz")
-            except BaseException as error:
-                try:
-                    capture.close(drain=False)
-                except BaseException as cleanup:
-                    error.add_note(f"camera cleanup also failed: {cleanup}")
-                raise
-            capture.close(drain=False)
-            steps += 1
+            record = self._frame_after_change(context, capture, settings.settle_seconds, timeout)
+            polled = time.monotonic()
             frame = np.asarray(record.image)
             if response is not None:
                 context.commit_live({DISCOVERY_MAP.name: response(frame)})
             return frame
 
         try:
-            response, fit, coarse_hz, coarse = self._coarse(context, camera, expose)
-            previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
-            results = self._fine(context, expose, fit, coarse_hz, coarse)
-        finally:
-            self.addressing.end_tone_scan(session)
+            # A run states its record and its outputs before its first commit.
+            context.set_run_record(self._run_record(camera))
+            declare_coarse_curves(context, camera.actual_working_point)
+            session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
+            try:
+                response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, keep_up)
+                previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
+                results = self._fine(context, expose, fit, coarse_hz, coarse)
+            finally:
+                self.addressing.end_tone_scan(session)
+        except BaseException as error:
+            try:
+                capture.close(drain=False)
+            except BaseException as cleanup:
+                error.add_note(f"camera cleanup also failed: {cleanup}")
+            raise
+        capture.close(drain=False)
 
         check_cancelled(context)
         point = camera.actual_working_point
@@ -169,7 +218,7 @@ class WaveguideFrequencyCalibration:
         context.report_progress("Saving the waveguide map and measured frequency responses")
         return save_results(context, point, previews, results, rows, fit.review)
 
-    def _coarse(self, context, camera, expose):
+    def _coarse(self, context, camera, expose, keep_up):
         settings = self.settings
         offsets = {}
         minimum = maximum = None
@@ -181,6 +230,7 @@ class WaveguideFrequencyCalibration:
             # it is, and a Stop ends it there.
             check_cancelled(context)
             context.report_progress(message, current=current, total=total)
+            keep_up()
 
         def response(frame):
             """The frame folded into the running extremes, and the response image they make so far."""
