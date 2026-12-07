@@ -459,6 +459,31 @@ fn model_lift_beside_is_the_lift_alone() {
     assert!(tabled > 0, "a scene with tables");
 }
 
+/// The step's lean node (`Making::lean`: single-precision tables cut to `LEAN_M` degrees, summed in single precision)
+/// within its own deviation of the point fold's, at points of different terms on a scene that splits and one that
+/// does not: the deviation books the cut, the f32 tables and the f32 synthesis (`LeanSeg::err`).
+#[test]
+fn model_lean_node_within_its_deviation() {
+    let mut lean_tables = 0;
+    for name in ["tweezer-beam", "PGC3D"] {
+        let (scene, atom, tweezer) = if name == "PGC3D" { pgc3d() } else { let (s, a, t, _) = setup(name); (s, a, t) };
+        let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0, &|_, _| 10.0).expect("the model");
+        model.buy(&walked(2.0, 0.0)).expect("the purchase");
+        lean_tables += model.tables().is_some_and(|t| t.lean_j[0] > 0) as usize;
+        let lean = Making { lean: true, ..Default::default() };
+        for (r, kappa, t) in [([0.0; 3], [0.0; 3], 0.0), ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3), ([0.3, -0.2, 0.4], [6.0, 3.0, -4.0], 1.7)] {
+            let node = model.node(r, kappa, t, lean).expect("the lean node");
+            let point = model.point_node(r, kappa, t, Making::default()).expect("the point node");
+            let scale = point.generator(0).iter().map(|z| z.abs()).fold(0.0, larger);
+            let x = node.deviation()[0];
+            for (k, (a, b)) in node.generator(0).iter().zip(point.generator(0)).enumerate() {
+                assert!((*a - *b).abs() <= (x + 1e-12) * scale, "{name} at {r:?}, {kappa:?}: element {k}: {:e} against {x:e}·{scale:e}", (*a - *b).abs());
+            }
+        }
+    }
+    assert!(lean_tables > 0, "a scene whose tables are read lean");
+}
+
 /// most (spec 13 §3.2, PLAN l.265), read in the pass that writes the node: on the written node before D12 it equals
 /// its definition bit for bit -- per kind the root of the largest |z|² of the values and of the gradients over the generator
 /// cells the tables (their places and conjugate places) and the directs write, over every jump element, over the lift
