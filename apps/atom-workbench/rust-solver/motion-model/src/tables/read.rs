@@ -1504,8 +1504,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     work += match split {
         Some(sp) if sp.split => {
             let layout = node.layout.clone();
-            // The deviation is a share of `most` (read before θ: the frame's diagonal is exact).
-            crate::split::split_into_flat(sp, &layout, node, (most[0][0], most[1][0]))
+            // The deviation is a share of `most` (its values x_pop's, its gradients x_T's, `13_node.md` §4).
+            crate::split::split_into_flat(sp, &layout, node, [most[0], most[1]])
         }
         _ => node.finish_decay(),
     };

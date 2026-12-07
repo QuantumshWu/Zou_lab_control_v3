@@ -827,7 +827,10 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     work += match split {
         Some(sp) if sp.split => {
             let layout = node.layout.clone();
-            crate::split::split_into_flat(sp, &layout, node, (most_h, most_l))
+            // The point fold's share x on its own largest value and gradient of each kind (x_pop = x_T, spec §5).
+            let most_g = node.elements[sn2..4 * sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            let most_gl = node.jump_grad.iter().flatten().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            crate::split::split_into_flat(sp, &layout, node, [[most_h, most_g], [most_l, most_gl]])
         }
         _ => node.finish_decay(),
     };

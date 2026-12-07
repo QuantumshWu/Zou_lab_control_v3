@@ -159,50 +159,85 @@ thread_local! {
 }
 
 thread_local! {
-    /// The deviation's carry per node (`carry_deviation`): per S entry its denominator's modulus, |S| and |δS|; the
-    /// products' and the dressings' per-target sums.
+    /// The deviation's carry per node (`carry_deviation`): per S entry its denominator's modulus, |S|, |∇S| (the
+    /// largest axis), |δS| and |δ∇S|; the products' and the dressings' per-target sums [value, gradient].
     #[allow(clippy::type_complexity)]
-    static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+    static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<[f64; 2]>, Vec<[f64; 2]>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
-/// The node's deviation x (a share of the generator value most_H and jump element most_L its maker read it against,
-/// every element within x·most of its kind) carried through S (module `split` documentation): with δ_H = x·most_H, δ_L = x·most_L,
-/// |δS| ≤ (δ_H + 2|S|δ_H)/(|den| − 2δ_H) per entry (its V and both diagonals moved), a product's target moves by
-/// Σ ½(|δS||V| + |S|δ_H + |δS|δ_H), a dressing's by Σ (δ_L|S| + |L||δS| + δ_L|δS|); x′ = x + the largest move over
-/// its kind's most. `per_entry` the entries' (|den|, |S|) and room for |δS|; every modulus taken once (an entry's per
-/// entry, an element's per term or run). Read before the products and the dressing write (V, L as the node made
-/// them). Work: counted by the caller.
+/// The node's deviation [x_pop, x_T] carried through S (module `split` documentation). The maker's contract, on the
+/// sizes `most` = [[generator value, gradient], [jump value, gradient]] it read them against (`13_node.md` §4): every
+/// value within x_pop·most of its kind (x_pop = tail_r + interp[0] + …), every gradient within x_T·most (x_T's
+/// interp[1] is the gradients' bound). So δ_H = x_pop·most_H, δ_L = x_pop·most_L on values, δ_G = x_T·most_G,
+/// δ_∇L = x_T·most_∇L on gradients. Per entry (its V and both diagonals moved; ∇S = (∇V − S∇(d_a − d_b))/den, |∇d| ≤ most_G):
+///   |δS| ≤ (δ_H + 2|S|δ_H)/(|den| − 2δ_H),
+///   |δ∇S| ≤ (δ_G + 2(|S| + |δS|)δ_G + 2|δS|most_G + 2|∇S|δ_H)/(|den| − 2δ_H)   (∞ where |den| ≤ 2δ_H);
+/// a product's target moves by Σ ½(|δS||V| + (|S| + |δS|)δ_H) in value and Σ ½(|δ∇S||V| + (|∇S| + |δ∇S|)δ_H +
+/// |δS||∇V| + (|S| + |δS|)δ_G) in gradient; a dressing's by Σ (δ_L|S| + (|L| + δ_L)|δS|) in value and Σ (δ_∇L(|S| +
+/// |δS|) + |∇L||δS| + δ_L(|∇S| + |δ∇S|) + |L||δ∇S|) in gradient. x_pop′ = x_pop + the largest value move over its
+/// kind's most; x_T′ = x_T + the largest of every move over its kind's most (x_T also reads values: tail_f). Every
+/// modulus taken once (an entry's per entry, an element's per term or run; a gradient's the largest axis). Read
+/// before the products and the dressing write (V, L as the node made them). Work: counted by the caller.
 #[allow(clippy::too_many_arguments)]
-fn carry_deviation(lay: &SplitLayout, per_entry: (&[f64], &[f64], &mut Vec<f64>), elements: &[C64], jump: &[C64], most: (f64, f64), x: f64, sums: (&mut Vec<f64>, &mut Vec<f64>)) -> f64 {
-    if x == 0.0 {
-        return 0.0;
-    }
-    let (most_h, most_l) = most;
-    let (dh, dl) = (x * most_h, x * most_l);
-    let (den, modulus, moved) = per_entry;
+fn carry_deviation(
+    lay: &SplitLayout,
+    per_entry: (&[f64], &[f64], &[f64], &mut Vec<f64>, &mut Vec<f64>),
+    (elements, sn2): (&[C64], usize),
+    (jump, jump_grad): (&[C64], &[[C64; 3]]),
+    most: [[f64; 2]; 2],
+    x: [f64; 2],
+    sums: (&mut Vec<[f64; 2]>, &mut Vec<[f64; 2]>),
+) -> [f64; 2] {
+    let [[most_h, most_g], [most_l, most_gl]] = most;
+    let (dh, dl, dg, dgl) = (x[0] * most_h, x[0] * most_l, x[1] * most_g, x[1] * most_gl);
+    let (den, modulus, gradient, moved, moved_g) = per_entry;
     moved.clear();
-    moved.extend(den.iter().zip(modulus).map(|(&d, &m)| if d > 2.0 * dh { (dh + 2.0 * m * dh) / (d - 2.0 * dh) } else { f64::INFINITY }));
+    moved_g.clear();
+    for ((&d, &s), &g) in den.iter().zip(modulus).zip(gradient) {
+        if d > 2.0 * dh {
+            let ds = (dh + 2.0 * s * dh) / (d - 2.0 * dh);
+            moved.push(ds);
+            moved_g.push((dg + 2.0 * (s + ds) * dg + 2.0 * ds * most_g + 2.0 * g * dh) / (d - 2.0 * dh));
+        } else {
+            moved.push(f64::INFINITY);
+            moved_g.push(f64::INFINITY);
+        }
+    }
+    let largest = |z: [C64; 3]| z.iter().map(|w| w.norm_sqr()).fold(0.0, larger).sqrt();
     let (products, dressings) = sums;
     products.clear();
-    products.resize(lay.targets, 0.0);
+    products.resize(lay.targets, [0.0; 2]);
     for (&(_, si, v, _), &t) in lay.product_terms.iter().zip(&lay.product_targets) {
-        let (e, d) = (si as usize, moved[si as usize]);
-        products[t as usize] += 0.5 * (d * elements[v as usize].norm_sqr().sqrt() + modulus[e] * dh + d * dh);
+        let e = si as usize;
+        let (s, g, ds, dgs) = (modulus[e], gradient[e], moved[e], moved_g[e]);
+        let v = v as usize;
+        let value = elements[v].norm_sqr().sqrt();
+        let grad = largest([elements[sn2 + v], elements[2 * sn2 + v], elements[3 * sn2 + v]]);
+        let p = &mut products[t as usize];
+        p[0] += 0.5 * (ds * value + (s + ds) * dh);
+        p[1] += 0.5 * (dgs * value + (g + dgs) * dh + ds * grad + (s + ds) * dg);
     }
     dressings.clear();
-    dressings.resize(jump.len(), 0.0);
+    dressings.resize(jump.len(), [0.0; 2]);
     let d = &lay.dressing;
     let mut start = 0usize;
     for &(src, _, end) in &d.runs {
         let l = jump[src as usize].norm_sqr().sqrt();
+        let gl = largest(jump_grad[src as usize]);
         for &(t, si) in &d.terms_of_runs[start..end as usize] {
             let e = si as usize;
-            dressings[t as usize] += dl * modulus[e] + (l + dl) * moved[e];
+            let (s, g, ds, dgs) = (modulus[e], gradient[e], moved[e], moved_g[e]);
+            let q = &mut dressings[t as usize];
+            q[0] += dl * s + (l + dl) * ds;
+            q[1] += dgl * (s + ds) + gl * ds + dl * (g + dgs) + l * dgs;
         }
         start = end as usize;
     }
-    let of = |sums: &[f64], most: f64| -> f64 { if most > 0.0 { sums.iter().copied().fold(0.0, larger) / most } else { 0.0 } };
-    x + larger(of(products, most_h), of(dressings, most_l))
+    let of = |sums: &[[f64; 2]], i: usize, most: f64| -> f64 { if most > 0.0 { sums.iter().map(|x| x[i]).fold(0.0, larger) / most } else { 0.0 } };
+    let values = larger(of(products, 0, most_h), of(dressings, 0, most_l));
+    let gradients = larger(of(products, 1, most_g), of(dressings, 1, most_gl));
+    [x[0] + values, x[1] + larger(values, gradients)]
 }
 
 /// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"), only filling numbers on the targets
@@ -211,11 +246,11 @@ fn carry_deviation(lay: &SplitLayout, per_entry: (&[f64], &[f64], &mut Vec<f64>)
 /// velocity (ħ/m)κ, q the entry's wave, `SplitLayout::waves`), and ∇S_k = ∇S⁰_k by §6.2 on every folded beat;
 /// ½(S_k V_k′ − V_k′ S_k) on κ(k, k′) with the product rule's gradient; every between-parts element zero (all slots, all
 /// gradients); the channels dressed L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S, given per (class, part) by the layout; the
-/// node's deviation carried through S (`carry_deviation`) on `most` (most_H, most_L): the sizes the node's maker read its
-/// deviation against (the table node's `most` before the frame's diagonal, the point fold's after it), so that x·most
-/// is the absolute bound the maker guarantees; the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
+/// node's deviation carried through S (`carry_deviation`) on `most` = [[generator value, gradient], [jump value,
+/// gradient]]: the sizes the node's maker read its deviation against (the table node's `most`; the point fold's own),
+/// so that x·most is the absolute bound the maker guarantees; the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
 /// (`Node::finish_decay` on the layout's per-part pairs). Work: counted.
-pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most: (f64, f64)) -> Work {
+pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most: [[f64; 2]; 2]) -> Work {
     assert!(split.split, "split_into on a model that does not split");
     let lay = &split.layout;
     let n = layout.n;
@@ -234,9 +269,10 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
         s.clear();
         ds.clear();
         let mut kept = kept.borrow_mut();
-        let (den, modulus, moved, products, dressings) = &mut *kept;
+        let (den, modulus, gradient, moved, moved_g, products, dressings) = &mut *kept;
         den.clear();
         modulus.clear();
+        gradient.clear();
         let v: Vec3 = node.kappa.map(|x| lay.hbar_over_mass * x);
         let mut entry = 0usize;
         for (k, cells) in &lay.folded {
@@ -260,16 +296,14 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
                 if carry {
                     den.push(denominator.abs());
                     modulus.push(sab.norm_sqr().sqrt());
+                    gradient.push(grad.iter().map(|w| w.norm_sqr()).fold(0.0, larger).sqrt());
                 }
             }
         }
         count += s.len() * 16;
         if carry {
-            let [x0, x1] = node.deviation;
-            let y0 = carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, most, x0, (&mut *products, &mut *dressings));
-            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, most, x1, (&mut *products, &mut *dressings)) };
-            node.deviation = [y0, y1];
-            count += 4 * (lay.product_terms.len() + lay.dressing.len()) * if x1 == x0 { 1 } else { 2 };
+            node.deviation = carry_deviation(lay, (den, modulus, gradient, &mut *moved, &mut *moved_g), (&node.elements, sn2), (&node.jump, &node.jump_grad), most, node.deviation, (&mut *products, &mut *dressings));
+            count += 8 * (lay.product_terms.len() + lay.dressing.len());
         }
         for &(t, si, v, sign) in &lay.product_terms {
             let (t, si, v) = (t as usize, si as usize, v as usize);

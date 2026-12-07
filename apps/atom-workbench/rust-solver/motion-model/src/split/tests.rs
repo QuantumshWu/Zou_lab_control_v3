@@ -73,7 +73,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
 fn split_into_flat_folds_between_parts() {
     let (g, delta, gamma) = (0.01, 2.0, 0.3);
     let (mut node, layout, split) = flat_two_level(g, delta, gamma);
-    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
+    split_into_flat(&split, &layout, &mut node, [[delta, 0.2], [gamma.sqrt(), 0.0]]);
     let gen = node.generator(0).to_vec();
     assert_eq!(gen[1], C64::ZERO);
     assert_eq!(gen[2], C64::ZERO);
@@ -95,22 +95,28 @@ fn split_into_flat_folds_between_parts() {
     assert!((gen[0].im + 0.5 * gamma * g * g / (delta * delta)).abs() < 1e-17);
 }
 
-/// `split_into_flat` carries the node's deviation x through S (`carry_deviation`): on the two-level node, with
-/// δ_H = x·Δ (most_H = Δ, the maker's), δ_L = x·√γ and |δS| = (δ_H + 2(g/Δ)δ_H)/(Δ − 2δ_H), the dressing's move over √γ is the larger,
-/// x′ = x + x·g/Δ + |δS|(1 + x); a node without deviation keeps none.
+/// `split_into_flat` carries the node's deviation through S (`carry_deviation`): on the two-level node, with
+/// δ_H = x·Δ (most_H = Δ, the maker's), δ_L = x·√γ and |δS| = (δ_H + 2(g/Δ)δ_H)/(Δ − 2δ_H), the dressing's value move
+/// over √γ is the larger, x_pop′ = x + x·g/Δ + |δS|(1 + x); x_T′ adds the products' gradient move over most_G = 0.2
+/// where larger (∇S = 0 here: ∇V = 0.1g and ∇d₁ = 0.2 cancel at Δ = 2; |∇V| = 0.1g; the jumps have no gradient,
+/// most_∇L = 0); a node without deviation keeps none.
 #[test]
 fn split_into_flat_carries_the_deviation_through_s() {
     let (g, delta, gamma, x) = (0.01, 2.0, 0.3, 1e-3);
     let (mut node, layout, split) = flat_two_level(g, delta, gamma);
     node.deviation = [x, x];
-    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
+    split_into_flat(&split, &layout, &mut node, [[delta, 0.2], [gamma.sqrt(), 0.0]]);
     let dh = x * delta;
     let ds = (dh + 2.0 * (g / delta) * dh) / (delta - 2.0 * dh);
     let expected = x + x * g / delta + ds * (1.0 + x);
     assert!((node.deviation[0] - expected).abs() < 1e-15 * expected, "{:?} vs {expected}", node.deviation);
-    assert_eq!(node.deviation[0], node.deviation[1]);
+    let (s, dg, most_g) = (g / delta, x * 0.2, 0.2);
+    let dgs = (dg + 2.0 * (s + ds) * dg + 2.0 * ds * most_g) / (delta - 2.0 * dh);
+    let gradient = (dgs * g + dgs * dh + ds * 0.1 * g + (s + ds) * dg) / most_g;
+    let expected_t = x + (expected - x).max(gradient);
+    assert!((node.deviation[1] - expected_t).abs() < 1e-14 * expected_t, "{:?} vs {expected_t}", node.deviation);
     let (mut none, layout, split) = flat_two_level(g, delta, gamma);
-    split_into_flat(&split, &layout, &mut none, (delta, gamma.sqrt()));
+    split_into_flat(&split, &layout, &mut none, [[delta, 0.2], [gamma.sqrt(), 0.0]]);
     assert_eq!(none.deviation, [0.0; 2]);
 }
 
@@ -122,7 +128,7 @@ fn split_into_flat_carries_on_the_makers_most() {
     let (g, delta, gamma, x, most_h) = (0.01, 2.0, 0.3, 0.5, 0.1);
     let (mut node, layout, split) = flat_two_level(g, delta, gamma);
     node.deviation = [x, x];
-    split_into_flat(&split, &layout, &mut node, (most_h, gamma.sqrt()));
+    split_into_flat(&split, &layout, &mut node, [[most_h, 0.2], [gamma.sqrt(), 0.0]]);
     let dh = x * most_h;
     let ds = (dh + 2.0 * (g / delta) * dh) / (delta - 2.0 * dh);
     let products = (ds * g + (g / delta) * dh + ds * dh) / most_h;
@@ -143,7 +149,7 @@ fn split_into_flat_takes_the_step_frame_and_the_motion() {
     split.layout.hbar_over_mass = hm;
     split.layout.waves = vec![[-q, 0.0, 0.0], [q, 0.0, 0.0]];
     node.kappa = [kappa, 0.0, 0.0];
-    split_into_flat(&split, &layout, &mut node, (delta, gamma.sqrt()));
+    split_into_flat(&split, &layout, &mut node, [[delta, 0.2], [gamma.sqrt(), 0.0]]);
     let v = hm * kappa;
     let den = delta + q * v;
     let s0 = g / den;
