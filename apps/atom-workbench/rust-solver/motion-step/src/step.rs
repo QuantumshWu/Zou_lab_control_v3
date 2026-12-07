@@ -366,16 +366,27 @@ impl Step {
         let reference_gradient = reference.force_at(&rh);
         // The slots with any number at this node (the rest are empty in the model's structure).
         let nonzero = |m: &[C64]| m.iter().any(|z| *z != C64::ZERO);
+        // and the active ones (k > 0 with a generator or gradient number), each slot's matrices scanned once
         used.clear();
-        used.extend((0..slots).filter(|&k| k == 0 || nonzero(mid.generator(k)) || nonzero(mid.decay(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)))));
-        let mut predicted = [0.0; 3];
-        for (i, p) in predicted.iter_mut().enumerate() {
-            let mut f = 0.0;
-            for &k in &used {
-                f += (at_middle[k] * ctx.pattern.form(mid.gradient(i, k), &state.psi)).re;
+        active.clear();
+        for k in 0..slots {
+            let moves = nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)));
+            if k == 0 || moves || nonzero(mid.decay(k)) {
+                used.push(k);
             }
-            *p = tau * (-f / norm0 + reference_gradient[i]);
+            if k > 0 && moves {
+                active.push(k);
+            }
         }
+        // per axis Σ_k over the used slots in their order, the three axes' forms side by side
+        let mut f = [0.0f64; 3];
+        for &k in &used {
+            let forms = ctx.pattern.form3([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)], &state.psi);
+            for (fi, form) in f.iter_mut().zip(forms) {
+                *fi += (at_middle[k] * form).re;
+            }
+        }
+        let predicted: [f64; 3] = std::array::from_fn(|i| tau * (-f[i] / norm0 + reference_gradient[i]));
         work += 3.0 * used.len() as f64 * COMPLEX * (n * n + n) as f64 + slots as f64 * ELEMENTARY;
         let elements: usize = mid.classes().iter().flat_map(|c| c.components.iter()).map(|c| c.entries.len()).sum();
         let gathered_n = mid.classes().iter().map(|c| c.components.len()).sum::<usize>();
@@ -391,8 +402,6 @@ impl Step {
         let to_psi = |x: &[C64], s: f64| -> Vec<C64> { x.iter().zip(&state_doppler).map(|(c, d)| *c * C64::cis(d * tau * s)).collect() };
         let x0 = to_x(&state.psi, -0.5);
         let phase = |k: usize, u: f64| at_middle[k] * C64::cis(-nu[k] * tau * u);
-        active.clear();
-        active.extend(used.iter().copied().filter(|&k| k > 0 && (nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k))))));
         let (intensity, _) = model.scene().light().intensity_share(&rh);
         let mut walked = Walked::default();
         walked.note(&mid.kappa, intensity);

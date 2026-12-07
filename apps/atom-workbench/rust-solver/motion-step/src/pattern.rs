@@ -39,4 +39,25 @@ impl Pattern {
         }
         s
     }
+
+    /// `form` of three matrices on the same x side by side (three independent sums, each in `form`'s order: the same
+    /// bits). Work: three `form`s.
+    pub fn form3(&self, m: [&[C64]; 3], x: &[C64]) -> [C64; 3] {
+        let n = x.len();
+        let mut s = [C64::ZERO; 3];
+        for p in 0..n {
+            let mut row = [C64::ZERO; 3];
+            for &q in &self.members[p] {
+                let xq = x[q];
+                for (r, mi) in row.iter_mut().zip(&m) {
+                    *r = r.mul_add(mi[p * n + q], xq);
+                }
+            }
+            let xc = x[p].conj();
+            for (si, r) in s.iter_mut().zip(row) {
+                *si = si.mul_add(xc, r);
+            }
+        }
+        s
+    }
 }
