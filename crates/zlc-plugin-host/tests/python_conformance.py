@@ -1,9 +1,8 @@
 """Every registered node and device type against the framework's rules (docs/PLUGIN_PROTOCOL.md §4.1).
 
-One test per rule, each over every registered type. A type that breaks a rule today is listed in
-``KNOWN`` with the reason; the list is printed on every run, and an entry that no longer fails fails
-the test until it is removed -- a rule is never quietly waived. The leaf modules import the native
-helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built ``zlc-desktop.exe``) must be reachable.
+One test per rule, each over every registered type, and no type is exempt: a type that breaks a
+rule fails it. The leaf modules import the native helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built
+``zlc-desktop.exe``) must be reachable. The task runs of rule (c) are in simulated_runs.py.
 
     (a) acquisition  -- a camera's or a waveform source's capture primitives are called only by the
                         framework that owns that acquisition (``ACQUISITION``).
@@ -19,6 +18,7 @@ helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built ``zlc-desktop.exe``) must be re
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib
 import inspect
 import pathlib
@@ -52,13 +52,6 @@ ACQUISITION = {
                         ("arm", "read_records", "finish_record_capture", "capture_state"), None),
 }
 
-#: (rule, subject) -> why it fails today. Printed on every run; an entry that passes fails the test.
-KNOWN = {
-    ("c", "calibration"): "no simulated run of this task exists (it needs the pulse board's catalogue commands, "
-                          "a triggered camera and an SLM)",
-    ("c", "slm_feedback"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
-    ("c", "slm_rearrangement"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
-}
 
 
 def registered():
@@ -77,15 +70,10 @@ DEVICES = [(item, module) for item, module in TYPES if isinstance(item, DeviceTy
 
 class Conformance(unittest.TestCase):
     def assert_rule(self, rule, failures):
-        """``failures`` ({subject: why}) are exactly this rule's KNOWN entries."""
+        """``failures`` ({subject: why}) is empty: a rule holds for every type, none is waived."""
 
-        known = {subject: why for (letter, subject), why in KNOWN.items() if letter == rule}
-        for subject, why in sorted(known.items()):
-            print(f"  rule ({rule}) known failure, {subject}: {why}", file=sys.stderr)
-        new = {subject: why for subject, why in failures.items() if subject not in known}
-        fixed = sorted(set(known) - set(failures))
-        self.assertFalse(new, f"rule ({rule}) fails for: " + "; ".join(f"{s}: {w}" for s, w in sorted(new.items())))
-        self.assertFalse(fixed, f"rule ({rule}) now holds for {fixed}: remove them from KNOWN")
+        self.assertFalse(failures, f"rule ({rule}) fails for: "
+                         + "; ".join(f"{subject}: {why}" for subject, why in sorted(failures.items())))
 
 
 def _module_name(path):
@@ -225,7 +213,7 @@ class LivePreview(Conformance):
 def _waveguide(stage):
     """The waveguide task over its simulated card and free-running camera; Stop pressed in ``stage``.
 
-    Returns (seconds from Stop until execute left, whether it left by raising)."""
+    Returns (seconds from Stop until execute left, how it left: ``Left``)."""
 
     import python_waveguide_frequency_task as scene
     from zlc_atom.devices.camera import contract
@@ -269,13 +257,184 @@ def _waveguide(stage):
         directory.cleanup()
     if not pressed:
         raise AssertionError(f"the waveguide run never reached its {stage}") from raised
-    return left - pressed[0], raised is not None
+    return left - pressed[0], (Left.RAISED if raised is not None else Left.RETURNED), ()
 
 
-#: Task node -> stage -> its simulated run with Stop pressed in that stage.
+class Left:
+    """How a run left after its Stop: by an error, or by returning from a seal that accepted the
+    Stop (the core records both as stopped), or by returning as if nothing happened."""
+
+    RAISED, ACCEPTED, RETURNED = "raising", "returning from a seal that accepted the Stop", "returning"
+
+
+#: The world a simulated rearrangement needs: every trap of the startup grid loads (the default
+#: world leaves two too shallow to load, which is what SLM feedback is for), so a calibration of it
+#: reads every site the rearrangement moves.
+_COLD_WORLD = (("atom_temperature_k", 1e-5),)  # half the default 20 µK
+
+
+class _Calibrated:
+    """One simulated calibration per world, shared by the runs that start from one."""
+
+    def __init__(self):
+        self.directory = TemporaryDirectory()
+        self.runs = {}
+
+    def __call__(self, world):
+        if world not in self.runs:
+            import simulated_runs
+            bench = simulated_runs.Bench(**dict(world))
+            try:
+                folder = pathlib.Path(self.directory.name) / f"calibration{len(self.runs)}"
+                self.runs[world] = bench.calibration(repeats=40).execute(
+                    bench.context(folder, instance_id="calibration"))
+            finally:
+                bench.close()
+        return self.runs[world]
+
+    def close(self):
+        self.directory.cleanup()
+
+
+def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
+    """``build(bench, folder)``'s task run over the simulated bench, Stop pressed ``delay`` seconds after
+    it reports a progress message starting with ``trigger``.
+
+    Returns (seconds from Stop until execute left, how it left, the camera.frames outputs it committed
+    that were not the frames dataset)."""
+
+    import simulated_runs
+
+    directory = TemporaryDirectory()
+    bench = simulated_runs.Bench(**dict(world))
+    pressed, timers = [], []
+    try:
+        task, context = build(bench, pathlib.Path(directory.name))
+
+        def press():
+            if not pressed:
+                pressed.append(time.monotonic())
+                context.stop = True
+
+        def progress(message):
+            if message.startswith(trigger) and not timers:
+                timers.append(threading.Timer(delay, press))
+                timers[0].start()
+        context.on_progress = progress
+        raised = None
+        try:
+            with contextlib.ExitStack() as patches:
+                for target, name, value in stand_ins:
+                    patches.enter_context(mock.patch.object(target, name, value))
+                task.execute(context)
+        except Exception as error:
+            raised = error
+        left = time.monotonic()
+    finally:
+        for timer in timers:
+            timer.cancel()
+        bench.close()
+        directory.cleanup()
+    if not pressed:
+        raise AssertionError(f"the run never reached {trigger!r}") from raised
+    how = Left.RAISED if raised is not None else Left.ACCEPTED if context.stop_accepted else Left.RETURNED
+    return left - pressed[0], how, tuple(context.not_frames)
+
+
+def _calibration(stage, calibrated):
+    def build(bench, folder):
+        return bench.calibration(repeats=40), bench.context(folder, instance_id="calibration")
+    if stage == "acquisition":
+        return _simulated(build, trigger="Capturing calibration", delay=0.1)
+    # Inside the analysis: the site search, past its first block.
+    return _simulated(build, trigger="Analysing calibration", delay=0.5)
+
+
+def _feedback(stage, calibrated):
+    import simulated_runs
+    from zlc_atom.devices.slm.solver import load_science_context
+    from zlc_atom.nodes.slm_feedback.task import SlmFeedbackTask
+
+    calibration = calibrated(())
+
+    def build(bench, folder):
+        science = bench.science_context(folder / "context.npz")
+        pulse = bench.pulse(simulated_runs.Pulse("C:/pulses/feedback.json", (0.005,)))
+        task = SlmFeedbackTask(
+            camera=bench.camera, camera_key="camera", slm=bench.slm, slm_key="slm", sequencer_key="sequencer",
+            calibration=calibration.calibration, calibration_path=calibration.artifact_path,
+            science_context=load_science_context(science), science_context_path=science, pulse=pulse,
+            feedback_mode="qcmos_bright_dark", exposure_seconds=None, shots_per_candidate=10,
+            probe_factors=(0.5, 2.0), feedback_gain=0.3, maximum_weight_change=0.5, max_updates=1)
+        return task, bench.context(folder / "run", instance_id="slm_feedback")
+    if stage == "acquisition":
+        return _simulated(build, trigger="Reading mean qCMOS brightness for candidate 1", delay=0.15)
+    # Inside the analysis: the solve of the first probe's phase.
+    return _simulated(build, trigger="Solving", delay=0.5)
+
+
+def _cupy():
+    import importlib.util
+    return importlib.util.find_spec("cupy") is not None
+
+
+def _rearrangement(stage, calibrated):
+    import simulated_runs
+    from zlc_atom.devices.slm.solver import load_science_context
+    from zlc_atom.nodes.slm_rearrangement import task as module
+
+    if stage == "analysis" and not _cupy():
+        raise Unrunnable("its analysis (matching, maps and playback) runs on the GPU through CuPy, "
+                         "which this Python environment lacks")
+    calibration = calibrated(_COLD_WORLD)
+    built = {}
+
+    def build(bench, folder):
+        science = bench.science_context(folder / "context.npz")
+        built["science"] = load_science_context(science)
+        # Before and after photographs 0.6 s apart: room for the 16-frame movie at 60 Hz.
+        pulse = bench.pulse(simulated_runs.Pulse(
+            "C:/pulses/rearrangement.json", (0.005, 0.005), lead_seconds=0.5, gaps=(0.6, 0.004),
+            periods=({"period_id": "before", "name": "before", "label": "before"},
+                     {"period_id": "after", "name": "after", "label": "after"})))
+        task = module.SlmRearrangementTask(
+            camera=bench.camera, camera_key="camera", slm=bench.slm, slm_key="slm", sequencer_key="sequencer",
+            calibration=calibration.calibration, calibration_path=calibration.artifact_path,
+            science_context=built["science"], science_context_path=science, pulse=pulse,
+            before_period="before", after_period="after")
+        built["slm"] = bench.slm
+        return task, bench.context(folder / "run", instance_id="slm_rearrangement")
+
+    stand_ins = ()
+    if not _cupy():
+        # Without CuPy the GPU working point is stood in by the source phase it would prepare: the
+        # acquisition up to the before photograph needs nothing else of it.
+        @contextlib.contextmanager
+        def working_point(**_):
+            yield {"initial_phase": built["slm"].apply_phase(built["science"]["phase"]),
+                   "gpu_info": {"device_name": "stand-in (no CuPy)"}}, False
+        stand_ins = ((module, "acquire_rearrangement", working_point),)
+    if stage == "acquisition":
+        return _simulated(build, trigger="Acquiring before photograph", delay=0.05,
+                          world=_COLD_WORLD, stand_ins=stand_ins)
+    # Inside the analysis: the maps of the movie, computed after the before photograph.
+    return _simulated(build, trigger="Computing", delay=0.05, world=_COLD_WORLD)
+
+
+class Unrunnable(Exception):
+    """A scenario this computer cannot run, and why."""
+
+
+#: Task node -> stage -> its simulated run with Stop pressed in that stage (given the shared calibrations).
 SCENARIOS = {
-    "waveguide_frequency_calibration": {"acquisition": lambda: _waveguide("acquisition"),
-                                        "analysis": lambda: _waveguide("analysis")},
+    "waveguide_frequency_calibration": {"acquisition": lambda calibrated: _waveguide("acquisition"),
+                                        "analysis": lambda calibrated: _waveguide("analysis")},
+    "calibration": {stage: (lambda calibrated, stage=stage: _calibration(stage, calibrated))
+                    for stage in ("acquisition", "analysis")},
+    "slm_feedback": {stage: (lambda calibrated, stage=stage: _feedback(stage, calibrated))
+                     for stage in ("acquisition", "analysis")},
+    "slm_rearrangement": {stage: (lambda calibrated, stage=stage: _rearrangement(stage, calibrated))
+                          for stage in ("acquisition", "analysis")},
 }
 STAGES = ("acquisition", "analysis")
 
@@ -284,30 +443,42 @@ class Stop(Conformance):
     """(c) Every task node answers Stop by itself, within the host's grace, in each stage.
 
     The node's own cancel check must end it: the bound is ``host.STOP_GRACE_SECONDS``, after which
-    the host would stop the run for it. Leaving by an error after the Stop is a stopped run (the
-    core's outcome); returning normally after the Stop is a run that ignored it."""
+    the host would stop the run for it. Leaving by an error after the Stop, or returning from a
+    terminal seal that accepted it, is a stopped run (the core's outcome); returning otherwise is a
+    run that ignored it. Every ``camera.frames`` output the runs commit must be the frames dataset
+    (rule (b)). A scenario this computer cannot run (``Unrunnable``) is named with its reason."""
 
     def test_every_task_node_stops_promptly_in_acquisition_and_analysis(self):
         bound = host.STOP_GRACE_SECONDS
         failures = {}
-        for node, _ in NODES:
-            if node.kind is not NodeKind.TASK:
-                continue
-            scenarios = SCENARIOS.get(node.api_name)
-            if scenarios is None:
-                failures[node.api_name] = "no simulated run"
-                continue
-            missing = [stage for stage in STAGES if stage not in scenarios]
-            if missing:
-                failures[node.api_name] = f"no simulated run of its {', '.join(missing)}"
-            for stage, scenario in scenarios.items():
-                seconds, raised = scenario()
-                print(f"  rule (c) {node.api_name}, Stop in its {stage}: left {seconds:.2f} s later "
-                      f"by {'raising' if raised else 'returning'}", file=sys.stderr)
-                if not raised:
-                    failures[node.api_name] = f"finished normally after a Stop in its {stage}"
-                elif seconds > bound:
-                    failures[node.api_name] = f"took {seconds:.2f} s to answer a Stop in its {stage} (bound {bound:g} s)"
+        calibrated = _Calibrated()
+        try:
+            for node, _ in NODES:
+                if node.kind is not NodeKind.TASK:
+                    continue
+                scenarios = SCENARIOS.get(node.api_name)
+                if scenarios is None:
+                    failures[node.api_name] = "no simulated run"
+                    continue
+                missing = [stage for stage in STAGES if stage not in scenarios]
+                if missing:
+                    failures[node.api_name] = f"no simulated run of its {', '.join(missing)}"
+                for stage, scenario in scenarios.items():
+                    try:
+                        seconds, how, not_frames = scenario(calibrated)
+                    except Unrunnable as why:
+                        print(f"  rule (c) {node.api_name}, Stop in its {stage}: not run here, {why}", file=sys.stderr)
+                        continue
+                    print(f"  rule (c) {node.api_name}, Stop in its {stage}: left {seconds:.2f} s later by {how}",
+                          file=sys.stderr)
+                    if not_frames:
+                        failures[node.api_name] = f"published camera.frames that is not the frames dataset: {not_frames}"
+                    elif how == Left.RETURNED:
+                        failures[node.api_name] = f"finished normally after a Stop in its {stage}"
+                    elif seconds > bound:
+                        failures[node.api_name] = f"took {seconds:.2f} s to answer a Stop in its {stage} (bound {bound:g} s)"
+        finally:
+            calibrated.close()
         self.assert_rule("c", failures)
 
 
@@ -400,6 +571,7 @@ class _Opening:
         self.core.wire.inbox.put(None)
         self.serving.join(15)
         self.hosting.stop()
+
 
 class _Scpi:
     """A SCPI instrument answering from a table: a query's answer by its command's tail, first match."""
@@ -506,7 +678,6 @@ HANDLES = {
 def _bare_knobs(adapter):
     return [field.metadata.name for field in adapter.tunable_fields()
             if field.metadata.value_type in ("float", "int") and not field.metadata.unit]
-
 
 
 class Devices(Conformance):

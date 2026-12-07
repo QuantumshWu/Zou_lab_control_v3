@@ -349,8 +349,7 @@ package; the console ends the run with `<node> stopped: <that>` (a warning), onc
 ### 4.1 Conformance
 
 `crates/zlc-plugin-host/tests/python_conformance.py` checks every registered node and
-device type against these rules; a type that breaks one is listed there with the reason,
-printed on every run, and an entry that starts to pass fails until it is removed.
+device type against these rules. No type is exempt: a type that breaks a rule fails it.
 
 - (a) A camera's (`arm`, `read_frame_records`, `finish_record_capture`, `capture_state`)
   or a waveform source's (`arm`, `read_records`, ...) capture primitives are called only
@@ -367,7 +366,11 @@ printed on every run, and an entry that starts to pass fails until it is removed
   may declare several, each named for the place its frames take in its protocol (a
   photograph before a move and one after it, each with its own overlay).
 - (c) Every task node, run against simulated devices, answers a Stop in its acquisition
-  and in its analysis within the grace above, by itself.
+  and in its analysis within the grace above, by itself: it leaves by an error, or returns
+  from a `seal_terminal(accept_stop=True)` that keeps its work as a stopped run. The runs
+  (`tests/simulated_runs.py`) open the simulated world, board, site camera and SLM through
+  their own factories; the core's pulse commands play each FIRE into the world. A run this
+  computer cannot make (the rearrangement's analysis needs CuPy) is named with its reason.
 - (d) A device type names known capabilities and its adapter offers each contract's
   methods (d1), keeps each contract call's `timeout` (d2) and gives every numeric knob a
   unit (`count` for a count) (d3: a simulated type opened by the plugin host, a hardware
