@@ -161,41 +161,45 @@ thread_local! {
 }
 
 thread_local! {
-    /// The deviation's carry per node (`carry_deviation`): per S entry its denominator's modulus, the products' and the
-    /// dressings' per-target sums.
-    static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// The deviation's carry per node (`carry_deviation`): per S entry its denominator's modulus, |S| and |δS|; the
+    /// products' and the dressings' per-target sums.
+    #[allow(clippy::type_complexity)]
+    static CARRY: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// The node's deviation x (a share of its largest generator value most_H and jump element most_L, every element
 /// within x·most of its kind) carried through S (module `split` documentation): with δ_H = x·most_H, δ_L = x·most_L,
 /// |δS| ≤ (δ_H + 2|S|δ_H)/(|den| − 2δ_H) per entry (its V and both diagonals moved), a product's target moves by
 /// Σ ½(|δS||V| + |S|δ_H + |δS|δ_H), a dressing's by Σ (δ_L|S| + |L||δS| + δ_L|δS|); x′ = x + the largest move over
-/// its kind's most. Read before the products and the dressing write (V, L as the node made them). Work: counted by
-/// the caller.
+/// its kind's most. `per_entry` the entries' (|den|, |S|) and room for |δS|; every modulus taken once (an entry's per
+/// entry, an element's per term or run). Read before the products and the dressing write (V, L as the node made
+/// them). Work: counted by the caller.
 #[allow(clippy::too_many_arguments)]
-fn carry_deviation(lay: &SplitLayout, s: &[C64], den: &[f64], elements: &[C64], jump: &[C64], most: (f64, f64), x: f64, sums: (&mut Vec<f64>, &mut Vec<f64>)) -> f64 {
+fn carry_deviation(lay: &SplitLayout, per_entry: (&[f64], &[f64], &mut Vec<f64>), elements: &[C64], jump: &[C64], most: (f64, f64), x: f64, sums: (&mut Vec<f64>, &mut Vec<f64>)) -> f64 {
     if x == 0.0 {
         return 0.0;
     }
     let (most_h, most_l) = most;
     let (dh, dl) = (x * most_h, x * most_l);
-    let ds = |e: usize| -> f64 { if den[e] > 2.0 * dh { (dh + 2.0 * s[e].abs() * dh) / (den[e] - 2.0 * dh) } else { f64::INFINITY } };
+    let (den, modulus, moved) = per_entry;
+    moved.clear();
+    moved.extend(den.iter().zip(modulus).map(|(&d, &m)| if d > 2.0 * dh { (dh + 2.0 * m * dh) / (d - 2.0 * dh) } else { f64::INFINITY }));
     let (products, dressings) = sums;
     products.clear();
     products.resize(lay.targets, 0.0);
     for (&(_, si, v, _), &t) in lay.product_terms.iter().zip(&lay.product_targets) {
-        let (e, d) = (si as usize, ds(si as usize));
-        products[t as usize] += 0.5 * (d * elements[v as usize].abs() + s[e].abs() * dh + d * dh);
+        let (e, d) = (si as usize, moved[si as usize]);
+        products[t as usize] += 0.5 * (d * elements[v as usize].norm_sqr().sqrt() + modulus[e] * dh + d * dh);
     }
     dressings.clear();
     dressings.resize(jump.len(), 0.0);
     let d = &lay.dressing;
     let mut start = 0usize;
     for &(src, _, end) in &d.runs {
-        let l = jump[src as usize].abs();
+        let l = jump[src as usize].norm_sqr().sqrt();
         for &(t, si) in &d.terms_of_runs[start..end as usize] {
-            let (e, x) = (si as usize, ds(si as usize));
-            dressings[t as usize] += dl * s[e].abs() + l * x + dl * x;
+            let e = si as usize;
+            dressings[t as usize] += dl * modulus[e] + (l + dl) * moved[e];
         }
         start = end as usize;
     }
@@ -230,8 +234,9 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         s.clear();
         ds.clear();
         let mut kept = kept.borrow_mut();
-        let (den, products, dressings) = &mut *kept;
+        let (den, modulus, moved, products, dressings) = &mut *kept;
         den.clear();
+        modulus.clear();
         let v: Vec3 = node.kappa.map(|x| lay.hbar_over_mass * x);
         let mut entry = 0usize;
         for (k, cells) in &lay.folded {
@@ -249,10 +254,12 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
                 let grad: [C64; 3] = std::array::from_fn(|i| (node.elements[(1 + i) * sn2 + cell] - s0.scale(dd[i][a] - dd[i][b])).scale(inv));
                 // The iṠ term: S⁰ moves along the path at v·∇S⁰, i(v·∇S⁰)/den.
                 let along = grad[0].scale(v[0]) + grad[1].scale(v[1]) + grad[2].scale(v[2]);
-                s.push(s0 + C64::new(-along.im, along.re).scale(inv));
+                let sab = s0 + C64::new(-along.im, along.re).scale(inv);
+                s.push(sab);
                 ds.push(grad);
                 if carry {
                     den.push(denominator.abs());
+                    modulus.push(sab.norm_sqr().sqrt());
                 }
             }
         }
@@ -261,8 +268,8 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
             let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
             let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
             let [x0, x1] = node.deviation;
-            let y0 = carry_deviation(lay, s, den, &node.elements, &node.jump, (most_h, most_l), x0, (&mut *products, &mut *dressings));
-            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, s, den, &node.elements, &node.jump, (most_h, most_l), x1, (&mut *products, &mut *dressings)) };
+            let y0 = carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, (most_h, most_l), x0, (&mut *products, &mut *dressings));
+            let y1 = if x1 == x0 { y0 } else { carry_deviation(lay, (den, modulus, &mut *moved), &node.elements, &node.jump, (most_h, most_l), x1, (&mut *products, &mut *dressings)) };
             node.deviation = [y0, y1];
             count += (sn2 + node.jump.len()) + 4 * (lay.product_terms.len() + lay.dressing.len()) * if x1 == x0 { 1 } else { 2 };
         }
