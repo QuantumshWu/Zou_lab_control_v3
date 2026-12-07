@@ -1271,6 +1271,92 @@ fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) ->
     g * (span * zb).min((2.0 * zb + db + span * im_la * zb) / re_omega)
 }
 
+/// The term table's forms (`Kernel::terms`), one entry x = ∂G_pq of a block of size mb: row p of T = ∂G·V takes
+/// x·(row q of V) and row q of T_d = ∂G†·V takes x̄·(row p of V), each element `t.mul_add(x, v)` -- with AVX two
+/// complex numbers a register, the product's four multiplies, its subtraction and addition (`addsub`) and the sum in
+/// `C64`'s own order (no fused operation): the same numbers.
+#[inline]
+fn form_rank1(t: &mut [C64], td: &mut [C64], v: &[C64], mb: usize, pi: usize, qi: usize, x: C64) {
+    let (tp, tq) = (&mut t[pi * mb..(pi + 1) * mb], &mut td[qi * mb..(qi + 1) * mb]);
+    let (vq, vp) = (&v[qi * mb..(qi + 1) * mb], &v[pi * mb..(pi + 1) * mb]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    // SAFETY: the four rows hold mb numbers each (sliced above); C64 is two f64, re first (`repr(C)`); AVX in the build.
+    unsafe {
+        form_axpy(tp.as_mut_ptr(), vq.as_ptr(), mb, x);
+        form_axpy(tq.as_mut_ptr(), vp.as_ptr(), mb, x.conj());
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    for ((a, b), (c, d)) in tp.iter_mut().zip(tq.iter_mut()).zip(vq.iter().zip(vp)) {
+        *a = a.mul_add(x, *c);
+        *b = b.mul_add(x.conj(), *d);
+    }
+}
+
+/// y_i += x·v_i, i < n, as `C64::mul_add`: two complex numbers a register (`form_rank1`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline]
+unsafe fn form_axpy(y: *mut C64, v: *const C64, n: usize, x: C64) {
+    use core::arch::x86_64::*;
+    let (y, v) = (y as *mut f64, v as *const f64);
+    let (xr, xi) = (_mm256_set1_pd(x.re), _mm256_set1_pd(x.im));
+    let mut i = 0;
+    while i + 2 <= n {
+        let a = _mm256_loadu_pd(v.add(2 * i));
+        // [x.re·v.re, x.re·v.im] ∓ [x.im·v.im, x.im·v.re]
+        let p = _mm256_addsub_pd(_mm256_mul_pd(xr, a), _mm256_mul_pd(xi, _mm256_permute_pd(a, 0b0101)));
+        _mm256_storeu_pd(y.add(2 * i), _mm256_add_pd(_mm256_loadu_pd(y.add(2 * i)), p));
+        i += 2;
+    }
+    if i < n {
+        let a = _mm_loadu_pd(v.add(2 * i));
+        let p = _mm_addsub_pd(_mm_mul_pd(_mm256_castpd256_pd128(xr), a), _mm_mul_pd(_mm256_castpd256_pd128(xi), _mm_shuffle_pd(a, a, 0b01)));
+        _mm_storeu_pd(y.add(2 * i), _mm_add_pd(_mm_loadu_pd(y.add(2 * i)), p));
+    }
+}
+
+/// The term table's forms: (V†T)_ba for every b of column a of T into `out` (mb numbers), each the sum over p from
+/// zero of conj(V_pb)·T_pa in p's order, as `C64::mul_add` (with AVX two b a register, `form_rank1`'s products).
+#[inline]
+fn form_column(v: &[C64], t: &[C64], mb: usize, ai: usize, out: &mut [C64]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    // SAFETY: v and t hold mb·mb numbers, out mb (asserted); C64 is two f64, re first; AVX in the build.
+    unsafe {
+        use core::arch::x86_64::*;
+        assert!(v.len() >= mb * mb && t.len() >= mb * mb && out.len() >= mb);
+        let (vp, tp, op) = (v.as_ptr() as *const f64, t.as_ptr() as *const f64, out.as_mut_ptr() as *mut f64);
+        let flip = _mm256_setr_pd(1.0, -1.0, 1.0, -1.0);
+        let mut b0 = 0;
+        while b0 + 2 <= mb {
+            let mut s = _mm256_setzero_pd();
+            for pi in 0..mb {
+                // conj of V_pb, V_p(b+1); T_pa twice
+                let c = _mm256_mul_pd(_mm256_loadu_pd(vp.add(2 * (pi * mb + b0))), flip);
+                let t1 = _mm_loadu_pd(tp.add(2 * (pi * mb + ai)));
+                let tt = _mm256_set_m128d(t1, t1);
+                let p = _mm256_addsub_pd(_mm256_mul_pd(_mm256_movedup_pd(c), tt), _mm256_mul_pd(_mm256_permute_pd(c, 0b1111), _mm256_permute_pd(tt, 0b0101)));
+                s = _mm256_add_pd(s, p);
+            }
+            _mm256_storeu_pd(op.add(2 * b0), s);
+            b0 += 2;
+        }
+        if b0 < mb {
+            let mut s = _mm_setzero_pd();
+            let flip1 = _mm256_castpd256_pd128(flip);
+            for pi in 0..mb {
+                let c = _mm_mul_pd(_mm_loadu_pd(vp.add(2 * (pi * mb + b0))), flip1);
+                let tt = _mm_loadu_pd(tp.add(2 * (pi * mb + ai)));
+                let p = _mm_addsub_pd(_mm_mul_pd(_mm_movedup_pd(c), tt), _mm_mul_pd(_mm_shuffle_pd(c, c, 0b11), _mm_shuffle_pd(tt, tt, 0b01)));
+                s = _mm_add_pd(s, p);
+            }
+            _mm_storeu_pd(op.add(2 * b0), s);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    for (bi, o) in out[..mb].iter_mut().enumerate() {
+        *o = (0..mb).fold(C64::ZERO, |s, pi| s.mul_add(v[pi * mb + bi].conj(), t[pi * mb + ai]));
+    }
+}
+
 /// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
 /// keys copied beside them (`keyed`, contiguous) rather than through the index: key and index packed into one integer
 /// (`total_key`, inverted for largest first, the index below it), so the sort compares integers.
@@ -1728,8 +1814,9 @@ impl Kernel {
                 for (si, gr) in inp.grads.iter().enumerate() {
                     let g = &gr[ax];
                     self.form_t.clear();
-                    self.form_t.resize(2 * mb * mb, C64::ZERO);
+                    self.form_t.resize(2 * mb * mb + mb, C64::ZERO);
                     let (t, td) = self.form_t.split_at_mut(mb * mb);
+                    let (td, column) = td.split_at_mut(mb * mb);
                     let mut any = false;
                     for (pi, &p) in block.iter().enumerate() {
                         for (qi, &q) in block.iter().enumerate() {
@@ -1739,11 +1826,7 @@ impl Kernel {
                             }
                             any = true;
                             // (∂G V)_pa += G_pq V_qa; (∂G† V)_qa += conj(G_pq) V_pa
-                            let (vq, vp) = (&self.form_v[qi * mb..(qi + 1) * mb], &self.form_v[pi * mb..(pi + 1) * mb]);
-                            for ((tp, tq), (a, b)) in t[pi * mb..(pi + 1) * mb].iter_mut().zip(td[qi * mb..(qi + 1) * mb].iter_mut()).zip(vq.iter().zip(vp)) {
-                                *tp = tp.mul_add(x, *a);
-                                *tq = tq.mul_add(x.conj(), *b);
-                            }
+                            form_rank1(t, td, &self.form_v, mb, pi, qi, x);
                         }
                     }
                     if !any {
@@ -1756,8 +1839,8 @@ impl Kernel {
                             gdv += td[pi * mb + ai].norm_sqr();
                         }
                         self.colk[(si * n + a) * 3 + ax] = 0.5 * (gv.sqrt() + gdv.sqrt());
-                        for bi in 0..mb {
-                            let mba = (0..mb).fold(C64::ZERO, |s, pi| s.mul_add(self.form_v[pi * mb + bi].conj(), t[pi * mb + ai]));
+                        form_column(&self.form_v, t, mb, ai, column);
+                        for (bi, &mba) in column.iter().enumerate() {
                             self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
                             self.fk[(si * 3 + ax) * np + at + ai * mb + bi] = mba;
                         }
