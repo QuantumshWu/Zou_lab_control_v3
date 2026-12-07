@@ -18,11 +18,11 @@ use motion_model::Class;
 
 thread_local! {
     /// The diffusion pass's work area on this thread (`diffusion`): one channel's u = Lx and its three gradients ∂_iu,
-    /// 8 numbers a state (`LANES`); the sources met, (class, part, Σ‖u‖², Σ Im⟨u|∂_iu⟩); and every slot's phase times
+    /// 8 numbers a state (`LANES`); the sources met, ((class, part, landing part), Σ‖u‖², Σ Im⟨u|∂_iu⟩); and every slot's phase times
     /// every x_a (slot k, state a at k·n + a) -- sized by the step at hand and kept from step to step (no fixed
     /// capacity, no allocation once grown). No number carries from one call to the next.
     #[allow(clippy::type_complexity)]
-    static AREA: std::cell::RefCell<(Vec<f64>, Vec<(usize, Option<usize>, f64, [f64; 3])>, Vec<C64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static AREA: std::cell::RefCell<(Vec<f64>, Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, Vec<C64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Where a state b's numbers lie in the work area, from 8b: the real parts of (u, ∂_yu, ∂_xu, ∂_zu), then their
@@ -50,7 +50,7 @@ pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
 
 /// `diffusion` on the work area (u, the sources, the phases times x).
 #[allow(clippy::type_complexity)]
-fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<(usize, Option<usize>, f64, [f64; 3])>, &mut Vec<C64>)) -> (Mat3, Vec3, f64) {
+fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, &mut Vec<C64>)) -> (Mat3, Vec3, f64) {
     let (u, srcs, times) = area;
     let n = x.len();
     let (values, gradients) = jumps;
@@ -64,7 +64,7 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     times.clear();
     times.extend(phases.iter().flat_map(|&phase| x.iter().map(move |&xa| phase * xa)));
     for o in 0..layout.count() {
-        let (class, part, _, list) = layout.elements(o);
+        let (source, _, list) = layout.elements(o);
         u.fill(0.0);
         for &(j, slot, b, a) in list {
             debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
@@ -73,19 +73,19 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
             gather(&mut u[8 * b..8 * b + 8], t, values[j as usize], &gradients[j as usize]);
         }
         let (r, m) = moments(u, n, norm, &mut sums);
-        let k = srcs.iter().position(|q| q.0 == class && q.1 == part).unwrap_or_else(|| {
-            srcs.push((class, part, 0.0, [0.0; 3]));
+        let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+            srcs.push((source, 0.0, [0.0; 3]));
             srcs.len() - 1
         });
-        srcs[k].2 += r;
+        srcs[k].1 += r;
         for i in 0..3 {
-            srcs[k].3[i] += m[i];
+            srcs[k].2[i] += m[i];
         }
     }
     let [s01, s11, s00, s22, s02, s12] = sums;
     let mut c2 = [[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]];
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
-    for &(class, _, r, m) in srcs.iter() {
+    for &((class, _, _), r, m) in srcs.iter() {
         if r == 0.0 {
             continue;
         }

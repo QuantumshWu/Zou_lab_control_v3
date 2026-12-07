@@ -67,9 +67,9 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
     let (values, gradients) = jumps;
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let (mut c2, mut drift) = ([[0.0f64; 3]; 3], [0.0; 3]);
-    let mut srcs: Vec<(usize, Option<usize>, f64, [f64; 3])> = Vec::new();
+    let mut srcs: Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])> = Vec::new();
     for o in 0..layout.count() {
-        let (class, part, _, list) = layout.elements(o);
+        let (source, _, list) = layout.elements(o);
         let mut u = vec![vec![C64::ZERO; n]; 4];
         for &(j, slot, b, a) in list {
             let t = phases[slot as usize] * x[a as usize];
@@ -89,13 +89,13 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
                 }
             }
         }
-        let k = srcs.iter().position(|q| q.0 == class && q.1 == part).unwrap_or_else(|| {
-            srcs.push((class, part, 0.0, [0.0; 3]));
+        let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+            srcs.push((source, 0.0, [0.0; 3]));
             srcs.len() - 1
         });
-        srcs[k].2 += r;
+        srcs[k].1 += r;
         for i in 0..3 {
-            srcs[k].3[i] += m[i];
+            srcs[k].2[i] += m[i];
         }
     }
     for i in 0..3 {
@@ -104,7 +104,7 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
         }
     }
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
-    for &(class, _, r, m) in srcs.iter() {
+    for &((class, _, _), r, m) in srcs.iter() {
         if r == 0.0 {
             continue;
         }

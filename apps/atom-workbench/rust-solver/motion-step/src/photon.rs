@@ -3,8 +3,8 @@
 //! - The channel values at the jump: the middle node's, each beat component on its exact phase at the jump, u = Lx summed
 //!   straight from the node's jump elements (`ChannelLayout`). A class's common phase is not in the photon (it drops out
 //!   of every ‖·‖²).
-//! - The source drawn by its own Σ_a‖L_{c,a}(u*)ψ‖², normalized; a split model's channels are L′_c P_b, each one's
-//!   columns in one part, so a source is (class, part) (`ChannelLayout::elements`).
+//! - The source drawn by its own Σ_a‖L_{c,a}(u*)ψ‖², normalized; a split model's channels are Q_r L′_c P_b, each one's
+//!   columns in one part and its rows in one, so a source is (class, part, landing part) (`ChannelLayout::elements`).
 //! - The channels' axes are the spherical components q (12 §5.5); u_a = Σ_q W_aq L_{c,q}ψ on the lab axes (`Atom::lab_map`).
 //! - The direction n̂ drawn from the class's dipole pattern tr G − n̂ᵀ Re(G) n̂ (G_ab = ⟨u_a|u_b⟩ on the lab axes, the
 //!   emission axes a), by exact rejection from the uniform sphere; the polarization e ⟂ n̂ of the two by ‖Σ_a e_a u_a‖²;
@@ -69,12 +69,17 @@ pub(crate) struct Photon {
 }
 
 /// The channels' layout of a model, made once a run (`Context::of`): its channels, one per (class, spherical axis q,
-/// part) in the components' order, and per channel its elements in the node's flat jump elements. A split model's
-/// component lies in one part (12 §6.1): its part is `Split::part_of` of an element's source a.
+/// part, landing part) in the components' order, and per channel its elements in the node's flat jump elements. A
+/// split model's channel is Q_r L′_c P_b: its columns in one part b (12 §6.1, `Split::part_of` of an element's source
+/// a) and its rows in one part r (of its row b), so a jump lands in one part. The reduction drops the coherences
+/// between the parts (they turn at the hyperfine splitting); a landing on both parts at once would carry one on,
+/// O(S) in the amplitude. Cut by the landing part, the decay Σ_r (Q_r L′P_b)†(Q_r L′P_b) = (L′P_b)†(L′P_b) and every
+/// part's own density matrix are the same; only the coherence between the parts after a jump differs, of the order the
+/// reduction leaves to the model-error reading (module `split`). Without a split, one part: (class, axis).
 #[derive(Clone, Debug)]
 pub(crate) struct ChannelLayout {
-    /// Per channel (class, axis, part).
-    channels: Vec<(usize, usize, Option<usize>)>,
+    /// Per channel (class, axis, part, landing part).
+    channels: Vec<(usize, usize, Option<usize>, Option<usize>)>,
     /// Per channel its elements in the node's flat jump elements (`Node::jumps`), read by the diffusion's one pass and
     /// the photon (`noise::diffusion`, `emit`; LIMIT_F §37.2, §53.3): (element, slot, b, a), channel by channel, within
     /// one the components' order and each component's elements' order; channel o's are `list[ranges[o]..ranges[o + 1]]`.
@@ -85,35 +90,30 @@ pub(crate) struct ChannelLayout {
 impl ChannelLayout {
     /// The layout of the node layout `layout` on the split `split`. Work: none counted (set-up).
     pub fn of(layout: &NodeLayout, split: &Split) -> ChannelLayout {
-        let mut channels: Vec<(usize, usize, Option<usize>)> = Vec::new();
-        let mut of: Vec<Vec<usize>> = Vec::new();
+        let part = |s: u16| -> Option<usize> { split.part_of(s as usize).map(|p| p as usize) };
+        let mut channels: Vec<(usize, usize, Option<usize>, Option<usize>)> = Vec::new();
+        let mut lists: Vec<Vec<(u32, u32, u16, u16)>> = Vec::new();
         for (class, cl) in layout.classes.iter().enumerate() {
-            let mut row = Vec::with_capacity(cl.components.len());
             for c in &cl.components {
-                let part = if split.split { c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as usize) } else { None };
-                let key = (class, c.axis as usize, part);
-                let at = match channels.iter().position(|o| *o == key) {
-                    Some(i) => i,
-                    None => {
-                        channels.push(key);
-                        channels.len() - 1
-                    }
-                };
-                row.push(at);
-            }
-            of.push(row);
-        }
-        let mut ranges = vec![0u32; channels.len() + 1];
-        let mut list = Vec::new();
-        for (o, range) in ranges[1..].iter_mut().enumerate() {
-            for (class, cl) in layout.classes.iter().enumerate() {
-                for (k, c) in cl.components.iter().enumerate() {
-                    if of[class][k] == o {
-                        list.extend(c.entries.iter().enumerate().map(|(e, &(b, a))| (c.start + e as u32, c.slot, b, a)));
-                    }
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let key = (class, c.axis as usize, part(a), part(b));
+                    let at = match channels.iter().position(|o| *o == key) {
+                        Some(i) => i,
+                        None => {
+                            channels.push(key);
+                            lists.push(Vec::new());
+                            channels.len() - 1
+                        }
+                    };
+                    lists[at].push((c.start + e as u32, c.slot, b, a));
                 }
             }
-            *range = list.len() as u32;
+        }
+        let mut ranges = vec![0u32];
+        let mut list = Vec::new();
+        for l in lists {
+            list.extend(l);
+            ranges.push(list.len() as u32);
         }
         ChannelLayout { channels, list, ranges }
     }
@@ -122,7 +122,7 @@ impl ChannelLayout {
     #[cfg(test)]
     pub fn single(class: usize, axis: usize, part: Option<usize>, list: Vec<(u32, u32, u16, u16)>) -> ChannelLayout {
         let ranges = vec![0, list.len() as u32];
-        ChannelLayout { channels: vec![(class, axis, part)], list, ranges }
+        ChannelLayout { channels: vec![(class, axis, part, None)], list, ranges }
     }
 
     /// Channels (class, axis, part) with their elements (tests).
@@ -130,7 +130,7 @@ impl ChannelLayout {
     pub fn of_channels(channels: Vec<((usize, usize, Option<usize>), Vec<(u32, u32, u16, u16)>)>) -> ChannelLayout {
         let mut layout = ChannelLayout { channels: Vec::new(), list: Vec::new(), ranges: vec![0] };
         for (key, list) in channels {
-            layout.channels.push(key);
+            layout.channels.push((key.0, key.1, key.2, None));
             layout.list.extend(list);
             layout.ranges.push(layout.list.len() as u32);
         }
@@ -142,11 +142,11 @@ impl ChannelLayout {
         self.channels.len()
     }
 
-    /// Channel o's source (class, part), its spherical axis q and its elements in the node's flat jump elements
-    /// (`list`).
-    pub fn elements(&self, o: usize) -> (usize, Option<usize>, usize, &[(u32, u32, u16, u16)]) {
+    /// Channel o's source (class, part, landing part), its spherical axis q and its elements in the node's flat jump
+    /// elements (`list`).
+    pub fn elements(&self, o: usize) -> ((usize, Option<usize>, Option<usize>), usize, &[(u32, u32, u16, u16)]) {
         let c = &self.channels[o];
-        (c.0, c.2, c.1, &self.list[self.ranges[o] as usize..self.ranges[o + 1] as usize])
+        ((c.0, c.2, c.3), c.1, &self.list[self.ranges[o] as usize..self.ranges[o + 1] as usize])
     }
 }
 
@@ -155,13 +155,13 @@ pub(crate) fn inner(a: &[C64], b: &[C64]) -> C64 {
     a.iter().zip(b).fold(C64::ZERO, |s, (x, y)| s.mul_add(x.conj(), *y))
 }
 
-/// The work area of `emit` on this thread: per source met (class, part, weight) and its amplitudes u_q (3n numbers a
+/// The work area of `emit` on this thread: per source met ((class, part, landing part), weight) and its amplitudes u_q (3n numbers a
 /// source, `amps` from 3n·k), the amplitudes on the lab axes (3n), the two polarizations' fields (2n) and the chosen
 /// source's gradients ∂_iu (3n) -- sized by the jump at hand and kept from jump to jump (no fixed capacity, no
 /// allocation once grown). No number carries from one call to the next.
 #[derive(Default)]
 struct EmitArea {
-    sources: Vec<(usize, Option<usize>, f64)>,
+    sources: Vec<((usize, Option<usize>, Option<usize>), f64)>,
     amps: Vec<C64>,
     lab: Vec<C64>,
     fields: Vec<C64>,
@@ -195,11 +195,11 @@ fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64],
     sources.clear();
     amps.clear();
     for o in 0..layout.count() {
-        let (class, part, axis, list) = layout.elements(o);
-        let k = match sources.iter().position(|s| s.0 == class && s.1 == part) {
+        let (source, axis, list) = layout.elements(o);
+        let k = match sources.iter().position(|s| s.0 == source) {
             Some(k) => k,
             None => {
-                sources.push((class, part, 0.0));
+                sources.push((source, 0.0));
                 amps.resize(amps.len() + 3 * n, C64::ZERO);
                 sources.len() - 1
             }
@@ -213,22 +213,23 @@ fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64],
     // Source k's amplitude on axis q.
     let amp = |k: usize, q: usize| (3 * k + q) * n..(3 * k + q + 1) * n;
     for (k, o) in sources.iter_mut().enumerate() {
-        o.2 = (0..3).map(|q| amps[amp(k, q)].iter().map(|c| c.norm_sqr()).sum::<f64>()).sum::<f64>() / norm;
+        o.1 = (0..3).map(|q| amps[amp(k, q)].iter().map(|c| c.norm_sqr()).sum::<f64>()).sum::<f64>() / norm;
     }
-    let total: f64 = sources.iter().map(|o| o.2).sum();
+    let total: f64 = sources.iter().map(|o| o.1).sum();
     if !(total > 0.0 && total.is_finite()) {
         return Err("一次跳变没有可发射的光子".into());
     }
     let mut pick = stream.uniform() * total;
     let mut chosen = sources.len() - 1;
     for (i, o) in sources.iter().enumerate() {
-        if pick < o.2 {
+        if pick < o.1 {
             chosen = i;
             break;
         }
-        pick -= o.2;
+        pick -= o.1;
     }
-    let (class, part, _) = sources[chosen];
+    let (source, _) = sources[chosen];
+    let (class, part, _) = source;
     let u: [&[C64]; 3] = std::array::from_fn(|q| &amps[amp(chosen, q)]);
     // The amplitudes on the lab axes: u_a = Σ_q W_aq·u_q (`Atom::lab_map`, the one map; the channels' axes are the
     // spherical components q = −1, 0, +1, 12 §5.5).
@@ -286,8 +287,8 @@ fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64],
     du.clear();
     du.resize(3 * n, C64::ZERO);
     for o in 0..layout.count() {
-        let (c, p, axis, list) = layout.elements(o);
-        if c != class || p != part {
+        let (s, axis, list) = layout.elements(o);
+        if s != source {
             continue;
         }
         du.fill(C64::ZERO);
