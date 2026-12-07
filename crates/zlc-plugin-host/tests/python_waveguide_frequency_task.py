@@ -18,7 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "science" / "src"))
 from zlc_atom.devices.camera import contract
 from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
-from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE
+from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE, SCHEMA
 from zlc_atom.nodes.waveguide_frequency_calibration.task import ScanSettings, WaveguideFrequencyCalibration
 from zlc_plugin.figures import figure_request
 
@@ -199,6 +199,9 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(record["device_snapshots"]["camera"]["acquisition_mode"], "FREE_RUNNING")
         self.assertEqual((record["parameters"]["start_hz"], record["parameters"]["awg"]), (100, 1))
         self.assertFalse(record["parameters"]["photoelectrons"])
+
+    def test_output_defaults_to_awg1(self):
+        self.assertEqual(next(field for field in SCHEMA.fields if field.name == "awg").default, 1)
 
     def test_flat_field_has_no_sites(self):
         self.camera.facet.flat = True

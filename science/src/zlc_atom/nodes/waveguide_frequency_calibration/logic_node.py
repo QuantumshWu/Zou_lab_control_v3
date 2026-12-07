@@ -46,7 +46,8 @@ _CAMERA_FIELDS = tuple(replace(field, group="Camera") for field in CAMERA_MEASUR
                        if field.name in ("exposure_seconds", *ROI_FIELD_NAMES))
 
 SCHEMA = AuthoringSchema((
-    AuthoringField("awg", "choice", "Output", 0, group="Single test tone", segmented=True,
+    # The waveguide is driven from the card's second output (AWG1) on the bench; no device fact says which.
+    AuthoringField("awg", "choice", "Output", 1, group="Single test tone", segmented=True,
                    choices=tuple(AuthoringChoice(output["awg"], output["label"]) for output in AWGS)),
     AuthoringField("tone_index", "int", "Tone index", 0, minimum=0, maximum=CHANNELS - 1, group="Single test tone"),
     AuthoringField("amplitude", "int", "Test amplitude (card code)", None, required=True,
