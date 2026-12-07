@@ -24,6 +24,7 @@ import importlib
 import inspect
 import pathlib
 import pkgutil
+import subprocess
 import sys
 import threading
 import time
@@ -134,11 +135,13 @@ class Acquisition(Conformance):
         subclassing a framework class may extend it). A package is a module's folder; a subpackage is
         another package. Modules of one package share their underscore names freely."""
 
+        # The repository's modules: a checkout may also hold ignored leftovers that no build ships.
+        tracked = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=SOURCE.parent, check=True,
+                                 capture_output=True).stdout.decode("utf-8").split("\0")
         modules = {}
-        for path in sorted(SOURCE.parent.rglob("*.py")):
-            if "__pycache__" not in path.parts:
-                modules[_module_name(path)] = (path.name == "__init__.py",
-                                               ast.parse(path.read_text(encoding="utf-8"), str(path)))
+        for path in sorted(SOURCE.parent / name for name in tracked if name):
+            modules[_module_name(path)] = (path.name == "__init__.py",
+                                           ast.parse(path.read_text(encoding="utf-8"), str(path)))
 
         def package(module):
             return module if modules.get(module, (False,))[0] else module.rpartition(".")[0]
