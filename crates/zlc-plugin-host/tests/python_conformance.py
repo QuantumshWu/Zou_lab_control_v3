@@ -8,8 +8,8 @@ helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built ``zlc-desktop.exe``) must be re
     (a) acquisition  -- a camera's or a waveform source's capture primitives are called only by the
                         framework that owns that acquisition (``ACQUISITION``).
     (a2) public names -- a node uses those frameworks through their public names only.
-    (b) live preview -- a node that reads camera frames over a run previews them live through the
-                        camera framework's own ``camera.frames`` output.
+    (b) live preview -- a node that reads camera frames over a run previews them live on an output of
+                        the camera framework's contract ``camera.frames``: its frames dataset.
     (c) stop         -- every task node, run against simulated devices, answers a Stop during its
                         acquisition and during its analysis within the host's grace, so the host
                         never has to stop it.
@@ -54,10 +54,6 @@ ACQUISITION = {
 
 #: (rule, subject) -> why it fails today. Printed on every run; an entry that passes fails the test.
 KNOWN = {
-    ("b", "calibration"): "previews its frames as its own output 'capture_preview' (contract calibration.capture-preview), "
-                          "not through the camera framework's camera.frames",
-    ("b", "slm_rearrangement"): "previews its frames as its own outputs 'before_frame'/'after_frame' (contracts "
-                                "slm-rearrangement.before-frame/after-frame), not through camera.frames",
     ("c", "calibration"): "no simulated run of this task exists (it needs the pulse board's catalogue commands, "
                           "a triggered camera and an SLM)",
     ("c", "slm_feedback"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
@@ -195,10 +191,13 @@ def _enabling(node, requirement):
 
 
 class LivePreview(Conformance):
-    """(b) A node that claims a camera for its run previews its frames through ``camera.frames``.
+    """(b) A node that claims a camera for its run previews its frames live as the camera framework's.
 
     The preview is a ``NodePreviewSpec`` (static, or from ``declare_previews`` in a configuration that
-    claims the camera) on a declared output whose contract is the camera framework's."""
+    claims the camera) on a declared output whose contract is the framework's ``camera.frames``. Such
+    an output IS the framework's frames dataset (``frames_snapshot``; the simulated runs of rule (c)
+    check each one published); a node may declare several, each named for the place its frames take
+    in its protocol (a photograph before a move and one after it, each with its own overlay)."""
 
     def test_camera_reading_nodes_preview_the_frames_live(self):
         token = "camera.adapter"

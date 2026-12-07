@@ -243,6 +243,22 @@ def frames_snapshot(
     )
 
 
+def frames_figure(snapshot: object, *, title: str) -> object:
+    """How a frames dataset (``frames_snapshot``) is drawn in a saved Figure: its frames side by
+    side, each an image in the sensor's pixels -- the facet grid its live preview is."""
+
+    from zlc_plugin.figures import AxisRef, FacetGridPlot, ImagePlot, PlotLabels
+
+    schema = snapshot.block.schema
+    (frame,) = schema.point_domain.axes
+    y_axis, x_axis = schema.cell_domain.axes
+    return FacetGridPlot(
+        AxisRef.point(str(frame.axis_id)),
+        ImagePlot(AxisRef.cell_data(str(x_axis.axis_id)), AxisRef.cell_data(str(y_axis.axis_id))),
+        labels=PlotLabels(title=title),
+    )
+
+
 def _finite_cycle_output(
     node: "CameraMeasurementNode",
     cycle: Sequence[CameraFrameRecord],
@@ -1082,6 +1098,12 @@ class CameraMeasurementNode:
         self._run_record = record
         self._settings_session_id = None
 
+    def monitor_output(self, cycle: Sequence[CameraFrameRecord], revision: int) -> LiveDatasetOutput:
+        """One cycle this node's capture handed back, as the newest event of its ``frames`` output (the
+        monitor's publication): for a task that reads its cycles itself and shows each one live."""
+
+        return _monitor_cycle_output(self, cycle, revision)
+
     def camera_event_record(
         self,
         records: Sequence[CameraFrameRecord],
@@ -1299,6 +1321,7 @@ __all__ = [
     "CameraMeasurementRequest",
     "FiniteCapture",
     "MonitorCapture",
+    "frames_figure",
     "photoelectron_frame",
     "pixel_axes",
 ]

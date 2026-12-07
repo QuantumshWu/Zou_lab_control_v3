@@ -22,7 +22,9 @@ from zlc_plugin import DeviceRequirement, NodeKind, NodeType
 
 from .artifact import CALIBRATION_ARTIFACT_CODEC
 from .calibration import READOUT_MODEL_CHOICES, ReadoutModelKind
-from .outputs import CAPTURE_PREVIEW_DECLARATION, SITE_REVIEW_DECLARATION
+from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
+
+from .outputs import SITE_REVIEW_DECLARATION
 from .task import (
     FRAMES_FROM_CAMERA,
     FRAMES_FROM_FOLDER,
@@ -363,16 +365,17 @@ LOGIC_NODE = NodeType(
         "no camera, sequencer or Pulse and claiming no device; the Pulse, Samples, "
         "exposure and API-field settings then stay in the draft unused."
     ),
-    # The site review image is this run's own output, published when the
+    # Its frames are the camera framework's ``frames``, as every camera task's are;
+    # the site review image is this run's own output, published when the
     # operator is asked to review the detected sites.
-    outputs=(CAPTURE_PREVIEW_DECLARATION, SITE_REVIEW_DECLARATION),
+    outputs=(CAMERA_FRAMES_OUTPUT, SITE_REVIEW_DECLARATION),
     # Long reference, short readout, long reference: three frames whose whole
     # point is to be compared with each other, so they are faceted rather than
     # reduced.  Pinned to "image" they were averaged into one picture; left
     # unpinned they were averaged too, because a plotting package reads shape
     # and this is physics.
     node_previews=(
-        NodePreviewSpec(CAPTURE_PREVIEW_DECLARATION, "facet_grid"),
+        NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
         NodePreviewSpec(SITE_REVIEW_DECLARATION, "image"),
     ),
     artifact_outputs=(

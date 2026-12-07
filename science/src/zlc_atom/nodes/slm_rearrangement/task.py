@@ -40,12 +40,15 @@ from zlc_atom.nodes.calibration.calibration import (
     registration_order as _registration_order, tell_acquisition_cautions)
 from zlc_atom.nodes._framework.pulse import STATUS_DONE, PulseBoard, check_cancelled, pulse_description
 from zlc_atom.nodes.camera.measurement import (
-    CameraMeasurementNode, CameraMeasurementRequest, frames_snapshot)
+    CAMERA_FRAMES_OUTPUT, CameraMeasurementNode, CameraMeasurementRequest, frames_snapshot)
 from zlc_atom.nodes.slm import plain_json as _plain_json
 
 REARRANGEMENT_ARTIFACT_CONTRACT = "zlc.slm.rearrangement"
-BEFORE_FRAME_OUTPUT = DatasetOutputDeclaration("before_frame", "slm-rearrangement.before-frame")
-AFTER_FRAME_OUTPUT = DatasetOutputDeclaration("after_frame", "slm-rearrangement.after-frame")
+#: The photograph before the move and the one after it: each the camera framework's frames dataset
+#: (``frames_snapshot``, contract camera.frames), named for its place in the shot because each has
+#: its own occupancy overlay and was taken with the SLM where it then stood.
+BEFORE_FRAME_OUTPUT = DatasetOutputDeclaration("before_frame", CAMERA_FRAMES_OUTPUT.contract_id)
+AFTER_FRAME_OUTPUT = DatasetOutputDeclaration("after_frame", CAMERA_FRAMES_OUTPUT.contract_id)
 BEFORE_OCCUPIED_OUTPUT = DatasetOutputDeclaration("before_occupied", IMAGE_POINT_OVERLAY_CONTRACT)
 AFTER_OCCUPIED_OUTPUT = DatasetOutputDeclaration("after_occupied", IMAGE_POINT_OVERLAY_CONTRACT)
 PHASE_OUTPUT = DatasetOutputDeclaration("phase", "slm-rearrangement.phase")

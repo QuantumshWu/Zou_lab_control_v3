@@ -1,4 +1,6 @@
-"""Calibration image presentation and its live camera preview."""
+"""Calibration image presentation: the site review image and its overlay.
+
+Its frames are the camera framework's (``camera.frames``, ``frames_snapshot``), live and on disk."""
 
 from __future__ import annotations
 
@@ -10,7 +12,6 @@ from zlc_data import (
     AxisId,
     AxisSpec,
     CoordinateFrameId,
-    READOUT_EVENT,
     SPATIAL_X,
     SPATIAL_Y,
     DatasetComponentValidity,
@@ -18,13 +19,10 @@ from zlc_data import (
     OwnedSnapshot,
     ValidityContract,
     ValueSchema,
-    owning_bytes,
 )
 from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
 
 from zlc_atom.data import snapshot_from_array
-from zlc_atom.devices.camera.contract import CameraFrameRecord
-from zlc_atom.nodes._framework.frames import FRAME_AXIS_NAME
 
 if TYPE_CHECKING:
     from zlc_data.point_overlay import PointStatus
@@ -32,20 +30,9 @@ if TYPE_CHECKING:
 
     from .calibration import SiteMap
 
-CAPTURE_PREVIEW_DECLARATION = DatasetOutputDeclaration(
-    "capture_preview", "calibration.capture-preview"
-)
 SITE_REVIEW_DECLARATION = DatasetOutputDeclaration(
     "site_review", "calibration.site-review"
 )
-
-#: One calibration acquisition fires three camera windows -- long, readout,
-#: long -- and they are three POINTS of the cycle, not three looks at the same
-#: thing: each is exposed at a different place in the pulse, so their physics
-#: differs.  The preview used to keep ``images[-1]`` and drop the other two,
-#: which threw away the readout frame the whole calibration is about.
-_PREVIEW_FRAMES = 3
-
 
 def _image_axes(
     frame_shape: tuple[int, int],
@@ -146,18 +133,6 @@ def _generation_text(value: object) -> str:
     return text
 
 
-def _frame_point_axis(frames: int) -> AxisSpec:
-    """The frame axis one calibration cycle publishes in its Point domain."""
-
-    return AxisSpec(
-        AxisId("calibration.capture_preview.frame"),
-        FRAME_AXIS_NAME,
-        READOUT_EVENT,
-        int(frames),
-        tuple(range(int(frames))),
-    )
-
-
 def _with_component_validity(
     snapshot: OwnedSnapshot,
     axis_ids: tuple[AxisId, ...],
@@ -220,156 +195,6 @@ def _snapshot(
             snapshot, validity_axis_ids, validity_mask
         )
     return snapshot
-
-
-def _cycle_array(
-    cycle: Sequence[CameraFrameRecord],
-    frame_shape: tuple[int, int],
-) -> np.ndarray:
-    """Three frames as one array, in whatever the frames themselves are.
-
-    It used to be cast to the WORKING POINT's dtype, which is the sensor's
-    pixel format -- true of what the camera reads out, and false of what this
-    node was handed the moment a run asked for photoelectrons: 0.535 e- came
-    back as 0, and a pixel below the sensor's offset came back as 65535.  A
-    frame's dtype is the frame's own fact.
-    """
-
-    records = tuple(cycle)
-    if len(records) != _PREVIEW_FRAMES or any(
-        not isinstance(record, CameraFrameRecord) for record in records
-    ):
-        raise ValueError("calibration preview cycle must contain three frame records")
-    images = [np.asarray(record.image) for record in records]
-    first = images[0]
-    if all(image.shape == tuple(frame_shape) and image.dtype == first.dtype and image.flags.c_contiguous
-           for image in images):
-        # The frames' own bytes joined once (camera.measurement.frames_snapshot):
-        # the Dataset keeps that one copy as it is.
-        joined = b"".join([image if (owner := owning_bytes(image)) is None else owner for image in images])
-        return np.frombuffer(joined, dtype=first.dtype).reshape(_PREVIEW_FRAMES, *first.shape)
-    images = np.stack(images, axis=0)
-    if images.shape != (_PREVIEW_FRAMES, *frame_shape):
-        raise ValueError("calibration preview frame shape changed during capture")
-    return images
-
-
-def _cycle_settings_record(
-    cycle: Sequence[CameraFrameRecord],
-) -> dict[str, object] | None:
-    """The settings these three frames were frozen with, as the event record
-    Runtime merges.
-
-    A frame carries the device session and epochs it was taken under, sealed
-    at the adapter's boundary; a cycle that straddles a live tune therefore
-    names two epochs, and only the frames can say so.  The publication used
-    to carry none of it, so a Figure's lineage could not tell which settings
-    the preview it showed was taken at.  A cycle whose frames are all
-    settings-unaware is an honest absence; one that mixes the two, or two
-    sessions, is a cycle nobody can account for.
-    """
-
-    references = tuple(
-        (record.settings_session_id, record.settings_epochs)
-        for record in cycle
-        if record.settings_session_id is not None
-    )
-    if not references:
-        return None
-    if len(references) != len(cycle):
-        raise ValueError(
-            "one calibration cycle mixed settings-aware and unaware frames"
-        )
-    sessions = {str(session_id) for session_id, _epochs in references}
-    if len(sessions) != 1:
-        raise ValueError("camera device session changed inside one calibration cycle")
-    epochs = sorted({epoch for _session_id, values in references for epoch in values})
-    ranges: list[list[int]] = []
-    for epoch in epochs:
-        if ranges and epoch == ranges[-1][1] + 1:
-            ranges[-1][1] = epoch
-        else:
-            ranges.append([epoch, epoch])
-    return {
-        "device_settings": {
-            "camera": {
-                "device_session_id": sessions.pop(),
-                "epoch_ranges": ranges,
-            }
-        }
-    }
-
-
-def cycle_snapshot(
-    cycle: Sequence[CameraFrameRecord],
-    *,
-    frame_shape: tuple[int, int],
-    origin_yx: tuple[int, int],
-    binning_yx: tuple[int, int],
-    generation: object,
-    revision: int,
-    value_unit: str | None,
-) -> OwnedSnapshot:
-    """One acquired cycle, as the dataset it is.
-
-    THE translation, for the live preview and for the frames written to disk
-    as they arrive.  Two of them would be two datasets of the same three
-    frames: the picture an operator watched and the picture they reopened
-    would agree about the numbers and disagree about the axes.
-
-    The three frames are POINT ROWS of one publication -- one moment of the
-    pulse each -- and the pixel axes carry the sensor pixels the crop covers,
-    so a reopened file is placed on the sensor exactly as the live panel was.
-    """
-
-    return _snapshot(
-        _cycle_array(cycle, frame_shape)[None, ...],
-        signal=CAPTURE_PREVIEW_DECLARATION.name,
-        point_axes=(_frame_point_axis(_PREVIEW_FRAMES),),
-        cell_axes=_image_axes(
-            frame_shape,
-            "sensor_pixel_xy",
-            origin_yx=origin_yx,
-            binning_yx=binning_yx,
-        ),
-        value_unit=value_unit,
-        generation=generation,
-        revision=revision,
-    )
-
-
-def capture_preview_output(
-    cycle: Sequence[CameraFrameRecord],
-    *,
-    frame_shape: tuple[int, int],
-    origin_yx: tuple[int, int],
-    binning_yx: tuple[int, int],
-    generation: object,
-    revision: int,
-    value_unit: str | None,
-) -> LiveDatasetOutput:
-    """Translate one complete long/readout/long cycle into its live event.
-
-    Calibration keeps no mutable preview history.  The acquisition thread
-    commits this immutable three-frame event directly; Runtime owns its
-    publication identity and the Monitor keeps only the newest complete
-    cycle.
-    """
-
-    snapshot = cycle_snapshot(
-        cycle,
-        frame_shape=frame_shape,
-        origin_yx=origin_yx,
-        binning_yx=binning_yx,
-        generation=generation,
-        revision=revision,
-        value_unit=value_unit,
-    )
-    return LiveDatasetOutput(
-        CAPTURE_PREVIEW_DECLARATION,
-        snapshot,
-        event_record=_cycle_settings_record(tuple(cycle)),
-    )
 
 
 def site_review_output(
@@ -441,10 +266,7 @@ def site_review_schema(
 
 
 __all__ = [
-    "CAPTURE_PREVIEW_DECLARATION",
     "SITE_REVIEW_DECLARATION",
-    "capture_preview_output",
-    "cycle_snapshot",
     "site_review_output",
     "site_review_schema",
     "site_map_image_overlay",

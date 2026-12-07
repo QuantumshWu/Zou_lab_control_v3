@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -32,8 +32,11 @@ from zlc_atom.devices.camera.contract import (
 )
 from zlc_atom.devices.camera.photoelectrons import PHOTOELECTRONS
 from zlc_atom.nodes.camera.measurement import (
+    CAMERA_FRAMES_OUTPUT,
     CameraMeasurementNode,
     CameraMeasurementRequest,
+    frames_figure,
+    frames_snapshot,
 )
 from zlc_atom.nodes._framework.pulse import PulseBoard, pulse_description
 from zlc_plugin import LiveDatasetOutput
@@ -50,10 +53,7 @@ from .calibration import (
 from .bimodal import BimodalFit
 from .summary import readout_summary, summary_lines
 from .outputs import (
-    CAPTURE_PREVIEW_DECLARATION,
     SITE_REVIEW_DECLARATION,
-    capture_preview_output,
-    cycle_snapshot,
     site_map_image_overlay,
     site_review_output,
     site_review_schema,
@@ -329,10 +329,12 @@ class SampleWriter:
         generation: object,
         photoelectrons: bool,
         artifact_context: object,
+        producer: str,
     ) -> None:
         self.folder = Path(folder)
         durable_makedirs(self.folder)
         self._point = working_point
+        self._producer = str(producer)
         self._run_record = dict(run_record)
         self._generation = generation
         self._artifact_context = artifact_context
@@ -355,36 +357,21 @@ class SampleWriter:
         Workbench panel state into this science plugin.
         """
 
-        from zlc_plugin.figures import (
-            AxisRef,
-            FacetGridPlot,
-            ImagePlot,
-            PlotLabels,
-        )
-
-        snapshot = cycle_snapshot(
-            cycle,
-            frame_shape=self._point.frame_shape_yx,
-            origin_yx=self._point.roi_origin_yx,
-            binning_yx=self._point.binning_yx,
+        # The camera framework's frames dataset, as the live preview showed this sample: one
+        # translation of a cycle, so a reopened sample sits on the sensor as the panel did.
+        snapshot = frames_snapshot(
+            (tuple(cycle),),
+            producer=self._producer,
             generation=self._generation,
             revision=int(index) + 1,
+            working_point=self._point,
             value_unit=self._value_unit,
         )
         image_path, archive_path = self._paths(index)
         _image, archive_path = self._artifact_context.save_figure(
             image_path,
             plot_input=snapshot,
-            spec=FacetGridPlot(
-                AxisRef.point("calibration.capture_preview.frame"),
-                ImagePlot(
-                    AxisRef.cell_data("calibration.image.x"),
-                    AxisRef.cell_data("calibration.image.y"),
-                ),
-                labels=PlotLabels(
-                    title=f"calibration {SAVED_SAMPLE_STEM}_{int(index):04d}"
-                ),
-            ),
+            spec=frames_figure(snapshot, title=f"calibration {SAVED_SAMPLE_STEM}_{int(index):04d}"),
             parameters={},
             size="4x4",
             source={
@@ -1203,7 +1190,9 @@ class CalibrationTask:
                     frames_per_cycle=3,
                     photoelectrons=self.request.photoelectrons,
                 ),
-                producer=f"{self.request.camera_key}:calibration",
+                # Its frames are this run's own ``frames`` output, as every camera task's are.
+                producer=context.instance_id,
+                generation=context.generation,
             )
             self._board.load(self.pulse_path, api_values=self._driven_values())
             capture = measurement.prepare(
@@ -1285,21 +1274,14 @@ class CalibrationTask:
                             ),
                             photoelectrons=photoelectrons,
                             artifact_context=context,
+                            producer=measurement.instance_id,
                         )
                     writer.write(len(cycles) - 1, cycle)
                 if context is not None:
-                    output = capture_preview_output(
-                        cycle,
-                        frame_shape=actual.frame_shape_yx,
-                        origin_yx=actual.roi_origin_yx,
-                        binning_yx=actual.binning_yx,
-                        generation=context.generation,
-                        revision=len(cycles),
-                        value_unit=value_unit,
-                    )
-                    context.commit_live(
-                        {CAPTURE_PREVIEW_DECLARATION.name: output}
-                    )
+                    # Long, readout, long: one cycle of the camera's frames, shown side by side.
+                    context.commit_live({
+                        CAMERA_FRAMES_OUTPUT.name: measurement.monitor_output(cycle, len(cycles))
+                    })
                     context.report_progress(
                         "Capturing calibration",
                         current=len(cycles),
@@ -1403,23 +1385,17 @@ class CalibrationTask:
             )
             self._declare_site_review(contract.image_shape, (0, 0) if roi is None else (int(roi[1]), int(roi[0])),
                                       contract.binning_yx, value_unit)
+            # Where the saved crop lay on the sensor: all the frames dataset reads of a working point.
+            taken_at = SimpleNamespace(roi_origin_yx=(0, 0) if roi is None else (int(roi[1]), int(roi[0])),
+                                       binning_yx=contract.binning_yx)
             for index, cycle in enumerate(cycles):
                 if context.cancel_requested():
                     raise RuntimeError("calibration was cancelled")
-                output = capture_preview_output(
-                    cycle,
-                    frame_shape=contract.image_shape,
-                    origin_yx=(
-                        (0, 0) if roi is None else (int(roi[1]), int(roi[0]))
-                    ),
-                    binning_yx=contract.binning_yx,
-                    generation=context.generation,
-                    revision=index + 1,
-                    value_unit=value_unit,
-                )
-                context.commit_live(
-                    {CAPTURE_PREVIEW_DECLARATION.name: output}
-                )
+                context.commit_live({CAMERA_FRAMES_OUTPUT.name: LiveDatasetOutput(
+                    CAMERA_FRAMES_OUTPUT,
+                    frames_snapshot((tuple(cycle),), producer=context.instance_id, generation=context.generation,
+                                    revision=index + 1, working_point=taken_at, value_unit=value_unit),
+                )})
                 self._partial_cycles_completed = index + 1
                 context.report_progress(
                     "Reading saved frames",
@@ -1788,7 +1764,7 @@ class CalibrationTask:
             return
         if self._partial_cycles_completed < 1:
             return
-        snapshot = context.current_dataset(CAPTURE_PREVIEW_DECLARATION.name)
+        snapshot = context.current_dataset(CAMERA_FRAMES_OUTPUT.name)
         summary_path = context.artifacts.write_json(
             run_folder / "partial-summary.json",
             {
@@ -1799,12 +1775,6 @@ class CalibrationTask:
                 "error": f"{type(error).__name__}: {error}",
             }, name="calibration_partial_summary", role="summary",
         )
-        from zlc_plugin.figures import (
-            AxisRef,
-            FacetGridPlot,
-            ImagePlot,
-            PlotLabels,
-        )
         writer = self._save_figure_artifact or context.save_figure
 
         base = run_folder / "figures" / "partial_capture"
@@ -1812,14 +1782,7 @@ class CalibrationTask:
             written = writer(
                 base,
                 plot_input=snapshot,
-                spec=FacetGridPlot(
-                    AxisRef.point("calibration.capture_preview.frame"),
-                    ImagePlot(
-                        AxisRef.cell_data("calibration.image.x"),
-                        AxisRef.cell_data("calibration.image.y"),
-                    ),
-                    labels=PlotLabels(title="Partial calibration capture"),
-                ),
+                spec=frames_figure(snapshot, title="Partial calibration capture"),
                 parameters={},
                 size="4x4",
                 source={

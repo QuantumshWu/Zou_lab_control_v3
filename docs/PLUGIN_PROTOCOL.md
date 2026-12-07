@@ -361,7 +361,11 @@ printed on every run, and an entry that starts to pass fails until it is removed
   underscore name from them and reaches no underscore attribute they define on another
   object (a subclass's `self._x` and `super()._x` are its own).
 - (b) A node that claims a camera for its run previews its frames live through a
-  `NodePreviewSpec` on the camera framework's `camera.frames` output.
+  `NodePreviewSpec` on an output of the camera framework's contract `camera.frames`. An
+  output of that contract is the framework's frames dataset (`frames_snapshot`: cycle x
+  frame x sensor pixels), checked on every one the simulated runs of (c) publish; a node
+  may declare several, each named for the place its frames take in its protocol (a
+  photograph before a move and one after it, each with its own overlay).
 - (c) Every task node, run against simulated devices, answers a Stop in its acquisition
   and in its analysis within the grace above, by itself.
 - (d) A device type names known capabilities and its adapter offers each contract's
