@@ -624,7 +624,8 @@ pub fn format_reading(value: Number, unit: &Unit, prefix: Option<&'static Prefix
 }
 
 /// The ≈ rule (twin of `approximateText` in apps/desktop/ui/src/fluent/spin.ts):
-/// a number whose shortest spelling has at most 12 significant digits is shown
+/// a 32-bit float is shown by its own spelling (`spelling`: 0.10000000149011612 is
+/// 0.1); a number whose shortest spelling has at most 12 significant digits is shown
 /// as it is; a longer one that reads the same at 12 and 14 significant digits
 /// is float dust (0.30000000000000004), shown at 12; any other is an inexact
 /// conversion's result (a logarithm, √2, a load) and is rounded -- to 0.01 in a
@@ -639,6 +640,8 @@ pub fn approximate(value: f64, logarithmic: bool, step: Option<f64>) -> (f64, bo
         (mantissa.replace('.', "").len() as i64, exponent.parse::<i64>().expect("exponent"))
     };
     if !value.is_finite() { return (value, false); }
+    // A 32-bit float read back is its own spelling (0.10000000149011612 is 0.1), never a rounding.
+    let value = spelling(value);
     let (significant, exponent) = digits(value);
     if significant <= 12 { return (value, false); }
     let at = |places: usize| format!("{value:.places$e}").parse::<f64>().expect("float");
@@ -649,6 +652,20 @@ pub fn approximate(value: f64, logarithmic: bool, step: Option<f64>) -> (f64, bo
     let shown = if last <= 0 { format!("{value:.places$}").parse::<f64>().expect("float") } else { (value / ten_to(last)).round() * ten_to(last) };
     // A level rounded to nothing is 0, never -0.
     (if shown == 0.0 { 0.0 } else { shown }, true)
+}
+
+/// A number's spelling (twin of `numberText` in apps/desktop/ui/src/fluent/spin.ts): a 32-bit float -- a
+/// register read back and widened to 64 bits, as a camera's gain: 0.10000000149011612, the 32-bit float
+/// nearest 0.1 -- is the number the fewest digits giving that 32-bit float back say (0.1); the digits past
+/// them are the widening's, not the reading's.  Any other number is itself (179.9999999997 stays).
+pub fn spelling(value: f64) -> f64 {
+    if !value.is_finite() || value as f32 as f64 != value { return value; }
+    let length = |number: f64| format!("{:e}", number.abs()).split_once('e').map_or(0, |(mantissa, _)| mantissa.replace('.', "").len());
+    for digits in 1..=9usize {
+        let shorter: f64 = format!("{value:.prec$e}", prec = digits - 1).parse().expect("float");
+        if shorter as f32 as f64 == value { return if length(shorter) < length(value) { shorter } else { value }; }
+    }
+    value
 }
 
 /// Split `text` into the number and unit spellings `_QUANTITY` matches.
@@ -758,6 +775,12 @@ mod tests {
         // Only what is shown is rounded.
         assert_eq!(approximate(level, true, None), (-23.98, true));
         assert_eq!(approximate(0.30000000000000004, false, None), (0.3, false));
+        // A 32-bit float read back (a camera's gain register) is its own spelling, no ≈; a 64-bit reading is whole.
+        assert_eq!(approximate(f64::from(0.1f32), true, None), (0.1, false));
+        assert_eq!(reading(f64::from(0.1f32), "dB", None), "0.1 dB");
+        assert_eq!(reading(f64::from(12.3f32), "dB", Some(0.1)), "12.3 dB");
+        assert_eq!(spelling(179.9999999997), 179.9999999997);
+        assert_eq!(spelling(0.5), 0.5);
         assert!(!approximate(f64::NAN, false, None).1);
     }
 }
