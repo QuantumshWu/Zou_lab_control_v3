@@ -77,8 +77,8 @@ class RearrangementMeasurement(CameraMeasurementNode):
         self._run_record["named_devices"]["slm"] = self.slm_key
         self._run_record["rearrangement"] = self._configuration
 
-    def _camera_event_record(self, records):
-        event = super()._camera_event_record(records)
+    def camera_event_record(self, records):
+        event = super().camera_event_record(records)
         evidence = self._cycle_evidence
         if evidence.get("cycle") == records[0].source_ordinal // self.frames_per_cycle:
             # Which cycle, and its first frame, the event itself says (its ordinal).

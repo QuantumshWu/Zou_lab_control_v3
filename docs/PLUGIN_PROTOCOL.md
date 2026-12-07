@@ -357,6 +357,9 @@ printed on every run, and an entry that starts to pass fails until it is removed
   by the shared acquisitions: `zlc_atom.nodes.camera` and `_framework` for cameras,
   `zlc_atom.nodes.waveform_measurement` for waveform sources. A node that needs what they
   lack adds it there.
+- (a2) A node reaches those frameworks through their public names only: it imports no
+  underscore name from them and reaches no underscore attribute they define on another
+  object (a subclass's `self._x` and `super()._x` are its own).
 - (b) A node that claims a camera for its run previews its frames live through a
   `NodePreviewSpec` on the camera framework's `camera.frames` output.
 - (c) Every task node, run against simulated devices, answers a Stop in its acquisition

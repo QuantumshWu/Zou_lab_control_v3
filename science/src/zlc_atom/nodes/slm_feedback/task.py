@@ -2336,7 +2336,7 @@ class SlmFeedbackTask:
         """
 
         node = self._camera_node(context)
-        point = node._configure_capture()
+        point = node.configure_capture()
         image = np.zeros(point.frame_shape_yx, dtype=point.dtype)
         if node.reads_photoelectrons:
             image = photoelectron_frame(image, point)
@@ -2450,7 +2450,7 @@ class SlmFeedbackTask:
                 context.commit_live({CAMERA_FRAMES_OUTPUT.name: LiveDatasetOutput(
                     CAMERA_FRAMES_OUTPUT,
                     event,
-                    event_record={**node._camera_event_record(cycle), **overlay},
+                    event_record={**node.camera_event_record(cycle), **overlay},
                 )})
                 cycles.append(cycle)
                 # Every frame IS one repeat played: the bar moves with the

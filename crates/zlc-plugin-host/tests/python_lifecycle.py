@@ -266,7 +266,7 @@ class Lifecycle(unittest.TestCase):
                     node._request = types.SimpleNamespace(repeat=1 if kind == 'camera' else 0, frames_per_cycle=1)
                     node.camera = types.SimpleNamespace(finish_record_capture=lambda: events.append('close'))
                     if kind == 'camera':
-                        node._configure_capture = lambda: events.append('configure')
+                        node.configure_capture = lambda: events.append('configure')
                         node._arm_configured = lambda **kwargs: events.extend(['arm', 'accepted'])
                         prepare = node.prepare
                     else:

@@ -2,7 +2,7 @@
 import numpy as np
 
 from zlc_atom.data import snapshot_from_array
-from zlc_atom.nodes.camera.measurement import _pixel_axes
+from zlc_atom.nodes.camera.measurement import pixel_axes
 from zlc_data import AxisId, AxisSpec, SCAN_POINT, SITE
 from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
 from zlc_plugin.figures import AxisRef, CurvePlot, ImageFrame, ImagePlot, ImagePointOverlay, PlotLabels
@@ -29,7 +29,7 @@ def modulation_response(minimum, maximum):
 
 def response_output(context, point, response, revision):
     """The response image as published: during the sweep, one revision per exposure, and at its end."""
-    axes = _pixel_axes(point, response.shape, producer=NODE_NAME)
+    axes = pixel_axes(point, response.shape, producer=NODE_NAME)
     image = snapshot_from_array(response[None], producer=NODE_NAME, signal=DISCOVERY_MAP.name, cell_axes=axes,
                                 generation=context.generation, revision=revision, value_unit=point.count_unit)
     return LiveDatasetOutput(DISCOVERY_MAP, image)

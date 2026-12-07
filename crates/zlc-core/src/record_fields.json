@@ -26,7 +26,7 @@
       ]
     },
     "device_settings": {
-      "owner": "camera_measurement and its subclasses (camera/measurement.py _camera_event_record); calibration capture preview (calibration/outputs.py)",
+      "owner": "camera_measurement and its subclasses (camera/measurement.py camera_event_record); calibration capture preview (calibration/outputs.py)",
       "purpose": "the camera settings epoch the frames were taken in (device session, epoch ranges, mixed)",
       "readers": [
         "crates/zlc-desktop/src/record.rs"

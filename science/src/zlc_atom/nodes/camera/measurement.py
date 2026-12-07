@@ -128,7 +128,7 @@ def _sensor_pixel_axis(
     )
 
 
-def _pixel_axes(
+def pixel_axes(
     point: "CameraWorkingPoint | None",
     shape_yx: tuple[int, int],
     *,
@@ -232,7 +232,7 @@ def frames_snapshot(
         producer=producer,
         signal=CAMERA_FRAMES_OUTPUT.name,
         point_axes=(_frame_point_axis(producer, len(frames[0])),),
-        cell_axes=_pixel_axes(
+        cell_axes=pixel_axes(
             working_point,
             first.shape,
             producer=producer,
@@ -284,7 +284,7 @@ def _finite_cycle_output(
         event,
         canonical_schema=canonical,
         cell_origin=(index, 0),
-        event_record={**node._camera_event_record(_taken(cycle, present)), **(record or {})},
+        event_record={**node.camera_event_record(_taken(cycle, present)), **(record or {})},
     )
 
 
@@ -314,7 +314,7 @@ def _monitor_cycle_output(
     return LiveDatasetOutput(
         CAMERA_FRAMES_OUTPUT,
         event,
-        event_record={**node._camera_event_record(_taken(cycle, present)), **(record or {})},
+        event_record={**node.camera_event_record(_taken(cycle, present)), **(record or {})},
     )
 
 
@@ -962,7 +962,7 @@ class CameraMeasurementNode:
             count = min(count, self.repeat * self.frames_per_cycle)
         return count
 
-    def _configure_capture(self) -> CameraWorkingPoint:
+    def configure_capture(self) -> CameraWorkingPoint:
         """Apply and freeze the requested working point without arming."""
 
         # ``set_exposure_seconds`` already returns the authoritative readback
@@ -1082,7 +1082,7 @@ class CameraMeasurementNode:
         self._run_record = record
         self._settings_session_id = None
 
-    def _camera_event_record(
+    def camera_event_record(
         self,
         records: Sequence[CameraFrameRecord],
     ) -> dict[str, object]:
@@ -1157,7 +1157,7 @@ class CameraMeasurementNode:
         if self.request.repeat <= 0:
             raise ValueError("finite prepare requires request.repeat greater than zero")
         try:
-            self._configure_capture()
+            self.configure_capture()
             capture = self._arm_configured(should_stop=should_stop)
             if after_arm is not None:
                 after_arm()
@@ -1300,4 +1300,5 @@ __all__ = [
     "FiniteCapture",
     "MonitorCapture",
     "photoelectron_frame",
+    "pixel_axes",
 ]

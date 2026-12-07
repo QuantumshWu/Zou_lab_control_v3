@@ -7,6 +7,7 @@ helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built ``zlc-desktop.exe``) must be re
 
     (a) acquisition  -- a camera's or a waveform source's capture primitives are called only by the
                         framework that owns that acquisition (``ACQUISITION``).
+    (a2) public names -- a node uses those frameworks through their public names only.
     (b) live preview -- a node that reads camera frames over a run previews them live through the
                         camera framework's own ``camera.frames`` output.
     (c) stop         -- every task node, run against simulated devices, answers a Stop during its
@@ -140,6 +141,45 @@ class Acquisition(Conformance):
                     failures[f"{module}:{node.lineno}"] = (f"calls {ast.unparse(node.func)}(), a capture primitive of "
                                                            f"{' / '.join(tokens)}; only {', '.join(owners)} may")
         self.assert_rule("a", failures)
+
+    def test_nodes_use_only_the_frameworks_public_names(self):
+        """(a2) A node reaches the framework through its public names only.
+
+        An underscore name of a framework module is not imported by a node, and an underscore
+        attribute the framework defines is not reached on another object (``self._x`` and
+        ``super()._x`` are a subclass's own; a node subclassing a framework class may extend it)."""
+
+        framework = tuple(sorted({owner for owned, _, _ in ACQUISITION.values() for owner in owned}))
+        private = set()
+        trees = {}
+        for path in sorted(SOURCE.rglob("*.py")):
+            module = _module_name(path)
+            trees[module] = tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+            if not _within(module, framework):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names = (node.name,)
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+                    names = (node.attr,)
+                else:
+                    continue
+                private.update(name for name in names if name.startswith("_") and not name.startswith("__"))
+        failures = {}
+        for module, tree in trees.items():
+            if not _within(module, (f"{PACKAGE}.nodes",)) or _within(module, framework):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and _within(node.module, framework):
+                    for alias in node.names:
+                        if alias.name.startswith("_"):
+                            failures[f"{module}:{node.lineno}"] = f"imports {alias.name} from {node.module}"
+                elif (isinstance(node, ast.Attribute) and node.attr in private
+                      and not (isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"))
+                      and not (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+                               and node.value.func.id == "super")):
+                    failures[f"{module}:{node.lineno}"] = f"reaches {ast.unparse(node)}, a framework private"
+        self.assert_rule("a2", failures)
 
 
 def _defaults(schema):
