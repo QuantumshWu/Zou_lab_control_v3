@@ -3,7 +3,8 @@
 //! model's `buy` then calls `buy`).
 
 use motion_core::{larger, smaller};
-use super::fit::{bounded, fill, Bounded, Residuals, Run, Samples};
+use super::fit::{bounded, bounded_by, fill_by, Bounded, Residuals, Run, Samples};
+use rayon::prelude::*;
 use super::read::{node_into, tails_at, Made, NodeInputs, SegmentTable, TablePiece, TableScratch, Tables, TermsRule, KINDS};
 use crate::fold::{FoldPlan, FoldPoint as Point};
 use crate::node::flat::{Making, Node, NodeLayout};
@@ -45,11 +46,21 @@ fn assemble(fold: &FoldPlan, cache: &mut Samples, pieces: &[Bounded], orders: us
         .iter()
         .map(|s| SegmentTable { padded: s.padded as usize, offset: vec![0], coef: Vec::new() })
         .collect();
+    // The pieces' fills in parallel on their samples (each a function of its piece), then taken in the pieces' order:
+    // the samples asked for in that order (`Samples::at`), the coefficients and the work summed as one after another.
+    let points: Vec<f64> = pieces.iter().filter(|p| p.moved[0].is_finite()).flat_map(|p| p.samples.iter().copied()).collect();
+    cache.prefetch(&points);
+    let shared: &Samples = cache;
+    let mut fills: Vec<Option<Result<(Vec<Vec<f64>>, Work), String>>> =
+        pieces.par_iter().map(|p| p.moved[0].is_finite().then(|| fill_by(fold, &mut |s| shared.peek(s), p, orders))).collect();
     let mut out = Vec::with_capacity(pieces.len());
-    for p in pieces {
+    for (p, made) in pieces.iter().zip(fills.iter_mut()) {
         let void = !p.moved[0].is_finite();
         if !void {
-            let (coef, w) = fill(fold, cache, p, orders)?;
+            for &s in &p.samples {
+                cache.at(s)?;
+            }
+            let (coef, w) = made.take().expect("a filled piece")?;
             work += w;
             for (seg, c) in segs.iter_mut().zip(coef) {
                 seg.coef.extend_from_slice(&c);
@@ -76,23 +87,19 @@ fn bounded_piece(run: &Run, cache: &mut Samples, a: f64, b: f64, orders: usize) 
 /// `lay` (spec §2.4): pieces kept within the target with their resolvent bounded or where they cannot be halved; else
 /// halved where halving helps; with `top` the left halves set aside.
 fn lay(run: &Run, cache: &mut Samples, mut todo: Vec<Bounded>, target: [f64; 2], top: bool, orders: usize) -> Result<(Vec<Bounded>, Vec<Bounded>, Work), String> {
+    explore(run, cache, &todo, target, top, orders);
     let (mut pieces, mut left_off, mut work) = (Vec::new(), Vec::new(), Work(0.0));
     while let Some(p) = todo.pop() {
         let [a, b] = p.range;
         let c = 0.5 * (a + b);
-        let held = p.moved[0].is_finite();
-        if (p.worst[0] <= target[0] && p.worst[1] <= target[1] && held) || !(c > a && c < b) {
+        if kept(&p, target) {
             pieces.push(p);
             continue;
         }
         let (l, w1) = bounded_piece(run, cache, a, c, orders)?;
         let (r, w2) = bounded_piece(run, cache, c, b, orders)?;
         work += w1 + w2;
-        let resolvent_ok = held
-            || (l.moved[0].is_finite() && r.moved[0].is_finite())
-            || if p.ratio >= 1.0 { l.ratio.max(r.ratio) < p.ratio } else { l.measure.max(r.measure) <= 0.5 * p.measure };
-        let falls = resolvent_ok && (0..2).all(|k| p.worst[k] <= target[k] || l.worst[k].max(r.worst[k]) <= 0.5 * p.worst[k]);
-        if !falls {
+        if !falls(&p, &l, &r, target) {
             pieces.push(p);
         } else {
             todo.push(r);
@@ -105,6 +112,59 @@ fn lay(run: &Run, cache: &mut Samples, mut todo: Vec<Bounded>, target: [f64; 2],
     }
     pieces.sort_by(|x, y| x.range[0].total_cmp(&y.range[0]));
     Ok((pieces, left_off, work))
+}
+
+/// `lay`'s test of a piece: kept as it is (within the target with its resolvent bounded, or not halvable).
+fn kept(p: &Bounded, target: [f64; 2]) -> bool {
+    let [a, b] = p.range;
+    let c = 0.5 * (a + b);
+    (p.worst[0] <= target[0] && p.worst[1] <= target[1] && p.moved[0].is_finite()) || !(c > a && c < b)
+}
+
+/// `lay`'s test of a halving: the halves taken (the resolvent bounded on them or shrinking, and each bound within
+/// the target or halved at least).
+fn falls(p: &Bounded, l: &Bounded, r: &Bounded, target: [f64; 2]) -> bool {
+    let resolvent_ok = p.moved[0].is_finite()
+        || (l.moved[0].is_finite() && r.moved[0].is_finite())
+        || if p.ratio >= 1.0 { l.ratio.max(r.ratio) < p.ratio } else { l.measure.max(r.measure) <= 0.5 * p.measure };
+    resolvent_ok && (0..2).all(|k| p.worst[k] <= target[k] || l.worst[k].max(r.worst[k]) <= 0.5 * p.worst[k])
+}
+
+/// `lay`'s halvings made ahead, level by level in parallel: every piece of a level that `lay` halves, its halves'
+/// samples (`Samples::prefetch`) and bounds (`bounded_by`, held in `Samples::ahead`), the next level the halves `lay`
+/// goes on with. Each piece's halving is a function of the piece alone, so these are the bounds `lay` asks for; it
+/// takes them in its own order (`bounded`), with the samples' work. A halving that fails is left to `lay`.
+fn explore(run: &Run, cache: &mut Samples, todo: &[Bounded], target: [f64; 2], top: bool, orders: usize) {
+    let mut level: Vec<Bounded> = todo.to_vec();
+    while !level.is_empty() {
+        let halving: Vec<&Bounded> = level.iter().filter(|p| !kept(p, target)).collect();
+        let halves: Vec<[f64; 2]> = halving
+            .iter()
+            .flat_map(|p| {
+                let [a, b] = p.range;
+                let c = 0.5 * (a + b);
+                [[a, c], [c, b]]
+            })
+            .collect();
+        let points: Vec<f64> = halves.iter().flat_map(|h| motion_core::Chebyshev::points(h[0], h[1], POINTS).0).collect();
+        cache.prefetch(&points);
+        let shared: &Samples = cache;
+        let made: Vec<Option<(Bounded, Work)>> = halves.par_iter().map(|h| bounded_by(run, &mut |s| shared.peek(s), h[0], h[1], orders, POINTS).ok()).collect();
+        let mut next = Vec::new();
+        for (p, pair) in halving.iter().zip(made.chunks(2)) {
+            let (Some(l), Some(r)) = (&pair[0], &pair[1]) else { continue };
+            if falls(p, &l.0, &r.0, target) {
+                next.push(r.0.clone());
+                if !top {
+                    next.push(l.0.clone());
+                }
+            }
+            for h in [l, r] {
+                cache.ahead.insert(([h.0.range[0].to_bits(), h.0.range[1].to_bits()], orders, POINTS), h.clone());
+            }
+        }
+        level = next;
+    }
 }
 
 /// A node at (r, κ) off `tables` (the purchase's reads).
