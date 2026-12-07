@@ -402,6 +402,113 @@ class _Opening:
         self.serving.join(15)
         self.hosting.stop()
 
+class _Scpi:
+    """A SCPI instrument answering from a table: a query's answer by its command's tail, first match."""
+
+    def __init__(self, *answers):
+        self.answers = answers
+
+    def query(self, command):
+        for tail, answer in self.answers:
+            if command.endswith(tail):
+                return answer
+        raise AssertionError(f"the fake instrument has no answer to {command!r}")
+
+    def write(self, command):
+        pass
+
+    def close(self):
+        pass
+
+
+def _pylon(values):
+    from python_pylon_lifecycle import Camera, Node
+    from zlc_atom.devices.camera.pylon import PylonCameraAdapter, PylonCameraConfig
+
+    camera = Camera()
+    camera.Gain = Node()
+    camera.Gain.value, camera.Gain.GetMin, camera.Gain.GetMax = 0.0, (lambda: 0.0), (lambda: 24.0)
+    adapter = PylonCameraAdapter(PylonCameraConfig(str(values["serial"] or "123")), camera=camera)
+    adapter._configured = True  # the fake camera stands configured, as after the factory's open
+    return adapter, adapter.close
+
+
+def _smc100(values):
+    from zlc_atom.devices.motion.newport_smc100 import Smc100Axis, Smc100Config
+    from zlc_atom.devices.simulation.motion.controller import SimulatedSerialPort, SimulatedSmc100
+
+    address = int(values["address"])
+    axis = Smc100Axis(Smc100Config(port="COM9", address=address, unit=str(values["unit"])),
+                      serial_port=SimulatedSerialPort(SimulatedSmc100(address)))
+    return axis, axis.close
+
+
+def _rigol(values):
+    from zlc_atom.devices.rf.rigol_dg4000.source import RigolDg4000Config, RigolDg4000RfSource
+
+    link = _Scpi(("*IDN?", "Rigol Technologies,DG4162,DG4E000000000,00.01.12"),
+                 (":FSKey:FREQuency? MINimum", "1e-6"), (":FSKey:FREQuency? MAXimum", "160e6"),
+                 (":FSKey:FREQuency?", "2e6"),
+                 ("FREQuency? MINimum", "1e-6"), ("FREQuency? MAXimum", "160e6"), ("FREQuency?", "1e6"),
+                 ("VOLTage:UNIT?", "VPP"), ("IMPedance?", "50"), ("FUNCtion?", "SIN"),
+                 ("VOLTage? MINimum", "0.001"), ("VOLTage? MAXimum", "10"), ("VOLTage?", "1"),
+                 ("1?", "OFF"), ("2?", "OFF"))
+    source = RigolDg4000RfSource(RigolDg4000Config("USB0::0x1AB1::0x0641::DG4E000000000::INSTR"), link=link)
+    return source, source.close
+
+
+def _vaunix(values):
+    from zlc_atom.devices.rf.vaunix_lms import VaunixLmsConfig, VaunixLmsRfSource
+    from zlc_atom.devices.simulation.rf import InMemoryLmsLibrary
+
+    source = VaunixLmsRfSource(VaunixLmsConfig(1001), library=InMemoryLmsLibrary((1001,)))
+    return source, source.close
+
+
+def _tek(values):
+    from zlc_atom.devices.waveform.tek_scope.source import TekScopeConfig, TekScopeWaveformSource
+
+    link = _Scpi(("*IDN?", "TEKTRONIX,MSO44,C012345,CF:91.1CT FV:1.44.3.433"),
+                 (":HORizontal:RECOrdlength?", "10000"), ("SCAle?", "1"))
+    scope = TekScopeWaveformSource(TekScopeConfig("USB0::0x0699::0x0527::C012345::INSTR"), link=link)
+    return scope, scope.close
+
+
+def _hwt3100(values):
+    from python_hwt3100 import Sensor, source
+
+    sensor = source(Sensor())
+    return sensor, sensor.close
+
+
+def _n100(values):
+    from zlc_atom.devices.waveform.wheeltec_n100.console import IMU_PACKET_NAME
+    from zlc_atom.devices.waveform.wheeltec_n100.source import WheeltecN100WaveformSource
+
+    # Its knobs are its settings as the stream showed them; no fake stream exists, so the settings are set.
+    source = object.__new__(WheeltecN100WaveformSource)
+    source._settings_lock, source._settings = threading.RLock(), {IMU_PACKET_NAME: 100.0}
+    return source, (lambda: None)
+
+
+#: Hardware type -> its adapter over a fake handle (no instrument), and how to close it: the knobs of
+#: the type's own class, read as an operator's Device Control reads them.
+HANDLES = {
+    "camera.pylon": _pylon,
+    "motion.newport_smc100": _smc100,
+    "rf.rigol_dg4000": _rigol,
+    "rf.vaunix_lms": _vaunix,
+    "waveform.tek_scope": _tek,
+    "waveform.witmotion_hwt3100": _hwt3100,
+    "waveform.wheeltec_n100": _n100,
+}
+
+
+def _bare_knobs(adapter):
+    return [field.metadata.name for field in adapter.tunable_fields()
+            if field.metadata.value_type in ("float", "int") and not field.metadata.unit]
+
+
 
 class Devices(Conformance):
     """(d) The device-type contract, from zlc_plugin/capabilities.py and PLUGIN_PROTOCOL.md §4/§7."""
@@ -446,30 +553,45 @@ class Devices(Conformance):
     def test_every_numeric_knob_names_its_unit(self):
         """Every numeric tunable field states its unit (§2 field metadata; a count is ``count``).
 
-        Knobs are the open device's: the simulated types (zlc_atom.devices.simulation) are opened here;
-        a hardware type cannot be opened without its instrument and is listed as unchecked."""
+        Knobs are the open device's. The simulated types (zlc_atom.devices.simulation) are opened here
+        by the plugin host; a hardware type's own class is built over a fake handle (``HANDLES``); a
+        hardware type none of whose classes declares ``tunable_fields`` has no knob to check. A
+        hardware type whose classes declare knobs but that has no fake handle here fails."""
 
-        failures, unchecked = {}, []
+        failures, knobless = {}, []
         opening = _Opening()
         try:
             for device, module in DEVICES:
-                if not (device.simulation or _within(device.factory.__module__, (f"{PACKAGE}.devices.simulation",))):
-                    unchecked.append(device.type_id)
+                try:
+                    if device.simulation or _within(device.factory.__module__, (f"{PACKAGE}.devices.simulation",)):
+                        instance, error = opening.open(device, module)
+                        if instance is None:
+                            failures[device.type_id] = f"would not open with its defaults: {error.get('message')}"
+                            continue
+                        adapter, close = instance.adapter, (lambda: None)  # the host closes it
+                    elif device.type_id in HANDLES:
+                        adapter, close = HANDLES[device.type_id](_defaults(device.parameters))
+                    else:
+                        classes, unread = _package_classes((device.factory.__module__.rpartition(".")[0],))
+                        offering = sorted(name for name, kind in classes.items()
+                                          if callable(getattr(kind, "tunable_fields", None)))
+                        if offering or unread:
+                            failures[device.type_id] = (
+                                f"no fake handle here reads its knobs ({', '.join(offering + unread)})")
+                        else:
+                            knobless.append(device.type_id)
+                        continue
+                except Exception as error:
+                    failures[device.type_id] = f"could not be built here: {type(error).__name__}: {error}"
                     continue
-                instance, error = opening.open(device, module)
-                if instance is None:
-                    failures[device.type_id] = f"would not open with its defaults: {error.get('message')}"
-                    continue
-                adapter = instance.adapter
-                if not callable(getattr(adapter, "tunable_fields", None)):
-                    continue
-                bare = [field.metadata.name for field in adapter.tunable_fields()
-                        if field.metadata.value_type in ("float", "int") and not field.metadata.unit]
-                if bare:
-                    failures[device.type_id] = f"numeric knobs without a unit: {', '.join(bare)}"
+                try:
+                    if callable(getattr(adapter, "tunable_fields", None)) and (bare := _bare_knobs(adapter)):
+                        failures[device.type_id] = f"numeric knobs without a unit: {', '.join(bare)}"
+                finally:
+                    close()
         finally:
             opening.close()
-        print(f"  rule (d3) unchecked, hardware types not opened here: {', '.join(unchecked)}", file=sys.stderr)
+        print(f"  rule (d3) hardware types that declare no knobs: {', '.join(knobless)}", file=sys.stderr)
         self.assert_rule("d3", failures)
 
 

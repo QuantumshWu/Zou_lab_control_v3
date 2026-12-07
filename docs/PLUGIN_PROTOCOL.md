@@ -366,7 +366,9 @@ printed on every run, and an entry that starts to pass fails until it is removed
   and in its analysis within the grace above, by itself.
 - (d) A device type names known capabilities and its adapter offers each contract's
   methods (d1), keeps each contract call's `timeout` (d2) and gives every numeric knob a
-  unit (`count` for a count) (d3; simulated types, opened by the test).
+  unit (`count` for a count) (d3: a simulated type opened by the plugin host, a hardware
+  type's own class built over a fake handle; a hardware type with knobs and no fake handle
+  in the test fails).
 A device type may name adapter calls its adapter answers concurrently
 (`DeviceType(concurrent=(...))`, descriptor `concurrent`): an `spi` request for a
 named method, a `command` of a named command, or `make_safe` when it is named, runs
