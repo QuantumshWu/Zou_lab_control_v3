@@ -26,6 +26,41 @@ if TYPE_CHECKING:
 STORAGES = ("latest", "finite")
 
 
+class RunStatement:
+    """What a run states at ``run.begin``: its record and every output it will commit.
+
+    Both are stated before the first commit; that commit states its own outputs too. After it the
+    core refuses a new record and any output it was not told of. The host's ``RunContext`` and
+    every stand-in for it keep this one ledger, so a run that breaks the rule fails in a test as
+    it would on the host.
+    """
+
+    def __init__(self) -> None:
+        self.record: dict[str, Any] = {}
+        self.outputs: dict[str, Any] = {}
+        self.begun = False
+
+    def set_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        if self.begun:
+            raise RuntimeError("the run record is declared before the first commit")
+        self.record = dict(record)
+        return self.record
+
+    def declare(self, name: str, entry: Any) -> None:
+        if self.begun:
+            raise RuntimeError("outputs are declared before the first commit")
+        self.outputs[name] = entry
+
+    def committing(self, name: str, entry: Any) -> None:
+        """A commit carries ``name``: the first commit states it; a later one needs it stated."""
+
+        if name in self.outputs:
+            return
+        if self.begun:
+            raise RuntimeError(f"{name} was not declared at run.begin")
+        self.outputs[name] = entry
+
+
 @dataclass(frozen=True)
 class LiveDatasetOutput:
     """One immutable event and, for a finite run, its placement in the run's dataset.
@@ -302,9 +337,8 @@ class RunContext:
 
     def __init__(self, run: "Run") -> None:
         self._run = run
-        self._record: dict[str, Any] = {}
-        self._declared: dict[str, tuple[Any, str, bool]] = {}
-        self._begun = False
+        #: Each output's (schema, storage, index_by_source), as run.begin states it.
+        self._statement = RunStatement()
         self._ordinals: dict[str, int] = {}
         self._sent_schema: dict[str, str] = {}
         self._device_record: dict[str, Any] | None = None
@@ -591,19 +625,14 @@ class RunContext:
     def set_run_record(self, record: Mapping[str, Any]) -> Mapping[str, Any]:
         """Declare this run's prepared facts before its first event."""
 
-        if self._begun:
-            raise RuntimeError("the run record is declared before the first commit")
-        self._record = dict(record)
-        return self._record
+        return self._statement.set_record(record)
 
     def declare_output(self, name: str, schema: Any, *, storage: str = "latest", index_by_source: bool = False) -> None:
         """Declare an output before the first commit (needed only if that commit omits it)."""
 
-        if self._begun:
-            raise RuntimeError("outputs are declared before the first commit")
         if storage not in STORAGES:
             raise ValueError(f"storage must be one of {STORAGES}")
-        self._declared[name] = (schema, storage, bool(index_by_source))
+        self._statement.declare(name, (schema, storage, bool(index_by_source)))
 
     def allocate(self, shape: tuple[int, ...] | int, dtype: Any) -> np.ndarray:
         from .host import allocate
@@ -688,18 +717,18 @@ class RunContext:
             self._ordinals[name] = following
 
     def _declare_first(self, name: str, output: Any, schema: Any, finite: bool) -> None:
-        """What the first commit states of an output not declared before it."""
+        """What the first commit states of an output not declared before it; a later commit
+        of an output never stated is refused here, as the core would refuse it."""
 
-        if not self._begun and name not in self._declared:
-            self._declared[name] = (output.canonical_schema if finite else schema,
-                                    "finite" if finite else "latest", output.declaration.index_by_source)
+        self._statement.committing(name, (output.canonical_schema if finite else schema,
+                                          "finite" if finite else "latest", output.declaration.index_by_source))
 
     def _state_schema(self, entry: dict[str, Any], name: str, schema: Any, finite: bool) -> None:
         """An event's schema travels when it is not what the core already holds."""
 
         fingerprint = schema.fingerprint
         if self._sent_schema.get(name) != fingerprint:
-            declared = self._declared.get(name)
+            declared = self._statement.outputs.get(name)
             if finite or declared is None or declared[0].fingerprint != fingerprint:
                 entry["schema"] = _tree(schema)
             self._sent_schema[name] = fingerprint
@@ -708,16 +737,17 @@ class RunContext:
         """Publish what has been declared before anything is committed: a run whose outputs
         answer on a clock of their own is known to its readers from its first delivery."""
 
-        if self._declared:
+        if self._statement.outputs:
             self._begin()
 
     def _begin(self) -> None:
-        if not self._begun:
+        statement = self._statement
+        if not statement.begun:
             self.record_devices(wait=True)
-            self._request("run.begin", {"record": self._record, "outputs": [
+            self._request("run.begin", {"record": statement.record, "outputs": [
                 {"name": name, "schema": _tree(schema), "storage": storage, "index_by_source": index}
-                for name, (schema, storage, index) in self._declared.items()]})
-            self._begun = True
+                for name, (schema, storage, index) in statement.outputs.items()]})
+            statement.begun = True
 
     # ---------------------------------------------------------- reading
 

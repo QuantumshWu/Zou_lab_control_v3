@@ -39,11 +39,16 @@ def _sites_axis(count):
     return AxisSpec(AxisId(SITE_AXIS), "Site", SITE, count, tuple(range(1, count + 1)))
 
 
-def declare_coarse_curves(context, point):
-    """The curves come after the sweep; their form (frequency x site) is declared with the first frame.
+def declare_outputs(context, point):
+    """The response image and the curves, stated before the camera's first frame begins the run.
 
-    The sizes are the sweep's to say: a Latest event carries its own schema when they differ.
+    The monitor's first frame is the run's first commit, and the core takes no output it was not
+    told of then. The image is the armed camera's frame shape; the curves' sizes are the sweep's to
+    say, so they are declared as one site at one frequency: a Latest event carries its own schema
+    when it differs.
     """
+    image = response_output(context, point, np.zeros(tuple(point.frame_shape_yx)), 1)
+    context.declare_output(DISCOVERY_MAP.name, image.snapshot.block.schema, storage="latest")
     curves = _curve(context, (0,), np.zeros((1, 1, 1)), point.count_unit, COARSE_CURVES.name, (_sites_axis(1),))
     context.declare_output(COARSE_CURVES.name, curves.block.schema, storage="latest")
 

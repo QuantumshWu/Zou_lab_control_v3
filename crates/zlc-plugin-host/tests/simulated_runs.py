@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "science" / "src"))
-from zlc_plugin.context import Watched  # noqa: E402
+from zlc_plugin.context import RunStatement, Watched  # noqa: E402
 from zlc_plugin.figures import figure_request  # noqa: E402
 
 from zlc_atom.devices.simulation.board.device_types import SimulationBoard  # noqa: E402
@@ -184,8 +184,7 @@ class Context:
         self.sealed = False
         self.stop_accepted = False
         self.commits = []
-        self.declared = {}
-        self.record = None
+        self.statement = RunStatement()
         self.not_frames = []
         self.partial_exit_writer = None
         #: Called with each progress message: where a scenario presses Stop.
@@ -218,15 +217,25 @@ class Context:
     def report_progress(self, message, **position):
         self.on_progress(str(message))
 
-    # -- outputs
+    # -- outputs: stated at run.begin by the host's own rule
+    @property
+    def record(self):
+        return self.statement.record
+
+    @property
+    def declared(self):
+        return self.statement.outputs
+
     def set_run_record(self, facts):
-        self.record = facts
-        return facts
+        return self.statement.set_record(facts)
 
     def declare_output(self, name, schema, *, storage="latest"):
-        self.declared[name] = (schema, storage)
+        self.statement.declare(name, (schema, storage))
 
     def commit_live(self, outputs):
+        for name, output in outputs.items():
+            self.statement.committing(name, (output.snapshot.block.schema, "latest"))
+        self.statement.begun = True
         for name, output in outputs.items():
             if getattr(output.declaration, "contract_id", None) == CAMERA_FRAMES_OUTPUT.contract_id:
                 why = _is_frames_dataset(output)

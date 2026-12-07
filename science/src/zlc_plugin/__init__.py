@@ -20,7 +20,7 @@ its device arguments are proxies implementing the capability's Protocol.
 import importlib
 
 _EXPORTS = {
-    **{name: "context" for name in ("LiveDatasetOutput", "LiveEvents", "Read", "RunContext")},
+    **{name: "context" for name in ("LiveDatasetOutput", "LiveEvents", "Read", "RunContext", "RunStatement")},
     **{name: "declare" for name in ("Command", "DatasetInput", "DatasetOutputDeclaration", "DeviceRequirement", "DeviceType", "FileParam", "NodeKind", "NodeType", "Opened", "PhysicalOutput")},
     **{name: "fit" for name in ("FitAnswer", "fit_models")},
     **{name: "statistics" for name in ("proportion_interval", "proportion_uncertainty")},

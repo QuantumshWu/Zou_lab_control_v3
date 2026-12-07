@@ -14,7 +14,7 @@ from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
 from .adaptive import refine_peak
 from .analysis import fit_scan_sites, measured_peak
-from .outputs import DISCOVERY_MAP, coarse_outputs, declare_coarse_curves, modulation_response, response_output, save_results
+from .outputs import DISCOVERY_MAP, coarse_outputs, declare_outputs, modulation_response, response_output, save_results
 
 
 def _undersampled(curve):
@@ -195,7 +195,7 @@ class WaveguideFrequencyCalibration:
         try:
             # A run states its record and its outputs before its first commit.
             context.set_run_record(self._run_record(camera))
-            declare_coarse_curves(context, camera.actual_working_point)
+            declare_outputs(context, camera.actual_working_point)
             session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
             try:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, keep_up)

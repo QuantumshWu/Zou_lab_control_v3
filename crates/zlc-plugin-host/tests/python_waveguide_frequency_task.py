@@ -20,6 +20,7 @@ from zlc_atom.devices.camera import contract
 from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
 from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE, SCHEMA
 from zlc_atom.nodes.waveguide_frequency_calibration.task import ScanSettings, WaveguideFrequencyCalibration
+from zlc_plugin.context import RunStatement
 from zlc_plugin.figures import figure_request
 
 SENSOR = (160, 160)
@@ -110,8 +111,16 @@ class Context:
         self.plots = {}
         self.artifacts = self
         self.commits = []
-        self.declared = {}
-        self.record = None
+        # What run.begin states, by the host's own rule.
+        self.statement = RunStatement()
+
+    @property
+    def record(self):
+        return self.statement.record
+
+    @property
+    def declared(self):
+        return self.statement.outputs
 
     def report_progress(self, message, **position):
         pass
@@ -120,13 +129,10 @@ class Context:
         assert self.card.scan is None
 
     def set_run_record(self, facts):
-        assert not self.commits, "the run record is declared before the first commit"
-        self.record = facts
-        return facts
+        return self.statement.set_record(facts)
 
     def declare_output(self, name, schema, *, storage="latest"):
-        assert not self.commits, "outputs are declared before the first commit"
-        self.declared[name] = (schema, storage)
+        self.statement.declare(name, (schema, storage))
 
     def cancel_requested(self):
         return self.stop
@@ -135,6 +141,9 @@ class Context:
         assert self.card.scan is None
 
     def commit_live(self, outputs):
+        for name, output in outputs.items():
+            self.statement.committing(name, (output.snapshot.block.schema, "latest"))
+        self.statement.begun = True
         self.commits.append(outputs)
 
     def committed(self, name):
