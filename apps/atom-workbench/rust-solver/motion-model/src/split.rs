@@ -35,10 +35,12 @@
 //! passes. Nothing else is asked of the parts here: how far the reduction is from the model it reduces -- the parts'
 //! spectra and the couplings within them, the decay between parts it leaves out -- is the reading's.
 //!
-//! **Products and dressings on a dropped beat** are not written (nothing is on a dropped beat, `lay_split`): their
-//! norm y (per box Σ s_k ε_k′ over the products, and the dressings' share of the decay, at the box's margins; the
-//! largest over the boxes, a trajectory moves between them) is the drop's, added to its Y (`DropBound::y`), where the
-//! drop's own terms on that beat are.
+//! **On a dropped beat** the drop takes out the generator's terms and the decay products, not the channels'
+//! components (a component may lie on any beat). So the dressings are written wherever they land; the products that
+//! land on a dropped beat are not, nor are the dressed components' decay products whose beat difference is one
+//! (`lay_split`, the layout's decay pairs). The norm y of both (`gone_norm`: per box at the margins, row by row for
+//! the decay; the largest over the boxes, a trajectory moves between them) is the drop's, added to its Y
+//! (`DropBound::y`), where the drop's own terms on that beat are.
 //!
 //! **Per node** (§6.2, `split_into_flat`): S_k,ab = V_k,ab/den + i(v·∇S⁰_k,ab)/den, den = d_a − d_b − Ω_k + q·v,
 //! v = (ħ/m)κ the node's velocity, d the node's rest diagonal, ∇S⁰ by the quotient rule (the iṠ term: S moves along
@@ -165,11 +167,11 @@ fn least_modulus(alpha: f64, beta: f64, lo: f64, hi: f64) -> f64 {
 }
 
 /// What the gone beats' norm reads of one box (module documentation): per slot between parts ε_k and s_k; per
-/// channel (fast index, axis) its components' (lab vector, norm).
+/// channel (fast index, axis) its components' (lab vector, per row of P the row's norm).
 struct BoxTerms {
     eps: Vec<f64>,
     s: Vec<f64>,
-    components: Vec<Vec<(Vec<i32>, f64)>>,
+    components: Vec<Vec<(Vec<i32>, Vec<f64>)>>,
 }
 
 /// The reach certificate and κ_split (spec §6.1; owner "拆块的范围认证、κ_split"; judgement "拆不拆（整次运行）"), on the
@@ -251,18 +253,18 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
         let (b, w) = bounds.on_box(bx);
         work += w;
         let (lo, hi) = (bx.s_lo, bx.s_hi);
-        // Per channel its components' norms (the gone beats' norm reads them).
-        let mut components: Vec<Vec<(Vec<i32>, f64)>> = Vec::with_capacity(channels.len());
+        // Per channel its components' row norms (the gone beats' norm reads them): row b's 2-norm from its elements'
+        // bounds.
+        let mut components: Vec<Vec<(Vec<i32>, Vec<f64>)>> = Vec::with_capacity(channels.len());
         for comps in channels.values() {
-            let norm_of = |elements: &[usize]| -> f64 {
-                let mut m = vec![0.0; n2];
+            let rows_of = |elements: &[usize]| -> Vec<f64> {
+                let mut rows = vec![0.0; n];
                 for &e in elements {
-                    let je = &plan.jump_elements[e];
-                    m[place[je.b as usize] * n + place[je.a as usize]] += b.jump[e];
+                    rows[place[plan.jump_elements[e].b as usize]] += b.jump[e] * b.jump[e];
                 }
-                norm_bound(&m, n)
+                rows.iter().map(|x| x.sqrt()).collect()
             };
-            components.push(comps.iter().map(|(&slot, el)| (lab_of(slot).to_vec(), norm_of(el))).collect());
+            components.push(comps.iter().map(|(&slot, el)| (lab_of(slot).to_vec(), rows_of(el))).collect());
             work += Work(comps.values().map(Vec::len).sum::<usize>() as f64 * COMPLEX);
         }
         // The generator elements between parts: margins, κ_split, ε_k, s_k.
@@ -303,10 +305,11 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
     (Split { split: true, parts, part, certificate, record, ..Split::default() }, slots, work)
 }
 
-/// The norm y of the products and dressings the layout does not write on a dropped beat (`lay_split`), on one box
-/// (module documentation): Σ s_k ε_k′ over the products onto one, and per channel the dressing's share of the decay
-/// products onto one -- the dressings lost (4N·lost + 2·lost², N the channel's whole norm) and the dressed
-/// components' products that fall on one.
+/// The norm y of what the split would put on a dropped beat and the layout does not make, on one box (module
+/// documentation): the products onto one, Σ s_k ε_k′; and per channel the decay products ℓ′_l†ℓ′_r of the dressed
+/// components whose beat difference is one, beyond the undressed ones (the drop's own) -- per row b of P,
+/// ½((n_lb + d_lb)(n_rb + d_rb) − n_lb·n_rb), n the row's norm, d its dressing's (Σ_k n_{l−k,b}·s_k): a product of two
+/// components is a sum over the rows they share, so components on rows apart give none.
 fn gone_norm(t: &BoxTerms, labs: &[Vec<i32>], gone: &[Vec<i32>]) -> f64 {
     let sum = |x: &[i32], y: &[i32]| -> Vec<i32> { x.iter().zip(y).map(|(p, q)| p + q).collect() };
     let mut y = 0.0;
@@ -318,25 +321,21 @@ fn gone_norm(t: &BoxTerms, labs: &[Vec<i32>], gone: &[Vec<i32>]) -> f64 {
         }
     }
     for comps in &t.components {
-        let total: f64 = comps.iter().map(|c| c.1).sum();
-        let mut grown: BTreeMap<Vec<i32>, (f64, f64)> = comps.iter().map(|(lab, x)| (lab.clone(), (*x, 0.0))).collect();
-        let mut lost = 0.0;
-        for (lab, x) in comps {
+        let Some(n) = comps.first().map(|c| c.1.len()) else { continue };
+        let mut grown: BTreeMap<Vec<i32>, (Vec<f64>, Vec<f64>)> = comps.iter().map(|(lab, rows)| (lab.clone(), (rows.clone(), vec![0.0; n]))).collect();
+        for (lab, rows) in comps {
             for k in 0..labs.len() {
-                let to = sum(lab, &labs[k]);
-                if gone.contains(&to) {
-                    lost += x * t.s[k];
-                } else {
-                    grown.entry(to).or_insert((0.0, 0.0)).1 += x * t.s[k];
+                let d = &mut grown.entry(sum(lab, &labs[k])).or_insert_with(|| (vec![0.0; n], vec![0.0; n])).1;
+                for (x, r) in d.iter_mut().zip(rows) {
+                    *x += r * t.s[k];
                 }
             }
         }
-        y += 4.0 * total * lost + 2.0 * lost * lost;
-        for (l, &(nl, dl)) in &grown {
-            for (r, &(nr, dr)) in &grown {
+        for (l, (nl, dl)) in &grown {
+            for (r, (nr, dr)) in &grown {
                 let lab: Vec<i32> = r.iter().zip(l).map(|(p, q)| p - q).collect();
                 if gone.contains(&lab) {
-                    y += 0.5 * ((nl + dl) * (nr + dr) - nl * nr);
+                    y += (0..n).map(|b| 0.5 * ((nl[b] + dl[b]) * (nr[b] + dr[b]) - nl[b] * nr[b])).sum::<f64>();
                 }
             }
         }

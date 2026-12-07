@@ -13,9 +13,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// B13's layout (spec §6.2): the split's targets by integer beats, the plan made ready for them. `folded` the slots
-/// with elements between parts (`certify`, every one folded); `gone` the dropped beats: a product or a dressing that
-/// lands on one is not written, as nothing is on a dropped beat (`FoldPlan::register_decay_slots`, the layout's decay
-/// pairs; its norm is the drop's, `gone_norm`); `state_waves` per state of P its wave K_a, with the beats' waves the
+/// with elements between parts (`certify`, every one folded); `gone` the dropped beats: a product that lands on one is
+/// not written, as no generator term is on a dropped beat, nor a decay product (`FoldPlan::register_decay_slots`, the
+/// layout's decay pairs); a dressing is written wherever it lands, as a channel's component may lie on any beat (their
+/// norm on dropped beats is the drop's, `gone_norm`); `state_waves` per state of P its wave K_a, with the beats' waves the
 /// entries' q (`SplitLayout::waves`). Changes the plan: the product and dressing slots registered where
 /// new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by (channel,
 /// axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
@@ -45,11 +46,11 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         }
         lay.folded.push((k as u32, cells.clone()));
     }
-    // The slot of Ω_x + Ω_y, registered where new; none on a dropped beat.
-    let add = |plan: &mut FoldPlan, x: usize, y: usize| -> Option<u32> {
+    // The slot of Ω_x + Ω_y, registered where new; for a product (`generator`) none on a dropped beat.
+    let add = |plan: &mut FoldPlan, x: usize, y: usize, generator: bool| -> Option<u32> {
         let (bx, by) = (&plan.beats[x], &plan.beats[y]);
         let lab: Vec<i32> = bx.coordinates.iter().zip(&by.coordinates).map(|(a, b)| a + b).collect();
-        if gone.contains(&lab) {
+        if generator && gone.contains(&lab) {
             return None;
         }
         let value = bx.value + by.value;
@@ -60,7 +61,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     let mut cells: Vec<u32> = Vec::new();
     for (fk, (k, pk)) in lay.folded.clone().iter().enumerate() {
         for (fk2, (k2, pk2)) in lay.folded.clone().iter().enumerate() {
-            let Some(target) = add(plan, *k as usize, *k2 as usize) else { continue };
+            let Some(target) = add(plan, *k as usize, *k2 as usize, true) else { continue };
             lay.products.push((fk as u32, fk2 as u32, target));
             let base = target * n2 as u32;
             // S_k V_k′: (a, b) of P_k with (b, c) of P_k′ → (a, c).
@@ -101,7 +102,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
                 let slot = match slots_done.get(&(e.slot, fk as u32)) {
                     Some(&s) => s,
                     None => {
-                        let s = add(plan, e.slot as usize, *k as usize);
+                        let s = add(plan, e.slot as usize, *k as usize, false);
                         slots_done.insert((e.slot, fk as u32), s);
                         if let Some(s) = s {
                             lay.dressings.push((e.slot, fk as u32, s));
