@@ -42,7 +42,6 @@ import numpy as np
 from zlc_data import DatasetSchema, DomainSpec, SCALAR_DOMAIN, ValidityContract, ValueSchema
 from zlc_data.axis import SCALAR, AxisId, AxisSpec
 from zlc_data.selection import EmptySelection, take_indices
-from zlc_data.snapshot_projection import _subset_axis, _subset_mapped_domain
 from zlc_data.units import DEFAULT_UNITS, UnitError
 
 from . import native_ops

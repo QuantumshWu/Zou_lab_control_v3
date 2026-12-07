@@ -23,6 +23,8 @@ from zlc_atom.devices.camera.contract import READOUT_SCALE, counting_readout
 from .bimodal import (
     fit_bimodal, gaussian_fidelity, optimal_gaussian_threshold, per_site_fidelity,
 )
+from zlc_atom.nodes._framework.spot_fit import fit_gaussian_spot_2d
+
 from .psf import extract_psf_window, gaussian_psf_kernel
 
 
@@ -173,7 +175,7 @@ def validate_target_registration(
     return frozen, provenance
 
 
-def _target_site_assignment(
+def target_site_assignment(
     detected: SiteMap,
     target_intensity: object,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -286,7 +288,7 @@ def register_target_sites(
     if not isinstance(provenance, Mapping):
         raise TypeError("registration provenance must be a mapping")
     target = np.asarray(target_intensity, dtype=np.float32)
-    rows, columns, source_indices, predicted, affine = _target_site_assignment(detected, target)
+    rows, columns, source_indices, predicted, affine = target_site_assignment(detected, target)
     roster_count = len(rows)
     measured_xy = np.asarray(detected.centers_xy, dtype=float)
     observed = source_indices >= 0
@@ -1679,57 +1681,6 @@ class CalibrationResult:
     report: Mapping[str, Any]
 
 
-def _gaussian_2d(coords: object, offset: float, amplitude: float, x0: float, y0: float, sigma_x: float, sigma_y: float) -> np.ndarray:
-    x, y = coords
-    return (
-        float(offset)
-        + float(amplitude)
-        * np.exp(-0.5 * (((x - float(x0)) / float(sigma_x)) ** 2 + ((y - float(y0)) / float(sigma_y)) ** 2))
-    ).ravel()
-
-
-def _fit_gaussian_spot_2d(
-    data: np.ndarray,
-    yy: np.ndarray,
-    xx: np.ndarray,
-    *,
-    x0: float,
-    y0: float,
-    offset0: float,
-    amplitude: float,
-    sigma0: float = 0.9,
-) -> tuple[float, float, float, float, bool]:
-    from scipy.optimize import curve_fit
-
-    amplitude = float(amplitude)
-    try:
-        initial = [float(offset0), max(amplitude, 1e-6), float(x0), float(y0), sigma0, sigma0]
-        lower = [float(np.nanmin(data)) - abs(amplitude) - 1, 0.0, float(xx.min()) - 0.5, float(yy.min()) - 0.5, 0.2, 0.2]
-        upper = [float(np.nanmax(data)) + abs(amplitude) + 1, max(amplitude * 5, 1.0), float(xx.max()) + 0.5, float(yy.max()) + 0.5, 4.0, 4.0]
-        fitted, _ = curve_fit(
-            _gaussian_2d,
-            (xx.ravel(), yy.ravel()),
-            data.ravel(),
-            p0=initial,
-            bounds=(lower, upper),
-            maxfev=5000,
-        )
-        _offset, _amplitude, x_fit, y_fit, sigma_x, sigma_y = fitted
-        return float(x_fit), float(y_fit), float(abs(sigma_x)), float(abs(sigma_y)), True
-    except Exception:
-        values = np.clip(data - np.nanpercentile(data, 20), 0, None)
-        total = float(np.sum(values))
-        if total <= 0:
-            return float(x0), float(y0), float(sigma0), float(sigma0), False
-        return (
-            float(np.sum(xx * values) / total),
-            float(np.sum(yy * values) / total),
-            float(sigma0),
-            float(sigma0),
-            False,
-        )
-
-
 def _background_scatter(
     image: np.ndarray,
     exclusion: int,
@@ -2610,7 +2561,7 @@ def _measure_readout_weights(
             anchor_y : anchor_y + template.shape[0],
             anchor_x : anchor_x + template.shape[1],
         ]
-        x_fit, y_fit, sigma_x, sigma_y, ok = _fit_gaussian_spot_2d(
+        x_fit, y_fit, sigma_x, sigma_y, ok = fit_gaussian_spot_2d(
             template,
             yy,
             xx,
@@ -3183,4 +3134,5 @@ __all__ = [
     "extract_box_signals",
     "extract_psf_signals",
     "readout_model_kind_from_choice",
+    "target_site_assignment",
 ]

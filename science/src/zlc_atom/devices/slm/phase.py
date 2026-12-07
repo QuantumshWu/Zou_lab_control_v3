@@ -8,7 +8,7 @@ _TWO_PI = 2.0 * np.pi
 _MAX_WRAPPED_PHASE = np.nextafter(np.float32(_TWO_PI), np.float32(0.0))
 
 
-def _shape(shape_yx: object) -> tuple[int, int]:
+def validated_shape_yx(shape_yx: object) -> tuple[int, int]:
     if (
         not isinstance(shape_yx, tuple)
         or len(shape_yx) != 2
@@ -21,7 +21,7 @@ def _shape(shape_yx: object) -> tuple[int, int]:
 def canonical_phase(radians: object, shape_yx: tuple[int, int]) -> np.ndarray:
     """Return one immutable owned phase snapshot in wrapped float32 radians."""
 
-    shape = _shape(shape_yx)
+    shape = validated_shape_yx(shape_yx)
     source = np.asarray(radians)
     if source.shape != shape:
         raise ValueError(

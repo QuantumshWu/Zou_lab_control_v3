@@ -125,7 +125,7 @@ fn selection_indices(schema: &Schema, terms: &[(Arc<str>, Term)]) -> Result<(Ind
     Ok((repeat, point, data))
 }
 
-/// `_subset_axis(axis, indices)`.
+/// `subset_axis(axis, indices)`.
 fn subset_axis(axis: &Arc<AxisSpec>, indices: &Indices) -> Arc<AxisSpec> {
     if indices.keeps_everything(axis.size) { return axis.clone(); }
     let picks = indices.to_vec();
@@ -156,7 +156,7 @@ fn subset_axis(axis: &Arc<AxisSpec>, indices: &Indices) -> Arc<AxisSpec> {
     make(coords, 0)
 }
 
-/// `_subset_mapped_domain(domain, indices)`.
+/// `subset_mapped_domain(domain, indices)`.
 fn subset_mapped_domain(domain: &DomainSpec, indices: &Indices) -> DomainSpec {
     let rows: Vec<i64> = indices.to_vec().iter().map(|r| *r as i64).collect();
     let mut axes = Vec::new();

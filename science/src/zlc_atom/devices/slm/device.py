@@ -6,7 +6,7 @@ from typing import Callable, Mapping, Protocol, runtime_checkable
 
 import numpy as np
 
-from .phase import _TWO_PI, _shape, canonical_phase
+from .phase import _TWO_PI, validated_shape_yx, canonical_phase
 
 #: The bench's panel, a Hamamatsu X15213: its active area (rows, columns).
 #: The simulated world's virtual SLM is the same panel.
@@ -15,7 +15,7 @@ X15213_SHAPE_YX = (1024, 1272)
 
 def phase_from_codes(codes: object, shape_yx: tuple[int, int]) -> np.ndarray:
     """Decode digital phase, not vendor gray: orientation and LUT stay downstream."""
-    shape = _shape(shape_yx)
+    shape = validated_shape_yx(shape_yx)
     source = np.asarray(codes)
     if source.shape != shape or source.dtype != np.uint8:
         raise ValueError("SLM phase codes must be a uint8 matrix matching the full device shape")
@@ -23,7 +23,7 @@ def phase_from_codes(codes: object, shape_yx: tuple[int, int]) -> np.ndarray:
     return np.frombuffer(radians.tobytes(), dtype=np.float32).reshape(shape)
 
 
-def _same_phase_codes(left: np.ndarray, right: np.ndarray) -> bool:
+def same_phase_codes(left: np.ndarray, right: np.ndarray) -> bool:
     """Compare validated uint8 snapshots exactly without a byte-sized mask."""
     if left is right and not left.flags.writeable:
         return True
@@ -42,7 +42,7 @@ def phase_sequence_codes(
     *, frame_count: int | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Validate a caller-owned movie or declared bounded-stream frame count."""
-    shape = _shape(shape_yx)
+    shape = validated_shape_yx(shape_yx)
     source = None if codes is None else np.asarray(codes)
     if source is None:
         if type(frame_count) is not int or frame_count <= 0:
@@ -105,7 +105,7 @@ class SlmAdapter(Protocol):
     def close(self) -> None: ...
 
 
-def _validated_state(
+def validated_state(
     identity: object,
     shape_yx: object,
     phase: object,
@@ -122,7 +122,7 @@ def _validated_state(
         or identity != identity.strip()
     ):
         raise ValueError("SLM identity must be non-empty text without surrounding space")
-    shape = _shape(tuple(shape_yx))
+    shape = validated_shape_yx(tuple(shape_yx))
     if type(command_revision) is not int or command_revision < 0:
         raise ValueError("SLM command_revision must be a non-negative integer")
     if type(mapping_revision) is not int or mapping_revision < 0:
@@ -176,7 +176,7 @@ def opened_slm(slm: SlmAdapter) -> SlmAdapter:
     """An opened adapter whose stated state is consistent, or closed and refused."""
 
     try:
-        _validated_state(
+        validated_state(
             slm.identity,
             slm.shape_yx,
             slm.last_commanded_phase,
@@ -196,4 +196,4 @@ CONCURRENT_SLM_METHODS = ("submit_phase_frame", "cancel_phase_sequence")
 
 
 __all__ = ["CONCURRENT_SLM_METHODS", "SlmAdapter", "canonical_phase", "opened_slm", "phase_from_codes",
-           "phase_sequence_codes"]
+           "phase_sequence_codes", "same_phase_codes", "validated_state"]

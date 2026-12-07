@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from zlc_data import DatasetSchema, DomainSpec
-from zlc_data.snapshot_projection import _subset_mapped_domain
+from zlc_data.snapshot_projection import subset_mapped_domain
 from . import native_ops
 
 from .expression import (
@@ -40,7 +40,7 @@ def restricted(schema: DatasetSchema, origin: Sequence[int], extent: Sequence[in
     def cut(domain, start, size):
         if domain.axis_codes is None:
             domain = DomainSpec(domain.shape, domain.axes, tuple(range(axis.size) for axis in domain.axes))
-        return _subset_mapped_domain(domain, range(start, start + size))
+        return subset_mapped_domain(domain, range(start, start + size))
 
     domains = _domains(schema)
     return _schema((cut(domains[0], origin[0], extent[0]), cut(domains[1], origin[1], extent[1]), domains[2]),

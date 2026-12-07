@@ -25,7 +25,7 @@ from zlc_plugin import DeviceType, Opened
 
 from ..editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from ..device import (
-    CONCURRENT_SLM_METHODS, X15213_SHAPE_YX, SlmAdapter, _same_phase_codes, canonical_phase, opened_slm, phase_from_codes,
+    CONCURRENT_SLM_METHODS, X15213_SHAPE_YX, SlmAdapter, same_phase_codes, canonical_phase, opened_slm, phase_from_codes,
     phase_sequence_codes,
 )
 from .endpoint import local_ipv4_addresses
@@ -1214,7 +1214,7 @@ class X15213Adapter:
         previous = None
         if frames is not None:
             for frame in frames:
-                if previous is not None and _same_phase_codes(frame, previous):
+                if previous is not None and same_phase_codes(frame, previous):
                     mapped.append(mapped[-1])
                     repeated_frames += 1
                 else:
@@ -1282,7 +1282,7 @@ class X15213Adapter:
                 raise ValueError("SLM streaming frame must be uint8 matching the full device shape")
             if frame.flags.writeable:
                 frame = np.frombuffer(frame.tobytes(), dtype=np.uint8).reshape(_SHAPE_YX)
-            repeated = previous is not None and _same_phase_codes(frame, previous[0])
+            repeated = previous is not None and same_phase_codes(frame, previous[0])
             if repeated:
                 frame, gray = previous
             else:

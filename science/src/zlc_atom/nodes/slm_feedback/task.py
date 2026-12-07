@@ -59,7 +59,7 @@ from zlc_atom.nodes.calibration import (
     fit_bimodal,
 )
 from zlc_atom.nodes.calibration.calibration import (
-    box_fits, validate_target_registration, _target_site_assignment,
+    box_fits, validate_target_registration, target_site_assignment,
     register_target_sites as _register_target_sites,
 )
 from zlc_atom.nodes._framework.pulse import STATUS_DONE, PulseBoard, check_cancelled, pulse_description
@@ -1012,7 +1012,7 @@ def _external_fit_parameters(
         np.asarray(calibration_map.centers_xy)[usable], np.ones(len(usable), dtype=bool),
         np.asarray(calibration_map.quality)[usable], calibration_map.coordinate_frame, {},
     )
-    rows, columns, source_indices, _predicted, _affine = _target_site_assignment(detected, target)
+    rows, columns, source_indices, _predicted, _affine = target_site_assignment(detected, target)
     input_positions = {name: index for index, name in enumerate(input_ids)}
     frequency = np.full(len(rows), np.nan)
     errors = np.full(len(rows), np.nan)

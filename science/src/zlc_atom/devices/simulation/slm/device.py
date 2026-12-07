@@ -9,7 +9,7 @@ from typing import Callable
 
 import numpy as np
 
-from ...slm.device import _same_phase_codes, phase_from_codes, phase_sequence_codes
+from ...slm.device import same_phase_codes, phase_from_codes, phase_sequence_codes
 
 
 class VirtualSLM:
@@ -122,7 +122,7 @@ class VirtualSLM:
                 raise ValueError("SLM streaming frame must be uint8 matching the full device shape")
             if frame.flags.writeable:
                 frame = np.frombuffer(frame.tobytes(), np.uint8).reshape(self.shape_yx)
-            if previous is not None and _same_phase_codes(frame, previous):
+            if previous is not None and same_phase_codes(frame, previous):
                 frame = previous
         while not self._sequence_cancel.is_set() and self._sequence is sequence:
             try:
@@ -185,7 +185,7 @@ class VirtualSLM:
                     frame = codes[index]
                 frame_started = time.perf_counter()
                 step_started.append((frame_started - started) * 1000)
-                repeated = previous_frame is not None and _same_phase_codes(frame, previous_frame)
+                repeated = previous_frame is not None and same_phase_codes(frame, previous_frame)
                 if repeated:
                     repeated_frames += 1
                 else:

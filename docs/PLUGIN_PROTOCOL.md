@@ -356,9 +356,13 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   by the shared acquisitions: `zlc_atom.nodes.camera` and `_framework` for cameras,
   `zlc_atom.nodes.waveform_measurement` for waveform sources. A node that needs what they
   lack adds it there.
-- (a2) A node reaches those frameworks through their public names only: it imports no
-  underscore name from them and reaches no underscore attribute they define on another
-  object (a subclass's `self._x` and `super()._x` are its own).
+- (a2) A module reaches any other package -- those frameworks, another node, `zlc_data`,
+  a device family -- through its public names only: it imports no underscore name from
+  another package and reaches no underscore attribute that only other packages define (a
+  subclass's `self._x` and `super()._x` are its own). A package is a module's folder, a
+  subpackage another package; modules of one package share their underscore names. A
+  helper two packages need gets one public name in its home, or moves to a shared place
+  (`zlc_atom.nodes._framework.spot_fit` holds the Gaussian spot fit).
 - (b) A node that claims a camera for its run previews its frames live through a
   `NodePreviewSpec` on an output of the camera framework's contract `camera.frames`. An
   output of that contract is the framework's frames dataset (`frames_snapshot`: cycle x

@@ -6,7 +6,8 @@ rule fails it. The leaf modules import the native helper, so ``ZLC_NATIVE_EXECUT
 
     (a) acquisition  -- a camera's or a waveform source's capture primitives are called only by the
                         framework that owns that acquisition (``ACQUISITION``).
-    (a2) public names -- a node uses those frameworks through their public names only.
+    (a2) public names -- a module uses any other package, those frameworks included, through its
+                        public names only.
     (b) live preview -- a node that reads camera frames over a run previews them live on an output of
                         the camera framework's contract ``camera.frames``: its frames dataset.
     (c) stop         -- every task node, run against simulated devices, answers a Stop during its
@@ -124,43 +125,60 @@ class Acquisition(Conformance):
                                                            f"{' / '.join(tokens)}; only {', '.join(owners)} may")
         self.assert_rule("a", failures)
 
-    def test_nodes_use_only_the_frameworks_public_names(self):
-        """(a2) A node reaches the framework through its public names only.
+    def test_packages_use_only_each_others_public_names(self):
+        """(a2) A module reaches another package through its public names only.
 
-        An underscore name of a framework module is not imported by a node, and an underscore
-        attribute the framework defines is not reached on another object (``self._x`` and
-        ``super()._x`` are a subclass's own; a node subclassing a framework class may extend it)."""
+        Over every science package (``zlc_atom``, ``zlc_data``, ``zlc_plugin``, ...), a module imports
+        no underscore name from another package, and reaches no underscore attribute that only other
+        packages define (``self._x``, ``cls._x`` and ``super()._x`` are a subclass's own; a node
+        subclassing a framework class may extend it). A package is a module's folder; a subpackage is
+        another package. Modules of one package share their underscore names freely."""
 
-        framework = tuple(sorted({owner for owned, _, _ in ACQUISITION.values() for owner in owned}))
-        private = set()
-        trees = {}
-        for path in sorted(SOURCE.rglob("*.py")):
-            module = _module_name(path)
-            trees[module] = tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
-            if not _within(module, framework):
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    names = (node.name,)
-                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
-                    names = (node.attr,)
-                else:
-                    continue
-                private.update(name for name in names if name.startswith("_") and not name.startswith("__"))
+        modules = {}
+        for path in sorted(SOURCE.parent.rglob("*.py")):
+            if "__pycache__" not in path.parts:
+                modules[_module_name(path)] = (path.name == "__init__.py",
+                                               ast.parse(path.read_text(encoding="utf-8"), str(path)))
+
+        def package(module):
+            return module if modules.get(module, (False,))[0] else module.rpartition(".")[0]
+
+        def private(name):
+            return name.startswith("_") and not name.startswith("__")
+
+        def own_receiver(value):
+            return ((isinstance(value, ast.Name) and value.id in ("self", "cls"))
+                    or (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "super"))
+
+        defined = {}  # underscore name -> the packages that define it
+        for module, (_, tree) in modules.items():
+            names = [node.name for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            names += [node.attr for node in ast.walk(tree)
+                      if isinstance(node, ast.Attribute) and (own_receiver(node.value) or isinstance(node.ctx, ast.Store))]
+            names += [target.id for statement in tree.body if isinstance(statement, (ast.Assign, ast.AnnAssign))
+                      for target in getattr(statement, "targets", [getattr(statement, "target", None)])
+                      if isinstance(target, ast.Name)]
+            for name in filter(private, names):
+                defined.setdefault(name, set()).add(package(module))
         failures = {}
-        for module, tree in trees.items():
-            if not _within(module, (f"{PACKAGE}.nodes",)) or _within(module, framework):
-                continue
+        for module, (_, tree) in modules.items():
+            mine = package(module)
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module and _within(node.module, framework):
-                    for alias in node.names:
-                        if alias.name.startswith("_"):
-                            failures[f"{module}:{node.lineno}"] = f"imports {alias.name} from {node.module}"
-                elif (isinstance(node, ast.Attribute) and node.attr in private
-                      and not (isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"))
-                      and not (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
-                               and node.value.func.id == "super")):
-                    failures[f"{module}:{node.lineno}"] = f"reaches {ast.unparse(node)}, a framework private"
+                if isinstance(node, ast.ImportFrom):
+                    source = node.module
+                    if node.level:
+                        base = mine.split(".")[:len(mine.split(".")) - node.level + 1]
+                        source = ".".join(base + ([node.module] if node.module else []))
+                    for alias in filter(lambda alias: private(alias.name), node.names):
+                        # ``from p import _m`` of a submodule ``_m`` takes it from the package ``p``.
+                        theirs = source if f"{source}.{alias.name}" in modules else package(source)
+                        if theirs != mine:
+                            failures[f"{module}:{node.lineno}"] = f"imports {alias.name} from {source}"
+                elif (isinstance(node, ast.Attribute) and private(node.attr) and not own_receiver(node.value)
+                      and node.attr in defined and mine not in defined[node.attr]):
+                    failures[f"{module}:{node.lineno}"] = (f"reaches {ast.unparse(node)}, a private of "
+                                                           f"{', '.join(sorted(defined[node.attr]))}")
         self.assert_rule("a2", failures)
 
 

@@ -53,6 +53,8 @@ __all__ = [
     "restricted_values",
     "schemas_continue",
     "selection_indices",
+    "subset_axis",
+    "subset_mapped_domain",
     "value_selection",
 ]
 
@@ -498,7 +500,7 @@ def selection_indices(
     return repeat, points, data
 
 
-def _subset_axis(axis: AxisSpec, indices: range | tuple[int, ...]) -> AxisSpec:
+def subset_axis(axis: AxisSpec, indices: range | tuple[int, ...]) -> AxisSpec:
     if _keeps_everything(indices, axis.size):
         return axis
     labels = (
@@ -539,7 +541,7 @@ def _subset_axis(axis: AxisSpec, indices: range | tuple[int, ...]) -> AxisSpec:
     )
 
 
-def _subset_mapped_domain(
+def subset_mapped_domain(
     domain: DomainSpec,
     indices: range | tuple[int, ...],
 ) -> DomainSpec:
@@ -578,7 +580,7 @@ def _subset_mapped_domain(
             axis_indices = (range(int(used[0]), int(used[-1]) + 1)
                             if len(used) and int(used[-1]) - int(used[0]) + 1 == len(used)
                             else tuple(int(code) for code in used))
-            axes.append(_subset_axis(axis, axis_indices))
+            axes.append(subset_axis(axis, axis_indices))
         axis_codes.append(inverse if isinstance(inverse, range)
                           else range(inverse.size) if np.array_equal(inverse, np.arange(inverse.size))
                           else inverse)
@@ -602,10 +604,10 @@ def restricted_schema(
 ) -> DatasetSchema:
     """The schema of what survives -- the source's axes, cropped, not dropped."""
 
-    repeat_domain = _subset_mapped_domain(schema.repeat_domain, repeat_indices)
-    point_domain = _subset_mapped_domain(schema.point_domain, point_indices)
+    repeat_domain = subset_mapped_domain(schema.repeat_domain, repeat_indices)
+    point_domain = subset_mapped_domain(schema.point_domain, point_indices)
     cell_axes = tuple(
-        _subset_axis(axis, data_indices[axis.axis_id])
+        subset_axis(axis, data_indices[axis.axis_id])
         for axis in schema.cell_domain.axes
     )
     cell_domain = (

@@ -31,7 +31,8 @@ from .endpoint import (
     is_loopback_host,
 )
 
-from ..device import SlmAdapter, _same_phase_codes, _shape, _validated_state, canonical_phase, phase_from_codes, phase_sequence_codes
+from ..device import SlmAdapter, same_phase_codes, validated_state, canonical_phase, phase_from_codes, phase_sequence_codes
+from ..phase import validated_shape_yx
 
 
 #: The server's narration channel: the machine that owns the SLM shows these
@@ -47,7 +48,7 @@ _SERVER_SOCKET_TIMEOUT = 10.0
 
 
 def _remote_phase_bytes(shape_yx: object) -> int:
-    shape = _shape(tuple(shape_yx))
+    shape = validated_shape_yx(tuple(shape_yx))
     size = shape[0] * shape[1] * np.dtype("<f4").itemsize
     if size > _MAX_REMOTE_PHASE_BYTES:
         raise ValueError("SLM shape exceeds the remote phase payload bound")
@@ -524,7 +525,7 @@ class _RemoteSlmAdapter:
         }:
             raise ValueError("SLM remote state has an invalid field set")
         identity = value["identity"]
-        shape = _shape(tuple(value["shape_yx"]))
+        shape = validated_shape_yx(tuple(value["shape_yx"]))
         phase_bytes = _remote_phase_bytes(shape)
         command_revision = value["command_revision"]
         mapping_revision = value["mapping_revision"]
@@ -541,7 +542,7 @@ class _RemoteSlmAdapter:
             phase = commanded
         encoded = commanded is not None and commanded.dtype == np.uint8
         identity, shape, phase, command_revision, mapping_revision, receipt = (
-            _validated_state(
+            validated_state(
                 identity, shape, phase, command_revision, mapping_revision, receipt,
                 commanded_phase=None if encoded else commanded,
                 commanded_codes=commanded if encoded else None,
@@ -822,7 +823,7 @@ class _RemoteSlmAdapter:
                             if upload["stop"].is_set():
                                 return
                             sent_at = time.perf_counter()
-                            repeated = previous is not None and _same_phase_codes(frame, previous)
+                            repeated = previous is not None and same_phase_codes(frame, previous)
                             upload["repeat_check_ms"].append((time.perf_counter() - sent_at) * 1000)
                             metadata = {"version": _REMOTE_VERSION, "method": "submit_sequence_frame",
                                         "sequence_token": token, "index": index}

@@ -10,7 +10,7 @@ from scipy.signal import find_peaks
 from scipy.stats import median_abs_deviation
 
 from zlc_atom.nodes.calibration import extract_psf_signals
-from zlc_atom.nodes.calibration.calibration import _fit_gaussian_spot_2d
+from zlc_atom.nodes._framework.spot_fit import fit_gaussian_spot_2d
 
 
 @dataclass(frozen=True)
@@ -192,7 +192,7 @@ def _spot_candidates(cube, radius, threshold, sigma, *, valid=None, step=0., max
         patch = cube[t, y0:y1, x0:x1]
         yy, xx = np.mgrid[y0:y1, x0:x1]
         offset = float(np.percentile(patch, 15))
-        cx, cy, sx, sy, fitted = _fit_gaussian_spot_2d(
+        cx, cy, sx, sy, fitted = fit_gaussian_spot_2d(
             patch, yy, xx, x0=x, y0=y, offset0=offset, amplitude=float(patch.max()-offset))
         if fitted and abs(cx-x) <= 1.5 and abs(cy-y) <= 1.5:
             candidates.append(_Spot(cx, cy, sx, sy, t, float(contrast[t, y, x])))
@@ -252,7 +252,7 @@ def _refine_group(spots, cube, radius, checkpoint=_no_checkpoint):
             x0, x1 = max(0, x-reach), min(width, x+reach+1)
             yy, xx = np.mgrid[y0:y1, x0:x1]
             own = (residual[:, i] + design[:, i] * flux[i, i]).reshape(height, width)[y0:y1, x0:x1]
-            cx, cy, sx, sy, ok = _fit_gaussian_spot_2d(
+            cx, cy, sx, sy, ok = fit_gaussian_spot_2d(
                 own, yy, xx, x0=spot.x, y0=spot.y, offset0=0., amplitude=own.max(),
                 sigma0=.5*(spot.sx+spot.sy))
             if ok and np.hypot(cx-spot.x, cy-spot.y) < 1:
