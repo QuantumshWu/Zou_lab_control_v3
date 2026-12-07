@@ -30,19 +30,21 @@
 //! envelope J below.
 //! A bound that is not a number never passes.
 //!
-//! **The error bound** (`SplitBound`, derivation in `research/FIX_split_unify.md` §3): an off-block term of norm r whose
-//! frequencies stay ≥ μ from the parts' spectra moves the state by at most 2r/μ + (r(r + J)/μ)·t (averaging, the parts'
-//! evolution contractive; J = Σ_c (Σ_components ‖ℓ‖)², the jumps' whole recycling rate, what besides r moves the
-//! coherences between parts); a block-diagonal term of norm b by b·t; a term of norm y on a dropped beat by ½(e^{2yt} − 1)
-//! (the drop's form). Per box, with ε_k = ‖V_k‖ and s_k = ‖V_k/den‖ (elementwise) of beat k's elements between parts,
-//! μ_k their least margin at κ_max, ω the within-part off-diagonal norm, δ_v the Doppler: the beats not folded (U) cost
-//! 2ε_k/μ_k + ε_k(ε_k + J)t/μ_k each, the decay between parts 2r/μ + r(r + J)t/μ; the folded ones (F; S = Σ_F S_k, s = Σ_F s_k,
-//! x = 2s): the frame change 2s, the off-block residual r₁ = sinh(x)(ω + δ_v) + ε_F Σ_{n even ≥ 2} xⁿn/(n+1)! (the
-//! dressing of the within-part terms and the Doppler, and the series' even orders) at μ_F = min_F μ_k (as r₁(r₁ + J)),
-//! and the
-//! block-diagonal residual b = (cosh x − 1)(ω + δ_v) + ε_F Σ_{n odd ≥ 3} xⁿn/(n+1)! + (ε_U + r_Γ)(eˣ − 1) as b·t;
-//! the products and dressings that would land on a beat the drop took out are not written and their norms y go as
-//! ½(e^{2yt} − 1). D(t) = max over the boxes. It enters the run's account twice: the W factor of the drop, the split and
+//! **The error bound** (`SplitBound`, derivation in `research/FIX_split_unify.md` §3), in trace distance (½‖·‖₁, the
+//! drop's): an off-block term of norm r whose frequencies stay ≥ μ from the parts' spectra moves the state by at most
+//! 2r/μ + 2r(r + J)t/μ (averaging: the boundary terms at both ends, and the term acting on itself and the jumps' whole
+//! recycling rate J = Σ_c (Σ_components ‖ℓ‖)² not commuting with the averaging; the parts' evolution contractive); a
+//! block-diagonal term of norm b by b·t; a term of norm y on a dropped beat by ½(e^{2yt} − 1) (the drop's form). Per
+//! box, with ε_k = ‖V_k‖ and s_k = ‖V_k/den‖ (elementwise) of beat k's elements between parts, μ_k their least margin at
+//! κ_max, ω the within-part off-diagonal norm, δ_v the Doppler: the beats not folded (U) cost 2ε_k/μ_k +
+//! 2ε_k(ε_k + J)t/μ_k each, the decay between parts 2r/μ + 2r(r + J)t/μ; the folded ones (F; S = Σ_F S_k, s = Σ_F s_k,
+//! x = 2s): the frame change 2s (S anti-Hermitian, s at each end), the off-block residual
+//! r₁ = sinh(x)(ω + δ_v) + ε_F Σ_{n even ≥ 2} xⁿn/(n+1)! (the dressing of the within-part terms and the Doppler, and the
+//! series' even orders) at μ_F = min_F μ_k as an off-block term, and the block-diagonal residual
+//! b = (cosh x − 1)(ω + δ_v) + ε_F Σ_{n odd ≥ 3} xⁿn/(n+1)! + (ε_U + r_Γ)(eˣ − 1) as b·t; the products and dressings
+//! that would land on a beat the drop took out are not written and their norms y go as ½(e^{2yt} − 1). A trajectory
+//! moves between the boxes, so each coefficient is taken at its largest over the boxes: D(t) = max a + (max b)·t +
+//! ½(e^{2(max y)t} − 1). It enters the run's account twice: the W factor of the drop, the split and
 //! the tables (`Account::distance`, at the run's end), and every look's strict part (motion-solve `looks::Strict`).
 //!
 //! **The choice** (§6.4): the candidates are the beat pairs ±Ω with generator elements between parts, ordered by their
@@ -90,8 +92,8 @@ pub struct CertifiedBox {
     pub kappa_split: f64,
 }
 
-/// The split's bound on the trace distance (module documentation): per box (a, b, c), D(t) = max over the boxes of
-/// a + b·t + ½(e^{2ct} − 1).
+/// The split's bound on the trace distance (module documentation): per box (a, b, c); D(t) = max a + (max b)·t +
+/// ½(e^{2(max c)t} − 1), each coefficient at its largest over the boxes (a trajectory moves between them).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SplitBound {
     boxes: Vec<[f64; 3]>,
@@ -100,7 +102,8 @@ pub struct SplitBound {
 impl SplitBound {
     /// D(t) (dimensionless; 0 where the run does not split). Work: per box `ELEMENTARY` + 4.
     pub fn distance(&self, t: f64) -> f64 {
-        self.boxes.iter().map(|&[a, b, c]| a + b * t + 0.5 * (2.0 * c * t).exp_m1()).fold(0.0, larger)
+        let most = |i: usize| self.boxes.iter().map(|x| x[i]).fold(0.0, larger);
+        most(0) + most(1) * t + 0.5 * (2.0 * most(2) * t).exp_m1()
     }
 }
 
@@ -215,7 +218,7 @@ fn series(x: f64, from: u32) -> f64 {
 }
 
 /// What the choice reads of one box (module documentation): per candidate slot ε_k, s_k, μ_k; ω; δ_v; the decay
-/// between parts as (Σ 2r/μ, Σ r(r + J)/μ, Σ r); the envelope rate J; per channel (fast index, axis) its components' (lab vector, norm).
+/// between parts as (Σ 2r/μ, Σ 2r(r + J)/μ, Σ r); the envelope rate J; per channel (fast index, axis) its components' (lab vector, norm).
 struct BoxTerms {
     eps: Vec<f64>,
     s: Vec<f64>,
@@ -407,7 +410,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
             mus.push(mu);
             work += Work((list.len() * 12) as f64);
         }
-        // The decay between parts: (Σ 2r/μ, Σ r²/μ, Σ r).
+        // The decay between parts: (Σ 2r/μ, Σ 2r(r + J)/μ, Σ r).
         let mut decay = [0.0; 3];
         for &(r_pair, ref tuples, omega_lab) in &cross {
             // Per element pair (columns a, c in two parts, rows x, y): the coherence transfer into rows of one part
@@ -430,7 +433,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
                 return (Split::refused(format!("强度盒 [{lo:.3}, {hi:.3}] 上跨块的衰减项分不开（余量 {mu:.3e} rad/µs）")), None, work);
             }
             decay[0] += 2.0 * r_pair / mu;
-            decay[1] += r_pair * (r_pair + envelope) / mu;
+            decay[1] += 2.0 * r_pair * (r_pair + envelope) / mu;
             decay[2] += r_pair;
         }
         let ratio = ks / bx.kappa_max;
@@ -459,7 +462,7 @@ fn box_bound(t: &BoxTerms, folded: &[bool], labs: &[Vec<i32>], gone: &[Vec<i32>]
             eps_u += t.eps[k];
             if t.eps[k] > 0.0 {
                 a += 2.0 * t.eps[k] / t.mu[k];
-                b += t.eps[k] * (t.eps[k] + t.envelope) / t.mu[k];
+                b += 2.0 * t.eps[k] * (t.eps[k] + t.envelope) / t.mu[k];
             }
         }
     }
@@ -470,7 +473,7 @@ fn box_bound(t: &BoxTerms, folded: &[bool], labs: &[Vec<i32>], gone: &[Vec<i32>]
         let r1 = x.sinh() * w + eps_f * series(x, 2);
         let block = (x.cosh() - 1.0) * w + eps_f * series(x, 3) + (eps_u + t.decay[2]) * x.exp_m1();
         a += 2.0 * s + 2.0 * r1 / mu_f;
-        b += r1 * (r1 + t.envelope) / mu_f + block;
+        b += 2.0 * r1 * (r1 + t.envelope) / mu_f + block;
         // The products and dressings on a dropped beat, not written (`lay_split`), and the dressing's share of the decay
         // products the layout leaves out on one.
         let sum = |x: &[i32], y: &[i32]| -> Vec<i32> { x.iter().zip(y).map(|(p, q)| p + q).collect() };
@@ -537,7 +540,7 @@ pub(crate) fn choose(split: &mut Split, certified: &Certified, plan: &FoldPlan, 
         }
         pairs.push(pair);
     }
-    let unfolded_cost = |p: &[usize]| -> f64 { certified.boxes.iter().map(|t| p.iter().map(|&k| if t.eps[k] > 0.0 { 2.0 * t.eps[k] / t.mu[k] + t.eps[k] * t.eps[k] * duration / t.mu[k] } else { 0.0 }).sum::<f64>()).fold(0.0, larger) };
+    let unfolded_cost = |p: &[usize]| -> f64 { certified.boxes.iter().map(|t| p.iter().map(|&k| if t.eps[k] > 0.0 { 2.0 * t.eps[k] / t.mu[k] + 2.0 * t.eps[k] * (t.eps[k] + t.envelope) * duration / t.mu[k] } else { 0.0 }).sum::<f64>()).fold(0.0, larger) };
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     let costs: Vec<f64> = pairs.iter().map(|p| unfolded_cost(p)).collect();
     order.sort_by(|&x, &z| costs[x].total_cmp(&costs[z]).then(x.cmp(&z)));

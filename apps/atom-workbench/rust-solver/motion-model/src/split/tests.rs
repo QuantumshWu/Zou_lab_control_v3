@@ -124,3 +124,13 @@ fn split_series_are_the_closed_forms() {
         assert!((series(x, 3) - (odd - x / 2.0)).abs() <= 1e-12 * odd, "{x}");
     }
 }
+
+/// `SplitBound::distance` takes each coefficient at its largest over the boxes (a trajectory moves between them):
+/// one box's boundary term and another's rate add.
+#[test]
+fn split_bound_takes_each_coefficient_at_its_largest() {
+    let bound = SplitBound { boxes: vec![[1e-3, 0.0, 0.0], [0.0, 1e-5, 0.0], [0.0, 0.0, 1e-6]] };
+    let t = 100.0_f64;
+    let expected = 1e-3 + 1e-5 * t + 0.5 * (2e-6_f64 * t).exp_m1();
+    assert!((bound.distance(t) - expected).abs() <= 1e-15 * expected, "{} vs {expected}", bound.distance(t));
+}
