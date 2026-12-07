@@ -9,7 +9,8 @@ from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
 from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT, AWGS, CHANNELS, INT32_MAX
 from zlc_atom.devices.camera import CAMERA_PROTECTED_FIELDS
 from zlc_atom.nodes._framework.descriptor import ArtifactOutputSpec, NodePreviewSpec
-from zlc_atom.nodes.camera.authoring import IMAGE_AREA_TO_ROI
+from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA, IMAGE_AREA_TO_ROI, ROI_FIELD_NAMES
+from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
 from zlc_data.units import DEFAULT_UNITS
 
 from .outputs import COARSE_CURVES, DISCOVERY_MAP, FREQUENCY_AXIS, MAP_CONTRACT, NODE_NAME, SITE_AXIS
@@ -19,15 +20,6 @@ from .task import ScanSettings, WaveguideFrequencyCalibration
 def _frequency_field(name, label, default=None, *, display="MHz", **options):
     return AuthoringField(name, "int", label, default, required=True, minimum=0 if name == "start_hz" else 1,
                           maximum=INT32_MAX, unit="Hz", display_unit=display, group="Frequency scan", **options)
-
-
-def _response_area(selection, draft, context):
-    # Our image's axes are the sensor's own pixels even after a software crop. The
-    # camera geometry is in this run's own record, beside its addressing settings.
-    geometry = {**context, **context.get("run_record", {})}
-    if not geometry.get("sensor_shape_yx") or not geometry.get("binning_yx"):
-        return None
-    return IMAGE_AREA_TO_ROI.map_patch(selection, draft, geometry)
 
 
 @lru_cache(maxsize=1)
@@ -48,6 +40,11 @@ def _editor_facts(values, resources, devices, source, bundle, artifacts):
     return facts
 
 
+#: The camera is pointed as a camera measurement points it: the same exposure and ROI fields, a blank keeping
+#: the camera's own value.
+_CAMERA_FIELDS = tuple(replace(field, group="Camera") for field in CAMERA_MEASUREMENT_SCHEMA.fields
+                       if field.name in ("exposure_seconds", *ROI_FIELD_NAMES))
+
 SCHEMA = AuthoringSchema((
     AuthoringField("awg", "choice", "Output", 0, group="Single test tone", segmented=True,
                    choices=tuple(AuthoringChoice(output["awg"], output["label"]) for output in AWGS)),
@@ -66,12 +63,8 @@ SCHEMA = AuthoringSchema((
     _frequency_field("frequency_tolerance_hz", "Peak frequency error radius", 1000, display="kHz",
                      enabled_when=("stop_mode", ("frequency",))),
     AuthoringField("settle_seconds", "float", "Settle after changing frequency", 0.02, minimum=0,
-                   unit="s", group="Acquisition", description="Each exposure starts after this delay. "
-                   "The camera keeps its current ROI and exposure."),
-    AuthoringField("roi_x", "int", "Left (sensor pixels)", None, minimum=0, group="Analysis ROI", blank_label="camera frame"),
-    AuthoringField("roi_y", "int", "Top (sensor pixels)", None, minimum=0, group="Analysis ROI", blank_label="camera frame"),
-    AuthoringField("roi_width", "int", "Width (sensor pixels)", None, minimum=1, group="Analysis ROI", blank_label="camera frame"),
-    AuthoringField("roi_height", "int", "Height (sensor pixels)", None, minimum=1, group="Analysis ROI", blank_label="camera frame"),
+                   unit="s", group="Camera", description="Each exposure starts after this delay."),
+    *_CAMERA_FIELDS,
     AuthoringField("min_distance_px", "int", "Joint fit neighbourhood", 5, unit="pixel", minimum=1, group="Spot detection"),
     AuthoringField("threshold_sigma", "float", "Discovery threshold (noise σ)", 5., minimum=0.01, group="Spot detection"),
     AuthoringField("radius_px", "int", "Integration radius", 2, unit="pixel", minimum=1, group="Spot detection"),
@@ -91,10 +84,11 @@ LOGIC_NODE = NodeType(
         DeviceRequirement("addressing.tone", "addressing", ("configuration",)),
         DeviceRequirement("camera.adapter", "camera", CAMERA_PROTECTED_FIELDS),
     ),
-    outputs=(DISCOVERY_MAP, COARSE_CURVES),
-    selection_mappings=(replace(IMAGE_AREA_TO_ROI, map_patch=_response_area),),
+    outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP, COARSE_CURVES),
+    selection_mappings=(IMAGE_AREA_TO_ROI,),
     editor_facts=_editor_facts,
-    node_previews=(NodePreviewSpec(DISCOVERY_MAP, "image"),
+    node_previews=(NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
+                   NodePreviewSpec(DISCOVERY_MAP, "image"),
                    NodePreviewSpec(COARSE_CURVES, "curve", semantic={
                        AxisRef.point(FREQUENCY_AXIS).fate_field: "x",
                        AxisRef.cell_data(SITE_AXIS).fate_field: "group",

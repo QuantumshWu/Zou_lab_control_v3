@@ -1,18 +1,28 @@
-"""Exercise the waveguide task with a camera whose fixed spots respond to the current RF tone."""
+"""Exercise the waveguide task with a free-running virtual camera whose fixed spots respond to the current RF tone.
+
+The camera is acquired as every camera task acquires it (``CameraMeasurementNode``): its ordinal checks and
+terminal evidence are the native capture rules, so the plugin services executable must be reachable
+(``ZLC_NATIVE_EXECUTABLE`` or a built ``zlc-desktop.exe``).
+"""
 import json
 from pathlib import Path
 from dataclasses import replace
 import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "science" / "src"))
+from zlc_atom.devices.camera import contract
+from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
 from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE
 from zlc_atom.nodes.waveguide_frequency_calibration.task import ScanSettings, WaveguideFrequencyCalibration
 from zlc_plugin.figures import figure_request
+
+SENSOR = (160, 160)
 
 
 class Card:
@@ -37,44 +47,44 @@ class Card:
         self.frequency = 99
 
 
-class Camera:
-    timeout = 1
+class Facet:
+    """The waveguide output facet in sensor pixels: fixed spots, each bright near its own resonance."""
 
     def __init__(self, card):
         self.card = card
-        self.active = False
         self.fail_at = None
         self.flat = False
+        self.background = 200.
+        self.read_noise = 0.
+        self.peaks = (400., 400.)
         self.resonances = (133, 177)
         self.width_hz = 8.
-        self.point = SimpleNamespace(frame_shape_yx=(42, 58), sensor_shape_yx=(160, 160), roi_origin_yx=(6, 10), binning_yx=(2, 2),
-                                     exposure_seconds=0.010, count_unit="count", acquisition_mode="FREE_RUNNING")
-        yy, xx = np.indices(self.point.frame_shape_yx)
-        self.spots = [np.exp(-((yy - y)**2 + (xx - x)**2) / 4) for x, y in ((12, 10), (38, 25))]
+        self.centres = [(34, 26), (86, 56)]
+        self.static = (100, 62)  # a brighter static pixel has no frequency contrast
+        self.rng = np.random.default_rng(7)
 
-    def working_point(self):
-        return self.point
-
-    def arm(self, frames, *, source_group_sizes, buffer_frame_count, timeout):
-        assert not self.active and frames is None and source_group_sizes is None
-        self.active = True
-        self.armed_at = self.card.frequency
-
-    def read_frame_records(self, count, *, timeout, exact):
-        assert self.active and self.armed_at == self.card.frequency and count == 1 and exact
-        if self.card.frequency == self.fail_at:
+    def __call__(self, exposure, roi):
+        x, y, width, height = roi
+        frequency = self.card.frequency
+        if frequency == self.fail_at:
             raise TimeoutError("Camera read timed out")
-        image = np.full(self.point.frame_shape_yx, 200.)
-        image[28, 45] = 2000.  # A brighter static pixel has no frequency contrast.
+        yy, xx = np.mgrid[y:y + height, x:x + width]
+        image = np.full((height, width), self.background)
+        image[(yy == self.static[1]) & (xx == self.static[0])] += 1800.
         if not self.flat:
-            for center, shape in zip(self.resonances, self.spots, strict=True):
-                image += 400 * np.exp(-((self.armed_at - center) / self.width_hz)**2) * shape
-        return [SimpleNamespace(image=image.astype(np.uint16))]
+            for (cx, cy), centre, peak in zip(self.centres, self.resonances, self.peaks, strict=True):
+                image += peak * np.exp(-((frequency - centre) / self.width_hz)**2) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
+        if self.read_noise:
+            image += self.rng.normal(0., self.read_noise, image.shape)
+        return np.rint(image).astype(np.int64)
 
-    def finish_record_capture(self):
-        assert self.active
-        self.active = False
-        return SimpleNamespace(joined=True, source_stopped=True)
+
+def camera(card, *, free_running=True, dtype="<u2"):
+    facet = Facet(card)
+    device = VirtualCamera(VirtualCameraConfig(frame_shape_yx=SENSOR, exposure_seconds=1e-3, frame_dtype=dtype),
+                           frame_source=facet, free_running=free_running)
+    device.facet = facet
+    return device
 
 
 class Context:
@@ -87,6 +97,9 @@ class Context:
         self.stop = False
         self.plots = {}
         self.artifacts = self
+        self.commits = []
+        self.declared = {}
+        self.record = None
 
     def report_progress(self, message, **position):
         pass
@@ -95,7 +108,13 @@ class Context:
         assert self.card.scan is None
 
     def set_run_record(self, facts):
+        assert not self.commits, "the run record is declared before the first commit"
         self.record = facts
+        return facts
+
+    def declare_output(self, name, schema, *, storage="latest"):
+        assert not self.commits, "outputs are declared before the first commit"
+        self.declared[name] = (schema, storage)
 
     def cancel_requested(self):
         return self.stop
@@ -104,7 +123,10 @@ class Context:
         assert self.card.scan is None
 
     def commit_live(self, outputs):
-        self.outputs = outputs
+        self.commits.append(outputs)
+
+    def committed(self, name):
+        return [outputs[name] for outputs in self.commits if name in outputs]
 
     def register_artifact(self, *args, **kwargs):
         pass
@@ -119,12 +141,26 @@ class Context:
         return None, path.with_suffix(".npz")
 
 
-class CalibrationTaskTest(unittest.TestCase):
+def values(output):
+    return np.asarray(output.snapshot.block.as_segment()[0])
+
+
+class Rested(unittest.TestCase):
     def setUp(self):
+        # Each exposure arms the camera again; the rest between captures is the camera's, not this test's.
+        patch = mock.patch.object(contract, "CAPTURE_REST_SECONDS", 0.0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class CalibrationTaskTest(Rested):
+    def setUp(self):
+        super().setUp()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.card = Card()
-        self.camera = Camera(self.card)
+        self.camera = camera(self.card)
+        self.addCleanup(self.camera.close)
         self.context = Context(Path(directory.name), self.card)
         self.settings = ScanSettings(100, 190, 40, 1, 3, 240, 0., 6, 5., 2, stop_mode="frequency", frequency_tolerance_hz=1)
         self.task = WaveguideFrequencyCalibration(self.card, "card1", self.camera, "cam1", self.settings)
@@ -142,10 +178,30 @@ class CalibrationTaskTest(unittest.TestCase):
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[1], 2)
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[0], 1)
         self.assertEqual(self.card.frequency, 99)
-        self.assertFalse(self.camera.active)
+        self.assertFalse(self.camera.capture_state())
+
+    def test_every_exposure_is_live_and_the_response_image_grows_during_the_sweep(self):
+        self.task.execute(self.context)
+        frames = self.context.committed("frames")
+        # One camera frame per commanded frequency, published as the camera measurement publishes its monitor.
+        self.assertEqual(len(frames), len(self.card.frequencies))
+        self.assertEqual(values(frames[0]).shape, (1, 1, *SENSOR))
+        responses = self.context.committed("response_image")
+        self.assertGreater(len(responses), 2)
+        # The image published at the end of the sweep is the last one published during it.
+        self.assertTrue(np.array_equal(values(responses[-1]), self.context.plots["discovery"]["data"]["data"]["values"]))
+        self.assertLess(np.ptp(values(responses[0])), np.ptp(values(responses[-1])))
+        self.assertIn("coarse_curves", self.context.declared)
+        self.assertEqual(len(self.context.committed("coarse_curves")), 1)
+        # The camera's own run record, with the scan's settings beside its parameters.
+        record = self.context.record
+        self.assertEqual(record["named_devices"], {"camera": "cam1", "addressing": "card1"})
+        self.assertEqual(record["device_snapshots"]["camera"]["acquisition_mode"], "FREE_RUNNING")
+        self.assertEqual((record["parameters"]["start_hz"], record["parameters"]["awg"]), (100, 1))
+        self.assertFalse(record["parameters"]["photoelectrons"])
 
     def test_flat_field_has_no_sites(self):
-        self.camera.flat = True
+        self.camera.facet.flat = True
         result = self.task.execute(self.context)
         self.assertEqual(result["sites_detected"], 0)
         self.assertEqual(set(self.context.plots), {"discovery"})
@@ -155,20 +211,21 @@ class CalibrationTaskTest(unittest.TestCase):
         self.assertEqual(self.card.frequency, 99)
 
     def test_unilluminated_initial_grid_interleaves_to_discover_narrow_resonances(self):
-        self.camera.width_hz = .4
-        self.camera.resonances = (132, 177)  # both dark at every multiple of five
+        self.camera.facet.width_hz = .4
+        self.camera.facet.resonances = (132, 177)  # both dark at every multiple of five
         result = self.task.execute(self.context)
         found = json.loads(Path(result["artifact_path"]).read_text())["sites"]
         self.assertEqual([row["measured_peak_hz"] for row in found], [132, 177])
 
-    def test_mapped_sensor_area_crops_fresh_images_and_keeps_sensor_coordinates(self):
+    def test_area_drawn_on_the_frames_sets_the_camera_roi_and_keeps_sensor_coordinates(self):
         from zlc_plugin.host import declared_selection_patch
         selection = {"plot_kind": "image", "selector_kind": "area", "ranges": [
-            {"axis": "camera.frames.cell.1.spatial-x", "lower": 21., "upper": 52.},
-            {"axis": "camera.frames.cell.0.spatial-y", "lower": 13., "upper": 48.}]}
+            {"axis": "waveguide_test.frames.cell.1.spatial-x", "lower": 21., "upper": 52.},
+            {"axis": "waveguide_test.frames.cell.0.spatial-y", "lower": 13., "upper": 48.}]}
+        # The selection context the core gives: the run's one camera snapshot spread at the top.
         patch = declared_selection_patch(LOGIC_NODE, {"selection": selection, "draft": {}, "context": {
-            "run_record": {"sensor_shape_yx": (160, 160), "binning_yx": (2, 2)}}})
-        self.assertEqual(patch, {"roi_x": 21, "roi_y": 13, "roi_width": 33, "roi_height": 37})
+            "sensor_shape_yx": list(SENSOR), "binning_yx": [1, 1]}})
+        self.assertEqual(patch, {"roi_x": 21, "roi_y": 13, "roi_width": 32, "roi_height": 36})
         self.task.settings = replace(self.settings, **patch, stop_mode="intensity", intensity_tolerance_percent=2.)
         result = self.task.execute(self.context)
         row, = json.loads(Path(result["artifact_path"]).read_text())["sites"]
@@ -176,31 +233,33 @@ class CalibrationTaskTest(unittest.TestCase):
         self.assertLessEqual(row["loss_bound_percent"], 2.)
         self.assertAlmostEqual(row["sensor_x_px"], 34, delta=.1)
         self.assertAlmostEqual(row["sensor_y_px"], 26, delta=.1)
-        self.assertEqual(self.context.record["roi_origin_yx"], [14, 22])
-        image = self.context.plots["discovery"]
-        self.assertEqual(image["data"]["data"]["values"].shape, (1, 1, 18, 16))
+        point = self.camera.working_point()
+        self.assertEqual(self.context.record["device_snapshots"]["camera"]["roi_origin_yx"], list(point.roi_origin_yx))
+        self.assertEqual(values(self.context.committed("frames")[0]).shape, (1, 1, *point.frame_shape_yx))
+        self.assertEqual(self.context.plots["discovery"]["data"]["data"]["values"].shape, (1, 1, *point.frame_shape_yx))
         self.assertEqual(self.card.frequency, 99)
 
-    def test_roi_outside_current_camera_frame_does_not_start_the_card(self):
-        self.task.settings = replace(self.settings, roi_x=149, roi_y=145, roi_width=10, roi_height=10)
-        with self.assertRaisesRegex(ValueError, "analysis ROI"):
+    def test_roi_too_small_for_a_spot_does_not_start_the_card(self):
+        self.task.settings = replace(self.settings, roi_x=40, roi_y=40, roi_width=4, roi_height=4)
+        with self.assertRaisesRegex(ValueError, "camera ROI"):
             self.task.execute(self.context)
         self.assertEqual(self.card.frequencies, [])
 
     def test_overlapping_windows_share_exposures_and_flag_close_peaks(self):
-        self.camera.resonances = (131, 138)
+        self.camera.facet.resonances = (131, 138)
         result = self.task.execute(self.context)
         rows = json.loads(Path(result["artifact_path"]).read_text())["sites"]
-        self.assertEqual([row["measured_peak_hz"] for row in rows], list(self.camera.resonances))
+        self.assertEqual([row["measured_peak_hz"] for row in rows], list(self.camera.facet.resonances))
         for row in rows:
             self.assertIn("minimum spacing", " ".join(row["review"]))
         self.assertFalse(any(row["converged"] for row in rows))
 
-    def test_camera_timeout_restores_both_devices(self):
-        self.camera.fail_at = 130
-        with self.assertRaisesRegex(TimeoutError, "Camera read"):
+    def test_camera_failure_restores_both_devices(self):
+        self.camera.facet.fail_at = 130
+        # The camera says it failed, and what failed.
+        with self.assertRaisesRegex(RuntimeError, "virtual camera failed.*Camera read timed out"):
             self.task.execute(self.context)
-        self.assertFalse(self.camera.active)
+        self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
         self.assertEqual(self.context.plots, {})
 
@@ -214,14 +273,6 @@ class CalibrationTaskTest(unittest.TestCase):
         self.assertEqual([row["measured_peak_hz"] for row in document["sites"]], [133, 177])
         self.assertEqual(self.card.frequency, 99)
 
-    def test_external_only_camera_refused_and_restored(self):
-        self.camera.point.acquisition_mode = "EXTERNAL_TRIGGERED"
-        with self.assertRaisesRegex(ValueError, "free-running"):
-            self.task.execute(self.context)
-        self.assertEqual(self.card.frequencies, [100])
-        self.assertFalse(self.camera.active)
-        self.assertEqual(self.card.frequency, 99)
-
     def test_stop_during_fine_scan_restores_both_devices(self):
         stopped_at = []
         def stop_after_first_fine(message, **position):
@@ -232,49 +283,58 @@ class CalibrationTaskTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.task.execute(self.context)
         self.assertEqual(stopped_at, [len(self.card.frequencies)])
-        self.assertFalse(self.camera.active)
+        self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
         self.assertEqual(self.context.plots, {})
 
 
-class CameraQualityRows(unittest.TestCase):
+class ExternalOnlyCamera(Rested):
+    def test_external_only_camera_refused_and_restored(self):
+        card = Card()
+        device = camera(card, free_running=False)
+        self.addCleanup(device.close)
+        settings = ScanSettings(100, 190, 40, 1, 3, 240, 0., 6, 5., 2, stop_mode="frequency", frequency_tolerance_hz=1)
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "free-running"):
+                WaveguideFrequencyCalibration(card, "card1", device, "cam1", settings).execute(Context(Path(tmp), card))
+        self.assertEqual(card.frequencies, [100])
+        self.assertFalse(device.capture_state())
+        self.assertEqual(card.frequency, 99)
+
+
+class CameraQualityRows(Rested):
+    def run_task(self, device, card, settings):
+        with TemporaryDirectory() as tmp:
+            context = Context(Path(tmp), card)
+            task = WaveguideFrequencyCalibration(card, "card1", device, "cam1", settings)
+            result = task.execute(context)
+            return json.loads(Path(result["artifact_path"]).read_text())
+
     def test_two_spectral_peaks_at_one_optical_centre_do_not_get_two_site_assignments(self):
         card = Card()
-        camera = Camera(card)
-        camera.point.sensor_shape_yx = (200, 200)
-        camera.spots[1] = camera.spots[0]
+        device = camera(card)
+        self.addCleanup(device.close)
+        device.facet.centres[1] = device.facet.centres[0]
         settings = ScanSettings(start_hz=100, stop_hz=200, minimum_gap_hz=32, awg=1, tone_index=3,
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
-        with TemporaryDirectory() as tmp:
-            task = WaveguideFrequencyCalibration(card, "card1", camera, "cam1", settings)
-            result = task.execute(Context(Path(tmp), card))
-            feature, = json.loads(Path(result["artifact_path"]).read_text())["sites"]
+        feature, = self.run_task(device, card, settings)["sites"]
         self.assertFalse(feature["converged"])
         self.assertIsNone(feature["measured_peak_hz"])
         self.assertIn("Unresolved spatial centre", " ".join(feature["review"]))
         self.assertNotIn("loss_bound_percent", feature)
 
     def test_clipped_and_unclipped_neighbour_receive_independent_tolerance_results(self):
-        class Mono8(Camera):
-            def read_frame_records(self, count, *, timeout, exact):
-                assert self.active and self.armed_at == self.card.frequency and count == 1 and exact
-                image = np.full(self.point.frame_shape_yx, 20.)
-                for center, peak, shape in zip(self.resonances, (350., 120.), self.spots, strict=True):
-                    image += peak * np.exp(-((self.armed_at - center) / 8)**2) * shape
-                image[2, 2] = 255  # static full-scale reflection outside either core
-                return [SimpleNamespace(image=np.clip(image, 0, 255).astype(np.uint8))]
-
         card = Card()
-        camera = Mono8(card)
-        camera.point.sensor_shape_yx = (200, 200)
+        device = camera(card, dtype="|u1")
+        self.addCleanup(device.close)
+        facet = device.facet
+        facet.background, facet.peaks = 20., (350., 120.)
+        facet.static = (4, 4)  # static full-scale reflection outside either core
         settings = ScanSettings(start_hz=100, stop_hz=200, minimum_gap_hz=32, awg=1, tone_index=3,
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
-        with TemporaryDirectory() as tmp:
-            task = WaveguideFrequencyCalibration(card, "card1", camera, "cam1", settings)
-            result = task.execute(Context(Path(tmp), card))
-            clipped, healthy = json.loads(Path(result["artifact_path"]).read_text())["sites"]
+        clipped, healthy = self.run_task(device, card, settings)["sites"]
         self.assertFalse(clipped["converged"])
         self.assertIn("saturation", " ".join(clipped["review"]).lower())
         self.assertTrue(healthy["converged"], healthy["review"])

@@ -22,17 +22,40 @@ def _curve(context, frequencies, values, unit, signal, cell_axes=(), validity=No
                                generation=context.generation, revision=1)
 
 
-def coarse_outputs(context, point, response, frequencies, signals):
+def modulation_response(minimum, maximum):
+    """What the tone moved at each pixel: the brightest minus the darkest frame seen so far."""
+    return maximum.astype(float) - minimum
+
+
+def response_output(context, point, response, revision):
+    """The response image as published: during the sweep, one revision per exposure, and at its end."""
     axes = _pixel_axes(point, response.shape, producer=NODE_NAME)
     image = snapshot_from_array(response[None], producer=NODE_NAME, signal=DISCOVERY_MAP.name, cell_axes=axes,
-                                generation=context.generation, revision=1, value_unit=point.count_unit)
-    outputs = {DISCOVERY_MAP.name: LiveDatasetOutput(DISCOVERY_MAP, image)}
+                                generation=context.generation, revision=revision, value_unit=point.count_unit)
+    return LiveDatasetOutput(DISCOVERY_MAP, image)
+
+
+def _sites_axis(count):
+    return AxisSpec(AxisId(SITE_AXIS), "Site", SITE, count, tuple(range(1, count + 1)))
+
+
+def declare_coarse_curves(context, point):
+    """The curves come after the sweep; their form (frequency x site) is declared with the first frame.
+
+    The sizes are the sweep's to say: a Latest event carries its own schema when they differ.
+    """
+    curves = _curve(context, (0,), np.zeros((1, 1, 1)), point.count_unit, COARSE_CURVES.name, (_sites_axis(1),))
+    context.declare_output(COARSE_CURVES.name, curves.block.schema, storage="latest")
+
+
+def coarse_outputs(context, point, response, frequencies, signals):
+    """The sweep's last response image (already published) and its coarse curves, committed now."""
+    outputs = {DISCOVERY_MAP.name: response}
     count = signals.shape[1]
     if count:
-        sites = AxisSpec(AxisId(SITE_AXIS), "Site", SITE, count, tuple(range(1, count + 1)))
-        curves = _curve(context, frequencies, signals[None], point.count_unit, COARSE_CURVES.name, (sites,))
+        curves = _curve(context, frequencies, signals[None], point.count_unit, COARSE_CURVES.name, (_sites_axis(count),))
         outputs[COARSE_CURVES.name] = LiveDatasetOutput(COARSE_CURVES, curves)
-    context.commit_live(outputs)
+        context.commit_live({COARSE_CURVES.name: outputs[COARSE_CURVES.name]})
     return outputs
 
 
