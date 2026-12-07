@@ -35,7 +35,7 @@ mod of_plan;
 
 pub use drop::{factor, Account, DropBound, DropCandidate};
 pub use drop_plan::sup_norms_plan;
-pub(crate) use drop_plan::{exact, norm_bound, CellBounds};
+pub(crate) use drop_plan::{exact, CellBounds};
 #[allow(unused_imports)]
 pub(crate) use layout::{layout_of, layout_of_plan, LayoutSplit};
 

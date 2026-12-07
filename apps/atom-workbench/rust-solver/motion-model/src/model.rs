@@ -202,15 +202,15 @@ fn fold_path(
 
 /// B13 on the new path (spec §6; `split` module): the reach's boxes over the plan's own columns (B7, the boxes the
 /// drop read on the draft's), the certificate on them, and where it splits every beat with elements between parts
-/// folded, the targets laid, the layout laid again with the parts and the beats set to its slots, and the norm of the
-/// products and dressings on dropped beats added to the drop's Y. `state_waves` per state of P its wave vector.
+/// folded, the targets laid on the plan's own slots, the layout laid again with the parts. `state_waves` per state of
+/// P its wave vector.
 /// Work: the reach and the certificate.
 fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &Kinematics, state_waves: &[Vec3]) -> Result<(Split, Work), String> {
     let mut work = Work::default();
     let gone = path.structure.dropped_bound.beats.clone();
     let (reach, w) = Reach::boxes(kinematics, &path.plan.blocks, &path.plan.reach_columns(scene))?;
     work += w;
-    let (mut split, folded, w) = certify(&path.plan, &path.structure, &frame.state_fast, state_waves, kinematics, &reach, scene.hbar_over_mass(), &gone);
+    let (mut split, folded, w) = certify(&path.plan, &path.structure, &frame.state_fast, state_waves, kinematics, &reach, scene.hbar_over_mass());
     work += w;
     if !split.split {
         return Ok((split, work));
@@ -218,9 +218,8 @@ fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &
     let mut plan = (*path.plan).clone();
     let cells = lay_split(&mut split, &mut plan, &folded, &gone, state_waves, scene.hbar_over_mass());
     path.layout = Arc::new(layout_of_plan(&plan, path.absorbed, &gone, Some(LayoutSplit { parts: &split.part, cells: &cells })));
-    // The products' and dressings' slots enter Ĝ(t): beats the step reads by node slot (spec §1).
+    // The decay's slots enter Ĝ(t): beats the step reads by node slot (spec §1).
     path.structure.set_beats(&path.layout.beats);
-    path.structure.dropped_bound.y += split.record.gone;
     path.plan = Arc::new(plan);
     Ok((split, work))
 }

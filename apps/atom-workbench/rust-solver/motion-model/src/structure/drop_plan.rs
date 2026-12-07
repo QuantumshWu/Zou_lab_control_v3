@@ -27,7 +27,7 @@ use motion_core::{Work, C64};
 use std::collections::BTreeMap;
 
 /// √(‖S‖₁‖S‖∞) of an n × n elementwise bound.
-pub(crate) fn norm_bound(s: &[f64], n: usize) -> f64 {
+fn norm_bound(s: &[f64], n: usize) -> f64 {
     let one = (0..n).map(|j| (0..n).map(|i| s[i * n + j]).sum::<f64>()).fold(0.0, larger);
     let inf = (0..n).map(|i| s[i * n..(i + 1) * n].iter().sum::<f64>()).fold(0.0, larger);
     (one * inf).sqrt()

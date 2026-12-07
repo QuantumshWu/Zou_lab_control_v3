@@ -12,14 +12,14 @@ use motion_core::{larger, Vec3, Work, C64, COMPLEX, DIVISION, MOVED};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// B13's layout (spec §6.2): the split's targets by integer beats, the plan made ready for them. `folded` the slots
-/// with elements between parts (`certify`, every one folded); `gone` the dropped beats: a product that lands on one is
-/// not written, as no generator term is on a dropped beat, nor a decay product (`FoldPlan::register_decay_slots`, the
-/// layout's decay pairs); a dressing is written wherever it lands, as a channel's component may lie on any beat (their
-/// norm on dropped beats is the drop's, `gone_norm`); `state_waves` per state of P its wave K_a, with the beats' waves the
-/// entries' q (`SplitLayout::waves`). Changes the plan: the product and dressing slots registered where
-/// new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by (channel,
-/// axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
+/// B13's layout (spec §6.2): the split's targets by integer beats, on the plan's own slots (module `split`
+/// documentation, "On the model's own beats"). `folded` the slots with elements between parts (`certify`, every one
+/// folded); `gone` the dropped beats: a product is written where Ω_k + Ω_k′ is a slot and not a dropped beat (no
+/// generator term is on one), a dressing where Ω_m + Ω_k is a slot (a channel's component may lie on any beat), the
+/// dressed decay where the layout's decay pairs have a slot (`layout_of_plan`); what lands elsewhere is not written,
+/// its error the model-error reading's. `state_waves` per state of P its wave K_a, with the beats' waves the entries'
+/// q (`SplitLayout::waves`). Changes the plan: the dressings' new jump elements added and every jump element
+/// regrouped by (channel, axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`); no slot added.
 /// Precondition: `split.split`; `plan` settled (`compact_slots`), the plan `certify` read. Guarantee: the value cells
 /// the products write (for the layout's clears), the rest in `split.layout`. Work: none counted (once per model).
 pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone: &[Vec<i32>], state_waves: &[Vec3], hbar_over_mass: f64) -> Vec<u32> {
@@ -46,16 +46,14 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         }
         lay.folded.push((k as u32, cells.clone()));
     }
-    // The slot of Ω_x + Ω_y, registered where new; for a product (`generator`) none on a dropped beat.
-    let add = |plan: &mut FoldPlan, x: usize, y: usize, generator: bool| -> Option<u32> {
+    // The plan's slot of Ω_x + Ω_y, none where the plan has none; for a product (`generator`) none on a dropped beat.
+    let add = |plan: &FoldPlan, x: usize, y: usize, generator: bool| -> Option<u32> {
         let (bx, by) = (&plan.beats[x], &plan.beats[y]);
         let lab: Vec<i32> = bx.coordinates.iter().zip(&by.coordinates).map(|(a, b)| a + b).collect();
         if generator && gone.contains(&lab) {
             return None;
         }
-        let value = bx.value + by.value;
-        let wave = std::array::from_fn(|i| bx.wave[i] + by.wave[i]);
-        Some(plan.slot_of_lab(lab, value, wave))
+        plan.beats.iter().position(|b| b.coordinates == lab).map(|s| s as u32)
     };
     // The products ½(S_k V_k′ − V_k′ S_k) on κ(k, k′).
     let mut cells: Vec<u32> = Vec::new();
@@ -134,7 +132,6 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     }
     lay.dressing = Dressing::new(dressing.iter().map(|(key, src, si)| (new_index[key], map[*src], *si)).collect());
     plan.relay_jumps(list, &map);
-    plan.register_decay_slots(gone);
     // The products' targets numbered once, for the deviation's per-target sums (`carry_deviation`).
     let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
     for t in &lay.product_terms {

@@ -66,12 +66,10 @@ fn notes_say_the_range_of_validity_first() {
 fn notes_carry_the_tables_beyond_count_and_the_split() {
     let mut r = RunRecord::default();
     r.tables = vec![motion_model::TableRecord { low: 0.5, shares: (1e-3, 2e-3), terms: (4, 5), refused: 2, beyond: 7 }];
-    r.split = Some(motion_model::SplitRecord { refused: None, least_ratio: 0.5, folded: 3, gone: 0.0 });
+    r.split = Some(motion_model::SplitRecord { refused: None, least_ratio: 0.5, folded: 3 });
     let n = notes(&r).join("\n");
     assert!(n.contains("照实记账 7 次"));
-    assert!(n.contains("折 3 个拍") && !n.contains("删去的拍上"));
-    r.split = Some(motion_model::SplitRecord { refused: None, least_ratio: 0.5, folded: 3, gone: 3e-4 });
-    assert!(notes(&r).join("\n").contains("y = 3.00e-4"));
+    assert!(n.contains("折 3 个拍"));
     r.split = Some(motion_model::SplitRecord { refused: Some("每个块里只有一种 F".into()), ..Default::default() });
     assert!(notes(&r).join("\n").contains("不拆块：每个块里只有一种 F"));
 }

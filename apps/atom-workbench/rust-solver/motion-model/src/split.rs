@@ -35,12 +35,12 @@
 //! passes. Nothing else is asked of the parts here: how far the reduction is from the model it reduces -- the parts'
 //! spectra and the couplings within them, the decay between parts it leaves out -- is the reading's.
 //!
-//! **On a dropped beat** the drop takes out the generator's terms and the decay products, not the channels'
-//! components (a component may lie on any beat). So the dressings are written wherever they land; the products that
-//! land on a dropped beat are not, nor are the dressed components' decay products whose beat difference is one
-//! (`lay_split`, the layout's decay pairs). The norm y of both (`gone_norm`: per box at the margins, row by row for
-//! the decay; the largest over the boxes, a trajectory moves between them) is the drop's, added to its Y
-//! (`DropBound::y`), where the drop's own terms on that beat are.
+//! **On the model's own beats.** The split writes onto the slots the plan already carries and adds none: a product
+//! S_k V_k′ is written where Ω_k + Ω_k′ is a slot that is not a dropped beat (no generator term is on a dropped beat),
+//! a dressing L_m S_k where Ω_m + Ω_k is a slot (a channel's component may lie on any beat), the dressed decay on the
+//! differences the layout's decay pairs carry. What would land elsewhere is part of the reduction, as is the rest
+//! of the third order: its error is the reading's, like the rest of the split's -- the one home, no bound beside it.
+//! So the step's slots are the model's whether it splits or not.
 //!
 //! **Per node** (§6.2, `split_into_flat`): S_k,ab = V_k,ab/den + i(v·∇S⁰_k,ab)/den, den = d_a − d_b − Ω_k + q·v,
 //! v = (ħ/m)κ the node's velocity, d the node's rest diagonal, ∇S⁰ by the quotient rule (the iṠ term: S moves along
@@ -93,8 +93,6 @@ pub struct SplitRecord {
     pub least_ratio: f64,
     /// The beats folded (every beat with elements between parts).
     pub folded: usize,
-    /// The norm y of the products and dressings on dropped beats, added to the drop's Y (0 where none lands on one).
-    pub gone: f64,
 }
 
 /// The split of a model, fixed for the run (spec §6.1).
@@ -167,23 +165,14 @@ fn least_modulus(alpha: f64, beta: f64, lo: f64, hi: f64) -> f64 {
     smaller(at(lo), at(hi))
 }
 
-/// What the gone beats' norm reads of one box (module documentation): per slot between parts ε_k and s_k; per
-/// channel (fast index, axis) its components' (lab vector, per row of P the row's norm).
-struct BoxTerms {
-    eps: Vec<f64>,
-    s: Vec<f64>,
-    components: Vec<Vec<(Vec<i32>, Vec<f64>)>>,
-}
-
 /// The reach certificate and κ_split (spec §6.1; owner "拆块的范围认证、κ_split"; judgement "拆不拆（整次运行）"), on the
 /// plan after the drop and its structure (module documentation). `state_fast` per model state its fast part;
 /// `state_waves` per state of P its wave vector K_a (rad/µm, `fold::frame_wave`, the step's); `reach` the boxes on the
-/// plan's own columns; `gone` the dropped beats. Guarantee: `split` only for an all-ground model whose every box holds
-/// κ_split ≥ κ_max(s_hi) with every margin a positive number; the reason otherwise; where it splits, the slots with
-/// elements between parts (all folded) and the gone beats' norm y in the record. Work: per box the cells' bounds and
-/// the elements' margins, counted.
+/// plan's own columns. Guarantee: `split` only for an all-ground model whose every box holds κ_split ≥ κ_max(s_hi)
+/// with every margin a positive number; the reason otherwise; where it splits, the slots with elements between parts
+/// (all folded). Work: per box the cells' bounds and the elements' margins, counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64; 2]], state_waves: &[Vec3], kinematics: &Kinematics, reach: &Reach, hbar_over_mass: f64, gone: &[Vec<i32>]) -> (Split, Vec<usize>, Work) {
+pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64; 2]], state_waves: &[Vec3], kinematics: &Kinematics, reach: &Reach, hbar_over_mass: f64) -> (Split, Vec<usize>, Work) {
     let n = plan.k.len();
     let n2 = n * n;
     if plan.k.iter().any(|&s| s >= motion_atom::GROUND) {
@@ -229,17 +218,6 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
             }
         }
     }
-    let mut place = vec![usize::MAX; 64];
-    for (i, &x) in plan.k.iter().enumerate() {
-        place[x] = i;
-    }
-    let place = &place[..];
-    let lab_of = |slot: u32| -> &[i32] { &plan.beats[slot as usize].coordinates };
-    // The channel components: (fast index, axis) → slot → its elements.
-    let mut channels: BTreeMap<([i64; 2], u8), BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
-    for (e, je) in plan.jump_elements.iter().enumerate() {
-        channels.entry((je.channel, je.axis)).or_default().entry(je.slot).or_default().push(e);
-    }
     // Per element between parts its wave |q| = |K_a − K_b + K_k| (the step's frame).
     let waves: Vec<Vec<f64>> = slots
         .iter()
@@ -248,34 +226,16 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
         .collect();
     let (bounds, mut work) = CellBounds::of(plan, kinematics);
     let mut certificate = Vec::with_capacity(reach.boxes.len());
-    let mut boxes = Vec::with_capacity(reach.boxes.len());
     let mut least_ratio = f64::INFINITY;
     for bx in &reach.boxes {
         let (b, w) = bounds.on_box(bx);
         work += w;
         let (lo, hi) = (bx.s_lo, bx.s_hi);
-        // Per channel its components' row norms (the gone beats' norm reads them): row b's 2-norm from its elements'
-        // bounds.
-        let mut components: Vec<Vec<(Vec<i32>, Vec<f64>)>> = Vec::with_capacity(channels.len());
-        for comps in channels.values() {
-            let rows_of = |elements: &[usize]| -> Vec<f64> {
-                let mut rows = vec![0.0; n];
-                for &e in elements {
-                    rows[place[plan.jump_elements[e].b as usize]] += b.jump[e] * b.jump[e];
-                }
-                rows.iter().map(|x| x.sqrt()).collect()
-            };
-            components.push(comps.iter().map(|(&slot, el)| (lab_of(slot).to_vec(), rows_of(el))).collect());
-            work += Work(comps.values().map(Vec::len).sum::<usize>() as f64 * COMPLEX);
-        }
-        // The generator elements between parts: margins, κ_split, ε_k, s_k.
+        // The generator elements between parts: margins and κ_split.
         let mut ks = f64::INFINITY;
-        let (mut eps, mut ss) = (Vec::with_capacity(slots.len()), Vec::with_capacity(slots.len()));
         let mut positive = true;
         for ((&k, list), q) in slots.iter().zip(&cells).zip(&waves) {
             let omega_k = plan.beats[k].value;
-            let mut v = vec![0.0; n2];
-            let mut s = vec![0.0; n2];
             for (&(r, c), &q) in list.iter().zip(q) {
                 let (a, c) = (r as usize, c as usize);
                 let denominator = least_modulus(d0[a] - d0[c] - omega_k, slope[a] - slope[c], lo, hi);
@@ -284,11 +244,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
                 ks = smaller(ks, g / doppler);
                 let margin = g - doppler * bx.kappa_max;
                 positive &= margin > 0.0;
-                v[a * n + c] = b.h[k][a * n + c];
-                s[a * n + c] = b.h[k][a * n + c] / margin;
             }
-            eps.push(norm_bound(&v, n));
-            ss.push(norm_bound(&s, n));
             work += Work((list.len() * 12) as f64);
         }
         let ratio = ks / bx.kappa_max;
@@ -297,51 +253,9 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
             return (Split::refused(format!("强度盒 [{lo:.3}, {hi:.3}] 上认证不过：κ_split/κ_max = {ratio:.3}")), Vec::new(), work);
         }
         certificate.push(CertifiedBox { s_lo: lo, s_hi: hi, kappa_split: ks });
-        boxes.push(BoxTerms { eps, s: ss, components });
     }
-    let labs: Vec<Vec<i32>> = slots.iter().map(|&k| plan.beats[k].coordinates.clone()).collect();
-    let gone_norm = boxes.iter().map(|t| gone_norm(t, &labs, gone)).fold(0.0, larger);
-    work += Work((boxes.len() * slots.len() * slots.len()) as f64);
-    let record = SplitRecord { least_ratio, folded: slots.len(), gone: gone_norm, ..SplitRecord::default() };
+    let record = SplitRecord { least_ratio, folded: slots.len(), ..SplitRecord::default() };
     (Split { split: true, parts, part, certificate, record, ..Split::default() }, slots, work)
-}
-
-/// The norm y of what the split would put on a dropped beat and the layout does not make, on one box (module
-/// documentation): the products onto one, Σ s_k ε_k′; and per channel the decay products ℓ′_l†ℓ′_r of the dressed
-/// components whose beat difference is one, beyond the undressed ones (the drop's own) -- per row b of P,
-/// ½((n_lb + d_lb)(n_rb + d_rb) − n_lb·n_rb), n the row's norm, d its dressing's (Σ_k n_{l−k,b}·s_k): a product of two
-/// components is a sum over the rows they share, so components on rows apart give none.
-fn gone_norm(t: &BoxTerms, labs: &[Vec<i32>], gone: &[Vec<i32>]) -> f64 {
-    let sum = |x: &[i32], y: &[i32]| -> Vec<i32> { x.iter().zip(y).map(|(p, q)| p + q).collect() };
-    let mut y = 0.0;
-    for k in 0..labs.len() {
-        for k2 in 0..labs.len() {
-            if gone.contains(&sum(&labs[k], &labs[k2])) {
-                y += t.s[k] * t.eps[k2];
-            }
-        }
-    }
-    for comps in &t.components {
-        let Some(n) = comps.first().map(|c| c.1.len()) else { continue };
-        let mut grown: BTreeMap<Vec<i32>, (Vec<f64>, Vec<f64>)> = comps.iter().map(|(lab, rows)| (lab.clone(), (rows.clone(), vec![0.0; n]))).collect();
-        for (lab, rows) in comps {
-            for k in 0..labs.len() {
-                let d = &mut grown.entry(sum(lab, &labs[k])).or_insert_with(|| (vec![0.0; n], vec![0.0; n])).1;
-                for (x, r) in d.iter_mut().zip(rows) {
-                    *x += r * t.s[k];
-                }
-            }
-        }
-        for (l, (nl, dl)) in &grown {
-            for (r, (nr, dr)) in &grown {
-                let lab: Vec<i32> = r.iter().zip(l).map(|(p, q)| p - q).collect();
-                if gone.contains(&lab) {
-                    y += (0..n).map(|b| 0.5 * ((nl[b] + dl[b]) * (nr[b] + dr[b]) - nl[b] * nr[b])).sum::<f64>();
-                }
-            }
-        }
-    }
-    y
 }
 
 /// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats (`lay_split`);
@@ -359,9 +273,10 @@ pub struct SplitLayout {
     pub waves: Vec<Vec3>,
     /// ħ/m (µm²/µs): the node's velocity v = (ħ/m)κ.
     pub hbar_over_mass: f64,
-    /// Per product (k, k′) of folded beats (indices into `folded`) not on a dropped beat: the slot κ(k, k′) of Ω_k + Ω_k′.
+    /// Per product (k, k′) of folded beats (indices into `folded`) whose Ω_k + Ω_k′ is a slot of the plan and not a
+    /// dropped beat: that slot κ(k, k′).
     pub products: Vec<(u32, u32, u32)>,
-    /// Per dressing (component slot m, folded beat k into `folded`) not on a dropped beat: the slot of Ω_m + Ω_k.
+    /// Per dressing (component slot m, folded beat k into `folded`) whose Ω_m + Ω_k is a slot of the plan: that slot.
     pub dressings: Vec<(u32, u32, u32)>,
     /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
     pub product_terms: Vec<(u32, u32, u32, f64)>,
