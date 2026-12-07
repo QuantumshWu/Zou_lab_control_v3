@@ -13,7 +13,6 @@ import { DiagnosticsPopup, type DiagnosticsState } from "./diagnostics.js";
 import type { PanelBoard } from "./board.js";
 import { forgetModels } from "./node_editors/index.js";
 import { LogicEditorView, LogicRowView, NodeStarts, PublisherEditorView, projectRow, type EditorIntents, type NodeProjection } from "./logic.js";
-import { cameraAreas } from "./camera_area.js";
 import { PanelEditView, type EditInfo } from "./panel_edit.js";
 
 const ADD_WORDS = { plot: "Add panel", logic: "Add node" } as const;
@@ -316,7 +315,6 @@ export class TaskConsoleView implements View {
   // ---------------------------------------------------------------- rows
   private readonly starts: NodeStarts;
   private readonly intents: EditorIntents = {
-    cameraAreas: (camera, geometry) => cameraAreas(this.ctx.latest.panels ?? [], this.nodeRows(), camera, geometry),
     // A Start that waits for this window's edits says so at once; a Stop or a Remove cancels it.
     start: id => { if (this.starts.start(id)) this.drawStart(id); },
     stop: id => {

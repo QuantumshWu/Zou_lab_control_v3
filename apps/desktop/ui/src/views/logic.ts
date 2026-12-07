@@ -8,8 +8,6 @@ import {
 import type { Command as HostCommand, State } from "../protocol.js";
 import type { Transport } from "../transport.js";
 import type { LogicRow } from "../workbench.js";
-import { Menu } from "../fluent/menu.js";
-import type { CameraArea, CameraGeometry } from "./camera_area.js";
 import { KEPT_LOCK, NodeEditors, editorModels, editorProblem, nodeModel } from "./node_editors/index.js";
 
 /** The held note's lines: the Task gate, then each reason several rows share. */
@@ -146,7 +144,6 @@ export class LogicRowView {
 }
 
 export type EditorIntents = NodeIntents & {
-  cameraAreas?(camera: string, geometry: CameraGeometry): CameraArea[];
   rename(id: string, name: string): number;
   /** One edited value of the draft: `{values}`, `{source_signal}` or `{device_keys}`. */
   editDraft(id: string, change: Record<string, unknown>, label: string): number;
@@ -255,18 +252,6 @@ export class LogicEditorView {
   private row: LogicRow | null = null;
   private projection: NodeProjection | null = null;
   private groupTitles = new Map<string, HTMLDivElement>();
-  private roiChoices: CameraArea[] = [];
-  private copyArea = command("Use image area…", () => {
-    const copy = (area: CameraArea) => this.intents.editDraft(this.id, { values: area.values }, "analysis ROI");
-    if (this.roiChoices.length === 1) copy(this.roiChoices[0]!);
-    else new Menu(this.roiChoices.map(area => ({ label: area.label, action: () => copy(area) }))).openBelow(this.copyArea.root);
-  });
-  private clearArea = command("Full frame", () => this.intents.editDraft(this.id, {
-    values: { roi_x: null, roi_y: null, roi_width: null, roi_height: null },
-  }, "analysis ROI"));
-  // A setting row's commands stand in its control cell, on its line (a form's closing .form-actions row, put
-  // here, kept its section gap above them: the commands 4 px below the row's words).
-  private roiRow = formRow("Image area", this.copyArea.root, this.clearArea.root);
   /** The node's own editors. */
   private editors: NodeEditors;
   /** Why the node's editor model could not be had for this draft (`editor_facts_error`). */
@@ -302,7 +287,7 @@ export class LogicEditorView {
     // The page's one label column (v2 LogicEditorView._label_width), shared by
     // its form and its node editor; measured again when the page is laid out
     // anew (shown, resized) -- in that frame, before it is painted.
-    new ResizeObserver(() => { if (this.editors.length || this.row?.editor_facts?.analysis_roi) this.fitLabels(); }).observe(this.body);
+    new ResizeObserver(() => { if (this.editors.length) this.fitLabels(); }).observe(this.body);
   }
 
   /** The label column, measured in the frame this update is drawn in (the browser lays the
@@ -399,7 +384,6 @@ export class LogicEditorView {
     showHeld(this.held, [locked, ...shared.map(([reason, rows]) => `${reason}: ${rows.join(", ")}`)].filter(Boolean).join(NEWLINE));
     const alive = new Set(specs.map(item => item.key));
     for (const [key, field] of this.fields) if (!alive.has(key)) { field.root.remove(); this.fields.delete(key); }
-    if (!model.facts?.analysis_roi || model.kept) this.roiRow.remove();
     let cursor: Element | null = this.form.firstElementChild;
     const place = (node: Element): void => { if (node !== cursor) this.form.insertBefore(node, cursor); else cursor = cursor.nextElementSibling; };
     // A section title where the fields' group changes (AuthoringField.group).
@@ -417,14 +401,6 @@ export class LogicEditorView {
         place(title);
       }
       group = item.group ?? group;
-      if (item.key === "value:roi_x" && model.facts?.analysis_roi && !model.kept) {
-        this.roiChoices = this.intents.cameraAreas?.(row.device_keys.camera ?? "", model.facts.analysis_roi as CameraGeometry) ?? [];
-        this.copyArea.disabled = Boolean(locked) || this.roiChoices.length === 0;
-        this.copyArea.title = this.roiChoices.length ? "Use the selected rectangle on a sensor image from this camera"
-          : "Draw an Area on a panel showing this camera's frames (an image, or a grid of its frames), then use it here";
-        this.clearArea.disabled = Boolean(locked) || ["roi_x", "roi_y", "roi_width", "roi_height"].every(name => row.values[name] == null);
-        place(this.roiRow);
-      }
       let field = this.fields.get(item.key);
       if (field && field.kind !== fieldKind(item.spec)) {
         // A row rebuilt as another kind (a text that became a choice of its pulse's names) may be where the next row goes.
@@ -450,9 +426,7 @@ export class LogicEditorView {
     if (this.editorError.textContent !== problem) this.editorError.textContent = problem;
     assign(this.editorError, "hidden", !problem);
     if (this.editors.length) { if (this.editors.update(row, locked || (model.kept ? KEPT_LOCK : ""), model.kept)) this.shareLabels(); }
-    else if (model.facts?.analysis_roi) {
-      if (!this.body.style.getPropertyValue("--label-width")) this.shareLabels();
-    } else this.body.style.removeProperty("--label-width");
+    else this.body.style.removeProperty("--label-width");
     const free = !takeover.active;
     assign(this.plot, "hidden", !projection.previewOffered);
     setChecked(this.plot, projection.autoPreview);
