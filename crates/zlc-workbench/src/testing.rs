@@ -1950,6 +1950,27 @@ mod tests {
         assert!(workbench.run("camera_measurement#1").unwrap().request.is_none());
     }
 
+    /// A run the plugin host had to stop (its code never looked at Stop) says where it was, once, as
+    /// its end line; a run that left as asked ends on the plain line.
+    #[test]
+    fn a_stop_the_host_enforced_says_where_the_run_was() {
+        let (_root, mut workbench, _calls, mut host) = rig("audit-stop-enforced", catalog());
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        apply(&mut workbench, &mut host, "stop_node", json!({"node": "camera_measurement"})).unwrap();
+        let said = "Stop was not answered within 2 s; the host stopped the run at zlc_atom.nodes.x.analysis:212 (fit)";
+        event(&mut workbench, Event::RunFinished { run: "camera_measurement#1".into(), outcome: "stopped".into(),
+            error: Some(json!({"kind": "cancelled", "message": said})), generation: None }, &mut host);
+        assert_eq!(workbench.console_report, (format!("camera_measurement stopped: {said}"), "warning"));
+        let run = workbench.run("camera_measurement#1").unwrap();
+        assert_eq!((run.state.as_str(), run.error.as_ref().map(|error| error["message"].clone())), ("stopped", Some(json!(said))));
+
+        apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        apply(&mut workbench, &mut host, "stop_node", json!({"node": "camera_measurement"})).unwrap();
+        event(&mut workbench, Event::RunFinished { run: "camera_measurement#2".into(), outcome: "stopped".into(), error: None, generation: None }, &mut host);
+        assert_eq!(workbench.console_report, ("camera_measurement stopped".to_owned(), "task"));
+    }
+
     /// v2: a physical axis set by hand is confirmed by the operator only; anyone may cancel it.
     #[test]
     fn a_manual_axis_is_answered_by_the_operator() {

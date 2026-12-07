@@ -1874,11 +1874,17 @@ impl Workbench {
         // On saved data what completed stands as the configuration it came from: an edit reads "edited" until it runs again.
         let stands = !self.follows_sources && outcome == "completed";
         let failure = failed.then(|| {
-            let message = message.unwrap_or_else(|| "the run failed".into());
+            let message = message.clone().unwrap_or_else(|| "the run failed".into());
             match cause { Some(cause) => format!("{message} ({cause})"), None => message }
         });
         // How it ended, in its line's place (a removed node's "removed" then follows).
-        let ended = match &failure { Some(failure) => (format!("{name} failed: {failure}"), "error"), None => (format!("{name} {outcome}"), "task") };
+        // A stopped run says how it ended only when it did not end as asked: the plugin host had to
+        // stop it (zlc_plugin.host._Stopper), or its exit writer failed.
+        let ended = match (&failure, &message) {
+            (Some(failure), _) => (format!("{name} failed: {failure}"), "error"),
+            (None, Some(message)) if outcome == "stopped" => (format!("{name} stopped: {message}"), "warning"),
+            _ => (format!("{name} {outcome}"), "task"),
+        };
         self.follow_run_line(id, ended, false);
         if let Ok(node) = self.node_mut(&node_id) {
             if let Some(message) = failure {
