@@ -52,6 +52,8 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
     split.layout = SplitLayout {
         uid: Default::default(),
         folded: vec![(0, vec![(0, 1), (1, 0)])],
+        waves: vec![[0.0; 3]; 2],
+        hbar_over_mass: 0.0,
         products: vec![(0, 0, 0)],
         dressings: vec![(0, 0, 0)],
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
@@ -110,4 +112,27 @@ fn split_into_flat_carries_the_deviation_through_s() {
     let (mut none, layout, split) = flat_two_level(g, delta, gamma);
     split_into_flat(&split, &layout, &mut none);
     assert_eq!(none.deviation, [0.0; 2]);
+}
+
+/// `split_into_flat` divides in the step's frame and carries the motion (module `split` documentation): with the node
+/// at velocity v = (ħ/m)κ along x and the entry (1, 0)'s wave q, its denominator Δ + q·v; S = S⁰ + i(v·∇S⁰)/den with
+/// ∇S⁰ by the quotient rule (∇V = 0.1g, ∇d₁ = 0.2 along x); the dressed channel −√γ·S reads it.
+#[test]
+fn split_into_flat_takes_the_step_frame_and_the_motion() {
+    let (g, delta, gamma) = (0.01, 2.0, 0.3);
+    let (hm, kappa, q) = (0.01, 30.0, 4.0);
+    let (mut node, layout, mut split) = flat_two_level(g, delta, gamma);
+    split.layout.hbar_over_mass = hm;
+    split.layout.waves = vec![[-q, 0.0, 0.0], [q, 0.0, 0.0]];
+    node.kappa = [kappa, 0.0, 0.0];
+    split_into_flat(&split, &layout, &mut node);
+    let v = hm * kappa;
+    let den = delta + q * v;
+    let s0 = g / den;
+    let along = v * (0.1 * g - s0 * 0.2) / den;
+    let s = C64::new(s0, along / den);
+    let (_, l0, _) = node.component(0, 0);
+    let want = C64::real(-gamma.sqrt()) * s;
+    assert!((l0[0] - want).abs() < 1e-17, "{:?} vs {want:?}", l0[0]);
+    assert!(along / den != 0.0);
 }

@@ -40,10 +40,12 @@
 //! largest over the boxes, a trajectory moves between them) is the drop's, added to its Y (`DropBound::y`), where the
 //! drop's own terms on that beat are.
 //!
-//! **Per node** (§6.2, `split_into_flat`): S_k,ab = V_k,ab/(d_a − d_b − Ω_k) per folded beat, d the node's rest
-//! diagonal; ½(S_k V_k′ − V_k′ S_k) on Ω_k + Ω_k′ with the product rule's gradient; the elements between parts zeroed;
-//! the channels dressed L′ = L(1 − S), given per (class, part); the decay Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) made once.
-//! The node's deviation is carried through S (a table's or the
+//! **Per node** (§6.2, `split_into_flat`): S_k,ab = V_k,ab/den + i(v·∇S⁰_k,ab)/den, den = d_a − d_b − Ω_k + q·v,
+//! v = (ħ/m)κ the node's velocity, d the node's rest diagonal, ∇S⁰ by the quotient rule (the iṠ term: S moves along
+//! the path as the envelope does, at first order in v·∇/den); ½(S_k V_k′ − V_k′ S_k) on Ω_k + Ω_k′ with the product
+//! rule's gradient; the elements between parts zeroed; the channels dressed L′ = L(1 − S), given per (class, part);
+//! the decay Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) made once. ∇S is ∇S⁰ (the iṠ term's own gradient is a second
+//! derivative of the envelope over den, the next order). The node's deviation is carried through S (a table's or the
 //! point fold's error on V and d reaches S over the denominator): x′ = x + the largest error the products and
 //! dressings carry, over the node's largest generator value and jump element.
 
@@ -352,6 +354,11 @@ pub struct SplitLayout {
     /// Per folded beat k: its slot and P_k, the between-parts cells (row, column) on it, in S's order (S_k's entries lie
     /// one after another, the folded beats in turn).
     pub folded: Vec<(u32, Vec<(u16, u16)>)>,
+    /// Per S entry, in S's order, its wave q = K_a − K_b + K_k (rad/µm): the denominator turns by q·v in the step's
+    /// frame (module documentation).
+    pub waves: Vec<Vec3>,
+    /// ħ/m (µm²/µs): the node's velocity v = (ħ/m)κ.
+    pub hbar_over_mass: f64,
     /// Per product (k, k′) of folded beats (indices into `folded`) not on a dropped beat: the slot κ(k, k′) of Ω_k + Ω_k′.
     pub products: Vec<(u32, u32, u32)>,
     /// Per dressing (component slot m, folded beat k into `folded`) not on a dropped beat: the slot of Ω_m + Ω_k.

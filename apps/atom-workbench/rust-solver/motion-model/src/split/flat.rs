@@ -8,19 +8,20 @@
 use super::{between_cells, Dressing, Split, SplitLayout};
 use crate::fold::{FoldPlan, JumpElement};
 use crate::node::flat::{Node, NodeLayout};
-use motion_core::{larger, Work, C64, COMPLEX, DIVISION, MOVED};
+use motion_core::{larger, Vec3, Work, C64, COMPLEX, DIVISION, MOVED};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// B13's layout (spec §6.2): the split's targets by integer beats, the plan made ready for them. `folded` the slots
 /// with elements between parts (`certify`, every one folded); `gone` the dropped beats: a product or a dressing that
 /// lands on one is not written, as nothing is on a dropped beat (`FoldPlan::register_decay_slots`, the layout's decay
-/// pairs; its norm is the drop's, `gone_norm`). Changes the plan: the product and dressing slots registered where
+/// pairs; its norm is the drop's, `gone_norm`); `state_waves` per state of P its wave K_a, with the beats' waves the
+/// entries' q (`SplitLayout::waves`). Changes the plan: the product and dressing slots registered where
 /// new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by (channel,
 /// axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
 /// Precondition: `split.split`; `plan` settled (`compact_slots`), the plan `certify` read. Guarantee: the value cells
 /// the products write (for the layout's clears), the rest in `split.layout`. Work: none counted (once per model).
-pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone: &[Vec<i32>]) -> Vec<u32> {
+pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone: &[Vec<i32>], state_waves: &[Vec3], hbar_over_mass: f64) -> Vec<u32> {
     let n = plan.k.len();
     let n2 = n * n;
     let part = split.part.clone();
@@ -31,14 +32,16 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     // The between-parts generator cells per slot (`between_cells`, the list `certify` read).
     let by_slot = between_cells(plan, &part);
     let between: Vec<u32> = by_slot.iter().flat_map(|(&slot, cells)| cells.iter().map(move |&(r, c)| (slot * n2 + r as usize * n + c as usize) as u32)).collect();
-    let mut lay = SplitLayout { between, ..SplitLayout::default() };
-    // P_k for the folded slots; S's entries in that order.
+    let mut lay = SplitLayout { between, hbar_over_mass, ..SplitLayout::default() };
+    // P_k for the folded slots; S's entries in that order, each with its wave q.
     let mut s_index: BTreeMap<(usize, u16, u16), u32> = BTreeMap::new();
     for &k in folded {
         let cells = &by_slot[&k];
         for &(r, c) in cells {
             let next = s_index.len() as u32;
             s_index.insert((lay.folded.len(), r, c), next);
+            let (ka, kb, kk) = (state_waves[r as usize], state_waves[c as usize], plan.beats[k].wave);
+            lay.waves.push(std::array::from_fn(|i| ka[i] - kb[i] + kk[i]));
         }
         lay.folded.push((k as u32, cells.clone()));
     }
@@ -202,7 +205,8 @@ fn carry_deviation(lay: &SplitLayout, s: &[C64], den: &[f64], elements: &[C64], 
 
 /// The split applied to a node in place (spec §6.2; owner "拆块的二阶项与缀饰"), only filling numbers on the targets
 /// `lay_split` laid. Precondition: `split.split`; `node` of this model's split layout, written up to −θ, its deviation
-/// set, and without its decay. Guarantee: S_k = V_k/(d_a − d_b − Ω_k) and ∇S_k by §6.2 on every folded beat;
+/// set, and without its decay. Guarantee: S_k = V_k/den + i(v·∇S⁰_k)/den, den = d_a − d_b − Ω_k + q·v (v the node's
+/// velocity (ħ/m)κ, q the entry's wave, `SplitLayout::waves`), and ∇S_k = ∇S⁰_k by §6.2 on every folded beat;
 /// ½(S_k V_k′ − V_k′ S_k) on κ(k, k′) with the product rule's gradient; every between-parts element zero (all slots, all
 /// gradients); the channels dressed L′ = L(1 − S), ∇L′ = ∇L(1 − S) − L∇S, given per (class, part) by the layout; the
 /// node's deviation carried through S (`carry_deviation`); the decay Γ′ = Σ (L′_c P_b)†(L′_c P_b) made once
@@ -228,22 +232,31 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         let mut kept = kept.borrow_mut();
         let (den, products, dressings) = &mut *kept;
         den.clear();
+        let v: Vec3 = node.kappa.map(|x| lay.hbar_over_mass * x);
+        let mut entry = 0usize;
         for (k, cells) in &lay.folded {
             let omega = layout.beats[*k as usize].value;
             let base = *k as usize * n2;
             for &(a, b) in cells {
                 let (a, b) = (a as usize, b as usize);
                 let cell = base + a * n + b;
-                let inv = 1.0 / (d[a] - d[b] - omega);
-                let sab = node.elements[cell].scale(inv);
-                s.push(sab);
-                ds.push(std::array::from_fn(|i| (node.elements[(1 + i) * sn2 + cell] - sab.scale(dd[i][a] - dd[i][b])).scale(inv)));
+                let q = lay.waves[entry];
+                entry += 1;
+                // The denominator in the step's frame: d_a − d_b − Ω_k + q·v.
+                let denominator = d[a] - d[b] - omega + q[0] * v[0] + q[1] * v[1] + q[2] * v[2];
+                let inv = 1.0 / denominator;
+                let s0 = node.elements[cell].scale(inv);
+                let grad: [C64; 3] = std::array::from_fn(|i| (node.elements[(1 + i) * sn2 + cell] - s0.scale(dd[i][a] - dd[i][b])).scale(inv));
+                // The iṠ term: S⁰ moves along the path at v·∇S⁰, i(v·∇S⁰)/den.
+                let along = grad[0].scale(v[0]) + grad[1].scale(v[1]) + grad[2].scale(v[2]);
+                s.push(s0 + C64::new(-along.im, along.re).scale(inv));
+                ds.push(grad);
                 if carry {
-                    den.push((d[a] - d[b] - omega).abs());
+                    den.push(denominator.abs());
                 }
             }
         }
-        count += s.len() * 7;
+        count += s.len() * 16;
         if carry {
             let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
             let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
@@ -272,7 +285,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node) -> W
         dress(&lay.dressing, spread, copies, (&mut node.jump, &mut node.jump_grad));
         count += lay.dressing.len() * 7;
     })));
-    let w = Work(COMPLEX * count as f64 + DIVISION * lay.folded.iter().map(|f| f.1.len()).sum::<usize>() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
+    let w = Work(COMPLEX * count as f64 + DIVISION * lay.waves.len() as f64 + MOVED * (4 * lay.between.len() + 2 * node.jump.len()) as f64);
     node.work += w;
     w + node.finish_decay()
 }

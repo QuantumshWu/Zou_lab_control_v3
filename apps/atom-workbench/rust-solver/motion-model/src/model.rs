@@ -216,7 +216,7 @@ fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &
         return Ok((split, work));
     }
     let mut plan = (*path.plan).clone();
-    let cells = lay_split(&mut split, &mut plan, &folded, &gone);
+    let cells = lay_split(&mut split, &mut plan, &folded, &gone, state_waves, scene.hbar_over_mass());
     path.layout = Arc::new(layout_of_plan(&plan, path.absorbed, &gone, Some(LayoutSplit { parts: &split.part, cells: &cells })));
     // The products' and dressings' slots enter Ĝ(t): beats the step reads by node slot (spec §1).
     path.structure.set_beats(&path.layout.beats);
