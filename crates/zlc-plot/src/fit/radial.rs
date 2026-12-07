@@ -1145,6 +1145,11 @@ fn solve_stage(
         .zip(group_warm.par_iter())
         .map(|(entry, warm_seed)| {
             let (cell, item) = (&entry.0, &entry.1);
+            // Each cell is checked before it starts, as a compiled bucket's are: a group of many
+            // patches (a run's batch shares one pixel grid) does not keep a Stop waiting.
+            if let Err(error) = check.check() {
+                return (*cell, Err(error));
+            }
             let data = item.data;
             let (height, width) = (data.height(), data.width());
             let points = height * width;

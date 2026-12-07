@@ -162,6 +162,77 @@ fn a_derive_fit_runs_through_the_application_arm() {
     stage.host.shutdown();
 }
 
+/// A `spot_fitter` run (zlc-plugin-host's test plugins) through the application until it ends:
+/// (outcome, what its node answered, error, seconds from its Stop to its end). The Stop is
+/// sent `stop_after` after its first `run.fit` request, when given.
+fn spot_run(stage: &Stage, node: &str, values: Value, stop_after: Option<Duration>) -> (String, Value, Option<Value>, Option<f64>) {
+    let run = stage.start(node, "spot_fitter", request(values, None, &[]));
+    let hosted = stage.hosted(&run);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (mut asked, mut stopped, mut answered): (Option<Instant>, Option<Instant>, Value) = (None, None, Value::Null);
+    loop {
+        if let (Some(after), Some(when), None) = (stop_after, asked, stopped) {
+            if when.elapsed() > after {
+                stage.host.stop_run(node, &hosted).unwrap();
+                stopped = Some(Instant::now());
+            }
+        }
+        assert!(Instant::now() < deadline, "the {node} run did not end");
+        let Ok(event) = stage.events.recv_timeout(Duration::from_millis(5)) else { continue };
+        match &event {
+            HostEvent::Request { op, .. } if op == "run.fit" => { asked.get_or_insert_with(Instant::now); }
+            HostEvent::RunFinished { run, result, .. } if *run == hosted => answered = result.clone(),
+            _ => {}
+        }
+        for event in stage.builtin.host_event(event) {
+            match event {
+                Event::RunFinished { run: ended, outcome, error, .. } if ended == run =>
+                    return (outcome, answered, error, stopped.map(|when| when.elapsed().as_secs_f64())),
+                Event::Failed { instance, error } => panic!("{instance} failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `run.fit` with `images` inside a run (`zlc_plugin.fit.fit_gaussian_spots` through
+/// `RunContext.fit_images`) answers what the offline helper answers on the same patches, one of
+/// them cut by a frame's edge; a Stop during a large batch ends the run stopped, promptly.
+#[test]
+fn image_fits_in_a_run_answer_as_the_offline_helper_and_stop() {
+    let Some(stage) = stage() else { return };
+    let (outcome, answered, error, _) = spot_run(&stage, "spots", json!({"cells": 4, "answer": true}), None);
+    assert_eq!(outcome, "completed", "{error:?}");
+    let numbers = |value: &Value| -> Vec<f64> {
+        let mut flat = Vec::new();
+        let mut walk = vec![value];
+        while let Some(item) = walk.pop() {
+            match item { Value::Array(items) => walk.extend(items.iter().rev()), Value::Null => flat.push(f64::NAN), number => flat.push(number.as_f64().unwrap()) }
+        }
+        flat
+    };
+    let wire = |values: Vec<f64>, shape: &[usize]| zlc_archive::array_wire::encode(&zlc_core::AnyBuffer::from(zlc_core::OwnedBuffer::from_vec(values)), shape).unwrap();
+    let patches = numbers(&answered["patches"]);
+    assert_eq!(patches.len(), 4 * 81);
+    assert_eq!(patches.iter().filter(|value| value.is_nan()).count(), 27, "the third patch is cut after six columns");
+    let offline = crate::run_fit::offline_answer(&json!({"model": "anisotropic_gaussian_center", "images": wire(patches, &[4, 9, 9]),
+                                                         "origin": wire(numbers(&answered["origin"]), &[4, 2])})).unwrap();
+    let (centers, sigmas) = (numbers(&answered["centers"]), numbers(&answered["sigmas"]));
+    for cell in 0..4 {
+        assert_eq!((answered["fitted"][cell].as_bool(), offline["success"][cell].as_bool()), (Some(true), Some(true)), "patch {cell}: {:?}", offline["messages"]);
+        let row = numbers(&offline["values"][cell]);
+        assert_eq!(centers[2 * cell..2 * cell + 2], row[4..6], "patch {cell}: centre");
+        assert_eq!(sigmas[2 * cell..2 * cell + 2], [row[2] / 2f64.sqrt(), row[3] / 2f64.sqrt()], "patch {cell}: sigma");
+    }
+
+    let (outcome, _, error, seconds) = spot_run(&stage, "many", json!({"cells": 20000, "answer": false}), Some(Duration::from_millis(50)));
+    assert_eq!(outcome, "stopped", "{error:?}");
+    let seconds = seconds.expect("the run ended after its Stop");
+    println!("a batch of 20000 patches stopped in {seconds:.3} s");
+    assert!(seconds < 1.0, "{seconds}");
+    stage.host.shutdown();
+}
+
 fn column(runtime: &Runtime, node: &str, name: &str) -> Value {
     let (unit, values, sigmas, valid) = parameter(runtime, &format!("@logic/{node}/{name}"));
     let number = |values: Vec<f64>| values.into_iter().map(|value| if value.is_finite() { json!(value) } else { Value::Null }).collect::<Vec<_>>();
