@@ -436,7 +436,7 @@ fn a_reading_made_finer_is_the_reading_made_fine_at_once() {
     paths[3] = path(3, 5, Some(5.5));
     paths[6] = path(6, 7, None);
     let start = |paths: &[Path]| {
-        let (mut r, _) = Reading::start(&setup, 9.0, &g_model, &[([0.0, 0.0, 0.05], [0.0, 0.0, 1.0])], &times);
+        let (mut r, _) = Reading::start(&setup, build_f_timed(&setup, 9.0), &g_model, &[([0.0, 0.0, 0.05], [0.0, 0.0, 1.0])], &times);
         r.on(&g_model, 1.0, paths, &mut || {});
         r
     };

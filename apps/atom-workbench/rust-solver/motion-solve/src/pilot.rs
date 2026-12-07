@@ -389,8 +389,9 @@ pub(crate) fn unseen_count() -> f64 {
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
 /// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's; the
 /// stood level's outputs and looks as made (`Looked`, the product's first ledger).
-/// Work: the pairs' trajectories and the model error's reading, counted.
-pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
+/// `f`: F as built beside the purchase (`model_error::build_f_timed`). Work: the pairs' trajectories and the model
+/// error's reading, counted.
+pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, f: (Result<Model, String>, f64), outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
@@ -402,8 +403,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let (first, w) = runner.trajectories(&numbers_of_groups(0, 1));
         work += w;
         let starts: Vec<_> = first.iter().map(|t| (t.start.r, t.start.kappa)).collect();
-        let duration = *setup.request.times_us.last().expect("a request's outputs");
-        let (reading, w) = Reading::start(setup, duration, model, &starts, &schedule.times);
+        let (reading, w) = Reading::start(setup, f, model, &starts, &schedule.times);
         work += w;
         outbox.beat();
         trace::line("model error", || {

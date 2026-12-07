@@ -125,38 +125,45 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started)));
 
-    // The wide tables (13 §2.3): bought before any node is walked, on the reach's bound -- the escape momentum, s from
-    // 0 -- so the scout's nodes are read off tables, and later every node the scout's tables do not cover. Where they
-    // cannot be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes).
-    let t1 = Instant::now();
-    let wide = g.buy(&Walked::bound(g.reach().kappa_escape)).unwrap_or_else(|why| {
-        record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
-        motion_core::Work(0.0)
-    });
-    let bought = t1.elapsed();
+    // F, the model error's 32-state model, is a function of the setup alone: built on its own thread beside the wide
+    // purchase, the scout and the purchase (each of which runs on the pool), and handed to the pilot.
+    let (model, scouted, f) = std::thread::scope(|scope| -> Result<_, String> {
+        let f = scope.spawn(|| model_error::build_f_timed(&setup, duration));
+        // The wide tables (13 §2.3): bought before any node is walked, on the reach's bound -- the escape momentum, s from
+        // 0 -- so the scout's nodes are read off tables, and later every node the scout's tables do not cover. Where they
+        // cannot be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes).
+        let t1 = Instant::now();
+        let wide = g.buy(&Walked::bound(g.reach().kappa_escape)).unwrap_or_else(|why| {
+            record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
+            motion_core::Work(0.0)
+        });
+        let bought = t1.elapsed();
 
-    let t0 = Instant::now();
-    let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
-    refuse_if_all_failed(&scouted.runs, &schedule)?;
-    record.stage_times_ms.push(("侦察".into(), ms(t0)));
-    record.stage_work.push(("侦察".into(), w.0));
+        let t0 = Instant::now();
+        let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
+        refuse_if_all_failed(&scouted.runs, &schedule)?;
+        record.stage_times_ms.push(("侦察".into(), ms(t0)));
+        record.stage_work.push(("侦察".into(), w.0));
 
-    // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
-    // §2.4), the wide ones behind them for the nodes below their least s; where they cannot be bought -- a fold
-    // failing at one of the purchase's points included -- the model keeps the wide tables (or the point fold, the same
-    // expression at each step's point, FINAL §2.3), and the run says so (a journal event: the result's notes). The
-    // stage's time and work are both purchases'.
-    let t1 = Instant::now();
-    let mut model = g;
-    let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
-        record.events.push(format!("节点表买不成（{why}）：表外的节点在点上直接折叠（同一个式子，不查表）"));
-        motion_core::Work(0.0)
-    });
-    record.stage_times_ms.push(("买表".into(), (t1.elapsed() + bought).as_secs_f64() * 1e3));
-    record.stage_work.push(("买表".into(), w.0 + wide.0));
+        // The tables are bought on the scout's walked nodes (`Scouted::walked`, reduced in trajectory order; 13 §2.3,
+        // §2.4), the wide ones behind them for the nodes below their least s; where they cannot be bought -- a fold
+        // failing at one of the purchase's points included -- the model keeps the wide tables (or the point fold, the same
+        // expression at each step's point, FINAL §2.3), and the run says so (a journal event: the result's notes). The
+        // stage's time and work are both purchases'.
+        let t1 = Instant::now();
+        let mut model = g;
+        let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
+            record.events.push(format!("节点表买不成（{why}）：表外的节点在点上直接折叠（同一个式子，不查表）"));
+            motion_core::Work(0.0)
+        });
+        record.stage_times_ms.push(("买表".into(), (t1.elapsed() + bought).as_secs_f64() * 1e3));
+        record.stage_work.push(("买表".into(), w.0 + wide.0));
+        let f = f.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Ok((model, scouted, f))
+    })?;
 
     let t2 = Instant::now();
-    let (mut settled, errors, looked, w) = pilot::pilot(&runner, &model, &ladder, &scouted, &mut outbox)?;
+    let (mut settled, errors, looked, w) = pilot::pilot(&runner, &model, &ladder, &scouted, f, &mut outbox)?;
     record.stage_times_ms.push(("先导".into(), ms(t2)));
     record.stage_work.push(("先导".into(), w.0));
 

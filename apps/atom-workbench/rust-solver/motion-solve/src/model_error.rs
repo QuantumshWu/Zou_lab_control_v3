@@ -123,6 +123,14 @@ struct Point {
     series: Series,
 }
 
+/// F, the 32-state model (module documentation), and the seconds it took: a function of the setup alone, so the
+/// solve builds it beside the purchase and the scout (`crate::pipeline`) and hands it to `Reading::start`.
+pub(crate) fn build_f_timed(setup: &Setup, duration: f64) -> (Result<Model, String>, f64) {
+    let clock = std::time::Instant::now();
+    let f = build_f(setup, duration);
+    (f, clock.elapsed().as_secs_f64())
+}
+
 /// F, the 32-state model (every state retained), built for the request as G is (`build_g`). Work: the build's, not
 /// returned.
 fn build_f(setup: &Setup, duration: f64) -> Result<Model, String> {
@@ -600,15 +608,14 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// F built; the points at the first group's `starts` made (t = 0) and the early signal on them (module
-    /// documentation). `times` the outputs, t = 0 among them. Work: the points'.
-    pub fn start(setup: &Setup, duration: f64, g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64]) -> (Reading, Work) {
-        let clock = std::time::Instant::now();
-        let (f_model, mut flags) = match build_f(setup, duration) {
+    /// On F as built (`build_f_timed`: the model or why it could not be built, and the seconds it took), the points at
+    /// the first group's `starts` made (t = 0) and the early signal on them (module documentation). `times` the
+    /// outputs, t = 0 among them. Work: the points'.
+    pub fn start(setup: &Setup, (built, build_s): (Result<Model, String>, f64), g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64]) -> (Reading, Work) {
+        let (f_model, mut flags) = match built {
             Ok(f) => (Some(f), Vec::new()),
             Err(e) => (None, vec![format!("{MODEL_READ_FAILED}：32 态模型建不起来（{e}）")]),
         };
-        let build_s = clock.elapsed().as_secs_f64();
         let mut work = Work::default();
         let mut frozen = Vec::new();
         if let Some(f) = &f_model {
