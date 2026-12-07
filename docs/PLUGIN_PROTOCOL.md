@@ -345,6 +345,25 @@ by the first. The exception lands between bytecodes: a C call under way (a numpy
 finishes first. The run's error then says `Stop was not answered within 2 s; the host
 stopped the run at <node module:line (function)>`, the innermost line of the node's
 package; the console ends the run with `<node> stopped: <that>` (a warning), once.
+
+### 4.1 Conformance
+
+`crates/zlc-plugin-host/tests/python_conformance.py` checks every registered node and
+device type against these rules; a type that breaks one is listed there with the reason,
+printed on every run, and an entry that starts to pass fails until it is removed.
+
+- (a) A camera's (`arm`, `read_frame_records`, `finish_record_capture`, `capture_state`)
+  or a waveform source's (`arm`, `read_records`, ...) capture primitives are called only
+  by the shared acquisitions: `zlc_atom.nodes.camera` and `_framework` for cameras,
+  `zlc_atom.nodes.waveform_measurement` for waveform sources. A node that needs what they
+  lack adds it there.
+- (b) A node that claims a camera for its run previews its frames live through a
+  `NodePreviewSpec` on the camera framework's `camera.frames` output.
+- (c) Every task node, run against simulated devices, answers a Stop in its acquisition
+  and in its analysis within the grace above, by itself.
+- (d) A device type names known capabilities and its adapter offers each contract's
+  methods (d1), keeps each contract call's `timeout` (d2) and gives every numeric knob a
+  unit (`count` for a count) (d3; simulated types, opened by the test).
 A device type may name adapter calls its adapter answers concurrently
 (`DeviceType(concurrent=(...))`, descriptor `concurrent`): an `spi` request for a
 named method, a `command` of a named command, or `make_safe` when it is named, runs

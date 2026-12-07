@@ -1,0 +1,439 @@
+"""Every registered node and device type against the framework's rules (docs/PLUGIN_PROTOCOL.md §4.1).
+
+One test per rule, each over every registered type. A type that breaks a rule today is listed in
+``KNOWN`` with the reason; the list is printed on every run, and an entry that no longer fails fails
+the test until it is removed -- a rule is never quietly waived. The leaf modules import the native
+helper, so ``ZLC_NATIVE_EXECUTABLE`` (or a built ``zlc-desktop.exe``) must be reachable.
+
+    (a) acquisition  -- a camera's or a waveform source's capture primitives are called only by the
+                        framework that owns that acquisition (``ACQUISITION``).
+    (b) live preview -- a node that reads camera frames over a run previews them live through the
+                        camera framework's own ``camera.frames`` output.
+    (c) stop         -- every task node, run against simulated devices, answers a Stop during its
+                        acquisition and during its analysis within the host's grace, so the host
+                        never has to stop it.
+    (d) devices      -- every device type names known capabilities, offers each contract's methods,
+                        keeps each contract call's ``timeout`` and gives each numeric knob a unit.
+"""
+from __future__ import annotations
+
+import ast
+import importlib
+import inspect
+import pathlib
+import pkgutil
+import sys
+import threading
+import time
+import unittest
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+TESTS = pathlib.Path(__file__).resolve().parent
+ROOT = TESTS.parents[2]
+sys.path.insert(0, str(ROOT / "science" / "src"))
+sys.path.insert(0, str(TESTS))
+from zlc_plugin import capabilities, host  # noqa: E402
+from zlc_plugin.declare import DeviceType, NodeKind, NodeType  # noqa: E402
+from zlc_plugin.describe import leaf_modules, types_of  # noqa: E402
+
+import zlc_atom  # noqa: E402
+
+PACKAGE = "zlc_atom"
+SOURCE = pathlib.Path(zlc_atom.__file__).resolve().parent
+
+#: The shared acquisitions: capability token -> (the packages that own its capture, the contract's
+#: capture primitives, the contract of the live output a node reading it previews, or None).
+ACQUISITION = {
+    "camera.adapter": (("zlc_atom.nodes.camera", "zlc_atom.nodes._framework"),
+                       ("arm", "read_frame_records", "finish_record_capture", "capture_state"), "camera.frames"),
+    "waveform.source": (("zlc_atom.nodes.waveform_measurement",),
+                        ("arm", "read_records", "finish_record_capture", "capture_state"), None),
+}
+
+#: (rule, subject) -> why it fails today. Printed on every run; an entry that passes fails the test.
+KNOWN = {
+    ("b", "calibration"): "previews its frames as its own output 'capture_preview' (contract calibration.capture-preview), "
+                          "not through the camera framework's camera.frames",
+    ("b", "slm_rearrangement"): "previews its frames as its own outputs 'before_frame'/'after_frame' (contracts "
+                                "slm-rearrangement.before-frame/after-frame), not through camera.frames",
+    ("c", "calibration"): "no simulated run of this task exists (it needs the pulse board's catalogue commands, "
+                          "a triggered camera and an SLM)",
+    ("c", "slm_feedback"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
+    ("c", "slm_rearrangement"): "no simulated run of this task exists (pulse board, triggered camera, SLM)",
+    ("d3", "motion.virtual_smc100"): "Smc100Axis's velocity knob says its unit only in its label "
+                                     "('Velocity (mm/s)'), unit None; motion.newport_smc100 opens the same class",
+}
+
+
+def registered():
+    """Every registered type, with the leaf module that declares it."""
+
+    found = []
+    for module in leaf_modules(PACKAGE):
+        found.extend((item, module) for item in types_of(module))
+    return found
+
+
+TYPES = registered()
+NODES = [(item, module) for item, module in TYPES if isinstance(item, NodeType)]
+DEVICES = [(item, module) for item, module in TYPES if isinstance(item, DeviceType)]
+
+
+class Conformance(unittest.TestCase):
+    def assert_rule(self, rule, failures):
+        """``failures`` ({subject: why}) are exactly this rule's KNOWN entries."""
+
+        known = {subject: why for (letter, subject), why in KNOWN.items() if letter == rule}
+        for subject, why in sorted(known.items()):
+            print(f"  rule ({rule}) known failure, {subject}: {why}", file=sys.stderr)
+        new = {subject: why for subject, why in failures.items() if subject not in known}
+        fixed = sorted(set(known) - set(failures))
+        self.assertFalse(new, f"rule ({rule}) fails for: " + "; ".join(f"{s}: {w}" for s, w in sorted(new.items())))
+        self.assertFalse(fixed, f"rule ({rule}) now holds for {fixed}: remove them from KNOWN")
+
+
+def _module_name(path):
+    relative = path.relative_to(SOURCE.parent).with_suffix("")
+    parts = relative.parts[:-1] if relative.name == "__init__" else relative.parts
+    return ".".join(parts)
+
+
+def _within(module, packages):
+    return any(module == package or module.startswith(package + ".") for package in packages)
+
+
+def _arm_parameters(token):
+    """The keyword names a capture ``arm`` of this contract takes."""
+
+    return set(inspect.signature(capabilities.contract(token).arm).parameters) - {"self"}
+
+
+class Acquisition(Conformance):
+    """(a) A capture primitive is called by the framework that owns the acquisition, never by a node.
+
+    A call ``x.<primitive>(...)`` outside the owners is a breach; ``super().<name>`` is a framework
+    subclass calling its base, and an ``arm`` with a keyword no acquisition ``arm`` takes is another
+    object's (a native scan's). Device packages implement the primitives and are not callers."""
+
+    def test_capture_primitives_are_called_only_by_their_framework(self):
+        failures = {}
+        for path in sorted(SOURCE.rglob("*.py")):
+            module = _module_name(path)
+            if _within(module, (f"{PACKAGE}.devices",)):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                    continue
+                receiver, name = node.func.value, node.func.attr
+                if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and receiver.func.id == "super":
+                    continue
+                keywords = {keyword.arg for keyword in node.keywords if keyword.arg}
+                # Which device the receiver is cannot be told from the source (the camera framework's
+                # own read_records shares the waveform primitive's name): a primitive's call is the
+                # business of the acquisition frameworks, and of no node.
+                tokens = [token for token, (_, primitives, _) in ACQUISITION.items() if name in primitives
+                          and (name != "arm" or keywords <= _arm_parameters(token))]
+                owners = tuple(owner for owned, _, _ in ACQUISITION.values() for owner in owned)
+                if tokens and not _within(module, owners):
+                    failures[f"{module}:{node.lineno}"] = (f"calls {ast.unparse(node.func)}(), a capture primitive of "
+                                                           f"{' / '.join(tokens)}; only {', '.join(owners)} may")
+        self.assert_rule("a", failures)
+
+
+def _defaults(schema):
+    return {field.name: field.default for field in getattr(schema, "fields", ())}
+
+
+def _enabling(node, requirement):
+    """The node's default values, with the requirement's ``enabled_when`` switched on."""
+
+    values = _defaults(node.authoring_schema)
+    if requirement.enabled_when is not None:
+        name, allowed = requirement.enabled_when
+        values[name] = allowed[0]
+    return values
+
+
+class LivePreview(Conformance):
+    """(b) A node that claims a camera for its run previews its frames through ``camera.frames``.
+
+    The preview is a ``NodePreviewSpec`` (static, or from ``declare_previews`` in a configuration that
+    claims the camera) on a declared output whose contract is the camera framework's."""
+
+    def test_camera_reading_nodes_preview_the_frames_live(self):
+        token = "camera.adapter"
+        contract = ACQUISITION[token][2]
+        failures = {}
+        for node, _ in NODES:
+            for requirement in node.device_requirements:
+                if requirement.capability_token != token or requirement.reads_only:
+                    continue
+                values = _enabling(node, requirement)
+                previews = node.node_previews or ()
+                if node.declare_previews is not None:
+                    previews = tuple(previews) + tuple(node.declare_previews(values, {}, node.api_name))
+                outputs = (node.outputs if node.declare_outputs is None
+                           else tuple(node.declare_outputs(values, {})))
+                declared = {output.name: output for output in outputs}
+                live = [spec for spec in previews
+                        if spec.output.contract_id == contract and spec.output.name in declared]
+                if not live:
+                    shown = ", ".join(f"{spec.output.name} ({spec.output.contract_id})" for spec in previews) or "none"
+                    failures[node.api_name] = f"claims a camera but previews no {contract} output (previews: {shown})"
+        self.assert_rule("b", failures)
+
+
+def _waveguide(stage):
+    """The waveguide task over its simulated card and free-running camera; Stop pressed in ``stage``.
+
+    Returns (seconds from Stop until execute left, whether it left by raising)."""
+
+    import python_waveguide_frequency_task as scene
+    from zlc_atom.devices.camera import contract
+
+    directory = TemporaryDirectory()
+    card = scene.Card()
+    camera = scene.camera(card)
+    context = scene.Context(pathlib.Path(directory.name), card)
+    pressed = []
+
+    def press():
+        if not pressed:
+            pressed.append(time.monotonic())
+            context.stop = True
+
+    if stage == "acquisition":
+        changed = card.set_scan_frequency
+
+        def set_scan_frequency(session, frequency):
+            changed(session, frequency)
+            if len(card.frequencies) == 5:
+                press()
+        card.set_scan_frequency = set_scan_frequency
+    else:
+        def report_progress(message, **position):
+            if message.startswith("Locating spots"):
+                press()
+        context.report_progress = report_progress
+    settings = scene.ScanSettings(100, 190, 40, 1, 3, 240, 0., 6, 5., 2, stop_mode="frequency",
+                                  frequency_tolerance_hz=1)
+    task = scene.WaveguideFrequencyCalibration(card, "card1", camera, "cam1", settings)
+    raised = None
+    try:
+        with mock.patch.object(contract, "CAPTURE_REST_SECONDS", 0.0):
+            task.execute(context)
+    except Exception as error:
+        raised = error
+    finally:
+        left = time.monotonic()
+        camera.close()
+        directory.cleanup()
+    if not pressed:
+        raise AssertionError(f"the waveguide run never reached its {stage}") from raised
+    return left - pressed[0], raised is not None
+
+
+#: Task node -> stage -> its simulated run with Stop pressed in that stage.
+SCENARIOS = {
+    "waveguide_frequency_calibration": {"acquisition": lambda: _waveguide("acquisition"),
+                                        "analysis": lambda: _waveguide("analysis")},
+}
+STAGES = ("acquisition", "analysis")
+
+
+class Stop(Conformance):
+    """(c) Every task node answers Stop by itself, within the host's grace, in each stage.
+
+    The node's own cancel check must end it: the bound is ``host.STOP_GRACE_SECONDS``, after which
+    the host would stop the run for it. Leaving by an error after the Stop is a stopped run (the
+    core's outcome); returning normally after the Stop is a run that ignored it."""
+
+    def test_every_task_node_stops_promptly_in_acquisition_and_analysis(self):
+        bound = host.STOP_GRACE_SECONDS
+        failures = {}
+        for node, _ in NODES:
+            if node.kind is not NodeKind.TASK:
+                continue
+            scenarios = SCENARIOS.get(node.api_name)
+            if scenarios is None:
+                failures[node.api_name] = "no simulated run"
+                continue
+            missing = [stage for stage in STAGES if stage not in scenarios]
+            if missing:
+                failures[node.api_name] = f"no simulated run of its {', '.join(missing)}"
+            for stage, scenario in scenarios.items():
+                seconds, raised = scenario()
+                print(f"  rule (c) {node.api_name}, Stop in its {stage}: left {seconds:.2f} s later "
+                      f"by {'raising' if raised else 'returning'}", file=sys.stderr)
+                if not raised:
+                    failures[node.api_name] = f"finished normally after a Stop in its {stage}"
+                elif seconds > bound:
+                    failures[node.api_name] = f"took {seconds:.2f} s to answer a Stop in its {stage} (bound {bound:g} s)"
+        self.assert_rule("c", failures)
+
+
+def _package_classes(packages):
+    """The concrete classes defined in these packages, and the modules that would not import."""
+
+    names = []
+    for package in packages:
+        root = importlib.import_module(package)
+        names.append(package)
+        if hasattr(root, "__path__"):
+            names.extend(info.name for info in pkgutil.walk_packages(root.__path__, package + "."))
+    classes, unread = {}, []
+    for name in names:
+        try:
+            loaded = importlib.import_module(name)
+        except Exception as error:  # a vendor runtime this computer lacks
+            unread.append(f"{name} ({type(error).__name__})")
+            continue
+        for _, kind in inspect.getmembers(loaded, inspect.isclass):
+            if _within(kind.__module__, packages) and not getattr(kind, "_is_protocol", False):
+                classes[f"{kind.__module__}.{kind.__qualname__}"] = kind
+    return classes, unread
+
+
+def _adapters(device, token):
+    """The classes that can stand for ``token``'s contract in this device type: the concrete classes of its
+    factory's package and of the contract's family package offering at least half the contract's methods."""
+
+    _, methods = capabilities.members(token)
+    path = capabilities.CAPABILITIES[token].partition(":")[0]
+    family = path if hasattr(importlib.import_module(path), "__path__") else path.rpartition(".")[0]
+    classes, unread = _package_classes((device.factory.__module__.rpartition(".")[0], family))
+    found = {name: kind for name, kind in classes.items()
+             if sum(callable(getattr(kind, method, None)) for method in methods) * 2 >= len(methods)}
+    return found, methods, unread
+
+
+def _takes(function, name):
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+class _Opening:
+    """The real plugin host over an in-memory channel, opening device types as the core asks it to."""
+
+    def __init__(self):
+        from python_stop_enforcement import Core
+        self.core = Core()
+        self.replies = {}
+        heard = self.core.heard
+
+        def capture(message):
+            if message.get("t") == "res":
+                self.replies[message["id"]] = message
+                return
+            heard(message)
+        self.core.heard = capture
+        # Native services (projection, units) go to the native helper, as they do for the other tests here.
+        self.process = host.Process(self.core.wire)
+        # The process a device's open shares its world through (zlc_plugin.share).
+        self.hosting = mock.patch.object(host, "_PROCESS", self.process)
+        self.hosting.start()
+        self.serving = threading.Thread(target=self.process.serve, daemon=True)
+        self.serving.start()
+        self.next = 100
+
+    def open(self, device, module):
+        """The opened adapter, or the error the open answered."""
+
+        self.next += 1
+        identity, instance = self.next, f"device/{device.type_id}"
+        self.core.wire.inbox.put({"t": "req", "id": identity, "op": "open", "p": {
+            "instance": instance, "type_id": device.type_id, "module": module,
+            "parameters": _defaults(device.parameters), "simulation": {}}})
+        deadline = time.monotonic() + 30
+        while identity not in self.replies and time.monotonic() < deadline:
+            time.sleep(0.02)
+        reply = self.replies.get(identity)
+        if reply is None or "error" in reply:
+            return None, (reply or {}).get("error", {"message": "no answer within 30 s"})
+        return self.process.instances[instance], None
+
+    def close(self):
+        for identity, instance in enumerate(list(self.process.instances), start=10_000):
+            self.core.wire.inbox.put({"t": "req", "id": identity, "op": "close", "p": {"instance": instance}})
+        self.core.wire.inbox.put(None)
+        self.serving.join(15)
+        self.hosting.stop()
+
+
+class Devices(Conformance):
+    """(d) The device-type contract, from zlc_plugin/capabilities.py and PLUGIN_PROTOCOL.md §4/§7."""
+
+    def test_capabilities_are_known_and_adapters_offer_their_contract(self):
+        failures = {}
+        for device, _ in DEVICES:
+            for token in device.capabilities:
+                if token not in capabilities.CAPABILITIES:
+                    failures[device.type_id] = f"names the unknown capability {token}"
+                    continue
+                adapters, methods, unread = _adapters(device, token)
+                if not adapters:
+                    failures[device.type_id] = (f"no class offers {token}'s methods"
+                                                + (f" (not imported: {', '.join(unread)})" if unread else ""))
+                    continue
+                for name, kind in adapters.items():
+                    missing = [method for method in methods if not callable(getattr(kind, method, None))]
+                    if missing and not hasattr(kind, "__getattr__"):
+                        failures[name] = f"lacks {token}'s {', '.join(missing)}"
+        self.assert_rule("d1", failures)
+
+    def test_contract_calls_that_take_a_timeout_keep_it(self):
+        """A blocking contract call is bounded by its ``timeout`` (§4), which also widens the core's deadline (§7)."""
+
+        failures = {}
+        for device, _ in DEVICES:
+            for token in device.capabilities:
+                if token not in capabilities.CAPABILITIES:
+                    continue
+                contract = capabilities.contract(token)
+                timed = [name for name in capabilities.members(token)[1]
+                         if "timeout" in inspect.signature(getattr(contract, name)).parameters]
+                adapters, _, _ = _adapters(device, token)
+                for name, kind in adapters.items():
+                    dropped = [method for method in timed
+                               if callable(getattr(kind, method, None)) and not _takes(getattr(kind, method), "timeout")]
+                    if dropped:
+                        failures[name] = f"its {', '.join(dropped)} take no timeout ({token})"
+        self.assert_rule("d2", failures)
+
+    def test_every_numeric_knob_names_its_unit(self):
+        """Every numeric tunable field states its unit (§2 field metadata; a count is ``count``).
+
+        Knobs are the open device's: the simulated types (zlc_atom.devices.simulation) are opened here;
+        a hardware type cannot be opened without its instrument and is listed as unchecked."""
+
+        failures, unchecked = {}, []
+        opening = _Opening()
+        try:
+            for device, module in DEVICES:
+                if not (device.simulation or _within(device.factory.__module__, (f"{PACKAGE}.devices.simulation",))):
+                    unchecked.append(device.type_id)
+                    continue
+                instance, error = opening.open(device, module)
+                if instance is None:
+                    failures[device.type_id] = f"would not open with its defaults: {error.get('message')}"
+                    continue
+                adapter = instance.adapter
+                if not callable(getattr(adapter, "tunable_fields", None)):
+                    continue
+                bare = [field.metadata.name for field in adapter.tunable_fields()
+                        if field.metadata.value_type in ("float", "int") and not field.metadata.unit]
+                if bare:
+                    failures[device.type_id] = f"numeric knobs without a unit: {', '.join(bare)}"
+        finally:
+            opening.close()
+        print(f"  rule (d3) unchecked, hardware types not opened here: {', '.join(unchecked)}", file=sys.stderr)
+        self.assert_rule("d3", failures)
+
+
+if __name__ == "__main__":
+    unittest.main()
