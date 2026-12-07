@@ -222,7 +222,7 @@ struct Pending {
     estimate: motion_stats::Estimate,
     target: f64,
     strict: f64,
-    parts: [(&'static str, f64); 5],
+    parts: [(&'static str, f64); 4],
     step: f64,
 }
 
@@ -237,7 +237,6 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
     let dropped = &accounting.model.structure().dropped_bound;
-    let split = accounting.model.split();
     let slopes = Slopes::of(tally, outputs);
     let mut pending = Vec::new();
     for (k, o) in outputs.iter().enumerate() {
@@ -247,7 +246,7 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
         // No number where the outputs have none (fewer than two atoms held; no atom held): the bounds that read them
         // are then no number either, never zero.
         let path = o.path.map(|p| p.unwrap_or(f64::NAN));
-        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), split: split.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, &scales) {
             // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone, its
             // own error X̄·√MSE in the look's statistics with the estimate's SE (`slope::Slopes`).
@@ -383,7 +382,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
-    let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 5], Option<f64>)> = Vec::new();
+    let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
     for p in pending {
         // The model error A: read on the rows alone (T and the loss book the strict bounds
         // alone, FINAL §2.9). A row whose A is not read is unread -- no number, never zero, never within (B9) --; before
@@ -577,7 +576,7 @@ pub(crate) fn product(
 
 /// The stage log's account of the stop's family (`motion_core::trace`, read only while it is on): the looks, the chased,
 /// the verdict, the three tightest with their accounts, and the largest need.
-fn trace_family(family: &Ledger, detail: &[(f64, Option<f64>, [(&'static str, f64); 5], Option<f64>)], looks: usize, stop: Verdict) -> String {
+fn trace_family(family: &Ledger, detail: &[(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)], looks: usize, stop: Verdict) -> String {
     let say = |i: usize, ratio: f64| {
         let (l, (t, measured, parts, need)) = (&family.looks()[i], &detail[i]);
         let strict: Vec<String> = parts.iter().filter(|(name, _)| !name.is_empty()).map(|(name, x)| format!("{name} {x:.2e}")).collect();

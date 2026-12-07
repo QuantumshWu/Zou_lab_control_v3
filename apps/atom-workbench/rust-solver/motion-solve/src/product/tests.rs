@@ -41,7 +41,7 @@ fn items_take_each_part_at_its_largest_share() {
 /// lift); its value at a time is the tally's (`tally::tests`).
 #[test]
 fn the_lifts_tail_is_in_the_readings_account() {
-    let s = Strict { uncounted: 0.0, dropped: 0.0, split: 0.0, deviation: 0.0, rate: 0.0, lifted: 0.003, kinetic: 0.0 };
+    let s = Strict { uncounted: 0.0, dropped: 0.0, deviation: 0.0, rate: 0.0, lifted: 0.003, kinetic: 0.0 };
     assert_eq!(s.bound(Quantity::Row(3), 0.4, 0.0, [0.0; 3]), 0.003);
     assert_eq!(s.bound(Quantity::Loss, 0.1, 0.0, [0.0; 3]), 0.0);
     assert_eq!(s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3]), 0.0);

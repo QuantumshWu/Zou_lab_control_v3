@@ -13,9 +13,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// B13's layout (spec §6.2): the split's targets by integer beats, the plan made ready for them. `folded` the slots
-/// `choose` folded (each with elements between parts); `gone` the dropped beats: a product or a dressing that lands on
-/// one is not written, as nothing is on a dropped beat (`FoldPlan::register_decay_slots`, the layout's decay pairs;
-/// its norm is in the split's bound, `box_bound`). Changes the plan: the product and dressing slots registered where
+/// with elements between parts (`certify`, every one folded); `gone` the dropped beats: a product or a dressing that
+/// lands on one is not written, as nothing is on a dropped beat (`FoldPlan::register_decay_slots`, the layout's decay
+/// pairs; its norm is the drop's, `gone_norm`). Changes the plan: the product and dressing slots registered where
 /// new (`FoldPlan::slot_of_lab`), the dressings' new jump elements added, every jump element regrouped by (channel,
 /// axis, slot, column's part, row, column) (`FoldPlan::relay_jumps`) and the decay slots registered again.
 /// Precondition: `split.split`; `plan` settled (`compact_slots`), the plan `certify` read. Guarantee: the value cells

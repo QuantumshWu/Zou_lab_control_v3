@@ -18,6 +18,6 @@ pub use fold::{
 };
 pub use model::{Model, Purchase};
 pub use node::{nodes_made, tensor_index, Channel, ChannelPart, Class, ClassLayout, ComponentLayout, DecayPair, Deviation, FastNoise, Making, Node, NodeLayout, NodeRef, Probes, Probing};
-pub use split::{parts_gap, CertifiedBox, GapElement, Split, SplitBound, SplitLayout, SplitRecord};
+pub use split::{parts_gap, CertifiedBox, GapElement, Split, SplitLayout, SplitRecord};
 pub use structure::{zero, Beat, DropBound, DropCandidate, Frame, Retained, Structure, Term, Tier};
 pub use tables::{IntensityBox, Kinematics, Plan, Reach, TableRecord, Walked};

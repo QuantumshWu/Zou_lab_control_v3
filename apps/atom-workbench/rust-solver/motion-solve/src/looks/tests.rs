@@ -69,15 +69,11 @@ fn quantities_list_rows_loss_and_temperature_with_their_targets() {
 
 #[test]
 fn strict_bounds_on_probabilities() {
-    let s = Strict { uncounted: 0.01, dropped: 0.002, split: 0.0, deviation: 0.5, rate: 0.3, lifted: 0.0, kinetic: 1.0 };
+    let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: 0.5, rate: 0.3, lifted: 0.0, kinetic: 1.0 };
     assert!((s.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3]) - (Estimate::moved(0.01 + 0.002 / 0.998, 1.0, 0.0) + 3.0)).abs() < 1e-12);
     assert!((s.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3]) - 0.014).abs() < 1e-15);
     // The rows P = E[held·ρ]: the uncounted share u whole, as the loss.
     assert!((s.bound(Quantity::Row(0), 0.3, 0.004, [0.0; 3]) - (0.01 + 0.002 + 0.002)).abs() < 1e-15);
-    // The split's distance beside the drop's: whole in the rows and the loss, summed with it in T's share move.
-    let split = Strict { split: 0.001, ..s };
-    assert!((split.bound(Quantity::Loss, 0.1, 0.004, [0.0; 3]) - 0.015).abs() < 1e-15);
-    assert!((split.bound(Quantity::Temperature, 10.0, 0.0, [0.0; 3]) - (Estimate::moved(0.01 + 0.003 / 0.997, 1.0, 0.0) + 3.0)).abs() < 1e-12);
     // No atom held: the rows (0, a number) are read against the population target, as the loss; T has no estimate.
     let zero = Estimate { value: 0.0, se: Some(0.0), groups: 3 };
     let none = Outputs { t: 1.0, loss: Estimate { value: 1.0, se: Some(0.0), groups: 3 }, rows: vec![zero; 2], temperature: [None; 3], temperature_total: None, occupation: [None; 3], path: [None; 3], uncounted: 0.0 };

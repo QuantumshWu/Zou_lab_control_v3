@@ -211,8 +211,6 @@ pub(crate) struct Strict {
     pub uncounted: f64,
     /// The dropped tier's distance D at the output.
     pub dropped: f64,
-    /// The split's distance D_split at the output (`Split::distance`; 0 where the run does not split).
-    pub split: f64,
     /// X̄_pop(t) (µs) at the output (the rows' and the loss's), and x̄_T (T's).
     pub deviation: f64,
     pub rate: f64,
@@ -230,19 +228,15 @@ impl Strict {
         self.parts(quantity, estimate, slope, path).iter().fold(0.0, |sum, (_, x)| sum + x)
     }
     /// The strict part's terms, named, in the order `bound` sums them (unused terms zero): the stage log shows them.
-    /// The dropped tier's and the split's distances are trace distances of the one model state, summed (the model's
-    /// W factor books them so, `motion_model` `Account::distance`): the rows and the loss read each whole, T reads
-    /// their sum in the share move.
-    pub fn parts(&self, quantity: Quantity, estimate: f64, slope: f64, path: [f64; 3]) -> [(&'static str, f64); 5] {
+    pub fn parts(&self, quantity: Quantity, estimate: f64, slope: f64, path: [f64; 3]) -> [(&'static str, f64); 4] {
         const NONE: (&str, f64) = ("", 0.0);
         match quantity {
-            Quantity::Row(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("split", self.split), ("X̄·|dO/dt|", self.deviation * slope), ("lift", self.lifted)],
-            Quantity::Loss => [("uncounted", self.uncounted), ("dropped", self.dropped), ("split", self.split), ("X̄·|dO/dt|", self.deviation * slope), NONE],
+            Quantity::Row(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation * slope), ("lift", self.lifted)],
+            Quantity::Loss => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation * slope), NONE],
             Quantity::Temperature => {
-                let d = self.dropped + self.split;
-                let w = self.uncounted + d / (1.0 - d).max(f64::MIN_POSITIVE);
+                let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);
                 let moved: f64 = path.iter().map(|&x| Estimate::moved(w.min(1.0), self.kinetic, x)).sum::<f64>() / 3.0;
-                [("share move", moved), ("x̄_T·T", self.rate * estimate.abs()), NONE, NONE, NONE]
+                [("share move", moved), ("x̄_T·T", self.rate * estimate.abs()), NONE, NONE]
             }
         }
     }

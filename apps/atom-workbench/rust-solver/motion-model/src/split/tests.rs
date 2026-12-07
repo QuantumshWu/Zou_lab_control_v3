@@ -111,26 +111,3 @@ fn split_into_flat_carries_the_deviation_through_s() {
     split_into_flat(&split, &layout, &mut none);
     assert_eq!(none.deviation, [0.0; 2]);
 }
-
-/// `series`' guarantee: Σ over n ≥ `from`, steps of 2, of xⁿ·n/(n+1)! -- the odd orders sinh x − (cosh x − 1)/x, the
-/// even ones from 2 (cosh x − 1) − (sinh x − x)/x.
-#[test]
-fn split_series_are_the_closed_forms() {
-    for x in [0.1_f64, 1.0, 3.0] {
-        let odd = x.sinh() - (x.cosh() - 1.0) / x;
-        let even = (x.cosh() - 1.0) - (x.sinh() - x) / x;
-        assert!((series(x, 1) - odd).abs() <= 1e-12 * odd, "{x}: {} vs {odd}", series(x, 1));
-        assert!((series(x, 2) - even).abs() <= 1e-12 * even, "{x}: {} vs {even}", series(x, 2));
-        assert!((series(x, 3) - (odd - x / 2.0)).abs() <= 1e-12 * odd, "{x}");
-    }
-}
-
-/// `SplitBound::distance` takes each coefficient at its largest over the boxes (a trajectory moves between them):
-/// one box's boundary term and another's rate add.
-#[test]
-fn split_bound_takes_each_coefficient_at_its_largest() {
-    let bound = SplitBound { boxes: vec![[1e-3, 0.0, 0.0], [0.0, 1e-5, 0.0], [0.0, 0.0, 1e-6]] };
-    let t = 100.0_f64;
-    let expected = 1e-3 + 1e-5 * t + 0.5 * (2e-6_f64 * t).exp_m1();
-    assert!((bound.distance(t) - expected).abs() <= 1e-15 * expected, "{} vs {expected}", bound.distance(t));
-}

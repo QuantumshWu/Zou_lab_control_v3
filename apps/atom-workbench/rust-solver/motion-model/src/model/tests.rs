@@ -289,18 +289,10 @@ pub(crate) fn pgc3d() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
     (scene, atom, tweezer)
 }
 
-/// PGC3D with its beams dimmed (`motion_atom::testing::dimmed`, field × 0.02): the hyperfine levels coupled weakly
-/// enough that the split's bound admits it on a run of 100 µs -- the scene that splits.
-pub(crate) fn pgc3d_dimmed() -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
-    let (scene, atom, tweezer, _) = crate::fold::tests::setup_request(motion_atom::testing::dimmed(pgc3d_request(), 0.02));
-    (scene, atom, tweezer)
-}
-
-/// A scene by name: PGC3D, PGC3D dimmed, or a minimal scene (`setup`).
+/// A scene by name: PGC3D or a minimal scene (`setup`).
 fn scene_of(name: &str) -> (Arc<Scene>, Arc<Atom>, Arc<Tweezer>) {
     match name {
         "PGC3D" => pgc3d(),
-        "PGC3D-dimmed" => pgc3d_dimmed(),
         _ => {
             let (s, a, t, _) = setup(name);
             (s, a, t)
@@ -390,7 +382,7 @@ fn model_structure_of_plan() {
 #[test]
 fn model_structure_beats_are_node_slots() {
     let mut split_seen = 0;
-    for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "travelling", "standing-1d", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         split_seen += model.split().split as usize;
@@ -419,7 +411,7 @@ fn model_structure_beats_are_node_slots() {
 #[test]
 fn model_lift_leaves_the_node_unchanged() {
     let (mut tabled, mut tails, mut points) = (0, 0, 0);
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         model.buy(&walked(2.0, 0.0)).expect("the purchase");
@@ -459,7 +451,7 @@ fn model_lift_leaves_the_node_unchanged() {
 #[test]
 fn model_lift_beside_is_the_lift_alone() {
     let mut tabled = 0;
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         model.buy(&walked(2.0, 0.0)).expect("the purchase");
@@ -489,7 +481,7 @@ fn model_lift_beside_is_the_lift_alone() {
 #[test]
 fn model_lean_node_within_its_deviation() {
     let mut lean_tables = 0;
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         model.buy(&walked(2.0, 0.0)).expect("the purchase");
@@ -516,7 +508,7 @@ fn model_lean_node_within_its_deviation() {
 fn model_table_most_by_definition() {
     let mut seen = 0;
     crate::tables::keep_before_d12(true);
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (mut model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         model.buy(&walked(2.0, 0.0)).expect("the purchase");
@@ -605,7 +597,7 @@ fn model_force_probe_signs() {
 /// phase turned and an arbitrary state.
 #[test]
 fn model_gradient_moment_is_the_probes() {
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let (model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
         let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() }).unwrap();
@@ -646,7 +638,7 @@ fn model_gradient_moment_is_the_probes() {
 /// excited cluster) and tweezer-beam's all-ground one, at a time with every slot's phase turned and an arbitrary state.
 #[test]
 fn model_force_moment_is_the_probes() {
-    for name in ["tweezer-beam", "PGC3D", "PGC3D-dimmed"] {
+    for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let p = if name == "PGC3D" {
             let cluster = atom.clusters.iter().max_by_key(|c| c.states.len()).unwrap().clone();

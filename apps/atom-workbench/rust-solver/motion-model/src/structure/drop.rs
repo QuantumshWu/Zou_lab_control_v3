@@ -262,26 +262,21 @@ impl DropBound {
     }
 }
 
-/// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute), the
-/// temperature's A_T (a share of T), and the strict trace distances booked before this choice besides the drop's own
-/// (the split's at the run's end, `Split::distance`; 0 for the drop, which is chosen first). A and A_T are 0: the
-/// model's build gives the drop tier no model error (`Model::build`; the rows' model error is read after it,
-/// motion-solve `model_error.rs`).
+/// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute) and the
+/// temperature's A_T (a share of T). Both are 0: the model's build gives the drop tier no model error (`Model::build`;
+/// the rows' model error is read after it, motion-solve `model_error.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Account {
     pub population: f64,
     pub temperature: f64,
-    pub distance: f64,
 }
 
 /// The W factor, the one implementation (spec 12 §3.1; read by the drop, the split's second order and the tables'
 /// terms): room_pop = POPULATION_TARGET² − (A_pop + D)², room_T = 1 − ((A_T + D/(held − D))/TEMPERATURE_TARGET)²,
-/// D = ½(e^{2yt} − 1) + the account's booked distance (the split's: one trace distance, one share move, as the run's
-/// strict account sums them, motion-solve `looks::Strict`); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is
-/// not positive. Work: `ELEMENTARY`·3.
+/// D = ½(e^{2yt} − 1); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is not positive. Work: `ELEMENTARY`·3.
 pub fn factor(account: &Account, y: f64, t: f64, held: f64) -> f64 {
     use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
-    let d = distance(y, t) + account.distance;
+    let d = distance(y, t);
     let room_pop = POPULATION_TARGET * POPULATION_TARGET - (account.population + d).powi(2);
     let moved = if d < held { d / (held - d) } else { f64::INFINITY };
     let room_t = 1.0 - ((account.temperature + moved) / TEMPERATURE_TARGET).powi(2);

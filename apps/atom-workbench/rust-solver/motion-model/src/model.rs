@@ -6,7 +6,7 @@
 //! (`Structure::of`); the fold (`Rs::of`); the reach (`Reach::of`); the drop tier at the targets with no model error
 //! (A_l = 0: the rows' model error is read after the build, motion-solve `model_error.rs`) (`DropBound::sup_norms`,
 //! `choose`) and the fold again on the dropped structure; the split on the fold's plan (`split` module: the reach over
-//! the plan's own columns, its certificate, the folded beats chosen on the account with its bound, the targets laid);
+//! the plan's own columns, its certificate, every beat with elements between parts folded, the targets laid);
 //! the tables (`Plan::buy`). Every node the model gives, table or point fold, is split in place where the model
 //! splits (`split_into_flat`).
 
@@ -16,7 +16,7 @@ use crate::fold::{frame_wave, generator_waves, point_into, SpectralTables, Atoms
 use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
 use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
 use crate::node::Class;
-use crate::split::{certify, choose, lay_split, Split};
+use crate::split::{certify, lay_split, Split};
 use crate::structure::{DropBound, DropCandidate, Retained, Structure};
 use crate::tables::{buy_tables, table_node, Kinematics, ModelSide, Plan, Reach, Walked};
 use motion_atom::{Atom, Cluster, Depths, Floquet, Quadratic, Scene, GROUND};
@@ -201,32 +201,26 @@ fn fold_path(
 }
 
 /// B13 on the new path (spec §6; `split` module): the reach's boxes over the plan's own columns (B7, the boxes the
-/// drop read on the draft's), the certificate on them, the folded beats chosen by the W rule on the account with the
-/// drop's Y (`choose`, the structure point's node work on the unsplit layout its base), and where it splits the targets
-/// laid, the layout laid again with the parts and the beats set to its slots. Work: the reach, the certificate, the
-/// structure point's node and the choice.
-fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &Kinematics, account: &Account, duration: f64) -> Result<(Split, Work), String> {
+/// drop read on the draft's), the certificate on them, and where it splits every beat with elements between parts
+/// folded, the targets laid, the layout laid again with the parts and the beats set to its slots, and the norm of the
+/// products and dressings on dropped beats added to the drop's Y. `state_waves` per state of P its wave vector.
+/// Work: the reach and the certificate.
+fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &Kinematics, state_waves: &[Vec3]) -> Result<(Split, Work), String> {
     let mut work = Work::default();
     let gone = path.structure.dropped_bound.beats.clone();
     let (reach, w) = Reach::boxes(kinematics, &path.plan.blocks, &path.plan.reach_columns(scene))?;
     work += w;
-    let (mut split, certified, w) = certify(&path.plan, &path.structure, &frame.state_fast, kinematics, &reach, scene.hbar_over_mass(), path.absorbed, &gone);
+    let (mut split, folded, w) = certify(&path.plan, &path.structure, &frame.state_fast, state_waves, kinematics, &reach, scene.hbar_over_mass(), &gone);
     work += w;
-    let Some(certified) = certified else { return Ok((split, work)) };
-    let mut node = crate::node::flat::Node::template(&path.layout);
-    let mut buf = FoldScratch::default();
-    let base = point_into(&path.plan, None, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), None, &mut buf, &mut node)?;
-    work += base;
-    // The channel components (channel, axis, slot): each folded slot's dressing reaches every one.
-    let channels = path.plan.jump_elements.iter().map(|e| (e.channel, e.axis, e.slot)).collect::<std::collections::BTreeSet<_>>().len();
-    let (folded, w) = choose(&mut split, &certified, &path.plan, base.0, channels, account, path.structure.dropped_bound.y, duration, &gone);
-    work += w;
-    let Some(folded) = folded else { return Ok((split, work)) };
+    if !split.split {
+        return Ok((split, work));
+    }
     let mut plan = (*path.plan).clone();
     let cells = lay_split(&mut split, &mut plan, &folded, &gone);
     path.layout = Arc::new(layout_of_plan(&plan, path.absorbed, &gone, Some(LayoutSplit { parts: &split.part, cells: &cells })));
     // The products' and dressings' slots enter Ĝ(t): beats the step reads by node slot (spec §1).
     path.structure.set_beats(&path.layout.beats);
+    path.structure.dropped_bound.y += split.record.gone;
     path.plan = Arc::new(plan);
     Ok((split, work))
 }
@@ -236,8 +230,8 @@ impl Model {
     /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
     /// momenta and intensities, which only a walk gives). Precondition: `tweezer` the scene's full reference;
     /// `duration` the run's length T (µs, the last output time). Guarantee: the drop tier and the split chosen by their
-    /// own rules (the drop with held share 1); the split's bound at T booked in the account (`Account::distance`).
-    /// Work: the parts' work summed.
+    /// own rules (the drop with held share 1); the split's error left to the run's model-error reading (`split`
+    /// module), the norm of its products on dropped beats in the drop's Y. Work: the parts' work summed.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         scene: Arc<Scene>,
@@ -295,19 +289,20 @@ impl Model {
                 structure.dropped_bound = bound;
             }
         }
-        let mut account = Account {
+        let account = Account {
             population: readings.iter().filter(|r| !r.2).map(|r| r.1).fold(0.0, larger),
             temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, larger),
-            distance: 0.0,
         };
         let per_step = if p.states.len() > GROUND { 3.0 } else { 1.0 };
         let (mut path, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &account, duration, per_step)?;
         work += w;
         let kinematics = Kinematics::of(&scene, reach.kappa_escape);
-        let (split, w) = split_path(&mut path, &scene, &frame, &kinematics, &account, duration)?;
+        let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
+        let waves = generator_waves(&scene);
+        let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
+        debug_assert_eq!(path.plan.k, p.states, "P is the plan's K");
+        let (split, w) = split_path(&mut path, &scene, &frame, &kinematics, &state_waves)?;
         work += w;
-        // The split's bound at T in the account the tables' W factor reads (one trace distance with the drop's).
-        account.distance = split.distance(duration);
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         let FoldPath { plan: fold, layout, structure, .. } = path;
         let (spectra, w) = SpectralTables::of(&fold, &atom);
@@ -320,9 +315,6 @@ impl Model {
             b.direction.map(|x| x / norm)
         }).collect();
         let clusters: Vec<Cluster> = atom.clusters.iter().filter(|c| c.states.iter().all(|s| p.states.binary_search(s).is_ok())).cloned().collect();
-        let state_frames: Vec<Vec<i64>> = p.states.iter().map(|&s| frame.states[s].clone()).collect();
-        let waves = generator_waves(&scene);
-        let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         let id = Arc::new(ModelId::new());
         let member_spread = fold.member_spread_bound(kinematics.kappa_escape);
         Ok((Model { scene, atom, tweezer, p, structure, rs, split, plans, kinematics, member_spread, account, duration, classes, directions, reach, clusters, frame, state_frames, state_waves, fold, layout, spectra, id }, work))
@@ -332,7 +324,7 @@ impl Model {
         let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
         let y = self.structure.dropped_bound.y;
         let factor = |whole: [f64; 2]| {
-            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1], ..self.account };
+            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] };
             crate::structure::factor(&account, y, self.duration, 1.0)
         };
         let side = ModelSide {

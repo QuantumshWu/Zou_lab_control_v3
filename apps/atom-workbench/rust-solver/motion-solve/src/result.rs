@@ -276,7 +276,8 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     if let Some(split) = &record.split {
         notes.push(match &split.refused {
             Some(why) => format!("不拆块：{why}"),
-            None => format!("拆块：最小 κ_split/κ_max = {:.3}，折 {}/{} 个拍对，拆块误差界 D = {:.2e}（已记入账）", split.least_ratio, split.folded[0], split.folded[1], split.distance),
+            None if split.gone > 0.0 => format!("拆块：最小 κ_split/κ_max = {:.3}，折 {} 个拍（误差在模型误差读数里）；落在删去的拍上的乘积与缀饰 y = {:.2e}，记入删拍的 Y", split.least_ratio, split.folded, split.gone),
+            None => format!("拆块：最小 κ_split/κ_max = {:.3}，折 {} 个拍（误差在模型误差读数里）", split.least_ratio, split.folded),
         });
     }
     if !record.tables.is_empty() {

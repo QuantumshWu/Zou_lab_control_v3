@@ -127,7 +127,7 @@ fn the_walked_range_sums_every_node_s_momentum() {
 }
 
 /// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (each channel's L and
-/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on dimmed PGC3D's
+/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on PGC3D's
 /// all-ground model (split) at two points and phases, with the jumps carrying none of
 /// the absorption (absorbed 0, so the rate is the whole second moment and the drift the whole mean), the second moment
 /// and the drift within 1e-13 of the largest entry (the summing order only).
@@ -135,8 +135,7 @@ fn the_walked_range_sums_every_node_s_momentum() {
 fn the_diffusion_s_one_pass_is_the_gathered_channels() {
     use crate::noise::diffusion;
     use crate::step::Context;
-    // PGC3D dimmed (field × 0.02): a model the split's bound admits.
-    let request = motion_atom::testing::dimmed(native("PGC3D_1ms.json"), 0.02);
+    let request = native("PGC3D_1ms.json");
     let atom = Arc::new(Atom::of(&request).unwrap().0);
     let scene = Arc::new(Scene::of(&request, &atom).unwrap().0);
     let tweezer = Arc::new(Tweezer::of(scene.clone(), atom.clone()).unwrap().0);
