@@ -308,7 +308,7 @@ mod tests {
         }
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
         let hints = &result["diagnostics"]["approximations"]["hints"];
-        assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("无原子留在光阱中")))), "{hints}");
+        assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("原子全部丢失")))), "{hints}");
     }
     /// The same scene without the motion's axis and temperature is the atom held at the focus: solved by the same
     /// solver, the one contract without a motion block, the rows summing to one; with the long-time means asked,

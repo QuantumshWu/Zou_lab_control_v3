@@ -125,7 +125,7 @@ impl Ledger {
             let a = worst.account;
             let share = |x: f64| format!("{:.2}", x / a.target);
             self.flagged = Some(format!(
-                "输出 {}：误差超出目标，最大为目标的 {} 倍（{}，模型近似 {}、时间步长 {}、统计 {} 倍）",
+                "输出 {}：误差最大为目标的 {} 倍（{}：模型 {}、步长 {}、统计 {}）",
                 in_words(&outputs_of(&beyond)),
                 share(a.total()),
                 name(worst.quantity),
@@ -148,14 +148,14 @@ impl Ledger {
             let kinds = kinds_of(&unread);
             let mut parts: Vec<&str> = Vec::new();
             for l in &unread {
-                for (what, x) in [("模型近似", l.account.model), ("时间步长", l.account.step), ("统计", l.account.statistics)] {
+                for (what, x) in [("模型", l.account.model), ("步长", l.account.step), ("统计", l.account.statistics)] {
                     if !x.is_finite() && !parts.contains(&what) {
                         parts.push(what);
                     }
                 }
             }
             self.hints.push(format!(
-                "输出 {}：{}的误差读不出（{}一项读不出，不当作零），这些输出不判是否在目标内",
+                "输出 {}：{}的误差读不出（{}）",
                 in_words(&outputs_of(&unread)),
                 kinds.join("、"),
                 parts.join("、")
@@ -164,7 +164,7 @@ impl Ledger {
         let none: Vec<&Look> = self.looks.iter().filter(|l| !l.estimated()).collect();
         if !none.is_empty() {
             self.hints.push(format!(
-                "输出 {}：仍在光阱中的原子少于两个，{}没有估计（值与误差都读不出，不当作零，也不沿用前一时刻），这些输出不判是否在目标内",
+                "输出 {}：留在光阱中的原子少于两个，{}读不出",
                 in_words(&outputs_of(&none)),
                 kinds_of(&none).join("、")
             ));

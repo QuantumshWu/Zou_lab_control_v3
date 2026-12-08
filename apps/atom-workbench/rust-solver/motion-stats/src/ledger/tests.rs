@@ -26,12 +26,12 @@ fn the_stop_and_the_flags_go_by_the_whole_account() {
     interval.flag(&name);
     assert_eq!(interval.stop(), Verdict::Beyond);
     assert_eq!(interval.beyond(), vec![2]);
-    assert!(interval.flagged.as_ref().unwrap().contains("统计 1.20 倍"));
+    assert!(interval.flagged.as_ref().unwrap().contains("统计 1.20"));
     let mut unread = Ledger::new(vec![look(1, Quantity::Temperature, 0.0, f64::INFINITY, 1.0, f64::INFINITY), look(2, Quantity::Loss, 0.0, 0.01, 0.05, 0.005)]);
     unread.flag(&name);
     assert_eq!((unread.stop(), unread.beyond(), unread.unread()), (Verdict::Beyond, vec![], vec![1]));
     assert!(unread.flagged.is_none());
-    assert!(unread.hints[0].starts_with("输出 1：") && unread.hints[0].contains("统计一项读不出"), "{:?}", unread.hints);
+    assert!(unread.hints[0].starts_with("输出 1：") && unread.hints[0].ends_with("读不出（统计）"), "{:?}", unread.hints);
     let nan_step = Look { output: 4, quantity: Quantity::Loss, account: Account { model: 0.0, step: f64::NAN, statistics: 0.01, target: 0.05 }, read: Read { x: f64::NAN, se: 0.005, nu: 15.0 } };
     assert!(nan_step.unread() && !nan_step.beyond());
     let mut ledger = Ledger::new(vec![
@@ -62,7 +62,7 @@ fn a_quantity_without_an_estimate_is_unread_and_said_apart() {
     assert!(!ledger.looks()[0].estimated() && ledger.looks()[5].estimated());
     assert!(ledger.flagged.is_none());
     assert_eq!(ledger.hints.len(), 2, "{:?}", ledger.hints);
-    assert!(ledger.hints[0].starts_with("输出 99：量的误差读不出（统计一项读不出"), "{:?}", ledger.hints);
-    assert!(ledger.hints[1].starts_with("输出 80–83、90：仍在光阱中的原子少于两个，温度没有估计"), "{:?}", ledger.hints);
+    assert!(ledger.hints[0].starts_with("输出 99：量的误差读不出（统计）"), "{:?}", ledger.hints);
+    assert!(ledger.hints[1].starts_with("输出 80–83、90：留在光阱中的原子少于两个，温度读不出"), "{:?}", ledger.hints);
     assert!(ledger.tightest(3).is_empty(), "no look here has a whole account to rank");
 }

@@ -181,7 +181,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.split = Some(model.split().record.clone());
     record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
-    let method = format!("半经典 3D：经典质点加条件内态；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
+    let method = format!("半经典 3D；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
     let mut assembly = Assembly { method, notes: Vec::new(), record: record.clone() };
     assembly.notes = notes(&record);
 

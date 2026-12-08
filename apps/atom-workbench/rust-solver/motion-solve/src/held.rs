@@ -87,9 +87,9 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     let mut ledger = Ledger::new(looks.clone());
     ledger.items = vec![
-        Item { label: "模型误差（严格界）".into(), estimate: most(&|a| a.model), action: "32 个态全部保留；模型按同一条规则删去或折叠的矩阵元，其界全额记账".into() },
-        Item { label: "系综平均的数值误差".into(), estimate: most(&|a| a.step), action: "相邻两次读数之间各输出的变化（读数处的子空间大小按 2^(1/3) 增长），实测；加上约化方程本征分解的舍入".into() },
-        Item { label: "统计误差".into(), estimate: 0.0, action: "不抽样：原子不动时所有跳变历史看到同一个节点，系综平均一次算出".into() },
+        Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "32 态；删去与折叠的界".into() },
+        Item { label: "数值误差".into(), estimate: most(&|a| a.step), action: "相邻两次读数之差，加舍入".into() },
+        Item { label: "统计误差".into(), estimate: 0.0, action: "不抽样".into() },
     ];
     ledger.flag(&|q| match q {
         Quantity::Row(_) => "布居",
@@ -97,14 +97,13 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         Quantity::Temperature => "总温度",
     });
     let method = format!(
-        "原子固定在焦点（不动）：32 个态的主方程按跳变历史取系综平均，一次算出，不抽样；子空间 {} 维，{} 个拍频分量，{} 次读数{}",
+        "原子固定在焦点；32 态系综平均；子空间 {} 维，{} 个拍频分量，{} 次读数{}",
         averaged.columns,
         averaged.harmonics,
         averaged.passes,
-        if averaged.invariant { "（子空间已封闭，约化方程精确）" } else { "" }
+        if averaged.invariant { "，子空间已封闭" } else { "" }
     );
     let notes = vec![
-        "原子不动：位置固定在焦点，不计反冲（质量当作无穷大）；没有温度、丢失与位置分布。".to_string(),
         format!("偶极基拟合残差 {:.1e}", record.dipole_residual),
         format!("删去的拍：{} 个，界 D = {:.3e}", dropped.prefix.len(), dropped.distance(end)),
     ];

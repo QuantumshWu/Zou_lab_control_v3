@@ -650,7 +650,7 @@ fn early_signal(frozen: &[Value]) -> Option<String> {
     let over = ratios.iter().filter(|&&x| !(x <= 1.0)).count();
     (over > 0).then(|| {
         let worst = ratios.iter().copied().fold(0.0_f64, |a, b| if b.is_nan() { f64::INFINITY } else { a.max(b) });
-        format!("{MODEL_INVALID}：首组 {} 个起点里 {over} 个上，多一阶的改变比读数本身还大（最大比 {worst:.2}），8 态展开不收敛", frozen.len())
+        format!("{MODEL_INVALID}：{} 个起点里 {over} 个，多一阶的改变大于读数（最大比 {worst:.2}）", frozen.len())
     })
 }
 
@@ -722,7 +722,7 @@ impl Reading {
             Err(e) => (None, vec![format!("{MODEL_READ_FAILED}：32 态模型建不起来（{e}）")]),
         };
         let whole = whole.unwrap_or_else(|e| {
-            flags.push(format!("{MODEL_READ_FAILED}：不拆的 8 态模型建不起来（{e}），折叠的误差没有读"));
+            flags.push(format!("{MODEL_READ_FAILED}：不拆的 8 态模型建不起来（{e}）"));
             None
         });
         let mut work = Work::default();
@@ -993,7 +993,7 @@ impl Reading {
         let mut account = account_of(&self.summary(self.booked, 0));
         let mut flags = self.flags.clone();
         if let Some(e) = &self.first_failure {
-            flags.push(format!("{MODEL_READ_FAILED}：{} 条轨迹的点算不出（首个原因：{e}），读数不含它们", self.failed));
+            flags.push(format!("{MODEL_READ_FAILED}：{} 条轨迹算不出（首个原因：{e}）", self.failed));
         }
         flags.append(&mut account.flags);
         account.flags = flags;

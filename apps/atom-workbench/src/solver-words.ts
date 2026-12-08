@@ -17,7 +17,7 @@ const PATTERNS:readonly [RegExp,(...groups:string[])=>string][]=[
   [/^The trajectory duration is limited to 10 s \(requested (\S+) s\)$/,seconds=>`轨迹时长最长 10 s（请求为 ${num(seconds)} s），未计算。`],
   [/^A trajectory has 2 to (\d+) samples \(requested (\d+)\)$/,(most,samples)=>`轨迹的采样点数应为 2 至 ${most}（请求为 ${samples}），未计算。`],
   // The motion adapter's hint of lost checkpoints (adapter.rs `lost_checkpoints`): its first reason in these words.
-  [/^(\d+) 个中间结果没有生成（首个原因：(.+)），(计算中途的显示因此少了这些更新；最终结果不受影响)$/,(n,reason,rest)=>`${n} 个中间结果没有生成（首个原因：${solverText(reason).replace(/。$/,'')}），${rest}`],
+  [/^(\d+) 个中间结果没有生成（首个原因：(.+)）$/,(n,reason)=>`${n} 个中间结果没有生成（首个原因：${solverText(reason).replace(/。$/,'')}）`],
 ];
 /** A solver sentence in Chinese; one this table does not know is shown as written. */
 export function solverText(text:string):string{

@@ -159,9 +159,9 @@ fn density_of(raw: &Mat) -> Result<(Mat, f64), String> {
 }
 
 /// What a long-time mean is, said with its entry.
-const MEAN_REASON: &str = "T 时刻的态，实验室系里的快振荡（光频、拍频）已平均掉；从指定的初态出发，与时间演化同一组算符";
+const MEAN_REASON: &str = "T 时刻的态，快振荡已平均掉";
 /// Said after it where its error is beyond the target.
-const MEAN_OUTSIDE: &str = "；估计误差超出目标";
+const MEAN_OUTSIDE: &str = "；误差超出目标";
 
 /// The `meanHorizons` entries of a held atom's means and the diagnostics of the one the request names.
 fn mean_fields(means: &[LongMean], named: f64, groups: &[Vec<usize>], method: &str) -> Result<(Value, serde_json::Map<String, Value>), String> {
@@ -332,12 +332,12 @@ fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usi
     let rows = match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
         Some(k) => {
             let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
-            let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已达上限 {MOST_TRAJECTORIES}") } else { String::new() };
-            Some(format!("t = {} µs 布居误差为目标（{POPULATION_TARGET}）的 {ratio:.2} 倍{capped}", times[k]))
+            let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已到上限 {MOST_TRAJECTORIES}") } else { String::new() };
+            Some(format!("t = {} µs 布居误差为目标的 {ratio:.2} 倍{capped}", times[k]))
         }
-        None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的布居误差读不出（见提示）", unread.len(), times[k])),
+        None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）布居误差读不出", unread.len(), times[k])),
     };
-    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）的温度超出目标或误差读不出（见计算详情）", short.len(), times[k]));
+    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）温度超出目标或读不出", short.len(), times[k]));
     rows.into_iter().chain(motion).collect::<Vec<_>>().join("；")
 }
 
@@ -404,7 +404,7 @@ fn solve_request(request: &Request, named: f64, started: Instant, publish: &mut 
 /// ledger's hints (reader: the app's details and status line, as every hint, src/app.ts); nothing where none was lost.
 fn lost_checkpoints(value: &mut Value, lost: (usize, Option<String>)) {
     let (count, Some(reason)) = lost else { return };
-    let hint = format!("{count} 个中间结果没有生成（首个原因：{reason}），计算中途的显示因此少了这些更新；最终结果不受影响");
+    let hint = format!("{count} 个中间结果没有生成（首个原因：{reason}）");
     let approximations = &mut value["diagnostics"]["approximations"];
     match approximations["hints"].as_array_mut() {
         Some(hints) => hints.push(json!(hint)),
@@ -571,7 +571,7 @@ mod tests {
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
-        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）的温度超出目标或误差读不出"), "{accuracy}");
+        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）温度超出目标或读不出"), "{accuracy}");
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --
