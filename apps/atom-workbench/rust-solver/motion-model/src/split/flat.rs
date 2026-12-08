@@ -2,8 +2,9 @@
 //! integer beats (`lay_split`, the plan's jump elements regrouped by part and the new slots and elements registered),
 //! and the per-node work (`split_into_flat`) that only fills numbers.
 //!
-//! Why a product's target never is a cell it reads: P_k holds between-parts cells only, and there are two parts (the
-//! ground F = 1 and F = 2), so S_k V_k′ and V_k′ S_k land within a part, where no V is read.
+//! A product's target never is a cell it reads: P_k holds between-parts cells only, and a product S_k V_k′ or V_k′ S_k
+//! that would land between two parts (three parts or more: a ← b ← c over three of them) is not laid -- every element
+//! between parts is zero after the split, and that product is the reduction's next order.
 
 use super::{between_cells, Dressing, Split, SplitLayout};
 use crate::fold::{FoldPlan, JumpElement};
@@ -65,7 +66,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
             // S_k V_k′: (a, b) of P_k with (b, c) of P_k′ → (a, c).
             for &(a, b) in pk {
                 let si = s_index[&(fk, a, b)];
-                for &(b2, c) in pk2.iter().filter(|e| e.0 == b) {
+                for &(b2, c) in pk2.iter().filter(|e| e.0 == b && part[a as usize] == part[e.1 as usize]) {
                     let t = base + a as u32 * n as u32 + c as u32;
                     lay.product_terms.push((t, si, *k2 * n2 as u32 + b2 as u32 * n as u32 + c as u32, 0.5));
                     cells.push(t);
@@ -73,7 +74,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
             }
             // −V_k′ S_k: (x, z) of P_k′ with (z, y) of P_k → (x, y).
             for &(x, z) in pk2 {
-                for &(z2, y) in pk.iter().filter(|e| e.0 == z) {
+                for &(z2, y) in pk.iter().filter(|e| e.0 == z && part[x as usize] == part[e.1 as usize]) {
                     let si = s_index[&(fk, z2, y)];
                     let t = base + x as u32 * n as u32 + y as u32;
                     lay.product_terms.push((t, si, *k2 * n2 as u32 + x as u32 * n as u32 + z as u32, -0.5));
