@@ -104,6 +104,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         if averaged.invariant { "，子空间已封闭" } else { "" }
     );
     let notes = vec![
+        "其余光按旋转波近似，反转项未记账".to_string(),
         format!("偶极基拟合残差 {:.1e}", record.dipole_residual),
         format!("删去的拍：{} 个，界 D = {:.3e}", dropped.prefix.len(), dropped.distance(end)),
     ];

@@ -285,6 +285,7 @@ pub(crate) fn assemble(
 pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     let mut notes = vec![
         "点粒子模型：冷却方向上温度偏低".to_string(),
+        "其余光按旋转波近似，反转项未记账".to_string(),
         "总温度、丢失的误差不含 8 态模型对更大模型的差；各轴温度不带误差".to_string(),
         "布居的模型误差读不到内态与运动的关联，快原子上少读约 8–9 %".to_string(),
         "丢失的误差不含步进容差一项（未记账）".to_string(),
