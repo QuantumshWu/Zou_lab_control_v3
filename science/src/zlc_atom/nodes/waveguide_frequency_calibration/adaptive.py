@@ -1,67 +1,121 @@
-"""Refine a detected local resonance using repeated optical measurements at addressable frequencies."""
+"""Find a waveguide's resonance by fitting its line shape to repeated optical measurements."""
 from __future__ import annotations
 
 import numpy as np
-from scipy.stats import t
+from scipy.stats import median_abs_deviation, t
+
+from zlc_plugin.fit import fit_series
 
 from .analysis import measured_peak
 
 
-# Acquisition limits, not evidence of convergence. Adaptive comparisons spend the
-# 5% error allowance across new points and repeated looks at each sample mean.
+#: An acquisition limit per site, not evidence of convergence.
 MAX_EXPOSURES = 240
-REPEATS = (4, 8, 16)
+#: Repeats per setting on the first look. A later look takes as many as the last one's interval says the
+#: tolerance needs (at least twice as many), within the exposure limit.
+FIRST_REPEATS = 4
+#: Looks at most; the confirmation's 5 % error allowance is split over them.
+LOOKS = 4
+#: The fine settings, in widths (standard deviations) of the line about its centre: the flanks carry
+#: the centre, the top the height, and the outer points the offset.
+DESIGN = (-2., -1.5, -1., -.5, 0., .5, 1., 1.5, 2.)
+#: A setting whose mean stands this many times the other settings' typical miss off their line is not
+#: the line: the card played another tone, or the camera another frame (a real run had one ~100 off).
+#: On clean lines with drift the worst of nine settings reaches 7 at the 99th percentile and 10 at
+#: most (300 simulated lines), so 10 never takes a real setting for a wrong one.
+OUTLIER_ERRORS = 10.
+#: How many times the design may move to a centre or width the fine data found elsewhere.
+RECENTRES = 3
+MODEL = "gaussian_offset"
+LIMIT = "Exposure limit reached before the requested precision was established"
 
 
-def _grid(left, right, quantum):
-    first, last = -(-int(left) // quantum), int(right) // quantum
-    if first > last:
-        return []
-    return [int(k) * quantum for k in np.unique(np.rint(np.linspace(first, last, min(7, last-first+1))))]
+def _fit(x, y, warm):
+    """The line through these readings: ``(values, errors, message)`` by parameter name, or ``(None, None, why)``."""
+    answer = fit_series(MODEL, np.asarray(x, dtype=float), np.asarray(y, dtype=float)[None], warm=[warm])
+    values = dict(zip(answer.parameters, answer.values[0]))
+    errors = dict(zip(answer.parameters, answer.errors[0]))
+    if not answer.success[0] or not all(np.isfinite(list(values.values()))):
+        return None, None, answer.messages[0] or "the fit did not converge"
+    if not all(np.isfinite(list(errors.values()))):
+        return None, None, "these readings do not determine the line's parameters"
+    return values, errors, ""
 
 
-def _peak_ceiling(x, low, high, left, right):
-    """Upper envelope between commands, conditional on local concavity around the top.
+def _line(x, values):
+    return values["amplitude"] * np.exp(-.5 * ((x - values["center"]) / values["sigma"]) ** 2) + values["offset"]
 
-    A secant to the left of a concave lobe extrapolates above it to the right.
-    The next secant on the right supplies the other side of the envelope. Their
-    intersection bounds a peak that could lie *between* two attainable settings.
+
+def _points(readings, settings):
+    """The settings and the mean of each one's readings, as the fit takes them: ``(x, y)``.
+
+    One point per setting, not per reading: the readings of one setting share whatever the light did
+    while they were taken (a real run's settings scatter about the line two to four times more than
+    their repeats say), so the line's errors are read from how the settings scatter.
     """
-    # If the intervals rule out concavity on the supporting points, refine locally
-    # or leave the intensity target unverified. Do not fit through that discrepancy.
-    for i in range(max(1, left), min(len(x)-1, right+1)):
-        chord = np.interp(x[i], [x[i-1], x[i+1]], [low[i-1], low[i+1]])
-        if high[i] < chord:
-            return None
-    ceiling = max(high[left:right+1])
-    for i in range(left, right):
-        width = x[i+1] - x[i]
-        slopes, intercepts = [], []
-        if i > 0:
-            slopes.append((high[i] - low[i-1]) / (x[i] - x[i-1]))
-            intercepts.append(high[i])
-        if i+2 < len(x):
-            slope = (low[i+2] - high[i+1]) / (x[i+2] - x[i+1])
-            slopes.append(slope)
-            intercepts.append(high[i+1] - slope*width)
-        if not slopes:
-            return None
-        offsets = [0., float(width)]
-        if len(slopes) == 2 and slopes[0] != slopes[1]:
-            cross = (intercepts[1] - intercepts[0]) / (slopes[0] - slopes[1])
-            if 0 < cross < width:
-                offsets.append(cross)
-        for offset in offsets:
-            ceiling = max(ceiling, min(b + m*offset for b, m in zip(intercepts, slopes)))
-    return float(ceiling)
+    settings = sorted(settings)
+    return np.asarray(settings, dtype=float), np.array([np.mean(readings[hz]) for hz in settings])
+
+
+def _warm(center, sigma, amplitude, offset):
+    # The engine's parameter order for gaussian_offset: amplitude, offset, sigma, center.
+    return [float(amplitude), float(offset), float(sigma), float(center)]
+
+
+def _coarse_line(coarse_hz, coarse_curve, peak):
+    """A first centre and width from the coarse sweep: the curve about its sampled maximum, fitted once,
+    then again without the readings that stand far off the line (a frame of another tone)."""
+    levels = np.asarray(coarse_hz, dtype=float)
+    curve = np.asarray(coarse_curve, dtype=float)
+    floor = float(np.median(curve))
+    half = (curve[peak] + floor) / 2
+    left = peak
+    while left > 0 and curve[left - 1] > half:
+        left -= 1
+    right = peak
+    while right < len(curve) - 1 and curve[right + 1] > half:
+        right += 1
+    step = float(np.median(np.diff(levels))) if len(levels) > 1 else 1.
+    width = max(float(levels[right] - levels[left]), step)
+    sigma = width / 2.355
+    keep = np.flatnonzero(np.abs(levels - levels[peak]) <= 3 * width)
+    warm = _warm(levels[peak], sigma, curve[peak] - floor, floor)
+    for _ in range(2):
+        if len(keep) < 5:
+            break
+        values, _errors, _why = _fit(levels[keep], curve[keep], warm)
+        if values is None or values["amplitude"] <= 0 or not levels[keep[0]] <= values["center"] <= levels[keep[-1]]:
+            break
+        residual = curve[keep] - _line(levels[keep], values)
+        scatter = median_abs_deviation(residual, scale="normal")
+        # A width under one coarse step is a single sample's spike, which the coarse grid cannot tell from
+        # a line: the design then spans the half-maximum estimate's narrowest, one step.
+        warm = _warm(values["center"], max(abs(values["sigma"]), step / 2.355), values["amplitude"], values["offset"])
+        if not scatter > 0:
+            break
+        kept = keep[np.abs(residual) <= OUTLIER_ERRORS * scatter]
+        if len(kept) == len(keep):
+            break
+        keep = kept
+    return warm
+
+
+def _design(center, sigma, quantum):
+    # A width of at least one increment keeps five distinct settings, one more than the line's parameters.
+    sigma = max(sigma, quantum)
+    settings = np.rint((center + np.asarray(DESIGN) * sigma) / quantum).astype(np.int64) * quantum
+    return sorted(set(int(hz) for hz in settings if hz >= 0))
 
 
 def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1):
-    """Return an actually tested setpoint, its measured curve and a target-specific bound.
+    """The resonance's centre by a Gaussian line fitted to repeated readings on a design about it, and a
+    bound on what setting the card to that centre costs: in Hz (``frequency``) or in peak intensity
+    (``intensity``, percent of the line's height above its offset).
 
-    Frequency precision is in *commanded* Hz. It uses an enclosing bracket, under
-    the assumption of a single local peak. Relative loss uses independent repeats
-    and a locally concave peak top. Neither procedure assumes a Gaussian spectrum.
+    The coarse sweep places the design; the fine readings alone decide the result. A setting that
+    stands off the line by many of its own errors is left out and named in the review. The bound is
+    the fit's confidence interval (Student t, the 5 % allowance split over the looks); more repeats are
+    taken until it meets the tolerance or the exposure limit is reached.
     """
     if mode not in ("intensity", "frequency") or not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("Select a positive frequency tolerance or relative intensity loss")
@@ -70,25 +124,29 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
     if quantum_hz < 1 or int(quantum_hz) != quantum_hz:
         raise ValueError("Frequency command increment must be a positive integer in Hz")
     quantum = int(quantum_hz)
-    peak, coarse_note = measured_peak(coarse_hz, coarse_curve)
-    levels = np.asarray(coarse_hz)
-    left, right = levels[max(0, peak-2)], levels[min(len(levels)-1, peak+2)]
-    window = _grid(left, right, quantum)
-    seed = round(int(levels[peak]) / quantum) * quantum
-    if left <= seed <= right:
-        window = sorted(set(window) | {seed})
-    readings = {}
-    critical = {n: t.isf(.05 / (2*MAX_EXPOSURES), n-1) for n in REPEATS}
+    peak, _note = measured_peak(coarse_hz, coarse_curve)  # the map row states the coarse sweep's note
+    warm = _coarse_line(coarse_hz, coarse_curve, peak)
     bound_key = "frequency_error_bound_hz" if mode == "frequency" else "loss_bound_percent"
-    reason = "Exposure limit reached before the requested precision was established"
-    chosen = bound = None
-    attempt = REPEATS[0]
-    while window:
-        needed = sum(max(0, attempt - len(readings.get(hz, ()))) for hz in window)
-        if sum(map(len, readings.values())) + needed > MAX_EXPOSURES:
-            break
-        # Interleave settings so repeats do not all sample the same instant of a scan.
-        for n in range(attempt):
+    readings, dropped = {}, []
+    window = _design(warm[3], warm[2], quantum)
+    chosen = bound = values = None
+    reason = LIMIT
+    design_sigma = warm[2]
+    looks = recentred = 0
+    repeats = FIRST_REPEATS
+    while looks < LOOKS:
+        window = [hz for hz in window if hz not in dropped]
+        spent = sum(map(len, readings.values()))
+        needed = lambda count: sum(max(0, count - len(readings.get(hz, ()))) for hz in window)
+        if spent + needed(repeats) > MAX_EXPOSURES:
+            # The last look takes what the limit leaves, if that is more than the settings already hold.
+            repeats = max((len(readings.get(hz, ())) for hz in window), default=0)
+            while spent + needed(repeats + 1) <= MAX_EXPOSURES:
+                repeats += 1
+            if not needed(repeats):
+                break
+        # Interleave settings so repeats do not all sample the same instant of a drift.
+        for n in range(repeats):
             for hz in (window if n % 2 == 0 else reversed(window)):
                 samples = readings.setdefault(hz, [])
                 if len(samples) == n:
@@ -96,66 +154,90 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
                     if not np.isfinite(value):
                         raise ValueError(f"Non-finite waveguide signal at {hz} Hz")
                     samples.append(value)
-        x = np.array(sorted(readings), dtype=np.int64)
-        groups = [readings[k] for k in x]
-        means = np.array([np.mean(g) for g in groups])
-        half = np.array([critical[len(g)] * np.std(g, ddof=1) / np.sqrt(len(g)) for g in groups])
-        low, high = means-half, means+half
-        i, _ = measured_peak(x, low)  # choose a measured interior setting on a tied plateau
-        chosen = int(x[i])
-        below = np.flatnonzero(high < low[i])
-        before, after = below[below < i], below[below > i]
-        bound = None
-        next_window = window
-        if before.size and after.size and low[i] > 0:
-            a, b = int(before[-1]), int(after[0])
-            if mode == "frequency":
-                bound = int(max(x[i] - x[a], x[b] - x[i]))
-            else:
-                ceiling = _peak_ceiling(x, low, high, a, b)
-                # A static reflection inside the aperture adds to every frequency.
-                # For a nonnegative optical response, even the dimmest sampled
-                # setting upper-bounds the background. Using its upper confidence
-                # endpoint is conservative if this scan never went completely dark.
-                background = float(min(high))
-                if ceiling is not None and ceiling > background and low[i] > background:
-                    bound = float(100 * max(0., 1. - (low[i]-background)/(ceiling-background)))
-            if bound is not None and bound <= tolerance:
-                reason = ""
+        while True:
+            used = sorted(hz for hz in readings if hz not in dropped)
+            values, errors, why = _fit(*_points(readings, used), warm)
+            if values is None or len(used) <= 6:
                 break
-            next_window = _grid(x[a], x[b], quantum)
-            # A narrow peak can be asymmetric. Always keep its incumbent when
-            # allocating confirmation frames on the new grid.
-            next_window = sorted(set(next_window) | {chosen})
-            if len(next_window) < 4 and all(half[j] == 0 for j in range(a,b+1)):
-                reason = "Frequency command grid cannot resolve the requested target"
+            # Each setting is judged against the line the others make (its deleted residual): with it in,
+            # one wrong reading drags the whole line toward itself and hides among the rest. The yardstick
+            # is how far the others' means sit off their line -- noise and any misfit of the line's shape
+            # alike, so a real wing the Gaussian does not follow exactly is never taken for a wrong reading.
+            off, suspect = 0., None
+            for hz in used:
+                rest = [other for other in used if other != hz]
+                others, _errors, _why = _fit(*_points(readings, rest), warm)
+                if others is None:
+                    continue
+                misses = np.array([np.mean(readings[other]) for other in rest]) - _line(np.asarray(rest, dtype=float), others)
+                noise = np.std(readings[hz], ddof=1) / np.sqrt(len(readings[hz])) if len(readings[hz]) > 1 else 0.
+                # The others' misses come from a line fitted to them (4 parameters), so they understate
+                # the scatter by sqrt((n - 4) / n).
+                spread = median_abs_deviation(misses, scale="normal") * np.sqrt(len(rest) / (len(rest) - 4))
+                scale = max(spread, noise)
+                distance = abs(np.mean(readings[hz]) - _line(float(hz), others)) / scale if scale > 0 else np.inf
+                if distance > off:
+                    off, suspect = distance, hz
+            if not off > OUTLIER_ERRORS:
                 break
+            dropped.append(suspect)
+        x, y = _points(readings, [hz for hz in readings if hz not in dropped])
+        if values is None:
+            reason = f"The line shape could not be fitted: {why}"
+            chosen = int(max((hz for hz in readings if hz not in dropped), key=lambda hz: np.mean(readings[hz])))
+            break
+        center, sigma = float(values["center"]), abs(float(values["sigma"]))
+        warm = _warm(center, sigma, values["amplitude"], values["offset"])
+        critical = t.isf(.025 / LOOKS, max(len(x) - 4, 1))
+        chosen = int(round(center / quantum)) * quantum
+        if values["amplitude"] - critical * errors["amplitude"] <= 0:
+            # The coarse sweep saw a line the fine readings do not yet hold above their noise. Settings that
+            # read flat may sit on the top of a line broader than the coarse sweep made it (one noisy
+            # coarse sample narrows its half maximum): the design widens first, then takes more repeats;
+            # if the exposure limit comes first, no frequency is claimed.
+            reason = "No positive frequency-dependent signal could be confirmed above background and noise"
+            chosen = bound = None
+            if recentred < RECENTRES:
+                recentred += 1
+                design_sigma *= 2
+                window = _design(float(np.mean(window)), design_sigma, quantum)
+                continue
+            looks += 1
+            repeats = 2 * max(len(readings[hz]) for hz in window)
+            continue
+        reason = LIMIT
+        placed = window[0] <= center <= window[-1] and abs(center - np.mean(window)) <= .5 * sigma
+        if not placed or not .5 <= sigma / design_sigma <= 2:
+            if recentred == RECENTRES:
+                reason = "The fitted line keeps moving off the measured settings; inspect the curve"
+                break
+            # The design follows the line the fine readings found; the earlier readings stay in the fit.
+            recentred += 1
+            design_sigma = sigma
+            window = _design(center, sigma, quantum)
+            continue
+        looks += 1
+        distance = critical * errors["center"] + abs(chosen - center)
+        narrowest = sigma - critical * errors["sigma"]
+        if mode == "frequency":
+            bound = int(np.ceil(distance))
+            allowed = tolerance
         else:
-            # A noisy coarse maximum can seed the wrong part of a broad lobe.
-            # Extend an unbracketed side before spending more exposures there.
-            lo = int(x[0]) if before.size else max(int(levels[0]), int(x[0] - (x[-1]-x[0])))
-            hi = int(x[-1]) if after.size else min(int(levels[-1]), int(x[-1] + (x[-1]-x[0])))
-            if lo < x[0] or hi > x[-1]:
-                next_window = sorted(set(_grid(lo, hi, quantum)) | {chosen})
-        if any(hz not in readings for hz in next_window):
-            window, attempt = next_window, REPEATS[0]
-        else:
-            window = next_window
-            more = [n for n in REPEATS if any(len(readings[hz]) < n for hz in window)]
-            if not more:
-                reason = ("No supported interior peak; inspect signal, noise and scan boundaries"
-                          if not (before.size and after.size) else
-                          "Noise, local peak shape or the command grid prevents confirmation")
-                break
-            attempt = more[0]
-    if "Multiple comparable peaks" in coarse_note:
-        reason = "Coarse scan contains multiple comparable resonances at this position"
-    if not readings:
-        reason = "No frequency command is available in the local scan window"
-    elif max(low) <= 0 or max(low) <= min(high):
-        chosen = bound = None
-        reason = "No positive frequency-dependent signal could be confirmed above background and noise"
-    x = sorted(readings)
-    return {"frequencies_hz": x, "samples": [readings[hz] for hz in x],
-            "measured_peak_hz": chosen, "converged": not reason, "review": [reason] if reason else [],
-            bound_key: bound, "exposures": sum(map(len, readings.values()))}
+            bound = 100. if narrowest <= 0 else float(100 * (1 - np.exp(-.5 * (distance / narrowest) ** 2)))
+            allowed = max(narrowest, sigma / 2) * np.sqrt(-2 * np.log(1 - tolerance / 100))
+        if bound <= tolerance:
+            reason = ""
+            break
+        # The interval narrows as one over the root of the repeats: take what it says the tolerance needs.
+        shrink = critical * errors["center"] / max(allowed - abs(chosen - center), 1e-9 * allowed)
+        repeats = int(np.ceil(max(2., 1.2 * shrink ** 2) * max(len(readings[hz]) for hz in window)))
+    review = [reason] if reason else []
+    if dropped:
+        review.append("Left out settings that stand off the line shape by more than "
+                      f"{OUTLIER_ERRORS:g} times the others' typical miss: " + ", ".join(f"{hz} Hz" for hz in sorted(dropped)))
+    settings = sorted(readings)
+    # The fitted line's height at the chosen setting: where the site's Figure marks its choice.
+    marked = None if chosen is None or values is None else float(_line(float(chosen), values))
+    return {"frequencies_hz": settings, "samples": [readings[hz] for hz in settings],
+            "measured_peak_hz": chosen, "converged": not reason, "review": review,
+            bound_key: bound, "exposures": sum(map(len, readings.values())), "marked_counts": marked}

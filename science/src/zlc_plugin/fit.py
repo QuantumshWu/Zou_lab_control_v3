@@ -109,6 +109,23 @@ def fit_images(model_id: str, images: Any, *, origin: Any = None, warm: Any = No
     return fit_answer(_offline("run.fit", image_fit_request(model_id, images, origin, warm)))
 
 
+def fit_series(model_id: str, x: Any, y: Any, *, sigma: Any = None, warm: Any = None, sigma_dof: Any = None,
+               trials: Any = None) -> FitAnswer:
+    """One independent fit per row of ``y`` ``(cells, n)`` over ``x`` ``(n)`` by the core's fit engine and
+    a series model (``fit_models``: ``gaussian_offset``, ``lorentzian``, ...); see :func:`fit_request`.
+
+    Inside a run it is that run's ``run.fit`` (``RunContext.fit``): the run's Stop ends the batch and
+    raises here. Outside one (a test, an offline analysis) the local native helper solves it with the
+    same engine."""
+
+    from .services import _offline, current_context
+
+    context = current_context()
+    if context is not None:
+        return context.fit(model_id, x, y, sigma, warm, sigma_dof, trials)
+    return fit_answer(_offline("run.fit", fit_request(model_id, x, y, sigma, warm, sigma_dof, trials)))
+
+
 #: The engine's Gaussian image models write ``exp(-(x - x0)^2 / R^2)``: a 1/e radius
 #: ``R = sqrt(2) sigma`` of the standard deviation ``sigma`` a spot is stated in.
 RADIUS_PER_SIGMA = float(np.sqrt(2.0))
@@ -298,5 +315,5 @@ def fit_answer(reply: Mapping[str, Any]) -> FitAnswer:
 
 
 __all__ = ["FitAnswer", "GaussianSpots", "RADIUS_PER_SIGMA", "SpotGroups", "SpotsAnswer", "fit_answer", "fit_gaussian_spots",
-           "fit_images", "fit_models", "fit_request", "fit_spot_groups", "fit_spots", "image_fit_request", "pixel_gaussian",
+           "fit_images", "fit_models", "fit_request", "fit_series", "fit_spot_groups", "fit_spots", "image_fit_request", "pixel_gaussian",
            "spot_fit_request", "spots_answer"]

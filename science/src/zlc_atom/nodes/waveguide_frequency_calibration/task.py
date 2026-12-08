@@ -420,7 +420,7 @@ class WaveguideFrequencyCalibration:
         by, bx = point.binning_yx
         for i, ((x, y), result) in enumerate(zip(fit.sites, results, strict=True)):
             seed, coarse_note = measured_peak(frequencies, coarse[:, i])
-            row = {k: v for k, v in result.items() if k not in ("frequencies_hz", "samples")}
+            row = {k: v for k, v in result.items() if k not in ("frequencies_hz", "samples", "marked_counts")}
             row["review"] = ([f"Coarse sweep: {coarse_note}"] if coarse_note else []) + list(result["review"])
             if fit.site_review[i]:
                 row["review"].extend(fit.site_review[i])
