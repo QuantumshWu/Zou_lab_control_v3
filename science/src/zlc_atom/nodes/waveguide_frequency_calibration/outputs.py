@@ -108,16 +108,17 @@ def coarse_outputs(context, point, response, frequencies, signals):
     return outputs
 
 
-def addressing_configuration(awg, rows):
+def addressing_configuration(awg, rows, amplitude):
     """The run's result as the addressing card's own configuration, nothing else in it: the scanned output's
     tones are the waveguides whose peak frequency the run measured, tone k the k-th in site order (by coarse peak
-    frequency), labelled by its site.  A site the run equalized holds its tone on at its equalized amplitude.
+    frequency), labelled by its site.  Each tone is on at a custom amplitude: the site's equalized one, or without
+    equalization the run's test amplitude.
     A measured peak whose tolerance the run could not confirm is still the best setting measured: it is a tone
     too, and the waveguide map says how far it is confirmed and why (only a site with no peak has no tone)."""
     confirmed = [row for row in sorted(rows, key=lambda row: row["site"]) if row["measured_peak_hz"] is not None]
     number = awg_index(awg)
     tones = tuple(Tone(index, int(row["measured_peak_hz"]), label=f"waveguide {row['site']}",
-                       **({"idle_mode": "custom", "idle_custom": int(row["amplitude"])} if "amplitude" in row else {}))
+                       idle_mode="custom", idle_custom=int(row.get("amplitude", amplitude)))
                   for index, row in enumerate(confirmed))
     return CardConfig().with_awg(AwgConfig(number, tones))
 
@@ -133,7 +134,7 @@ def _crosstalk_image(context, matrix):
                                generation=context.generation, revision=1), played, lit
 
 
-def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk):
+def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk, *, amplitude):
     # Keep the measured frequencies even if a later Figure cannot be rendered.
     document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
     notes = list(spatial_review)
@@ -147,7 +148,7 @@ def save_results(context, point, previews, results, rows, spatial_review, awg, c
     final.mkdir(parents=True, exist_ok=True)
     # Written by the addressing card's own store: the file its Device Control opens (Open config).
     store = ConfigStore(final / "addressing_configuration.json")
-    store.save(addressing_configuration(awg, rows))
+    store.save(addressing_configuration(awg, rows, amplitude))
     path = store.path
     context.register_artifact("artifact_path", path, role="final", contract_id=ADDRESSING_CONFIGURATION)
     directory = context.run_directory / "figures"

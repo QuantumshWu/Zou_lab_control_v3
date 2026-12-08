@@ -48,7 +48,8 @@ SCHEMA = AuthoringSchema((
     AuthoringField("tone_index", "int", "Tone index", 0, minimum=0, maximum=CHANNELS - 1, group="Single test tone"),
     AuthoringField("amplitude", "int", "Test amplitude (card code)", None, required=True,
                    minimum=1, maximum=AMPLITUDE_LIMIT, group="Single test tone",
-                   description="With equalization on, the brightest waveguide's amplitude and every other's least."),
+                   description="Every tone's amplitude in the final configuration; with equalization on, the brightest "
+                               "waveguide's amplitude and every other's least."),
     AuthoringField("equalize", "bool", "Equalize waveguide intensities", False, group="Single test tone",
                    description="On: each waveguide's amplitude is raised from the test amplitude until its light at its "
                                "setting matches the brightest's (the deflection angle's and the coupling's unevenness), at "

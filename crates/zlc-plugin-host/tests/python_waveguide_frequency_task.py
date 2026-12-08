@@ -311,6 +311,9 @@ class CalibrationTaskTest(Rested):
         opened = ConfigStore(path).load()
         self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in opened.awgs[1].tones],
                          [(0, 133, "waveguide 1"), (1, 177, "waveguide 2")])
+        # Without equalization every tone is on at the test amplitude.
+        self.assertEqual({(tone.idle_mode, tone.idle_custom) for tone in opened.awgs[1].tones},
+                         {("custom", self.task.settings.amplitude)})
         self.assertEqual((opened.awgs[0].tones, opened.awgs[1].program, opened.shapes), ((), (), ()))
 
     def test_a_waveguide_whose_peak_is_unconfirmed_is_a_tone_and_the_map_says_why(self):

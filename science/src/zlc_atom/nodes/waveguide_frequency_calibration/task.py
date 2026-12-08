@@ -367,7 +367,8 @@ class WaveguideFrequencyCalibration:
         rows = self._map_rows(fit, point, coarse_hz, coarse, results, amplitudes)
         context.seal_terminal()
         context.report_progress("Saving the waveguide map and measured frequency responses")
-        return save_results(context, point, previews, results, rows, fit.review + spread, settings.awg, crosstalk)
+        return save_results(context, point, previews, results, rows, fit.review + spread, settings.awg, crosstalk,
+                            amplitude=settings.amplitude)
 
     def _coarse(self, context, camera, expose, reader):
         settings = self.settings
