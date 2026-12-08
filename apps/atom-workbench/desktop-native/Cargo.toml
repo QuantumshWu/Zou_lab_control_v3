@@ -20,6 +20,9 @@ sha2 = "=0.10.9"
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 atom-lindblad-embedded = { path = "solver", optional = true }
+# The data plots: the lab desktop's plot engine, its Runtime and its panels' host (src/plots.rs).
+zlc-panels = { path = "../../../crates/zlc-panels" }
+zlc-text = { path = "../../../crates/zlc-text" }
 
 [build-dependencies]
 zlc-resources = { path = "../../../crates/zlc-resources" }

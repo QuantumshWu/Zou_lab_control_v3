@@ -3,6 +3,7 @@ mod host;
 mod embedded_assets;
 mod app_icon;
 mod chrome_probe;
+mod plots;
 include!(concat!(env!("OUT_DIR"), "/shared_window_chrome.rs"));
 fn main(){
     if std::env::args().any(|argument|argument=="--backend-info"){
@@ -17,6 +18,11 @@ fn main(){
         {atom_lindblad_embedded::main();return;}
         #[cfg(not(feature="embedded-solver"))]
         {eprintln!("This development launcher does not include the static solver.");std::process::exit(1);}
+    }
+    // The plots for a page served to a browser: stdin and stdout only. It returns before the window's code.
+    if std::env::args().any(|argument|argument=="--plot-service"){
+        if let Err(error)=plots::serve(){eprintln!("{error}");std::process::exit(1);}
+        return;
     }
     host::main();
 }
