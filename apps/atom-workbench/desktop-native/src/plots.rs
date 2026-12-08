@@ -22,10 +22,12 @@ pub fn page_error(command:&Value)->bool{
     if command["action"]!="frontend_error"{return false;}
     eprintln!("Plot page: {}",command["error"].as_str().unwrap_or_default());true
 }
+/// The plot service of this program: with the plots, it answers the parameter scan's plan (scan.rs).
+fn service()->Service{Service::new().answering(Box::new(crate::scan::query))}
 /// The plots' own thread: each command to its end, in turn, its answer given to `deliver`.
 pub fn spawn(deliver:impl Fn(Answer)+Send+'static)->mpsc::Sender<Value>{
     let(sender,receiver)=mpsc::channel::<Value>();
-    std::thread::spawn(move||{let mut service=Service::new();while let Ok(command)=receiver.recv(){deliver(service.execute(command));}});
+    std::thread::spawn(move||{let mut service=service();while let Ok(command)=receiver.recv(){deliver(service.execute(command));}});
     sender
 }
 /// `--plot-service`: the plots without a window. One command a line on stdin; on stdout its answer
@@ -33,7 +35,7 @@ pub fn spawn(deliver:impl Fn(Answer)+Send+'static)->mpsc::Sender<Value>{
 pub fn serve()->Result<(),String>{
     let executable=std::env::current_exe().map_err(|error|error.to_string())?;
     if let Some(assets)=crate::embedded_assets::Assets::load(&executable)?{provide_fonts(&executable,&assets);}
-    let mut service=Service::new();let mut output=std::io::stdout().lock();
+    let mut service=service();let mut output=std::io::stdout().lock();
     for line in std::io::stdin().lock().lines(){
         let line=line.map_err(|error|error.to_string())?;if line.trim().is_empty(){continue;}
         let command:Value=serde_json::from_str(&line).map_err(|error|format!("Invalid command: {error}"))?;

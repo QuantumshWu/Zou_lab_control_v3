@@ -25,6 +25,9 @@ atom-lindblad-embedded = { path = "solver", optional = true }
 zlc-plot = { path = "../../../crates/zlc-plot" }
 zlc-shell = { path = "../../../crates/zlc-shell" }
 zlc-text = { path = "../../../crates/zlc-text" }
+# The parameter scan: the lab's scan geometry and scan authoring (src/scan.rs).
+zlc-core = { path = "../../../crates/zlc-core" }
+zlc-workbench = { path = "../../../crates/zlc-workbench" }
 
 [build-dependencies]
 zlc-resources = { path = "../../../crates/zlc-resources" }
