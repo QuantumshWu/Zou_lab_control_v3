@@ -40,7 +40,6 @@ class SpatialFit:
     sites: list[tuple[float, float]] = field(default_factory=list)
     review: list[str] = field(default_factory=list)
     site_review: list[list[str]] = field(default_factory=list)
-    unassignable: set[int] = field(default_factory=set)
     _regions: list[_Region] = field(default_factory=list)
 
     def signals(self, frame) -> np.ndarray:
@@ -297,7 +296,7 @@ def _resolvable(spots, shape, notes, fit, origin):
             break
         # Spots are ordered by seeding contrast, so the first in the pair is the stronger.
         i, j = np.unravel_index(np.argmax(np.triu(gram[np.ix_(keep, keep)], 1)), (len(keep), len(keep)))
-        notes[keep[i]] = ["Unresolved overlapping optical profiles: a unique site frequency cannot be assigned"]
+        notes[keep[i]] = ["Overlapping optical profiles: this site's curve also holds its unresolved neighbour's light"]
         del keep[j]
     return [spots[k] for k in keep], [notes[k] for k in keep]
 
@@ -354,29 +353,17 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         candidates = _spot_candidates(cube, radius_px, cut, threshold_sigma, valid=None if valid is None else valid[w],
                                       step=step, max_resonances=max_resonances, checkpoint=checkpoint)
         spots = []
-        unresolved = set()
         for candidate in candidates:
             # A single spatial PSF commonly seeds neighbouring sampled frequencies. Merge only
             # within subpixel localisation tolerance; min_distance_px is not a spatial veto across frequencies.
-            match = next((i for i, spot in enumerate(spots)
-                          if np.hypot(candidate.x-spot.x, candidate.y-spot.y) <
-                          min(.8, max(.4, .35 * min(spot.sx, spot.sy)))), None)
-            if match is None:
+            if not any(np.hypot(candidate.x-spot.x, candidate.y-spot.y) < min(.8, max(.4, .35 * min(spot.sx, spot.sy)))
+                       for spot in spots):
                 spots.append(candidate)
-                continue
-            spot = spots[match]
-            first, last = sorted((spot.frequency_index, candidate.frequency_index))
-            y, x = round(spot.y), round(spot.x)
-            if last > first+1:
-                trace = cube[first:last+1, y, x]
-                if trace.min() < .6 * min(trace[0], trace[-1]):
-                    unresolved.add(match)
         y0, x0 = w[0].start, w[1].start
         if not spots:
             continue
         spots = _refine_group(spots, cube, radius_px, checkpoint)
-        notes = [["Unresolved spatial centre: separate frequency peaks share the same optical profile"]
-                 if i in unresolved else [] for i in range(len(spots))]
+        notes = [[] for _ in spots]
         # When two fitted profiles cannot be separated, retain their stronger observed centre as
         # one ambiguous feature. Other independently measurable centres in this rectangle still get a row.
         spots, notes = _resolvable(spots, cube.shape[1:], notes, fit, (y0, x0))
@@ -389,7 +376,6 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         fit._regions.append(region)
         fit.sites.extend((spot.x+x0, spot.y+y0) for spot in spots)
         fit.site_review.extend(notes)
-        fit.unassignable.update(i for i, problems in zip(indices, notes) if problems)
         # response is max-minus-min of the same raw exposures. This records a clipped coarse
         # peak even when no fine frequency revisits it or the caller does not replay every frame.
         fit._check_saturation(region, region.background.astype(float) + response[w])

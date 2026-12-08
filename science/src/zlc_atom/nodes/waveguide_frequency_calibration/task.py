@@ -422,14 +422,8 @@ class WaveguideFrequencyCalibration:
             seed, coarse_note = measured_peak(frequencies, coarse[:, i])
             row = {k: v for k, v in result.items() if k not in ("frequencies_hz", "samples", "marked_counts")}
             row["review"] = ([f"Coarse sweep: {coarse_note}"] if coarse_note else []) + list(result["review"])
-            if fit.site_review[i]:
-                row["review"].extend(fit.site_review[i])
-                row["converged"] = False
-                row.pop("frequency_error_bound_hz", None)
-                row.pop("loss_bound_percent", None)
-            if i in fit.unassignable:
-                row["measured_peak_hz"] = None
-                row["converged"] = False
+            # What the spatial fit noticed is for the operator; the line fit alone decides the frequency.
+            row["review"].extend(fit.site_review[i])
             row.update(site=i + 1, sensor_x_px=float(ox + bx * x), sensor_y_px=float(oy + by * y),
                        coarse_peak_hz=frequencies[seed])
             rows.append(row)
@@ -439,5 +433,4 @@ class WaveguideFrequencyCalibration:
             if second["measured_peak_hz"] - first["measured_peak_hz"] < self.settings.minimum_gap_hz:
                 for row, neighbour in ((first, second), (second, first)):
                     row["review"].append(f"Measured peak closer than minimum spacing to site {neighbour['site']}")
-                    row["converged"] = False
         return rows

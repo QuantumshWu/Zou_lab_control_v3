@@ -88,8 +88,9 @@ class Facet:
         image = np.full((height, width), self.background)
         image[(yy == self.static[1]) & (xx == self.static[0])] += 1800.
         if not self.flat:
-            for (cx, cy), centre, peak in zip(self.centres, self.resonances, self.peaks, strict=True):
-                image += peak * np.exp(-((frequency - centre) / self.width_hz)**2) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
+            widths = self.width_hz if isinstance(self.width_hz, tuple) else (self.width_hz,) * len(self.centres)
+            for (cx, cy), centre, peak, width in zip(self.centres, self.resonances, self.peaks, widths, strict=True):
+                image += peak * np.exp(-((frequency - centre) / width)**2) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
         if self.read_noise:
             image += self.rng.normal(0., self.read_noise, image.shape)
         image = np.rint(image).astype(np.int64)
@@ -250,11 +251,15 @@ class CalibrationTaskTest(Rested):
 
     def test_a_waveguide_whose_peak_is_unconfirmed_is_only_in_the_map(self):
         from zlc_atom.devices.addressing.store import ConfigStore
-        self.camera.facet.resonances = (131, 138)  # closer than the minimum spacing: neither confirmed
+        # The second waveguide's line is broad and dim under read noise: no 1 Hz confirmation within the
+        # exposure limit.
+        facet = self.camera.facet
+        facet.width_hz, facet.peaks, facet.read_noise = (8., 60.), (400., 100.), 20.
         result = self.task.execute(self.context)
-        self.assertEqual(ConfigStore(result["artifact_path"]).load().awgs[1].tones, ())
+        tones = ConfigStore(result["artifact_path"]).load().awgs[1].tones
+        self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in tones], [(0, 133, "waveguide 1")])
         rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
-        self.assertEqual([row["measured_peak_hz"] for row in rows], [131, 138])
+        self.assertEqual([row["converged"] for row in rows], [True, False])
 
     def test_every_exposure_is_live_and_the_response_image_grows_during_the_sweep(self):
         self.task.execute(self.context)
@@ -427,7 +432,8 @@ class CalibrationTaskTest(Rested):
         self.assertEqual([row["measured_peak_hz"] for row in rows], list(self.camera.facet.resonances))
         for row in rows:
             self.assertIn("minimum spacing", " ".join(row["review"]))
-        self.assertFalse(any(row["converged"] for row in rows))
+        # Close peaks are named for review; each is still a measured line.
+        self.assertTrue(all(row["converged"] for row in rows))
 
     def test_camera_failure_restores_both_devices(self):
         self.camera.facet.fail_at = 130
@@ -498,7 +504,7 @@ class CameraQualityRows(Rested):
             task.execute(context)
             return json.loads((context.run_directory / "waveguide_map.json").read_text())
 
-    def test_two_spectral_peaks_at_one_optical_centre_do_not_get_two_site_assignments(self):
+    def test_two_spectral_peaks_at_one_optical_centre_are_one_site(self):
         card = Card()
         device = camera(card)
         self.addCleanup(device.close)
@@ -507,10 +513,10 @@ class CameraQualityRows(Rested):
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
         feature, = self.run_task(device, card, settings)["sites"]
-        self.assertFalse(feature["converged"])
-        self.assertIsNone(feature["measured_peak_hz"])
-        self.assertIn("Unresolved spatial centre", " ".join(feature["review"]))
-        self.assertNotIn("loss_bound_percent", feature)
+        # The first of the two equal lines is measured; the second is named for review.
+        self.assertTrue(feature["converged"], feature["review"])
+        self.assertEqual(feature["measured_peak_hz"], 133)
+        self.assertIn("Multiple comparable peaks", " ".join(feature["review"]))
 
     def test_clipped_and_unclipped_neighbour_receive_independent_tolerance_results(self):
         card = Card()

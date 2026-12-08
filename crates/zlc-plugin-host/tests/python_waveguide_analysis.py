@@ -29,7 +29,7 @@ class WaveguideAnalysis(unittest.TestCase):
         normalized = recovered[peaks] / recovered.max(axis=0)
         np.testing.assert_allclose(normalized, np.eye(len(peaks)), atol=.04)
 
-    def test_spatially_coincident_optical_profiles_have_no_individual_peak_assignments(self):
+    def test_spatially_coincident_optical_profiles_are_one_site(self):
         yy, xx = np.mgrid[:39, :53]
         hz = np.arange(19)
         psf = np.exp(-((xx - 21.4)**2 + (yy - 18.5)**2)/4.)
@@ -37,9 +37,11 @@ class WaveguideAnalysis(unittest.TestCase):
         frames = 30 + 90 * two[:, None, None] * psf
         fit = fit_scan_sites(np.ptp(frames, axis=0), frames.min(axis=0), hz, frames,
                              min_distance_px=4, threshold_sigma=5, radius_px=2)
+        # One optical centre is one site, measured like any other: its curve holds both lines.
         np.testing.assert_allclose(fit.sites, [(21.4, 18.5)], atol=.01)
-        self.assertEqual(fit.unassignable, {0})
-        self.assertIn('Unresolved spatial centre', ' '.join(fit.site_review[0]))
+        self.assertEqual(fit.site_review, [[]])
+        curve = np.array([fit.signals(frame)[0] for frame in frames])
+        self.assertEqual(measured_peak(hz, curve)[0], 4)
 
     def test_raw_mono8_saturation_blocks_only_the_modulating_spot_core(self):
         yy, xx = np.mgrid[:40, :56]
