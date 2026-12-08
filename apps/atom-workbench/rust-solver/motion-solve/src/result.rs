@@ -276,7 +276,7 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     if let Some(split) = &record.split {
         notes.push(match &split.refused {
             Some(why) => format!("不拆块：{why}"),
-            None => format!("拆块：最小 κ_split/κ_max = {:.3}，折 {} 个拍（误差在模型误差读数里）", split.least_ratio, split.folded),
+            None => format!("拆块：最小 κ_split/κ_max = {:.3}，折 {} 个拍（折叠的误差单列在布居的模型误差里）", split.least_ratio, split.folded),
         });
     }
     if !record.tables.is_empty() {
@@ -290,6 +290,30 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     notes.push(format!("{} 个能级簇", record.clusters.len()));
     for e in &record.events {
         notes.push(e.clone());
+    }
+    notes
+}
+
+/// The errors of the result, said in the notes for the user: per kind of quantity (the populations, the loss, the
+/// total T) the look farthest from its target -- the whole account √(A² + c² + S²) and its parts, each over the
+/// target -- and the populations' model error in its two lines (`ModelAccount::lines`).
+pub(crate) fn account_notes(ledger: &motion_stats::Ledger, errors: &crate::looks::ModelAccount) -> Vec<String> {
+    use motion_stats::Quantity;
+    let mut notes = Vec::new();
+    let kinds: [(&str, fn(Quantity) -> bool); 3] = [("布居", |q| matches!(q, Quantity::Row(_))), ("丢失", |q| q == Quantity::Loss), ("总温度", |q| q == Quantity::Temperature)];
+    let mut said = Vec::new();
+    for (name, of) in kinds {
+        let farthest = ledger.looks().iter().filter(|l| of(l.quantity)).map(|l| (l, l.account.total() / l.account.target)).filter(|(_, w)| w.is_finite()).max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((l, whole)) = farthest {
+            let a = l.account;
+            said.push(format!("{name} {whole:.2}（第 {} 个输出：模型 {:.2}、步长 {:.2}、统计 {:.2}）", l.output, a.model / a.target, a.step / a.target, a.statistics / a.target));
+        }
+    }
+    if !said.is_empty() {
+        notes.push(format!("误差（各量离目标最近的一处，占它目标的份额；三项平方相加）：{}", said.join("；")));
+    }
+    if let Some((structure, fold)) = errors.lines {
+        notes.push(format!("布居的模型误差分两项（最大值，占目标的份额）：8 态结构 {structure:.2}（模型本身的假设，不能减小；账里最多记 0.71）；矩阵元折叠 {fold:.1e}（全额进账）"));
     }
     notes
 }

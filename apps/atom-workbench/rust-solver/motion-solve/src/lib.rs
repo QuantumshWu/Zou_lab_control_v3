@@ -191,6 +191,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     assembly.record.stage_work.push(("正式运行".into(), w.0));
     assembly.record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     assembly.notes = notes(&assembly.record);
+    assembly.notes.extend(result::account_notes(&run.ledger, &errors));
     let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)

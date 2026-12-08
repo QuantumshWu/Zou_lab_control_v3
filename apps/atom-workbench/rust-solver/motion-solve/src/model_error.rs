@@ -664,7 +664,9 @@ pub(crate) struct Done {
     pub largest: f64,
     pub half: f64,
     pub thin: f64,
-    /// The largest fold's A over the target (reader: the run's trace, `pilot::trace_reading`).
+    /// The largest structure's and fold's true A over the target (readers: the run's trace, `pilot::trace_reading`;
+    /// the result's notes through `ModelAccount::lines`).
+    pub structure: f64,
     pub fold: f64,
     /// The rungs kept and the rung booked.
     pub rungs: usize,
@@ -995,6 +997,10 @@ impl Reading {
         }
         flags.append(&mut account.flags);
         account.flags = flags;
+        if !account.times.is_empty() {
+            let done = self.done();
+            account.lines = Some((done.structure, done.fold));
+        }
         account
     }
 
@@ -1006,6 +1012,7 @@ impl Reading {
         let half = rows().map(|x| x.1 / POPULATION_TARGET).fold(0.0, larger);
         let thin = rows().map(|x| x.3 / POPULATION_TARGET).fold(0.0, larger);
         let fold = rows().map(|&x| fold_of(x) / POPULATION_TARGET).fold(0.0, larger);
+        let structure = rows().map(|&x| structure_of(x) / POPULATION_TARGET).fold(0.0, larger);
         Done {
             groups: self.groups,
             trajectories: self.read - self.failed,
@@ -1013,6 +1020,7 @@ impl Reading {
             largest,
             half,
             thin,
+            structure,
             fold,
             rungs: self.rungs,
             booked: self.booked,
