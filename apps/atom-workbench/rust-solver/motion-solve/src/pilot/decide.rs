@@ -8,8 +8,8 @@
 //! - **The count** (item 2): the product's own stop on the accounts the level would book (`product::stop_count`).
 //! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε² (a look whose c the pair cannot read is not
 //!   chased: the ledger shows it unread).
-//! - **After a way** (item 4): per look μ̂ the near end, on its own SE, of the inverse-variance mean of this read and
-//!   the level above's carried by 2^{−2p} (where held; else of x), never below zero (`signal`), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
+//! - **After a way** (item 4): per look μ̂ the near end of this read on its own SE, never below zero (`signal`; the
+//!   level above's read is not carried into it), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
 //!   read's own U-statistic variance), split by the level above into the share moving as τ^{2p} and the rest (§12),
 //!   and on the way's (g_o, μ_o, v_o) F_o = max(μ_o + z·se_o, 0) + t(g_o − 1)·se_o.
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
@@ -27,30 +27,17 @@ use motion_core::larger;
 use motion_core::units::ORDER;
 use motion_stats::Read;
 
-/// The signal's estimate μ̂ of a look (spec item 4; STEPERR_criteria §2, §6): the near end m − t(ν)·s of the mean m
-/// on its own standard error s, never below zero -- m the inverse-variance mean of its own read and the level above's
-/// carried by 2^{−2p}, s = 1/√(1/se² + 1/se_above²) its SE; without the level above m = x, s = se. Only what is
-/// clearly signal is taken to move with τ: the mean itself (max(m, 0)) took a noise excursion for signal where no
-/// level above is held, so the next level's far end was said low and doubling's high (APP_pgc3d rung 0: said 5.57
-/// and 6.91, read 12.54 and 4.39); and the own read's SE in place of the mean's took a clear signal of the level
-/// above for noise (S2 5 ms rung 1: doubled to 2816 pairs where the release went to the next level).
-pub(crate) fn signal(own: &Read, above: Option<&Read>) -> f64 {
-    let carry = 2_f64.powi(2 * ORDER);
-    let (mean, se) = match above {
-        Some(a) if a.se.is_finite() && own.se.is_finite() && a.x.is_finite() => {
-            let (x2, s2) = (a.x / carry, a.se / carry);
-            match (own.se > 0.0, s2 > 0.0) {
-                (true, true) => {
-                    let (w1, w2) = (1.0 / (own.se * own.se), 1.0 / (s2 * s2));
-                    ((w1 * own.x + w2 * x2) / (w1 + w2), 1.0 / (w1 + w2).sqrt())
-                }
-                (false, _) => (own.x, own.se),
-                (true, false) => (x2, 0.0),
-            }
-        }
-        _ => (own.x, own.se),
-    };
-    let near = if se.is_finite() { mean - quantile(own.nu, 1) * se } else { mean };
+/// The signal's estimate μ̂ of a look (spec item 4; STEPERR_criteria §2, §6): the near end x − t(ν)·se of its own
+/// read, never below zero. Only what this level's own pairs show clearly is taken to move with τ.
+/// - The level above's read is not carried down into it: x_above/2^{2p} is this level's signal only where the order
+///   holds from 2τ to τ, and nothing read checks that -- the ratio of the two reads is this read over the one above,
+///   the same data again. Measured (pgc1d, −26.2 MHz, 1.24 µs, Row(7)): the read above 26.9 ± 3.3 carried down said
+///   1.68 ± 0.21, the own read 1.39 ± 0.86, 704 pairs 0.11; the next level was taken on it, said 0.82, read 4.16, and
+///   the run cost 213 CPU s where doubling here costs 80.
+/// - A clear signal needs no level above: S2 5 ms rung 1 goes to the next level on its own read at 704 pairs (seeds
+///   0, 1, 2), where the carried signal kept seed 1 doubling to 2816 pairs.
+pub(crate) fn signal(own: &Read) -> f64 {
+    let near = if own.se.is_finite() { own.x - quantile(own.nu, 1) * own.se } else { own.x };
     near.max(0.0)
 }
 
@@ -84,7 +71,7 @@ pub(crate) fn far_after(own: &Read, above: Option<&Read>, groups: f64, lower: f6
         return f64::INFINITY;
     }
     let g = own.nu + 1.0;
-    let mu = signal(own, above);
+    let mu = signal(own);
     let z = if own.se > 0.0 { (own.x - mu) / own.se } else { 0.0 };
     let v = noise(mu, own.se, g);
     let v_o = match above {

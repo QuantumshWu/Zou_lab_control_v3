@@ -203,19 +203,18 @@ fn the_prices_pick_stand_double_and_finer() {
     let ahead = decide::ahead(&read, &[None]);
     assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, &count, &stand).way, Some(decide::Way::Double));
     assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, false, &count, &stand).way, None);
-    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal -- the near end of
-    // the mean on the mean's own SE, not the read's (S2 5 ms rung 1 took its loss for noise so and doubled to 2816).
-    let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
-    let own = Read { x: 3.0, se: 2.0, nu: 10.0 };
-    let (w1, w2) = (1.0 / 4.0, 1.0 / (0.5_f64 / 16.0).powi(2));
-    let mean = (w1 * 3.0 + w2 * 1.0) / (w1 + w2);
-    let near = mean - quantile(10.0, 1) / (w1 + w2).sqrt();
-    assert!(near > 0.9 && (decide::signal(&own, Some(&up)) - near).abs() < 1e-12, "{near}");
-    // No level above: a noise excursion is no signal (APP_pgc3d rung 0's worst look), a clear one is its near end
-    // (PGC3D 1 ms rung 0).
-    assert_eq!(decide::signal(&Read { x: 3.115, se: 2.576, nu: 10.0 }, None), 0.0);
+    // The signal is the read's own near end, whatever the level above read: a noise excursion is no signal (APP_pgc3d
+    // rung 0's worst look; pgc1d −26.2 MHz rung 1's Row(7), where the level above carried down said 1.68 ± 0.21 and
+    // 704 pairs read 0.11), a clear one is its near end (PGC3D 1 ms rung 0).
+    assert_eq!(decide::signal(&Read { x: 3.115, se: 2.576, nu: 10.0 }), 0.0);
+    assert_eq!(decide::signal(&Read { x: 1.393, se: 0.855, nu: 10.0 }), 0.0);
     let clear = Read { x: 11.346, se: 4.086, nu: 10.0 };
-    assert!((decide::signal(&clear, None) - (11.346 - quantile(10.0, 1) * 4.086)).abs() < 1e-12 && decide::signal(&clear, None) > 1.0);
+    assert!((decide::signal(&clear) - (11.346 - quantile(10.0, 1) * 4.086)).abs() < 1e-12 && decide::signal(&clear) > 1.0);
+    // pgc1d −26.2 MHz rung 1: with the level above's read (26.911 ± 3.328) held, the next level is still said to
+    // gain nothing on the noise and doubling to lower the far end.
+    let held = level(1.393, 0.855);
+    let ahead = decide::ahead(&held, &[Some(Read { x: 26.911, se: 3.328, nu: 10.0 })]);
+    assert!(ahead.double[0] < ahead.finer[0] && ahead.finer[0] <= ahead.now[0] * (1.0 + 1e-9), "{ahead:?}");
     // So at rung 0 on noise the next level is said to gain nothing and doubling to lower the far end.
     let noisy = level(3.115, 2.576);
     let ahead = decide::ahead(&noisy, &[None]);

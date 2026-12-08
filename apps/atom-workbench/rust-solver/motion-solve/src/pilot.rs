@@ -667,7 +667,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                     r.x,
                     r.se,
                     r.nu,
-                    decide::signal(r, above[i].as_ref()),
+                    decide::signal(r),
                     ahead.now[i],
                     ahead.double[i],
                     ahead.finer[i]
