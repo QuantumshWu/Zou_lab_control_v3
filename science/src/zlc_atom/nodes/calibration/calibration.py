@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property, lru_cache
-from math import isfinite, sqrt
+from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, ClassVar
@@ -15,7 +15,7 @@ import numpy as np
 
 from zlc_data import SITE, AxisId, AxisSpec
 from zlc_durable import strict_json_loads, write_readable_json
-from zlc_plugin.fit import fit_gaussian_spots, fit_spot_groups
+from zlc_plugin.fit import find_spots, fit_gaussian_spots, fit_spot_groups
 from zlc_plugin.statistics import proportion_interval
 
 from zlc_atom.authoring import AuthoringChoice
@@ -1680,63 +1680,6 @@ class CalibrationResult:
     report: Mapping[str, Any]
 
 
-def _background_scatter(
-    image: np.ndarray,
-    exclusion: int,
-) -> tuple[float, float, np.ndarray]:
-    """The level and the scatter of an image's BACKGROUND.
-
-    Measured where the sources are not.  A robust spread over the whole
-    picture is not the background's: an array of traps contributes its own
-    peaks to the upper half and, once the picture has been band-passed, the
-    dark rings around them to the lower half, so the spread grows with how
-    many traps there are and how bright they got.  On a real run that read
-    fourteen times the true scatter and buried every dim trap; estimated over
-    the whole picture there is no threshold that is right for both a sparse
-    array and a dense one.
-
-    So the sources are found provisionally -- anything standing clear of the
-    picture's own median -- and set aside with a spot's width around them.
-    What is left is background, and its median and MAD are what a candidate is
-    judged against.  If a picture is nothing but sources the estimate falls
-    back to the whole of it rather than to nothing at all.
-    """
-
-    from scipy import ndimage
-
-    finite = np.asarray(image, dtype=float)
-    median = float(np.median(finite))
-    quartile = float(np.quantile(finite, 0.25))
-    provisional = max(1.4826 * (median - quartile), np.finfo(float).tiny)
-    # Three sigma of the provisional estimate: generous, because the point is
-    # to REMOVE sources rather than to detect them, and an over-generous mask
-    # only costs background pixels there are plenty of.
-    sources = finite >= median + 3.0 * provisional
-    if sources.any():
-        # Dilated by the BAND-PASS's reach, not by the spot's: a source in a
-        # band-passed picture is a peak with a dark ring around it, and the
-        # ring is as fixed as the peak.
-        sources = ndimage.binary_dilation(
-            sources, structure=np.ones((int(exclusion), int(exclusion)), dtype=bool)
-        )
-    background = finite[~sources]
-    if background.size < max(16, finite.size // 20):
-        background = finite.reshape(-1)
-    level = float(np.median(background))
-    # The LOWER half of what is left: masking the sources truncates the upper
-    # tail, and a two-sided spread of a truncated sample understates the
-    # scatter.  The lower half is untouched by sources and by masking alike.
-    scatter = 1.4826 * (level - float(np.quantile(background, 0.25)))
-    return (
-        level,
-        max(
-            scatter,
-            float(np.finfo(float).eps * max(1.0, float(np.max(np.abs(finite))))),
-        ),
-        sources,
-    )
-
-
 def _refine_centers_subpixel(
     image: np.ndarray, peaks_xy: np.ndarray, spot_sigma: float,
 ) -> list[tuple[tuple[float, float], tuple[float, float] | None]]:
@@ -1842,410 +1785,6 @@ def _stable_site_order(centers_xy: np.ndarray, row_tolerance: float) -> np.ndarr
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _RunEvidence:
-    """Everything one pass over the frames can say, before it means anything."""
-
-    #: Only spatial peaks observed in an individual transition count here.
-    change_hits: np.ndarray
-    max_change_z: np.ndarray
-    total_response: np.ndarray
-    total_image: np.ndarray
-    transitions: int
-    background_sigma: float
-
-
-def _accumulate_run(
-    stack: np.ndarray,
-    *,
-    spot_sigma: float,
-    detection_sigma: float,
-    electrons_per_count: float | None = None,
-    stopped: Callable[[], None] = lambda: None,
-) -> _RunEvidence:
-    """Read the run once, keeping every quantity a later step could want.
-
-    One pass, because it is one pass: a run of two thousand large frames is
-    not walked again for the sake of tidiness.  What it keeps is where two
-    neighbouring frames changed, how large those changes were, and the light
-    on every frame for the independent average-image path.
-    """
-
-    from scipy import ndimage
-
-
-    background_sigma = max(4.0 * spot_sigma, spot_sigma + 2.0)
-    change_hits = np.zeros(stack.shape[1:], dtype=np.int64)
-    max_change_z = np.zeros(stack.shape[1:], dtype=float)
-    # Same optical FWHM ring as before, now evaluated at each actual event.
-    change_window = max(3, 2 * int(np.ceil(1.1775 * spot_sigma)) + 1)
-    outer, inner = change_window ** 2, (change_window - 2) ** 2
-    #: Every frame added up: a highly loaded site may hardly change between
-    #: neighbours, but it remains bright in the complete average.
-    total_response = np.zeros(stack.shape[1:], dtype=float)
-    total_image = np.zeros(stack.shape[1:], dtype=float)
-    transitions = 0
-    previous_smoothed: np.ndarray | None = None
-    previous_source_variance: np.ndarray | None = None
-    if electrons_per_count is not None:
-        # Exactly the finite Gaussian used by gaussian_filter, squared rather
-        # than renormalised: Var(sum(w * photons)) = sum(w**2 * photons).
-        radius = int(4.0 * spot_sigma + 0.5)
-        offsets = np.arange(-radius, radius + 1, dtype=float)
-        kernel = np.exp(-0.5 * (offsets / spot_sigma) ** 2)
-        kernel /= np.sum(kernel)
-        variance_kernel = kernel ** 2
-    # Frames are filtered many at a time, in blocks sized by memory rather than
-    # by frame count: one SciPy call over a block costs a fraction of one call
-    # per frame, and filtering makes two more copies of whatever it is given,
-    # which for a run of 2048-square frames must not be the whole run.  A Stop
-    # is read between blocks, and a block's time is set by its bytes, so 16 MB
-    # (about 0.35 s here) answers one within the host's grace; 64 MB took
-    # 1.4 s a block, and the 200-frame search took the same 7 s with either.
-    per_frame_bytes = max(1, int(np.prod(stack.shape[1:]))) * 8
-    block = max(1, min(int(stack.shape[0]), int(16_000_000 // per_frame_bytes)))
-    for start in range(0, int(stack.shape[0]), block):
-        stopped()
-        frames = np.asarray(stack[start : start + block], dtype=float)
-        total_image += np.sum(frames, axis=0)
-        smoothed = ndimage.gaussian_filter(
-            frames, sigma=(0.0, spot_sigma, spot_sigma)
-        )
-        source_variance = None
-        if electrons_per_count is not None:
-            # Background/read noise is already measured below. Add only the
-            # source's excess photon noise, in the INPUT's units; a raw ADU is
-            # not one electron. Do not infer gain from signal dtype or offset.
-            excess = np.maximum(
-                frames - np.median(frames, axis=(1, 2), keepdims=True), 0.0
-            ) / electrons_per_count
-            variance = ndimage.correlate1d(excess, variance_kernel, axis=1)
-            del excess
-            variance = ndimage.correlate1d(variance, variance_kernel, axis=2)
-            source_variance = variance[1:] + variance[:-1]
-            if previous_source_variance is not None:
-                source_variance = np.concatenate((
-                    variance[:1] + previous_source_variance[np.newaxis, ...],
-                    source_variance,
-                ), axis=0)
-            previous_source_variance = np.array(variance[-1], copy=True)
-            del variance
-        response = smoothed - ndimage.gaussian_filter(
-            frames, sigma=(0.0, background_sigma, background_sigma)
-        )
-        baseline = np.median(response, axis=(1, 2), keepdims=True)
-        response = response - baseline
-        total_response += np.sum(response, axis=0)
-        del response
-
-        # Temporal subtraction removes fixed background. Use the smoothed
-        # photon images here: abs(band-pass difference) would turn its negative
-        # annular skirts into positive, changing false spots. A transition's
-        # median removes common background drift without creating those rings.
-        # Keep the previous block's last image across filtering blocks.
-        changes = np.diff(smoothed, axis=0)
-        if previous_smoothed is not None:
-            changes = np.concatenate(
-                (smoothed[:1] - previous_smoothed[np.newaxis, ...], changes),
-                axis=0,
-            )
-        previous_smoothed = np.array(smoothed[-1], copy=True)
-        del smoothed
-        if not changes.shape[0]:
-            continue
-        change_baseline = np.median(changes, axis=(1, 2), keepdims=True)
-        magnitude = np.abs(changes - change_baseline)
-        del changes
-        noise = 1.4826 * np.median(magnitude, axis=(1, 2), keepdims=True)
-        noise = np.maximum(
-            noise,
-            np.finfo(float).eps
-            * np.maximum(1.0, np.max(magnitude, axis=(1, 2), keepdims=True)),
-        )
-        if source_variance is not None:
-            noise = np.sqrt(noise ** 2 + source_variance)
-            del source_variance
-        # Preserve identity BEFORE combining transitions. A rare site's peak
-        # can disappear in a sum (or maximum) of images from different times.
-        # The ring belongs to the same transition as its local peak, never a
-        # later average that lets more frequent neighbours erase the event.
-        ring = (
-            outer * ndimage.uniform_filter(magnitude, size=(1, change_window, change_window), mode="nearest")
-            - inner * ndimage.uniform_filter(magnitude, size=(1, change_window - 2, change_window - 2), mode="nearest")
-        ) / float(outer - inner)
-        # Score the localized change, not a bright neighbour's broad skirt.
-        # Keep the pre-contrast local scatter as the conservative scale;
-        # this is not an exact per-pixel photon-noise probability.
-        standardized = (magnitude - ring) / noise
-        del ring
-        peaks = magnitude == ndimage.maximum_filter(magnitude, size=(1, 3, 3), mode="nearest")
-        changed = peaks & (standardized >= detection_sigma)
-        change_hits += np.count_nonzero(changed, axis=0)
-        max_change_z = np.maximum(
-            max_change_z,
-            np.max(np.where(peaks, standardized, 0.0), axis=0),
-        )
-        transitions += int(magnitude.shape[0])
-    return _RunEvidence(
-        change_hits,
-        max_change_z,
-        total_response,
-        total_image,
-        transitions,
-        background_sigma,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _Admission:
-    """How high a place must stand, in each of the two statistics."""
-
-    average: np.ndarray
-    required: int
-    single_change_cut: float
-    average_z: np.ndarray
-    average_cut: float
-
-
-def _admission_thresholds(
-    stack: np.ndarray,
-    evidence: _RunEvidence,
-    *,
-    detection_sigma: float,
-) -> _Admission:
-    """The bars, measured on this run's own background rather than assumed.
-
-    A band-passed picture breaks assumed distributions in the direction that
-    invents traps, so what noise reaches here is counted where the sources
-    are not.
-    """
-
-    from scipy.special import erfc, erfcinv
-    from scipy.stats import binom
-
-    hits = evidence.change_hits
-    total_response = evidence.total_response
-    background_sigma = evidence.background_sigma
-
-    frames = int(stack.shape[0])
-    transitions = int(evidence.transitions)
-    pixels = int(hits.size)
-
-    # The second admission: the run's average, judged the same way.  Its
-    # noise is read the same robust way, and the significance a place must
-    # reach is set by the same rule the change count uses -- an image of
-    # pure background must not be expected to produce even half a site
-    # anywhere in it.  Averaging is what makes this sensitive to a trap whose
-    # individual frames are unremarkable: N frames of a persistent signal add
-    # up as N while their noise adds up as sqrt(N).
-    average = total_response / float(frames)
-    # The average's noise, measured on the average itself.  Photon noise over
-    # the root of the frame count is what a perfect sensor would leave; fixed
-    # pattern, warm pixels and background structure survive averaging
-    # unchanged, and they are what a real picture's scatter is made of.
-    # A source's footprint in a band-passed picture is the background kernel's
-    # reach, peak and dark ring together.  Every background estimate in this
-    # function excludes that much, or it is measuring the sources.
-    source_footprint = 2 * int(np.ceil(background_sigma)) + 1
-    average_baseline, average_noise, sources = _background_scatter(
-        average, source_footprint
-    )
-    background = ~sources
-
-    # How often noise alone clears the neighbouring-frame change cut, counted
-    # where the sources are not.  A band-passed difference's pixels are
-    # correlated, so its robust scatter and a Gaussian tail alone can both
-    # understate the observed rate; the larger measured/theoretical value is
-    # the floor, so a quiet stretch cannot license an easier count bar.
-    background_pixels = int(np.count_nonzero(background))
-    observed_rate = (
-        float(np.sum(hits[background]))
-        / float(transitions * background_pixels)
-        if transitions and background_pixels
-        else 0.0
-    )
-    false_rate = max(
-        observed_rate,
-        # Frame differences are judged by absolute magnitude, so the Gaussian
-        # floor is the corresponding two-sided tail.
-        float(erfc(detection_sigma / sqrt(2.0))),
-        1e-12,
-    )
-    expected_false_sites = 0.5
-    required = 1
-    for count in range(1, transitions + 1):
-        if (
-            pixels * float(binom.sf(count - 1, transitions, false_rate))
-            < expected_false_sites
-        ):
-            required = count
-            break
-    else:
-        required = max(1, transitions)
-    single_change_cut = (
-        float("inf")
-        if not transitions
-        else max(
-            detection_sigma,
-            float(
-                sqrt(2.0)
-                * erfcinv(expected_false_sites / float(pixels * transitions))
-            ),
-        )
-    )
-
-    average_z = (average - average_baseline) / average_noise
-    # How high a place must stand in the average: never below the operator's
-    # authored detection sigma, and raised further when this image's number of
-    # pixels requires a stricter family-wise Gaussian bar.  This prevents the
-    # average path from silently admitting ~4-sigma weak ghosts when the
-    # operator authored detection_sigma=6.  Candidate admission still requires
-    # a spatial local maximum.
-    average_cut = max(
-        detection_sigma,
-        float(sqrt(2.0) * erfcinv(1.0 / pixels)),
-    )
-    return _Admission(
-        average,
-        required,
-        single_change_cut,
-        average_z,
-        average_cut,
-    )
-
-
-def _candidate_peaks(
-    evidence: _RunEvidence,
-    admission: _Admission,
-    *,
-    spot_sigma: float,
-    measurement_radius: int,
-) -> tuple[list, np.ndarray]:
-    """Every place admitted by frame-change or average-image evidence.
-
-    Returns the candidates strongest first, and the temporal-change
-    significance the published quality is read from.
-    """
-
-    from scipy import ndimage
-
-    hits = evidence.change_hits
-    max_change_z = evidence.max_change_z
-    average = admission.average
-    average_z = admission.average_z
-    average_cut = admission.average_cut
-    required = admission.required
-    single_change_cut = admission.single_change_cut
-
-    # A site has to be a place the picture actually shows, and a place that
-    # can be MEASURED: within a spot's reach of the border there is no
-    # background to compare against -- the filters invent one by extending the
-    # edge, which biases every frame the same way -- and within the readout's
-    # own box of the border there is no room to read it.  ``measurement_radius``
-    # is that box, told by whoever will read it; the two reaches are the same
-    # kind of fact and take the larger.
-    margin = max(2, int(np.ceil(2.0 * spot_sigma)), int(measurement_radius))
-    inside = np.zeros(hits.shape, dtype=bool)
-    if 2 * margin < min(hits.shape):
-        inside[margin:-margin, margin:-margin] = True
-    # A place gets in either way.  Repeated moderate changes use the measured
-    # binomial bar; a site visible in only one frame uses the family-wise
-    # single-change bar over every pixel and transition.  The average path has
-    # its authored/global sigma bar for steady or highly loaded sites.
-    # Temporal identity was established at the actual transition. Do not ask
-    # any run-summary image to contain that peak again or borrow nearby hits.
-    persistent = average == ndimage.maximum_filter(average, size=3, mode="nearest")
-    changed = (hits >= required) | (max_change_z >= single_change_cut)
-    averaged = persistent & (average_z >= average_cut)
-    candidates = np.argwhere((changed | averaged) & inside)
-    ranked = sorted(
-        candidates,
-        key=lambda item: (
-            -max(
-                float(max_change_z[tuple(item)]),
-                float(average_z[tuple(item)]),
-            ),
-            int(item[0]),
-            int(item[1]),
-        ),
-    )
-    return ranked, max_change_z
-
-
-def _place_candidates(
-    ranked: list,
-    *,
-    image: np.ndarray,
-    frame_shape: tuple,
-    spot_sigma: float,
-    measurement_radius: int,
-) -> tuple[list, list]:
-    """Where each admitted place is, and one answer per trap.
-
-    First merge one-pixel raster offsets. Then compare refined centres in
-    the measured PSF core of each stronger retained representative. A core
-    is the one-sigma ellipse, not a circular readout box or the full FWHM.
-    Refit after duplicates leave the neighbour roster, before review/readout.
-    """
-
-
-    # A pixel within one of a kept peak is that peak: the pixels the kept
-    # peaks cover, looked up rather than compared with every peak.
-    peaks, covered = [], set()
-    for row, column in ranked:
-        peak = (int(row), int(column))
-        if peak not in covered:
-            peaks.append(peak)
-            covered.update((peak[0] + dy, peak[1] + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
-    while peaks:
-        peaks_xy = np.asarray(peaks).reshape(-1, 2)[:, ::-1]
-        fitted = _refine_centers_subpixel(image, peaks_xy, spot_sigma)
-        kept = []
-        # The kept representatives whose core was measured, as rows.
-        cores, core_widths, measured = np.empty((len(fitted), 2)), np.empty((len(fitted), 2)), 0
-        for index, (centre, widths) in enumerate(fitted):
-            # Compare with representatives, never with an already suppressed
-            # neighbour: proximity must not chain across distinct spots.
-            if measured and np.any(
-                np.sum(((np.asarray(centre) - cores[:measured]) / core_widths[:measured]) ** 2, axis=1) < 1.0
-            ):
-                continue
-            kept.append(index)
-            if widths is not None:
-                cores[measured], core_widths[measured] = centre, widths
-                measured += 1
-        if len(kept) == len(peaks):
-            break
-        peaks = [peaks[index] for index in kept]
-    selected: list[tuple[int, int]] = []
-    centers_list: list[np.ndarray] = []
-    dropped_at_border = 0
-    for index, (row, column) in enumerate(peaks):
-        centre, _widths = fitted[index]
-        # Checked on the PUBLISHED centre: refinement moves it by up to a
-        # pixel, so the margin its integer peak passed is not the margin it
-        # keeps.  What cannot be measured is not a site.
-        if measurement_radius and not box_fits(
-            (float(centre[0]), float(centre[1])), int(measurement_radius), frame_shape
-        ):
-            dropped_at_border += 1
-            continue
-        peak = (int(row), int(column))
-        selected.append(peak)
-        centers_list.append(centre)
-    if not selected:
-        raise ValueError(
-            "calibration frames contain no detectable sites"
-            + (
-                f" ({dropped_at_border} candidate(s) were too close to the "
-                "border to be measured)"
-                if dropped_at_border
-                else ""
-            )
-        )
-    return selected, centers_list
-
-
 def _stop_check(should_stop: Callable[[], bool] | None) -> Callable[[], None]:
     """What an analysis step calls between its parts: raises once the run's Stop is pressed."""
 
@@ -2270,48 +1809,51 @@ def detect_sites(
 ) -> SiteMap:
     """Find the traps in a run of frames, and say where each one is.
 
-    A trap announces itself in two independent ways, and a lattice contains
-    both kinds at once, so the detector admits either:
+    By the core's one spot finder (:func:`zlc_plugin.fit.find_spots`), which
+    admits a place by any of three independent evidences, each against a bar
+    measured on this run's own background:
 
     * BETWEEN NEIGHBOURING FRAMES.  Loading or unloading makes one spatially
-      shaped difference peak.  A site that loaded on only one frame therefore
-      remains a possible site even when its complete average is weak.  The
-      Its noise includes the measured background and the source's photon
-      variance when the input's electron conversion is known.
-      A difference has no direction -- that is the point of it: a weak trap
-      in its bright neighbours' band-pass dark ring is never bright on any
-      one frame, and it is still a trap.
+      shaped difference peak, so a site that loaded on only one frame remains
+      a possible site even when its complete average is weak.  A difference
+      has no direction: a weak trap in its bright neighbours' band-pass dark
+      ring is never bright on any one frame, and it is still a trap.
     * IN THE AVERAGE.  A site whose changes remain below threshold, or a highly
-      loaded site that hardly changes between neighbours, can still be plain
-      in the complete average.
+      loaded site that hardly changes between neighbours, is plain in the
+      complete average.
+    * IN ONE FRAME.  A site lit in only a few frames stands out of those
+      frames' own band-pass.
 
-    Neither alone is enough: an average-only cut loses rare loading events;
-    a difference-only cut loses sites whose state barely changes.  Both paths
-    use thresholds measured from this run rather than an arbitrary frame
-    partition or an assumed fixed noise level.
+    Each place is refined to a subpixel centre on raw photon data, and a place
+    whose refined centre lies inside a stronger site's measured one-sigma core
+    is that site.  A site whose published centre cannot carry the readout's
+    box (``box_fits``) is not a site.
 
     ``spot_sigma`` is the optics: how wide one trap's image is.
-    ``detection_sigma`` is how sure one neighbouring-frame change must be.
+    ``detection_sigma`` is how sure any evidence must be.
     ``measurement_radius`` is the box the readout will later ask for round
     each site, which a published site must be able to carry.
     ``electrons_per_count`` describes these input numbers: 1 for electrons,
     the camera's conversion for raw counts, None for an unknown conversion.
-    Unknown units do not license assuming one count is one photon.
-    ``should_stop`` is read between blocks of the run: a Stop raises
-    ``InterruptedError`` there (see :func:`calibrate`).
+    Unknown units do not license assuming one count is one photon.  Integer
+    frames are whole counts, whose rounding bounds every scatter from below.
+    ``should_stop`` is read before and after the search (inside a run, the
+    run's Stop also ends the search itself): a Stop raises
+    ``InterruptedError`` (see :func:`calibrate`).
     """
 
     stopped = _stop_check(should_stop)
 
-    # The frames' own dtype: the run is filtered in blocks, each widened to
-    # float as it is read, so the whole run is never held as float64.
+    # The frames travel in their own dtype: the finder widens a block at a
+    # time, so the whole run is never held as float64.
     stack = np.asarray(frames.values if hasattr(frames, "values") else frames)
     if stack.ndim == 2:
         stack = stack[np.newaxis, ...]
     if (
         stack.ndim != 3
         or 0 in stack.shape
-        or (stack.dtype.kind in "fc" and not np.isfinite(stack).all())
+        or stack.dtype.kind not in "biuf"
+        or (stack.dtype.kind == "f" and not np.isfinite(stack).all())
     ):
         raise ValueError("frames must be a non-empty finite stack of 2D images")
     spot_sigma = float(spot_sigma)
@@ -2329,41 +1871,43 @@ def detect_sites(
     # which places are sites.
     row_tolerance = max(2.0, float(spot_sigma))
 
-    evidence = _accumulate_run(
-        stack, spot_sigma=spot_sigma, detection_sigma=detection_sigma,
-        electrons_per_count=electrons_per_count, stopped=stopped,
+    stopped()
+    found = find_spots(
+        stack,
+        count_step=1.0 if stack.dtype.kind in "biu" else 0.0,
+        spot_sigma=spot_sigma,
+        detection_sigma=detection_sigma,
+        measurement_radius=int(measurement_radius),
+        electrons_per_count=electrons_per_count,
     )
     stopped()
-    admission = _admission_thresholds(
-        stack, evidence, detection_sigma=detection_sigma
-    )
-    stopped()
-    ranked, change_z = _candidate_peaks(
-        evidence,
-        admission,
-        spot_sigma=spot_sigma,
-        measurement_radius=int(measurement_radius),
-    )
-    selected, centers_list = _place_candidates(
-        ranked,
-        image=evidence.total_image / float(stack.shape[0]),
-        frame_shape=evidence.change_hits.shape,
-        spot_sigma=spot_sigma,
-        measurement_radius=int(measurement_radius),
-    )
-    average_z = admission.average_z
-
-    centers = np.asarray(centers_list, dtype="<f8")
+    # Checked on the PUBLISHED centre: refinement moves it by up to a pixel,
+    # so the margin its integer peak passed is not the margin it keeps.  What
+    # cannot be measured is not a site.
+    measurable = np.asarray(
+        [
+            not measurement_radius
+            or box_fits((float(x), float(y)), int(measurement_radius), stack.shape[1:])
+            for x, y in found.centers_xy
+        ],
+        dtype=bool,
+    ).reshape(-1)
+    if not measurable.any():
+        dropped_at_border = len(measurable)
+        raise ValueError(
+            "calibration frames contain no detectable sites"
+            + (
+                f" ({dropped_at_border} candidate(s) were too close to the "
+                "border to be measured)"
+                if dropped_at_border
+                else ""
+            )
+        )
+    centers = np.asarray(found.centers_xy[measurable], dtype="<f8")
     # How far a site stands out of the noise, in its own sigmas -- by whichever
     # evidence admitted it.  Reporting only temporal change would call a trap
     # that is certain in the average a marginal one.
-    quality = np.asarray(
-        [
-            max(float(change_z[row, column]), float(average_z[row, column]))
-            for row, column in selected
-        ],
-        dtype="<f8",
-    )
+    quality = np.asarray(found.quality[measurable], dtype="<f8")
     order = _stable_site_order(centers, row_tolerance)
     centers = centers[order]
     quality = quality[order]
