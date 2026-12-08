@@ -106,8 +106,9 @@ export interface LaserReflection {
 export const DEFAULT_PLATE_ANGLE_DEG=45;
 /** The most lasers a scene's list holds; a reflection is one of them (the tweezer is not in the list). */
 export const MAXIMUM_LASERS=8;
-/** The one scene schema (scene-file.ts validates files strictly against it; a version 3 file is migrated there). */
-export const SCENE_VERSION=4;
+/** The one scene schema (scene-file.ts validates files strictly against it; a version 3 or 4 file is migrated there).
+ * Version 5 (2026-12-08) may carry the scan plan (`scan`), which a version 4 reader refuses as an unknown field. */
+export const SCENE_VERSION=5;
 /** The tweezer (tweezer.ts): the trap motion holds the atom in, a section of the scene of its own. Its beam is a
  * Gaussian beam focused at the atom, given by its wavelength and by power with a waist or a numerical aperture;
  * `beam.enabled` says whether the scene has a tweezer. It has no reflection: the trap's light is this one beam. */

@@ -49,6 +49,9 @@ test('the plan is saved in the scene file, strictly; it is no input of the scene
  assert.throws(()=>validateScene(bad(s=>{s.axes.push(s.axes[0]);})),/重复/);
  assert.throws(()=>validateScene(bad(s=>{s.axes=[];})),/scan\.axes/);
  assert.throws(()=>validateScene(bad(s=>{s.axes[0].extra=1;})),/未知字段 extra/);
+ // A version 4 file is the same scene without a plan; it never had one.
+ const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,5);assert.equal(validateScene(old).scan,undefined);
+ assert.throws(()=>validateScene({...file,version:4}),/version 4 的文件没有扫描计划/);
 });
 
 test('a point is the scene with the plan\'s values written, solved for its end alone',()=>{

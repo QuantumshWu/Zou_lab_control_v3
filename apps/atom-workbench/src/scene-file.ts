@@ -1,7 +1,8 @@
 // The one scene schema (types.ts Scene, version SCENE_VERSION). A file is validated strictly
 // against it: every required field present and in range, no other field. A version 3 file -- its
-// tweezer one of its lasers, named by `tweezerId` -- is read as the scene it was (fromVersion3); a file
-// of any other version is refused with the reason.
+// tweezer one of its lasers, named by `tweezerId` -- is read as the scene it was (fromVersion3), and so is a
+// version 4 file, which is the current schema without a scan plan; a file of any other version
+// is refused with the reason.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
   LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
 import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION,defaultTweezer,lights} from './types.js';
@@ -144,7 +145,7 @@ function tweezer(value:unknown,id:(r:Reader)=>string):Tweezer{
   if(beam.reflection)fail('tweezer.beam','不能是反射光');
   return {beam};
 }
-/** A version 3 file as a version 4 one. There the tweezer was the laser `tweezerId` named: it leaves the list for the
+/** A version 3 file as the current one. There the tweezer was the laser `tweezerId` named: it leaves the list for the
  * tweezer's section; named a reflection, its source is the beam. The tweezer has no reflection: the beam's is
  * dropped. A file that named none gets the default tweezer, off. */
 function fromVersion3(input:Obj):Obj{
@@ -201,9 +202,13 @@ export function validateScene(input:unknown):Scene {
   try{return readScene(input);}catch(error){throw new Error(`场景文件不符合当前格式（version ${SCENE_VERSION}）：${error instanceof Error?error.message:String(error)}`);}
 }
 function readScene(input:unknown):Scene {
-  // A version 3 file is read as the scene it was; a file of another version is said to be one, before anything it lacks or has more.
+  // A version 3 or 4 file is read as the scene it was; a file of another version is said to be one, before anything it lacks or has more.
   const version=input&&typeof input==='object'&&!Array.isArray(input)?(input as Obj).version:SCENE_VERSION,migrated=version===3;
-  if(migrated)input=fromVersion3(input as Obj);
+  if(version===3||version===4){
+    // Neither had a scan plan; a version 4 file is otherwise the current schema.
+    if(Object.hasOwn(input as Obj,'scan'))fail('scan',`version ${version} 的文件没有扫描计划`);
+    input=migrated?fromVersion3(input as Obj):{...(input as Obj),version:SCENE_VERSION};
+  }
   else if(version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify(version)}，应为 ${SCENE_VERSION}`);
   const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display','scan']);
   const ids=new Set<string>(),id=(r:Reader):string=>{const v=r.text('id');if(!/^[A-Za-z0-9_-]+$/.test(v)||['__proto__','constructor','prototype'].includes(v)||ids.has(v))fail(r.at('id'),'非法或重复');ids.add(v);return v;};

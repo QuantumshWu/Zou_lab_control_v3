@@ -78,7 +78,7 @@ test('the scene file keeps the tweezer and the motion, no device; a file from be
     ['no motion',f=>{delete f.dynamics.motion;},/dynamics 缺少 motion/],['a motion axis',f=>{f.dynamics.motion.axis='x';},/dynamics\.motion 含有未知字段 axis/],
     ['another device',f=>{f.dynamics.motion.device='tpu';},/dynamics\.motion\.device/],
     ['no temperature',f=>{f.dynamics.motion.temperatureUK=0;},/dynamics\.motion\.temperatureUK/],['a temperature unit',f=>{f.dynamics.motion.temperatureUnit='nK';},/dynamics\.motion\.temperatureUnit/],
-    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 4）：version 为 2，应为 4$/],
+    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 5）：version 为 2，应为 5$/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
   // 丢失 is a curve a scene may show.
   const curves=defaultScene();curves.dynamics.monitoredGroupIds=[LOSS_CURVE.id,'F:ground:1'];
