@@ -493,6 +493,10 @@ pub struct SplitLayout {
     /// Per S entry, in S's order, its wave q = K_a − K_b + K_k (rad/µm): the denominator turns by q·v in the step's
     /// frame (module documentation).
     pub waves: Vec<Vec3>,
+    /// Per S entry an earlier entry it mirrors, `u32::MAX` where none: S is anti-Hermitian slot against opposite slot
+    /// (V Hermitian, the denominator of (−k; b, a) the negative of (k; a, b)'s), so the entry is −conj of that one,
+    /// its gradient too.
+    pub mirror: Vec<u32>,
     /// ħ/m (µm²/µs): the node's velocity v = (ħ/m)κ.
     pub hbar_over_mass: f64,
     /// Per product (k, k′) of folded beats (indices into `folded`) whose Ω_k + Ω_k′ is a slot of the plan and not a

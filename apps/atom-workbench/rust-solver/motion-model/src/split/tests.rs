@@ -53,6 +53,7 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         uid: Default::default(),
         folded: vec![(0, vec![(0, 1), (1, 0)])],
         waves: vec![[0.0; 3]; 2],
+        mirror: Vec::new(),
         hbar_over_mass: 0.0,
         products: vec![(0, 0, 0)],
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
@@ -247,6 +248,7 @@ fn split_into_flat_folds_a_turning_element_within_a_part() {
         uid: Default::default(),
         folded: vec![(1, vec![(0, 1)]), (2, vec![(1, 0)])],
         waves: vec![[0.0; 3]; 2],
+        mirror: Vec::new(),
         hbar_over_mass: 0.0,
         products: vec![(0, 1, 0), (1, 0, 0)],
         product_terms: vec![(0, 0, 10, 0.5), (1, 0, 10, -0.5), (1, 1, 5, 0.5), (0, 1, 5, -0.5)],

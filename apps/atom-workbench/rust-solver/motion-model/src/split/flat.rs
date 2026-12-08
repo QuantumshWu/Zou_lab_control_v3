@@ -127,6 +127,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         let other = opposite[lay.folded[fk].0 as usize].and_then(|o| lay.folded.iter().position(|f| f.0 == o));
         mirror_entry[e as usize] = other.and_then(|fo| s_index.get(&(fo, c, r)).copied());
     }
+    lay.mirror = mirror_entry.iter().enumerate().map(|(e, m)| m.filter(|&m| (m as usize) < e).unwrap_or(u32::MAX)).collect();
     let mut by_target: BTreeMap<u32, Vec<(u32, u32, i8)>> = BTreeMap::new();
     for &(t, si, v, sign) in &lay.product_terms {
         by_target.entry(t).or_default().push((si, v, if sign > 0.0 { 1 } else { -1 }));
@@ -267,7 +268,15 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
                 let (a, b) = (a as usize, b as usize);
                 let cell = base + a * n + b;
                 let q = lay.waves[entry];
+                let mirror = lay.mirror.get(entry).copied().unwrap_or(u32::MAX);
                 entry += 1;
+                if mirror != u32::MAX {
+                    // −conj of the entry it mirrors (the same sizes: nothing new for `largest`).
+                    let (sm, gm) = (s[mirror as usize], ds[mirror as usize]);
+                    s.push(-sm.conj());
+                    ds.push(gm.map(|g| -g.conj()));
+                    continue;
+                }
                 // The denominator in the step's frame: d_a − d_b − Ω_k + q·v.
                 let denominator = d[a] - d[b] - omega + q[0] * v[0] + q[1] * v[1] + q[2] * v[2];
                 let inv = 1.0 / denominator;
