@@ -11,9 +11,9 @@ import {laserWaistUm,setLaserIntensityMode,writeLaserIntensity} from '../dist/js
 import {setFrequencyBase} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
-import {setTweezer} from '../dist/js/atom-workbench/src/tweezer.js';
 import {laserSlot} from '../dist/js/atom-workbench/src/identity.js';
 import {along,field} from './directions.mjs';
+import {operators,scaleOf} from './model-operators.mjs';
 
 const DEG=Math.PI/180;
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
@@ -29,6 +29,8 @@ function helicity(laser,fields){
   // i (ε × ε*) = 2 Im(ε*) × Re(ε)... written out: i(ε×ε*)_a = 2 (Re ε_b Im ε_c − Im ε_b Re ε_c) over (a, b, c) cyclic.
   return [0,1,2].reduce((sum,a)=>{const b=(a+1)%3,c=(a+2)%3;return sum+2*(e[b][0]*e[c][1]-e[b][1]*e[c][0])*k[a];},0);
 }
+/** The default scene with a second laser, a focused far beam (the tweezer's values): `lasers[1]`. */
+const withFar=()=>{const s=defaultScene();s.lasers.push({...structuredClone(s.tweezer.beam),id:'far',name:'远失谐光'});return s;};
 const close=(a,b,tol,what)=>assert.ok(Math.abs(a-b)<=tol,`${what}: ${a} vs ${b}`);
 /** Components with a zero written +0: a turn by 180° may leave a −0. */
 const plain=v=>v.map(x=>x+0);
@@ -36,8 +38,8 @@ const plain=v=>v.map(x=>x+0);
 function pair(direction,{psi=0,chi=0,phase=0,quarterWave=false,plate=psi,reflectivity=1,mirrorPhase=0,fields}={}){
   const scene=defaultScene();if(fields)scene.fields=fields;
   const source=scene.lasers[0];Object.assign(source,{direction,polarizationAngleDeg:psi,ellipticityDeg:chi,phaseDeg:phase});
-  // The probe alone: no tweezer.
-  scene.lasers=[source];delete scene.tweezerId;const reflection=addReflection(scene,source);
+  // The probe alone: the tweezer off.
+  scene.tweezer.beam.enabled=false;const reflection=addReflection(scene,source);
   Object.assign(reflection.reflection,{quarterWave,plateAngleDeg:plate,reflectivity,phaseDeg:mirrorPhase});resolveSceneFrequencies(scene);
   return {scene,source,reflection};
 }
@@ -45,9 +47,9 @@ const GEOMETRIES=[['along the bias field (a link)',{reference:{kind:'field',id:'
   ['tilted, angles reference with an offset',{reference:{kind:'angles',thetaDeg:37,phiDeg:21},thetaDeg:28,phiDeg:-117}],['a field link with an offset',{reference:{kind:'field',id:'bias'},thetaDeg:133,phiDeg:180}]];
 
 test('a reflection follows its source: the carrier bit for bit, the switch, the opposite k, R times the power and intensity at the same waist',()=>{
-  const scene=defaultScene(),probe=scene.lasers[0],tweezer=scene.lasers[1];
+  const scene=withFar(),probe=scene.lasers[0],tweezer=scene.lasers[1];
   const a=addReflection(scene,probe),b=addReflection(scene,tweezer);
-  assert.deepEqual(scene.lasers.map(l=>l.id),['probe','probe-reflection','tweezer','tweezer-reflection'],'each reflection right under its source');
+  assert.deepEqual(scene.lasers.map(l=>l.id),['probe','probe-reflection','far','far-reflection'],'each reflection right under its source');
   assert.equal(a.name,'探测光（反射）');assert.equal(sourceOf(scene,a),probe);assert.equal(reflectionOf(scene,probe),a);assert.equal(partnerOf(scene,probe),a);assert.equal(partnerOf(scene,a),probe);
   b.reflection.reflectivity=.5;resolveSceneFrequencies(scene);
   for(const [source,reflection] of [[probe,a],[tweezer,b]]){
@@ -63,7 +65,7 @@ test('a reflection follows its source: the carrier bit for bit, the switch, the 
   assert.ok(!drivingLasers(scene).includes(a));
   // The colour is the source's; a reflection added or detached moves no other laser's.
   assert.deepEqual(scene.lasers.map(l=>laserSlot(scene,l.id)),[0,0,1,1]);
-  detachReflection(scene,a);assert.deepEqual(scene.lasers.map(l=>[l.id,laserSlot(scene,l.id)]),[['probe',0],['tweezer',1],['tweezer-reflection',1],['probe-reflection',2]]);
+  detachReflection(scene,a);assert.deepEqual(scene.lasers.map(l=>[l.id,laserSlot(scene,l.id)]),[['probe',0],['far',1],['far-reflection',1],['probe-reflection',2]]);
   assert.equal(a.reflection,undefined);assert.deepEqual(a.frequency,probe.frequency);assert.equal(captureLaserFrequencyAnchor(a).offsetMHz,captureLaserFrequencyAnchor(probe).offsetMHz);
   probe.ellipticityDeg=0;resolveSceneFrequencies(scene);assert.equal(a.ellipticityDeg,-30,'a detached laser is its own');
 });
@@ -73,7 +75,7 @@ test("the intensity is the source's exact one in every mode, and the carrier fol
   writeLaserIntensity(probe,1.2345678901,'mW/cm²');setLaserIntensityMode(probe,'na');setFrequencyBase(scene,probe,{kind:'laser',id:'tweezer'});
   const reflection=addReflection(scene,probe);
   assert.equal(laserIntensityMWcm2(reflection),1.2345678901,'the typed intensity, not one recomputed from P and NA');assert.equal(reflection.numericalAperture,probe.numericalAperture);
-  scene.lasers[2].frequency={wavelengthNm:850};resolveSceneFrequencies(scene);
+  scene.tweezer.beam.frequency={wavelengthNm:850};resolveSceneFrequencies(scene);
   assert.equal(captureLaserFrequencyAnchor(reflection).offsetMHz,captureLaserFrequencyAnchor(probe).offsetMHz,'it follows its source as the source follows the tweezer');
   assert.equal(laserWaistUm(reflection),laserWaistUm(probe),'NA mode: the waist follows the wavelength');assert.equal(laserIntensityMWcm2(reflection),laserIntensityMWcm2(probe));
   assert.equal(laserIntensityMWcm2(roundtrip(scene).lasers[1]),laserIntensityMWcm2(reflection));
@@ -144,7 +146,7 @@ test('a linear source and the λ/4 plate at 45° to it: the reflection comes bac
 });
 
 test('the scene file: a reflection round-trips, its beam is derived again on reading, and what is not a reflection is refused',()=>{
-  const scene=defaultScene(),reflection=addReflection(scene,scene.lasers[1]);Object.assign(reflection.reflection,{reflectivity:.81,phaseDeg:-45,quarterWave:true});
+  const scene=withFar(),reflection=addReflection(scene,scene.lasers[1]);Object.assign(reflection.reflection,{reflectivity:.81,phaseDeg:-45,quarterWave:true});
   scene.lasers[1].ellipticityDeg=20;resolveSceneFrequencies(scene);
   const loaded=roundtrip(scene),back=loaded.lasers.find(l=>l.id===reflection.id);
   assert.deepEqual(back,reflection);assert.deepEqual(roundtrip(loaded),loaded);
@@ -162,7 +164,7 @@ test('the scene file: a reflection round-trips, its beam is derived again on rea
     ['a missing source',f=>{f.lasers[at].reflection.of='nobody';},/lasers\[2\]\.reflection\.of 应为场景中另一束激光/],
     ['itself',f=>{f.lasers[at].reflection.of=f.lasers[at].id;},/应为场景中另一束激光/],
     ['a reflection of a reflection',f=>{const again={...structuredClone(f.lasers[at]),id:'again'};again.reflection.of=f.lasers[at].id;f.lasers.push(again);},/不能是反射光/],
-    ['two reflections of one laser',f=>{f.lasers.push({...structuredClone(f.lasers[at]),id:'second'});},/「光镊」已有反射光/],
+    ['two reflections of one laser',f=>{f.lasers.push({...structuredClone(f.lasers[at]),id:'second'});},/「远失谐光」已有反射光/],
     ['a reflectivity above one',f=>{f.lasers[at].reflection.reflectivity=1.5;},/reflection\.reflectivity/],
     ['a negative reflectivity',f=>{f.lasers[at].reflection.reflectivity=-.1;},/reflection\.reflectivity/],
     ['a mirror phase out of range',f=>{f.lasers[at].reflection.phaseDeg=200;},/reflection\.phaseDeg/],
@@ -187,20 +189,14 @@ function byHand(source,reflection){
 test('the export: a reflection is an ordinary beam -- its master model, with motion too, is that of the same beam written by hand',()=>{
   for(const quarterWave of [false,true]){
     const {scene,source,reflection}=pair({reference:{kind:'angles',thetaDeg:37,phiDeg:21},thetaDeg:28,phiDeg:-117},{psi:24,chi:31,phase:40,quarterWave,plate:-63,reflectivity:.64,mirrorPhase:73});
-    const hand=structuredClone(scene);hand.lasers[1]=byHand(source,reflection);
+    scene.tweezer.beam.enabled=true;const hand=structuredClone(scene);hand.lasers[1]=byHand(source,reflection);
     assert.deepEqual(buildFullMasterModel(scene),buildFullMasterModel(hand),quarterWave?'λ/4':'plain');
   }
-  // A tweezer focused at the atom along +x and its reflection: two Gaussian beams of the motion
-  // block, the tweezer the trap. The reflection may be the one designated: it traps as written by hand.
-  const scene=defaultScene();scene.lasers=[scene.lasers[1]];const tweezer=scene.lasers[0],reflection=addReflection(scene,tweezer);
-  const hand=structuredClone(scene);hand.lasers[1]=byHand(tweezer,reflection);
+  // With motion: a laser's reflection is a Gaussian beam of the motion block like the one written by hand.
+  const scene=defaultScene(),source=scene.lasers[0],reflection=addReflection(scene,source);
+  const hand=structuredClone(scene);hand.lasers[scene.lasers.indexOf(reflection)]=byHand(source,reflection);
   const motion={axis:'3d',temperatureUK:30},model=buildFullMasterModel(scene,scene.dynamics,motion);
-  assert.deepEqual(model,buildFullMasterModel(hand,hand.dynamics,motion));assert.equal(model.motion.trapBeamId,'tweezer');
-  const [forward,back]=model.motion.beams;
-  assert.deepEqual(plain(back.direction),forward.direction.map(v=>0-v));assert.equal(back.waistUm,forward.waistUm);assert.equal(back.intensityMWcm2,forward.intensityMWcm2);
-  setTweezer(scene,reflection);setTweezer(hand,hand.lasers[1]);
-  const mirrored=buildFullMasterModel(scene,scene.dynamics,motion);assert.equal(mirrored.motion.trapBeamId,reflection.id);
-  assert.deepEqual(mirrored,buildFullMasterModel(hand,hand.dynamics,motion));
+  assert.deepEqual(model,buildFullMasterModel(hand,hand.dynamics,motion));assert.equal(model.motion.trapBeamId,scene.tweezer.beam.id);
 });
 
 test('the MOT pair written by hand -- σ⁺ about its own k along +z and along −z, the second at phase 180° in its own frame -- is the λ/4 reflection; σ⁻ along −z is the plain one',()=>{
@@ -208,13 +204,13 @@ test('the MOT pair written by hand -- σ⁺ about its own k along +z and along �
   // hand-written beam at the opposite sign, φ = 180°.
   for(const quarterWave of [false,true]){
     const {scene,source,reflection}=pair(axis('+z'),{chi:45,quarterWave,fields:[{...field('bias',3),direction:axis('+z')}]});
-    const hand=structuredClone(scene),{reflection:_,...own}=structuredClone(reflection);
+    scene.tweezer.beam.enabled=true;const hand=structuredClone(scene),{reflection:_,...own}=structuredClone(reflection);
     hand.lasers[1]={...own,frequency:structuredClone(source.frequency),frequencyUnit:source.frequencyUnit,frequencyAnchor:structuredClone(source.frequencyAnchor),
       direction:axis('-z'),polarizationAngleDeg:0,ellipticityDeg:quarterWave?45:-45,phaseDeg:180};
-    const a=buildFullMasterModel(scene),b=buildFullMasterModel(hand),scale=Math.max(...a.drives.flatMap(d=>[...d.cos.real,...d.cos.imag].map(Math.abs)));
-    assert.equal(a.drives.length,b.drives.length);
-    a.drives.forEach((drive,j)=>{for(const part of ['cos','sin'])for(const re of ['real','imag'])drive[part][re].forEach((v,k)=>close(v,b.drives[j][part][re][k],1e-12*scale,`${quarterWave?'λ/4':'plain'} drive ${j} ${part}.${re}[${k}]`));});
-    for(const key of ['hReal','hImag'])a[key].forEach((v,k)=>close(v,b[key][k],1e-12*Math.max(1,Math.abs(v)),`${key}[${k}]`));
-    assert.deepEqual(a.collapse,b.collapse);
+    const a=operators(buildFullMasterModel(scene)),b=operators(buildFullMasterModel(hand)),scale=Math.max(...a.beams.map(beam=>scaleOf(beam.coupling)));
+    assert.deepEqual(a.beams.map(beam=>[beam.id,beam.frequencyIndex]),b.beams.map(beam=>[beam.id,beam.frequencyIndex]));
+    a.beams.forEach((beam,j)=>{for(const part of ['coupling','counterCoupling'])for(const re of ['real','imag'])beam[part][re].forEach((v,k)=>close(v,b.beams[j][part][re][k],1e-12*scale,`${quarterWave?'λ/4':'plain'} ${beam.id} ${part}.${re}[${k}]`));});
+    for(const re of ['real','imag'])a.hamiltonian[re].forEach((v,k)=>close(v,b.hamiltonian[re][k],1e-12*Math.max(1,Math.abs(v)),`H0.${re}[${k}]`));
+    assert.deepEqual(a.emission,b.emission);
   }
 });

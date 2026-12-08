@@ -436,7 +436,7 @@ fn fates() {
         eprintln!("rungs {:?} first {}; rung {rung} τ {tau} µs; lattice {} µs; end {end} µs; numbers {from}..{to}; tolerance {:e}; ready at {:.1} s", ladder.rungs.iter().take(6).collect::<Vec<_>>(), ladder.first, runner.lattice, motion_core::units::KERNEL_TOLERANCE, begun.elapsed().as_secs_f64());
         let components = setup.components();
         let groups: Vec<u64> = (from / GROUP as u64..to.div_ceil(GROUP as u64)).collect();
-        let starts: Vec<(u64, Vec<motion_stats::Start>)> = groups.par_iter().map(|&g| (g, draw_group(seed, g, &components, setup.request.temperature_uk, setup.hbar_over_mass).0)).collect();
+        let starts: Vec<(u64, Vec<motion_stats::Start>)> = groups.par_iter().map(|&g| (g, draw_group(seed, g, &components, setup.temperature_uk, setup.hbar_over_mass).0)).collect();
         let start = |n: u64| starts.iter().find(|(g, _)| *g == n / GROUP as u64).unwrap().1[(n % GROUP as u64) as usize];
         // The solve's own window table where `ZLC_WINDOWS=1` (the runs' as the pilot's), else none.
         let reads = if std::env::var("ZLC_WINDOWS").as_deref() == Ok("1") { schedule.reads.clone() } else { Reads::default() };

@@ -397,6 +397,31 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 .spin .step:disabled, .spin .step:disabled:hover { background: transparent; }
 .spin .step:disabled::after { background: var(--placeholder); }
 .spin.wide { max-width: none; }
+/* A badge column inside a value box, on the right (v2 _BindingButton; badge.ts drawBadges): one gap from the
+ * frame's inner edge, as tall as its inner rect, the badges drawn in it in device pixels. */
+.pulse-badge {
+  position: absolute; right: calc(var(--edge) + var(--edit-pad-h)); top: var(--edge); bottom: var(--edge);
+  width: var(--pulse-badge); height: auto; min-height: 0; min-width: 0; padding: 0; border: none; border-radius: 0;
+  display: block; background: transparent; cursor: pointer;
+}
+.pulse-badge:hover, .pulse-badge:active, .pulse-badge:disabled, .pulse-badge:disabled:hover { background: transparent; border-color: transparent; }
+.pulse-badge:disabled { cursor: default; }
+.pulse-badge > svg { display: block; }
+.pulse-badge circle { --badge-fill: var(--placeholder); fill: var(--badge-fill); }
+.pulse-badge circle[data-source="scan"] { --badge-fill: var(--orange-dark); }
+.pulse-badge circle[data-source="api"] { --badge-fill: var(--api-violet-dark); }
+.pulse-badge circle[data-source="config"] { --badge-fill: var(--config-green-dark); }
+/* Under the pointer each badge is its colour darker(120). */
+.pulse-badge:hover:not(:disabled) circle { fill: color-mix(in srgb, var(--badge-fill) 83.333%, black); }
+.pulse-badge text { fill: var(--surface); }
+/* A spin box with the badge inside its edit (field_room_end of a spin box: the chevrons' ink, the badge a gap
+ * before it, on a device px); the step chip and the digits stand before the badge (--spin-trailing). A scanned
+ * box wears the scan's colours. */
+.spin.badged {
+  --pulse-badge-right: round(calc(var(--edge) + var(--combo-width) / 2 + var(--chevron-half) + var(--chevron-stroke) / 2 + var(--edit-pad-h)), var(--dpx));
+  --spin-trailing: max(0px, calc(var(--pulse-badge-right) + var(--pulse-badge) - 2 * var(--edge) - var(--combo-width))); }
+.spin.badged > .pulse-badge { right: var(--pulse-badge-right); }
+.spin.badged[data-tone="scan"] > input { border-color: var(--orange); color: var(--orange-dark); }
 /* _StepChip: the step one notch moves by, left of the stepper -- a quiet
  * ghost in the chip's smaller font; under the pointer an ACCENT_TINT pill in
  * TEXT ink, SELECTED held down; disabled with its box.  The digits end the

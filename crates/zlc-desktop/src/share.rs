@@ -69,6 +69,11 @@ fn local_addresses() -> BTreeSet<IpAddr> {
     found
 }
 
+impl crate::pixels::Watcher for Share {
+    fn publish_front(&self, panel: &str, sequence: u64, front: &Front) { Share::publish_front(self, panel, sequence, front) }
+    fn retain(&self, panels: &[String]) { Share::retain(self, panels) }
+}
+
 impl Share {
     pub fn new(ui_root: PathBuf, notify: impl Fn() + Send + Sync + 'static) -> Share {
         Share(Arc::new(Inner { ui_root, notify: Box::new(notify), snapshot: Mutex::default(), fronts: Mutex::default(), clients: Mutex::default(),

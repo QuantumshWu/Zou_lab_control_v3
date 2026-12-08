@@ -26,7 +26,7 @@ test('the time T goes to the solver, and the reader takes that T\'s mean',()=>{
   assert.equal(prepareNativeSolve({scene,options:{meanHorizonUs:1e5}}).payload.options.meanHorizonUs,1e5);
   assert.equal(Object.hasOwn(prepareNativeSolve({scene,options:{}}).payload.options,'meanHorizonUs'),false);
   const states=buildFullMasterModel(scene,scene.dynamics).states,index=states.findIndex(s=>s.id===scene.dynamics.initialStateId);
-  const data={...nativeResult({states,initialIndex:index,timesUs:[0]}),assumptions:[]};
+  const data={...nativeResult({states,initialIndex:index,timesUs:[0]})};
   assert.equal(normalizeDynamicsResult(data,scene).mean.horizonUs,1e6,'the scene\'s T unless said');
   assert.equal(normalizeDynamicsResult(data,scene,undefined,1e5).mean.horizonUs,1e5);
   assert.throws(()=>normalizeDynamicsResult(data,scene,undefined,42),/长期布居时刻 T/,'no mean at another T');
@@ -35,17 +35,17 @@ test('the time T goes to the solver, and the reader takes that T\'s mean',()=>{
 /** A mean result at T `horizonUs` with the mean at both T (meanHorizons). */
 function meanData(options={}){
   const scene=defaultScene(),states=buildFullMasterModel(scene,scene.dynamics).states,index=states.findIndex(s=>s.id===scene.dynamics.initialStateId);
-  return {scene,data:{...nativeResult({states,initialIndex:index,timesUs:[0],...options}),assumptions:[]}};
+  return {scene,data:{...nativeResult({states,initialIndex:index,timesUs:[0],...options})}};
 }
 const entry=(data,T)=>data.meanHorizons.find(e=>e.horizonUs===T);
 
 test('every mean run returns the mean at both standard T: the requested T\'s is the mean itself',()=>{
-  const {scene,data}=meanData({horizonUs:1e5,meanError:.001,horizonErrors:{'1000000':.009}});
+  const {scene,data}=meanData({horizonUs:1e5,meanError:.001,horizonErrors:{'1000000':.09}});
   const result=normalizeDynamicsResult(data,scene,undefined,1e5);
   assert.deepEqual(result.horizonMeans.map(s=>s.horizonUs),HORIZONS,'one per T, in order');
   assert.deepEqual(HORIZONS,[1e5,1e6],'100 ms and 1 s: no t → ∞');
   assert.strictEqual(result.horizonMeans[0],result.mean,'the requested T\'s is the primary mean, its diagnostics and all');
-  assert.deepEqual(result.horizonMeans.map(s=>[s.estimatedError,s.withinTolerance]),[[.001,true],[.009,false]]);
+  assert.deepEqual(result.horizonMeans.map(s=>[s.estimatedError,s.withinTolerance]),[[.001,true],[.09,false]]);
   assert.equal(result.horizonMeans[1].converged,true,'outside ε is still computed, and shown with its error');
   assert.equal(result.horizonMeans[1].method,'test mean');
   assert.ok(result.horizonMeans[1].density,'each T keeps its complex density');
@@ -71,7 +71,7 @@ test('meanHorizons is read strictly, every T under the same rules',()=>{
     ['an unknown status',d=>{entry(d,1e5).status='periodic-mean';}],
     ['not requested in the list',d=>{entry(d,1e5).status='not-requested';}],
     ['a reason that is no text',d=>{entry(d,1e5).reason=7;}],
-    ['within ε claimed for an error above it',d=>{Object.assign(entry(d,1e5),{estimatedError:.02,withinTolerance:true});}],
+    ['within ε claimed for an error above it',d=>{Object.assign(entry(d,1e5),{estimatedError:.2,withinTolerance:true});}],
     ['not within for an error within ε',d=>{Object.assign(entry(d,1e5),{estimatedError:.0007,withinTolerance:false});}],
     ['within said other than true or false',d=>{entry(d,1e5).withinTolerance='yes';}],
     ['an error that is no bound',d=>{entry(d,1e5).estimatedError=-1;}],

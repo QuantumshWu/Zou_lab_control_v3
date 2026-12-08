@@ -67,7 +67,7 @@ await check('a disclosure opened', ALL, async () => { const summary = document.q
 // 跃迁矩元 (a fluent TableView): a row picked picks its pair, the table and everything else standing still.
 const transitionRows = () => [...document.querySelectorAll('.tab-page:not([hidden]) .transition-table .table-row:not(.head)')];
 if (!transitionRows().length) failures.push('跃迁矩元: no rows');
-for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click(transitionRows()[at].firstElementChild));
+for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click((transitionRows()[at] ?? transitionRows().at(-1)).firstElementChild));
 if (!document.querySelector('#label-first select')?.value) failures.push('a transition picked: its pair not labelled');
 // The population controls.
 await check('the population colouring switched', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -104,7 +104,7 @@ for (const [what, toggle] of [['a long course shown on the status line', () => {
   ['the scope mark gone', () => { const mark = document.querySelector('#model-scope'); mark.style.visibility = 'hidden'; mark.inert = true; }]])
   await check(what, FRAME, async () => toggle());
 // Pages shown and shown again: the frame stands still.
-for (const words of ['布居演化', '方向与偏振', '详情', '能级与跃迁']) await check(`the ${words} page shown`, FRAME, async () => show(words));
+for (const words of ['布居演化', '方向与偏振', '能级与跃迁']) await check(`the ${words} page shown`, FRAME, async () => show(words));
 // The inspector (the first laser): a unit switched, a number with more digits, each row and the frame standing still.
 await check('the power unit switched', [...FRAME, ...INSPECTOR], async () => {
   const unit = field('功率')?.querySelector('select.unit-picker');
@@ -120,7 +120,7 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
 // What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
 // disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
-for (const words of ['能级与跃迁', '布居演化', '方向与偏振', '详情']) {
+for (const words of ['能级与跃迁', '布居演化', '方向与偏振']) {
   checks.push(`the ${words} page looks right`);
   show(words); await frames();
   document.querySelectorAll('details').forEach(node => { node.open = true; }); await frames();

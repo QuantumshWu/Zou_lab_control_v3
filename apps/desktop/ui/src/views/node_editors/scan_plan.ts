@@ -26,7 +26,7 @@ import type { DraftEdit, NodeEditor } from "./index.js";
  * its decade against the port's unit, or null where no decimal shift reaches
  * it (a device knob's dBm and mW) -- `limits` and `currents` are the port's
  * limits and reading in those, as the device converts them (empty: only its own). */
-type Port = { port: string; label: string; unit: string; lo: number; hi: number; group: string; leaf: string;
+export type Port = { port: string; label: string; unit: string; lo: number; hi: number; group: string; leaf: string;
   /** Where the knob stands, in its unit (null: nothing says); the grid its owner puts a value on, in its unit
    * (null: any value; the native compiler plays every value on it; `whole`: the whole numbers a code, a count
    * or an int field takes); the family its owner shows it in. */
@@ -37,7 +37,7 @@ type Port = { port: string; label: string; unit: string; lo: number; hi: number;
 /** `problem`: why the value the draft holds cannot be applied (a fraction for a count), shown under its box. */
 type ApiField = { name: string; label: string; kind: "integer" | "number"; unit: string; units: [symbol: string, decade: number][]; families: Record<string, string>;
   description: string; minimum: number | null; maximum: number | null; authored: number; value: number; unavailable_reason: string; problem: string };
-type Facts = EditorFacts & {
+export type Facts = EditorFacts & {
   families: { pulse: string; api: string; device: string; manual: string };
   host_advanced: string[];
   ports: Port[];
@@ -135,7 +135,7 @@ const SWEEP_SPREAD = 0.1, SWEEP_POINTS = 5;
  * 9.9 … 10.14 µs about 10.02); a grid coarser than that spacing sweeps one grid point a value,
  * one step below to one above (a count 1, a 20 ns clock in ns 20 ns).  A knob that says nowhere it
  * stands is one point, at its lower limit: never its whole range. */
-function firstSweep(port: Port): Pick<Axis, "unit" | "values" | "range"> {
+export function firstSweep(port: Port): Pick<Axis, "unit" | "values" | "range"> {
   const family = (symbol: string): string => port.families[symbol] ?? symbol;
   const own = port.display_unit && port.units.some(([symbol]) => symbol === port.display_unit) ? port.display_unit : port.unit;
   const unit = defaultUnit(own, port.units.filter(([symbol]) => family(symbol) === family(own)).map(([symbol]) => {
@@ -535,8 +535,9 @@ export class ScanPlanEditor implements NodeEditor {
 
   /** `readOnly`: Panel Edit's Direct producer (v2 `read_only_fields`) -- the
    * same axis rows and what the plan is, without Add axis, the API values or
-   * anything written back. */
-  constructor(private edit: DraftEdit, private readOnly = false) {
+   * anything written back.  `manual`: whether an axis a hand moves is offered (a program
+   * whose every knob it sets itself has none). */
+  constructor(private edit: DraftEdit, private readOnly = false, manual = true) {
     // An API value's name stands in the label column in the room the editor
     // keeps for it (labelFloor), never setting it: the column, and every field
     // after it, stays put when a pulse that binds some is chosen.
@@ -544,6 +545,7 @@ export class ScanPlanEditor implements NodeEditor {
     this.root.append(sectionTitle("Scan plan", this.add, this.addManual), this.axes, this.unread, this.problem, this.summary,
       this.apiTitle, this.apiForm, this.parked, this.apiNote);
     if (readOnly) for (const node of [this.add, this.addManual, this.apiTitle, this.apiForm, this.parked, this.apiNote]) node.hidden = true;
+    this.addManual.hidden ||= !manual;
   }
 
   labelFloor(): number { return token("--api-label-room"); }

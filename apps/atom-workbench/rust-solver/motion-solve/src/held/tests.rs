@@ -1,0 +1,117 @@
+use super::*;
+use crate::solve;
+use motion_atom::testing;
+use motion_core::units::KERNEL_TOLERANCE;
+use motion_core::C64;
+use std::f64::consts::TAU;
+
+fn index(r: &Request, label: &str) -> usize {
+    r.states.iter().position(|l| l == label).expect("a state")
+}
+
+/// The scene `two-level-rest` held at the focus, its σ+ beam's field scaled by `strength`, the atom in `initial`.
+fn held(strength: f64, initial: &str) -> Request {
+    let mut r = testing::scene("two-level-rest");
+    r.temperature_uk = None;
+    let probe = r.beams.iter_mut().find(|b| b.id == "probe").expect("the probe");
+    for z in probe.coupling.data.iter_mut().chain(probe.counter_coupling.data.iter_mut()).chain(probe.field.iter_mut()) {
+        *z = z.scale(strength);
+    }
+    let start = index(&r, initial);
+    r.initial_density.data.fill(C64::ZERO);
+    r.initial_density[(start, start)] = C64::ONE;
+    r
+}
+
+/// Of the transition e ← g as the held atom's node holds it: (Ω, Δ, Γ) in rad/µs, Ω twice the rest element, Δ the
+/// light's detuning in the node's frame (light shifts included), Γ twice the excited state's decay.
+fn transition(r: &Request, g: &str, e: &str) -> (f64, f64, f64) {
+    let (atom, scene, tweezer, _) = light(r).unwrap();
+    let (model, _) = Model::build_whole(scene, atom, tweezer, Retained { states: (0..STATES).collect() }, 1.0).unwrap();
+    let node = model.point_node([0.0; 3], [0.0; 3], 0.0, Making::default()).unwrap();
+    let (g, e) = (index(r, g), index(r, e));
+    let rest = node.generator(0);
+    (2.0 * rest[e * STATES + g].abs(), rest[g * STATES + g].re - rest[e * STATES + e].re, -2.0 * rest[e * STATES + e].im)
+}
+
+/// The light's frequency moved so that it is `detuning` (rad/µs) from e ← g in the node's frame.
+fn tuned(mut r: Request, g: &str, e: &str, detuning: f64) -> Request {
+    let (_, now, _) = transition(&r, g, e);
+    r.frequencies_mhz[1] += (detuning - now) / TAU;
+    let (_, after, gamma) = transition(&r, g, e);
+    assert!((after - detuning).abs() < 1e-6 * gamma, "tuned to {after}, asked {detuning}");
+    r
+}
+
+/// The closed σ+ line ground-2-2 → D2-3-3 driven on resonance: the excited population is Torrey's closed form
+/// ρ_ee(t) = Ω²/(2Ω² + Γ²)·[1 − e^{−3Γt/4}(cos λt + (3Γ/4λ) sin λt)], λ = √(Ω² − Γ²/16), Ω and Γ read from the node.
+#[test]
+fn held_two_level_rabi_with_decay_is_torreys_closed_form() {
+    let mut r = tuned(held(20.0, "ground-2-2"), "ground-2-2", "D2-3-3", 0.0);
+    r.times_us = (0..41).map(|i| 0.01 * i as f64).collect();
+    let (omega, _, gamma) = transition(&r, "ground-2-2", "D2-3-3");
+    assert!(omega > gamma / 4.0, "the drive oscillates: Ω {omega}, Γ {gamma}");
+    let lambda = (omega * omega - gamma * gamma / 16.0).sqrt();
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let e = index(&r, "D2-3-3");
+    let mut worst = 0.0_f64;
+    let mut peak = 0.0_f64;
+    for (k, &t) in r.times_us.iter().enumerate() {
+        let closed = omega * omega / (2.0 * omega * omega + gamma * gamma) * (1.0 - (-0.75 * gamma * t).exp() * ((lambda * t).cos() + 0.75 * gamma / lambda * (lambda * t).sin()));
+        worst = worst.max((s.populations[k][e] - closed).abs());
+        peak = peak.max(closed);
+    }
+    assert!(peak > 0.2, "the line is driven: peak {peak}");
+    assert!(worst < 2.0 * KERNEL_TOLERANCE, "largest difference from the closed form {worst}");
+    assert_eq!(s.trajectories, 0);
+    assert!(s.beyond.is_empty());
+}
+
+/// The same line driven 100 MHz off resonance: after the transient the excited population is the closed form
+/// (Ω²/4)/(Δ² + Γ²/4 + Ω²/2) (the scattering rate is Γ times it).
+#[test]
+fn held_detuned_drive_excites_the_closed_form_share() {
+    let mut r = tuned(held(250.0, "ground-2-2"), "ground-2-2", "D2-3-3", TAU * 100.0);
+    r.times_us = vec![0.0, 1.0, 2.0];
+    let (omega, delta, gamma) = transition(&r, "ground-2-2", "D2-3-3");
+    let closed = 0.25 * omega * omega / (delta * delta + 0.25 * gamma * gamma + 0.5 * omega * omega);
+    assert!(closed > 0.02 && delta > 10.0 * gamma, "far from resonance and driven: {closed}, Δ/Γ {}", delta / gamma);
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let e = index(&r, "D2-3-3");
+    assert!((s.populations[2][e] - closed).abs() < 2.0 * KERNEL_TOLERANCE, "{} against {closed}", s.populations[2][e]);
+}
+
+/// σ+ light on F = 2 → F′ = 2 from ground-2-0: every atom ends in a state the light does not excite, ground-2-2 or
+/// F = 1; nothing stays in the other F = 2 states or in an excited state.
+#[test]
+fn held_sigma_plus_light_pumps_to_the_dark_states() {
+    let mut r = tuned(held(5.0, "ground-2-0"), "ground-2-1", "D2-2-2", 0.0);
+    r.times_us = (0..11).map(|i| 50.0 * i as f64).collect();
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let last = s.populations.last().unwrap();
+    let of = |prefix: &str| -> f64 { r.states.iter().zip(last).filter(|(l, _)| l.starts_with(prefix)).map(|(_, p)| *p).sum() };
+    let stretched = last[index(&r, "ground-2-2")];
+    let dark = stretched + of("ground-1-");
+    let bright = of("ground-2-") - stretched;
+    let excited = of("D1-") + of("D2-");
+    assert!(stretched > 0.1, "the stretched state is reached: {stretched}");
+    assert!(dark > 1.0 - 2.0 * KERNEL_TOLERANCE && bright < 2.0 * KERNEL_TOLERANCE && excited < 2.0 * KERNEL_TOLERANCE, "dark {dark}, bright {bright}, excited {excited}");
+}
+
+/// The long-time mean of the closed line driven on resonance: the steady share Ω²/(Γ² + 2Ω²) in the excited state,
+/// the rest in the ground state, with its error.
+#[test]
+fn held_long_time_mean_of_a_driven_closed_line_is_the_steady_state() {
+    let mut r = tuned(held(20.0, "ground-2-2"), "ground-2-2", "D2-3-3", 0.0);
+    r.times_us = vec![];
+    r.mean_horizons_us = vec![100.0];
+    let (omega, _, gamma) = transition(&r, "ground-2-2", "D2-3-3");
+    let closed = omega * omega / (gamma * gamma + 2.0 * omega * omega);
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let mean = &s.means[0];
+    let (g, e) = (index(&r, "ground-2-2"), index(&r, "D2-3-3"));
+    assert!((mean.populations[e] - closed).abs() < 2.0 * KERNEL_TOLERANCE, "{} against {closed}", mean.populations[e]);
+    assert!((mean.populations[g] - (1.0 - closed)).abs() < 2.0 * KERNEL_TOLERANCE);
+    assert!(mean.error < POPULATION_TARGET);
+    assert!(s.populations.len() <= 1);
+}

@@ -1,4 +1,4 @@
-// The static background's validation table (docs/population-core-delivery.md, "静态光移"):
+// The static background's validation table:
 // per scene, the largest change from the second order (van Vleck), the largest difference
 // from the exact truncated Floquet diagonalization (tests/static-shift-reference.mjs), the
 // largest bound and the largest |difference| / bound; then the update time for 1–5 static

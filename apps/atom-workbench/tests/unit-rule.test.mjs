@@ -19,6 +19,8 @@ import {INTENSITY_MWCM2,WAIST_UM,intensityReading,laserIntensityMWcm2,laserWaist
   waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from '../dist/js/atom-workbench/src/laser-intensity.js';
 
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
+/** The default scene with a second laser, a focused far beam (the tweezer's values): `lasers[1]`. */
+const focused=()=>{const s=defaultScene();s.lasers.push({...structuredClone(s.tweezer.beam),id:'far',name:'远失谐光'});return s;};
 const key=scene=>trajectoryInputsKey(scene,scene.dynamics);
 /** The inspector's unit change on an input: the digits in the box, written in the new unit. */
 const pick=(read,write,unit)=>write(typedDigits(read().value),unit);
@@ -33,7 +35,7 @@ test('the digits a unit change keeps are the operator\'s, without the float dust
 });
 
 test('power, waist and local intensity are inputs: a unit keeps the digits and changes the beam',()=>{
-  const s=roundtrip(defaultScene()),l=s.lasers[1];assert.equal(l.intensityMode,'power');
+  const s=roundtrip(focused()),l=s.lasers[1];assert.equal(l.intensityMode,'power');
   writeLaserPower(l,4,'mW');writeLaserWaist(l,1.2,'μm');const i0=laserIntensityMWcm2(l),k0=key(s);
   pick(()=>powerReading(l),(v,u)=>writeLaserPower(l,v,u),'W');
   assert.deepEqual(powerReading(l),{value:4,unit:'W'});assert.equal(l.powerMW,4000);assert.equal(laserIntensityMWcm2(l),2*4000/(Math.PI*1.2**2)*1e8);assert.notEqual(key(s),k0,'a new power is solved anew');
@@ -50,7 +52,7 @@ test('power, waist and local intensity are inputs: a unit keeps the digits and c
 });
 
 test('a computed intensity or waist converts: the same quantity in another unit',()=>{
-  const s=roundtrip(defaultScene()),l=s.lasers[1],intensity=laserIntensityMWcm2(l);
+  const s=roundtrip(focused()),l=s.lasers[1],intensity=laserIntensityMWcm2(l);
   for(const unit of ['kW/cm²','W/cm²','mW/cm²','μW/cm²']){l.intensityUnit=unit;const r=intensityReading(l);assert.equal(r.unit,unit);assert.ok(Math.abs(r.value*INTENSITY_MWCM2[unit]/intensity-1)<1e-15);assert.equal(laserIntensityMWcm2(l),intensity);}
   setLaserIntensityMode(l,'na');const waist=laserWaistUm(l);
   for(const unit of ['mm','μm','nm']){l.waistUnit=unit;const r=waistReading(l);assert.equal(r.unit,unit);assert.ok(Math.abs(r.value*WAIST_UM[unit]/waist-1)<1e-15);assert.equal(laserWaistUm(l),waist);}
@@ -65,7 +67,7 @@ test('a detuning or offset frequency is an input: the base stays, the digits sta
   const repump={...structuredClone(probe),id:'repump',name:'回泵光'};s.lasers.push(repump);setFrequencyBase(s,repump,{kind:'laser',id:'probe'});setFrequencyValue(s,repump,6.568,'GHz');
   pick(()=>frequencyValue(repump),(v,u)=>setFrequencyValue(s,repump,v,u),'MHz');
   assert.deepEqual(repump.frequency.base,{kind:'laser',id:'probe'});assert.ok(Math.abs(laserFrequencyMHz(repump)-laserFrequencyMHz(probe)-6.568)<1e-6);
-  assert.equal(roundtrip(s).lasers[2].frequencyUnit,'MHz');
+  assert.equal(roundtrip(s).lasers[1].frequencyUnit,'MHz');
 });
 
 test('an absolute frequency read in a wavelength unit becomes that wavelength, and back',()=>{
@@ -115,7 +117,7 @@ test('ν₁₂ reads as a temperature ΔE/k_B in mK, converted with the exact SI
 });
 
 test('NA mode: the waist is λ/(π·NA) at the laser\'s own wavelength and I = 2P/(π·w₀²)',()=>{
-  const s=roundtrip(defaultScene()),l=s.lasers[1];setLaserIntensityMode(l,'na');setLaserNumericalAperture(l,.5);writeLaserPower(l,10,'mW');
+  const s=roundtrip(focused()),l=s.lasers[1];setLaserIntensityMode(l,'na');setLaserNumericalAperture(l,.5);writeLaserPower(l,10,'mW');
   const lambda=299792458/laserFrequencyMHz(l);assert.ok(Math.abs(lambda-.852)<1e-12,'852 nm');assert.equal(laserWavelengthUm(l),lambda);
   const waist=lambda/(Math.PI*.5);assert.equal(laserWaistUm(l),waist);assert.equal(laserIntensityMWcm2(l),2*10/(Math.PI*waist**2)*1e8);
   // The power keeps its unit rule; the NA is dimensionless.
@@ -123,14 +125,14 @@ test('NA mode: the waist is λ/(π·NA) at the laser\'s own wavelength and I = 2
 });
 
 test('NA mode: a change of frequency moves the waist and the intensity',()=>{
-  const s=roundtrip(defaultScene()),l=s.lasers[1];setLaserIntensityMode(l,'na');const w0=laserWaistUm(l),i0=laserIntensityMWcm2(l),k0=key(s);
+  const s=roundtrip(focused()),l=s.lasers[1];setLaserIntensityMode(l,'na');const w0=laserWaistUm(l),i0=laserIntensityMWcm2(l),k0=key(s);
   setFrequencyValue(s,l,1064,'nm');
   assert.ok(Math.abs(laserWaistUm(l)/w0-1064/852)<1e-12);assert.ok(Math.abs(laserIntensityMWcm2(l)/i0-(852/1064)**2)<1e-12);assert.notEqual(key(s),k0);
   setFrequencyValue(s,l,852,'nm');assert.equal(laserIntensityMWcm2(l),i0,'the same wavelength gives back the same intensity');
 });
 
 test('switching to and from NA mode keeps the local intensity exactly',()=>{
-  let s=roundtrip(defaultScene()),l=s.lasers[1];writeLaserIntensity(l,.12345678912345678,'mW/cm²');const intensity=laserIntensityMWcm2(l);
+  let s=roundtrip(focused()),l=s.lasers[1];writeLaserIntensity(l,.12345678912345678,'mW/cm²');const intensity=laserIntensityMWcm2(l);
   for(const [from,to] of [['intensity','na'],['na','intensity'],['intensity','power'],['power','na'],['na','power'],['power','intensity']]){
     assert.equal(l.intensityMode,from);setLaserIntensityMode(l,to);assert.equal(laserIntensityMWcm2(l),intensity,`${from} → ${to}`);s=roundtrip(s);l=s.lasers[1];assert.equal(laserIntensityMWcm2(l),intensity,`${from} → ${to}, saved`);
   }
@@ -139,7 +141,7 @@ test('switching to and from NA mode keeps the local intensity exactly',()=>{
 });
 
 test('an NA-mode scene survives the scene file, also when its laser follows another one',()=>{
-  const s=roundtrip(defaultScene()),[probe,l]=s.lasers;setLaserIntensityMode(l,'na');setLaserNumericalAperture(l,.42);writeLaserPower(l,3,'μW');l.waistUnit='nm';l.intensityUnit='W/cm²';
+  const s=roundtrip(focused()),[probe,l]=s.lasers;setLaserIntensityMode(l,'na');setLaserNumericalAperture(l,.42);writeLaserPower(l,3,'μW');l.waistUnit='nm';l.intensityUnit='W/cm²';
   setFrequencyBase(s,l,{kind:'laser',id:'probe'});
   const back=roundtrip(s),b=back.lasers[1];
   for(const field of ['intensityMode','numericalAperture','powerMW','powerUnit','waistUnit','intensityUnit'])assert.equal(b[field],l[field],field);
@@ -149,7 +151,7 @@ test('an NA-mode scene survives the scene file, also when its laser follows anot
 });
 
 test('an NA outside 0 < NA ≤ 1 is refused with its reason, in the inspector and in a file',()=>{
-  const s=roundtrip(defaultScene()),l=s.lasers[1];setLaserIntensityMode(l,'na');const before=JSON.stringify(l);
+  const s=roundtrip(focused()),l=s.lasers[1];setLaserIntensityMode(l,'na');const before=JSON.stringify(l);
   for(const value of [0,-.1,1.2,NaN,Infinity])assert.throws(()=>setLaserNumericalAperture(l,value),/0 < NA ≤ 1/);
   assert.equal(JSON.stringify(l),before,'a refused NA changes nothing');setLaserNumericalAperture(l,1);assert.equal(l.numericalAperture,1);
   const file=JSON.parse(JSON.stringify(s));file.lasers[1].numericalAperture=1.5;assert.throws(()=>validateScene(file),/0 < NA ≤ 1/);
@@ -159,7 +161,7 @@ test('an NA outside 0 < NA ≤ 1 is refused with its reason, in the inspector an
 
 test('a saved intensity anchor is kept bit for bit while its inputs stand',()=>{
   // A power-mode beam saved with its exact intensity anchor (1 ULP off the formula) keeps it.
-  const file=JSON.parse(JSON.stringify(roundtrip(defaultScene()))),t=file.lasers[1];
+  const file=JSON.parse(JSON.stringify(roundtrip(focused()))),t=file.lasers[1];
   const exact=2*t.powerMW/(Math.PI*t.waistUm**2)*1e8,saved=exact*(1+Number.EPSILON);t.intensityAnchor={intensityMWcm2:saved,viewKey:JSON.stringify(['power',t.powerMW,t.waistUm])};t.intensityMWcm2=saved;
   const loaded=validateScene(file);assert.equal(laserIntensityMWcm2(loaded.lasers[1]),saved);
   // Another power is another intensity: the anchor no longer holds.

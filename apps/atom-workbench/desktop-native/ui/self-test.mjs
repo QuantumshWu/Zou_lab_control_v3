@@ -9,7 +9,7 @@ export function installSelfTest({adapter,postNative}){
  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const expected=config.request;
  const snapshot=()=>({dynamicsSelected:document.querySelector('.tab[data-view="dynamics"]')?.getAttribute('aria-selected')==='true',
-  chartSvg:!!document.querySelector('#population-chart svg'),populationFresh:document.querySelector('#app')?.dataset.populationFresh,
+  chartDrawn:!!document.querySelector('#population-chart .panel canvas:not([hidden])'),populationFresh:document.querySelector('#app')?.dataset.populationFresh,
   summary:document.querySelector('#summary')?.textContent?.slice(0,600),chartCaption:document.querySelector('#population-caption')?.textContent?.slice(0,600),
   storedScenePresent:localStorage.getItem('rb87-workbench-demo-v4')!==null,storageKeys:Object.keys(localStorage),
   width:innerWidth,height:innerHeight,visibility:document.visibilityState});
@@ -42,8 +42,10 @@ export function installSelfTest({adapter,postNative}){
   report.fetchToFinalMs=performance.now()-firstFetchAt;report.clickToFinalMs=clickAt===undefined?null:performance.now()-clickAt;
   // Observe the actual client’s parsing/state update and DOM paint, rather
   // than treating the transport result alone as successful UI delivery.
-  await delay(60);const dom=snapshot();
-  if(!dom.dynamicsSelected||!dom.chartSvg||dom.populationFresh!=='true')throw Error('Validated response did not become a fresh Population chart in the real app: '+JSON.stringify(dom));
+  // The plot's picture comes from the plots' thread after the page committed the result: awaited until the watchdog ends the test.
+  let dom;do{await delay(60);dom=snapshot();}while(!finished&&dom.dynamicsSelected&&dom.populationFresh==='true'&&!dom.chartDrawn);
+  if(finished)return;
+  if(!dom.dynamicsSelected||!dom.chartDrawn||dom.populationFresh!=='true')throw Error('Validated response did not become a fresh Population chart in the real app: '+JSON.stringify(dom));
   await finish(true);
  }
  async function observe(response,body,started,requestIndex){

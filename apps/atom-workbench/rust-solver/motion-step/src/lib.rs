@@ -8,6 +8,7 @@
 //!
 //! The public surface is what is re-exported here (`03_engineering.md` §1; `14_step.md` §11).
 
+mod average;
 mod brownian;
 mod domain;
 mod kernel;
@@ -20,6 +21,7 @@ mod step;
 mod trajectory;
 mod windows;
 
+pub use average::{Average, Averaged, Mean};
 pub use reference::{stable, Stability};
 pub use step::{Refused, Step};
 pub use photon::LINES;

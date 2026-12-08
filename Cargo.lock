@@ -2986,7 +2986,6 @@ dependencies = [
 name = "zlc-desktop"
 version = "0.1.0"
 dependencies = [
- "base64",
  "png",
  "rayon",
  "serde_json",
@@ -3006,6 +3005,7 @@ dependencies = [
  "zlc-pulse",
  "zlc-pulse-editor",
  "zlc-resources",
+ "zlc-shell",
  "zlc-workbench",
 ]
 
@@ -3115,6 +3115,21 @@ dependencies = [
 [[package]]
 name = "zlc-resources"
 version = "0.1.0"
+
+[[package]]
+name = "zlc-shell"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "tao",
+ "webview2-com",
+ "windows-core",
+ "windows-sys 0.61.2",
+ "wry",
+ "zlc-core",
+ "zlc-plot",
+]
 
 [[package]]
 name = "zlc-text"

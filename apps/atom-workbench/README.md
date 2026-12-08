@@ -6,7 +6,7 @@ Zou Lab Control v3 and distributed as an independent Windows application.
 ## Run and share
 
 Run `atom_workbench.exe` at the repository root. The same EXE can be copied to
-another computer: the interface, Rust solver and numerical libraries are inside
+another computer: the interface and the Rust solver are inside
 it. It uses the system WebView2 Runtime. Application resources are read in
 memory; WebView2 keeps its normal user profile and saved scenes in the user's
 application-data directory.
@@ -24,11 +24,7 @@ bin\scripts\build_atom_workbench.bat
 
 The build reads the current shared v3 UI sources, compiles the interface and
 native worker, embeds the resources, and replaces the root EXE only after the
-new build succeeds. `-Run` starts it after building. `-RebuildNumerics` also
-rebuilds the pinned native numerical libraries.
-
-The first build downloads checksum-pinned build dependencies into `.cache/`.
-These inputs and build products are not application runtime dependencies.
+new build succeeds. `-Run` starts it after building.
 
 ## Source layout
 
@@ -37,7 +33,7 @@ These inputs and build products are not application runtime dependencies.
 | `src/`, `index.html`, `style.css` | Workbench interface and atomic model construction |
 | `rust-solver/` | Density-matrix numerical kernel and its scoped tests |
 | `desktop-native/` | Standalone WebView2 host, embedded worker and in-memory resources |
-| `native/` | Native dependency lock, small bridge sources and redistribution notices |
+| `native/` | The numerical source input policy and redistribution notices |
 | `scripts/` | Reproducible build, package and validation entry points |
 | `tests/` | Interface, model and protocol regression tests |
 | `../desktop/ui/` | Shared v3 widgets, typography and style tokens; no copied widget fork |
@@ -49,38 +45,35 @@ entry is `tools/atom_workbench.ps1`; the independent package entry is
 
 ## Numerical scope
 
-Every request (schema `rb87-full/2`) is solved by the population core in
-`rust-solver/population-core`; the worker in `rust-solver/src` speaks the
-JSONL protocol and defines the one result contract
-(`lattice_core_adapter.rs`). The complete 32-state Hamiltonian, drives and
-collapse operators of the TypeScript model are kept: the core works on the
-Fourier envelopes of the request's own frame and never drops a coupling
-because it is small or labelled forbidden.
+Every request (schema `rb87-full/2`) is solved by one solver, the `rust-solver`
+workspace crates `motion-core`, `motion-atom`, `motion-model`, `motion-step`,
+`motion-stats` and `motion-solve` (the entry); the worker in `rust-solver/src`
+speaks the JSONL protocol and defines the one result contract (`adapter.rs`).
+The request's `motion` block is the sole definition of the physics.
 
-- The folded Fourier lattice: near-resonant charge steps (the beats between
-  lasers) are explicit couplings between lattice modes; far steps (the
-  tweezer and every counter-rotating harmonic) are folded statically at
-  second order into the near couplings, and every remainder of the fold is
-  charged as a bound.
+Without motion (the block names neither an axis nor a temperature) the atom is
+held at the tweezer's focus: the special case of the moving atom that stays at
+one point. The same scene Hamiltonian and the same treatment of the light's
+frequencies are solved on the complete 32-state model as the exact ensemble
+average -- the density matrix itself, no trajectories and no reduction to the
+ground states (the reduction is the price paid for sampling; the ensemble
+average is computed once and does not pay it).
+
+- Finite-time trajectories, up to 10 s with at most 2000 samples (a longer
+  or denser grid is refused with the reason), each sample with its own
+  estimated error.
 - Long-time means p̄(T) at T = 100 ms and 1 s (there is no t -> infinity
   mean): the state at T of the initial density with only its fast
-  oscillations averaged out, from one run for both horizons, each with its
-  own estimated error. The slowest eigenpairs give the slowest relaxation
-  time: at a T shorter than it p̄(T) is still relaxing.
-- Models without lasers are static: the same pipeline on the lattice's
-  centre block alone.
-- Finite-time trajectories, up to 10 s with at most 2000 samples (a longer
-  or denser grid is refused with the reason): rational Krylov with lattice-translation
-  augmentation and a Galerkin reduced model, its basis, near-shell and fold
-  errors propagated through the dressed blocks; beyond 1 ms the trajectory
-  continues as the expansion in the slow eigenmodes.
+  oscillations averaged out, on the same operators as the trajectory, each
+  with its own estimated error, and the slowest relaxation time: at a T
+  shorter than it p̄(T) is still relaxing.
 
 Motion (运动, on by default; docs/ui-design.md §6.20–§6.21): a single atom moving in 3D
 in the optical tweezer the operator designates (设为光镊; the motion block's
 `trapBeamId`), semiclassically, served by the `rust-solver` workspace crates
 `motion-core`, `motion-atom`, `motion-model`, `motion-step`, `motion-stats` and
-`motion-solve` (the entry; one 8-state path) through `src/motion_adapter.rs`.
-A request whose model carries the `motion` block is a trajectory alone; only 3D
+`motion-solve` (the entry; one 8-state path) through `src/adapter.rs`.
+A request of a moving atom is a trajectory alone; only 3D
 motion is served. Each trajectory is a quantum-jump trajectory of the internal
 state, carried by a classical centre of mass: between jumps the atom moves under
 the mean force on its internal state; a jump gives the emitted photon's recoil
@@ -124,17 +117,16 @@ and its result name no device (an older request's `options.device`, "gpu" or
 "cpu", is accepted and computed on the CPU). Nothing is started, awaited or shown
 for a GPU when the app starts. A GPU engine is to follow as separate code.
 
-Every request asks for the same absolute population error,
-`populationTolerance: 0.01` on the probability scale (1%); it is not a user
-setting. The estimates are calibrated a-posteriori estimates (checked against
-independent references), not certified bounds; a safety factor of 1.5 is
-applied. A result that does not reach the target is reported as a failure,
-never as a relaxed result.
+Every solve is run to the same absolute population error, 0.05 on the
+probability scale (5%), the solver's own target; it is not a user setting and
+no request carries it. A result states the target it was run to and its
+estimated error at every sample; one that does not reach the target is
+returned with its errors and marked, never withheld.
 
-Every enabled laser is an explicit drive of the master equation, with its co-
-and counter-rotating terms on every allowed D1/D2 dipole, whatever its
-detuning. Spontaneous emission has one collapse operator per photon
-polarization across both D lines and both ground F (no secular
+Every enabled laser couples every allowed D1/D2 dipole, whatever its
+detuning; the tweezer's counter-rotating coupling is in the model, the other
+beams' is not (rotating-wave approximation, said in the result's notes).
+Spontaneous emission is across both D lines and both ground F (no secular
 approximation). The static H0 holds the magnetic field and, for every laser,
 the second-order shift through the states outside the 32-state model and the
 Rb⁺ core polarizability. A laser's "显示光移" switch only adds its all-order

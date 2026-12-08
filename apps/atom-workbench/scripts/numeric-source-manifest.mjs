@@ -4,7 +4,7 @@ import {readFileSync,readdirSync,lstatSync,realpathSync,existsSync} from 'node:f
 import {resolve,relative,join,extname,isAbsolute,sep} from 'node:path';
 import {createHash} from 'node:crypto';
 export const NUMERIC_INPUT_POLICY='native/numeric-source-inputs.json';
-export const NUMERIC_MANIFEST_SCHEMA='atom-static-numerics/2';
+export const NUMERIC_MANIFEST_SCHEMA='atom-static-numerics/3';
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const within=(root,path)=>{const r=relative(root,path);return r===''||(!isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+sep));};
 function inputPath(app,path){

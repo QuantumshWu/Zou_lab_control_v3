@@ -2,9 +2,6 @@ import type {Level} from './types.js';
 import {POPULATION_TOLERANCE} from './types.js';
 import {POPULATION_GROUPS} from './population-selection.js';
 import {MOTION_AXES} from './motion.js';
-/** The semiclassical 3D motion's population accuracy target (absolute): its trajectories are run
- * until each sample's total estimated error lies within it (rust-solver/motion units.rs `POPULATION_TARGET`). */
-export const SEMICLASSICAL_POPULATION_TARGET=0.05;
 /** The semiclassical 3D motion's validated regime: k_B T ≥ SEMICLASSICAL_REGIME ħω on every axis
  * (rust-solver/motion units.rs `CLASSICAL`); its result marks each sample (`classical`). */
 export const SEMICLASSICAL_REGIME=4;
@@ -29,10 +26,9 @@ export interface PopulationAccuracy {
   scope:{states:32;samples:number;groups:string[]};
 }
 /** Explicit population-output qualification; never a density/PSD claim. `tolerance` is the
- * target the solve was run to: POPULATION_TOLERANCE, or the semiclassical 3D motion's own
- * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample.
+ * target the solve was run to (POPULATION_TOLERANCE), against which it reports its total estimated error per sample.
  * `ledgerSays`: a motion result whose ledger flags or hints something -- the only way it may be
- * partial with no population sample beyond or unread (motion_adapter.rs `motion_short`). */
+ * partial with no population sample beyond or unread (adapter.rs `motion_short`). */
 export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE,ledgerSays=false):PopulationAccuracy {
   const invalid=():never=>{throw new Error('Invalid complete populationAccuracy contract');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
@@ -47,7 +43,7 @@ export function readPopulationAccuracy(value:unknown,samples:number,tolerance=PO
   if(!Array.isArray(errors)||errors.length!==samples||!errors.every(e=>e===null||finite(e))||Math.max(0,...errors.filter(finite))!==error)invalid();
   // `beyond` lists exactly the samples whose number is above the tolerance and `unread` exactly those without one, each
   // increasing and absent when empty; partial wherever either has any, and else only where a motion result's ledger
-  // says what is beyond or unread (motion_adapter.rs `result`).
+  // says what is beyond or unread (adapter.rs `result`).
   const listed=(key:'beyond'|'unread',where:(e:number|null)=>boolean):number[]=>{
     const want=(errors as (number|null)[]).flatMap((e,k)=>where(e)?[k]:[]),got=a[key];
     if(want.length?!Array.isArray(got)||JSON.stringify(got)!==JSON.stringify(want):got!==undefined)invalid();return want;};
@@ -91,7 +87,7 @@ export interface Distributions {grid:number[];samples:number[];probabilities:num
 /** A target's a-priori total in a motion solve's ledger, at the output where it takes most of the target, and the target
  * there; null where no output of its kind has a number (none looked at, or no estimate anywhere: never a stand-in). */
 export interface LedgerTotal {error:number;target:number}
-/** A motion solve's approximation ledger (`diagnostics.approximations`, motion_adapter.rs `approximations`): the
+/** A motion solve's approximation ledger (`diagnostics.approximations`, adapter.rs `approximations`): the
  * totals of the populations, of T, of the mean velocity and of the push, and each part of the account in the engine's
  * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs)
  * and what the engine did about it; `flagged`, when present, says where an output's total error is above a target;
@@ -102,7 +98,7 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
  * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
  * axis's trap frequency at the trap's bottom (`trapFrequencyKHz`, ω/2π, the one the engine used), m⟨v²⟩/ħω − ½ (⟨v²⟩
- * with the mean velocity in it), both over one trap period of the axis about the sample (motion-chart.ts
+ * with the mean velocity in it), both over one trap period of the axis about the sample (motion-text.ts
  * `TEMPERATURE_WINDOW`); the total temperature (T_x + T_y + T_z)/3 with its total error (model, time step and
  * statistics together: the one number the engine stops on), both the engine's; an error null where the engine has
  * none (no look at t = 0, too few atoms held, or unread -- never zero); T and the total T null with their errors
@@ -115,8 +111,8 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * (grid: positions from the focus, μm). Everything but the loss and the photons describes the atom still held. The
  * photons (`photonsPerAtom`, absent in a result made before 2026-12-06): per sample the photons emitted per atom since
  * t = 0 on the D2 line (780 nm) and the D1 line (795 nm), over every atom counted there -- a lost atom with what it
- * emitted until it was lost --, null where no atom is counted; under no target, no error (motion-chart.ts
- * `photonSeries`). Its trajectories and time step, and its approximation ledger. It ran on the CPU, the one device
+ * emitted until it was lost --, null where no atom is counted; under no target, no error (plot-data.ts
+ * `photonData`). Its trajectories and time step, and its approximation ledger. It ran on the CPU, the one device
  * there is. */
 export interface MotionResult {
   temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];
@@ -126,14 +122,14 @@ export interface MotionResult {
   approximations:ApproximationLedger;
 }
 /** The motion block of a result on the grid `timesUs` and the motion entries of its diagnostics,
- * read strictly (rust-solver/src/motion_adapter.rs). */
+ * read strictly (rust-solver/src/adapter.rs). */
 export function readMotionResult(value:unknown,diagnostics:Record<string,unknown>,timesUs:readonly number[]):MotionResult {
   const invalid=():never=>{throw new Error('Invalid motion result');};
   const samples=timesUs.length;
   const object=(v:unknown,keys:readonly string[],optional:readonly string[]=[]):Record<string,unknown>=>{
     if(!v||typeof v!=='object'||Array.isArray(v)||!keys.every(key=>Object.hasOwn(v,key))||!Object.keys(v).every(key=>keys.includes(key)||optional.includes(key)))invalid();return v as Record<string,unknown>;};
   const series=(v:unknown,length:number,admits:(x:number)=>boolean):number[]=>{if(!Array.isArray(v)||v.length!==length||!v.every(x=>typeof x==='number'&&Number.isFinite(x)&&admits(x)))invalid();return [...(v as number[])];};
-  // An error bar: null where the engine has none (t = 0, too few atoms held, or unread: motion_adapter.rs).
+  // An error bar: null where the engine has none (t = 0, too few atoms held, or unread: adapter.rs).
   const errors=(v:unknown):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&x>=0)))invalid();return [...(v as (number|null)[])];};
   // A reading the engine may not have (null): a held atoms' value where too few atoms are held.
   const readings=(v:unknown,admits:(x:number)=>boolean):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&admits(x))))invalid();return [...(v as (number|null)[])];};
@@ -180,7 +176,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
  * order. */
 export const SOLVE_STEPS=['model','scout','pilot','product'] as const;
 export type SolveStep=typeof SOLVE_STEPS[number];
-/** Where a running motion solve's pipeline stands (rust-solver/src/motion_adapter.rs `stage`), sent as a step begins
+/** Where a running motion solve's pipeline stands (rust-solver/src/adapter.rs `stage`), sent as a step begins
  * and as its numbers change: its step; the rung τ (μs) the scout, the pilot or the product runs at (`stepUs`); and,
  * where the engine sends one, a product batch's number from 1, the trajectories in hand, the number it brings the run
  * to and its looks' largest total over its target (`worst`: 1 or below at every look stops the run; absent where it is
@@ -221,5 +217,5 @@ export interface DynamicsResult {
   /** Estimated error of returned populations and all declared groups only. */
   populationAccuracy?:PopulationAccuracy;
   /** The finite trajectory's method; a mean-only result has none. */
-  method?:string;assumptions:string[];
+  method?:string;
 }

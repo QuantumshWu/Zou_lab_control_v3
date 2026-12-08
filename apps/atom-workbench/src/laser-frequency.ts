@@ -1,5 +1,6 @@
 import { RB87, captureLaserFrequencyAnchor, expressionAnchor, expressionKey, resolveSceneFrequencies } from './physics.js';
-import type { DetuningUnit, FrequencyBaseSpec, FrequencyDisplayUnit, FrequencyExpr, Laser, LaserFrequencyAnchor, Scene, SpectralLine, ZeroFieldTransition } from './types.js';
+import type { DetuningUnit, FrequencyBaseSpec, FrequencyDisplayUnit, FrequencyExpr, Laser, LaserFrequencyAnchor, LightScene, Scene, SpectralLine, ZeroFieldTransition } from './types.js';
+import { lights } from './types.js';
 
 export const DETUNING_UNITS: readonly DetuningUnit[] = ['Hz','kHz','MHz','GHz','THz'];
 export const DETUNING_UNIT_MHZ: Readonly<Record<DetuningUnit,number>> = {
@@ -37,30 +38,30 @@ export function naturalDetuningUnit(detuningMHz:number):DetuningUnit {
 // ---------------------------------------------------------------- the frequency expression (ui-design.md §1.2–1.3)
 /** A laser or a reference frequency: an object whose frequency is defined. */
 export type DefinedFrequency={id:string;name:string;frequency:FrequencyExpr;frequencyUnit:FrequencyDisplayUnit;frequencyAnchor?:LaserFrequencyAnchor};
-type FrequencyScene=Pick<Scene,'lasers'|'referenceFrequencies'>;
+type FrequencyScene=LightScene&Pick<Scene,'referenceFrequencies'>;
 type Carrier={line:SpectralLine;offsetMHz:number};
 const WAVELENGTH_NM:Readonly<Record<'nm'|'μm',number>>={nm:1,'μm':1e3};
 const isWavelength=(unit:FrequencyDisplayUnit|undefined):unit is 'nm'|'μm'=>unit==='nm'||unit==='μm';
 
 /** The key of a defined object in the scene's frequency graph. */
-export function objectKey(scene:FrequencyScene,object:DefinedFrequency):string {return scene.lasers.includes(object as Laser)?`laser:${object.id}`:`reference:${object.id}`;}
+export function objectKey(scene:FrequencyScene,object:DefinedFrequency):string {return lights(scene).includes(object as Laser)?`laser:${object.id}`:`reference:${object.id}`;}
 export function objectOf(scene:FrequencyScene,key:string):DefinedFrequency|undefined {
   const [kind,id]=[key.slice(0,key.indexOf(':')),key.slice(key.indexOf(':')+1)];
-  return kind==='laser'?scene.lasers.find(l=>l.id===id):kind==='reference'?scene.referenceFrequencies.find(r=>r.id===id):undefined;
+  return kind==='laser'?lights(scene).find(l=>l.id===id):kind==='reference'?scene.referenceFrequencies.find(r=>r.id===id):undefined;
 }
 const followsKey=(object:DefinedFrequency):string|undefined=>{const f=object.frequency;return f&&'base' in f&&(f.base.kind==='laser'||f.base.kind==='reference')?`${f.base.kind}:${f.base.id}`:undefined;};
 /** The base an expression is written against ('absolute' for a wavelength). */
 export function expressionBase(expr:FrequencyExpr):FrequencyBaseSpec {return 'wavelengthNm' in expr?{kind:'absolute'}:expr.base;}
 /** Every object that follows `key`, directly or through others. */
 export function followers(scene:FrequencyScene,key:string):string[] {
-  const all=[...scene.lasers,...scene.referenceFrequencies],found:string[]=[],queue=[key];
+  const all=[...lights(scene),...scene.referenceFrequencies],found:string[]=[],queue=[key];
   while(queue.length){const at=queue.shift()!;for(const o of all){const k=objectKey(scene,o);if(followsKey(o)===at&&!found.includes(k)){found.push(k);queue.push(k);}}}
   return found;
 }
 /** The object's carrier, resolved with the scene. */
 export function objectAnchor(scene:FrequencyScene,object:DefinedFrequency):Carrier {
   resolveSceneFrequencies(scene);
-  if(scene.lasers.includes(object as Laser))return captureLaserFrequencyAnchor(object as Laser);
+  if(lights(scene).includes(object as Laser))return captureLaserFrequencyAnchor(object as Laser);
   if(!object.frequencyAnchor)throw new Error('频率尚未解析。');return object.frequencyAnchor;
 }
 const difference=(a:Carrier,b:Carrier)=>(a.offsetMHz-b.offsetMHz)+(a.line===b.line?0:(RB87[a.line].frequencyHz-RB87[b.line].frequencyHz)/1e6);
@@ -120,9 +121,12 @@ export function setFrequencyValue(scene:FrequencyScene,object:DefinedFrequency,v
 }
 /** What the definition's value is called. */
 export function frequencyValueLabel(object:DefinedFrequency):string {
-  const f=object.frequency;
-  if('wavelengthNm' in f)return '波长 λ';
-  return f.base.kind==='absolute'?'频率 ν':f.base.kind==='transition'?'失谐 Δ':'偏频 Δ';
+  const f=object.frequency,symbol=frequencyValueSymbol(object);
+  return `${'wavelengthNm' in f?'波长':f.base.kind==='absolute'?'频率':f.base.kind==='transition'?'失谐':'偏频'} ${symbol}`;
+}
+/** The definition's value as a symbol: a wavelength λ, an absolute frequency ν, a difference Δ. */
+export function frequencyValueSymbol(object:DefinedFrequency):string {
+  const f=object.frequency;return 'wavelengthNm' in f?'λ':f.base.kind==='absolute'?'ν':'Δ';
 }
 /** The base at the end of an object's chain: a zero-field transition or absolute. */
 function rootBase(scene:FrequencyScene,object:DefinedFrequency):FrequencyBaseSpec {
@@ -133,6 +137,6 @@ function rootBase(scene:FrequencyScene,object:DefinedFrequency):FrequencyBaseSpe
  * zero-field or absolute base its own chain ends in, their frequencies unchanged. Their names. */
 export function releaseFollowers(scene:FrequencyScene,object:DefinedFrequency):string[] {
   const key=objectKey(scene,object),root=rootBase(scene,object),names:string[]=[];
-  for(const o of [...scene.lasers,...scene.referenceFrequencies])if(followsKey(o)===key){setFrequencyBase(scene,o,root);names.push(o.name);}
+  for(const o of [...lights(scene),...scene.referenceFrequencies])if(followsKey(o)===key){setFrequencyBase(scene,o,root);names.push(o.name);}
   return names;
 }

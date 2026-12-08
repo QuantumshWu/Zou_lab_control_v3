@@ -9,7 +9,7 @@ function zeroScene() {
   const s=defaultScene();s.fields[0].magnitudeG=0;s.lasers[0].direction=spherical(0,0);
   // Isolate one beam for these spectroscopy sum-rule tests; the product's
   // default scene also includes an enabled far-detuned tweezer.
-  s.lasers=s.lasers.filter(l=>l.id==='probe');s.lasers[0].frequency={base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0};
+  s.tweezer.beam.enabled=false;s.lasers[0].frequency={base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0};
   s.dynamics.initialStateId='ground-2-2';s.lasers[0].ellipticityDeg=45;
   return s;
 }

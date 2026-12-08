@@ -4,7 +4,7 @@
 //   references' own specification): the app scene, and the native request the app sends for it (a motion trajectory,
 //   device "cpu"; a scene's `mass` multiplies the request's: R10's held atom);
 // - out/R0/<id>.json and out/R0/<id>.static.json: the static limit (contract §6 R0) of the R0 set -- the scene's motion
-//   request with the mass ×10⁶ and 1e-3 µK, and the same scene without motion for the population core (r0.mjs);
+//   request with the mass ×10⁶ and 1e-3 µK, and the same scene without motion, the atom held at the focus (r0.mjs);
 // Every request is checked against what request::Request needs (lib/contract.mjs). The app commit is recorded in
 // scenes/manifest.json; regenerate after the app's model builder changes.
 import fs from 'node:fs';

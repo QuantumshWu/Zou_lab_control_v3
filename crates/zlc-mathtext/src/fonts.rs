@@ -176,8 +176,8 @@ impl FontStore {
             self.by_request.insert(path.to_path_buf(), id);
             return Ok(id);
         }
-        let data = std::fs::read(path).map_err(|error| Error::Font(format!("{}: {error}", path.display())))?;
-        let font = FT2Font::new(data, self.hinting_factor, Vec::new(), self.kerning_factor)
+        let data = zlc_text::files::read(path).map_err(|error| Error::Font(format!("{}: {error}", path.display())))?;
+        let font = FT2Font::shared(data, self.hinting_factor, Vec::new(), self.kerning_factor)
             .map_err(|error| Error::Font(format!("{}: {error}", path.display())))?;
         let family_name = font.family_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let postscript_name = font.postscript_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

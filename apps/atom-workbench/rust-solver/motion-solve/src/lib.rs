@@ -1,5 +1,5 @@
 //! motion-solve: the run of the 8-state model from request to result (`FINAL_8state_pipeline.md` §2; spec
-//! `18_solve.md`). The adapter `src/motion_adapter.rs` maps `solve`'s messages and result to the protocol
+//! `18_solve.md`). The adapter `src/adapter.rs` maps `solve`'s messages and result to the protocol
 //! (`docs/PLUGIN_PROTOCOL.md`, `..\contract.md` §2).
 //!
 //! The pipeline (FINAL §2): validation, the scene and the atom (`setup.rs`); G, the 8 ground states with every excited
@@ -14,6 +14,7 @@
 
 use motion_core::smaller;
 mod checkpoint;
+mod held;
 mod looks;
 mod messages;
 mod model_error;
@@ -32,7 +33,7 @@ mod testkit;
 
 pub use messages::{Message, Stage};
 pub use pilot::Settled;
-pub use result::{RunRecord, Solution, Totals};
+pub use result::{LongMean, RunRecord, Solution, Totals};
 pub use scout::{Ladder, Scouted};
 
 use messages::{Clock, Outbox};
@@ -108,6 +109,9 @@ fn ms(since: Instant) -> f64 {
 
 /// The pipeline on the worker thread (module documentation).
 fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution, String> {
+    if request.temperature_uk.is_none() {
+        return held::pipeline(request, outbox);
+    }
     let mut record = RunRecord::default();
     let started = Instant::now();
     outbox.stage(Stage::Model);
@@ -177,7 +181,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     record.split = Some(model.split().record.clone());
     record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
-    let method = format!("半经典 3D：经典质点加条件内态；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
+    let method = format!("半经典 3D；{GROUND} 个基态，激发态二阶折叠；步长 {} µs", settled.tau);
     let mut assembly = Assembly { method, notes: Vec::new(), record: record.clone() };
     assembly.notes = notes(&record);
 

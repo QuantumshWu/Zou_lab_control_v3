@@ -6,7 +6,7 @@ import { analyze, atomicSystem, couplingBetweenStates, laserCarrierOffsetMHz, la
 import { frequencyValue, setFrequencyBase, setFrequencyValue, zeroFieldTransitionOptions } from '../dist/js/atom-workbench/src/laser-frequency.js';
 import { validateScene } from '../dist/js/atom-workbench/src/scene-file.js';
 import { buildFullMasterModel } from '../dist/js/atom-workbench/src/full-master-model.js';
-import { keepTweezer } from '../dist/js/atom-workbench/src/tweezer.js';
+import { beamOf } from './model-operators.mjs';
 
 const near=(actual,expected,tol=1e-8)=>assert.ok(Math.abs(actual-expected)<=tol,`${actual} != ${expected} (tol ${tol})`);
 /** The default scene, resolved: the probe (D2 F=2 → F′=2, Δ = 0) and the 852 nm tweezer. */
@@ -45,8 +45,8 @@ test('a detuning has no per-unit range: any finite value with a positive optical
   setFrequencyValue(s,beam,1.5,'THz');near(beam.frequency.offsetMHz,1.5e6,1e-6);
 });
 
-test('852 nm tweezer is present, enabled and physically specified as an ordinary power-mode laser',()=>{
-  const s=scene(),tweezer=s.lasers.find(l=>l.id==='tweezer');
+test('852 nm tweezer is present, enabled and physically specified as a power-mode beam',()=>{
+  const s=scene(),tweezer=s.tweezer.beam;
   assert.ok(tweezer?.enabled);assert.deepEqual(tweezer.frequency,{wavelengthNm:852});assert.equal(tweezer.intensityMode,'power');
   near(laserFrequencyMHz(tweezer),299792458000/852,1e-7);
   near(laserIntensityMWcm2(tweezer),2*.004/(Math.PI*(1.2e-6)**2)/10,1e-7);
@@ -57,7 +57,7 @@ test('852 nm tweezer is present, enabled and physically specified as an ordinary
 
 test('absolute and transition bases round-trip the optical frequency, cross-line included',()=>{
   for(const index of [0,1]){
-    const s=scene(),beam=s.lasers[index],frequency=laserFrequencyMHz(beam);
+    const s=scene();s.lasers.push({...structuredClone(s.tweezer.beam),id:'far'});const beam=s.lasers[index],frequency=laserFrequencyMHz(beam);
     for(let i=0;i<2;i++){setFrequencyBase(s,beam,{kind:'absolute'});near(laserFrequencyMHz(beam),frequency,1e-7);setFrequencyBase(s,beam,{kind:'transition',line:'D1',Fg:1,Fe:2});near(laserFrequencyMHz(beam),frequency,1e-7);}
   }
 });
@@ -73,7 +73,7 @@ test('spectroscopy and pair readout follow the frequency without stale detuning 
   setFrequencyBase(s,beam,{kind:'transition',line:'D2',Fg:1,Fe:1});analysis=analyze(s);
   transition=analysis.transitions.find(t=>t.laserId===beam.id&&t.line==='D2'&&t.Fe===2&&t.me===1);
   near(transition.detuningMHz,originalDetuning,1e-9);
-  const tweezer=s.lasers[1],a=analysis.transitions.find(t=>t.laserId===tweezer.id);
+  const tweezer=s.tweezer.beam,a=analysis.transitions.find(t=>t.laserId===tweezer.id);
   const tweezerPair=couplingBetweenStates(a.groundId,a.excitedId,tweezer,s.fields);
   near(tweezerPair.detuningMHz,a.detuningMHz,1e-8);near(tweezerPair.rabiMHz,a.rabiMHz,1e-8);
   const rabi=a.rabiMHz;tweezer.powerMW*=4;
@@ -102,7 +102,7 @@ test('every beam acts on both D manifolds and a base change cannot alter physica
 
 test('100 cross-line base changes and scene-file round trips keep the carrier bit for bit and create no false beat',()=>{
   for(const index of [0,1]){
-    let s=scene();const original=s.lasers[index];s.lasers=[original,{...structuredClone(original),id:'converted',phaseDeg:180}];keepTweezer(s);resolveSceneFrequencies(s);
+    let s=scene();const original=[s.lasers[0],{...structuredClone(s.tweezer.beam),id:'far'}][index];s.lasers=[original,{...structuredClone(original),id:'converted',phaseDeg:180}];resolveSceneFrequencies(s);
     const offset=laserCarrierOffsetMHz(original,'D2'),absolute=laserFrequencyMHz(original);
     for(let i=0;i<100;i++){
       const converted=s.lasers[1],line=i%2?'D2':'D1';
@@ -110,9 +110,10 @@ test('100 cross-line base changes and scene-file round trips keep the carrier bi
       s=roundtrip(s);
       assert.equal(laserCarrierOffsetMHz(s.lasers[1],'D2'),offset);assert.equal(laserFrequencyMHz(s.lasers[1]),absolute);
       // Opposite-phase copies cancel exactly, co- and counter-rotating alike.
-      const model=buildFullMasterModel(s);
-      assert.equal(model.drives.length,0,`iteration ${i} generated a fictitious beat`);
-      for(let e=8;e<32;e++)for(let g=0;g<8;g++){assert.equal(model.hReal[e*32+g],0);assert.equal(model.hImag[e*32+g],0);}
+      const model=buildFullMasterModel(s),[first,second]=s.lasers.map(l=>beamOf(model,l.id));
+      assert.deepEqual(second.frequencyIndex,first.frequencyIndex,`iteration ${i} generated a fictitious beat`);
+      for(const part of ['coupling','counterCoupling'])for(const re of ['real','imag'])first[part][re].forEach((v,k)=>assert.equal(v+second[part][re][k],0));
+      assert.ok(first.coupling.real.some(v=>v!==0));
     }
   }
 });
@@ -121,9 +122,10 @@ test('frequency inputs rebuild the carrier, and a real sub-Hz beat survives',()=
   const s=scene(),beam=s.lasers[0],original=laserCarrierOffsetMHz(beam,'D2');
   const edited={...structuredClone(beam),id:'real-beat'};s.lasers=[beam,edited];setFrequencyValue(s,edited,.125,'Hz');
   near(laserCarrierOffsetMHz(edited,'D2')-original,.125e-6,3e-13);
-  const model=buildFullMasterModel(s),beats=model.drives.filter((_,j)=>model.frequencyCoordinates.driveIndices[j].at(-1)===0);
-  assert.equal(beats.length,1);assert.ok(beats[0].omega>0);
-  near(beats[0].omega/(2*Math.PI),.125e-6,3e-13);
+  // The beat is a frequency axis of its own: the two beams' indices differ on it alone.
+  const model=buildFullMasterModel(s),f=model.frequencyCoordinates.frequenciesMHz,[a,b]=[beam,edited].map(l=>beamOf(model,l.id).frequencyIndex);
+  const apart=a.flatMap((n,k)=>n===b[k]?[]:[k]);assert.equal(apart.length,1);assert.ok(f[apart[0]]>0);
+  near(Math.abs(b[apart[0]]-a[apart[0]])*f[apart[0]],.125e-6,3e-13);
   setFrequencyBase(s,edited,{kind:'absolute'});const prior=laserFrequencyMHz(edited);
   setFrequencyValue(s,edited,850,'nm');near(laserFrequencyMHz(edited),299792458000/850,1e-7);assert.notEqual(laserFrequencyMHz(edited),prior);
   setFrequencyBase(s,edited,{kind:'transition',line:'D2',Fg:2,Fe:2});setFrequencyValue(s,edited,-12,'THz');

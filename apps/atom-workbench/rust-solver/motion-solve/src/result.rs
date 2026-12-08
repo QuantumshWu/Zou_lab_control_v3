@@ -17,7 +17,7 @@
 //!   every stage's time and work. Journal events (written when they happen, `events`): the failed trajectories' count
 //!   and start times. ("A node fell back to the whole sector" is the
 //!   node's own event and reaches the run as the model's.) The adapter maps the record and the events to the
-//!   protocol's homes (`src/motion_adapter.rs`, registered in `record_fields.json` there).
+//!   protocol's homes (`src/adapter.rs`, registered in `record_fields.json` there).
 //! - **The distributions** (contract §2.2): at most `DISTRIBUTION_TIMES` outputs, t = 0 and the last among them, evenly
 //!   spread; per lab axis one grid symmetric about 0 holding every held atom of those outputs, its bins' centres,
 //!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
@@ -78,6 +78,24 @@ pub struct Solution {
     pub notes: Vec<String>,
     /// The run record (the adapter's to persist, `20_ownership.md` §3).
     pub record: RunRecord,
+    /// The long-time means asked, of an atom held at the focus (`held.rs`); none of a moving atom.
+    pub means: Vec<LongMean>,
+    /// The slowest relaxation time (µs) among the modes the populations hold, of an atom held at the focus where
+    /// one decays (reader: the app's details).
+    pub slowest_relaxation_us: Option<f64>,
+}
+
+/// A long-time mean p̄(T) of an atom held at the focus (`held.rs`; contract §2.2 `meanHorizons`).
+#[derive(Clone, Debug)]
+pub struct LongMean {
+    /// T (µs).
+    pub time_us: f64,
+    /// p̄_s(T), before the adapter's projection.
+    pub populations: Vec<f64>,
+    /// The state at T without the laboratory frame's oscillations (32 × 32).
+    pub density: motion_core::Mat,
+    /// The populations' total estimated error.
+    pub error: f64,
 }
 
 /// The run record (`20_ownership.md` §3), one per run (its items' types are the owners').
@@ -217,6 +235,8 @@ pub(crate) fn assemble(
         totals: totals(&[], &[]),
         notes: assembly.notes.clone(),
         record: assembly.record.clone(),
+        means: Vec::new(),
+        slowest_relaxation_us: None,
     };
     // A look's whole account at an output, none where it has no look or the look is unread (the result's error bars:
     // the one number the stop and the flags take, FINAL §2.8).
@@ -242,7 +262,7 @@ pub(crate) fn assemble(
     s.totals = totals(ledger.looks(), &s.temperature_total_uk);
     let refused = crate::pilot::refused_steps(runs);
     if refused > 0 {
-        s.notes.push(format!("步长 τ = {tau:.4} µs 这一级有 {refused} 步因数值失效（参考流的不动点不收敛或状态不是数）被对半分重走；它们不参与收敛判定。"));
+        s.notes.push(format!("τ = {tau:.4} µs：{refused} 步数值失效，对半分重走"));
     }
 
     // The distributions at the listed outputs.
@@ -264,10 +284,11 @@ pub(crate) fn assemble(
 /// The result's notes (spec intro): the range of validity, then the run record's items for the user.
 pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     let mut notes = vec![
-        "点粒子模型：在冷却方向上温度会偏低（量级见文档的适用范围表）。t = 0 显示的是初始系综的动能温度。".to_string(),
-        "总温度与丢失的估计误差只含严格界、步长与统计：不估 8 态模型对更大模型的差。总温度的误差按仍被抱住的份额计（目标除以 1 − 丢失）。各轴的温度只给数值，不带误差，也不受控。".to_string(),
-        "布居的模型误差在结果所用的那批轨迹（先导站住那一级的，正式运行复用它们）上读 8 态对多一阶（32 态展开）的差；这个读法不带条件，读不到内态与运动的关联，在快原子上少读约 8–9 %。".to_string(),
-        "丢失的账里，步进内核容差的那一项不是界：容差对丢失的影响只在四个参考场景上实测为看不出，其他场景上它未记账。".to_string(),
+        "点粒子模型：冷却方向上温度偏低".to_string(),
+        "其余光按旋转波近似，反转项未记账".to_string(),
+        "总温度、丢失的误差不含 8 态模型对更大模型的差；各轴温度不带误差".to_string(),
+        "布居的模型误差读不到内态与运动的关联，快原子上少读约 8–9 %".to_string(),
+        "丢失的误差不含步进容差一项（未记账）".to_string(),
     ];
     notes.push(format!("偶极基拟合残差 {:.1e}", record.dipole_residual));
     if let Some((prefix, y, d)) = &record.dropped {
@@ -276,16 +297,16 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     if let Some(split) = &record.split {
         notes.push(match &split.refused {
             Some(why) => format!("不拆块：{why}"),
-            None => format!("拆块：{} 组，最小 κ_split/κ_max = {:.3}，折 {} 个拍（其中组内带频率的矩阵元 {} 个；折叠的误差单列在布居的模型误差里）{}", split.groups, split.least_ratio, split.folded, split.within, if split.diffusion_share > 0.0 { format!("；扩散里折叠对辐射算符的修正当零，记进节点的温度偏差（结构点处 {:.2e}）", split.diffusion_share) } else { String::new() }),
+            None => format!("拆块：{} 组，最小 κ_split/κ_max = {:.3}，折 {} 个拍（组内 {} 个）{}", split.groups, split.least_ratio, split.folded, split.within, if split.diffusion_share > 0.0 { format!("；扩散的折叠修正记进温度偏差 {:.2e}", split.diffusion_share) } else { String::new() }),
         });
     }
     if !record.tables.is_empty() {
         let each: Vec<String> = record
             .tables
             .iter()
-            .map(|t| format!("s ≥ {:.3} 的一张份额 ({:.2e}, {:.2e})，项数 ({}, {})，表拒 {} 次，超份额或项数不够照实记账 {} 次", t.low, t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused, t.beyond))
+            .map(|t| format!("s ≥ {:.3}：份额 ({:.2e}, {:.2e})，项数 ({}, {})，拒 {} 次，超份额 {} 次", t.low, t.shares.0, t.shares.1, t.terms.0, t.terms.1, t.refused, t.beyond))
             .collect();
-        notes.push(format!("节点表（按序读，一张拒了读下一张，都拒才在点上折叠）：{}", each.join("；")));
+        notes.push(format!("节点表：{}", each.join("；")));
     }
     notes.push(format!("{} 个能级簇", record.clusters.len()));
     for e in &record.events {
@@ -310,10 +331,10 @@ pub(crate) fn account_notes(ledger: &motion_stats::Ledger, errors: &crate::looks
         }
     }
     if !said.is_empty() {
-        notes.push(format!("误差（各量离目标最近的一处，占它目标的份额；三项平方相加）：{}", said.join("；")));
+        notes.push(format!("误差占目标的份额：{}", said.join("；")));
     }
     if let Some((structure, fold)) = errors.lines {
-        notes.push(format!("布居的模型误差分两项（最大值，占目标的份额）：8 态结构 {structure:.2}（模型本身的假设，不能减小；账里最多记 0.71）；矩阵元折叠 {fold:.1e}（全额进账）"));
+        notes.push(format!("布居的模型误差：8 态结构 {structure:.2}，矩阵元折叠 {fold:.1e}"));
     }
     notes
 }

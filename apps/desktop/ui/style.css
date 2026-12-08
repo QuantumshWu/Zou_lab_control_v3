@@ -4,6 +4,7 @@
 @import url("fluent.css");
 @import url("title_bar.css");
 @import url("node_editors.css");
+@import url("panels.css");
 
 html, body { margin: 0; height: 100%; overflow: hidden; }
 body { display: flex; flex-direction: column; }
@@ -40,76 +41,10 @@ body { display: flex; flex-direction: column; }
 .board-row #add-signal { width: var(--signal-combo-w); flex: 0 1 auto; }
 .board-row #add-kind { width: auto; flex: none; }
 .board-row .note { flex: 1; min-width: 0; padding-bottom: var(--cap-lift); }
-/* ConsoleBoardView: cards placed under north-west gravity a card pad apart (views/board_layout.ts, in whole
- * device px), each as big as its picture (an empty card is its preset frame). */
-.panel-board {
-  flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; position: relative;
-  /* BoardMetrics(gap=card_pad()): its left and top are the margins board.ts counts places from -- the first
-   * card a card pad below and in from the board's corner (the host adds its own lead); on the right a card
-   * may run up to the bar's gutter, as v2's full-width cards do; the bottom follows the lowest card. */
-  padding: var(--card-pad) var(--window-pad-beside-bar) var(--window-pad) var(--card-pad);
-}
-.panel-board:not(:has(> .panel)) { display: none; }
-/* Each card where board.ts puts it, as wide as its picture whatever its place (never squeezed by the board's
- * right edge), at most the board's content width. */
-.panel-board > .panel {
-  position: absolute; width: max-content;
-  min-width: min(var(--panel-min-w), calc(100% - var(--card-pad) - var(--window-pad-beside-bar)));
-  max-width: calc(100% - var(--card-pad) - var(--window-pad-beside-bar));
-}
 .empty { flex: 1; padding: var(--card-pad) var(--window-pad); }
 .empty .note { white-space: normal; padding-left: var(--card-pad); line-height: calc(var(--font-line)); }
 
-/* ---------- PanelCardView ---------------------------------------------- */
-.panel {
-  position: relative; flex: none; min-width: min(var(--panel-min-w), 100%); max-width: 100%; background: var(--surface);
-  border: var(--edge) solid var(--divider); border-radius: var(--radius);
-}
-/* The title strip: a BG band inside the edge, two lines and its commands. */
-.panel-header {
-  --band: calc(max(2 * var(--title-line), var(--control)) + 2 * var(--card-title-pad));
-  --title-line: var(--font-line);
-  display: flex; align-items: center; gap: var(--card-pad); height: var(--band);
-  /* (band - commands) // 2 in whole Qt px: a whole number of --q, read past float error (8 Qt px read as 7.9999). */
-  padding: var(--card-title-pad) max(var(--card-title-pad), round(down, calc((var(--band) - var(--control)) / 2 + var(--q) / 1000), var(--q))) var(--card-title-pad) var(--card-inset);
-  background: var(--bg); border-radius: var(--radius-inner) var(--radius-inner) 0 0;
-  contain: inline-size; /* a strip never decides how wide its card is: it elides */
-}
-.panel-name { flex: 1; min-width: 0; }
-.panel-name .line { display: block; line-height: var(--title-line); height: var(--title-line); }
-.panel-name .panel-id { color: var(--muted-ink); }
-.panel-name .vacancy { color: var(--muted-ink); }
-:is(.panel-name, .data-structure) .domain-repeat { color: var(--axis-group-0); }
-:is(.panel-name, .data-structure) .domain-point { color: var(--axis-group-1); }
-:is(.panel-name, .data-structure) .domain-cell { color: var(--axis-group-2); }
-.panel-commands { display: flex; align-items: center; gap: var(--row-gap); flex: none; }
-/* The body is CARD_PAD round the surface counted from the card's OUTER edge
- * (the painted edge lies inside that pad), with a 2 px top under the band. */
-.panel-body { padding: var(--body-top) var(--card-inset) var(--card-inset); }
-.surface {
-  position: relative; display: flex; justify-content: center; align-items: center;
-  min-height: var(--surface-min-h); background: var(--surface); overflow: hidden;
-}
 canvas { display: block; max-width: 100%; height: auto; touch-action: none; user-select: none; }
-.surface-placeholder { position: absolute; padding: var(--window-pad); color: var(--muted-ink); text-align: center; pointer-events: none; white-space: normal; }
-
-/* ---------- the Setting frame: FluentOverlayFrame over the board ------- */
-.settings {
-  position: absolute; z-index: 10; display: flex; flex-direction: column; gap: var(--card-pad);
-  /* The frame's margins count from its outer edge, the painted edge inside them. */
-  padding: var(--card-inset) 0 var(--card-inset) var(--card-inset);
-  background: var(--surface); border: var(--edge) solid var(--divider); border-radius: var(--radius);
-  min-width: var(--settings-min-w);
-}
-/* The close x ends where the fields end: past the body's scroll gutter. */
-.settings-header { display: flex; align-items: center; gap: var(--row-gap); padding-right: calc(var(--card-inset) + var(--scrollbar)); flex: none; }
-.settings-header .row-label { flex: 1; min-width: 0; }
-.drag-handle { cursor: move; touch-action: none; }
-.settings-body { overflow-y: auto; min-height: 0; padding-right: var(--card-inset); scrollbar-gutter: stable; }
-.settings-status { white-space: normal; padding-bottom: var(--row-gap); color: var(--text); }
-/* A message wraps in the width the rows give the frame: it never decides that width. */
-.settings :is(.settings-status, .field-error, .fit-error) { contain: inline-size; }
-.settings-status.error { color: var(--red-dark); }
 
 /* A panel's Edit page (v2 PanelEditorView): the panel's settings in place, its
  * frozen picture with what it holds, its direct producer. */
@@ -483,13 +418,8 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-period.readonly { background: var(--bg); }
 .pulse-dac > select { flex: none; width: calc(var(--pulse-unit-w) + var(--row-gap)); }
 .pulse-post { width: var(--pulse-post-w); border-color: var(--bracket-ink, var(--divider)) !important; }
-/* The end post's count: a count box with its stepper, the source badge inside its edit
- * (field_room_end of a spin box: the chevrons' ink, the badge a gap before it, on a device
- * px); the step chip and the digits stand before the badge (--spin-trailing). */
-.pulse-count { flex: none !important; width: var(--pulse-post-count-w); max-width: none;
-  --pulse-badge-right: round(calc(var(--edge) + var(--combo-width) / 2 + var(--chevron-half) + var(--chevron-stroke) / 2 + var(--edit-pad-h)), var(--dpx));
-  --spin-trailing: max(0px, calc(var(--pulse-badge-right) + var(--pulse-badge) - 2 * var(--edge) - var(--combo-width))); }
-.pulse-count > .pulse-badge { right: var(--pulse-badge-right); }
+/* The end post's count: a count box with its stepper, the source badge inside its edit (fluent.css .spin.badged). */
+.pulse-count { flex: none !important; width: var(--pulse-post-count-w); max-width: none; }
 /* The start post's Name: the post's width. */
 .pulse-post-name { flex: 1; min-width: 0; width: 100%; }
 /* A Subpulse: white with the selection edge and a derived-ink title; green while Config supplies it. */
@@ -539,21 +469,6 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
  * its binding's colours. */
 .pulse-value { position: relative; display: flex; min-width: 0; }
 .pulse-value > input { flex: 1; min-width: 0; padding-right: calc(var(--pulse-badge) + 2 * var(--edit-pad-h)); }
-.pulse-badge {
-  position: absolute; right: calc(var(--edge) + var(--edit-pad-h)); top: var(--edge); bottom: var(--edge);
-  width: var(--pulse-badge); height: auto; min-height: 0; min-width: 0; padding: 0; border: none; border-radius: 0;
-  display: block; background: transparent; cursor: pointer;
-}
-.pulse-badge:hover, .pulse-badge:active, .pulse-badge:disabled, .pulse-badge:disabled:hover { background: transparent; border-color: transparent; }
-.pulse-badge:disabled { cursor: default; }
-.pulse-badge > svg { display: block; }
-.pulse-badge circle { --badge-fill: var(--placeholder); fill: var(--badge-fill); }
-.pulse-badge circle[data-source="scan"] { --badge-fill: var(--orange-dark); }
-.pulse-badge circle[data-source="api"] { --badge-fill: var(--api-violet-dark); }
-.pulse-badge circle[data-source="config"] { --badge-fill: var(--config-green-dark); }
-/* Under the pointer each badge is its colour darker(120). */
-.pulse-badge:hover:not(:disabled) circle { fill: color-mix(in srgb, var(--badge-fill) 83.333%, black); }
-.pulse-badge text { fill: var(--surface); }
 .pulse-value[data-tone="scan"] > input { border-color: var(--orange); color: var(--orange-dark); }
 .pulse-value[data-tone="api"] > input { border-color: var(--api-violet); color: var(--api-violet-dark); }
 .pulse-value[data-tone="api-applied"] > input { border-color: var(--api-violet); background: var(--api-violet-dark); color: var(--surface); }

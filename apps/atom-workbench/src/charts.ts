@@ -25,5 +25,3 @@ export interface LevelChartOptions {
 }
 export const levelsChart=combinedLevelsChart;
 
-export { populationChart, populationColor,  populationValue, populationLayout, populationSamplingInfo, bindPopulationChart } from './population-chart.js';
-export type { PopulationPlot, PopulationChartOptions } from './population-chart.js';

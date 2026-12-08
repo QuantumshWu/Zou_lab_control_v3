@@ -1,18 +1,21 @@
 // The one scene schema (types.ts Scene, version SCENE_VERSION). A file is validated strictly
-// against it: every required field present and in range, no other field. A file written by an
-// earlier version is refused with the reason -- nothing is migrated.
+// against it: every required field present and in range, no other field. A version 3 file -- its
+// tweezer one of its lasers, named by `tweezerId` -- is read as the scene it was (fromVersion3), and so is a
+// version 4 file, which is the current schema without a scan plan; a file of any other version
+// is refused with the reason.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
-  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Scene} from './types.js';
-import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION} from './types.js';
+  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
+import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION,defaultTweezer,lights} from './types.js';
 import {STARTUP_EXAMPLE,exampleScene} from './examples.js';
 import {DERIVED_CURVE_IDS} from './population-selection.js';
 import {DURATION_UNITS} from './duration.js';
 import {analyze,resolveSceneFrequencies} from './physics.js';
-import {DETUNING_UNITS} from './laser-frequency.js';
-import {INTENSITY_MODES,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,checkNumericalAperture,normalizeLaserIntensity} from './laser-intensity.js';
+import {DETUNING_UNITS,expressionBase,setFrequencyBase} from './laser-frequency.js';
+import {INTENSITY_MODES,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,checkNumericalAperture,normalizeLaserIntensity,setLaserIntensityMode} from './laser-intensity.js';
 import {TEMPERATURE_UNITS} from './temperature.js';
 import {AXIS_NAMES,referenceAxis} from './direction.js';
 import {initialPopulations} from './full-master-model.js';
+import {scanParameters} from './scan-parameters.js';
 
 type Obj=Record<string,unknown>;
 const FREQUENCY_UNITS:readonly string[]=[...DETUNING_UNITS,'nm','μm'];
@@ -136,6 +139,62 @@ function motion(value:unknown):MotionSettings{
   if(m.o.device!==undefined)m.choice('device',['gpu','cpu'] as const);
   return {enabled:m.boolean('enabled'),temperatureUK:m.number('temperatureUK',Number.MIN_VALUE),temperatureUnit:m.choice('temperatureUnit',TEMPERATURE_UNITS)};
 }
+/** The tweezer's section: its beam, a laser's fields. */
+function tweezer(value:unknown,id:(r:Reader)=>string):Tweezer{
+  const t=Reader.of(value,'tweezer',['beam'],[]),beam=laser(t.o.beam,'tweezer.beam',id);
+  if(beam.reflection)fail('tweezer.beam','不能是反射光');
+  return {beam};
+}
+/** A version 3 file as the current one. There the tweezer was the laser `tweezerId` named: it leaves the list for the
+ * tweezer's section; named a reflection, its source is the beam. The tweezer has no reflection: the beam's is
+ * dropped. A file that named none gets the default tweezer, off. */
+function fromVersion3(input:Obj):Obj{
+  const {tweezerId,...rest}=input,list=input.lasers;
+  if(!Array.isArray(list))return {...rest,version:SCENE_VERSION};
+  const lasers=list as (Obj|null)[],byId=(id:unknown)=>lasers.find(l=>l&&typeof l==='object'&&l.id===id)??undefined;
+  const named=tweezerId===undefined?undefined:byId(tweezerId);
+  if(tweezerId!==undefined&&!named)fail('tweezerId','应为场景中一束激光的 ID');
+  const of=(named?.reflection as Obj|undefined)?.of,beam=named&&of!==undefined?byId(of):named;
+  if(named&&!beam)fail('tweezerId','所指反射光的源不存在');
+  if(!beam){
+    // Its id is free among the file's objects.
+    const used=new Set([input.fields,list,input.referenceFrequencies,input.references].flatMap(objects=>Array.isArray(objects)?objects.map(o=>(o as Obj|null)?.id):[]));
+    let id='tweezer';for(let n=2;used.has(id);n++)id=`tweezer-${n}`;
+    return {...rest,version:SCENE_VERSION,tweezer:{beam:{...defaultTweezer(),id,enabled:false}}};
+  }
+  const reflection=lasers.find(l=>l&&typeof l==='object'&&(l.reflection as Obj|undefined)?.of===beam.id);
+  return {...rest,version:SCENE_VERSION,lasers:lasers.filter(l=>l!==beam&&l!==reflection),tweezer:{beam}};
+}
+/** The most axes a scan plan has, the most ports linked to one, and the most values one bank lists. */
+const MAXIMUM_SCAN_AXES=8,MAXIMUM_SCAN_VALUES=65536;
+/** The scan plan (types.ts ScanDocument): its form, and that every port it steps is one of the scene's knobs, each
+ * in a unit of that knob. What its numbers play is the lab's scan authoring's to read (scan.ts). */
+function scanPlan(value:unknown,scene:Scene):ScanDocument{
+  const knobs=scanParameters(scene),seen=new Set<string>();
+  const port=(r:Reader):{port:string;unit:string}=>{
+    const name=r.text('port',128),unit=r.o.unit,knob=knobs.find(knob=>knob.port===name);
+    if(!knob)fail(r.at('port'),'应为场景的可扫描参数');
+    if(seen.has(name))fail(r.at('port'),'重复');seen.add(name);
+    if(typeof unit!=='string'||!knob.units.some(([symbol])=>symbol===unit))fail(r.at('unit'),`应为 ${knob.units.map(([symbol])=>JSON.stringify(symbol)).join('、')} 之一`);
+    return {port:name,unit:unit as string};
+  };
+  const words=(r:Reader,key:string):string=>{const v=r.o[key];if(typeof v!=='string'||v.length>MAXIMUM_SCAN_VALUES)fail(r.at(key),'应为文本');return v as string;};
+  const numbers=(r:Reader,key:string,most:number):number[]=>r.list(key,most).map((v,i)=>{if(typeof v!=='number'||!Number.isFinite(v))fail(`${r.at(key)}[${i}]`,'应为有限数值');return v as number;});
+  const axes=Reader.of(value,'scan',['axes']).list('axes',MAXIMUM_SCAN_AXES).map((entry,i):ScanAxisDocument=>{
+    const a=Reader.of(entry,`scan.axes[${i}]`,['port','unit','mode','values','value_text'],['range','coordinate_of','link_enabled','links']);
+    const axis:ScanAxisDocument={...port(a),mode:a.choice('mode',['range','values'] as const),values:numbers(a,'values',MAXIMUM_SCAN_VALUES),value_text:words(a,'value_text')};
+    if(a.has('range')){const r=Reader.of(a.o.range,a.at('range'),['start','stop','count']);axis.range={start:r.number('start'),stop:r.number('stop'),count:r.integer('count',1,MAXIMUM_SCAN_VALUES)};}
+    if(a.has('coordinate_of')&&a.o.coordinate_of!==null)fail(a.at('coordinate_of'),'应为 null');
+    if(a.has('link_enabled'))axis.link_enabled=a.boolean('link_enabled');
+    if(a.has('links'))axis.links=a.list('links',MAXIMUM_SCAN_AXES).map((link,k):ScanLinkDocument=>{
+      const l=Reader.of(link,`${a.at('links')}[${k}]`,['port','unit','mode','formula','values','value_text']);
+      return {...port(l),mode:l.choice('mode',['formula'] as const),formula:words(l,'formula'),values:numbers(l,'values',0),value_text:words(l,'value_text')};
+    });
+    return axis;
+  });
+  if(!axes.length)fail('scan.axes','至少一个扫描轴（没有扫描的场景不写 scan）');
+  return {axes};
+}
 const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
 
 /** A scene file, validated strictly against the current schema; throws why it is not one. */
@@ -143,16 +202,22 @@ export function validateScene(input:unknown):Scene {
   try{return readScene(input);}catch(error){throw new Error(`场景文件不符合当前格式（version ${SCENE_VERSION}）：${error instanceof Error?error.message:String(error)}`);}
 }
 function readScene(input:unknown):Scene {
-  // A file of another version is said to be one, before anything it lacks or has more.
-  if(input&&typeof input==='object'&&!Array.isArray(input)&&(input as Obj).version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify((input as Obj).version)}，应为 ${SCENE_VERSION}`);
-  const s=Reader.of(input,'场景',['version','name','fields','lasers','referenceFrequencies','references','marks','dynamics'],['display','tweezerId']);
+  // A version 3 or 4 file is read as the scene it was; a file of another version is said to be one, before anything it lacks or has more.
+  const version=input&&typeof input==='object'&&!Array.isArray(input)?(input as Obj).version:SCENE_VERSION,migrated=version===3;
+  if(version===3||version===4){
+    // Neither had a scan plan; a version 4 file is otherwise the current schema.
+    if(Object.hasOwn(input as Obj,'scan'))fail('scan',`version ${version} 的文件没有扫描计划`);
+    input=migrated?fromVersion3(input as Obj):{...(input as Obj),version:SCENE_VERSION};
+  }
+  else if(version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify(version)}，应为 ${SCENE_VERSION}`);
+  const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display','scan']);
   const ids=new Set<string>(),id=(r:Reader):string=>{const v=r.text('id');if(!/^[A-Za-z0-9_-]+$/.test(v)||['__proto__','constructor','prototype'].includes(v)||ids.has(v))fail(r.at('id'),'非法或重复');ids.add(v);return v;};
   const fields:MagneticField[]=s.list('fields',8).map((v,i)=>{const f=Reader.of(v,`fields[${i}]`,['id','name','enabled','magnitudeG','direction']);
     return {id:id(f),name:f.text('name'),enabled:f.boolean('enabled'),magnitudeG:f.number('magnitudeG',0,20),direction:direction(f.o.direction,f.at('direction'))};});
-  const lasers=s.list('lasers',MAXIMUM_LASERS).map((v,i)=>laser(v,`lasers[${i}]`,id));
+  const lasers=s.list('lasers',MAXIMUM_LASERS).map((v,i)=>laser(v,`lasers[${i}]`,id)),trap=tweezer(s.o.tweezer,id),beams=lights({lasers,tweezer:trap});
   const referenceFrequencies=s.list('referenceFrequencies',8).map((v,i)=>referenceFrequency(v,`referenceFrequencies[${i}]`,id));
   const references=s.list('references',12).map((v,i)=>referenceLevel(v,`references[${i}]`,id));
-  // A reflection reflects another laser of the scene, one that is no reflection and has no other.
+  // A reflection reflects another laser of the list, one that is no reflection and has no other.
   // Its beam, as the file writes it, is derived: it is taken from the source again below.
   for(const [i,l] of lasers.entries()){
     const of=l.reflection?.of;if(of===undefined)continue;
@@ -162,18 +227,16 @@ function readScene(input:unknown):Scene {
     if(lasers.findIndex(s=>s.reflection?.of===of)!==i)fail(path,`「${source.name}」已有反射光`);
   }
   // A reflection has no frequency of its own: what would follow it follows its source.
-  const reflections=new Set(lasers.filter(l=>l.reflection).map(l=>l.id)),followsReflection=(f:FrequencyExpr)=>'base' in f&&f.base.kind==='laser'&&reflections.has(f.base.id);
+  const reflections=new Set(beams.filter(l=>l.reflection).map(l=>l.id)),followsReflection=(f:FrequencyExpr)=>'base' in f&&f.base.kind==='laser'&&reflections.has(f.base.id);
   lasers.forEach((l,i)=>{if(followsReflection(l.frequency))fail(`lasers[${i}].frequency.base`,'不能跟随反射光：请跟随它的源');});
+  if(followsReflection(trap.beam.frequency))fail('tweezer.beam.frequency.base','不能跟随反射光：请跟随它的源');
   referenceFrequencies.forEach((r,i)=>{if(followsReflection(r.frequency))fail(`referenceFrequencies[${i}].frequency.base`,'不能跟随反射光：请跟随它的源');});
   // Every linked field exists and no link forms a cycle.
-  for(const object of [...fields,...lasers])try{referenceAxis(fields,object.direction.reference);}catch(error){throw new Error(`「${object.name}」的参考轴无效：${(error as Error).message}`);}
+  for(const object of [...fields,...beams])try{referenceAxis(fields,object.direction.reference);}catch(error){throw new Error(`「${object.name}」的参考轴无效：${(error as Error).message}`);}
   // monitorMode: a file from before 2026-12-04 names how its curves were chosen (see below).
   const d=Reader.of(s.o.dynamics,'dynamics',DYNAMICS_REQUIRED,['initialState','temperatureUnit','monitorMode']),marks=s.o.marks;
   if(!marks||typeof marks!=='object'||Array.isArray(marks))fail('marks','应为对象');
-  // The tweezer (设为光镊) is one of the scene's lasers.
-  const tweezerId=s.has('tweezerId')?s.text('tweezerId'):undefined;
-  if(tweezerId!==undefined&&!lasers.some(l=>l.id===tweezerId))fail('tweezerId','应为场景中一束激光的 ID');
-  const scene:Scene={version:SCENE_VERSION,name:s.text('name',100),fields,lasers,...(tweezerId===undefined?{}:{tweezerId}),referenceFrequencies,references,marks:{},
+  const scene:Scene={version:SCENE_VERSION,name:s.text('name',100),fields,lasers,tweezer:trap,referenceFrequencies,references,marks:{},
     dynamics:{initialStateId:d.text('initialStateId'),monitoredStateIds:[],monitoredGroupIds:[],
       durationUs:d.number('durationUs',Number.MIN_VALUE,MAXIMUM_DURATION_US),durationUnit:d.choice('durationUnit',DURATION_UNITS),samples:d.integer('samples',2,MAXIMUM_SAMPLES),
       meanHorizonUs:d.choice('meanHorizonUs',MEAN_HORIZONS_US),motion:motion(d.o.motion)}};
@@ -186,15 +249,23 @@ function readScene(input:unknown):Scene {
   }
   // Every base exists, no frequency follows itself, every frequency is positive; then each intensity.
   resolveSceneFrequencies(scene);
-  for(const [i,l] of lasers.entries())try{normalizeLaserIntensity(l);}catch(error){fail(`lasers[${i}]`,(error as Error).message);}
+  for(const l of beams)try{normalizeLaserIntensity(l);}catch(error){fail(`「${l.name}」`,(error as Error).message);}
+  // The tweezer's beam is a focused beam at a wavelength (or an absolute frequency) of its own. A version 3 file's
+  // tweezer was any laser: the same frequency and the same local intensity, written so.
+  if(migrated){
+    if(expressionBase(trap.beam.frequency).kind!=='absolute')setFrequencyBase(scene,trap.beam,{kind:'absolute'});
+    if(trap.beam.intensityMode==='intensity'){setLaserIntensityMode(trap.beam,'power');resolveSceneFrequencies(scene);}
+  }
+  if(expressionBase(trap.beam.frequency).kind!=='absolute')fail('tweezer.beam.frequency','应为波长或绝对光频');
+  if(trap.beam.intensityMode==='intensity')fail('tweezer.beam.intensityMode','应为 "power" 或 "na"');
   const analysis=analyze(scene),levels=[...analysis.ground,...analysis.D1,...analysis.D2],physical=new Set(levels.map(level=>level.id));
   for(const [key,v] of Object.entries(marks as Obj)){if(!physical.has(key)||typeof v!=='string'||v.length>32)fail(`marks.${key}`,'应为真实态的至多 32 个字符的标记');scene.marks[key]=v;}
   for(const [i,r] of references.entries()){
     if(!physical.has(r.anchorId))fail(`references[${i}].anchorId`,'应为真实态');
     if(physical.has(r.id))fail(`references[${i}].id`,'不能使用真实态 ID');
-    if(r.photon&&!(r.photon.source.kind==='laser'?lasers:referenceFrequencies).some(o=>o.id===r.photon!.source.id))fail(`references[${i}].photon`,'链接的频率不存在');
+    if(r.photon&&!(r.photon.source.kind==='laser'?beams:referenceFrequencies).some(o=>o.id===r.photon!.source.id))fail(`references[${i}].photon`,'链接的频率不存在');
   }
-  for(const [i,l] of lasers.entries())if(l.referenceStateId!==undefined&&!physical.has(l.referenceStateId)&&!references.some(r=>r.id===l.referenceStateId))fail(`lasers[${i}].referenceStateId`,'参考态不存在');
+  for(const l of beams)if(l.referenceStateId!==undefined&&!physical.has(l.referenceStateId)&&!references.some(r=>r.id===l.referenceStateId))fail(`「${l.name}」的 referenceStateId`,'参考态不存在');
   const dynamics=scene.dynamics as DynamicsSettings;
   if(!physical.has(dynamics.initialStateId))fail('dynamics.initialStateId','应为真实态');
   const monitored=d.list('monitoredStateIds',32);
@@ -214,6 +285,7 @@ function readScene(input:unknown):Scene {
   // A thermal initial state has its temperature's unit, and only it has one.
   if((dynamics.initialState?.kind==='thermal')!==d.has('temperatureUnit'))fail('dynamics.temperatureUnit',dynamics.initialState?.kind==='thermal'?'热分布初态缺少温度单位':'只用于热分布初态');
   if(d.has('temperatureUnit'))dynamics.temperatureUnit=d.choice('temperatureUnit',TEMPERATURE_UNITS);
+  if(s.has('scan'))scene.scan=scanPlan(s.o.scan,scene);
   return scene;
 }
 

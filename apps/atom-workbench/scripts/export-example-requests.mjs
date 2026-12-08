@@ -7,7 +7,7 @@ import {writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {prepareNativeSolve} from './native-protocol.mjs';
 import {FULL_MODEL_SCHEMA} from '../dist/js/atom-workbench/src/solver-protocol.js';
-import {POPULATION_TOLERANCE,canonicalInitialState,resolveInitialState} from '../dist/js/atom-workbench/src/types.js';
+import {canonicalInitialState,resolveInitialState} from '../dist/js/atom-workbench/src/types.js';
 import {EXAMPLES,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {motionRequest} from '../dist/js/atom-workbench/src/motion.js';
 
@@ -17,7 +17,7 @@ for(const {key} of EXAMPLES){
   if(!motion)throw Error(`示例 ${key} 没有运动`);
   // The options of the app's motion solve (solver-client.ts SolverClient.run).
   const options={initialStateId:settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(settings)),durationUs:settings.durationUs,
-    samples:settings.samples,populationTolerance:POPULATION_TOLERANCE,meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion};
+    samples:settings.samples,meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion};
   const {payload}=prepareNativeSolve({modelSchema:FULL_MODEL_SCHEMA,scene,options});
   const file=`${folder}APP_${key}.json`;
   await writeFile(file,JSON.stringify({id:`APP_${key}`,...payload})+'\n');

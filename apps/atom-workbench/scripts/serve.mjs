@@ -9,7 +9,6 @@ import {spawn} from 'node:child_process';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {isStage,nativeCapabilities,prepareNativeSolve,validateAtomicResult} from './native-protocol.mjs';
-import {nativeChildEnvironment} from './native-child-env.mjs';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 
 const app=resolve(dirname(fileURLToPath(import.meta.url)),'..'),root=resolve(app,'dist');
@@ -27,7 +26,6 @@ async function buildIdentity(){
   entries.push({name:'scripts/solver-failure-log.mjs',sha256:hash(await readFile(resolve(app,'scripts/solver-failure-log.mjs')))});
   entries.push({name:'scripts/native-protocol.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-protocol.mjs')))});
   entries.push({name:'scripts/native-service-core.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-service-core.mjs')))});
-  entries.push({name:'scripts/native-child-env.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-child-env.mjs')))});
   return {sha256:hash(JSON.stringify(entries)),files:entries,node:process.version};
 }
 
@@ -52,7 +50,7 @@ class NativeLane {
     try{
       w.identity=await fileIdentity(this.owner.executable);
       if(this.closed||w.retiring||this.worker!==w){this.worker=null;return;}
-      const child=spawn(this.owner.executable,[],{cwd:app,windowsHide:true,stdio:['pipe','pipe','pipe'],env:nativeChildEnvironment(process.env)});
+      const child=spawn(this.owner.executable,[],{cwd:app,windowsHide:true,stdio:['pipe','pipe','pipe']});
       w.child=child;w.exit=new Promise(accept=>child.once('close',accept));
       child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
       child.stdout.on('data',data=>this.receive(w,data));
@@ -80,7 +78,7 @@ class NativeLane {
         if(!w.capabilities){
           try{w.capabilities=nativeCapabilities(message);}catch(error){this.failWorker(w,failure(error.message,503,'incompatible-native-protocol'));return;}
           // Capability negotiation comes first. The warmup operation then
-          // checks the numerical runtime (a LAPACK self-check).
+          // checks the numerical runtime.
           w.child.stdin.write(JSON.stringify({id:-1,op:'warmup'})+'\n');
           continue;
         }
@@ -99,7 +97,7 @@ class NativeLane {
       if(!job||message.id!==job.nativeId){this.failWorker(w,failure('Native response identity mismatch.',502,'invalid-native-response'));return;}
       if(message.progress!==undefined){
         try{
-          // A motion solve's stage (motion_adapter.rs `stage`): passed on as it came, read by the client.
+          // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
           if(message.progress==='stage'&&job.onStage){if(!isStage(message.stage))throw Error('Invalid native stage message.');job.onStage(message.stage);continue;}
           if(message.progress!=='checkpoint'||!job.onProgress)throw Error('Unexpected native progress message.');
           const result=message.result;validateAtomicResult(result,job.payload);
@@ -164,6 +162,29 @@ class NativeLane {
 
 export const NativeService=createNativeServiceClass(NativeLane);
 
+/** The data plots of a served page: the program's windowless plot service (desktop-native/src/plots.rs, `--plot-service`)
+ * on a child's stdin and stdout, and the three routes the page's transport uses (apps/desktop/ui/src/transport.ts, a
+ * served page): `events` streams the service's answers, `frame/<panel>` gives a picture it drew, `command` takes one
+ * command. `executable` is the program (the built launcher, or a packaged atom_workbench.exe). */
+class PlotService {
+  constructor(executable){this.executable=executable;this.child=null;this.buffer='';this.listeners=new Set();this.frames=new Map();this.error='';}
+  start(){
+    if(this.child)return;
+    const child=this.child=spawn(this.executable,['--plot-service'],{cwd:app,windowsHide:true,stdio:['pipe','pipe','pipe']});
+    child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
+    child.stdout.on('data',data=>{this.buffer+=data;for(let end;(end=this.buffer.indexOf('\n'))>=0;){const line=this.buffer.slice(0,end);this.buffer=this.buffer.slice(end+1);if(line.trim())this.receive(JSON.parse(line));}});
+    child.stderr.on('data',data=>{this.error=String(data).trim().slice(-2000);});
+    const gone=error=>{if(this.child!==child)return;this.child=null;this.tell({type:'error',error:`绘图服务已退出。${error?.message??this.error}`});};
+    child.on('error',gone);child.once('close',()=>gone());child.stdin.on('error',gone);
+  }
+  receive(message){
+    if(message.type==='frame'){const {png,...notice}=message;this.frames.set(message.panel,{sequence:message.sequence,png:Buffer.from(png,'base64')});this.tell(notice);}
+    else this.tell(message);
+  }
+  tell(message){for(const listener of this.listeners)listener(message);}
+  command(text){this.start();this.child.stdin.write(text.replace(/[\r\n]+/g,' ')+'\n');}
+  close(){const child=this.child;this.child=null;child?.stdin.end();child?.kill();}
+}
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml','.woff2':'font/woff2','.woff':'font/woff'};
 export async function createAtomServer(options={}){
   const recordFailure=options.failureLogPath===false?async()=>{}:options.failureLogPath?failureRecorder(options.failureLogPath):defaultFailureRecorder;
@@ -175,6 +196,8 @@ export async function createAtomServer(options={}){
     startupTimeoutMs:setting(options.startupTimeoutMs??process.env.ZLC_ATOM_STARTUP_TIMEOUT_MS,10000,100,120000),
     workerIdleMs:setting(options.workerIdleMs??process.env.ZLC_ATOM_WORKER_IDLE_MS,60000,20,600000),
     restartDebounceMs:setting(options.restartDebounceMs??process.env.ZLC_ATOM_RESTART_DEBOUNCE_MS,0,0,1000)});
+  // The plots need the program built with them; without it the page says so where the plots stand.
+  const plotExecutable=options.plotService??process.env.ZLC_ATOM_PLOT_SERVICE,plots=plotExecutable?new PlotService(resolve(plotExecutable)):null;
   let legacySequence=0;
   const server=createServer(async(request,response)=>{
     const origin=request.headers.origin;
@@ -216,17 +239,39 @@ export async function createAtomServer(options={}){
       }catch(error){const evidence={time:new Date().toISOString(),request:submitted?.request,scene:submitted?.scene,options:submitted?.options,buildSha256:build.sha256,binarySha256:configuredBinary.sha256,error:error.message,code:error.code??'invalid-request',httpStatus:error.status??400};if(submitted?.scene&&error.code!=='superseded')await recordFailure(evidence).catch(()=>{});send(error.status??400,{error:error.message,code:error.code??'invalid-request',service:{buildSha256:build.sha256,binarySha256:configuredBinary.sha256}});}
       finally{response.removeListener('close',disconnected);}return;
     }
+    if(plots&&pathname==='/command'&&request.method==='POST'){
+      const chunks=[];for await(const part of request)chunks.push(part);
+      try{plots.command(Buffer.concat(chunks).toString('utf8'));response.writeHead(204);response.end();}catch(error){send(503,{error:error.message});}
+      return;
+    }
     if(request.method!=='GET'&&request.method!=='HEAD'){send(405,{error:'Method not allowed'});return;}
+    if(plots&&pathname==='/events'){
+      response.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Connection':'keep-alive'});
+      const listener=message=>response.write(`data: ${JSON.stringify(message)}
+
+`);
+      plots.listeners.add(listener);response.once('close',()=>plots.listeners.delete(listener));
+      listener({type:'hello',token:'served'});return;
+    }
+    if(plots&&pathname.startsWith('/frame/')){
+      const frame=plots.frames.get(pathname.slice('/frame/'.length)),sequence=Number(new URL(request.url,'http://localhost').searchParams.get('sequence'));
+      // 410: a newer picture replaced it (its notice is already on its way).
+      if(!frame||frame.sequence!==sequence){response.writeHead(frame?410:404);response.end();return;}
+      response.writeHead(200,{'Content-Type':'image/png'});response.end(frame.png);return;
+    }
     const path=resolve(root,'.'+(pathname==='/'?'/index.html':pathname));
     if(!path.startsWith(root+sep)){send(403,{error:'Forbidden'});return;}
-    try{if(!(await stat(path)).isFile())throw new Error('Not a file');const data=await readFile(path);response.writeHead(200,{'Content-Type':mime[extname(path)]||'application/octet-stream'});response.end(request.method==='HEAD'?undefined:data);}
+    try{if(!(await stat(path)).isFile())throw new Error('Not a file');let data=await readFile(path);
+      // A page served with the plot service says so to its transport (transport.ts `served`).
+      if(plots&&path===resolve(root,'index.html'))data=Buffer.from(data.toString('utf8').replace('<html ','<html data-served="1" '));
+      response.writeHead(200,{'Content-Type':mime[extname(path)]||'application/octet-stream'});response.end(request.method==='HEAD'?undefined:data);}
     catch{send(404,{error:'Not found'});}
   });
   server.requestTimeout=15000;
   let closing;
-  const close=()=>closing??=Promise.all([service.close(),new Promise(accept=>{server.close(accept);server.closeAllConnections();})]).then(()=>{});
+  const close=()=>closing??=Promise.all([plots?.close(),service.close(),new Promise(accept=>{server.close(accept);server.closeAllConnections();})]).then(()=>{});
   await Promise.all([service.lanes.mean.start(),service.lanes.trajectory.start()]);
-  return {server,service,close};
+  return {server,service,plots,close};
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
@@ -236,5 +281,5 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   running.server.on('error',async error=>{console.error(error.message);await running.close();process.exitCode=1;});
   running.server.listen(port,'127.0.0.1',()=>console.log(`Local: http://127.0.0.1:${port}`));
   for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{await running.close();process.exit(0);});
-  process.once('exit',()=>{for(const lane of Object.values(running.service.lanes))lane.worker?.child?.kill();});
+  process.once('exit',()=>{for(const lane of Object.values(running.service.lanes))lane.worker?.child?.kill();running.plots?.close();});
 }

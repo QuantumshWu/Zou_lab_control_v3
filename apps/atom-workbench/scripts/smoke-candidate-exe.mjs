@@ -8,7 +8,6 @@ import {createHash} from 'node:crypto';
 import {resolve,dirname} from 'node:path';
 import {createModelWorker} from '../desktop-native/ui/model-worker.mjs';
 import {DESKTOP_SOLVER_DEFAULTS} from './desktop-solver-settings.mjs';
-import {nativeChildEnvironment} from './native-child-env.mjs';
 import {POPULATION_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
@@ -53,7 +52,7 @@ const forward=(command,event)=>Promise.resolve(worker.receive({kind:'native',eve
 function host(command){
   const key=`${command.lane}:${command.generation}`;
   if(command.op==='open'){
-    const child=spawn(exe,['--worker'],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:nativeChildEnvironment(baseEnv)});
+    const child=spawn(exe,['--worker'],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:baseEnv});
     const record={lane:command.lane,generation:command.generation,pid:child.pid,args:['--worker'],stderr:'',exitCode:null};
     report.processes.push(record);children.set(key,child);let buffer='';
     child.once('spawn',()=>void forward(command,{kind:'opened',pid:child.pid,binarySha256}));

@@ -10,7 +10,7 @@ const close=(a,b,what)=>{const scale=Math.max(...b.real.map(Math.abs),...b.imag.
  const error=Math.max(...a.real.map((x,k)=>Math.abs(x-b.real[k])),...a.imag.map((x,k)=>Math.abs(x-b.imag[k])));assert.ok(error<=1e-10*scale,`${what}: ${error} of ${scale}`);};
 /** The default scene's tweezer with three more beams of its frequency: other directions, polarizations and initial phases. */
 function crossed(){
- const scene=defaultScene(),tweezer=scene.lasers.find(l=>l.id==='tweezer');Object.assign(tweezer,{ellipticityDeg:13,polarizationAngleDeg:21,phaseDeg:-37});
+ const scene=defaultScene(),tweezer=scene.tweezer.beam;Object.assign(tweezer,{ellipticityDeg:13,polarizationAngleDeg:21,phaseDeg:-37});
  for(const [i,axis] of ['+y','-z','+z'].entries())scene.lasers.push({...structuredClone(tweezer),id:`cross${i}`,name:`交叉光 ${i}`,
   direction:{reference:{kind:'axis',axis},thetaDeg:0,phiDeg:0},ellipticityDeg:29-17*i,polarizationAngleDeg:7+40*i,phaseDeg:53+71*i});
  return scene;

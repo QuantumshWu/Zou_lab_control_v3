@@ -1,17 +1,17 @@
 // The native worker (rust-solver/src main.rs, `atom-lindblad`): one JSONL request on stdin, its progress lines then one
-// final line ({result} or {error}) on stdout (contract §2.1). The same binary serves the population core (a request
-// without a motion block) and the motion solver (with one) -- the app's exact path, no second serializer. A run longer
+// final line ({result} or {error}) on stdout (contract §2.1). The same binary serves the atom held at the focus (a motion
+// block without axis and temperature) and the moving atom (with them) -- the app's exact path, no second serializer. A run longer
 // than the limit (the user's 5-minute rule) is killed and its last checkpoint kept as a partial result.
 //
 // The progress lines are read as the app reads them (scripts/serve.mjs, src/solver-client.ts): a line with `progress`
-// is never the final line. `checkpoint` carries a result; `stage` (motion_adapter.rs `stage`: where a motion solve's
+// is never the final line. `checkpoint` carries a result; `stage` (adapter.rs `stage`: where a motion solve's
 // pipeline stands) carries no result and is read by the app's own `readStage` (src/solver-types.ts, from this worktree's
 // dist, compiled by lib/app.mjs when a source is newer); any other progress, or a stage the app cannot read, fails the
 // solve as it fails the app's (the worker is stopped, the run's final line is that error). The app's transport deadline
 // (120 s) restarts on a checkpoint and on a stage alike (desktop-native/ui/native-fetch.mjs).
 //
 // The binary: ATOM_LINDBLAD, else this worktree's release build target/x86_64-pc-windows-msvc/release/atom-lindblad.exe,
-// else its iterate build; LAPACK from ATOM_OPENBLAS_DLL (as the cargo script sets it).
+// else its iterate build.
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';

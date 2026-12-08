@@ -3,7 +3,7 @@
 // D2 line, each starting in |F=2, m=2⟩ with its motion thermal at EXAMPLE_TEMPERATURE_UK along every
 // axis, solved over EXAMPLE_DURATION_US. The app starts with STARTUP_EXAMPLE (scene-file.ts startupScene).
 // A retro-reflected beam is the app's reflection of its source (reflection.ts), never a laser of its own.
-import {defaultScene,defaultTweezer,newLaser} from './types.js';
+import {defaultScene,lights,newLaser} from './types.js';
 import type {AxisName,Direction,FrequencyExpr,Laser,Scene} from './types.js';
 import {RB87,resolveSceneFrequencies} from './physics.js';
 import {normalizeLaserIntensity} from './laser-intensity.js';
@@ -39,16 +39,15 @@ const axis=(name:AxisName):Direction=>({reference:{kind:'axis',axis:name},thetaD
 /** An offset from the zero-field D2 transition F → F′. */
 const detuned=(offsetMHz:number,Fg:1|2,Fe:number):FrequencyExpr=>({base:{kind:'transition',line:'D2',Fg,Fe},offsetMHz});
 
-/** Scene 1, 3D PGC. Free space would do for the molasses, but motion holds the atom in a designated tweezer
- * (tweezer.ts tweezerRefusal: 运动需要光镊), so the atom sits in an 852 nm tweezer along z, polarized along x (π to
+/** Scene 1, 3D PGC. Free space would do for the molasses, but motion holds the atom in the scene's tweezer
+ * (tweezer.ts tweezerRefusal), so the atom sits in an 852 nm tweezer along z, polarized along x (π to
  * the quantization axis: no field, its reference axis along x). Three σ+σ− D2 cooling pairs below F=2 → F′=3: a
  * circular beam along each of +x, +y and +z, retro-reflected by a mirror through a λ/4 plate passed twice, which
  * keeps the handedness about the beam's own k (the MOT's retro-reflection); the z pair, along the quadrupole axis,
  * of the other helicity than the x and y pairs. A pair's two circular beams make a polarization turning along the
  * pair at constant intensity, so the pairs need no choice of linear axes. One repump beam along +x on F=1 → F′=2.
  * Every beam's phase at the focus is its source's plus its mirror's (zero): the six beams' fixed interference
- * there, a frozen snapshot of an experiment's drifting phases, sets how well each axis cools. Eight lasers, the
- * scene's most. */
+ * there, a frozen snapshot of an experiment's drifting phases, sets how well each axis cools. */
 function pgc3d():Scene{
   const scene=defaultScene(),plane=scene.lasers[0]!;
   Object.assign(scene.fields[0]!,{magnitudeG:0,direction:axis('+x')});
@@ -57,8 +56,8 @@ function pgc3d():Scene{
     ({...structuredClone(plane),id,name,frequency,intensityMWcm2,direction:axis(along),polarizationAngleDeg:0,ellipticityDeg,phaseDeg:0});
   const cooling=(name:'x'|'y'|'z',helicity:1|-1)=>beam(`cool-${name}`,`冷却光 +${name}`,detuned(PGC3D.coolingDetuningGamma*gamma,2,3),PGC3D.coolingMWcm2,`+${name}`,45*helicity);
   const sources=[cooling('x',1),cooling('y',1),cooling('z',-1)];
-  scene.lasers=[{...defaultTweezer(),direction:axis('+z'),powerMW:PGC3D.tweezerMW,waistUm:PGC3D.tweezerWaistUm},
-    ...sources,beam('repump','回泵光 +x',detuned(0,1,2),PGC3D.repumpMWcm2,'+x',0)];
+  Object.assign(scene.tweezer.beam,{direction:axis('+z'),powerMW:PGC3D.tweezerMW,waistUm:PGC3D.tweezerWaistUm});
+  scene.lasers=[...sources,beam('repump','回泵光 +x',detuned(0,1,2),PGC3D.repumpMWcm2,'+x',0)];
   resolveSceneFrequencies(scene);
   for(const source of sources)addReflection(scene,source).reflection!.quarterWave=true;
   return scene;
@@ -75,7 +74,8 @@ function lab(fieldG:number):{scene:Scene;probe:Laser}{
   Object.assign(probe,{frequency:detuned(LAB.probeOffsetMHz,2,3),powerMW:LAB.probeMW,waistUm:LAB.probeWaistUm,powerUnit:'mW'});
   repump.frequency=detuned(0,1,2);
   Object.assign(repump,{direction:axis('+y'),polarizationAngleDeg:90});
-  scene.lasers=[probe,{...defaultTweezer(),powerMW:LAB.tweezerMW},repump];
+  scene.tweezer.beam.powerMW=LAB.tweezerMW;
+  scene.lasers=[probe,repump];
   return {scene,probe};
 }
 
@@ -128,6 +128,6 @@ export function exampleScene(key:string):Scene{
   const scene=build();scene.name=label;
   Object.assign(scene.dynamics,{initialStateId:'ground-2-2',durationUs:EXAMPLE_DURATION_US,durationUnit:'ms',samples:EXAMPLE_SAMPLES});
   scene.dynamics.motion.temperatureUK=EXAMPLE_TEMPERATURE_UK;
-  resolveSceneFrequencies(scene);scene.lasers.forEach(normalizeLaserIntensity);
+  resolveSceneFrequencies(scene);lights(scene).forEach(normalizeLaserIntensity);
   return scene;
 }

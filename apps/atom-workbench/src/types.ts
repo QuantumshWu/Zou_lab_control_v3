@@ -104,22 +104,37 @@ export interface LaserReflection {
 /** A new mirror's λ/4 fast axis, and a file's that names none: 45°, where a source linear along its
  * frame's x axis -- every polarization preset's linear light -- comes back turned by 90° (lin⊥lin). */
 export const DEFAULT_PLATE_ANGLE_DEG=45;
-/** The most lasers a scene holds; a reflection is one of them. */
+/** The most lasers a scene's list holds; a reflection is one of them (the tweezer is not in the list). */
 export const MAXIMUM_LASERS=8;
-/** The one scene schema (scene-file.ts validates files strictly against it). */
-export const SCENE_VERSION=3;
+/** The one scene schema (scene-file.ts validates files strictly against it; a version 3 or 4 file is migrated there).
+ * Version 5 (2026-12-08) may carry the scan plan (`scan`), which a version 4 reader refuses as an unknown field. */
+export const SCENE_VERSION=5;
+/** The tweezer (tweezer.ts): the trap motion holds the atom in, a section of the scene of its own. Its beam is a
+ * Gaussian beam focused at the atom, given by its wavelength and by power with a waist or a numerical aperture;
+ * `beam.enabled` says whether the scene has a tweezer. It has no reflection: the trap's light is this one beam. */
+export interface Tweezer { beam: Laser }
 export interface Scene {
-  version: typeof SCENE_VERSION; name: string; fields: MagneticField[]; lasers: Laser[];
-  /** The laser the operator designates as the tweezer (设为光镊, tweezer.ts): the trap motion holds
-   * the atom in. One at most; absent, none is. */
-  tweezerId?: string;
+  version: typeof SCENE_VERSION; name: string; fields: MagneticField[];
+  /** The lasers of the scene's list; the tweezer is not one of them. */
+  lasers: Laser[];
+  tweezer: Tweezer;
   marks: Record<string,string>;
   references: ReferenceLevel[];
   referenceFrequencies: ReferenceFrequency[];
   /** Display preferences, when any were chosen: never physics, never part of a request or a cache key. */
   display?: {readouts?: Record<string,{unit?:string;base?:string}>};
   dynamics: DynamicsSettings;
+  /** The scan plan (scan.ts), while it has an axis: which of the scene's numbers a scan steps, and through what.
+   * Never part of a solve of the scene itself. */
+  scan?: ScanDocument;
 }
+/** A scan plan as the lab's scan plan editor writes it (apps/desktop/ui scan_plan.ts) and the lab's scan authoring
+ * reads it: its axes, outermost first, each a port (scan-parameters.ts), the unit its values are written in, a
+ * Range bank and a Values bank with the mode that says which plays, and the ports linked to it by a formula. */
+export interface ScanDocument {axes:ScanAxisDocument[]}
+export interface ScanAxisDocument {port:string;unit:string;mode:'range'|'values';values:number[];value_text:string;range?:{start:number;stop:number;count:number};
+  coordinate_of?:string|null;link_enabled?:boolean;links?:ScanLinkDocument[]}
+export interface ScanLinkDocument {port:string;unit:string;mode:'formula';formula:string;values:number[];value_text:string}
 export interface ReferenceLevel {
   id: string; name: string;
   /** Annotation energy = anchor physical state's energy + offsetMHz. Not a dynamical state. */
@@ -167,7 +182,7 @@ export interface DynamicsSettings {
 }
 /** A lab coordinate axis: motion's results come per axis, x, y and z. */
 export type MotionAxis='x'|'y'|'z';
-/** A single atom in the tweezer (Scene.tweezerId) moving in 3D (semiclassical). It starts in the
+/** A single atom in the tweezer (Scene.tweezer) moving in 3D (semiclassical). It starts in the
  * internal initial state, its motion thermal at temperatureUK along each axis. The trajectory is the
  * joint evolution of the internal state and this motion, solved on the CPU (the one device there is). */
 export interface MotionSettings {
@@ -203,9 +218,17 @@ export const MAXIMUM_DURATION_US=1e7;
 export const MAXIMUM_SAMPLES=2000;
 export const DEFAULT_DYNAMICS_SAMPLES=1000;
 export const DEFAULT_TWEEZER_WAVELENGTH_NM=852;
-/** The population accuracy of every solve: an absolute error of 0.01 in probability
- * units (1%), sent with each request. */
-export const POPULATION_TOLERANCE=.01;
+/** A scene's light: its list of lasers, and its tweezer when it has that section (a part of a scene, as the
+ * frequency and reflection helpers take one, may have none). */
+export type LightScene=Pick<Scene,'lasers'>&Partial<Pick<Scene,'tweezer'>>;
+/** Every beam of the scene, in the one order all that reads its light takes them (the analysis, the master model,
+ * the views): the tweezer's beam, then the lasers of the list. */
+export function lights(scene:LightScene):Laser[]{
+  const t=scene.tweezer;return t?[t.beam,...scene.lasers]:scene.lasers;
+}
+/** The population accuracy of every solve: an absolute error of 0.05 in probability units (5%), the solver's own
+ * target (rust-solver/motion-core units.rs `POPULATION_TARGET`); a result states the target it was run to. */
+export const POPULATION_TOLERANCE=.05;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;
@@ -279,14 +302,14 @@ export interface Analysis {
 
 export function defaultScene(): Scene {
   return {
-    version:SCENE_VERSION,name:`探测光 + ${DEFAULT_TWEEZER_WAVELENGTH_NM} nm 光镊`,tweezerId:'tweezer',
+    version:SCENE_VERSION,name:`探测光 + ${DEFAULT_TWEEZER_WAVELENGTH_NM} nm 光镊`,tweezer:{beam:defaultTweezer()},
     marks:{},references:[],referenceFrequencies:[],dynamics:defaultDynamics(),
     fields: [{id:'bias',name:'偏置磁场',enabled:true,magnitudeG:3,direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0}}],
     // The probe runs along the bias field: its reference axis is linked to the field's.
     lasers: [{id:'probe',name:'探测光',enabled:true,showLightShift:false,line:'D2',
       frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:2},offsetMHz:0},frequencyUnit:'MHz',
       intensityMode:'intensity',intensityMWcm2:1,powerUnit:'mW',waistUnit:'μm',intensityUnit:'mW/cm²',
-      direction:{reference:{kind:'field',id:'bias'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0}, defaultTweezer()],
+      direction:{reference:{kind:'field',id:'bias'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0}],
   };
 }
 
@@ -301,8 +324,8 @@ export function newLaser(id:string,name:string,line:SpectralLine): Laser {
     powerUnit:'μW',waistUnit:'mm',intensityUnit:'mW/cm²',direction:{reference:{kind:'axis',axis:'+x'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0};
 }
 
-/** A tweezer is an ordinary enabled laser, with its physical optical frequency.
- * No separate trap approximation, hidden beam exclusion, or effective shift. */
+/** The tweezer's beam a scene starts with. To all that reads the scene's light it is a beam like any laser, with its
+ * physical optical frequency: no separate trap approximation, hidden beam exclusion, or effective shift. */
 export function defaultTweezer(): Laser {
   return {id:'tweezer',name:'光镊',enabled:true,showLightShift:true,line:'D2',frequency:{wavelengthNm:DEFAULT_TWEEZER_WAVELENGTH_NM},frequencyUnit:'nm',
     intensityMode:'power',powerMW:4,waistUm:1.2,intensityMWcm2:2*4/(Math.PI*1.2**2)*1e8,powerUnit:'mW',waistUnit:'μm',intensityUnit:'kW/cm²',

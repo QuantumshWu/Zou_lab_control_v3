@@ -4,7 +4,7 @@ import {withPopulationGroups,populationDisplayIds} from '../dist/js/atom-workben
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
-import {populationChart} from '../dist/js/atom-workbench/src/population-chart.js';
+import {populationData} from '../dist/js/atom-workbench/src/plot-data.js';
 
 test('the chart starts with 丢失, F=1 and F=2 and no single state, with no switch; 丢失 is drawn with motion alone',()=>{
  const d=defaultScene().dynamics;
@@ -21,8 +21,9 @@ test('F curves sum all constituent states, including hidden ones, without modify
  assert.deepEqual(grouped.populations['F:ground:1'],[1,.7000000000000001]);
  assert.ok(Math.abs(grouped.mean.populations['F:ground:1']-.7)<1e-14);
  assert.equal(JSON.stringify(result),before);
- const svg=populationChart(grouped,['F:ground:1'],{'F:ground:1':'F=1'},{showTotalExcited:false});
- assert.match(svg,/data-series-id="F:ground:1"/);assert.equal((svg.match(/<polyline/g)||[]).length,1);assert.ok(!svg.includes('stroke-dasharray'));
+ // The plot's Dataset: the one chosen curve against the result's samples, named as the page names it.
+ const data=populationData(grouped.timesUs,grouped.populations,['F:ground:1'],{'F:ground:1':'F=1'});
+ assert.deepEqual(data.declaration.cell[0].labels,['F=1']);assert.deepEqual(data.declaration.point[0].values,[0,1]);assert.deepEqual(data.event.values,[1,.7000000000000001]);
 });
 
 test('chosen F and individual curves persist and do not trigger a different physical calculation; a file from before keeps them unless the app chose them',()=>{

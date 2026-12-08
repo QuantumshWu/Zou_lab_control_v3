@@ -4,14 +4,15 @@ import {POPULATION_TOLERANCE,defaultDynamics,defaultScene} from '../dist/js/atom
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 
-// The population accuracy is fixed (POPULATION_TOLERANCE, 1%): no setting, no part of a scene or of a request's identity.
-test('every native request asks for the fixed populationTolerance, whatever the scene or the options carry',()=>{
-  assert.equal(POPULATION_TOLERANCE,.01);assert.ok(!('populationTolerance' in defaultDynamics()));
+// The population accuracy is the solver's own target (POPULATION_TOLERANCE, 5%): no setting, no part of a scene, of a
+// request or of a request's identity.
+test('no native request carries a population accuracy, whatever the scene or the options carry',()=>{
+  assert.equal(POPULATION_TOLERANCE,.05);assert.ok(!('populationTolerance' in defaultDynamics()));
   for(const stray of [undefined,.001,.02,.05,'0.01',null]){
-    const scene=defaultScene();scene.lasers=scene.lasers.slice(0,1);if(stray!==undefined)scene.dynamics.populationTolerance=stray;
+    const scene=defaultScene();if(stray!==undefined)scene.dynamics.populationTolerance=stray;
     for(const options of [{},{populationTolerance:stray},{meanOnly:true}]){
       const {payload}=prepareNativeSolve({scene,options});
-      assert.equal(payload.options.populationTolerance,POPULATION_TOLERANCE,`${stray} ${JSON.stringify(options)}`);
+      assert.ok(!('populationTolerance' in payload.options),`${stray} ${JSON.stringify(options)}`);
     }
   }
 });

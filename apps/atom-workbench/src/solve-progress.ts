@@ -12,7 +12,8 @@
 // the run stands from its targets: a batch's own (its looks' largest total over target, the stop's number), before the
 // product the last checkpoint's largest population error against the target.
 import type {DynamicsResult,SolveStage,SolveStep} from './solver-types.js';
-import {SEMICLASSICAL_POPULATION_TARGET,SOLVE_STEPS} from './solver-types.js';
+import {SOLVE_STEPS} from './solver-types.js';
+import {POPULATION_TOLERANCE} from './types.js';
 import {errorPercent} from './accuracy.js';
 import {formatNumber,withUnit} from './format.js';
 import {Keyed,element,reconcileChildren,setText,setTitle} from '../../desktop/ui/src/fluent/dom.js';
@@ -45,10 +46,10 @@ export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:st
 
 /** Each step's name and what it does. */
 const STEPS:Record<SolveStep,{label:string;does:string}>={
-  model:{label:'建模型',does:'建 8 个基态的模型（激发态按二阶折叠进来），再建初态的准备阱与初始系综'},
-  scout:{label:'侦察',does:'先导各组的第一条轨迹，在第一级时间步长和它的两倍（或一半）上跑，检查步长，按代价选先导用的一级'},
-  pilot:{label:'先导',does:'先导各组的全部轨迹，在两层步长上跑，检查时间步长；在每一级的轨迹上读出 8 态模型对 32 态的布居误差，最后按站住那一级的轨迹记账'},
-  product:{label:'正式批次',does:'每批至多把轨迹数翻倍，直到每个量在各输出时刻的总误差（模型、步长与统计）都到目标'},
+  model:{label:'建模型',does:'模型与初始系综'},
+  scout:{label:'侦察',does:'试算，选时间步长'},
+  pilot:{label:'先导',does:'检查时间步长与模型误差'},
+  product:{label:'正式批次',does:'加轨迹，直到误差达标'},
 };
 
 /** A wall time as the course counts it: "42 s", "3 min 5 s", "1 h 12 min" (whole seconds, down). */
@@ -104,25 +105,24 @@ export function courseView(course:Course,nowMs:number):CourseView{
   const nodes:CourseNode[]=steps.map((s,i):CourseNode=>{
     const words=STEPS[s.step],rungs=rungWords(s.stages),done=i<steps.length-1;
     const took=clockWords(done?steps[i+1]!.fromMs-s.fromMs:elapsed-s.fromMs);
-    const when=`（开始后 ${clockWords(s.fromMs)} 开始，${done?'用时':'已用'} ${took}${rungs?`；时间步长 ${rungs}`:''}）`;
-    return {key:s.key,label:words.label,detail:done?took:`已用 ${took}`,state:done?'done':'current',title:`${words.label}：${words.does}${when}`};
+    return {key:s.key,label:words.label,detail:took,state:done?'done':'current',title:[words.does,`${done?'用时':'已用'} ${took}`,...(rungs?[`步长 ${rungs}`]:[])].join(' · ')};
   });
   for(const step of SOLVE_STEPS.slice(SOLVE_STEPS.indexOf(now)+1))if(!steps.some(s=>s.step===step))
-    nodes.push({key:step,label:STEPS[step].label,detail:'',state:'pending',title:`${STEPS[step].label}：${STEPS[step].does}`});
-  nodes.push({key:'result',label:'结果',state:'pending',detail:'',title:'结果：布居与温度都到目标时引擎停下，最终结果一次画出；按“停止”时画最后一个检查点。'});
+    nodes.push({key:step,label:STEPS[step].label,detail:'',state:'pending',title:STEPS[step].does});
+  nodes.push({key:'result',label:'结果',state:'pending',detail:'',title:'达标或停止后画出'});
   // What the step in progress is at, and the checkpoints so far.
   const stages=current.stages,batch=now==='product'?stages.at(-1)?.batch:undefined,marks=course.marks,last=marks.at(-1);
-  const doing=batch?`第 ${batch.number} 批：${batch.trajectories} → ${batch.want} 条轨迹 · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}`
-    :now==='scout'||now==='pilot'?`${STEPS[now].label} · 时间步长 ${rungWords(stages)}`
+  const doing=batch?`第 ${batch.number} 批 · ${batch.trajectories} → ${batch.want} 条 · 步长 ${stepWords(stages.at(-1)!.stepUs!)}`
+    :now==='scout'||now==='pilot'?(rungWords(stages)?`步长 ${rungWords(stages)}`:'')
     // The 8-state engine's product sends its step alone: the trajectories in hand are the last checkpoint's.
-    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`${STEPS.product.label} · 时间步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条轨迹`:''}`:'';
-  const words=[doing,marks.length?`检查点 ${marks.length}`:'尚无检查点'].filter(Boolean).join(' · ');
+    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}`:'';
+  const words=[doing,...(marks.length?[`检查点 ${marks.length}`]:[])].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
-  const target=SEMICLASSICAL_POPULATION_TARGET;
-  const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差最大的一项是目标的 ${formatNumber(batch.worst,{digits:2})} 倍`,
-      title:'这一批开始时，各输出时刻每个量的总误差（模型、步长与统计）除以目标的最大值；各项都不超过 1 时引擎停下'}
-    :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`,
-      title:`检查点 ${marks.length}（开始后 ${clockWords(last.atMs)}）：${last.trajectories} 条轨迹，时间步长 ${stepWords(last.stepUs)}；各输出时刻布居的估计误差最大 ${errorPercent(last.error)}，目标 ${errorPercent(target)}`}
+  const target=POPULATION_TOLERANCE;
+  const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差 / 目标 ${formatNumber(batch.worst,{digits:2})}`,
+      title:'各量误差与目标之比的最大值，到 1 即完成'}
+    :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)} / ${errorPercent(target)}`,
+      title:`检查点 ${marks.length} · ${clockWords(last.atMs)} · ${last.trajectories} 条 · 步长 ${stepWords(last.stepUs)}`}
     :undefined;
   return {nodes,...(gauge?{gauge}:{}),words};
 }
@@ -171,6 +171,6 @@ export class CourseStrip {
     }
     setText(this.words,view.words);
     // The whole course in the root's tooltip: on the status line it is one line, cut where the line is short.
-    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label}（${n.detail}）`:n.label).join(' → '),gauge?.words??'',view.words].filter(Boolean).join('　'));
+    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label} ${n.detail}`:n.label).join(' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
   }
 }

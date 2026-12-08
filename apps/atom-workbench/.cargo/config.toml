@@ -1,6 +1,14 @@
 # The solver's kernels (rust-solver/motion-core/src/dense/gemm.rs, motion-step/src/kernel.rs, motion-model/src/tables/) are written once, for 256-bit vectors of reals with fused
 # multiply-add: every build from this folder takes those instructions, and the built solver needs a processor that has
-# them (AVX2 and FMA: Intel from Haswell, AMD from Excavator and Zen). A build that sets RUSTFLAGS itself
-# (scripts/build-desktop-native.ps1) names the features there: the environment replaces these flags.
+# them (AVX2 and FMA: Intel from Haswell, AMD from Excavator and Zen).
+#
+# The C runtime is linked in (crt-static), as in the released EXE: exp, sin, cos and the other elementary functions
+# come from it, and the linked-in ones and those of the system's ucrtbase.dll round differently. A trajectory
+# amplifies that to another draw (measured: the 1D PGC example at -26.2 MHz, 1 ms: 264 trajectories at 1.239 us with
+# the DLL, 648 at 0.620 us linked in). So the worker, the tests and the measuring entry compute what the EXE
+# computes, and a result does not depend on the Windows it runs on.
+#
+# A build that sets RUSTFLAGS itself (scripts/build-desktop-native.ps1, which cargo may run from another folder)
+# names the same flags there: the environment replaces these.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+avx2,+fma"]
+rustflags = ["-C", "target-feature=+crt-static,+avx2,+fma"]

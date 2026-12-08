@@ -1,17 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
+import {defaultScene,lights} from '../dist/js/atom-workbench/src/types.js';
 import {analyze,laserFrequencyMHz,resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
 import {referenceEnergyMHz} from '../dist/js/atom-workbench/src/reference-energy.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {followers,releaseFollowers,setFrequencyBase,setFrequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
-const hz=scene=>Object.fromEntries(scene.lasers.map(l=>[l.id,laserFrequencyMHz(l)]));
+const hz=scene=>Object.fromEntries(lights(scene).map(l=>[l.id,laserFrequencyMHz(l)]));
 
 test('every beam has one frequency expression, kept bit for bit by the scene file',()=>{
   const scene=defaultScene();resolveSceneFrequencies(scene);const before=hz(scene);
-  const [probe,tweezer]=scene.lasers;
+  const [probe]=scene.lasers,tweezer=scene.tweezer.beam;
   assert.deepEqual(probe.frequency,{base:{kind:'transition',line:'D2',Fg:2,Fe:2},offsetMHz:0});
   assert.deepEqual(tweezer.frequency,{wavelengthNm:852});
   assert.deepEqual(hz(roundtrip(scene)),before,'export and import keep every bit');

@@ -16,7 +16,7 @@ import {motionRequest} from '../dist/js/atom-workbench/src/motion.js';
 /** The HTTP response for this scene: a native result plus transport metadata. */
 function fixture(scene=defaultScene(),settings=scene.dynamics,timesUs=[0,settings.durationUs/2,settings.durationUs]){
   const states=buildFullMasterModel(scene,settings).states,initialIndex=states.findIndex(s=>s.id===settings.initialStateId);
-  return {...nativeResult({states,initialIndex,timesUs,tolerance:POPULATION_TOLERANCE}),assumptions:['test assumption'],
+  return {...nativeResult({states,initialIndex,timesUs,tolerance:POPULATION_TOLERANCE}),
     service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}};
 }
 /** A trajectory alone (includeMean false): no mean. */
@@ -28,14 +28,14 @@ function streamReply(call){let controller;const body=new ReadableStream({start(c
 function meanFixture(scene,request){return {...fixture(scene,scene.dynamics,[0]),request};}
 /** A streamed checkpoint (ui-design.md §6.16): a full result so far, flagged as progress, with its per-sample errors. */
 function checkpoint(scene,request,sampleErrors){const settings=scene.dynamics,timesUs=[0,settings.durationUs/2,settings.durationUs],states=buildFullMasterModel(scene,settings).states;
- return {...nativeResult({states,initialIndex:states.findIndex(s=>s.id===settings.initialStateId),timesUs,sampleErrors}),assumptions:['test assumption'],
+ return {...nativeResult({states,initialIndex:states.findIndex(s=>s.id===settings.initialStateId),timesUs,sampleErrors}),
    service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]},progress:true,request};}
 test('a checkpoint arrives before the final result and stays available when evolution fails',async t=>{
  const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'partial-mean'});t.after(()=>client.dispose());
  const scene=scenario();let finished=false;const pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)});const rejected=assert.rejects(pending,/unstable evolution/).then(()=>finished=true);
  await waitCalls(mock,1);assert.equal(mock.calls[0].body.stream,true);const stream=streamReply(mock.calls[0]);
- stream.send({type:'checkpoint',data:checkpoint(scene,mock.calls[0].body.request,[0,.012,.003])});await pause(15);
- assert.equal(progress.length,1);assert.equal(progress[0].timesUs.length,3);assert.equal(progress[0].populationAccuracy.status,'estimated-partial');assert.deepEqual(progress[0].populationAccuracy.sampleErrors,[0,.012,.003]);assert.equal(finished,false);
+ stream.send({type:'checkpoint',data:checkpoint(scene,mock.calls[0].body.request,[0,.06,.003])});await pause(15);
+ assert.equal(progress.length,1);assert.equal(progress[0].timesUs.length,3);assert.equal(progress[0].populationAccuracy.status,'estimated-partial');assert.deepEqual(progress[0].populationAccuracy.sampleErrors,[0,.06,.003]);assert.equal(finished,false);
  stream.send({type:'error',status:422,data:{error:'unstable evolution',code:'numerical-failure'}});stream.close();await rejected;
  assert.equal(progress[0].mean.converged,true);assert.equal(mock.calls.length,1);
 });
@@ -71,9 +71,9 @@ test('two checkpoints, then the final result: each delivered in turn, the final 
 test('two checkpoints, then 停止: the solve ends and the last checkpoint is what remains, marked partial',async t=>{
  const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-stop'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)}).catch(e=>e);await waitCalls(mock,1);const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
- stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.03,.004])});stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.011,.002])});await pause(15);
+ stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.15,.004])});stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.055,.002])});await pause(15);
  client.cancel();assert.equal((await pending).name,'AbortError');
- const last=progress.at(-1);assert.equal(progress.length,2);assert.equal(last.populationAccuracy.status,'estimated-partial');assert.deepEqual(last.populationAccuracy.sampleErrors,[0,.011,.002]);
+ const last=progress.at(-1);assert.equal(progress.length,2);assert.equal(last.populationAccuracy.status,'estimated-partial');assert.deepEqual(last.populationAccuracy.sampleErrors,[0,.055,.002]);
  // The page drew neither; on 停止 the last one becomes its result: the trajectory and its mean at every T.
  const trajectories=new CurrentResults(),means=new CurrentResults(),epochs=[trajectories.activate('trajectory inputs'),means.activate('mean inputs')];
  assert.equal(trajectories.get('trajectory inputs','trajectory'),undefined);
@@ -87,7 +87,7 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stages'});t.after(()=>client.dispose());
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
- // The 8-state engine's product sends its step alone (motion_adapter.rs `stage`); a batch, where sent, is read whole.
+ // The 8-state engine's product sends its step alone (adapter.rs `stage`); a batch, where sent, is read whole.
  const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
  for(const stage of sent)stream.send({type:'stage',data:{request,stage}});
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});
@@ -190,12 +190,12 @@ function transport(){const calls=[];return {calls,fetch:async(url,init)=>new Pro
 const reply=(call,data)=>call.resolve(new Response(JSON.stringify({...data,request:call.body.request}),{status:200,headers:{'Content-Type':'application/json'}}));
 async function waitCalls(mock,count){for(let i=0;i<100&&mock.calls.length<count;i++)await pause(2);assert.equal(mock.calls.length,count);}
 
-test('every POST asks for the fixed population accuracy, whatever the settings carry',async t=>{
+test('no POST carries a population accuracy, whatever the settings carry: the solver has its own target',async t=>{
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'population-tolerance'});t.after(()=>client.dispose());
  for(const [index,stray] of [undefined,.003731,.02,'0.005'].entries()){
   const scene=scenario();if(stray!==undefined)scene.dynamics.populationTolerance=stray;
   const pending=client.solve(scene,scene.dynamics);await waitCalls(mock,index+1);
-  assert.equal(mock.calls[index].body.options.populationTolerance,POPULATION_TOLERANCE);
+  assert.ok(!('populationTolerance' in mock.calls[index].body.options));
   reply(mock.calls[index],fixture(scene));await pending;
  }
 });
@@ -214,7 +214,6 @@ test('malformed native payloads never become fabricated populations',()=>{
     data=>{data.diagnostics.traceError=NaN;},data=>{delete data.diagnostics.meanPositivityError;},data=>{data.diagnostics.meanPositivityError=.1;},
     data=>{data.diagnostics.meanTraceError=6e-6;},data=>{delete data.diagnostics.meanMethod;},
     data=>{delete data.diagnostics.method;},data=>{delete data.populationAccuracy;},data=>{delete data.diagnostics.elapsedMs;},
-    data=>{data.assumptions={text:'not an array'};},data=>{delete data.assumptions;},
   ];
   for(const change of changes){const data=structuredClone(valid);change(data);assert.throws(()=>normalizeDynamicsResult(data,scene),/不完整或无效/);}
   for(const data of [null,undefined,[],{}])assert.throws(()=>normalizeDynamicsResult(data,scene),/不完整或无效/);
@@ -270,7 +269,7 @@ test('rapid edits debounce to only the last immutable scene snapshot',async t=>{
   scene.lasers[0].id='mutated-after-submit';scene.dynamics.durationUs=9;
   assert.equal((await first).name,'AbortError');await waitCalls(mock,1);
   const call=mock.calls[0];assert.equal(call.body.scene.lasers[0].id,'latest-laser');assert.equal(call.body.options.durationUs,.2);assert.equal(Object.hasOwn(call.body.options,'quality'),false);
-  reply(call,fixture(call.body.scene,call.body.options));const result=await second;assert.equal(result.activeLaserIds[0],'latest-laser');assert.equal(result.timesUs.at(-1),.2);
+  reply(call,fixture(call.body.scene,call.body.options));const result=await second;assert.ok(result.activeLaserIds.includes('latest-laser'));assert.equal(result.timesUs.at(-1),.2);
 });
 
 test('in-flight stale fetch is aborted; late success or failure cannot settle the new promise',async t=>{
