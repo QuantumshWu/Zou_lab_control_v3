@@ -33,7 +33,7 @@ export function prepareNativeSolve(input){
   if(motion&&(options.meanOnly||options.includeMean))throw requestError('A motion solve is a trajectory alone: meanOnly and includeMean are false','invalid-options');
   const payload={modelSchema:model.modelSchema,options,model:{dimension:model.dimension,states:model.states.map(state=>state.id),
     hReal:model.hReal,hImag:model.hImag,collapse:model.collapse,initialIndex:model.initialIndex,initialReal:model.initialReal,initialImag:model.initialImag,
-    drives:model.drives,frequencyCoordinates:model.frequencyCoordinates,...(model.motion?{motion:model.motion}:{})}};
+    drives:model.drives,frequencyCoordinates:model.frequencyCoordinates,motion:model.motion}};
   // The response carries the full level metadata in place of the native state
   // ids, and the requested initial state with its populations (the first row).
   const respond=(result,request)=>({...result,request,states:model.states,assumptions:model.assumptions,initialState:model.initialState,initialPopulations:model.initialPopulations,service:{...result.service,modelBuildMs}});
@@ -44,6 +44,6 @@ export function validateAtomicResult(result,request){
   if(request.modelSchema!==FULL_MODEL_SCHEMA||request.model?.dimension!==32||!Array.isArray(request.model?.collapse))throw new Error('Atomic request is missing required physical model metadata.');
   if(result?.modelSchema!==request.modelSchema||result.protocol!==NATIVE_PROTOCOL)throw new Error('Native atomic response has missing or incompatible model identity.');
 }
-/** A worker's `stage` progress carries one object (rust-solver/src/motion_adapter.rs `stage`), passed on as it came; the
+/** A worker's `stage` progress carries one object (rust-solver/src/adapter.rs `stage`), passed on as it came; the
  * client reads it strictly (src/solver-types.ts `readStage`). */
 export function isStage(value){return !!value&&typeof value==='object'&&!Array.isArray(value);}

@@ -53,7 +53,7 @@ test('IPC lane fails the worker on any progress but a checkpoint or a stage: the
   const lane=new IpcNativeLane(owner,'trajectory');
   const job={nativeId:5,payload:{},settled:false,onProgress:()=>{},onStage:stage=>stages.push(stage)};lane.enqueue(job);await tick();
   lane.receive({kind:'opened',generation:1,binarySha256:'binary',pid:123});lane.receive({kind:'message',generation:1,message:capabilities});lane.receive({kind:'message',generation:1,message:warm});await tick();
-  // A motion solve's stage passes on as it came (motion_adapter.rs `stage`); the worker serves on.
+  // A motion solve's stage passes on as it came (adapter.rs `stage`); the worker serves on.
   lane.receive({kind:'message',generation:1,message:{id:5,protocol:NATIVE_PROTOCOL,progress:'stage',stage:{step:'scout',stepUs:1.5}}});
   assert.deepEqual(stages,[{step:'scout',stepUs:1.5}]);assert.equal(finished.length,0);
   lane.receive({kind:'message',generation:1,message:{id:5,protocol:NATIVE_PROTOCOL,progress:'running',running:{simulatedUs:250,durationUs:1000,trajectories:16,estimatedRemainingMs:4200}}});

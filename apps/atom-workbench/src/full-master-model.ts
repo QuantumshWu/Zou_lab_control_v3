@@ -62,7 +62,7 @@ interface MasterDrive {omega:number;cos:MasterMatrix;sin:MasterMatrix;laserIds:s
  * - `axis` ("3d"), `trapBeamId` (the tweezer among `beams`), `temperatureUK` (the initial motion,
  *   thermal along each axis), `massKg` and the lab field `fieldVectorG` (G). */
 export interface MotionModel {
-  axis:'3d';trapBeamId:string;temperatureUK:number;massKg:number;fieldVectorG:Vec3;
+  axis?:'3d';trapBeamId?:string;temperatureUK?:number;massKg:number;fieldVectorG:Vec3;
   hamiltonian:MasterMatrix;frameFrequenciesMHz:number[];beams:MotionModelBeam[];outsideForms:MotionOutsideForm[];emission:[MasterMatrix,MasterMatrix,MasterMatrix];
 }
 export interface MotionModelBeam {
@@ -224,7 +224,8 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
  // engine could not tell its beats with that light (scene.rs `tweezer_axis`: refused). A tweezer alone is its own
  // reference, the carrier its frequency, with no beat to tell (R1_TWEEZER). Without motion no beam is a trap: every
  // driving laser is a candidate.
- const trap=motion?tweezerOf(scene):undefined,others=enabled.filter(l=>l!==trap),candidates=others.length?others:enabled;
+ // Without motion the same block is sent (the atom held at the focus), its trap the designated tweezer where it shines.
+ const designated=tweezerOf(scene),trap=designated&&enabled.includes(designated)?designated:undefined,others=enabled.filter(l=>l!==trap),candidates=others.length?others:enabled;
  let reference:Laser|undefined,best=-1;for(const l of candidates){const value=mixing(l,bare,a.polarizations[l.id]!.amplitudes);if(value>best){best=value;reference=l;}}
  const lasers=reference?[reference,...enabled.filter(l=>l!==reference)]:[];
  // Frequency axes: the tree of laser beats, then the reference optical
@@ -268,7 +269,7 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
    for(const line of ['D1','D2'] as const){const sys=bare.systems[line],start=line==='D1'?8:16;for(let e=0;e<sys.excited.length;e++)for(let g=0;g<8;g++){const q=sys.excited[e]!.m-sys.ground[g]!.m;if(q< -1||q>1)continue;const p=field[q+1]!,v=-.5*sys.dipoles[e*8+g]!*RB87.D2.dipole*E/HBAR*1e-6;out.real[(start+e)*N+g]=v*p.re;out.imag[(start+e)*N+g]=v*p.im;}}
    return transformOperator(out,u);};
   const A=absorption(co),R=absorption(counter),beat=beatIndex(laserIndex),coIndex=beat.map(n=>n===0?0:-n),counterIndex=beat.map((n,k)=>k===axes-1?n+2:n);
-  if(motion)couplings.push({laser:l,beat,A,R,field:co.map(p=>({re:E*p.re,im:E*p.im})) as MotionModelBeam['electricField']});
+  couplings.push({laser:l,beat,A,R,field:co.map(p=>({re:E*p.re,im:E*p.im})) as MotionModelBeam['electricField']});
   for(let e=8;e<N;e++)for(let g=0;g<8;g++){const k=e*N+g;harmonic(coIndex,e,g,A.real[k]!,A.imag[k]!,l.id);harmonic(counterIndex,e,g,R.real[k]!,R.imag[k]!,l.id);}
  }
  for(const [m,entries]of terms)for(const [i,v]of entries)m[i]=accurateSum([m[i]!,...v]);
@@ -295,14 +296,14 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
  frequencyCoordinates:{frequenciesMHz,frequencies,driveIndices:sentIndices,frameIndices:states.map(()=>Array(axes).fill(0)),frameSectors:states.map(s=>s.manifold==='ground'?0:1)},
  fieldVector:a.fieldVector,fieldMagnitudeG:a.fieldMagnitudeG,laserCount:lasers.length,referenceLaserId:reference?.id,carrierMHz,
  frameFrequenciesMHz,staticMixingRatio:background.maximumMixingRatio,
- ...(motion?{motion:{axis:'3d',trapBeamId:tweezerOf(scene)!.id,temperatureUK:motion.temperatureUK,massKg:RB87.massKg,fieldVectorG:a.fieldVector,hamiltonian:staticHamiltonian,frameFrequenciesMHz,
+ motion:{...(motion?{axis:'3d' as const,temperatureUK:motion.temperatureUK}:{}),...(trap?{trapBeamId:trap.id}:{}),massKg:RB87.massKg,fieldVectorG:a.fieldVector,hamiltonian:staticHamiltonian,frameFrequenciesMHz,
   beams:couplings.map(({laser,beat,A,R,field})=>{const k=directionVector(scene.fields,laser.direction);return {id:laser.id,name:laser.name,
    direction:MOTION_FRAME.map(n=>n[0]*k[0]+n[1]*k[1]+n[2]*k[2]) as Vec3,waveNumberPerUm:TAU*laserFrequencyMHz(laser)/C,
    ...(laser.intensityMode==='intensity'?{}:{waistUm:laserWaistUm(laser)}),intensityMWcm2:laserIntensityMWcm2(laser),frequencyIndex:beat,coupling:A,counterCoupling:R,
    outsideShift:scaled(transformOperator(laserModelCorrection(scene,laser),u),TAU),electricField:field};}),
   outsideForms:couplings.filter((c,i)=>couplings.findIndex(x=>x.beat.join()===c.beat.join())===i).map(({laser,beat})=>{const form=outsideFieldForm(a,laser);return {frequencyIndex:beat,matrices:form.matrices.map(m=>scaled(transformOperator(m,u),TAU)),
    transitions:form.transitions.map(t=>({name:t.name,mixing:t.matrices.map(m=>diagonalIn(m,u,1)),shift:t.shift.map(m=>diagonalIn(m,u,TAU))}))};}),
-  emission:MOTION_FRAME.map(n=>cartesianEmission(n,composeMagneticField(scene.fields).frame,spherical)) as MotionModel['emission']} satisfies MotionModel}:{}),
+  emission:MOTION_FRAME.map(n=>cartesianEmission(n,composeMagneticField(scene.fields).frame,spherical)) as MotionModel['emission']} satisfies MotionModel,
  // A motion solve is not the 32-state master equation: what is said of that equation's drives and returned populations is
  // said of the motion's own in motionText.
  assumptions:[

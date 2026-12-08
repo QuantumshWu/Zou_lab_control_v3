@@ -17,7 +17,7 @@
 //!   every stage's time and work. Journal events (written when they happen, `events`): the failed trajectories' count
 //!   and start times. ("A node fell back to the whole sector" is the
 //!   node's own event and reaches the run as the model's.) The adapter maps the record and the events to the
-//!   protocol's homes (`src/motion_adapter.rs`, registered in `record_fields.json` there).
+//!   protocol's homes (`src/adapter.rs`, registered in `record_fields.json` there).
 //! - **The distributions** (contract §2.2): at most `DISTRIBUTION_TIMES` outputs, t = 0 and the last among them, evenly
 //!   spread; per lab axis one grid symmetric about 0 holding every held atom of those outputs, its bins' centres,
 //!   ⌊√n⌋ bins made odd and three at least (n the fullest listed output's held atoms) -- for the display alone, no
@@ -78,6 +78,24 @@ pub struct Solution {
     pub notes: Vec<String>,
     /// The run record (the adapter's to persist, `20_ownership.md` §3).
     pub record: RunRecord,
+    /// The long-time means asked, of an atom held at the focus (`held.rs`); none of a moving atom.
+    pub means: Vec<LongMean>,
+    /// The slowest relaxation time (µs) among the modes the populations hold, of an atom held at the focus where
+    /// one decays (reader: the app's details).
+    pub slowest_relaxation_us: Option<f64>,
+}
+
+/// A long-time mean p̄(T) of an atom held at the focus (`held.rs`; contract §2.2 `meanHorizons`).
+#[derive(Clone, Debug)]
+pub struct LongMean {
+    /// T (µs).
+    pub time_us: f64,
+    /// p̄_s(T), before the adapter's projection.
+    pub populations: Vec<f64>,
+    /// The state at T without the laboratory frame's oscillations (32 × 32).
+    pub density: motion_core::Mat,
+    /// The populations' total estimated error.
+    pub error: f64,
 }
 
 /// The run record (`20_ownership.md` §3), one per run (its items' types are the owners').
@@ -217,6 +235,8 @@ pub(crate) fn assemble(
         totals: totals(&[], &[]),
         notes: assembly.notes.clone(),
         record: assembly.record.clone(),
+        means: Vec::new(),
+        slowest_relaxation_us: None,
     };
     // A look's whole account at an output, none where it has no look or the look is unread (the result's error bars:
     // the one number the stop and the flags take, FINAL §2.8).

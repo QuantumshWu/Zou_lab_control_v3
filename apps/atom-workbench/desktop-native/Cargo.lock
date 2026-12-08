@@ -1245,6 +1245,7 @@ dependencies = [
  "motion-core",
  "motion-model",
  "motion-stats",
+ "rayon",
 ]
 
 [[package]]

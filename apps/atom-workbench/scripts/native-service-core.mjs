@@ -6,7 +6,7 @@ export function createNativeServiceClass(NativeLane){
 return class NativeService {
   constructor(options){Object.assign(this,options);this.sequence=0;this.closed=false;this.verified=false;this.current=new Map();this.seen=new Map();this.lanes={mean:new NativeLane(this,'mean'),trajectory:new NativeLane(this,'trajectory')};}
   /** A solve: `onProgress` takes each checkpoint's result, `onStage` each stage of a motion solve's pipeline (the
-   * worker's `stage` progress, motion_adapter.rs `stage`; read by the app's course, src/solve-progress.ts). */
+   * worker's `stage` progress, adapter.rs `stage`; read by the app's course, src/solve-progress.ts). */
   submit(payload,token,onProgress,onStage){
     if(this.closed)return {promise:Promise.reject(failure('Service is shutting down.')),cancel:()=>{}};
     const previousSequence=this.seen.get(token.clientId);
@@ -35,5 +35,5 @@ return class NativeService {
   finish(job,error,value){if(job.settled)return;job.settled=true;job.finishedAt=performance.now();clearTimeout(job.timer);if(this.current.get(job.token.clientId)===job)this.current.delete(job.token.clientId);if(error)job.reject(error);else job.resolve(value);}
   async close(){this.closed=true;for(const job of [...this.current.values()])this.cancel(job,failure('Local solver service is shutting down.'));await Promise.all(Object.values(this.lanes).map(lane=>lane.close()));}
 }
-;
+;
 }

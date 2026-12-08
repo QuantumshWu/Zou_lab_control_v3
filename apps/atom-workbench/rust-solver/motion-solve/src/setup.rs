@@ -67,6 +67,8 @@ pub(crate) struct Setup {
     pub atom: Arc<Atom>,
     pub scene: Arc<Scene>,
     pub tweezer: Arc<Tweezer>,
+    /// The initial motion's temperature (µK).
+    pub temperature_uk: f64,
     pub depths: Depths,
     /// The initial components (ground state, weight), the weights the request's diagonal, Σ = 1.
     pub weights: Vec<(usize, f64)>,
@@ -85,18 +87,9 @@ impl Setup {
     /// refused with the owner's reason where the scene is not built or a prepared well does not hold the atom
     /// (`18_solve.md` §5). Work: the atom's, the scene's, the tweezer fold's and the trap searches', summed.
     pub fn of(request: &Request) -> Result<(Setup, Work), String> {
-        request.validate()?;
-        let mut work = Work::default();
-        let (atom, w) = Atom::of(request)?;
-        work += w;
-        let atom = Arc::new(atom);
-        let (scene, w) = Scene::of(request, &atom)?;
-        work += w;
-        let scene = Arc::new(scene);
-        let (tweezer, w) = Tweezer::of(scene.clone(), atom.clone())?;
-        work += w;
+        let (atom, scene, tweezer, mut work) = light(request)?;
+        let temperature_uk = request.temperature_uk.ok_or_else(|| "运动的准备需要初始温度：不动的原子不走这一步".to_string())?;
         let depths = tweezer.still();
-        let tweezer = Arc::new(tweezer);
         let weights = components(request);
         let chief = weights.iter().copied().fold((weights[0].0, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a }).0;
 
@@ -128,7 +121,7 @@ impl Setup {
             wells.push(PreparedWell { scene: scene.clone(), depths, state: g, centre: trap.centre, axes, frequencies, envelope });
         }
         let hbar_over_mass = hbar_over_mass(request.mass_kg);
-        Ok((Setup { request: request.clone(), atom, scene, tweezer, depths, weights, wells, chief, hbar_over_mass, shifts }, work))
+        Ok((Setup { request: request.clone(), atom, scene, tweezer, temperature_uk, depths, weights, wells, chief, hbar_over_mass, shifts }, work))
     }
 
     /// The request's initial diagonal (32 rows), the rows shown at t = 0.
@@ -174,7 +167,7 @@ impl Setup {
             .map(|a| a.wave_number)
             .fold(0.0_f64, larger);
         let recoil = others().map(|b| b.wave_number).fold(0.0_f64, larger);
-        let temperature = self.request.temperature_uk;
+        let temperature = self.temperature_uk;
         let t_sc = SUB_DOPPLER_RECOILS * self.hbar_over_mass * recoil * recoil / KT_PER_UK;
         let allowance = if temperature > 0.0 { TEMPERATURE_TARGET.hypot(t_sc / temperature) } else { f64::INFINITY };
         let thermal = (KT_PER_UK * temperature * self.hbar_over_mass).sqrt();
@@ -216,6 +209,20 @@ impl Setup {
         }
         found
     }
+}
+
+/// The atom in the request's light, whether it moves or is held (spec intro): the request validated, its atom, its
+/// scene and the tweezer's fold. Guarantee: refused with the owner's reason. Work: theirs, summed.
+pub(crate) fn light(request: &Request) -> Result<(Arc<Atom>, Arc<Scene>, Arc<Tweezer>, Work), String> {
+    request.validate()?;
+    let (atom, mut work) = Atom::of(request)?;
+    let atom = Arc::new(atom);
+    let (scene, w) = Scene::of(request, &atom)?;
+    work += w;
+    let scene = Arc::new(scene);
+    let (tweezer, w) = Tweezer::of(scene.clone(), atom.clone())?;
+    work += w;
+    Ok((atom, scene, Arc::new(tweezer), work))
 }
 
 /// The initial components: the ground states of nonzero initial population with it as the weight, in the basis order.

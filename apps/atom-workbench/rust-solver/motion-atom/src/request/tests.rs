@@ -174,4 +174,19 @@ fn a_native_line_maps_onto_its_request_and_its_faults_are_refused() {
     refused(&|l| drop(l["model"].as_object_mut().unwrap().remove("initialImag")), "missing field `initialImag` in the model");
     refused(&|l| l["model"]["initialReal"][0] = json!(0.5), "trace/Hermitian");
     refused(&|l| l["model"]["motion"]["temperatureUK"] = json!(-30), ATOM);
+    // The atom held at the focus: neither the axis nor the temperature; its long-time means may be asked, with the
+    // trajectory or alone; one of the two without the other is neither kind.
+    let held = |options: &dyn Fn(&mut Value)| {
+        let mut line = native(&sample());
+        let motion = line["model"]["motion"].as_object_mut().unwrap();
+        motion.remove("axis");
+        motion.remove("temperatureUK");
+        options(&mut line);
+        Request::from_native(&line).unwrap()
+    };
+    assert_eq!(held(&|_| {}), Request { temperature_uk: None, ..r.clone() });
+    assert_eq!(held(&|l| l["options"]["includeMean"] = json!(true)), Request { temperature_uk: None, mean_horizons_us: MEAN_HORIZONS_US.to_vec(), ..r.clone() });
+    assert_eq!(held(&|l| l["options"]["meanOnly"] = json!(true)), Request { temperature_uk: None, mean_horizons_us: MEAN_HORIZONS_US.to_vec(), times_us: vec![], ..r.clone() });
+    refused(&|l| drop(l["model"]["motion"].as_object_mut().unwrap().remove("temperatureUK")), MOVING_OR_HELD);
+    refused(&|l| drop(l["model"]["motion"].as_object_mut().unwrap().remove("axis")), MOVING_OR_HELD);
 }

@@ -28,10 +28,15 @@ pub(crate) const NO_WAIST: &str = "光镊需要束腰（按功率与束腰或按
 /// Why an initial state with population in an excited state is refused (shown in the app): each initial component
 /// sits in its own prepared well, and no prepared well describes an excited state's motion.
 pub(crate) const ON_GROUND: &str = "运动计算的初态需在基态上：初态在激发态上有布居";
-/// Why a motion request with the mean is refused (translated by the app).
+/// Why a request of a moving atom with the mean is refused (translated by the app).
 pub(crate) const TRAJECTORY_ALONE: &str = "A motion request is a trajectory alone: meanOnly and includeMean are false";
 /// Why the atom's description is refused.
 pub(crate) const ATOM: &str = "The motion block needs a positive temperature and mass";
+/// Why a block with one of the motion's two fields alone is refused.
+pub(crate) const MOVING_OR_HELD: &str = "The motion block names the axis and the temperature together (a moving atom) or neither (an atom held at the focus)";
+/// The times T (µs) of the long-time mean p̄(T) a mean run returns: 100 ms and 1 s (contract §1.2; the app's
+/// `MEAN_HORIZONS_US`, src/types.ts).
+pub const MEAN_HORIZONS_US: [f64; 2] = [1e5, 1e6];
 /// Why a model is not the full one.
 pub(crate) const FULL_MODEL: &str = "rb87-full/2 requires the complete 32-state Rb87 model";
 /// The initial density in the messages of its matrix's checks.
@@ -100,7 +105,7 @@ pub struct Transition {
     pub shift: [Vec<f64>; 9],
 }
 
-/// A motion solve's request: the model, the initial state and the output times.
+/// A solve's request: the model, the initial state, the output times and the long-time means asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     /// The model basis: 32 labels `manifold-F-m`, ground first.
@@ -120,12 +125,16 @@ pub struct Request {
     /// [C_x, C_y, C_z] (1/√µs, 32 × 32, ground ← excited): Σ_a D[C_a] is the spontaneous emission.
     pub emission: [Mat; 3],
     pub mass_kg: f64,
-    /// The initial motion's temperature (µK).
-    pub temperature_uk: f64,
+    /// The initial motion's temperature (µK). None: the atom does not move -- it is held at the focus (r = 0, κ = 0,
+    /// no recoil: the motion's special case, `18_solve.md` §8).
+    pub temperature_uk: Option<f64>,
     /// The initial internal density (32 × 32), diagonal in the model basis.
     pub initial_density: Mat,
-    /// The output times (µs): from 0, evenly spaced.
+    /// The output times (µs): from 0, evenly spaced; none of a request for the means alone.
     pub times_us: Vec<f64>,
+    /// The times T (µs) of the long-time means p̄(T) asked, ascending; none of a trajectory alone. Of a held atom
+    /// only.
+    pub mean_horizons_us: Vec<f64>,
 }
 
 impl Level {
@@ -229,10 +238,14 @@ fn operator(v: &Value, what: &str) -> Result<Mat, String> {
 impl Request {
     /// The native JSONL request mapped to the types (spec §1): the one mapping. Owner: "请求". The line is
     /// `{options, model: {dimension, states, initialReal, initialImag, frequencyCoordinates, motion, …}, …}` (contract
-    /// §1.1–§1.4). The options: a trajectory alone (`includeMean` and `meanOnly` false; `includeMean` absent is true, as
-    /// the native protocol reads it), `durationUs` in (0, `LONGEST_TIME_US`], `samples` in [2, `MOST_SAMPLES`]; a request
-    /// from before 2026-12-04 may name a `device`, "gpu" or "cpu", read and dropped (every solve runs on the CPU). The times are linspace(0, durationUs, samples),
-    /// t_i = durationUs·i/(samples − 1). Every field of the motion block is required, those the solver does not read
+    /// §1.1–§1.4). The motion block's `axis` and `temperatureUK` are given together (the atom moves in 3D from that
+    /// temperature) or not at all (the atom is held at the focus: `temperature_uk` None). The options: of a moving
+    /// atom a trajectory alone (`includeMean` and `meanOnly` false; `includeMean` absent is true, as the native
+    /// protocol reads it); of a held atom the trajectory, with the long-time means at `MEAN_HORIZONS_US` where
+    /// `includeMean`, or those means alone where `meanOnly` (no output times); `durationUs` in
+    /// (0, `LONGEST_TIME_US`], `samples` in [2, `MOST_SAMPLES`]; a request from before 2026-12-04 may name a `device`,
+    /// "gpu" or "cpu", read and dropped (every solve runs on the CPU). The times are linspace(0, durationUs, samples),
+    /// t_i = durationUs·i/(samples − 1). Every other field of the motion block is required, those the solver does not read
     /// (the magnetic field, a beam's intensity and its own outside shift: H0, the couplings and the outside forms hold
     /// them) for their presence alone. Precondition: none. Guarantee: every layer of the motion block refuses unknown
     /// fields; every field present; the shapes without which no request is built checked; ends with `validate`.
@@ -248,9 +261,7 @@ impl Request {
             None => Ok(absent),
             Some(v) => v.as_bool().ok_or_else(|| invalid(format!("options.{key} must be a boolean"))),
         };
-        if flag("meanOnly", false)? || flag("includeMean", true)? {
-            return Err(TRAJECTORY_ALONE.into());
-        }
+        let (mean_only, with_mean) = (flag("meanOnly", false)?, flag("includeMean", true)?);
         if let Some(device) = options.get("device") {
             if !matches!(device.as_str(), Some("gpu") | Some("cpu")) {
                 return Err(invalid("options.device must be \"gpu\" or \"cpu\""));
@@ -284,10 +295,22 @@ impl Request {
         };
         let motion = object(get(model, "motion", "the model")?, "the motion block", Some(&MOTION_FIELDS))?;
         let field = |key: &str| get(motion, key, "the motion block");
-        if text(field("axis")?, "motion.axis")? != "3d" {
-            return Err(ONLY_3D.into());
+        // A moving atom names its motion's axis and temperature; an atom held at the focus neither.
+        let present = |key: &str| motion.get(key).is_some_and(|v| !v.is_null());
+        let temperature_uk = match (present("axis"), present("temperatureUK")) {
+            (true, true) => {
+                if text(field("axis")?, "motion.axis")? != "3d" {
+                    return Err(ONLY_3D.into());
+                }
+                Some(number(field("temperatureUK")?, "motion.temperatureUK")?)
+            }
+            (false, false) => None,
+            _ => return Err(MOVING_OR_HELD.into()),
+        };
+        if temperature_uk.is_some() && (mean_only || with_mean) {
+            return Err(TRAJECTORY_ALONE.into());
         }
-        let (temperature_uk, mass_kg) = (number(field("temperatureUK")?, "motion.temperatureUK")?, number(field("massKg")?, "motion.massKg")?);
+        let mass_kg = number(field("massKg")?, "motion.massKg")?;
         // The contract's field that the solver does not read (H0 holds the magnetic field): present, no more.
         field("fieldVectorG")?;
         let frame_frequencies_mhz = numbers(field("frameFrequenciesMHz")?, "motion.frameFrequenciesMHz")?;
@@ -310,7 +333,8 @@ impl Request {
             mass_kg,
             temperature_uk,
             initial_density,
-            times_us: (0..samples).map(|i| duration * i as f64 / (samples - 1) as f64).collect(),
+            times_us: if mean_only { vec![] } else { (0..samples).map(|i| duration * i as f64 / (samples - 1) as f64).collect() },
+            mean_horizons_us: if mean_only || with_mean { MEAN_HORIZONS_US.to_vec() } else { vec![] },
         };
         request.validate()?;
         Ok(request)
@@ -321,8 +345,10 @@ impl Request {
     /// the carrier ν, the last frequency axis: the frames are then exact integer vectors, `Scene`), the beams and their
     /// forms (one form per frequency), the tweezer (a Gaussian beam, the one beam of its frequency: no reflected tweezer),
     /// the other light on D1/D2 (`D_LINES_UM`), the emission (ground ← excited), the atom, the initial state (a legal
-    /// density, diagonal, on the ground states), the times (from 0, evenly spaced, at most `MOST_SAMPLES` and
-    /// `LONGEST_TIME_US`). Every beam is paraxial with a constant polarization vector by the request's construction: a
+    /// density, diagonal; of a moving atom on the ground states), the times (from 0, evenly spaced, at most
+    /// `MOST_SAMPLES` and `LONGEST_TIME_US`; none only where long-time means are asked), the means' times (ascending,
+    /// positive, of a held atom only). A held atom's tweezer needs no waist (the atom sits at its focus) and its
+    /// initial state may hold excited states (no well is prepared). Every beam is paraxial with a constant polarization vector by the request's construction: a
     /// beam is its focus field E_q and a plane wave or the paraxial Gaussian mode (`Beam::amplitude`). These are what
     /// makes the node tables' single axis s hold by construction (`13_node.md` §2.2). Guarantee: Ok exactly when all
     /// hold, else the contract's reason. Work: none counted.
@@ -405,7 +431,7 @@ impl Request {
         if self.trap_beam >= self.beams.len() {
             return Err("The motion block's trap beam names none of its beams".into());
         }
-        if self.beams[self.trap_beam].waist.is_none() {
+        if self.temperature_uk.is_some() && self.beams[self.trap_beam].waist.is_none() {
             return Err(NO_WAIST.into());
         }
         // The tweezer's light is the one beam the user names: a beam of its frequency beside it -- its reflection or
@@ -437,8 +463,14 @@ impl Request {
                 return Err("The emission operators must be ground ← excited".into());
             }
         }
-        if !(self.mass_kg.is_finite() && self.mass_kg > 0.0 && self.temperature_uk.is_finite() && self.temperature_uk > 0.0) {
+        if !(self.mass_kg.is_finite() && self.mass_kg > 0.0 && self.temperature_uk.is_none_or(|t| t.is_finite() && t > 0.0)) {
             return Err(ATOM.into());
+        }
+        if self.temperature_uk.is_some() && !self.mean_horizons_us.is_empty() {
+            return Err(TRAJECTORY_ALONE.into());
+        }
+        if self.mean_horizons_us.iter().any(|&t| !(t.is_finite() && t > 0.0 && t <= LONGEST_TIME_US)) || self.mean_horizons_us.windows(2).any(|w| !(w[0] < w[1])) {
+            return Err(format!("The long-time means are asked at ascending positive times of at most {} s", LONGEST_TIME_US / 1e6));
         }
         square(&self.initial_density, INITIAL_DENSITY)?;
         self.check_density()?;
@@ -469,7 +501,7 @@ impl Request {
         if (0..STATES).any(|i| rho[(i, i)].re < -within) {
             return Err("Initial density is not positive semidefinite".into());
         }
-        if (GROUND..STATES).any(|s| rho[(s, s)].re > within) {
+        if self.temperature_uk.is_some() && (GROUND..STATES).any(|s| rho[(s, s)].re > within) {
             return Err(ON_GROUND.into());
         }
         Ok(())
@@ -480,6 +512,9 @@ impl Request {
     /// check (each t_i two operations from exact, i·Δ three: γ₆ of t_last).
     fn check_times(&self) -> Result<(), String> {
         let t = &self.times_us;
+        if t.is_empty() && !self.mean_horizons_us.is_empty() {
+            return Ok(());
+        }
         if t.len() < 2 || t[0] != 0.0 {
             return Err("A 3D motion solve needs at least two times, the first at 0".into());
         }

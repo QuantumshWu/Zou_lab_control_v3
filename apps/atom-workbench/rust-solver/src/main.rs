@@ -1,7 +1,7 @@
 //! Atom Workbench native worker: JSONL requests on stdin, one response line
-//! per request on stdout. Every rb87-full/2 solve is served by the population
-//! core through `lattice_core_adapter`; one whose model carries motion (3D) by
-//! the semiclassical solver through `motion_adapter`. Matrices in the public
+//! per request on stdout. Every rb87-full/2 solve is served by the one solver
+//! (`motion_solve`) through `adapter`: an atom that moves in 3D, or one held
+//! at the focus -- the motion's special case. Matrices in the public
 //! protocol are row-major, frequencies are rad/us, collapse amplitudes are
 //! sqrt(1/us).
 //!
@@ -19,108 +19,10 @@ use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, Once};
 
-mod harmonics;
-mod lattice_core_adapter;
-mod motion_adapter;
+mod adapter;
 const NATIVE_PROTOCOL: &str = "atom-lindblad-jsonl/3";
 const FULL_MODEL_SCHEMA: &str = "rb87-full/2";
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Operator {
-    real: Vec<f64>,
-    imag: Vec<f64>,
-}
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Drive {
-    omega: f64,
-    cos: Operator,
-    sin: Operator,
-}
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct FrequencyCoordinates {
-    frequencies:Vec<f64>,
-    #[serde(default,rename="frequenciesMHz")]
-    frequencies_mhz:Option<Vec<f64>>,
-    drive_indices:Vec<Vec<i32>>,
-    frame_indices:Vec<Vec<i32>>,
-    frame_sectors:Vec<i32>,
-}
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Model {
-    dimension: usize,
-    #[serde(default)]
-    states: Vec<String>,
-    h_real: Vec<f64>,
-    h_imag: Vec<f64>,
-    collapse: Vec<Operator>,
-    #[serde(default)]
-    initial_index: usize,
-    initial_real: Option<Vec<f64>>,
-    initial_imag: Option<Vec<f64>>,
-    #[serde(default)]
-    drives: Vec<Drive>,
-    #[serde(default)]
-    frequency_coordinates:Option<FrequencyCoordinates>,
-    /// Motion: the atom moving in 3D in the tweezer the block names, read by the solver's own mapping of the whole line
-    /// (motion_adapter).
-    #[serde(default)]
-    motion:Option<Value>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Options {
-    #[serde(default = "default_duration")]
-    duration_us: f64,
-    #[serde(default = "default_samples")]
-    samples: usize,
-    /// Absolute population error on the probability (0..1) scale: the
-    /// core's fixed tolerance, which a request may only restate.
-    #[serde(default = "default_population_tolerance")]
-    population_tolerance: f64,
-    /// The mean p̄(T) with the trajectory (a mean-only request has it
-    /// always).
-    #[serde(default = "default_true")]
-    include_mean: bool,
-    /// Only the mean p̄(T) (no trajectory).
-    #[serde(default)]
-    mean_only: bool,
-    /// The time T (us) of the mean the app reads: 1e5 or 1e6 (100 ms or 1 s,
-    /// the standard horizons, both of which a mean run returns); 1 s when
-    /// absent.
-    #[serde(default = "default_mean_horizon")]
-    mean_horizon_us: f64,
-}
-fn default_duration() -> f64 {
-    5.
-}
-fn default_samples() -> usize {
-    200
-}
-fn default_population_tolerance() -> f64 {
-    atom_population_core::lattice::accuracy::POPULATION_TOLERANCE
-}
-fn default_true() -> bool {
-    true
-}
-fn default_mean_horizon() -> f64 {
-    1e6
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            duration_us: 5.,
-            samples: default_samples(),
-            population_tolerance: default_population_tolerance(),
-            include_mean: true,
-            mean_only: false,
-            mean_horizon_us: default_mean_horizon(),
-        }
-    }
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -128,12 +30,11 @@ struct Request {
     id: Value,
     #[serde(default)]
     op: Option<String>,
+    /// The model: read by the solver's own mapping of the whole line (`adapter::solve`); here its presence alone.
     #[serde(default)]
-    model: Option<Model>,
+    model: Option<Value>,
     #[serde(default)]
     model_schema: Option<String>,
-    #[serde(default)]
-    options: Options,
     #[serde(default)]
     progress: bool,
 }
@@ -177,16 +78,16 @@ fn write_line(message: &Value) -> bool {
 }
 
 /// One protocol response to a request and its line. `capabilities` and `warmup` (the
-/// worker start-up LAPACK self-check) are operations; anything else is an rb87-full/2 solve,
+/// worker start-up numerical self-check, `warmup`) are operations; anything else is an rb87-full/2 solve,
 /// which with `progress` first streams every checkpoint's result as `checkpoint`
 /// progress (the same contract, marked `progress`), and a motion solve's stages as
-/// `stage` progress (motion_adapter.rs `stage`).
+/// `stage` progress (adapter.rs `stage`).
 fn respond(request: Request, line: &Value) -> Value {
     let id = request.id;
     match request.op.as_deref() {
         Some("capabilities") => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"capabilities":[FULL_MODEL_SCHEMA]}),
         Some("warmup") => {
-            return match lattice_core_adapter::warmup() {
+            return match warmup() {
                 Ok(()) => json!({"id":id,"protocol":NATIVE_PROTOCOL,"ready":true}),
                 Err(error) => json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":error}),
             }
@@ -204,17 +105,14 @@ fn respond(request: Request, line: &Value) -> Value {
             write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"checkpoint","result":stamp(checkpoint.clone())}));
         }
     };
-    // A motion solve's stages (motion_adapter.rs `stage`), with `progress` only, as `stage` progress: no result.
+    // A solve's stages (adapter.rs `stage`), with `progress` only, as `stage` progress: no result.
     let mut staged = |stage: &Value| {
         if request.progress {
             write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"stage","stage":stage}));
         }
     };
     let result = match (request.model_schema.as_deref(), request.model.as_ref()) {
-        (Some(FULL_MODEL_SCHEMA), Some(model)) => match &model.motion {
-            Some(_) => motion_adapter::solve(model, line, &mut publish, &mut staged),
-            None => lattice_core_adapter::solve(model, &request.options, &mut publish),
-        },
+        (Some(FULL_MODEL_SCHEMA), Some(_)) => adapter::solve(line, &mut publish, &mut staged),
         (Some(FULL_MODEL_SCHEMA), None) => Err("A solve request requires a model".into()),
         _ => Err(format!("Unsupported native model schema; this worker serves {FULL_MODEL_SCHEMA}")),
     };
@@ -224,8 +122,20 @@ fn respond(request: Request, line: &Value) -> Value {
     }
 }
 
-#[cfg(feature="static-numerics")]
-pub fn embedded_source_manifest()->&'static str{include_str!(env!("ATOM_NUMERIC_MANIFEST"))}
+/// The worker's start-up self-check: the engine's own eigen-decomposition on a small matrix whose answer is known
+/// (a 2 × 2 rotation generator: eigenvalues ±i), so a worker whose numerics do not run says so before any solve.
+fn warmup() -> Result<(), String> {
+    use motion_core::{eig, Mat, C64};
+    let a = Mat { rows: 2, cols: 2, data: vec![C64::ZERO, C64::ONE, -C64::ONE, C64::ZERO] };
+    let (e, _) = eig(&a).map_err(|e| format!("自检的本征分解没有收敛（{} 次迭代）", e.iterations))?;
+    let mut values: Vec<f64> = e.values.iter().map(|z| z.im).collect();
+    values.sort_by(f64::total_cmp);
+    if e.values.iter().all(|z| z.re.abs() <= 1e-12) && (values[0] + 1.0).abs() <= 1e-12 && (values[1] - 1.0).abs() <= 1e-12 {
+        Ok(())
+    } else {
+        Err(format!("自检的本征值不对：{:?}", e.values))
+    }
+}
 
 /// Shared JSONL entry used by the ordinary solver executable and the native
 /// desktop executable's isolated --worker process. Numerical code is shared.
@@ -292,18 +202,23 @@ mod tests {
         }
         let out = request(json!({"id":3,"modelSchema":FULL_MODEL_SCHEMA,"model":model}));
         assert!(out["error"].is_string(), "{out}");
+        let out = request(json!({"id":4,"modelSchema":FULL_MODEL_SCHEMA}));
+        assert!(out["error"].as_str().unwrap().contains("requires a model"), "{out}");
     }
+    /// The grid a trajectory names is finite: 2 to 2000 samples over a positive duration of at most 10 s, whether the
+    /// atom moves or is held.
     #[test]
-    fn a_request_restates_the_fixed_tolerance_and_names_a_finite_grid() {
-        assert_eq!(serde_json::from_value::<Options>(json!({})).unwrap().population_tolerance, atom_population_core::lattice::accuracy::POPULATION_TOLERANCE);
-        let model = json!({"dimension":1,"states":["a"],"hReal":[0],"hImag":[0],"collapse":[]});
-        let solve = |options: Value| request(json!({"id":4,"modelSchema":FULL_MODEL_SCHEMA,"model":model,"options":options}))["error"].as_str().unwrap().to_owned();
-        assert!(solve(json!({"meanOnly":true,"populationTolerance":0.001})).contains("populationTolerance is fixed"));
+    fn a_request_names_a_finite_grid() {
+        let solve = |change: &dyn Fn(&mut Value)| {
+            let mut line = scene("R1_TWEEZER", 10., 5);
+            change(&mut line);
+            request(line)["error"].as_str().unwrap_or("").to_owned()
+        };
         for samples in [1, 2001] {
-            assert!(solve(json!({"samples":samples})).contains("A trajectory has 2 to 2000 samples"), "{samples}");
+            assert!(solve(&|l| l["options"]["samples"] = json!(samples)).contains("A trajectory has 2 to 2000 samples"), "{samples}");
         }
-        assert!(solve(json!({"durationUs":0})).contains("must be a positive finite time"));
-        assert!(solve(json!({"durationUs":1.5e7})).contains("The trajectory duration is limited to 10 s (requested 15 s)"));
+        assert!(solve(&|l| l["options"]["durationUs"] = json!(0)).contains("positive"));
+        assert!(solve(&|l| l["options"]["durationUs"] = json!(1.5e7)).contains("10 s"));
     }
     /// A reference scene's native line as the app builds it (motion-solve/refs/scenes): R1_TWEEZER, the default tweezer alone;
     /// R9_PUSH, a sigma+ beam whose radiation pressure pushes every atom out of the trap. Shortened to `duration` us and
@@ -394,5 +309,35 @@ mod tests {
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
         let hints = &result["diagnostics"]["approximations"]["hints"];
         assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("无原子留在光阱中")))), "{hints}");
+    }
+    /// The same scene without the motion's axis and temperature is the atom held at the focus: solved by the same
+    /// solver, the one contract without a motion block, the rows summing to one; with the long-time means asked,
+    /// one entry per standard T; the axis without the temperature is neither and is refused.
+    #[test]
+    fn a_request_without_motion_is_the_atom_held_at_the_focus() {
+        let held = |options: &dyn Fn(&mut Value)| {
+            let mut line = scene("R1_TWEEZER", 10., 5);
+            let motion = line["model"]["motion"].as_object_mut().unwrap();
+            motion.remove("axis");
+            motion.remove("temperatureUK");
+            options(&mut line);
+            request(line)
+        };
+        let out = held(&|_| {});
+        assert!(out["error"].is_null(), "{}", out["error"]);
+        let result = &out["result"];
+        assert!(result.get("motion").is_none() && result.get("meanHorizons").is_none(), "{result}");
+        let rows = result["populations"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| (row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).sum::<f64>() - 1.).abs() <= 5e-6));
+        assert_eq!(result["populationAccuracy"]["requestedTolerance"], json!(motion_core::units::POPULATION_TARGET));
+        assert_eq!(result["populationAccuracy"]["status"], json!("estimated-converged"), "{}", result["populationAccuracy"]);
+        let out = held(&|line| line["options"]["includeMean"] = json!(true));
+        assert!(out["error"].is_null(), "{}", out["error"]);
+        assert_eq!(out["result"]["meanHorizons"].as_array().unwrap().len(), 2);
+        assert_eq!(out["result"]["populations"].as_array().unwrap().len(), 5);
+        let mut half = scene("R1_TWEEZER", 10., 5);
+        half["model"]["motion"].as_object_mut().unwrap().remove("temperatureUK");
+        assert!(request(half)["error"].as_str().unwrap().contains("together"));
     }
 }

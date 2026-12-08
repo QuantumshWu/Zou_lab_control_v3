@@ -119,6 +119,7 @@ dependencies = [
  "motion-core",
  "motion-model",
  "motion-stats",
+ "rayon",
  "serde_json",
 ]
 
