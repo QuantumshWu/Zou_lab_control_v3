@@ -45,10 +45,12 @@ class SpatialFit:
     _regions: list[_Region] = field(default_factory=list)
 
     def reorder(self, order) -> None:
-        """Renumber the sites: site k becomes the one that was site ``order[k]``."""
-        inverse = np.argsort(order)
+        """Renumber the sites: site k becomes the one that was site ``order[k]``. A site ``order`` leaves out is
+        no longer listed, but its profile stays in its region's joint fit: its light is still told apart from
+        its neighbours'."""
+        new = {old: k for k, old in enumerate(order)}
         for region in self._regions:
-            region.output_indices = [int(inverse[i]) for i in region.output_indices]
+            region.output_indices = [new.get(i) for i in region.output_indices]
         self.sites = [self.sites[i] for i in order]
         self.site_review = [self.site_review[i] for i in order]
 
@@ -56,17 +58,21 @@ class SpatialFit:
         """Solve all overlapping spots together, including when the scan is targeting only one."""
         values = np.empty(len(self.sites), dtype=float)
         for region in self._regions:
+            listed = [(column, k) for column, k in enumerate(region.output_indices) if k is not None]
+            if not listed:
+                continue
+            columns, indices = (list(part) for part in zip(*listed))
             raw = np.asarray(frame[region.window])
             residual = (raw.astype(float) - region.background).ravel()
             clipped = self._check_saturation(region, raw)
             if clipped is None:
-                values[region.output_indices] = region.reducer @ residual
+                values[indices] = region.reducer[columns] @ residual
             else:
                 # The camera's ceiling hides a core's height; the pixels it did not clip, read through each
                 # spot's fitted profile, still fix it.
                 kept = ~clipped
                 solution, *_ = np.linalg.lstsq(region.design[kept], residual[kept], rcond=None)
-                values[region.output_indices] = solution[:len(region.output_indices)]
+                values[indices] = solution[columns]
         return values
 
     def _check_saturation(self, region, pixels):
@@ -82,7 +88,7 @@ class SpatialFit:
         note = (f"Camera saturation in the spot core (digital ceiling {ceiling} counts): its height is read from the "
                 "unclipped pixels through its fitted profile")
         for i, core in zip(region.output_indices, region.core_pixels):
-            if lit[core].any() and note not in self.site_review[i]:
+            if i is not None and lit[core].any() and note not in self.site_review[i]:
                 self.site_review[i].append(note)
         return clipped
 
@@ -374,10 +380,10 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
                                       step=step, max_resonances=max_resonances, checkpoint=checkpoint)
         spots = []
         for candidate in candidates:
-            # A single spatial PSF commonly seeds neighbouring sampled frequencies. Merge only
-            # within subpixel localisation tolerance; min_distance_px is not a spatial veto across frequencies.
-            if not any(np.hypot(candidate.x-spot.x, candidate.y-spot.y) < min(.8, max(.4, .35 * min(spot.sx, spot.sy)))
-                       for spot in spots):
+            # Two waveguides' outputs are never closer than the minimum spot separation: a candidate that
+            # close to a stronger one is that waveguide, seen at another frequency (its fitted centre moves
+            # a little as the tone sweeps or as the core saturates).
+            if not any(np.hypot(candidate.x-spot.x, candidate.y-spot.y) < min_distance_px for spot in spots):
                 spots.append(candidate)
         y0, x0 = w[0].start, w[1].start
         if not spots:

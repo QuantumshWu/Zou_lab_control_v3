@@ -113,6 +113,19 @@ class _FrameReader:
             self.raise_failure()
 
 
+def _require_black_level(frame):
+    """The first coarse frame must show its background: where the black level clips it to the camera's lowest
+    count, the noise cannot be measured and noise passes for waveguides."""
+    frame = np.asarray(frame)
+    if frame.dtype.kind in "iu":
+        lowest = np.iinfo(frame.dtype).min
+        if np.median(frame) <= lowest:
+            raise ValueError(
+                f"The camera's black level clips the background: {np.mean(frame <= lowest):.0%} of the pixels read "
+                f"{lowest} counts, so the noise cannot be measured and noise would pass for waveguides. Raise the "
+                "camera's black level (offset) and start again")
+
+
 def _undersampled(curve):
     """Whether fewer than three consecutive discovery frames cover the peak at half height."""
     peak = int(np.argmax(curve))
@@ -382,6 +395,7 @@ class WaveguideFrequencyCalibration:
             """The frame folded into the running extremes, and the response image they make so far."""
             nonlocal minimum, maximum, published, revision
             if minimum is None:
+                _require_black_level(frame)
                 minimum, maximum = frame.copy(), frame.copy()
             else:
                 np.minimum(minimum, frame, out=minimum)
@@ -433,12 +447,43 @@ class WaveguideFrequencyCalibration:
                                       "narrow resonances between samples may remain undetected")
                     break
                 acquire("Coarse sweep (checking narrower resonances)", midpoints, len(midpoints))
+        peaks = [frequencies[measured_peak(frequencies, curve)[0]] for curve in curves.T]
+        kept = self._waveguides(fit, frequencies, curves, peaks, camera.actual_working_point)
         # Sites are numbered by their coarse peak frequency, so the map, the Figures and the final tones
         # read in the card's frequency order; sites peaking at one setting keep their sensor order.
-        peaks = [frequencies[measured_peak(frequencies, curve)[0]] for curve in curves.T]
-        order = sorted(range(len(fit.sites)), key=lambda i: peaks[i])
+        order = sorted(kept, key=lambda i: peaks[i])
         fit.reorder(order)
         return published, fit, frequencies, curves[:, order]
+
+    def _waveguides(self, fit, frequencies, curves, peaks, point):
+        """The sites that are waveguides. At one setting the tone couples into one waveguide, so two waveguides'
+        resonances lie at least the minimum spacing apart. A site whose coarse peak is certainly closer than that
+        to a stronger site's (closer by more than the coarse grid's spacing at the two peaks, the uncertainty of
+        their difference) is stray light: it stays in the joint fit, so its light is told apart, but it is no
+        waveguide and gets no tone."""
+        heights = curves.max(axis=0) - np.median(curves, axis=0) if curves.size else np.zeros(0)
+        grid = np.asarray(frequencies)
+
+        def spacing(hz):
+            at = int(np.searchsorted(grid, hz))
+            return max(np.diff(grid[max(0, at - 1):at + 2]), default=0)
+
+        kept = []
+        oy, ox = point.roi_origin_yx
+        by, bx = point.binning_yx
+        for i in sorted(range(len(peaks)), key=lambda i: -heights[i]):
+            stronger = next((k for k in kept if abs(peaks[i] - peaks[k]) + max(spacing(peaks[i]), spacing(peaks[k]))
+                             < self.settings.minimum_gap_hz), None)
+            if stronger is None:
+                kept.append(i)
+                continue
+            x, y = fit.sites[i]
+            sx, sy = fit.sites[stronger]
+            fit.review.append(
+                f"Stray light at ({ox + bx * x:.1f}, {oy + by * y:.1f}) px, peaking at {peaks[i]} Hz: closer than the "
+                f"minimum spacing to the stronger resonance at {peaks[stronger]} Hz (at ({ox + bx * sx:.1f}, "
+                f"{oy + by * sy:.1f}) px), so not a waveguide")
+        return kept
 
     def _first_amplitudes(self, coarse):
         """Each site's amplitude for the fine stage: the test amplitude, or with equalization on, what raises its

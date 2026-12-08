@@ -81,7 +81,9 @@ SCHEMA = AuthoringSchema((
     AuthoringField(ROI_FROM_DATASET, "bool", "ROI from an ROI dataset", False, group="Camera",
                    description="On: the camera reads only the rectangle of the chosen region dataset (an area drawn "
                                "on a panel of this camera's frames publishes one), read once at Start. Off: the full sensor."),
-    AuthoringField("min_distance_px", "int", "Joint fit neighbourhood", 5, unit="pixel", minimum=1, group="Spot detection"),
+    AuthoringField("min_distance_px", "int", "Minimum spot separation", 5, unit="pixel", minimum=1, group="Spot detection",
+                   description="Two waveguides' outputs are at least this far apart on the camera: spots closer than this "
+                               "are one waveguide."),
     AuthoringField("threshold_sigma", "float", "Discovery threshold (noise σ)", 5., minimum=0.01, group="Spot detection"),
     AuthoringField("radius_px", "int", "Integration radius", 2, unit="pixel", minimum=1, group="Spot detection"),
 ), validator=lambda values: _settings(values))

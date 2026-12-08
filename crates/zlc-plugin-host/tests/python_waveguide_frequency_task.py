@@ -487,15 +487,14 @@ class CalibrationTaskTest(Rested):
         self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
 
-    def test_overlapping_windows_share_exposures_and_flag_close_peaks(self):
-        self.camera.facet.resonances = (131, 138)
-        result = self.task.execute(self.context)
-        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
-        self.assertEqual([row["measured_peak_hz"] for row in rows], list(self.camera.facet.resonances))
-        for row in rows:
-            self.assertIn("minimum spacing", " ".join(row["review"]))
-        # Close peaks are named for review; each is still a measured line.
-        self.assertTrue(all(row["converged"] for row in rows))
+    def test_a_resonance_closer_than_the_minimum_spacing_to_a_stronger_one_is_stray_light(self):
+        # One setting couples into one waveguide: two resonances 7 Hz apart, with 20 Hz the least spacing
+        # between waveguides', cannot both be waveguides. The weaker is stray light, named, with no tone.
+        self.camera.facet.resonances, self.camera.facet.peaks = (131, 138), (60., 30.)
+        self.task.execute(self.context)
+        document = json.loads((self.context.run_directory / "waveguide_map.json").read_text())
+        self.assertEqual([row["measured_peak_hz"] for row in document["sites"]], [131])
+        self.assertIn("Stray light", " ".join(document["review"]))
 
     def test_camera_failure_restores_both_devices(self):
         self.camera.facet.fail_at = 130
@@ -598,9 +597,9 @@ class CameraQualityRows(Rested):
         self.assertTrue(healthy["converged"], healthy["review"])
         self.assertNotIn("saturation", " ".join(healthy["review"]).lower())
 
-    def test_black_level_at_zero_finds_the_real_spots_quickly_and_says_the_background_is_clipped(self):
+    def test_black_level_at_zero_stops_at_the_first_frame_and_says_so(self):
         # A Mono8 camera whose black level sits at 0: more than half the field reads 0, the read noise is
-        # under one count, and three waveguides brighten at their own frequencies.
+        # under one count: the noise cannot be measured, and the run stops before it sweeps.
         card = Card()
         device = camera(card, dtype="|u1")
         self.addCleanup(device.close)
@@ -611,13 +610,9 @@ class CameraQualityRows(Rested):
         settings = ScanSettings(start_hz=100, stop_hz=200, minimum_gap_hz=20, awg=1, tone_index=3,
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
-        started = time.monotonic()
-        document = self.run_task(device, card, settings)
-        self.assertLess(time.monotonic() - started, 20.)
-        np.testing.assert_allclose([(s["sensor_x_px"], s["sensor_y_px"]) for s in document["sites"]],
-                                   facet.centres, atol=.3)
-        self.assertEqual([s["measured_peak_hz"] for s in document["sites"]], [120, 150, 180])
-        self.assertIn("Black level clips the background", " ".join(document["review"]))
+        with self.assertRaisesRegex(ValueError, "black level clips the background.*Raise the camera's black level"):
+            self.run_task(device, card, settings)
+        self.assertEqual(len(card.frequencies), 1)
 
 
 if __name__ == "__main__":

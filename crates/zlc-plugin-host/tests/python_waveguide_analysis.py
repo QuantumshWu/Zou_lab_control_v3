@@ -19,8 +19,9 @@ class WaveguideAnalysis(unittest.TestCase):
         traces = np.exp(-.5*((hz[:, None]-peaks)/1.4)**2) * [120, 90, 65]
         frames = (30 + sum(trace[:, None, None] * psf for trace, psf in zip(traces.T, psfs))
                   + np.random.default_rng(82).normal(0, .35, (len(hz), *x.shape)))
+        # Waveguides about 2 px apart: the minimum spot separation says so.
         model = fit_scan_sites(np.ptp(frames, axis=0), frames.min(axis=0), hz, iter(frames),
-                               min_distance_px=6, threshold_sigma=6, radius_px=2)
+                               min_distance_px=1, threshold_sigma=6, radius_px=2)
         self.assertEqual(model.review, [])
         np.testing.assert_allclose(model.sites, centers, atol=.18)
         recovered = np.stack([model.signals(frame) for frame in frames])
@@ -76,7 +77,7 @@ class WaveguideAnalysis(unittest.TestCase):
             spectral = (55+4*(i % 9))*np.exp(-.5*((hz-3-5*i)/2.)**2)
             frames += spectral[:, None, None]*spatial
         fit = fit_scan_sites(np.ptp(frames, axis=0), frames.min(axis=0), hz, frames,
-                             min_distance_px=5, threshold_sigma=5, radius_px=2)
+                             min_distance_px=2, threshold_sigma=5, radius_px=2)
         self.assertEqual(len(fit.sites), len(centers))
         self.assertFalse(fit.review)
         peaks = np.argmax([fit.signals(frame) for frame in frames], axis=0)
