@@ -71,16 +71,24 @@ function fittedDecimal(text: string, room: number, width: (text: string) => numb
   return shown;
 }
 
+/** How many units in the last place of a 32-bit float a device's reading may stand off the value it holds:
+ * the device computes it from its register by a few 32-bit operations (a camera's gain in dB from its raw
+ * gain), each rounding by up to one.  A real offset of hardware is thousands of them. */
+export const READING_ULPS = 4;
+
 /** A number's spelling: the fewest digits that give it back -- and a 32-bit float's (a camera's gain read
- * back from its register: 0.10000000149011612, the 32-bit float nearest 0.1) the fewest that give that 32-bit
- * float back, "0.1": the digits past them are the widening to 64 bits, not the reading's.  A number that is no
- * 32-bit float (179.9999999997) is spelled as it is.  Twin of zlc_core::units::spelling. */
+ * back from its register, widened to 64 bits) the fewest whose 32-bit float lies within its own rounding
+ * (`READING_ULPS`) of it: 0.10000000149011612 (the 32-bit float nearest 0.1) is "0.1", and so is the reading
+ * 0.29999998211860657 a camera gives back for 0.3, one 32-bit unit below it.  The digits past them are the
+ * widening's and the device's arithmetic's, not the reading's.  A number that is no 32-bit float
+ * (179.9999999997) is spelled as it is.  Twin of zlc_core::units::spelling. */
 export function numberText(value: number): string {
   const plain = String(value);
-  if (!Number.isFinite(value) || Math.fround(value) !== value) return plain;
+  if (!Number.isFinite(value) || Math.fround(value) !== value || value === 0) return plain;
+  const ulp = 2 ** (Math.floor(Math.log2(Math.abs(value))) - 23);
   for (let digits = 1; digits <= 9; digits++) {
     const text = String(Number(value.toPrecision(digits)));
-    if (Math.fround(Number(text)) === value) return text.length < plain.length ? text : plain;
+    if (Math.abs(Math.fround(Number(text)) - value) <= READING_ULPS * ulp) return text.length < plain.length ? text : plain;
   }
   return plain;
 }

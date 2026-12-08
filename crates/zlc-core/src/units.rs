@@ -657,16 +657,24 @@ pub fn approximate(value: f64, logarithmic: bool, step: Option<f64>) -> (f64, bo
     (if shown == 0.0 { 0.0 } else { shown }, true)
 }
 
+/// How many units in the last place of a 32-bit float a device's reading may stand off the value it holds:
+/// the device computes it from its register by a few 32-bit operations (a camera's gain in dB from its raw
+/// gain), each rounding by up to one.  A real offset of hardware is thousands of them.
+pub const READING_ULPS: f64 = 4.0;
+
 /// A number's spelling (twin of `numberText` in apps/desktop/ui/src/fluent/spin.ts): a 32-bit float -- a
-/// register read back and widened to 64 bits, as a camera's gain: 0.10000000149011612, the 32-bit float
-/// nearest 0.1 -- is the number the fewest digits giving that 32-bit float back say (0.1); the digits past
-/// them are the widening's, not the reading's.  Any other number is itself (179.9999999997 stays).
+/// register read back and widened to 64 bits, as a camera's gain -- is the number the fewest digits whose
+/// 32-bit float lies within its own rounding ([`READING_ULPS`]) of it say: 0.10000000149011612 (the 32-bit
+/// float nearest 0.1) is 0.1, and so is the reading 0.29999998211860657 a camera gives back for 0.3, one
+/// 32-bit unit below it.  The digits past them are the widening's and the device's arithmetic's, not the
+/// reading's.  Any other number is itself (179.9999999997 stays).
 pub fn spelling(value: f64) -> f64 {
-    if !value.is_finite() || value as f32 as f64 != value { return value; }
+    if !value.is_finite() || value as f32 as f64 != value || value == 0.0 { return value; }
+    let ulp = 2f64.powi(value.abs().log2().floor() as i32 - 23);
     let length = |number: f64| format!("{:e}", number.abs()).split_once('e').map_or(0, |(mantissa, _)| mantissa.replace('.', "").len());
     for digits in 1..=9usize {
         let shorter: f64 = format!("{value:.prec$e}", prec = digits - 1).parse().expect("float");
-        if shorter as f32 as f64 == value { return if length(shorter) < length(value) { shorter } else { value }; }
+        if (shorter as f32 as f64 - value).abs() <= READING_ULPS * ulp { return if length(shorter) < length(value) { shorter } else { value }; }
     }
     value
 }
@@ -793,6 +801,12 @@ mod tests {
         assert_eq!(reading(f64::from(0.1f32), "dB", None), "0.1 dB");
         assert_eq!(reading(f64::from(12.3f32), "dB", Some(0.1)), "12.3 dB");
         assert_eq!(spelling(179.9999999997), 179.9999999997);
+        // A camera gives 0.3 dB back one 32-bit unit below the 32-bit 0.3: it is 0.3, and a step up goes to 0.4.
+        let below = f64::from(f32::from_bits(0.3f32.to_bits() - 1));
+        assert_eq!(spelling(below), 0.3);
+        assert_eq!(reading(below, "dB", Some(0.1)), "0.3 dB");
+        // A real offset of the hardware, thousands of units off any short decimal, is shown as it is.
+        assert_eq!(spelling(f64::from(0.2876f32)), 0.2876);
         assert_eq!(spelling(0.5), 0.5);
         assert!(!approximate(f64::NAN, false, None).1);
     }
