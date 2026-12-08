@@ -66,10 +66,13 @@ SCHEMA = AuthoringSchema((
                    choices=(AuthoringChoice("intensity", "Intensity tolerance"), AuthoringChoice("frequency", "Frequency tolerance"),
                             AuthoringChoice("crosstalk", "Minimal cross-talk"))),
     AuthoringField("intensity_tolerance_percent", "float", "Allowed net peak intensity loss (%)", 2., minimum=0.,
-                   maximum=100., enabled_when=("stop_mode", ("intensity", "crosstalk")), group="Frequency scan",
-                   description="Stop when the remaining loss is within this percentage of the site's peak brightness above background. "
-                               "Minimal cross-talk spends what the centre's uncertainty leaves of it moving the setting away from "
-                               "the other waveguides' lines."),
+                   maximum=100., enabled_when=("stop_mode", ("intensity",)), group="Frequency scan",
+                   description="Stop when the remaining loss is within this percentage of the site's peak brightness above background."),
+    AuthoringField("crosstalk_tolerance_percent", "float", "Allowed cross-talk above its least (%)", 10., minimum=0.,
+                   enabled_when=("stop_mode", ("crosstalk",)), group="Frequency scan",
+                   description="Each site's setting is where the other waveguides' light, for each unit of its own, is least "
+                               "(measured: every exposure sees every waveguide). Stop when the chosen setting's cross-talk "
+                               "is within this percentage above that least."),
     _frequency_field("frequency_tolerance_hz", "Peak frequency error radius", 1000, display="kHz",
                      enabled_when=("stop_mode", ("frequency",))),
     AuthoringField("settle_seconds", "float", "Settle after changing frequency", 0.02, minimum=0,

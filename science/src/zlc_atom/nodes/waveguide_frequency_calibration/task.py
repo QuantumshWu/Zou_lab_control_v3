@@ -15,7 +15,7 @@ from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT
 from zlc_atom.devices.camera import CameraAcquisitionMode
 from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
-from .adaptive import coarse_line, refine_peak
+from .adaptive import Neighbours, coarse_line, refine_peak
 from .analysis import fit_scan_sites, measured_peak
 from .outputs import (DISCOVERY_MAP, FINE_PREVIEW, coarse_outputs, declare_outputs, fine_preview, modulation_response,
                       response_output, save_results)
@@ -148,6 +148,8 @@ class ScanSettings:
     stop_mode: str = "intensity"
     intensity_tolerance_percent: float | None = 2.
     frequency_tolerance_hz: int | None = None
+    #: Minimal cross-talk: how far (percent) the chosen setting's cross-talk may stand above the least.
+    crosstalk_tolerance_percent: float | None = None
     #: The camera's exposure, as a camera measurement points it: a blank keeps the camera's own.
     exposure_seconds: float | None = None
     #: On: each waveguide's amplitude is raised from ``amplitude`` (the brightest's) until its light at its
@@ -160,8 +162,10 @@ class ScanSettings:
             raise ValueError("Stop frequency must exceed start frequency")
         if self.stop_mode not in ("intensity", "frequency", "crosstalk"):
             raise ValueError(f"Unknown refinement mode {self.stop_mode!r}")
-        if self.stop_mode != "frequency" and not (self.tolerance is not None and 0 < self.tolerance < 100):
+        if self.stop_mode == "intensity" and not (self.tolerance is not None and 0 < self.tolerance < 100):
             raise ValueError("Allowed peak intensity loss must be greater than 0% and less than 100%")
+        if self.stop_mode == "crosstalk" and not (self.tolerance is not None and self.tolerance > 0):
+            raise ValueError("Allowed cross-talk above its least must be greater than 0%")
         if self.stop_mode == "frequency" and not (self.tolerance is not None and self.tolerance >= 1):
             raise ValueError("Peak frequency error radius must be at least 1 Hz")
         if self.equalize and not (self.equalize_tolerance_percent is not None and 0 < self.equalize_tolerance_percent < 100):
@@ -174,7 +178,8 @@ class ScanSettings:
 
     @property
     def tolerance(self):
-        return self.frequency_tolerance_hz if self.stop_mode == "frequency" else self.intensity_tolerance_percent
+        return {"frequency": self.frequency_tolerance_hz, "intensity": self.intensity_tolerance_percent,
+                "crosstalk": self.crosstalk_tolerance_percent}[self.stop_mode]
 
     def discovery_passes(self):
         """Cover the full interval first, then probe halfway between samples for narrower lines."""
@@ -244,8 +249,11 @@ class WaveguideFrequencyCalibration:
         """The camera's own run record, with this scan's settings beside its parameters."""
         settings = {key: value for key, value in asdict(self.settings).items()
                     if value is not None and key != "exposure_seconds"}
-        inactive = "intensity_tolerance_percent" if self.settings.stop_mode == "frequency" else "frequency_tolerance_hz"
-        settings.pop(inactive, None)
+        # Only the refinement mode's own tolerance.
+        for mode, name in (("intensity", "intensity_tolerance_percent"), ("frequency", "frequency_tolerance_hz"),
+                           ("crosstalk", "crosstalk_tolerance_percent")):
+            if mode != self.settings.stop_mode:
+                settings.pop(name, None)
         if not self.settings.equalize:
             settings.pop("equalize_tolerance_percent", None)
         if self.roi_source:
@@ -449,22 +457,26 @@ class WaveguideFrequencyCalibration:
         # at a frequency and amplitude, consume the next independent exposure there.
         measured = defaultdict(list)
         results = []
-        # Each site's line as the coarse sweep gives it: what a setting lights in the other waveguides.
-        lines = [coarse_line(frequencies, trace) for trace in coarse.T] if self.settings.stop_mode == "crosstalk" else []
+        # Each site's line as the coarse sweep gives it, and its coarse height above its floor.
+        lines = [coarse_line(frequencies, trace) for trace in coarse.T]
+        heights = coarse.max(axis=0) - np.median(coarse, axis=0) if coarse.size else np.zeros(0)
 
-        def crosstalk(site):
-            if not lines:
+        def neighbours(site):
+            if self.settings.stop_mode != "crosstalk":
                 return None
-            # Another waveguide's light at this site's amplitude, over its own at its own amplitude.
-            others = [(line, (amplitudes[site] / amplitudes[other]) ** POWER_LAW)
-                      for other, line in enumerate(lines) if other != site]
-            return lambda hz: max((scale * float(np.exp(-.5 * ((hz - centre) / width) ** 2))
-                                   for (centre, width), scale in others), default=0.)
+            others = [other for other in range(len(lines)) if other != site]
+            # Light in another waveguide counts against this one's in the proportion of their own peaks: equalized,
+            # every waveguide's own light is the same; else each plays at the test amplitude, as the coarse sweep did.
+            weights = tuple(1. if self.settings.equalize else
+                            float(heights[site] / heights[other]) if heights[other] > 0 else 0. for other in others)
+            key = lambda hz: (hz, amplitudes[site])
+            return Neighbours(tuple(lines[other] for other in others), weights,
+                              lambda hz, count: np.asarray(measured[key(hz)][:count])[:, others])
 
         revision = 1  # the declaration's
         for site, trace in enumerate(coarse.T):
             used = defaultdict(int)
-            centre, width = coarse_line(frequencies, trace)
+            centre, width = lines[site]
 
             def watch(readings, line):
                 # The live preview: this site's readings and its fitted line, after every fit.
@@ -482,7 +494,7 @@ class WaveguideFrequencyCalibration:
                 return float(measured[key][repetition][site])
 
             results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
-                                       tolerance=self.settings.tolerance, crosstalk=crosstalk(site), watch=watch))
+                                       tolerance=self.settings.tolerance, crosstalk=neighbours(site), watch=watch))
         return results, measured
 
     def _light(self, context, expose, fit, measured, played, title):

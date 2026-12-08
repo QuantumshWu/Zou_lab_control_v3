@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "science" / "src"))
-from zlc_atom.nodes.waveguide_frequency_calibration.adaptive import MAX_EXPOSURES, refine_peak
+from zlc_atom.nodes.waveguide_frequency_calibration.adaptive import MAX_EXPOSURES, Neighbours, refine_peak
 
 
 CENTER, WIDTH = 133.4, 7.
@@ -90,19 +90,37 @@ class AdaptiveRefinement(unittest.TestCase):
         self.assertTrue(result["converged"], result)
         self.assertLessEqual(abs(result["measured_peak_hz"] - 2003), result["frequency_error_bound_hz"])
 
-    def test_minimal_crosstalk_spends_the_allowed_loss_away_from_a_neighbour(self):
-        neighbour = lambda f: np.exp(-.5*((f - 150.)/WIDTH)**2)
+    def crosstalk_peak(self, centres, tolerance=10.):
+        """Minimal cross-talk for the line at CENTER with other waveguides' lines (same height and width) at
+        ``centres``: every exposure reads them all, with noise."""
         frequencies = np.arange(100, 191, 2)
         rng = np.random.default_rng(42)
-        result = refine_peak(frequencies, line(frequencies), lambda f: line(f) + rng.normal(0, 4), mode="crosstalk",
-                             tolerance=10, crosstalk=neighbour)
+        others = {}
+
+        def expose(f):
+            others.setdefault(f, []).append([line(f + CENTER - centre) + rng.normal(0, 4) for centre in centres])
+            return line(f) + rng.normal(0, 4)
+        neighbours = Neighbours(tuple((centre, WIDTH) for centre in centres), (1.,) * len(centres),
+                                lambda hz, count: np.asarray(others[hz][:count]))
+        return refine_peak(frequencies, line(frequencies), expose, mode="crosstalk", tolerance=tolerance,
+                           crosstalk=neighbours)
+
+    def test_minimal_crosstalk_finds_the_setting_where_the_others_light_least_for_this_ones(self):
+        centres = (120., 150.)
+        result = self.crosstalk_peak(centres)
         self.assertTrue(result["converged"], result)
-        self.assertLess(result["measured_peak_hz"], CENTER - 1)
-        true_loss = 100*(1-np.exp(-.5*((result["measured_peak_hz"]-CENTER)/WIDTH)**2))
-        self.assertLessEqual(true_loss, result["loss_bound_percent"])
-        self.assertLessEqual(result["loss_bound_percent"], 10)
-        centred = self.run_peak("intensity", 10)
-        self.assertLess(neighbour(result["measured_peak_hz"]), neighbour(centred["measured_peak_hz"]))
+        crosstalk = lambda f: max(line(f + CENTER - centre) for centre in centres) / line(f)
+        # Equal lines either side: the least is midway between them, off this line's own centre.
+        least = min(crosstalk(f) for f in np.arange(120., 150., .01))
+        self.assertAlmostEqual(result["measured_peak_hz"], 135, delta=1)
+        excess = 100 * (crosstalk(result["measured_peak_hz"]) / least - 1)
+        self.assertLessEqual(excess, result["crosstalk_excess_bound_percent"])
+        self.assertLessEqual(result["crosstalk_excess_bound_percent"], 10)
+
+    def test_with_no_measurable_crosstalk_the_setting_is_the_brightest(self):
+        result = self.crosstalk_peak((30., 300.))
+        self.assertTrue(result["converged"], result)
+        self.assertAlmostEqual(result["measured_peak_hz"], CENTER, delta=2)
 
     def test_flat_and_boundary_responses_remain_unconfirmed(self):
         for curve in (lambda f: 1., lambda f: float(f)):

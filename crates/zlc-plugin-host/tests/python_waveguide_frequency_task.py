@@ -255,19 +255,21 @@ class CalibrationTaskTest(Rested):
         self.assertGreater(np.count_nonzero(previews[-1][..., 1]), 10, "the fitted line")
         self.assertGreater(np.count_nonzero(previews[-1][..., 0]), 4, "the readings")
 
-    def test_minimal_crosstalk_moves_each_setting_away_from_its_neighbour_within_the_allowed_loss(self):
-        self.camera.facet.resonances = (133, 150)
-        self.task.settings = replace(self.task.settings, stop_mode="crosstalk", intensity_tolerance_percent=10.)
+    def test_minimal_crosstalk_sets_a_waveguide_between_two_others_where_their_light_is_least_for_its_own(self):
+        facet = self.camera.facet
+        facet.centres, facet.peaks, facet.resonances, facet.width_hz = [(34, 26), (86, 56), (40, 110)], (400.,) * 3, (120, 140, 170), 12.
+        self.task.settings = replace(self.task.settings, minimum_gap_hz=15, stop_mode="crosstalk", crosstalk_tolerance_percent=10.)
         self.task.execute(self.context)
         rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
-        self.assertTrue(all(row["converged"] for row in rows), rows)
-        low, high = (row["measured_peak_hz"] for row in rows)
-        self.assertLess(low, 133)
-        self.assertGreater(high, 150)
-        for row, centre in zip(rows, (133, 150)):
-            true_loss = 100 * (1 - np.exp(-((row["measured_peak_hz"] - centre) / self.camera.facet.width_hz) ** 2))
-            self.assertLessEqual(true_loss, row["loss_bound_percent"])
-            self.assertLessEqual(row["loss_bound_percent"], 10.)
+        middle = rows[1]
+        self.assertTrue(middle["converged"], middle)
+        line = lambda f, centre: np.exp(-((f - centre) / facet.width_hz) ** 2)
+        crosstalk = lambda f: max(line(f, 120), line(f, 170)) / line(f, 140)
+        # Equal lines: the least is where the two others light equally, 145 Hz, off its own centre.
+        self.assertAlmostEqual(middle["measured_peak_hz"], 145, delta=1)
+        least = min(crosstalk(f) for f in range(130, 160))
+        self.assertLessEqual(100 * (crosstalk(middle["measured_peak_hz"]) / least - 1), middle["crosstalk_excess_bound_percent"])
+        self.assertLessEqual(middle["crosstalk_excess_bound_percent"], 10.)
 
     def test_equalization_raises_the_dimmer_waveguide_to_the_brighter_within_the_spread_and_the_file_holds_it(self):
         from zlc_atom.devices.addressing.store import ConfigStore
