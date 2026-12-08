@@ -18,22 +18,25 @@
 //! products and dressings), the rest between parts left out. Its error has one home, the run's model-error reading
 //! (motion-solve `model_error.rs`): this model's node, split as here, against the 32-state model's elimination, not
 //! split, on the run's own trajectory points. No prior bound is booked beside it. What the split guarantees itself is
-//! that the reduction is defined wherever a trajectory can go: every denominator of S apart from zero on the whole
-//! reach, at every momentum the reach allows. Every beat with elements between parts is folded (no choice: the
-//! reduction is the whole second order, and what it leaves is read).
+//! that the reduction is defined wherever a trajectory can go: the parts' spectra apart on the whole reach, at every
+//! momentum the reach allows (the block diagonalisation exists where sep(G_aa, G_bb + Ω) > 0, `rewrite/BLOCKSPLIT.md`
+//! theorem 1). Every beat with elements between parts is folded (no choice: the reduction is the whole second order,
+//! and what it leaves is read).
 //!
 //! **When** (§6.1) 【R4 §4】: once at model build, fixed for the run, for all-ground models only (one node per step).
 //! On every box [s_lo, s_hi] of the reach and every generator element (k, a, b) between parts:
 //! g = min_{s∈box} |d⁰_a − d⁰_b + s·(t_a − t_b) − Ω_k| − ρ̄_a − ρ̄_b, with d⁰ + s·t the rest slot's diagonal from the
 //! terms known exactly on the reach (the factor 1 and the tweezer's share s without a Doppler power, `exact`) and ρ̄_a
-//! the bound of the rest diagonal's far part (the drop's cell bounds): the least of S's denominator over the box, the
-//! node's own diagonal being what `split_into_flat` divides by. Doppler: in the step's frame (motion-step `step.rs`:
-//! K_s·v on state s's diagonal, slot k turning at Ω_k − K_k·v) the element's denominator is d_a − d_b − Ω_k + q·v with
-//! q = K_a − K_b + K_k, so at κ it moves by at most (ħ/m)|q|κ; κ_split(box) = min over the elements g/((ħ/m)|q|), and
-//! the run splits only where κ_split(box) ≥ κ_max(s_hi) with every margin g − (ħ/m)|q|κ_max positive, on every box
-//! (the step's domain calls a node beyond κ_split unresolved, `14_step.md` §8). A bound that is not a number never
-//! passes. Nothing else is asked of the parts here: how far the reduction is from the model it reduces -- the parts'
-//! spectra and the couplings within them, the decay between parts it leaves out -- is the reading's.
+//! the bound of everything else of H in row a within a's part, on every slot (the rest diagonal's far part and the
+//! generator's other cells, the drop's cell bounds): the Gershgorin discs of the parts' H at every time, so g > 0
+//! holds the parts' spectra apart by g. The decay is not in ρ̄: a part's generator is G = H − (i/2)Γ with Γ ⪰ 0, so
+//! Re x†Gx = x†Hx, and for any Z, Re tr Z†(G_aa Z − Z(G_bb + Ω)) ≥ g‖Z‖² -- sep ≥ g whatever Γ is. Doppler: in the
+//! step's frame (motion-step `step.rs`: K_s·v on state s's diagonal, slot k turning at Ω_k − K_k·v) the element's
+//! denominator is d_a − d_b − Ω_k + q·v with q = K_a − K_b + K_k, so at κ it moves by at most (ħ/m)|q|κ;
+//! κ_split(box) = min over the elements g/((ħ/m)|q|), and the run splits only where κ_split(box) ≥ κ_max(s_hi) with
+//! every margin g − (ħ/m)|q|κ_max positive, on every box (the step's domain calls a node beyond κ_split unresolved,
+//! `14_step.md` §8). A bound that is not a number never passes. How far the second order is from the model it reduces
+//! is the reading's.
 //!
 //! **On the model's own beats.** The split writes onto the slots the plan already carries and adds none: a product
 //! S_k V_k′ is written where Ω_k + Ω_k′ is a slot that is not a dropped beat (no generator term is on a dropped beat),
@@ -69,9 +72,8 @@ pub struct GapElement {
 }
 
 /// μ_eff, the one implementation (spec §6.3; owner "μ_eff"): min over the elements of (denominator − r_a − r_b).
-/// Precondition: `radii` per state of P, the bound of what its diagonal may hold beyond the exact part. Guarantee:
-/// every element's denominator apart from zero when > 0; +∞ without an element; NaN where a number is not one. Work: 3
-/// per element.
+/// Precondition: `radii` per state of P, the bound of everything else of H in its row within its part. Guarantee: the
+/// parts' spectra apart when > 0; +∞ without an element; NaN where a number is not one. Work: 3 per element.
 pub fn parts_gap(elements: &[GapElement], radii: &[f64]) -> f64 {
     elements.iter().map(|e| e.denominator - radii[e.a] - radii[e.b]).fold(f64::INFINITY, smaller)
 }
@@ -231,6 +233,15 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
         let (b, w) = bounds.on_box(bx);
         work += w;
         let (lo, hi) = (bx.s_lo, bx.s_hi);
+        // The parts' spectral radii ρ̄_a: everything else of H in row a within a's part, on every slot -- the rest
+        // diagonal's far part and the generator's other cells (the decay is not in it: module documentation).
+        let mut radius = b.far_diagonal.clone();
+        for (k, h) in b.h.iter().enumerate() {
+            for a in 0..n {
+                radius[a] += (0..n).filter(|&c| part[c] == part[a] && !(k == 0 && c == a)).map(|c| h[a * n + c]).sum::<f64>();
+            }
+        }
+        work += Work((b.h.len() * n2) as f64);
         // The generator elements between parts: margins and κ_split.
         let mut ks = f64::INFINITY;
         let mut positive = true;
@@ -239,7 +250,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
             for (&(r, c), &q) in list.iter().zip(q) {
                 let (a, c) = (r as usize, c as usize);
                 let denominator = least_modulus(d0[a] - d0[c] - omega_k, slope[a] - slope[c], lo, hi);
-                let g = parts_gap(&[GapElement { a, b: c, denominator }], &b.far_diagonal);
+                let g = parts_gap(&[GapElement { a, b: c, denominator }], &radius);
                 let doppler = hbar_over_mass * q;
                 ks = smaller(ks, g / doppler);
                 let margin = g - doppler * bx.kappa_max;
