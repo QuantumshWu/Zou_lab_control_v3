@@ -53,16 +53,18 @@
 //!
 //! **On the model's own beats.** The split writes onto the slots the plan already carries and adds none: a product
 //! S_k V_k′ is written where Ω_k + Ω_k′ is a slot that is not a dropped beat (no generator term is on a dropped beat),
-//! a dressing L_m S_k where Ω_m + Ω_k is a slot (a channel's component may lie on any beat), the dressed decay on the
-//! differences the layout's decay pairs carry. What would land elsewhere is part of the reduction, as is the rest
+//! the dressed decay Γ′ on every slot it reaches (`MatrixDecay`); the channels' dressing adds no element at all (it is
+//! applied to the state by the channels' readers). What would land elsewhere is part of the reduction, as is the rest
 //! of the third order: its error is the reading's, like the rest of the split's -- the one home, no bound beside it.
 //! So the step's slots are the model's whether it splits or not.
 //!
 //! **Per node** (§6.2, `split_into_flat`): S_k,ab = V_k,ab/den + i(v·∇S⁰_k,ab)/den, den = d_a − d_b − Ω_k + q·v,
 //! v = (ħ/m)κ the node's velocity, d the node's rest diagonal, ∇S⁰ by the quotient rule (the iṠ term: S moves along
 //! the path as the envelope does, at first order in v·∇/den); ½(S_k V_k′ − V_k′ S_k) on Ω_k + Ω_k′ with the product
-//! rule's gradient; the elements between parts zeroed; the channels dressed L′ = L(1 − S), given per (class, part);
-//! the decay Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) made once. ∇S is ∇S⁰ (the iṠ term's own gradient is a second
+//! rule's gradient; the elements between parts zeroed; the channels L′ = L(1 − S) kept as L and S (no element of L′
+//! is made: the diffusion and the photon apply 1 − S to the state, `Node::split_s`); the decay
+//! Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) = Σ_b P_b (1 − S)†(Σ_c L_c†L_c)(1 − S) P_b made once by whole matrices
+//! (`MatrixDecay`). ∇S is ∇S⁰ (the iṠ term's own gradient is a second
 //! derivative of the envelope over den, the next order). The node's deviation is carried through S (a table's or the
 //! point fold's error on V and d reaches S over the denominator): x′ = x + the largest error the products and
 //! dressings carry, over the sizes its maker read x against (`most`: the table node's before the frame's exact
@@ -496,63 +498,145 @@ pub struct SplitLayout {
     /// Per product (k, k′) of folded beats (indices into `folded`) whose Ω_k + Ω_k′ is a slot of the plan and not a
     /// dropped beat: that slot κ(k, k′).
     pub products: Vec<(u32, u32, u32)>,
-    /// Per dressing (component slot m, folded beat k into `folded`) whose Ω_m + Ω_k is a slot of the plan: that slot.
-    pub dressings: Vec<(u32, u32, u32)>,
     /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
     pub product_terms: Vec<(u32, u32, u32, f64)>,
-    /// The most terms on one product target and on one dressing target (the deviation's carry bounds a target's sum
+    /// The most terms on one product target and on one element of L·S (the deviation's carry bounds a target's sum
     /// by them).
     pub crowd: [u32; 2],
-    /// The dressings' terms, L′ = L − L·S element by element (`Dressing`).
-    pub dressing: Dressing,
     /// Every between-parts generator value cell on every slot, zeroed (values and gradients) after the products.
     pub between: Vec<u32>,
+    /// The decay's terms (`MatrixDecay`).
+    pub matrix: MatrixDecay,
 }
 
-/// The dressings' terms, L′ = L − L·S element by element: (target jump element, source jump element, S entry) in the
-/// order applied, laid once (`Dressing::new`) as the per-node work (`flat::dress`) reads them -- per run of consecutive
-/// terms on one source, the source and the run's (target, S entry); the sources a term also writes, which the work
-/// reads from a copy made before the dressing; the bounds of the indices, checked here once.
+/// The decay of a split node by whole matrices (spec §6.2): the channels are L′ = L·A with A = 1 − S, kept as L and
+/// S -- no element of L′ is made on the node; its readers apply A to the state (`Node::split_s`). The decay is
+/// Γ′[τ] = Σ_b P_b (A†·G·A)[τ] P_b with G = Σ_c L_c†L_c over every pair of states (the parts' cut comes last), on the
+/// beats' lab vectors: G[σ] of the pairs with beat_r − beat_l = σ, N[ρ] = Σ_{σ + k = ρ} G[σ]·A_k,
+/// Γ′[τ] = Σ_k A_k†·N[τ + k], τ a slot of the plan. Laid once (`lay_matrix`): only the cells of G and N that reach a
+/// target, every index into the node's jump elements, S's entries and the decay's cells.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct Dressing {
-    /// Per run of consecutive terms on one source: (source jump element, its place in `copied` or `u32::MAX` when no
-    /// term writes it, the run's end in `terms_of_runs`).
-    runs: Vec<(u32, u32, u32)>,
-    /// Every term's (target jump element, S entry), run after run.
-    terms_of_runs: Vec<(u32, u32)>,
-    /// The sources that are some term's target, ascending.
-    copied: Vec<u32>,
-    /// One past the largest jump element (target or source) and S entry a term names.
-    jumps: usize,
-    entries: usize,
+pub struct MatrixDecay {
+    pub g_len: usize,
+    pub n_len: usize,
+    /// g[cell] += conj(L_l)·L_r as the node's decay pass reads them (`node::flat::decay_runs`): (cell, first pair) per
+    /// cell and a last (MAX, pairs), and the pairs (l, r).
+    pub g_runs: Vec<(u32, u32)>,
+    pub g_pairs: Vec<(u32, u32)>,
+    /// n[cell] += g[cell′].
+    pub n_copies: Vec<(u32, u32)>,
+    /// n[cell] −= g[cell′]·S[entry].
+    pub n_terms: Vec<(u32, u32, u32)>,
+    /// decay[cell] += n[cell′].
+    pub f_copies: Vec<(u32, u32)>,
+    /// decay[cell] −= conj(S[entry])·n[cell′].
+    pub f_terms: Vec<(u32, u32, u32)>,
+    /// The decay cells written (value cells slot·n² + row·n + column).
+    pub targets: Vec<u32>,
 }
 
-impl Dressing {
-    /// The terms (target jump element, source jump element, S entry) in the order applied, laid for the work.
-    pub fn new(terms: Vec<(u32, u32, u32)>) -> Self {
-        let targets: std::collections::BTreeSet<u32> = terms.iter().map(|t| t.0).collect();
-        let copied: Vec<u32> = terms.iter().map(|t| t.1).filter(|s| targets.contains(s)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
-        for (k, &(_, src, _)) in terms.iter().enumerate() {
-            match runs.last_mut() {
-                Some(r) if r.0 == src => r.2 = k as u32 + 1,
-                _ => runs.push((src, copied.binary_search(&src).map_or(u32::MAX, |c| c as u32), k as u32 + 1)),
+/// Lays `MatrixDecay` for the split's S entries `folded` on the plan's jump elements (`part` per state of P its
+/// part; `gone` the dropped beats: no target on one). G, N and Γ′ lie on the beats' lab vectors -- G[σ] of the pairs
+/// with beat_r − beat_l = σ, N[ρ] = Σ_{σ + k = ρ} G[σ]·A_k, Γ′[τ] = Σ_k A_k†·N[τ + k], τ a slot of the plan; σ and ρ
+/// need not be slots (a product through a beat the plan has no slot for is kept where it lands on one). Only the
+/// cells of G and N that reach a target are laid. Work: none counted (once per model).
+pub(crate) fn lay_matrix(folded: &[(u32, Vec<(u16, u16)>)], part: &[u32], plan: &FoldPlan, gone: &[Vec<i32>]) -> MatrixDecay {
+    type Key = (Vec<i32>, usize, usize);
+    let n = plan.k.len();
+    let n2 = n * n;
+    let mut place = vec![usize::MAX; 64];
+    for (i, &x) in plan.k.iter().enumerate() {
+        place[x] = i;
+    }
+    let lab = |slot: usize| -> Vec<i32> { plan.beats[slot].coordinates.clone() };
+    let add = |a: &[i32], b: &[i32]| -> Vec<i32> { a.iter().zip(b).map(|(x, y)| x + y).collect() };
+    let sub = |a: &[i32], b: &[i32]| -> Vec<i32> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+    // S's entries: (lab vector of its beat, row, column).
+    let entries: Vec<Key> = folded.iter().flat_map(|(k, cells)| cells.iter().map(|&(r, c)| (lab(*k as usize), r as usize, c as usize))).collect();
+    // G's structure: (σ, column of the left, column of the right) → its products.
+    let mut g_of: BTreeMap<Key, Vec<(u32, u32)>> = BTreeMap::new();
+    for (il, l) in plan.jump_elements.iter().enumerate() {
+        for (ir, r) in plan.jump_elements.iter().enumerate() {
+            if l.channel == r.channel && l.axis == r.axis && l.b == r.b {
+                let sigma = sub(&lab(r.slot as usize), &lab(l.slot as usize));
+                g_of.entry((sigma, place[l.a as usize], place[r.a as usize])).or_default().push((il as u32, ir as u32));
             }
         }
-        let jumps = terms.iter().map(|t| t.0.max(t.1) as usize + 1).max().unwrap_or(0);
-        let entries = terms.iter().map(|t| t.2 as usize + 1).max().unwrap_or(0);
-        Dressing { runs, terms_of_runs: terms.iter().map(|t| (t.0, t.2)).collect(), copied, jumps, entries }
     }
-
-    /// The number of terms.
-    pub fn len(&self) -> usize {
-        self.terms_of_runs.len()
+    let mut m = MatrixDecay::default();
+    let mut g_index: BTreeMap<Key, u32> = BTreeMap::new();
+    let mut n_index: BTreeMap<Key, Option<u32>> = BTreeMap::new();
+    let g_cell = |key: &Key, g_index: &mut BTreeMap<Key, u32>| -> u32 {
+        let next = g_index.len() as u32;
+        *g_index.entry(key.clone()).or_insert(next)
+    };
+    let (mut n_copies, mut n_terms, mut n_count) = (Vec::new(), Vec::new(), 0u32);
+    // An N cell (ρ, row, column): its index, none where nothing of G reaches it.
+    let mut n_cell = |key: Key, g_index: &mut BTreeMap<Key, u32>| -> Option<u32> {
+        if let Some(x) = n_index.get(&key) {
+            return *x;
+        }
+        let (rho, r, a) = &key;
+        let mut reached: Vec<(u32, Option<u32>)> = Vec::new();
+        if g_of.contains_key(&key) {
+            reached.push((g_cell(&key, g_index), None));
+        }
+        for (e, (k2, c, _)) in entries.iter().enumerate().filter(|(_, x)| x.2 == *a) {
+            let gk = (sub(rho, k2), *r, *c);
+            if g_of.contains_key(&gk) {
+                reached.push((g_cell(&gk, g_index), Some(e as u32)));
+            }
+        }
+        let out = (!reached.is_empty()).then(|| {
+            let i = n_count;
+            n_count += 1;
+            for (g, e) in reached {
+                match e {
+                    None => n_copies.push((i, g)),
+                    Some(e) => n_terms.push((i, g, e)),
+                }
+            }
+            i
+        });
+        n_index.insert(key, out);
+        out
+    };
+    for tau in 0..plan.beats.len() {
+        let lt = lab(tau);
+        if gone.contains(&lt) {
+            continue;
+        }
+        for a1 in 0..n {
+            for a in (0..n).filter(|&a| part[a1] == part[a]) {
+                let cell = (tau * n2 + a1 * n + a) as u32;
+                let mut any = false;
+                if let Some(i) = n_cell((lt.clone(), a1, a), &mut g_index) {
+                    m.f_copies.push((cell, i));
+                    any = true;
+                }
+                for (e, (k1, r, _)) in entries.iter().enumerate().filter(|(_, x)| x.2 == a1) {
+                    if let Some(i) = n_cell((add(&lt, k1), *r, a), &mut g_index) {
+                        m.f_terms.push((cell, e as u32, i));
+                        any = true;
+                    }
+                }
+                if any {
+                    m.targets.push(cell);
+                }
+            }
+        }
     }
-
-    /// Whether there are no terms.
-    pub fn is_empty(&self) -> bool {
-        self.terms_of_runs.is_empty()
+    (m.n_copies, m.n_terms, m.n_len, m.g_len) = (n_copies, n_terms, n_count as usize, g_index.len());
+    let mut products: Vec<(u32, u32, u32)> = g_index.iter().flat_map(|(key, &cell)| g_of[key].iter().map(move |&(l, r)| (cell, l, r))).collect();
+    products.sort_unstable();
+    for (i, p) in products.iter().enumerate() {
+        if m.g_runs.last().is_none_or(|r| r.0 != p.0) {
+            m.g_runs.push((p.0, i as u32));
+        }
     }
+    m.g_runs.push((u32::MAX, products.len() as u32));
+    m.g_pairs = products.iter().map(|p| (p.1, p.2)).collect();
+    m
 }
 
 mod flat;

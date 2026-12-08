@@ -65,16 +65,10 @@ pub(super) fn rest(node: &Node, model: &Model, kappa: Vec3, hbar_over_mass: f64)
     a
 }
 
-/// A node's jump components, each its nonzero (row, column, value).
-pub(super) fn components(node: &Node) -> Vec<Vec<(usize, usize, C64)>> {
-    let mut out = Vec::new();
-    for c in 0..node.classes().len() {
-        for k in 0..node.classes()[c].components.len() {
-            let (layout, values, _) = node.component(c, k);
-            out.push(layout.entries.iter().zip(values).filter(|(_, v)| **v != C64::ZERO).map(|(&(b, a), v)| (b as usize, a as usize, *v)).collect());
-        }
-    }
-    out
+/// A node's jump components, each its nonzero (row, column, value): of a split model the dressed L′ = L(1 − S)
+/// (`Node::dressed_components`).
+pub(super) fn components(node: &Node, model: &Model) -> Vec<Vec<(usize, usize, C64)>> {
+    node.dressed_components(&model.split().layout.folded)
 }
 
 /// F's series at one point (module documentation).
@@ -127,7 +121,7 @@ impl Series {
         // Summed dense (each element pair of a component lands on one place), then kept sparse.
         let n2 = n * n;
         let (mut from_p, mut from_q) = (Mat::zeros(n2, n2), Mat::zeros(n2, flat));
-        for c in components(f) {
+        for c in f.dressed_components(&[]) {
             for &(ra, ci, x) in &c {
                 if ra >= n {
                     return Err(format!("F 的跃迁落在基态块之外（行 {ra}）"));

@@ -20,7 +20,7 @@ fn split_parts_gap_is_the_least_margin() {
 
 
 /// The two-level node of `two_level` on the new path's flat node: state 0 in part 0, state 1 in part 1, the channel
-/// 1 → 0 laid with the dressing's element (0, 0) beside it, one component per column's part; the split's targets laid
+/// 1 → 0 laid with an empty element (0, 0) beside it, one component per column's part; the split's targets laid
 /// by hand as `lay_split` lays them.
 fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, std::sync::Arc<crate::node::flat::NodeLayout>, Split) {
     use crate::node::flat::{ClassLayout, ComponentLayout, DecayPair, Node as Flat, NodeLayout};
@@ -55,12 +55,13 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         waves: vec![[0.0; 3]; 2],
         hbar_over_mass: 0.0,
         products: vec![(0, 0, 0)],
-        dressings: vec![(0, 0, 0)],
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
         product_terms: vec![(0, 0, 2, 0.5), (3, 1, 1, 0.5), (0, 1, 1, -0.5), (3, 0, 2, -0.5)],
-        dressing: super::Dressing::new(vec![(0, 1, 1)]),
         crowd: [2, 1],
         between: vec![1, 2],
+        // G = L†L on (1, 1) alone; N(1, 1) = G(1, 1), N(1, 0) = −G(1, 1)·S(1, 0); Γ′(1, 1) = N(1, 1),
+        // Γ′(0, 0) = −conj(S(1, 0))·N(1, 0).
+        matrix: super::MatrixDecay { g_len: 1, n_len: 2, g_runs: vec![(0, 0), (u32::MAX, 1)], g_pairs: vec![(1, 1)], n_copies: vec![(0, 0)], n_terms: vec![(1, 0, 1)], f_copies: vec![(3, 0)], f_terms: vec![(0, 1, 1)], targets: vec![0, 3] },
     };
     (node, layout, split)
 }
@@ -82,10 +83,14 @@ fn split_into_flat_folds_between_parts() {
     let expected = -2.0 * g * (0.1 * g) / delta + g * g * 0.2 / (delta * delta);
     assert!((node.gradient(0, 0)[0].re - expected).abs() < 1e-15, "{} vs {expected}", node.gradient(0, 0)[0].re);
     assert_eq!(node.gradient(0, 0)[1], C64::ZERO);
+    // The channel stays L; the node carries S for its readers (L′ = L(1 − S) on the state).
     let (_, l0, _) = node.component(0, 0);
     let (_, l1, _) = node.component(0, 1);
-    assert!((l1[0].re - gamma.sqrt()).abs() < 1e-15);
-    assert!((l0[0].re + gamma.sqrt() * g / delta).abs() < 1e-15);
+    assert!((l1[0].re - gamma.sqrt()).abs() < 1e-15 && l0[0] == C64::ZERO);
+    let (s, _) = node.split_s().expect("a split node carries S");
+    assert!((s[1].re - g / delta).abs() < 1e-15);
+    let dressed = node.dressed_components(&split.layout.folded);
+    assert!(dressed.iter().flatten().any(|&(b, a, v)| (b, a) == (0, 0) && (v.re + gamma.sqrt() * g / delta).abs() < 1e-15));
     let d = node.decay(0);
     assert_eq!(d[1], C64::ZERO);
     assert!((d[0].re - gamma * g * g / (delta * delta)).abs() < 1e-17);
@@ -139,7 +144,7 @@ fn split_into_flat_carries_on_the_makers_most() {
 
 /// `split_into_flat` divides in the step's frame and carries the motion (module `split` documentation): with the node
 /// at velocity v = (ħ/m)κ along x and the entry (1, 0)'s wave q, its denominator Δ + q·v; S = S⁰ + i(v·∇S⁰)/den with
-/// ∇S⁰ by the quotient rule (∇V = 0.1g, ∇d₁ = 0.2 along x); the dressed channel −√γ·S reads it.
+/// ∇S⁰ by the quotient rule (∇V = 0.1g, ∇d₁ = 0.2 along x); the node's S reads it.
 #[test]
 fn split_into_flat_takes_the_step_frame_and_the_motion() {
     let (g, delta, gamma) = (0.01, 2.0, 0.3);
@@ -154,9 +159,8 @@ fn split_into_flat_takes_the_step_frame_and_the_motion() {
     let s0 = g / den;
     let along = v * (0.1 * g - s0 * 0.2) / den;
     let s = C64::new(s0, along / den);
-    let (_, l0, _) = node.component(0, 0);
-    let want = C64::real(-gamma.sqrt()) * s;
-    assert!((l0[0] - want).abs() < 1e-17, "{:?} vs {want:?}", l0[0]);
+    let got = node.split_s().expect("a split node carries S").0[1];
+    assert!((got - s).abs() < 1e-17, "{got:?} vs {s:?}");
     assert!(along / den != 0.0);
 }
 
@@ -244,11 +248,10 @@ fn split_into_flat_folds_a_turning_element_within_a_part() {
         waves: vec![[0.0; 3]; 2],
         hbar_over_mass: 0.0,
         products: vec![(0, 1, 0), (1, 0, 0)],
-        dressings: Vec::new(),
         product_terms: vec![(0, 0, 10, 0.5), (3, 0, 10, -0.5), (3, 1, 5, 0.5), (0, 1, 5, -0.5)],
-        dressing: super::Dressing::new(Vec::new()),
         crowd: [2, 0],
         between: vec![5, 10],
+        matrix: Default::default(),
     };
     split_into_flat(&split, &layout, &mut node, [[1.0, 0.0], [0.0, 0.0]]);
     let rest = node.generator(0).to_vec();

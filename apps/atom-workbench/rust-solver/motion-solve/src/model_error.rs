@@ -247,7 +247,7 @@ fn point(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass
     let mut work = node.work();
     let n = node.dimension();
     let n2 = n * n;
-    let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node));
+    let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node, g_model));
     work += w;
     // Λ_G with its first row the trace's: its LU solves the steady state and preconditions the series' solves.
     let (lu, g, w) = steady(lambda, n, "G")?;
@@ -259,7 +259,7 @@ fn point(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass
         Some(u_model) => {
             let u_node = u_model.point_node(r, kappa, t, making)?;
             work += u_node.work();
-            let (lambda, w) = liouvillian(&rest(&u_node, u_model, kappa, hbar_over_mass), &components(&u_node));
+            let (lambda, w) = liouvillian(&rest(&u_node, u_model, kappa, hbar_over_mass), &components(&u_node, u_model));
             work += w;
             let (_, u, w) = steady(lambda, n, "不拆的 G")?;
             work += w;

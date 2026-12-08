@@ -10,7 +10,7 @@
 //!   flow (`spreading`).
 
 use motion_core::larger;
-use crate::photon::ChannelLayout;
+use crate::photon::{ChannelLayout, StateArea, StateSide};
 use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
 use motion_core::{Mat3, Vec3, Work, C64, DIVISION};
@@ -41,16 +41,21 @@ const LANES: [usize; 4] = [0, 2, 1, 3];
 /// phase at the middle, x on P (every element's b and a below n). Returns the second moment's rate C = 2D (1/µm²/µs,
 /// symmetric positive semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and the size its
 /// entries are summed from (for `factor`'s rounding). Work: counted by the step (its end's).
-pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64]) -> (Mat3, Vec3, f64) {
+pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], state: StateSide) -> (Mat3, Vec3, f64) {
     AREA.with(|area| {
         let (u, srcs, times) = &mut *area.borrow_mut();
-        diffusion_in(layout, jumps, phases, classes, x, (u, srcs, times))
+        diffusion_in(layout, jumps, phases, classes, x, (u, srcs, times), state)
     })
+}
+
+thread_local! {
+    /// A split model's dressed state per part (`StateChannels::dressed`).
+    static STATE: std::cell::RefCell<StateArea> = std::cell::RefCell::new(StateArea::default());
 }
 
 /// `diffusion` on the work area (u, the sources, the phases times x).
 #[allow(clippy::type_complexity)]
-fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, &mut Vec<C64>)) -> (Mat3, Vec3, f64) {
+fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, &mut Vec<C64>), state: StateSide) -> (Mat3, Vec3, f64) {
     let (u, srcs, times) = area;
     let n = x.len();
     let (values, gradients) = jumps;
@@ -63,7 +68,41 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     u.resize(8 * n, 0.0);
     times.clear();
     times.extend(phases.iter().flat_map(|&phase| x.iter().map(move |&xa| phase * xa)));
-    for o in 0..layout.count() {
+    if let Some((sc, s, ds)) = state {
+        STATE.with(|area| {
+            let dressed = &mut *area.borrow_mut();
+            for b in 0..sc.parts {
+                sc.dressed(b, (s, ds), phases, x, dressed);
+                for ((class, _, r), list) in &sc.groups {
+                    u.fill(0.0);
+                    for &(j, slot, row, a) in list {
+                        if !dressed.live[a as usize] {
+                            continue;
+                        }
+                        let at = slot as usize * n + a as usize;
+                        let row = row as usize;
+                        let v = values[j as usize];
+                        if dressed.turned[a as usize] {
+                            gather_turned(&mut u[8 * row..8 * row + 8], dressed.ty[at], v, &gradients[j as usize], &dressed.tz[at]);
+                        } else {
+                            gather(&mut u[8 * row..8 * row + 8], dressed.ty[at], v, &gradients[j as usize]);
+                        }
+                    }
+                    let (rr, m) = moments(u, n, norm, &mut sums);
+                    let source = (*class, Some(b), Some(*r));
+                    let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+                        srcs.push((source, 0.0, [0.0; 3]));
+                        srcs.len() - 1
+                    });
+                    srcs[k].1 += rr;
+                    for i in 0..3 {
+                        srcs[k].2[i] += m[i];
+                    }
+                }
+            }
+        });
+    }
+    for o in (0..layout.count()).filter(|_| state.is_none()) {
         let (source, _, list) = layout.elements(o);
         u.fill(0.0);
         for &(j, slot, b, a) in list {
@@ -118,6 +157,24 @@ fn gather(u: &mut [f64], t: C64, value: C64, g: &[C64; 3]) {
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     gather_by_numbers(u, t, value, g)
+}
+
+/// One element of a split model's channel into a state's 8 numbers `u` (`LANES`), where S reaches the element's
+/// column: u += t·value, ∂_wu += t·g_w + value·z_w (t = phase·y, z = phase·(−∂S P_b x), `StateChannels::dressed`),
+/// summed before the one addition to `u`.
+#[inline(always)]
+fn gather_turned(u: &mut [f64], t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
+    assert!(u.len() == 8);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: u holds 8 numbers (above); C64 is two f64 side by side (`repr(C)`), g and z three of them; AVX2 in the build.
+    unsafe {
+        simd::gather_turned(u.as_mut_ptr(), t, value, g, z)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        gather_by_numbers(u, t, value, g);
+        gather_by_numbers(u, value, C64::ZERO, z);
+    }
 }
 
 /// `gather` number by number (the build without AVX2, and the vector pass's reference).
@@ -184,6 +241,26 @@ mod simd {
         let pi = _mm256_add_pd(_mm256_mul_pd(tr, im), _mm256_mul_pd(ti, re));
         _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), pr));
         _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), pi));
+    }
+
+    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂) + value·(0, z₀, z₁, z₂).
+    #[inline(always)]
+    pub(super) unsafe fn gather_turned(u: *mut f64, t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
+        let (g, z) = (g.as_ptr() as *const f64, z.as_ptr() as *const f64);
+        let first = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(&value as *const C64 as *const f64)), _mm_loadu_pd(g));
+        let second = _mm256_loadu_pd(g.add(2));
+        let (re, im) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
+        let (tr, ti) = (_mm256_set1_pd(t.re), _mm256_set1_pd(t.im));
+        let pr = _mm256_sub_pd(_mm256_mul_pd(tr, re), _mm256_mul_pd(ti, im));
+        let pi = _mm256_add_pd(_mm256_mul_pd(tr, im), _mm256_mul_pd(ti, re));
+        let first = _mm256_insertf128_pd::<1>(_mm256_setzero_pd(), _mm_loadu_pd(z));
+        let second = _mm256_loadu_pd(z.add(2));
+        let (re, im) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
+        let (vr, vi) = (_mm256_set1_pd(value.re), _mm256_set1_pd(value.im));
+        let qr = _mm256_sub_pd(_mm256_mul_pd(vr, re), _mm256_mul_pd(vi, im));
+        let qi = _mm256_add_pd(_mm256_mul_pd(vr, im), _mm256_mul_pd(vi, re));
+        _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), _mm256_add_pd(pr, qr)));
+        _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), _mm256_add_pd(pi, qi)));
     }
 
     /// `super::moments` on n states of u: per state the real parts re = (a, y, x, z) and imaginary parts im; lanes 1–3

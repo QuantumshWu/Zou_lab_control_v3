@@ -150,6 +150,90 @@ impl ChannelLayout {
     }
 }
 
+/// A split model's channels (12 §6.1–§6.2), made once a run: a channel (class, axis, part b, landing part r) is
+/// Q_r L′ P_b with L′ = L(1 − S), read as Q_r L·y_b on y_b = (1 − S)P_b x -- the node carries L and S, no element of
+/// L′ (`Node::split_s`). Per (class, axis, landing part) the jump elements (element, slot, row, column), the states'
+/// parts and S's entries (slot, row, column) in the node's order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StateChannels {
+    pub parts: usize,
+    pub part: Vec<usize>,
+    pub groups: Vec<((usize, usize, usize), Vec<(u32, u32, u16, u16)>)>,
+    pub entries: Vec<(u32, u16, u16)>,
+}
+
+impl StateChannels {
+    pub fn of(layout: &NodeLayout, split: &Split) -> Option<StateChannels> {
+        if !split.split {
+            return None;
+        }
+        let n = layout.n;
+        let part: Vec<usize> = (0..n).map(|s| split.part_of(s).map_or(0, |p| p as usize)).collect();
+        let mut groups: Vec<((usize, usize, usize), Vec<(u32, u32, u16, u16)>)> = Vec::new();
+        for (class, cl) in layout.classes.iter().enumerate() {
+            for c in &cl.components {
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let j = c.start + e as u32;
+                    let key = (class, c.axis as usize, part[b as usize]);
+                    let at = match groups.iter().position(|g| g.0 == key) {
+                        Some(i) => i,
+                        None => {
+                            groups.push((key, Vec::new()));
+                            groups.len() - 1
+                        }
+                    };
+                    groups[at].1.push((j, c.slot, b, a));
+                }
+            }
+        }
+        let entries = split.layout.folded.iter().flat_map(|(k, cells)| cells.iter().map(move |&(r, c)| (*k, r, c))).collect();
+        Some(StateChannels { parts: 1 + part.iter().copied().max().unwrap_or(0), part, groups, entries })
+    }
+    /// For part b on the state x at the slots' phases: per (slot, state) phase·y_b and phase·z_b,i with
+    /// y_b = (1 − S)P_b x, z_b,i = −∂_iS P_b x, and per state whether z can be other than zero and whether y can.
+    pub fn dressed(&self, b: usize, s: (&[C64], &[[C64; 3]]), phases: &[C64], x: &[C64], out: &mut StateArea) {
+        let n = x.len();
+        let StateArea { y, z, ty, tz, turned, live } = out;
+        y.clear();
+        y.extend(x.iter().enumerate().map(|(a, &v)| if self.part[a] == b { v } else { C64::ZERO }));
+        z.clear();
+        z.resize(n, [C64::ZERO; 3]);
+        turned.clear();
+        turned.resize(n, false);
+        for (e, &(k, r, c)) in self.entries.iter().enumerate() {
+            if self.part[c as usize] != b {
+                continue;
+            }
+            let t = phases[k as usize] * x[c as usize];
+            y[r as usize] -= t * s.0[e];
+            for i in 0..3 {
+                z[r as usize][i] -= t * s.1[e][i];
+            }
+            turned[r as usize] = true;
+        }
+        live.clear();
+        live.extend((0..n).map(|a| self.part[a] == b || turned[a]));
+        ty.clear();
+        ty.extend(phases.iter().flat_map(|&p| y.iter().map(move |&v| p * v)));
+        tz.clear();
+        tz.extend(phases.iter().flat_map(|&p| z.iter().map(move |v| [p * v[0], p * v[1], p * v[2]])));
+    }
+}
+
+/// `StateChannels::dressed`'s numbers, kept from call to call (no allocation once grown).
+#[derive(Default)]
+pub(crate) struct StateArea {
+    pub y: Vec<C64>,
+    pub z: Vec<[C64; 3]>,
+    pub ty: Vec<C64>,
+    pub tz: Vec<[C64; 3]>,
+    pub turned: Vec<bool>,
+    pub live: Vec<bool>,
+}
+
+/// What the channels' readers take of a split model: its channels and the node's S and ∇S (`Node::split_s`).
+pub(crate) type StateSide<'a> = Option<(&'a StateChannels, &'a [C64], &'a [[C64; 3]])>;
+
 /// ⟨a|b⟩.
 pub(crate) fn inner(a: &[C64], b: &[C64]) -> C64 {
     a.iter().zip(b).fold(C64::ZERO, |s, (x, y)| s.mul_add(x.conj(), *y))
@@ -166,6 +250,7 @@ struct EmitArea {
     lab: Vec<C64>,
     fields: Vec<C64>,
     du: Vec<C64>,
+    dressed: StateArea,
 }
 
 thread_local! {
@@ -177,24 +262,47 @@ thread_local! {
 /// Guarantee: the source (class, part) by its weight, the direction by its dipole pattern, the polarization by its
 /// weight; Err where no source has a positive finite weight (the model's decay and its photons contradict). On this
 /// thread's work area (`EmitArea`). Work: per channel its entries' `COMPLEX`, the draws' `ELEMENTARY`s.
-pub(crate) fn emit(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream) -> Result<(Photon, Work), String> {
-    AREA.with(|area| emit_in(layout, jumps, phases, classes, lab, x, stream, &mut area.borrow_mut()))
+pub(crate) fn emit(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream, state: StateSide) -> Result<(Photon, Work), String> {
+    AREA.with(|area| emit_in(layout, jumps, phases, classes, lab, x, stream, &mut area.borrow_mut(), state))
 }
 
 /// `emit` on the work area `area`.
 #[allow(clippy::too_many_arguments)]
-fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream, area: &mut EmitArea) -> Result<(Photon, Work), String> {
+fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], lab: &[[C64; 3]; 3], x: &[C64], stream: &mut Stream, area: &mut EmitArea, side: StateSide) -> Result<(Photon, Work), String> {
     let n = x.len();
     let (values, gradients) = jumps;
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let mut work = 0.0;
-    let EmitArea { sources, amps, lab: ul, fields, du } = area;
+    let EmitArea { sources, amps, lab: ul, fields, du, dressed } = area;
     // Per source (class, part), in the channels' order, the amplitudes u_q per spherical axis and their weight: each
     // channel's u = Lx summed straight from the node's jump elements by its slot's phase times x_a
     // (`ChannelLayout::elements`; no channels gathered first -- LIMIT_F §53.3, the research's `emit_fused`).
     sources.clear();
     amps.clear();
-    for o in 0..layout.count() {
+    if let Some((sc, s, ds)) = side {
+        for b in 0..sc.parts {
+            sc.dressed(b, (s, ds), phases, x, dressed);
+            for ((class, axis, r), list) in &sc.groups {
+                let source = (*class, Some(b), Some(*r));
+                let k = match sources.iter().position(|s| s.0 == source) {
+                    Some(k) => k,
+                    None => {
+                        sources.push((source, 0.0));
+                        amps.resize(amps.len() + 3 * n, C64::ZERO);
+                        sources.len() - 1
+                    }
+                };
+                let u = &mut amps[(3 * k + axis) * n..(3 * k + axis + 1) * n];
+                for &(j, slot, row, a) in list {
+                    if dressed.live[a as usize] {
+                        u[row as usize] = u[row as usize].mul_add(dressed.ty[slot as usize * n + a as usize], values[j as usize]);
+                    }
+                }
+                work += 2.0 * COMPLEX * list.len() as f64;
+            }
+        }
+    }
+    for o in (0..layout.count()).filter(|_| side.is_none()) {
         let (source, axis, list) = layout.elements(o);
         let k = match sources.iter().position(|s| s.0 == source) {
             Some(k) => k,
@@ -286,7 +394,31 @@ fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64],
     let rate: f64 = u.iter().map(|ua| ua.iter().map(|c| c.norm_sqr()).sum::<f64>()).sum();
     du.clear();
     du.resize(3 * n, C64::ZERO);
-    for o in 0..layout.count() {
+    if let Some((sc, s, ds)) = side {
+        let (b, landing) = (source.1.expect("a split source has its part"), source.2.expect("and its landing part"));
+        sc.dressed(b, (s, ds), phases, x, dressed);
+        for ((cl, axis, r), list) in &sc.groups {
+            if *cl != class || *r != landing {
+                continue;
+            }
+            du.fill(C64::ZERO);
+            for &(j, slot, row, a) in list {
+                if !dressed.live[a as usize] {
+                    continue;
+                }
+                let at = slot as usize * n + a as usize;
+                let (t, tz, g, v) = (dressed.ty[at], dressed.tz[at], &gradients[j as usize], values[j as usize]);
+                for i in 0..3 {
+                    du[i * n + row as usize] += t * g[i] + tz[i] * v;
+                }
+            }
+            for i in 0..3 {
+                absorbed[i] += inner(u[*axis], &du[i * n..(i + 1) * n]).im;
+            }
+            work += 3.0 * COMPLEX * (list.len() + n) as f64;
+        }
+    }
+    for o in (0..layout.count()).filter(|_| side.is_none()) {
         let (s, axis, list) = layout.elements(o);
         if s != source {
             continue;

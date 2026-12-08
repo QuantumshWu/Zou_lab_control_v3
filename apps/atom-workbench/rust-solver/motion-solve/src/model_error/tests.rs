@@ -56,7 +56,7 @@ fn a_point_reads_the_steady_states() {
     let trace = |x: &[C64]| (0..n).fold(C64::ZERO, |acc, i| acc + x[i * n + i]);
     assert!((trace(&p.g) - C64::ONE).abs() <= 1e-12, "tr g = {:?}", trace(&p.g));
     let node = g_model.point_node(at.1, at.2, at.0, Making { lift: true, ..Making::default() }).unwrap();
-    let (lambda, _) = liouvillian(&rest(&node, &g_model, at.2, hm), &components(&node));
+    let (lambda, _) = liouvillian(&rest(&node, &g_model, at.2, hm), &components(&node, &g_model));
     let (lg, _) = lambda.apply(&p.g);
     let scale = lambda.data.iter().map(|z| z.abs()).fold(0.0, f64::max);
     assert!(lg.iter().all(|z| z.abs() <= 1e-12 * scale), "Λ_G g = 0 to rounding");

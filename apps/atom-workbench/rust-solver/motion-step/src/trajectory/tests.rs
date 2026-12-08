@@ -127,7 +127,8 @@ fn the_walked_range_sums_every_node_s_momentum() {
 }
 
 /// The diffusion's one pass on the jump elements (`noise::diffusion`) is the gathered channels' (each channel's L and
-/// ∂_iL summed dense from the components on their phases, a channel per class, axis and part, then applied): on PGC3D's
+/// ∂_iL summed dense from the components on their phases, dressed dense L(1 − S)P_b and its gradient, a channel per
+/// class, axis and part, then applied): on PGC3D's
 /// all-ground model (split) at two points and phases, with the jumps carrying none of
 /// the absorption (absorbed 0, so the rate is the whole second moment and the drift the whole mean), the second moment
 /// and the drift within 1e-13 of the largest entry (the summing order only).
@@ -150,15 +151,30 @@ fn the_diffusion_s_one_pass_is_the_gathered_channels() {
         let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.37 * t)).collect();
         let x: Vec<C64> = (0..n).map(|a| C64::new(0.3 + 0.1 * a as f64, -0.05 * a as f64)).collect();
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-        let (rate, drift, _) = diffusion(&ctx.channels, node.jumps(), &phases, &classes, &x);
-        // the reference: per channel (class, axis) its matrices L and ∂_iL gathered dense from the components on their
-        // slots' phases, then u = Lx and ∂_iu = ∂_iL x
-        let mut channels: Vec<((usize, u8, Option<u32>), Vec<[C64; 4]>)> = Vec::new();
+        let side = ctx.state_channels.as_ref().zip(node.split_s()).map(|(c, s)| (c, s.0, s.1));
+        let (rate, drift, _) = diffusion(&ctx.channels, node.jumps(), &phases, &classes, &x, side);
+        // the reference: A = 1 − S and ∂_iA = −∂_iS dense at the phases; per channel (class, axis) its matrices L and
+        // ∂_iL gathered dense from the components on their slots' phases; per part b, u = L·A·P_b x and
+        // ∂_iu = (∂_iL·A + L·∂_iA)·P_b x
+        let (sv, sg) = node.split_s().expect("a split model's node carries S");
+        let mut a_of: Vec<[C64; 4]> = (0..n * n).map(|p| [if p / n == p % n { C64::ONE } else { C64::ZERO }, C64::ZERO, C64::ZERO, C64::ZERO]).collect();
+        let mut e = 0;
+        for (k, cells) in &split.layout.folded {
+            for &(r, c) in cells {
+                let (f, cell) = (phases[*k as usize], &mut a_of[r as usize * n + c as usize]);
+                cell[0] -= f * sv[e];
+                for i in 0..3 {
+                    cell[1 + i] -= f * sg[e][i];
+                }
+                e += 1;
+            }
+        }
+        let mut channels: Vec<((usize, u8), Vec<[C64; 4]>)> = Vec::new();
         for (class, cl) in model.layout().classes.iter().enumerate() {
             for k in 0..cl.components.len() {
                 let (c, values, gradients) = node.component(class, k);
                 let f = phases[c.slot as usize];
-                let key = (class, c.axis, c.entries.first().and_then(|&(_, a)| split.part_of(a as usize)).map(|p| p as u32));
+                let key = (class, c.axis);
                 let at = match channels.iter().position(|o| o.0 == key) {
                     Some(i) => i,
                     None => {
@@ -175,18 +191,58 @@ fn the_diffusion_s_one_pass_is_the_gathered_channels() {
                 }
             }
         }
+        let parts = 1 + (0..n).filter_map(|a| split.part_of(a)).max().unwrap();
+        let apply = |m: &[[C64; 4]], w: usize, v: &[C64]| -> Vec<C64> { (0..n).map(|b| (0..n).fold(C64::ZERO, |s, a| s + m[b * n + a][w] * v[a])).collect() };
         let (mut c2, mut m) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
         for (_, l) in &channels {
-            let u: Vec<Vec<C64>> = (0..4).map(|w| (0..n).map(|b| (0..n).fold(C64::ZERO, |s, a| s + l[b * n + a][w] * x[a])).collect()).collect();
-            for p in 0..n {
+            for part in 0..parts {
+                let xb: Vec<C64> = (0..n).map(|a| if split.part_of(a) == Some(part) { x[a] } else { C64::ZERO }).collect();
+                let y = apply(&a_of, 0, &xb);
+                let mut u = vec![apply(l, 0, &y)];
                 for i in 0..3 {
-                    m[i] += (u[0][p].conj() * u[1 + i][p]).im / norm;
-                    for j in 0..3 {
-                        c2[i][j] += (u[1 + i][p].conj() * u[1 + j][p]).re / norm;
+                    let (first, second) = (apply(l, 1 + i, &y), apply(l, 0, &apply(&a_of, 1 + i, &xb)));
+                    u.push(first.iter().zip(&second).map(|(p, q)| *p + *q).collect());
+                }
+                for p in 0..n {
+                    for i in 0..3 {
+                        m[i] += (u[0][p].conj() * u[1 + i][p]).im / norm;
+                        for j in 0..3 {
+                            c2[i][j] += (u[1 + i][p].conj() * u[1 + j][p]).re / norm;
+                        }
                     }
                 }
             }
         }
+        // the node's decay is Σ_b P_b·A†(Σ L†L)A·P_b of the same dense matrices (one slot: the phases are 1)
+        assert_eq!(node.beats().len(), 1, "PGC3D's all-ground model has the rest slot alone");
+        let mut g = vec![C64::ZERO; n * n];
+        for (_, l) in &channels {
+            for b in 0..n {
+                for a1 in 0..n {
+                    for a2 in 0..n {
+                        g[a1 * n + a2] += l[b * n + a1][0].conj() * l[b * n + a2][0];
+                    }
+                }
+            }
+        }
+        let most = g.iter().map(|z| z.abs()).fold(0.0, larger);
+        let mut dressed = 0.0f64;
+        for a1 in 0..n {
+            for a2 in 0..n {
+                let mut want = C64::ZERO;
+                if split.part_of(a1) == split.part_of(a2) {
+                    for r in 0..n {
+                        for c in 0..n {
+                            want += a_of[r * n + a1][0].conj() * g[r * n + c] * a_of[c * n + a2][0];
+                        }
+                    }
+                }
+                let got = node.decay(0)[a1 * n + a2];
+                assert!((got - want).abs() <= 1e-12 * most, "decay ({a1}, {a2}): {got:?} against {want:?}");
+                dressed = dressed.max((want - if split.part_of(a1) == split.part_of(a2) { g[a1 * n + a2] } else { C64::ZERO }).abs());
+            }
+        }
+        assert!(dressed > 1e-9 * most, "S changes the decay here: the comparison reads it");
         let size = c2.iter().flatten().chain(&m).map(|v| v.abs()).fold(0.0, larger);
         assert!(size > 0.0);
         for i in 0..3 {

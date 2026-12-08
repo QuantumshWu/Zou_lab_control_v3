@@ -10,7 +10,7 @@ fn plane(gamma: f64, k: f64) -> (ChannelLayout, Vec<C64>, Vec<[C64; 3]>) {
 /// The diffusion of `plane` at phase 1.
 fn plane_diffusion(gamma: f64, k: f64, classes: &[Class]) -> (Mat3, Vec3, f64) {
     let (layout, values, gradients) = plane(gamma, k);
-    diffusion(&layout, (&values, &gradients), &[C64::ONE], classes, &[C64::real(0.7)])
+    diffusion(&layout, (&values, &gradients), &[C64::ONE], classes, &[C64::real(0.7)], None)
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn the_diffusion_pass_is_the_scalar_sums_bit_for_bit() {
             channels.push(((class, c % 3, part), list));
         }
         let layout = ChannelLayout::of_channels(channels);
-        let got = diffusion(&layout, (&values, &gradients), &phases, &classes, &x);
+        let got = diffusion(&layout, (&values, &gradients), &phases, &classes, &x, None);
         let want = diffusion_by_numbers(&layout, (&values, &gradients), &phases, &classes, &x);
         let bits = |(c, f, s): (Mat3, Vec3, f64)| (c.map(|r| r.map(f64::to_bits)), f.map(f64::to_bits), s.to_bits());
         assert_eq!(bits(got), bits(want), "n {n}");

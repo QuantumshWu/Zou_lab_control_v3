@@ -326,7 +326,7 @@ fn model_pgc3d_fold_path() {
     eprintln!("PATH J_tw {} (coefficients {}), r_tw {:.3e}", plan.atoms.terms, plan.atoms.coefficients, plan.atoms.radius);
     let by_target = |t: crate::fold::TableTarget| -> usize { plan.tables.iter().filter(|x| x.target == t).map(|x| { let rz = plan.families[plan.amplitudes[x.amplitude as usize].family as usize].rank as usize; let rw = x.leg.map_or(1, |w| plan.families[plan.legs[w as usize].family as usize].rank as usize); (x.rows * x.cols) as usize * rw * rz }).sum() };
     eprintln!("PATH elements per order: H {} jump {} lift {}; split record {:?}", by_target(crate::fold::TableTarget::Generator), by_target(crate::fold::TableTarget::Jump), by_target(crate::fold::TableTarget::Lift), model.split().record);
-    eprintln!("PATH split {} folded {:?} products {} dressings {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.dressing.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().dropped_bound.y, model.structure().blocks);
+    eprintln!("PATH split {} folded {:?} products {} decay products {} jump elements {}; dropped beats {} parts {:?} y {:.3e}; exact blocks {:?}", model.split().split, model.split().layout.folded.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>(), model.split().layout.product_terms.len(), model.split().layout.matrix.g_pairs.len(), plan.jump_elements.len(), model.structure().dropped_bound.beats.len(), model.structure().dropped_bound.parts, model.structure().dropped_bound.y, model.structure().blocks);
     let (r, kappa) = ([0.05, 0.01, -0.02], [1.0, -1.0, 0.5]);
     let making = crate::node::flat::Making { lift: false, probes: crate::node::Probing::NONE, ..Default::default() };
     drop(model.point_node(r, kappa, 0.0, making).unwrap());
@@ -597,9 +597,10 @@ fn model_force_probe_signs() {
 /// phase turned and an arbitrary state.
 #[test]
 fn model_gradient_moment_is_the_probes() {
+    // The model not split: a split model's node makes no probes and its moments are not read (`Node::probes`).
     for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
-        let (model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
+        let (model, _) = Model::build_whole(scene, atom, tweezer, ground(), 100.0).expect("the model");
         let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() }).unwrap();
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
@@ -638,6 +639,7 @@ fn model_gradient_moment_is_the_probes() {
 /// excited cluster) and tweezer-beam's all-ground one, at a time with every slot's phase turned and an arbitrary state.
 #[test]
 fn model_force_moment_is_the_probes() {
+    // The model not split: a split model's node makes no probes and its moments are not read (`Node::probes`).
     for name in ["tweezer-beam", "PGC3D"] {
         let (scene, atom, tweezer) = scene_of(name);
         let p = if name == "PGC3D" {
@@ -649,7 +651,7 @@ fn model_force_moment_is_the_probes() {
         } else {
             ground()
         };
-        let (model, _) = Model::build(scene, atom, tweezer, p, 100.0).expect("the model");
+        let (model, _) = Model::build_whole(scene, atom, tweezer, p, 100.0).expect("the model");
         let node = model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes: crate::node::Probing::ALL, ..Default::default() }).unwrap();
         let n = node.dimension();
         let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.3)).collect();
@@ -679,9 +681,10 @@ fn model_force_moment_is_the_probes() {
 /// ones a node made with all of them holds, and the others empty; with none, no probes.
 #[test]
 fn model_probes_part_by_part() {
+    // The model not split: a split model's node makes no probes and its moments are not read (`Node::probes`).
     use crate::node::Probing;
     let (scene, atom, tweezer, _) = setup("tweezer-beam");
-    let (model, _) = Model::build(scene, atom, tweezer, ground(), 100.0).expect("the model");
+    let (model, _) = Model::build_whole(scene, atom, tweezer, ground(), 100.0).expect("the model");
     let at = |probes: Probing| model.point_node([0.05, 0.01, -0.02], [1.0, -1.0, 0.5], 0.3, Making { lift: false, probes, ..Default::default() }).unwrap();
     let all = at(Probing::ALL);
     let full = all.probes().unwrap().clone();
