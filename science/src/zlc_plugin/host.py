@@ -123,7 +123,6 @@ class Process:
         self.session = "unset"
         self.arena: Arena | None = None
         self._releases: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
-        self._auxiliary = threading.BoundedSemaphore(4)
         self.attachments = Attachments(lambda name: self._releases.put(("blocks", name)))
         self.instances: dict[str, Instance] = {}
         self.shared: dict[str, Any] = {}
@@ -374,12 +373,11 @@ class Process:
             # A hardware scan of one type or a row's resolve, no instance opened (v2 Scan
             # hardware), or the catalogue: on a thread of its own, so a vendor call that hangs
             # or a slow import holds up neither this process's instances nor its channel; the
-            # core stops waiting at its deadline and a late answer is dropped.
+            # core stops waiting at its deadline and a late answer is dropped.  Every call gets its thread:
+            # the core already asks types that share a resource kind one after another and a type only
+            # once at a time, so these calls are at most one per type, and a cap here only refused types
+            # a scan had asked (four of them at once, the rest unscanned -- 2026-12-08).
             target = {"discover": self._discover, "resolve": self._resolve, "describe": self._describe}[op]
-            if not self._auxiliary.acquire(blocking=False):
-                _discard_frame(self, message)
-                self.reply(identity, error=PluginError("refused", "four catalogue/discovery calls are already active"))
-                return None
             def auxiliary():
                 try:
                     if time.monotonic() >= message.get("_expires_at", float("inf")):
@@ -390,12 +388,10 @@ class Process:
                     self.reply(identity, error=error)
                 finally:
                     _discard_frame(self, message)
-                    self._auxiliary.release()
             try:
                 threading.Thread(target=auxiliary, name=f"zlc-{op}", daemon=True).start()
             except BaseException:
                 _discard_frame(self, message)
-                self._auxiliary.release()
                 raise
             return None
         name = str(params.get("instance", ""))
