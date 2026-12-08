@@ -544,19 +544,6 @@ class RunContext:
             raise PluginError("cancelled", "the run was stopped")
         return spots_answer(self._request("run.fit", request))
 
-    def find_spots(self, frames: Any, **options: Any) -> Any:
-        """Where the spots of ``frames`` ``(frames, height, width)`` are, by the core's spot finder
-        (``zlc_plugin.fit.find_spots``: ``count_step``, ``spot_sigma``, ``detection_sigma``,
-        ``measurement_radius``, ``electrons_per_count``); the frames go by shared block in their own
-        storage. Answers a ``zlc_plugin.fit.FoundSpots``; the run's Stop ends the search and raises here."""
-
-        from .fit import find_spots_request, found_spots
-
-        request = find_spots_request(frames, **options)
-        if self._run.cancel.is_set():
-            raise PluginError("cancelled", "the run was stopped")
-        return found_spots(self._request("run.fit", request))
-
     def service(self, operation: str, **params: Any) -> Any:
         """Call a native scientific service under this run's lifetime."""
         from .services import call, scope

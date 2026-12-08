@@ -302,83 +302,6 @@ def fit_spot_groups(patches: Any, origin: Any, centers: Any, *, sigma: Any = Non
                       at_bound["radius_x"] | at_bound["radius_y"], answer.messages)
 
 
-@dataclass(frozen=True)
-class FoundSpots:
-    """The sites :func:`find_spots` found, strongest evidence first: each one's centre ``(x, y)``
-    in the frames' pixels, its spot's standard deviations ``(sigma_x, sigma_y)`` (NaN where its
-    fit did not measure them), how far its strongest evidence stands out of the noise in that
-    evidence's sigmas, and the frame where its band-passed light is largest."""
-
-    centers_xy: np.ndarray
-    sigmas_xy: np.ndarray
-    quality: np.ndarray
-    brightest_frame: np.ndarray
-
-
-def find_spots_request(frames: Any, *, count_step: float | None, spot_sigma: float, detection_sigma: float,
-                       measurement_radius: int = 0, electrons_per_count: float | None = None) -> dict[str, Any]:
-    """The ``run.fit`` request of a spot search (see :func:`find_spots`); ``frames`` travel in their
-    own storage, a ``(height, width)`` image as one frame."""
-
-    frames = np.asarray(frames)
-    if frames.ndim == 2:
-        frames = frames[np.newaxis]
-    if frames.ndim != 3 or 0 in frames.shape:
-        raise ValueError(f"a spot search takes frames (frames, height, width), not {frames.shape}")
-    if frames.dtype.kind not in "biuf":
-        raise ValueError(f"a spot search takes real numbers, not {frames.dtype}")
-    if count_step is not None and not (math.isfinite(float(count_step)) and float(count_step) >= 0.0):
-        raise ValueError("count_step is the input's step: 1 for raw integer counts, 0 or None for continuous data")
-    return {"frames": frames, "spot_sigma": float(spot_sigma), "detection_sigma": float(detection_sigma),
-            "count_step": 0.0 if count_step is None else float(count_step), "measurement_radius": int(measurement_radius),
-            "electrons_per_count": None if electrons_per_count is None else float(electrons_per_count)}
-
-
-def found_spots(reply: Mapping[str, Any]) -> FoundSpots:
-    """The core's reply to a spot search as arrays (null is NaN there)."""
-
-    return FoundSpots(np.asarray(reply["centers_xy"], dtype=np.float64).reshape(-1, 2),
-                      np.asarray(reply["sigmas_xy"], dtype=np.float64).reshape(-1, 2),
-                      np.asarray(reply["quality"], dtype=np.float64).reshape(-1),
-                      np.asarray(reply["brightest_frame"], dtype=np.int64).reshape(-1))
-
-
-def find_spots(frames: Any, *, count_step: float | None, spot_sigma: float = 1.0, detection_sigma: float = 6.0,
-               measurement_radius: int = 0, electrons_per_count: float | None = None) -> FoundSpots:
-    """Where the spots of a stack of camera ``frames`` ``(frames, height, width)`` are, by the core's
-    spot finder -- the one every task uses. The frames may be a time series (atoms loading and
-    leaving) or a sweep (each spot lit in a few frames of many); integer or float, sent in their
-    own storage.
-
-    A place is a site by any of three evidences, each against a bar measured on the run's own
-    background and set so that a run of pure background yields half a false site: the run's
-    average, a change between neighbouring frames, or one frame's brightness. Every candidate is
-    refined to a subpixel centre by the engine's spot groups (:func:`fit_spot_groups`'s kernel),
-    and a candidate whose centre lies inside a stronger site's one-sigma core is that site.
-
-    ``count_step`` is the input numbers' step and must be stated: 1 for raw integer counts, 0 or
-    None for continuous data. Integer counts cannot measure a scatter below their rounding (a
-    camera clipped at its black level reads most of the background as exactly 0), so every
-    scatter is bounded below by ``count_step / sqrt(12)`` a pixel through its filter.
-    ``spot_sigma`` is one spot's standard deviation in pixels; ``detection_sigma`` the least
-    significance any evidence must reach; ``measurement_radius`` the box the caller will read
-    round each site (no place nearer the border is a candidate); ``electrons_per_count``, when
-    known, adds a source's photon noise to its frame changes. Site order is the caller's.
-
-    Inside a run it is that run's ``run.fit`` (``RunContext.find_spots``; the frames go by shared
-    block, and the run's Stop ends the search and raises here). Outside one the local native
-    helper searches with the same engine, the frames inline in one request of at most 256 MB."""
-
-    from .services import _offline, current_context
-
-    request = find_spots_request(frames, count_step=count_step, spot_sigma=spot_sigma, detection_sigma=detection_sigma,
-                                 measurement_radius=measurement_radius, electrons_per_count=electrons_per_count)
-    context = current_context()
-    if context is not None:
-        return context.find_spots(request["frames"], **{key: value for key, value in request.items() if key != "frames"})
-    return found_spots(_offline("run.fit", request))
-
-
 def fit_answer(reply: Mapping[str, Any]) -> FitAnswer:
     """The core's reply as arrays (null is NaN there)."""
 
@@ -391,6 +314,6 @@ def fit_answer(reply: Mapping[str, Any]) -> FitAnswer:
                      np.asarray(reply["reduced_chi_square"], dtype=np.float64).reshape(cells), tuple(reply["messages"]))
 
 
-__all__ = ["FitAnswer", "FoundSpots", "GaussianSpots", "RADIUS_PER_SIGMA", "SpotGroups", "SpotsAnswer", "find_spots",
-           "find_spots_request", "fit_answer", "fit_gaussian_spots", "fit_images", "fit_models", "fit_request", "fit_series",
-           "fit_spot_groups", "fit_spots", "found_spots", "image_fit_request", "pixel_gaussian", "spot_fit_request", "spots_answer"]
+__all__ = ["FitAnswer", "GaussianSpots", "RADIUS_PER_SIGMA", "SpotGroups", "SpotsAnswer", "fit_answer", "fit_gaussian_spots",
+           "fit_images", "fit_models", "fit_request", "fit_series", "fit_spot_groups", "fit_spots", "image_fit_request", "pixel_gaussian",
+           "spot_fit_request", "spots_answer"]
