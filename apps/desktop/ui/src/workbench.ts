@@ -43,6 +43,8 @@ export type Apparatus = {
   discovered: { instance_id: string; type_id: string; role: string; parameters?: Record<string, unknown>; note?: string }[];
   action: "init" | "apply" | "shut_down" | null;
   busy: string | null;
+  /** The device types are still being found: Add, a template, Scan and Init wait; Open and Save do not. */
+  discovering?: boolean;
   /** The Device Manager's last line (v2 _report): text and its status word. */
   report?: { text: string; severity: "idle" | "task" | "warning" | "error" };
 };

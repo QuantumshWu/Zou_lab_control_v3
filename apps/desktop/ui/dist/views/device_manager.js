@@ -283,12 +283,12 @@ export class DeviceManagerView {
         const action = apparatus?.action ?? null;
         this.lifecycle.text = action ? LIFECYCLE[action] : LIFECYCLE.init;
         this.lifecycle.setRole(action === "shut_down" ? "destructive" : apparatus?.dirty ? "standard" : "primary");
-        this.lifecycle.disabled = busy || !action;
+        const discovering = Boolean(apparatus?.discovering);
+        this.lifecycle.disabled = busy || discovering || !action;
         this.save.setDirty(Boolean(apparatus?.dirty));
         for (const button of this.files)
             button.disabled = busy || !apparatus;
         this.newButton.disabled = busy || !apparatus?.templates.length;
-        this.scan.disabled = busy || !apparatus;
         // One label column for every card of the column, measured while on screen.
         if (!this.root.hidden)
             requestAnimationFrame(() => shareLabelColumn(this.left));
@@ -368,8 +368,9 @@ export class DeviceManagerView {
         const found = apparatus?.discovered ?? [];
         // Only a machine with a type that can scan offers the scan (v2 set_discovery_enabled).
         const scannable = (apparatus?.types ?? []).some(type => type.discoverable);
-        this.scan.disabled = !scannable || Boolean(apparatus?.busy);
-        this.scan.root.title = scannable ? "" : "No installed device type declares discovery";
+        const discovering = Boolean(apparatus?.discovering);
+        this.scan.disabled = !apparatus || !scannable || discovering || Boolean(apparatus.busy);
+        this.scan.root.title = discovering ? "Waiting for the device types" : scannable ? "" : "No installed device type declares discovery";
         const configured = new Set(devices.map(device => device.instance_id));
         const signature = JSON.stringify([found, [...configured], apparatus?.busy]);
         if (this.discoveredList.dataset.signature === signature)
@@ -488,7 +489,8 @@ export class DeviceManagerView {
         // v2: the strip says the last thing that happened (2 devices from apparatus.json, … initialized: …).
         const report = apparatus?.report;
         const [text, word] = queueStatus(this.ctx.transport, apparatus?.busy ? [apparatus.busy, "task"]
-            : report?.text ? [report.text, report.severity] : apparatus ? ["Ready", "idle"] : ["The device workbench is not running in this build.", "warning"]);
+            : apparatus?.discovering ? ["Discovering device types: Add, Scan and Init wait for them", "task"]
+                : report?.text ? [report.text, report.severity] : apparatus ? ["Ready", "idle"] : ["The device workbench is not running in this build.", "warning"]);
         // v2's Device Manager refuses a command as a warning (orange); red is for what failed once started.
         this.strip.show(text, word === "error" && text === this.ctx.transport.lastError ? "warning" : word);
     }

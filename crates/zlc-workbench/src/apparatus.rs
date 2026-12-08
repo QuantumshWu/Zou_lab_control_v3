@@ -398,6 +398,8 @@ impl Workbench {
         if self.settling.is_some() || self.devices.values().any(|live| matches!(live.state, LiveState::Opening | LiveState::Closing)) {
             return Err("finish the current device change before scanning hardware".into());
         }
+        // Each type scans for its own hardware: before discovery answers there is none to ask.
+        if self.plugins.discovering() { return Err("the device types are still being discovered; scan once they are in".into()); }
         let types: Vec<String> = self.catalog.devices().filter(|item| item.discoverable()).map(|item| item.type_id.clone()).collect();
         if types.is_empty() {
             let why: String = self.unavailable_families().iter().map(|(reason, families)| format!("; {}: {reason}", families.join(", "))).collect();
@@ -1456,9 +1458,11 @@ impl Workbench {
             "discovered": self.apparatus.discovered.iter().map(Find::tree).collect::<Vec<_>>(),
             "action": action,
             "report": {"text": self.report.0, "severity": self.report.1},
+            // The device types are still being found: what needs them (Add, a template, Scan, Init) waits,
+            // the file (Open, Save) does not.
+            "discovering": self.plugins.discovering(),
             // v2's busy words: the scan, else the device change under way.
             "busy": if self.scan.is_some() { Some("scanning hardware".to_owned()) }
-                    else if self.plugins.discovering() { Some("discovering device types".to_owned()) }
                     else if let Some(restarting) = &self.restarting { Some(format!("restarting {}'s USB device", restarting.port)) }
                     else { self.settling.as_ref().map(|state| match state {
                         Settling::Init => "initializing devices".to_owned(),
