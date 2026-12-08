@@ -53,14 +53,15 @@ def declare_outputs(context, point):
     context.declare_output(COARSE_CURVES.name, curves.block.schema, storage="latest")
 
 
-def coarse_outputs(context, point, response, frequencies, signals):
-    """The sweep's last response image (already published) and its coarse curves, committed now."""
+def coarse_outputs(context, commit, point, response, frequencies, signals):
+    """The sweep's last response image (already published) and its coarse curves, committed now by ``commit``
+    (the run's commits, one at a time with its frame reader's)."""
     outputs = {DISCOVERY_MAP.name: response}
     count = signals.shape[1]
     if count:
         curves = _curve(context, frequencies, signals[None], point.count_unit, COARSE_CURVES.name, (_sites_axis(count),))
         outputs[COARSE_CURVES.name] = LiveDatasetOutput(COARSE_CURVES, curves)
-        context.commit_live({COARSE_CURVES.name: outputs[COARSE_CURVES.name]})
+        commit({COARSE_CURVES.name: outputs[COARSE_CURVES.name]})
     return outputs
 
 

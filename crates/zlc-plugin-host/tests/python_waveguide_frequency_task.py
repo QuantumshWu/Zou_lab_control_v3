@@ -282,6 +282,26 @@ class CalibrationTaskTest(Rested):
                  and any(changed > ended[ordinal - 1] and changed <= ended[ordinal] for changed, _ in self.card.history[1:])]
         self.assertTrue(stale, "the sweep must have seen frames exposed across a change")
 
+    def test_the_camera_is_read_while_the_run_is_busy_longer_than_its_buffer_lasts(self):
+        # A receive buffer of a few frames lasts a few hundredths of a second at this camera's rate; locating
+        # the spots, and every frequency change, take longer than that, and the camera runs free throughout.
+        from zlc_atom.nodes.camera.measurement import CameraMeasurementNode
+        from zlc_atom.nodes.waveguide_frequency_calibration import task as module
+        locate = module.fit_scan_sites
+        def slow_locate(*args, **kwargs):
+            time.sleep(0.5)
+            return locate(*args, **kwargs)
+        change = self.card.set_scan_frequency
+        def slow_change(*args):
+            time.sleep(0.03)
+            return change(*args)
+        self.card.set_scan_frequency = slow_change
+        with mock.patch.object(CameraMeasurementNode, "_buffer_frame_count", lambda node, point: 16), \
+                mock.patch.object(module, "fit_scan_sites", slow_locate):
+            result = self.task.execute(self.context)
+        self.assertEqual(result["sites_detected"], 2)
+        self.assertFalse(self.camera.capture_state())
+
     def test_output_defaults_to_awg1(self):
         self.assertEqual(next(field for field in SCHEMA.fields if field.name == "awg").default, 1)
 

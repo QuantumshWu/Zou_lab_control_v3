@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from itertools import chain
 from tempfile import TemporaryFile
+import threading
 import time
 
 import numpy as np
@@ -16,6 +17,98 @@ from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasu
 from .adaptive import refine_peak
 from .analysis import fit_scan_sites, measured_peak
 from .outputs import DISCOVERY_MAP, coarse_outputs, declare_outputs, modulation_response, response_output, save_results
+
+
+#: How long the run waits at a time for its reader, between looks at Stop and at the reader's failure.
+_WAIT_SECONDS = 0.05
+
+
+class _FrameReader:
+    """Takes and publishes every frame of the live capture on a thread of its own.
+
+    The camera runs free for the whole scan and its receive buffer holds a fixed number of bytes:
+    at a small ROI and a short exposure a few hundred frames, about a second; at the full sensor a few
+    tens, a fifth of one.  The run's own thread sets frequencies and locates spots, and a frequency
+    change or one array operation over the whole sweep takes longer than that.  So the run never reads
+    the camera itself: this thread reads it as fast as frames come, whatever the run is doing, and the
+    run asks it for the frame it needs.
+    """
+
+    def __init__(self, capture):
+        self._capture = capture
+        self._changed = threading.Condition()
+        self._latest = None
+        #: The newest poll that took a single new frame: (when it began, that frame).
+        self._single = None
+        self._arrived = time.monotonic()
+        self._failure = None
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._read, name="zlc-waveguide-frames", daemon=True)
+        self._thread.start()
+
+    def _read(self):
+        try:
+            while not self._stopping.is_set():
+                began = time.monotonic()
+                record = self._capture.poll()
+                if record is None:
+                    continue
+                with self._changed:
+                    before = -1 if self._latest is None else self._latest.source_ordinal
+                    if record.source_ordinal - before == 1:
+                        self._single = (began, record)
+                    self._latest = record
+                    self._arrived = time.monotonic()
+                    self._changed.notify_all()
+        except BaseException as error:
+            with self._changed:
+                self._failure = error
+                self._changed.notify_all()
+
+    def raise_failure(self):
+        """Raise what ended the reader -- the camera's failure, or a refused publication."""
+        if self._failure is not None:
+            raise self._failure
+
+    def wait(self, seconds):
+        """Sleep until a frame arrives or ``seconds`` pass."""
+        with self._changed:
+            self._changed.wait(seconds)
+
+    def single_after(self, moment):
+        """The frame of a poll that began at or after ``moment`` and took one new frame, or None."""
+        if self._single is not None and self._single[0] >= moment:
+            return self._single[1]
+        return None
+
+    def at_least(self, ordinal):
+        """The newest frame if its ordinal is at least ``ordinal``, or None."""
+        if self._latest is not None and self._latest.source_ordinal >= ordinal:
+            return self._latest
+        return None
+
+    def wait_for(self, context, timeout, found):
+        """What ``found()`` returns once it is not None; Stop, the reader's failure, or ``timeout`` seconds
+        without a frame end the wait."""
+        while True:
+            check_cancelled(context)
+            with self._changed:
+                self.raise_failure()
+                record = found()
+                if record is not None:
+                    return record
+                if time.monotonic() - self._arrived > timeout:
+                    raise RuntimeError(f"No camera frame within the camera's {timeout:g} s timeout")
+                self._changed.wait(_WAIT_SECONDS)
+
+    def stop(self, *, raising=True):
+        """End the reader before the capture closes; raise what ended it first, if anything did."""
+        self._stopping.set()
+        self._thread.join(timeout=10.)
+        if self._thread.is_alive():
+            raise RuntimeError("the camera frame reader did not stop")
+        if raising:
+            self.raise_failure()
 
 
 def _undersampled(curve):
@@ -140,15 +233,15 @@ class WaveguideFrequencyCalibration:
                 "named_devices": {**record["named_devices"], "addressing": self.addressing_key}}
 
     @staticmethod
-    def _frame_after_change(context, capture, settle_seconds, timeout):
+    def _frame_after_change(context, reader, settle_seconds, timeout):
         """The first frame the camera can only have exposed after the change and the settle that followed it.
 
-        The camera runs free and its monitor publishes every frame; a frame delivered before the settle
+        The camera runs free and its reader publishes every frame; a frame delivered before the settle
         ended, and the one in flight when it ended, are not used.  Counted by the capture's ordinals,
         which the monitor has already checked are contiguous:
 
-        - after the settle, poll until one poll takes a single new frame: the host's queue was then
-          empty, every frame up to it (ordinal b) was delivered by then;
+        - after the settle, wait for a poll that began after it and took a single new frame: the host's
+          queue was then empty, every frame up to it (ordinal b) was delivered by then;
         - frame b+1 may have been exposing during the change: dropped;
         - frame b+2 (or any later one) is taken.
 
@@ -164,30 +257,13 @@ class WaveguideFrequencyCalibration:
         settled = time.monotonic() + settle_seconds
         while time.monotonic() < settled:
             check_cancelled(context)
-            capture.poll()  # the settle is live: every frame the camera takes meanwhile is published
-        latest = capture.latest_record
-        last = -1 if latest is None else latest.source_ordinal
-        drained = None
-        deadline = time.monotonic() + timeout
-        while True:
-            check_cancelled(context)
-            record = capture.poll()
-            if record is None:
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"No camera frame within the camera's {timeout:g} s timeout")
-                continue
-            # A frame arrived: the timeout is how long a FRAME may take.
-            deadline = time.monotonic() + timeout
-            arrived, last = record.source_ordinal - last, record.source_ordinal
-            if drained is None:
-                if arrived == 1:
-                    drained = record
-                continue
-            if record.source_ordinal >= drained.source_ordinal + 2:
-                before, after = stamp(drained), stamp(record)
-                if before is not None and after is not None and after <= before:
-                    raise RuntimeError("the camera stamped a later frame's exposure no later than an earlier one's")
-                return record
+            reader.wait(min(_WAIT_SECONDS, max(0., settled - time.monotonic())))
+        drained = reader.wait_for(context, timeout, lambda: reader.single_after(settled))
+        record = reader.wait_for(context, timeout, lambda: reader.at_least(drained.source_ordinal + 2))
+        before, after = stamp(drained), stamp(record)
+        if before is not None and after is not None and after <= before:
+            raise RuntimeError("the camera stamped a later frame's exposure no later than an earlier one's")
+        return record
 
     def execute(self, context):
         settings = self.settings
@@ -195,43 +271,45 @@ class WaveguideFrequencyCalibration:
         camera = self._camera(context, self._roi(context))
         timeout = float(self.camera.timeout)
         context.record_devices(wait=True)
-        # One live acquisition for the whole sweep, exactly as Camera Measurement's live view runs.
-        capture = camera.monitor(commit_live=context.commit_live,
-                                 after_arm=lambda: self._require_usable(camera.actual_working_point))
-        polled = time.monotonic()
+        # One live acquisition for the whole sweep, exactly as Camera Measurement's live view runs.  The
+        # run's own commits and the reader's are one sequence: a commit is never sent while another is.
+        committing = threading.Lock()
 
-        def keep_up():
-            """Between steps, take what the camera delivered (and publish it) so its queue never fills."""
-            nonlocal polled
-            if time.monotonic() - polled > 0.05:
-                capture.poll()
-                polled = time.monotonic()
+        def commit(outputs):
+            with committing:
+                return context.commit_live(outputs)
+
+        capture = camera.monitor(commit_live=commit,
+                                 after_arm=lambda: self._require_usable(camera.actual_working_point))
+        reader = None
 
         def expose(frequency, *, response=None):
             """A frame exposed at this frequency, after its settle."""
-            nonlocal polled
             check_cancelled(context)
             self.addressing.set_scan_frequency(session, int(frequency))
-            record = self._frame_after_change(context, capture, settings.settle_seconds, timeout)
-            polled = time.monotonic()
+            record = self._frame_after_change(context, reader, settings.settle_seconds, timeout)
             frame = np.asarray(record.image)
             if response is not None:
-                context.commit_live({DISCOVERY_MAP.name: response(frame)})
+                commit({DISCOVERY_MAP.name: response(frame)})
             return frame
 
         try:
-            # A run states its record and its outputs before its first commit.
+            # A run states its record and its outputs before its first commit -- the reader's first.
             context.set_run_record(self._run_record(camera))
             declare_outputs(context, camera.actual_working_point)
+            reader = _FrameReader(capture)
             session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
             try:
-                response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, keep_up)
-                previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
+                response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
+                previews = coarse_outputs(context, commit, camera.actual_working_point, response, coarse_hz, coarse)
                 results = self._fine(context, expose, fit, coarse_hz, coarse)
             finally:
                 self.addressing.end_tone_scan(session)
+            reader.stop()
         except BaseException as error:
             try:
+                if reader is not None:
+                    reader.stop(raising=False)
                 capture.close(drain=False)
             except BaseException as cleanup:
                 error.add_note(f"camera cleanup also failed: {cleanup}")
@@ -245,7 +323,7 @@ class WaveguideFrequencyCalibration:
         context.report_progress("Saving the waveguide map and measured frequency responses")
         return save_results(context, point, previews, results, rows, fit.review)
 
-    def _coarse(self, context, camera, expose, keep_up):
+    def _coarse(self, context, camera, expose, reader):
         settings = self.settings
         offsets = {}
         minimum = maximum = None
@@ -254,10 +332,10 @@ class WaveguideFrequencyCalibration:
 
         def checkpoint(message, current, total):
             # The analysis between two exposures is a stage of the run like any other: it says where
-            # it is, and a Stop ends it there.
+            # it is, and a Stop -- or the camera's failure, which its reader met meanwhile -- ends it there.
             check_cancelled(context)
+            reader.raise_failure()
             context.report_progress(message, current=current, total=total)
-            keep_up()
 
         def response(frame):
             """The frame folded into the running extremes, and the response image they make so far."""
