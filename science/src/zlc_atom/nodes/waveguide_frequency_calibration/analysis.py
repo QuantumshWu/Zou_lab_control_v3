@@ -33,6 +33,13 @@ class _Region:
     reducer: np.ndarray
     background: np.ndarray
     core_pixels: list[np.ndarray]
+    #: ``design.T @ design``: a frame with clipped pixels solves the profiles' normal equations less those
+    #: pixels' rows -- a few rows' products, not a least-squares solve over the whole window.
+    gram: np.ndarray = None
+
+    def __post_init__(self):
+        if self.gram is None:
+            self.gram = self.design.T @ self.design
 
 
 @dataclass
@@ -70,8 +77,13 @@ class SpatialFit:
             else:
                 # The camera's ceiling hides a core's height; the pixels it did not clip, read through each
                 # spot's fitted profile, still fix it.
-                kept = ~clipped
-                solution, *_ = np.linalg.lstsq(region.design[kept], residual[kept], rcond=None)
+                # The same least squares as over the unclipped rows alone, by its normal equations: the whole
+                # window's less the clipped rows'.  (Solving over every unclipped row took ~20 ms a frame;
+                # an equalized scan's bright settings clip in most frames, 2026-12-08.)
+                rows = region.design[clipped]
+                gram = region.gram - rows.T @ rows
+                projected = region.design.T @ residual - rows.T @ residual[clipped]
+                solution, *_ = np.linalg.lstsq(gram, projected, rcond=None)
                 values[indices] = solution[columns]
         return values
 
