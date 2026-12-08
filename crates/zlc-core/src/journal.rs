@@ -27,9 +27,17 @@
 //! in its order like any other, and also into this process's session file (`session-<start us>.jsonl`),
 //! which nothing rotates: it holds the whole life of the process ([`SESSION_LIMIT`]).
 //!
+//! A note says that something happened, not that something went right once more: a frame that came, a
+//! publication committed, a panel drawn again are said by their owners as a summary every few seconds and
+//! as the deviation when one goes wrong (a reader behind, a frame missing). So that a kind said on every
+//! success cannot fill the hour, the journal takes each kind of note (its source, event and, for a fact
+//! carrying one, its `fact`) at most [`FLOW_RATE`] a second after a burst of [`FLOW_BURST`]; a kind held
+//! back past that is said once a second as `journal held` (how many lines, from when to when). Lifecycle
+//! lines and state changes are never held back.
+//!
 //! A process ends with [`close`]: its last lifecycle line (how and why it ended), and everything said
 //! before it written at once -- the writer's next turn would come after the process is gone.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,13 +70,66 @@ const LIFECYCLE_TEXT_LIMIT: usize = 64 << 10;
 /// per Init or Apply: a day's work is some hundred kilobytes with its tracebacks. A process that says
 /// this much is in a loop (a device failing and opened again), whose beginning is what explains it.
 pub const SESSION_LIMIT: usize = 8 << 20;
+/// How many notes of one kind the journal takes at once ([`Flows`]): a device Init's dozen opens, an
+/// operator's burst of clicks, a scan's first segments.
+const FLOW_BURST: f64 = 200.0;
+/// How many notes of one kind a second the journal takes after a burst: more is a success said every time.
+const FLOW_RATE: f64 = 20.0;
+/// How often a kind held back says how many of its notes were (microseconds).
+const HELD_EVERY_US: u64 = 1_000_000;
 /// How many session files the folder keeps (this process's among them): a process that ended badly
 /// is still there when the next one exports. Eight: a working day of restarts.
 const SESSIONS_KEPT: usize = 8;
 
 struct Journal { folder: PathBuf, session: PathBuf, waiting: Mutex<Waiting> }
 #[derive(Default)]
-struct Waiting { lines: Vec<u8>, dropped: u64, session: Vec<u8>, session_said: usize, session_full: bool, closed: bool }
+struct Waiting { lines: Vec<u8>, dropped: u64, session: Vec<u8>, session_said: usize, session_full: bool, closed: bool, flows: Flows }
+
+/// Each kind of note's allowance: [`FLOW_BURST`] at once, refilled at [`FLOW_RATE`] a second, and what it held back.
+#[derive(Default)]
+struct Flows { kinds: HashMap<String, Flow> }
+struct Flow { allowance: f64, at_us: u64, held: u64, held_from_us: u64, held_to_us: u64, said_us: u64 }
+
+/// A kind held back: its name, how many of its notes, the first's and the last's time.
+#[derive(Debug, PartialEq)]
+struct Held { kind: String, lines: u64, from_us: u64, to_us: u64 }
+
+impl Flows {
+    /// Whether a note of `kind` said at `us` is kept.
+    fn admit(&mut self, us: u64, kind: &str) -> bool {
+        let flow = self.kinds.entry(kind.to_owned())
+            .or_insert(Flow { allowance: FLOW_BURST, at_us: us, held: 0, held_from_us: 0, held_to_us: 0, said_us: us });
+        flow.allowance = (flow.allowance + us.saturating_sub(flow.at_us) as f64 * 1e-6 * FLOW_RATE).min(FLOW_BURST);
+        flow.at_us = flow.at_us.max(us);
+        if flow.allowance >= 1.0 { flow.allowance -= 1.0; return true; }
+        if flow.held == 0 { flow.held_from_us = us; }
+        flow.held += 1;
+        flow.held_to_us = us;
+        false
+    }
+
+    /// The kinds that held notes back and have not said so for [`HELD_EVERY_US`], said now.
+    fn held(&mut self, now: u64) -> Vec<Held> {
+        let mut said: Vec<Held> = self.kinds.iter_mut()
+            .filter(|(_, flow)| flow.held > 0 && now.saturating_sub(flow.said_us) >= HELD_EVERY_US)
+            .map(|(kind, flow)| {
+                flow.said_us = now;
+                let held = Held { kind: kind.clone(), lines: flow.held, from_us: flow.held_from_us, to_us: flow.held_to_us };
+                flow.held = 0;
+                held
+            }).collect();
+        said.sort_by(|a, b| a.kind.cmp(&b.kind));
+        said
+    }
+}
+
+/// A note's kind for [`Flows`]: its source and event, and the `fact` a fact-carrying event names.
+fn kind(source: &str, event: &str, facts: &Value) -> String {
+    match facts.get("fact").and_then(Value::as_str) {
+        Some(fact) => format!("{source} {event} {fact}"),
+        None => format!("{source} {event}"),
+    }
+}
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ORDER: AtomicU64 = AtomicU64::new(0);
@@ -206,6 +267,9 @@ fn line(us: u64, source: &str, event: &str, facts: Value, text_limit: usize) -> 
 
 fn keep(us: u64, source: &str, event: &str, facts: Value) {
     let Some(journal) = JOURNAL.get() else { return };
+    let kind = kind(source, event, &facts);
+    // The journal's own counts (what it dropped, what it held) are never held back.
+    if source != "journal" && !journal.waiting.lock().unwrap_or_else(|error| error.into_inner()).flows.admit(us, &kind) { return; }
     let line = line(us, source, event, facts, TEXT_LIMIT);
     journal.waiting.lock().unwrap_or_else(|error| error.into_inner()).take(&line);
 }
@@ -333,6 +397,10 @@ fn write_waiting(journal: &Journal, writer: &mut Option<Writer>) {
         if written.is_err() { journal.waiting.lock().unwrap_or_else(|error| error.into_inner()).dropped += 1; }
     }
     if dropped > 0 { keep(now_us(), "journal", "dropped", serde_json::json!({"notes": dropped})); }
+    let held = journal.waiting.lock().unwrap_or_else(|error| error.into_inner()).flows.held(now_us());
+    for held in held {
+        keep(now_us(), "journal", "held", serde_json::json!({"kind": held.kind, "lines": held.lines, "from_us": held.from_us, "to_us": held.to_us}));
+    }
     if lines.is_empty() { return; }
     let mut opening = Vec::new();
     if writer.as_ref().is_none_or(|writer| now_us().saturating_sub(writer.start) >= SEGMENT.as_micros() as u64) {
@@ -377,6 +445,27 @@ pub fn sessions() -> Option<(PathBuf, Vec<PathBuf>)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_kind_said_on_every_success_is_held_back_and_said_once_a_second() {
+        let mut flows = Flows::default();
+        let second = 1_000_000;
+        // A burst passes whole; past it a kind is taken at its rate.
+        let taken = (0..FLOW_BURST as u64).filter(|at| flows.admit(1 + at, "camera frame")).count();
+        assert_eq!(taken, FLOW_BURST as usize);
+        // A second later, a thousand a second for five seconds: the rate's worth of those six seconds is
+        // kept, the rest held and said.
+        let kept = (0..5000u64).filter(|at| flows.admit(second + at * 1000, "camera frame")).count();
+        assert!((kept as f64 - 6.0 * FLOW_RATE).abs() <= 2.0, "{kept}");
+        assert!(flows.admit(second + 10, "workbench event run_finished"), "another kind has its own allowance");
+        let held = flows.held(6 * second);
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].kind.as_str(), held[0].lines), ("camera frame", 5000 - kept as u64));
+        assert!(held[0].from_us >= second && held[0].to_us < 6 * second);
+        assert!(flows.held(6 * second + 10).is_empty(), "said once, then nothing new held");
+        assert_eq!(kind("workbench", "event", &json!({"fact": "run_progress"})), "workbench event run_progress");
+        assert_eq!(kind("camera", "frame", &json!({"ordinal": 3})), "camera frame");
+    }
 
     #[test]
     fn a_fact_is_named_never_held() {

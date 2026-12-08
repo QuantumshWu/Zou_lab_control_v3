@@ -39,6 +39,10 @@ journal/journal-<start us>.jsonl
     and that event's own fields. Sort by `n` for the order the application saw; by `us` for
     wall time (a plugin's fact keeps the time its own process observed it).
     Identities and times only: a line names a frame or a publication, it never holds one.
+    A line says that something happened, not that something went right once more: what repeats
+    on every success (a frame read, an event committed) is a summary every few seconds or lives
+    in data/index.json, and a line is written when one goes wrong. Past a burst of 200, the
+    journal takes each kind of line (src, ev and a fact's `fact`) at most 20 a second.
 
     runtime begin/commit/seal/retire   a run's publications: `out` is signal -> ordinal, `of` its parents
     workbench launch/event/refused     node runs: the configuration launched, each plugin fact, each refusal
@@ -75,6 +79,8 @@ journal/journal-<start us>.jsonl
                                        `processes`, from the busiest down, the fewest that together hold more
                                        than half of it, each with `exe` (the program's file name only), `pid`,
                                        `cpu` and `private_mib`
+    journal held                       a kind of line past its rate: `kind`, how many `lines` were not
+                                       written, `from_us` and `to_us`; once a second while it lasts
     and the lifecycle lines below, each in its place.
 
 journal/session.jsonl
