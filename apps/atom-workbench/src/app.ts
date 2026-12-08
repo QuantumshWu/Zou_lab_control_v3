@@ -1360,6 +1360,10 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
   if(distributionTime.max!==String(earlier-1))distributionTime.max=String(earlier-1);if(distributionTime.value!==String(motionCompare??0))distributionTime.value=String(motionCompare??0);
   distributionTimeValue.textContent=motionCompare===undefined?'':durationText(timesUs[listed!.samples[motionCompare]!]!,dynamics().durationUnit);
 }
+/** The engine's size presets the plots are placed with (crates/zlc-plot: rows x columns of its grid): a view's one
+ * plot is four rows high; plots stacked in one view are two each. Four columns is the widest preset the result area
+ * holds. */
+const SINGLE_PLOT='4x4',STACKED_PLOT='2x4';
 /** The data plots' place: the plots (the board of plot panels) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string):void{
   const host=$('population-chart');
@@ -1392,9 +1396,9 @@ function renderDynamics(a:Analysis):void{
   const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
   const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS}),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
-  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:'2x4',xUnit});
-  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
-    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:'2x4'}]:[series('Populations','atom/populations')];
+  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string,size:string):PlotPanel=>({id,signal,size,xUnit});
+  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature',STACKED_PLOT),...(photons?[series('Photons','atom/photons',STACKED_PLOT)]:[]),series('Occupation','atom/occupation',STACKED_PLOT)]
+    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:SINGLE_PLOT}]:[series('Populations','atom/populations',SINGLE_PLOT)];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
   // regime or above its targets (the plots themselves carry no accuracy mark).
