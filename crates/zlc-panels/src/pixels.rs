@@ -273,6 +273,20 @@ pub fn off_thread(job: impl FnOnce() + Send + 'static) {
     if let Err(std::sync::mpsc::SendError(job)) = sent { job(); }
 }
 
+/// One front as PNG, exactly its pixels.
+pub fn png(front: &Front) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, front.width, front.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer.write_image_data(front.pixels.as_slice()).map_err(|error| error.to_string())?;
+    }
+    Ok(bytes)
+}
+
 /// A PNG's width and height (its IHDR).
 pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     let size = |at: usize| png.get(at..at + 4).map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));

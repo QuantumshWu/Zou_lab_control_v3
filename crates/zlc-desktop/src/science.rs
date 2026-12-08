@@ -68,20 +68,7 @@ fn selection_context(read: &Read) -> Value {
     context
 }
 
-/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps
-/// the number's own spelling (55.0 stays 55.0), never a spin box.
-pub fn spell_numbers(panel: &mut Value) {
-    for control in panel["controls"].as_array_mut().into_iter().flatten() {
-        if control["section"] != "display" || control["kind"] != "number" { continue; }
-        control["lossless"] = json!(true);
-        let text = match &control["value"] {
-            Value::Number(number) if number.is_f64() => number.as_f64().map(zlc_core::pyfmt::repr),
-            Value::Number(number) => Some(number.to_string()),
-            _ => None,
-        };
-        if let Some(text) = text { control["text"] = json!(text); }
-    }
-}
+pub use zlc_panels::panels::spell_numbers;
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>}
 

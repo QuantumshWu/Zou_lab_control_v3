@@ -440,6 +440,21 @@ impl Panels {
     }
 }
 
+/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps
+/// the number's own spelling (55.0 stays 55.0), never a spin box.
+pub fn spell_numbers(panel: &mut Value) {
+    for control in panel["controls"].as_array_mut().into_iter().flatten() {
+        if control["section"] != "display" || control["kind"] != "number" { continue; }
+        control["lossless"] = json!(true);
+        let text = match &control["value"] {
+            Value::Number(number) if number.is_f64() => number.as_f64().map(zlc_core::pyfmt::repr),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        };
+        if let Some(text) = text { control["text"] = json!(text); }
+    }
+}
+
 /// Whether a panel of this plot kind is drawn with a chosen judgement (the plotting owner's table).
 pub fn takes_overlay(kind: &str) -> bool {
     zlc_plot::kinds::PlotKind::parse(kind).is_some_and(|kind| zlc_plot::configuration::handler(kind).overlay)

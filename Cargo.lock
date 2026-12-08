@@ -3054,6 +3054,7 @@ name = "zlc-panels"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "png",
  "serde_json",
  "webview2-com",
  "windows-core",

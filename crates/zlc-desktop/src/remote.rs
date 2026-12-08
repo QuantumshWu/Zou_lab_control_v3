@@ -16,7 +16,6 @@ use zlc_core::control::Origin;
 use zlc_core::runtime::Runtime;
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
-use crate::science::Front;
 
 /// First request id given to remote commands; the window counts up from 1.
 pub const FIRST_REMOTE_REQUEST: u64 = 8_000_000_000_000_000;
@@ -332,19 +331,7 @@ pub fn signals(runtime: &Runtime) -> Value {
         "schema": schema_json(&source.schema)})).collect())
 }
 
-/// One front as PNG, exactly its pixels.
-pub fn png(front: &Front) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, front.width, front.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
-        writer.write_image_data(front.pixels.as_slice()).map_err(|error| error.to_string())?;
-    }
-    Ok(bytes)
-}
+pub use crate::pixels::png;
 
 #[cfg(test)]
 mod tests {
