@@ -37,14 +37,15 @@ import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,Frequency
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
-import {AXIS_INKS,MOTION_INKS,PHOTON_INKS,PHOTON_TOTAL_WIDTH,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,photonSeries,placeOnTitleRow,rootMeanSquare,seriesChart} from './motion-chart.js';
-import type {PhotonMode} from './motion-chart.js';
+import {PHOTON_AVERAGE,TEMPERATURE_WINDOW,lengthText,occupationWords} from './motion-text.js';
+import {distributionData,distributionSignal,distributions,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
+import {Plots,type PlotPanel} from './plot-panels.js';
 import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from './tweezer.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
 import {incidentTransitions,laserEmits,laserReferenceStateId,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
-import {escapeHtml as esc,levelsChart,number,populationChart,bindPopulationChart,populationColor,populationValue,populationSamplingInfo} from './charts.js';
-import {REFERENCE_WORDS} from './population-chart.js';
+import {escapeHtml as esc,levelsChart,number} from './charts.js';
+import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
 import {math} from './math.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
@@ -73,7 +74,7 @@ type ObjectKind=Exclude<Selection['kind'],'none'>;
 const APP_TITLE='Rb87 实验工作台';
 const STORAGE='rb87-workbench-demo-v4',root=document.querySelector<HTMLDivElement>('#app')!;
 let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})(),STORAGE),view:View='levels',resultView:ResultView='levels',spectral:SpectralLine='D2',selection:Selection=firstObject(scene);
-let populationMode:'mean'|'time'='mean',populationTimeIndex=-1,populationScale:'linear'|'log'='linear';let unbindPopulation:(()=>void)|undefined;
+let populationMode:'mean'|'time'='mean',populationTimeIndex=-1;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
 type MotionView='populations'|'temperature'|'momentum'|'position';
@@ -187,13 +188,11 @@ workspace.querySelector('.scene-panel')!.after(tabs.root);
 const manifoldFocus=new Segmented(value=>{spectral=value as SpectralLine;manifoldFocus.setCurrent(spectral);renderResults(false);});
 manifoldFocus.setChoices([['D2','D2 · 5P₃/₂'],['D1','D1 · 5P₁/₂']]);manifoldFocus.setCurrent(spectral);manifoldFocus.root.id='line-tabs';manifoldFocus.root.setAttribute('aria-label','能级关注流形');
 $('levels-commands').replaceWith(manifoldFocus.root);
-const populationScaleControl=new Segmented(value=>{populationScale=value as 'linear'|'log';populationScaleControl.setCurrent(populationScale);update();});
-populationScaleControl.setChoices([['linear','线性'],['log','对数']]);populationScaleControl.setCurrent(populationScale);populationScaleControl.root.setAttribute('aria-label','布居坐标');
 // With motion the chart shows the populations (with 丢失), the temperature and n̄, or the momentum or
 // position distribution.
 const motionViewControl=new Segmented(value=>{motionView=value as MotionView;update();});
 motionViewControl.setChoices([['populations','布居'],['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']]);motionViewControl.root.id='motion-view';motionViewControl.root.setAttribute('aria-label','运动结果');
-$('dynamics-commands').replaceWith(motionViewControl.root,populationScaleControl.root);
+$('dynamics-commands').replaceWith(motionViewControl.root);
 // 方向与偏振: where the camera looks, the field animation, the reference plane and the zoom.
 let spaceView:SpaceViewName='free';
 const spaceViews=new Segmented(value=>{spaceView=value as SpaceViewName;spaceViews.setCurrent(spaceView);spaceRenderer?.setView(spaceView);});
@@ -1375,17 +1374,20 @@ let distributionAxis=0;
 const distributionAxisControl=new Segmented(value=>{distributionAxis=Number(value);update();});
 distributionAxisControl.setChoices(MOTION_AXES.map((axis,k)=>[String(k),axis]));
 distributionAxisControl.root.id='distribution-axis';distributionAxisControl.root.setAttribute('aria-label','分布的坐标轴');
-$('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue);
-/** 温度与 n̄ with a result's photons: their panel per time interval (the default) or cumulative, switched on the panel's
- * own title row (motion-chart.ts `placeOnTitleRow`); a display only, no new solve. */
+/** 温度与 n̄ with a result's photons: their panel per time interval (the default) or cumulative, switched in the
+ * toolbar above the plots; a display only (another reading of the same result is committed), no new solve. */
 const photonModeControl=new Segmented(value=>{photonMode=value as PhotonMode;update();});
 photonModeControl.setChoices([['interval','每个时间段'],['cumulative','累计']]);
 photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('aria-label','光子数：每个时间段或累计');
+$('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue,photonModeControl.root);
+/** The data plots: the plot engine's panels (plot-panels.ts), standing in the chart's place while a result with a time evolution is shown. */
+const plots=new Plots();
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
-function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[]):void{
-  const earlier=listed?listed.samples.length-1:0;$('motion-toolbar').hidden=!listed;
-  distributionAxisControl.setCurrent(String(distributionAxis));
+function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{
+  const earlier=listed?listed.samples.length-1:0;$('motion-toolbar').hidden=!listed&&!photons;
+  distributionAxisControl.root.hidden=!listed;distributionAxisControl.setCurrent(String(distributionAxis));
+  photonModeControl.root.hidden=!photons;photonModeControl.setCurrent(photonMode);
   distributionCompare.hidden=earlier<1;if(earlier<1){distributionTime.hidden=true;distributionTimeValue.hidden=true;return;}
   if(motionCompare!==undefined)motionCompare=Math.min(motionCompare,earlier-1);
   setChecked(distributionCompare,motionCompare!==undefined);
@@ -1393,61 +1395,62 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
   if(distributionTime.max!==String(earlier-1))distributionTime.max=String(earlier-1);if(distributionTime.value!==String(motionCompare??0))distributionTime.value=String(motionCompare??0);
   distributionTimeValue.textContent=motionCompare===undefined?'':durationText(timesUs[listed!.samples[motionCompare]!]!,dynamics().durationUnit);
 }
-/** A legend entry: a line in its colour and width (dashed when asked) and its words. */
-function legendEntry(colour:string,words:string,dashed=false,width=2):string{
-  return `<span class="population-legend"><svg width="18" height="6" aria-hidden="true"><line x1="0" y1="3" x2="18" y2="3" stroke="${colour}" stroke-width="${width}"${dashed?' stroke-dasharray="4 3"':''}/></svg>${esc(words)}</span>`;
+/** The data plots' place: the plots (the board of plot panels) when `markup` is undefined, else words standing there. */
+function plotPlace(markup?:string):void{
+  const host=$('population-chart');
+  if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);}
+  else{if(plots.root.parentElement===host)plots.root.remove();if(host.innerHTML!==markup)host.innerHTML=markup;}
 }
 function renderDynamics(a:Analysis):void{
   const d=dynamics(),raw=currentResult();
   // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
-  // A redraw of the same result (a resize, another scale or curve) keeps an open readout at its sample.
-  const host=$('population-chart'),open=host.querySelector<HTMLElement>('.population-readout:not([hidden])')?.dataset.sampleIndex;
-  unbindPopulation?.();unbindPopulation=undefined;
-  // With motion: its refusal, or the chart its view asks for; every time view marks the samples
-  // outside the validated regime (a reference only), and the caption says where the approximation
-  // ledger is not kept.
-  const shown=motionOn()?motionView:'populations',refusal=motionOn()?motionRefusal(scene):'',motion=raw&&raw.timesUs.length>1?raw.motion:undefined;
-  const plotOptions={showTotalExcited:false,timeUnit:d.durationUnit,scale:populationScale,viewportWidth:host.clientWidth,initialId:singleInitialId(),meanLabel:meanSymbol(raw),
-    ...(open===undefined?{}:{cursor:Number(open)})};
+  // With motion: its refusal, or the plots its view asks for.
+  const shown=motionOn()?motionView:'populations',refusal=motionOn()?motionRefusal(scene):'',evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?esc(solverText(currentSolverError())):stopped?'计算已停止':'正在求解当前场景…'}</div>`;
-  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);keepPlace(populationScaleControl.root,shown==='populations');
-  const distribution=shown==='momentum'||shown==='position'?shown:undefined;
-  const photons=!refusal&&shown==='temperature'&&motion?photonSeries(motion,photonMode,raw!.timesUs,d.durationUnit):undefined;
-  distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,raw?.timesUs??[]);
-  const reference=motion?.classical.map(inside=>!inside),referenceLegend=reference?.some(Boolean)?`<span class="population-legend accuracy-legend" title="${esc(REFERENCE_WORDS)}"><span class="accuracy-swatch reference-swatch" aria-hidden="true"></span>验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
-  const flagged=motion?.approximations.flagged,flaggedLegend=flagged?`<span class="population-legend flagged-legend">${esc(flagged)}</span>`:'';
-  const marks=reference?{reference}:{};
+  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);
+  const distribution:DistributionKind|undefined=shown==='momentum'||shown==='position'?shown:undefined;
+  const times=raw?.timesUs??[],photons=!refusal&&motion?photonData(times,motion,photonMode):undefined;
+  distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,times,shown==='temperature'&&!!photons);
   const caption=(markup:string)=>{if($('population-caption').innerHTML!==markup)$('population-caption').innerHTML=markup;};
-  if(refusal){host.innerHTML=`<div class="empty-state error" role="alert">${esc(refusal)}</div>`;caption('');return;}
+  if(refusal){plotPlace(`<div class="empty-state error" role="alert">${esc(refusal)}</div>`);caption('');return;}
+  // Without a time evolution: the long-time populations where the result has them (the populations' view), else what is awaited.
+  if(!evolved||(shown!=='populations'&&!motion)){
+    plotPlace(shown==='populations'&&result?.mean.converged?`<div class="empty-state"><div><p>长期布居 ${esc(meanSymbol(raw))}</p><div class="form solver-readouts">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}</span><span class="readout-edit">${populationValue(result.mean.populations?.[id]??0)}</span>`).join('')}</div><p class="note">${currentSolverError()?'时间演化未完成':stopped?'时间演化已停止':'时间演化计算中…'}</p></div></div>`:waiting);
+    caption('');return;
+  }
+  if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">数据图由程序内的绘图引擎绘制：请在 Atom Workbench 程序中打开，或由带绘图服务的本地服务提供本页</div>');caption('');return;}
+  // The result's Datasets, every one of them whatever the view; a distribution's are its last listed time and,
+  // when asked, one listed before it (this axis's own listing: an axis lists the samples it has atoms held at).
+  const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
+  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,labels),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
+    ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
+  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:'2x4',xUnit});
+  const panels:PlotPanel[]=shown==='temperature'?[series('温度','atom/temperature'),...(photons?[series('光子数','atom/photons')]:[]),series('n̄','atom/occupation')]
+    :distribution?[{id:distribution==='momentum'?'速度分布':'位置分布',signal:distributionSignal(distribution,distributionAxis),size:'2x4'}]:[series('布居','atom/populations')];
+  plotPlace();plots.show(datasets,panels);
+  // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
+  // regime or above its targets (the plots themselves carry no accuracy mark).
+  const reference=motion?.classical.map(inside=>!inside),outside=reference?.some(Boolean)?`<span title="${esc(REFERENCE_WORDS)}">有时刻在验证范围之外（k_BT &lt; ${SEMICLASSICAL_REGIME}ħω），仅供参考</span>`:'';
+  const flagged=motion?.approximations.flagged?esc(motion.approximations.flagged):'';
+  const note=(words:string)=>words?`<span class="population-legend">${words}</span>`:'';
+  const accuracy=(...words:string[])=>`<span class="population-legend plot-accuracy" id="plot-accuracy">${words.filter(Boolean).join('；')}</span>`;
   if(shown==='temperature'){
-    const series=motion&&motionSeries(motion,photons);
-    host.innerHTML=series?seriesChart(raw!.timesUs,series,d.durationUnit,marks):waiting;if(series)unbindPopulation=bindSeries(host,raw!.timesUs,series,d.durationUnit,marks);
-    // With photons: their switch on their panel's title row, their legend after the temperature's, the middle panel
-    // named in the guide.
-    if(photons){photonModeControl.setCurrent(photonMode);placeOnTitleRow(host,photons.id,photonModeControl.root);}
-    const photonLegend=photons?legendEntry(PHOTON_INKS.D2,'780 nm 光子（D2）')+legendEntry(PHOTON_INKS.D1,'795 nm 光子（D1）')+legendEntry(TOTAL_INK,'总光子数（780 + 795）',false,PHOTON_TOTAL_WIDTH):'';
-    caption(!motion?'':MOTION_AXES.map(axis=>legendEntry(AXIS_INKS[axis],`${axis} 轴`)).join('')+legendEntry(TOTAL_INK,'总温度（三轴的平均）',false,TOTAL_WIDTH)+photonLegend+
-      `<span class="population-legend">上：温度 T = m·Var(v)/k_B，悬停读数：总温度 ± 总误差，各轴 T ± 统计区间；${photons?'中：发射的光子数，每个原子平均（含已丢失的）；':''}下：n̄</span>`+referenceLegend+flaggedLegend);return;
+    caption(note(`温度 T = m·Var(v)/k_B（${TEMPERATURE_WINDOW}）；总温度是三轴的平均，带总误差；各轴 T 不带误差`)+(photons?note(`光子数：${PHOTON_AVERAGE}`):'')+note(esc(occupationWords(motion!)))+accuracy(outside,flagged));return;
   }
   if(distribution){
-    // A listed time outside the validated regime is a reference only: said in its legend.
-    const listing=motion&&distributions(motion,distribution,distributionAxis),last=listing?listing.samples.length-1:0,listed=listing?[last,...(motionCompare===undefined?[]:[motionCompare])]:[];
-    const names=listing?listed.map(i=>{const sample=listing.samples[i]!,time=`t = ${durationText(raw!.timesUs[sample]!,d.durationUnit)}${reference?.[sample]?'（仅供参考）':''}`;
-      // T has no estimate with fewer than two atoms held: said, never a number.
-      const t=motion!.temperatureUK[distributionAxis]![sample]??null;
-      return distribution==='momentum'?`${time} · ${t===null?`T ${UNREAD}`:`T = ${formatNumber(t,{digits:4})} μK`}`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`;}):[];
-    host.innerHTML=motion?distributionChart(motion,distribution,listed,distributionAxis):waiting;if(motion)unbindPopulation=bindDistribution(host,motion,distribution,listed,names,distributionAxis);
-    caption(names.map((words,k)=>legendEntry(MOTION_INKS[k]!,words,k>0)).join('')+flaggedLegend);return;
+    const listing=distributions(motion!,distribution,distributionAxis),listed=listedOf(distribution,distributionAxis);
+    // A listed time outside the validated regime is a reference only; T has no estimate with fewer than two atoms held: said, never a number.
+    caption(listed.map(i=>{const sample=listing.samples[i]!,time=`t = ${durationText(times[sample]!,d.durationUnit)}${reference?.[sample]?'（仅供参考）':''}`,t=motion!.temperatureUK[distributionAxis]![sample]??null;
+      return note(esc(distribution==='momentum'?`${time} · ${t===null?`T ${UNREAD}`:`T = ${formatNumber(t,{digits:4})} μK`}`:`${time} · 均方根位置 ${lengthText(rootMeanSquare(listing,i))}`));}).join('')+accuracy(flagged));return;
   }
-  const populationOptions={...plotOptions,...(reference?{reference}:{})};
-  host.innerHTML=result&&result.timesUs.length>1?populationChart(result,ids,labels,populationOptions):result?.mean.converged?`<div class="empty-state"><div><p>长期布居 ${esc(meanSymbol(raw))}</p><div class="form solver-readouts">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}</span><span class="readout-edit">${populationValue(result.mean.populations?.[id]??0)}</span>`).join('')}</div><p class="note">${currentSolverError()?'时间演化未完成':stopped?'时间演化已停止':'时间演化计算中…'}</p></div></div>`:waiting;
-  if(result&&result.timesUs.length>1)unbindPopulation=bindPopulationChart(host,result,ids,labels,populationOptions);
-  const tolerance=raw?resultTolerance(raw):POPULATION_TOLERANCE,errors=raw&&raw.timesUs.length>1?sampleErrors(raw):undefined,banded=!!errors&&!!raw&&outsideRuns(sampleBeyond(raw)).length>0;
-  // The legend names the curves drawn: none until a result is here.
-  const legend=!(result&&result.timesUs.length>1)?'':referenceLegend+flaggedLegend+(banded?`<span class="population-legend accuracy-legend"><span class="accuracy-swatch" aria-hidden="true"></span>估计误差 &gt; ${errorPercent(tolerance)}</span>`:'')+ids.map(id=>`<span class="population-legend"><svg width="18" height="5" aria-hidden="true"><line x1="0" y1="2.5" x2="18" y2="2.5" stroke="${populationColor(id)}" stroke-width="2"/></svg>${esc(labels[id]??id)}${id===singleInitialId()?'<span class="initial-tag">初态</span>':''}</span>`).join('');
-  caption(legend);
+  // p̄(T) beside the populations' plot: the long-time populations of the curves drawn (the phase average at T, not an instant's).
+  const mean=result!.mean.converged&&result!.mean.populations?result!.mean:undefined,symbol=meanSymbol(raw);
+  const long=mean?`<div class="form solver-readouts" id="population-mean" aria-label="${esc(symbol)}">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}${id===singleInitialId()?' · 初态':''}</span><span class="readout-edit">${populationValue(mean.populations![id]??NaN)}</span>`).join('')}</div>`+
+    note(`${esc(symbol)} 是时刻 T 的相位平均布居（只平均掉拍频与光频微运动），不是瞬时布居。`)+(mean.withinTolerance?'':note(`${esc(symbol)} 估计误差 ${esc(mean.estimatedError===null?'未知':errorPercent(mean.estimatedError))}，超过 ${esc(errorPercent(POPULATION_TOLERANCE))}。`)):'';
+  const tolerance=resultTolerance(raw!),beyond=outsideRuns(sampleBeyond(raw!)).length>0&&!!sampleErrors(raw!);
+  caption(long+accuracy(outside,flagged,beyond?`有时刻的估计误差 &gt; ${errorPercent(tolerance)}`:''));
 }
 /** The 沿 B shortcut the selected light's direction is now wears the active face. */
 function refreshDirectionStates():void{
@@ -1500,7 +1503,7 @@ function renderSpaceLegend(a:Analysis):void{
 function showAnalysisError(text:string):void{
   const markup=`<div class="empty-state error" role="alert">能级参数无效：${esc(text)}</div>`;
   if(view==='levels'){$('levels-chart').innerHTML=markup;$('selection-readout').hidden=true;$('population-toolbar').hidden=true;$('levels-details').replaceChildren();}
-  else if(view==='dynamics'){unbindPopulation?.();unbindPopulation=undefined;$('population-chart').innerHTML=markup;$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
+  else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
   else if(view==='space'){spaceMount.remove();$('space-chart').innerHTML=markup;}
 }
 
@@ -1516,7 +1519,6 @@ function renderResults(allowSolve=true):void{
   const laser=activeLaser(view==='levels'?spectral:undefined),pol=laser?a.polarizations[laser.id]:undefined;
   manifoldFocus.setCurrent(spectral);root.dataset.view=view;
   if(view!=='space'&&spaceMount.isConnected)spaceMount.remove();
-  if(view!=='dynamics'&&unbindPopulation){unbindPopulation();unbindPopulation=undefined;}
   if($('polarization-bars'))$('polarization-bars').innerHTML=polarizationBars(a,selection.kind==='laser'?scene.lasers.find(l=>l.id===selection.id):laser);
   if(selection.kind==='laser'){const l=scene.lasers.find(l=>l.id===selection.id);if(l&&laserReadout.readout.root.isConnected){try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}}if(l&&mixingWarning.isConnected)refreshMixing(l);}
   if(selection.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(r&&referenceReadout.readout.root.isConnected){try{referenceReadout.show(anchorValue(objectAnchor(scene,r)),scene);}catch{referenceReadout.show(undefined,scene);}}}

@@ -1,5 +1,5 @@
 import {populationAppearance} from './charts.js';
-import {populationValue} from './population-chart.js';
+import {populationValue} from './population-text.js';
 
 /** Only population presentation is mutable here. Energy coordinates, arrows,
  * detunings and focusable state nodes retain their identity and attributes. */

@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import {normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {POPULATION_TOLERANCE as E,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
-import {populationChart} from '../dist/js/atom-workbench/src/population-chart.js';
 import {errorPercent,outsideRuns,partialSentence,partialShort,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {remainingWords} from '../dist/js/atom-workbench/src/format.js';
 import {HORIZONS,entryAt,nativeResult} from './native-result.mjs';
@@ -110,18 +109,3 @@ test('while a solve runs the status line counts its latest estimate of the time 
   assert.deepEqual(remainingWords(5000,5000),{words:''});assert.deepEqual(remainingWords(5000,6000),{words:''});
 });
 
-test('the chart draws every curve, its samples above ε on a light band, dashed and faded there',()=>{
-  // 100 samples, the first 2% (after t = 0) above ε.
-  const n=100,timesUs=times(n),errors=timesUs.map((_,i)=>i===0?0:i<=2?1.22*E:.4*E),r=read(result({timesUs,sampleErrors:errors}));
-  const id=scene.dynamics.initialStateId,svg=populationChart(r,[id],{[id]:'初态'},{showTotalExcited:false});
-  const bands=svg.match(/<rect class="accuracy-band"[^>]*>/g)??[];assert.equal(bands.length,1);
-  const x=Number(/x="([\d.]+)"/.exec(bands[0])[1]),width=Number(/width="([\d.]+)"/.exec(bands[0])[1]);
-  // From half-way between t = 0 (exact) and the first sample above ε, to half-way past the last one.
-  const step=714/(n-1);assert.ok(Math.abs(x-(64+step/2))<1e-3,`${x}`);assert.ok(Math.abs(width-2*step)<1e-3,`${width}`);
-  const lines=svg.match(/<polyline[^>]*>/g);assert.equal(lines.length,2,'one dashed stretch, one solid');
-  assert.match(lines[0],/stroke-dasharray="4 3" stroke-opacity="0.55" class="outside-tolerance"/);assert.doesNotMatch(lines[1],/stroke-dasharray/);
-  assert.ok(svg.includes(`估计误差最大 ${P(1.22*E)}，超过 ${P(E)}`));
-  // A converged trajectory: one solid curve, no band.
-  const clean=populationChart(read(result({timesUs,sampleErrors:timesUs.map((_,i)=>i?.4*E:0)})),[id],{[id]:'初态'},{showTotalExcited:false});
-  assert.equal((clean.match(/<polyline/g)||[]).length,1);assert.ok(!clean.includes('accuracy-band')&&!clean.includes('stroke-dasharray'));
-});

@@ -102,7 +102,7 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
  * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
  * axis's trap frequency at the trap's bottom (`trapFrequencyKHz`, ω/2π, the one the engine used), m⟨v²⟩/ħω − ½ (⟨v²⟩
- * with the mean velocity in it), both over one trap period of the axis about the sample (motion-chart.ts
+ * with the mean velocity in it), both over one trap period of the axis about the sample (motion-text.ts
  * `TEMPERATURE_WINDOW`); the total temperature (T_x + T_y + T_z)/3 with its total error (model, time step and
  * statistics together: the one number the engine stops on), both the engine's; an error null where the engine has
  * none (no look at t = 0, too few atoms held, or unread -- never zero); T and the total T null with their errors
@@ -115,8 +115,8 @@ export interface ApproximationLedger {totals:{population:LedgerTotal|null;temper
  * (grid: positions from the focus, μm). Everything but the loss and the photons describes the atom still held. The
  * photons (`photonsPerAtom`, absent in a result made before 2026-12-06): per sample the photons emitted per atom since
  * t = 0 on the D2 line (780 nm) and the D1 line (795 nm), over every atom counted there -- a lost atom with what it
- * emitted until it was lost --, null where no atom is counted; under no target, no error (motion-chart.ts
- * `photonSeries`). Its trajectories and time step, and its approximation ledger. It ran on the CPU, the one device
+ * emitted until it was lost --, null where no atom is counted; under no target, no error (plot-data.ts
+ * `photonData`). Its trajectories and time step, and its approximation ledger. It ran on the CPU, the one device
  * there is. */
 export interface MotionResult {
   temperatureUK:(number|null)[][];temperatureTotalUK:(number|null)[];temperatureTotalErrorUK:(number|null)[];

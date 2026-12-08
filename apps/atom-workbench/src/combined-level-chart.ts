@@ -5,7 +5,7 @@ import {absoluteEnergyMHz,laserFrequencyMHz} from './physics.js';
 import {referenceEnergyMHz} from './reference-energy.js';
 import {laserEmits,laserReferenceStateId,levelReadoutMHz,referenceReadoutMHz,transitionEndpoints} from './transition-view.js';
 import {packLabels} from './level-layout.js';
-import {populationValue} from './population-chart.js';
+import {populationValue} from './population-text.js';
 import {fSymbol,idLabel,stateLabel,withUnit} from './format.js';
 import {IDENTITY_SLOTS,laserSlot} from './identity.js';
 const term=(m:string)=>m==='ground'?'5S₁/₂':m==='D1'?'5P₁/₂':'5P₃/₂';

@@ -24,9 +24,9 @@ import {SEMICLASSICAL_POPULATION_TARGET} from '../dist/js/atom-workbench/src/sol
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
-import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
 import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
-import {PHOTON_INKS,PHOTON_TOTAL_WIDTH,TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,photonSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
+import {TEMPERATURE_WINDOW,occupationWords} from '../dist/js/atom-workbench/src/motion-text.js';
+import {occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -346,21 +346,19 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
     for(const [key,list] of [['beyond',beyond],['unread',unread]])if(list.length)a[key]=list;else delete a[key];
     if(partial)a.reason='test reason';else delete a.reason;};
   const base=[0,.03,.03,.03,.03,.03,.03,.03,.03,.03,.01],at=(...pairs)=>{const v=base.slice();for(let i=0;i<pairs.length;i+=2)v[pairs[i]]=pairs[i+1];return v;};
-  const initial=pgc().dynamics.initialStateId,chart=r=>populationChart(r,[initial],{[initial]:'初态'},{showTotalExcited:false});
   const said=r=>[partialSentence(r.timesUs,sampleErrors(r),sampleBeyond(r),'μs',resultTolerance(r),sampleUnread(r)),unreadSentence(r.timesUs,sampleUnread(r),'μs')];
   // The real result: at most 4.96 %, within 5 % (the population core's ε is 1 %) -- nothing marked, nothing said.
   const within=readSample(),tolerance=resultTolerance(within);
   assert.equal(tolerance,SEMICLASSICAL_POPULATION_TARGET);assert.notEqual(tolerance,POPULATION_TOLERANCE);
   assert.ok(within.populationAccuracy.estimatedMaximumError>.049&&within.populationAccuracy.estimatedMaximumError<=.05);
-  assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);assert.doesNotMatch(chart(within),/accuracy-band|超过/);
+  assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);
   // 6.2 % at 300 μs: marked, and the words name the 5 % it was tested against, never ε.
   const over=readSample('tilt0',errors(at(3,.062))),limit=resultTolerance(over);
   assert.deepEqual(said(over),['t = 300 μs 估计误差最大 6.2%（超过 5%），其余时刻 ≤ 5%','']);
-  assert.match(chart(over),/超过 5%/);assert.doesNotMatch(chart(over),/超过 1%/);
   // Unread at 300 μs: partial, no number, said to be unread -- never within, never zero.
   const unread=readSample('tilt0',errors(at(3,null)));
   assert.deepEqual([unread.populationAccuracy.status,unread.populationAccuracy.unread,unread.populationAccuracy.beyond,unread.populationAccuracy.sampleErrors[3]],['estimated-partial',[3],undefined,null]);
-  assert.deepEqual(said(unread),['','t = 300 μs 布居误差读不出（不当作零）']);assert.doesNotMatch(chart(unread),/accuracy-band/);
+  assert.deepEqual(said(unread),['','t = 300 μs 布居误差读不出（不当作零）']);
   // Both: the rest are the samples read.
   assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 估计误差最大 7%（超过 5%），其余读出的时刻 ≤ 5%','t = 300 μs 布居误差读不出（不当作零）']);
   // A state the numbers do not carry is refused: a number above 5 % not listed, one listed within, a null not listed,
@@ -408,13 +406,12 @@ test('the notes and the chart titles say what the engine computes: the loss, the
   // T and n̄ over one trap period about t, cut at t = 0 and kept centred (observe.rs `Schedule::new`): the half width
   // the smaller of half a period π/ω and t -- from 0 to 2t at first.
   assert.match(source('motion-solve/src/observe.rs'),/omega\.map\(\|w\| \(PI \/ w\)\.min\(t\)\)/);
-  const [temperature,occupation]=motionSeries(readMotion().motion);
-  assert.ok(temperature.title.includes(TEMPERATURE_WINDOW)&&TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),temperature.title);
+  assert.ok(TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),TEMPERATURE_WINDOW);
   assert.match(notes,/一个阱周期内的平均（t 不到半个周期时窗口截到 t = 0、仍以 t 为中心，即 0 到 2t/);
   // n̄ of the held atoms' mean κ², the mean velocity in it (motion-stats estimate.rs): k_BT/ħω − ½ only for atoms at
   // rest as a whole. Over the held atoms' number, `all.held`.
   assert.match(source('motion-stats/src/estimate.rs'),/hm \* all\.axes\[a\]\.mean_square \/ all\.held \/ w - 0\.5/);
-  assert.match(occupation.title,/n̄ = m⟨v²⟩\/ħω − ½/);assert.match(notes,/⟨v²⟩ 含原子整体的平均速度：没有平均速度时它就是 k<sub>B<\/sub>T\/ħω − ½/);
+  assert.match(occupationWords(readMotion().motion),/n̄ = m⟨v²⟩\/ħω − ½/);assert.match(notes,/⟨v²⟩ 含原子整体的平均速度：没有平均速度时它就是 k<sub>B<\/sub>T\/ħω − ½/);
   // The initial ensemble: the lowered isothermal of the bound atoms (motion-stats ensemble.rs), not a Boltzmann factor
   // cut at the escape.
   assert.match(source('motion-stats/src/ensemble.rs'),/f\(r, κ\) ∝ \(e\^\{−E\/k_BT\} − 1\)₊/);
@@ -452,8 +449,8 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.deepEqual(result.populations[initial],[1,.9,.8]);assert.deepEqual(result.totalExcited,[0,0,0]);
   // 丢失 is a curve: shown when asked for, drawn in the neutral ink.
   const shown=withPopulationGroups(result,[LOSS_CURVE.id]);assert.deepEqual(shown.populations.loss,loss);assert.equal(result.populations.loss,undefined,'the solver\'s data stay');
-  const svg=populationChart(shown,[initial,'loss'],{[initial]:'初态',loss:'丢失'},{showTotalExcited:false});
-  assert.match(svg,/<polyline data-series-id="loss"[^>]* stroke="#6a6866"/);assert.equal(populationColor('loss'),'#6a6866');
+  const plotted=populationData(shown.timesUs,shown.populations,[initial,'loss'],{[initial]:'初态',loss:'丢失'});
+  assert.deepEqual(plotted.declaration.cell[0].labels,['初态','丢失']);assert.deepEqual(plotted.event.values,[1,loss[0],.9,loss[1],.8,loss[2]]);
   // Without motion there is no loss to show.
   const plain={...result};delete plain.motion;assert.equal(withPopulationGroups(plain,[LOSS_CURVE.id]).populations.loss,undefined);
   // Rows summing to one where atoms are lost (the held atom's p), or short of 1 − L, are refused.
@@ -462,57 +459,31 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.throws(()=>readMotion(d=>{d.populations[2][index(d)]=.7;}),/布居矩阵/);
 });
 
-test('温度与 n̄: a line per axis and the total temperature apart from them; no standard-error band, the readout says the total T ± 误差 and a lab axis T alone',()=>{
-  const result=readMotion(),[temperature,occupation]=motionSeries(result.motion),chart=seriesChart(result.timesUs,[temperature,occupation],'ms');
-  assert.deepEqual(temperature.lines.map(l=>[l.name,l.ink,l.width]),[['T（x 轴）','#517FA6',undefined],['T（y 轴）','#B17D4B',undefined],['T（z 轴）','#568C79',undefined],['总温度',TOTAL_INK,TOTAL_WIDTH]]);
-  assert.deepEqual(occupation.lines.map(l=>l.name),['n̄（x 轴）','n̄（y 轴）','n̄（z 轴）']);assert.match(occupation.title,/x 100\.5、y 100\.5、z 19\.3 kHz/);
-  assert.match(chart,new RegExp(`<polyline points="[^"]+" fill="none" stroke="${TOTAL_INK}" stroke-width="${TOTAL_WIDTH}" data-series-id="temperature-3"`));
-  assert.doesNotMatch(chart,/<polygon/,'no band');assert.doesNotMatch(chart,/⟨v⟩|平均速度/,'no velocity');
-  assert.equal(lineReading(temperature.lines[3],1,temperature.unit),'31 ± 0.9 μK');assert.equal(lineReading(temperature.lines[0],1,temperature.unit),'30 μK');
-  assert.equal(lineReading(occupation.lines[2],1,occupation.unit),'4.5');
-  const few=motionSeries(readMotion(d=>{d.motion.temperatureTotalErrorUK[1]=null;}).motion)[0];
-  assert.equal(lineReading(few.lines[3],1,few.unit),'31 μK（误差未知）');assert.equal(lineReading(few.lines[3],2,few.unit),'31 ± 0.9 μK');
-  // A sample outside the validated regime lies on the grey band of both panels, from half-way to its neighbour.
-  const bands=svg=>[...svg.matchAll(/<rect class="reference-band" x="([\d.]+)" y="(\d+)" width="([\d.]+)" height="(\d+)"/g)].map(m=>m.slice(1).map(Number));
-  const reference=result.motion.classical.map(inside=>!inside);
-  assert.deepEqual(bands(seriesChart(result.timesUs,[temperature,occupation],'ms',{reference})).map(([x,y,w,h])=>[x,x+w,y,y+h]),[[599.5,778,32,176],[599.5,778,212,300]]);
-  assert.deepEqual(bands(chart),[]);
-});
-
-test('a panel with a line below zero (n̄ under ½ quantum: the readings admit it) runs its axis through zero, zero a grid line',()=>{
-  const result=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];}),chart=seriesChart(result.timesUs,motionSeries(result.motion),'ms');
-  // The lower panel (212 to 300): ticks from one below −0.2 to one above 1.5; 0 at 300 − 0.5/2·88.
-  const ticks=[...chart.matchAll(/<text x="52" y="([\d.]+)" [^>]*>([^<]+)<\/text>/g)].map(m=>[Number(m[1]),m[2]]).filter(t=>t[0]>200);
-  assert.deepEqual(ticks.map(t=>t[1]),['−0.5','0','0.5','1','1.5']);
-  const zero=ticks.find(t=>t[1]==='0')[0]-4;assert.ok(Math.abs(zero-(300-.5/2*88))<1e-9,`${zero}`);
+test('温度与 n̄: a curve per axis and the total temperature; the total carries its error as the Dataset\'s sigma, a lab axis T none',()=>{
+  const result=readMotion(),temperature=temperatureData(result.timesUs,result.motion),occupation=occupationData(result.timesUs,result.motion);
+  assert.deepEqual(temperature.declaration.cell[0].labels,['x 轴','y 轴','z 轴','总温度']);assert.deepEqual(occupation.declaration.cell[0].labels,['x 轴','y 轴','z 轴']);
+  assert.deepEqual([temperature.declaration.value,temperature.declaration.point[0].role,temperature.declaration.point[0].unit],[{name:'T',unit:'uK',validity:['curve']},'sample-time','us']);
+  assert.match(occupationWords(result.motion),/x 100\.5、y 100\.5、z 19\.3 kHz/);
+  // Sample 1, in Point-then-Cell order: the three axes, then the total with its error; the axes have none.
+  assert.deepEqual([temperature.event.values[4],temperature.event.values[7],temperature.event.sigma[7]],[30,31,.9]);assert.deepEqual(temperature.event.sigma.slice(4,7),[null,null,null]);
+  assert.equal(occupation.event.values[5],4.5);assert.equal(occupation.event.sigma,undefined);
+  // An error the engine does not have is absent, never zero.
+  const few=readMotion(d=>{d.motion.temperatureTotalErrorUK[1]=null;});assert.equal(temperatureData(few.timesUs,few.motion).event.sigma[7],null);
+  // n̄ under half a quantum is a value like any other.
+  const below=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];});assert.deepEqual(occupationData(below.timesUs,below.motion).event.values.slice(0,3),[-.2,-.2,-.2]);
 });
 
 test('the photons: a panel between T and n̄ where the result carries them, 780 nm, 795 nm and their sum per atom, per time interval or cumulative; an older result has none',()=>{
   const photons={D2:[0,12,30],D1:[0,1,1.5]},result=readMotion(d=>{d.motion.photonsPerAtom=structuredClone(photons);});
   assert.deepEqual(result.motion.photonsPerAtom,photons);
   // Per interval (the default): a sample's count less the one before; none at the first sample, which has none before it.
-  const interval=photonSeries(result.motion,'interval',result.timesUs,'ms');
-  assert.deepEqual(interval.lines.map(l=>[l.name,l.ink,l.width,l.values]),[['780 nm 光子（D2）',PHOTON_INKS.D2,undefined,[null,12,18]],['795 nm 光子（D1）',PHOTON_INKS.D1,undefined,[null,1,.5]],['总光子数',TOTAL_INK,PHOTON_TOTAL_WIDTH,[null,13,18.5]]]);
-  assert.deepEqual(interval.lines.map(l=>!!l.under),[false,false,true]);assert.ok(PHOTON_TOTAL_WIDTH>2);
-  assert.match(interval.title,/^每个时间段发射的光子数（Δt = 5 ms；每个原子平均，含已丢失的）$/);
-  const cumulative=photonSeries(result.motion,'cumulative',result.timesUs,'ms');
-  assert.deepEqual(cumulative.lines.map(l=>l.values),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.match(cumulative.title,/^自 t = 0 起累计发射的光子数（每个原子平均，含已丢失的）$/);
-  assert.equal(lineReading(interval.lines[2],1,interval.unit),'13');assert.equal(lineReading(interval.lines[0],0,interval.unit),'无读数');
-  // The panels: T, the photons, n̄ -- each next 88 high and 36 below the one before, the chart as tall as they need.
-  const series=motionSeries(result.motion,interval),chart=seriesChart(result.timesUs,series,'ms');
-  assert.deepEqual(series.map(s=>s.id),['temperature','photons','occupation']);assert.match(chart,/viewBox="0 0 800 479"/);
-  const titles=[...chart.matchAll(/<text x="64" y="(\d+)" [^>]*>([^<]+)<\/text>/g)].filter(m=>m[2].length>6).map(m=>[Number(m[1]),m[2].slice(0,6)]);
-  assert.deepEqual(titles,[[19,'温度 T /'],[204,'每个时间段发'],[328,'平均振动量子']]);
-  assert.match(chart,new RegExp(`stroke="${PHOTON_INKS.D2}" stroke-width="2" data-series-id="photons-0"`));
-  // The sum wider and beneath its two (drawn first), so a part equal to it is seen along its middle; the panel's title
-  // named for the switch on its row.
-  const drawn=[...chart.matchAll(/data-series-id="(photons-\d)"/g)].map(m=>m[1]);
-  assert.deepEqual([...new Set(drawn)],['photons-2','photons-0','photons-1']);
-  assert.match(chart,new RegExp(`stroke="${TOTAL_INK}" stroke-width="${PHOTON_TOTAL_WIDTH}" data-series-id="photons-2"`));
-  assert.match(chart,/<text x="64" y="204" [^>]*data-panel-title="photons"/);
-  // An older result (no photonsPerAtom): no panel, the two of before; a count below zero or not 0 at t = 0 is refused.
-  const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonSeries(older.motion,'interval',older.timesUs),undefined);
-  assert.deepEqual(motionSeries(older.motion,undefined).map(s=>s.id),['temperature','occupation']);assert.match(seriesChart(older.timesUs,motionSeries(older.motion),'ms'),/viewBox="0 0 800 355"/);
+  const curves=data=>data.declaration.cell[0].labels.map((label,k)=>[label,data.event.values.filter((_,i)=>i%3===k)]);
+  const interval=photonData(result.timesUs,result.motion,'interval');
+  assert.deepEqual(curves(interval),[['780 nm（D2）',[null,12,18]],['795 nm（D1）',[null,1,.5]],['合计',[null,13,18.5]]]);assert.equal(interval.declaration.value.name,'每段光子数');
+  const cumulative=photonData(result.timesUs,result.motion,'cumulative');
+  assert.deepEqual(curves(cumulative).map(curve=>curve[1]),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.equal(cumulative.declaration.value.name,'累计光子数');
+  // An older result (no photonsPerAtom): no Dataset; a count below zero or not 0 at t = 0 is refused.
+  const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonData(older.timesUs,older.motion,'interval'),undefined);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,-1,2],D1:[0,0,0]};}),/运动结果/);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[1,2,3],D1:[0,0,0]};}),/运动结果/);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,1,2]};}),/运动结果/);
