@@ -21,8 +21,11 @@ export class Plots {
   private readonly refusal=document.createElement('p');
   /** The plots' node: the host puts it where the plots stand. */
   readonly root=document.createElement('div');
-  /** What each panel on the board was placed with -- its signal and its time unit -- and by which command. */
-  private placed=new Map<string,{signal:string;xUnit?:string;request:number}>();
+  /** The panels the page's view asked for: what each was placed with -- its signal and its time unit -- by which
+   * command, and whether the operator has closed its card since. The document owns which panels stand: a closed
+   * one is not placed again while the view goes on asking for it; it is asked anew when the view asks again
+   * after having dropped it. */
+  private placed=new Map<string,{signal:string;xUnit?:string;request:number;closed:boolean}>();
   /** The Datasets last committed, as sent. */
   private committed='';
 
@@ -31,9 +34,9 @@ export class Plots {
     this.root.append(this.refusal,this.board.root);
     this.transport.attach({
       state:state=>{
-        // A card the operator closed is no longer placed: commands are answered in order, so a state that
-        // answers a panel's placing or anything after it, and has no row for it, is one after its closing.
-        if(state.panels&&state.request!==undefined)for(const [id,panel] of this.placed)if(state.request>=panel.request&&!state.panels.some(row=>row.id===id))this.placed.delete(id);
+        // A card the operator closed: commands are answered in order, so a state that answers a panel's
+        // placing or anything after it, and has no row for it, is one after its closing.
+        if(state.panels&&state.request!==undefined)for(const [id,panel] of this.placed)if(state.request>=panel.request&&!state.panels.some(row=>row.id===id))panel.closed=true;
         this.board.accept(state);
       },
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
@@ -48,9 +51,10 @@ export class Plots {
 
   /** A result's Datasets and the panels now on the board. Datasets that differ from the last committed are
    * committed: one run, begun with every signal's declaration, one event each, sealed. Panels no longer shown
-   * leave, new ones are placed, a panel shown another signal or time unit is told. */
+   * leave, new ones are placed, a panel shown another signal or time unit is told; one the operator closed stays
+   * closed. */
   show(datasets:readonly PlotDataset[],panels:readonly PlotPanel[]):void{
-    for(const id of [...this.placed.keys()])if(!panels.some(panel=>panel.id===id)){this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
+    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){if(!old.closed)this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
     const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
     const text=JSON.stringify(run);
     if(text!==this.committed){this.committed=text;this.transport.send({action:'run',...run});}
@@ -58,11 +62,11 @@ export class Plots {
       const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
       let request=old?.request??0;
       if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic:{kind:'curve'},parameters,size:panel.size}});
-      else{
+      else if(!old.closed){
         if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
         if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});
       }
-      this.placed.set(panel.id,{signal:panel.signal,request,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
+      this.placed.set(panel.id,{signal:panel.signal,request,closed:old?.closed??false,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
     }
   }
 }
