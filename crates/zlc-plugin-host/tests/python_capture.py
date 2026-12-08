@@ -89,6 +89,27 @@ class Capture(unittest.TestCase):
         self.assertEqual([data["frames"] for data in output], [(0, 1), (2, 3)])
         self.assertEqual([r.source_ordinal for r in capture._pending_records], [4])
 
+    def test_a_newest_only_monitor_publishes_the_last_complete_cycle_of_each_read(self):
+        from zlc_atom.nodes.camera import measurement
+        records = [types.SimpleNamespace(source_ordinal=i, frame_stamp=None, camera_stamp=None, timestamp_seconds=None,
+                                         timestamp_microseconds=None, host_received_at_ns=0) for i in range(5)]
+        node = object.__new__(measurement.CameraMeasurementNode)
+        node._request = types.SimpleNamespace(frames_per_cycle=1, photoelectrons=False, camera_key="camera")
+        node._actual_working_point = types.SimpleNamespace(electrons_per_count=None)
+        node._record_received = None
+        node._next_record_ordinal = 0
+        node._capture_group_ends = frozenset()
+        batches = iter([records[:4], records[4:]])
+        node.camera = types.SimpleNamespace(read_frame_records=lambda count, **options: next(batches))
+        output = []
+        capture = measurement.MonitorCapture(node.camera, node=node, commit_live=output.append, newest_only=True)
+        with mock.patch.object(measurement, "validate_batch",
+                               side_effect=[{"next": 4, "group_ends": [0, 1, 2, 3]}, {"next": 5, "group_ends": [4]}]),              mock.patch.object(measurement, "_monitor_cycle_output", side_effect=lambda node, cycle, revision: tuple(r.source_ordinal for r in cycle)):
+            self.assertIs(capture.poll(), records[3])
+            self.assertTrue(capture.emptied, "four frames where sixteen could be read: the host's queue was emptied")
+            self.assertIs(capture.poll(), records[4])
+        self.assertEqual([data["frames"] for data in output], [(3,), (4,)])
+
     def test_native_groups_and_terminal_evidence_distinguish_complete_and_partial_cycles(self):
         validate_group([4, 5], start=4, size=2)
         with self.assertRaises(RuntimeError): validate_group([4, 6], start=4, size=2)

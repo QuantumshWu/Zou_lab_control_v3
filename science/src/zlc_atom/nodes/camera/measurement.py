@@ -600,7 +600,12 @@ class FiniteCapture:
 
 
 class MonitorCapture:
-    """A repeat-zero capture publishing every accepted complete cycle."""
+    """A repeat-zero capture publishing every accepted complete cycle -- or, ``newest_only``, the newest
+    complete cycle of each read: a live view for a task that reads every frame but needs only to show it.
+    Publishing a frame costs far more than reading it, so a reader that publishes each one is held to the
+    rate it can publish at (about a thousand a second) and falls ever further behind a faster camera;
+    one that publishes the newest of each read takes more frames per read the further behind it is,
+    and catches up."""
 
     def __init__(
         self,
@@ -608,6 +613,7 @@ class MonitorCapture:
         *,
         node: "CameraMeasurementNode",
         commit_live: Callable[..., object],
+        newest_only: bool = False,
     ) -> None:
         if not callable(commit_live):
             raise TypeError("a monitor requires commit_live")
@@ -619,6 +625,7 @@ class MonitorCapture:
         self._pending_records: list[CameraFrameRecord] = []
         self._revision = 0
         self._commit_live = commit_live
+        self._newest_only = bool(newest_only)
         #: Whether the last poll took every frame the host held (fewer than it could take): every frame
         #: delivered before that poll began is then at most its newest.
         self.emptied = False
@@ -632,31 +639,35 @@ class MonitorCapture:
         self.emptied = self.node.emptied
         if not records:
             return None
-        for record in records:
-            self._accept_record(record)
+        cycles = [cycle for record in records if (cycle := self._complete(record)) is not None]
+        for cycle in cycles[-1:] if self._newest_only else cycles:
+            self._publish(cycle)
         self.latest_record = records[-1]
         return self.latest_record
 
-    def _accept_record(self, record: CameraFrameRecord) -> None:
-        """Publish only a physically aligned, contiguous camera cycle."""
+    def _complete(self, record: CameraFrameRecord) -> tuple[CameraFrameRecord, ...] | None:
+        """The cycle this record completes, or None."""
 
         # ``read_records`` refuses any gap in the ordinals from the first frame
         # on, so consecutive records ARE the aligned cycle.
         pending = self._pending_records
         pending.append(record)
-        if record.source_ordinal in self.node._capture_group_ends:
-            cycle = tuple(pending)
-            pending.clear()
-            self._revision += 1
-            self._commit_live(
-                {
-                    CAMERA_FRAMES_OUTPUT.name: _monitor_cycle_output(
-                        self.node,
-                        cycle,
-                        self._revision,
-                    )
-                }
-            )
+        if record.source_ordinal not in self.node._capture_group_ends:
+            return None
+        cycle = tuple(pending)
+        pending.clear()
+        return cycle
+
+    def _publish(self, cycle: tuple[CameraFrameRecord, ...]) -> None:
+        """Publish only a physically aligned, contiguous camera cycle."""
+
+        self._revision += 1
+        self._commit_live({CAMERA_FRAMES_OUTPUT.name: _monitor_cycle_output(self.node, cycle, self._revision)})
+
+    def _accept_record(self, record: CameraFrameRecord) -> None:
+        cycle = self._complete(record)
+        if cycle is not None:
+            self._publish(cycle)
 
     def close(self, *, drain: bool = True) -> CameraCaptureTerminalRecord:
         """Disarm the camera, then publish the accepted complete cycles.
@@ -1288,8 +1299,9 @@ class CameraMeasurementNode:
         return {"cycles": capture.published, "incomplete_cycles": capture.incomplete, "frames_dropped": capture.dropped}
 
     def monitor(self, *, commit_live: Callable[..., object], before_arm: Callable[[], object] | None = None,
-                after_arm: Callable[[], object] | None = None) -> MonitorCapture:
-        """Arm a repeat-zero capture that publishes every complete cycle."""
+                after_arm: Callable[[], object] | None = None, newest_only: bool = False) -> MonitorCapture:
+        """Arm a repeat-zero capture that publishes every complete cycle (``newest_only``: the newest of each
+        read)."""
 
         cycle_size = self.frames_per_cycle
         if self.request.repeat != 0:
@@ -1310,7 +1322,7 @@ class CameraMeasurementNode:
             self._run_record["acquisition"] = {"buffer_frame_count": buffer_frames}
             if after_arm is not None:
                 after_arm()
-            return MonitorCapture(self.camera, node=self, commit_live=commit_live)
+            return MonitorCapture(self.camera, node=self, commit_live=commit_live, newest_only=newest_only)
         except BaseException as error:
             try:
                 self.camera.finish_record_capture()

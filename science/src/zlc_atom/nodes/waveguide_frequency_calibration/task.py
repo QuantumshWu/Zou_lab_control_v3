@@ -26,14 +26,17 @@ _WAIT_SECONDS = 0.05
 
 
 class _FrameReader:
-    """Takes and publishes every frame of the live capture on a thread of its own.
+    """Takes every frame of the live capture on a thread of its own, and shows the newest of each read.
 
     The camera runs free for the whole scan and its receive buffer holds a fixed number of bytes:
     at a small ROI and a short exposure a few hundred frames, about a second; at the full sensor a few
     tens, a fifth of one.  The run's own thread sets frequencies and locates spots, and a frequency
     change or one array operation over the whole sweep takes longer than that.  So the run never reads
     the camera itself: this thread reads it as fast as frames come, whatever the run is doing, and the
-    run asks it for the frame it needs.
+    run asks it for the frame it needs.  It publishes only the newest frame of each read: publishing
+    one costs about a millisecond, so a reader that published every frame fell ever further behind a
+    camera at a thousand frames a second (half a second behind after 14 s, 2026-12-08), never emptied
+    the host's queue, and each setting waited seconds for its frame.
     """
 
     def __init__(self, capture):
@@ -312,7 +315,7 @@ class WaveguideFrequencyCalibration:
             with committing:
                 return context.commit_live(outputs)
 
-        capture = camera.monitor(commit_live=commit,
+        capture = camera.monitor(commit_live=commit, newest_only=True,
                                  after_arm=lambda: self._require_usable(camera.actual_working_point))
         reader = None
         playing = settings.amplitude
