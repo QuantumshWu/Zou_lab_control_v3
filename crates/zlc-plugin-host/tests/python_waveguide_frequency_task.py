@@ -597,9 +597,9 @@ class CameraQualityRows(Rested):
         self.assertTrue(healthy["converged"], healthy["review"])
         self.assertNotIn("saturation", " ".join(healthy["review"]).lower())
 
-    def test_black_level_at_zero_stops_at_the_first_frame_and_says_so(self):
+    def test_black_level_at_zero_finds_the_real_spots_quickly_and_says_the_background_is_clipped(self):
         # A Mono8 camera whose black level sits at 0: more than half the field reads 0, the read noise is
-        # under one count: the noise cannot be measured, and the run stops before it sweeps.
+        # under one count, and three waveguides brighten at their own frequencies.
         card = Card()
         device = camera(card, dtype="|u1")
         self.addCleanup(device.close)
@@ -610,9 +610,13 @@ class CameraQualityRows(Rested):
         settings = ScanSettings(start_hz=100, stop_hz=200, minimum_gap_hz=20, awg=1, tone_index=3,
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
-        with self.assertRaisesRegex(ValueError, "black level clips the background.*Raise the camera's black level"):
-            self.run_task(device, card, settings)
-        self.assertEqual(len(card.frequencies), 1)
+        started = time.monotonic()
+        document = self.run_task(device, card, settings)
+        self.assertLess(time.monotonic() - started, 20.)
+        np.testing.assert_allclose([(s["sensor_x_px"], s["sensor_y_px"]) for s in document["sites"]],
+                                   facet.centres, atol=.3)
+        self.assertEqual([s["measured_peak_hz"] for s in document["sites"]], [120, 150, 180])
+        self.assertIn("Black level clips the background", " ".join(document["review"]))
 
 
 if __name__ == "__main__":

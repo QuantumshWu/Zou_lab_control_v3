@@ -113,19 +113,6 @@ class _FrameReader:
             self.raise_failure()
 
 
-def _require_black_level(frame):
-    """The first coarse frame must show its background: where the black level clips it to the camera's lowest
-    count, the noise cannot be measured and noise passes for waveguides."""
-    frame = np.asarray(frame)
-    if frame.dtype.kind in "iu":
-        lowest = np.iinfo(frame.dtype).min
-        if np.median(frame) <= lowest:
-            raise ValueError(
-                f"The camera's black level clips the background: {np.mean(frame <= lowest):.0%} of the pixels read "
-                f"{lowest} counts, so the noise cannot be measured and noise would pass for waveguides. Raise the "
-                "camera's black level (offset) and start again")
-
-
 def _undersampled(curve):
     """Whether fewer than three consecutive discovery frames cover the peak at half height."""
     peak = int(np.argmax(curve))
@@ -397,7 +384,6 @@ class WaveguideFrequencyCalibration:
             """The frame folded into the running extremes, and the response image they make so far."""
             nonlocal minimum, maximum, published, revision
             if minimum is None:
-                _require_black_level(frame)
                 minimum, maximum = frame.copy(), frame.copy()
             else:
                 np.minimum(minimum, frame, out=minimum)
