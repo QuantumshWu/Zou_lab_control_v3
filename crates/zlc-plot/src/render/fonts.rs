@@ -28,14 +28,19 @@ pub fn font_files(families: &[String]) -> Vec<String> {
     families.iter().filter_map(|family| family_file(family)).map(str::to_owned).collect()
 }
 
+/// The system font read for the characters none of a text's own fonts has (Chinese): the last
+/// fallback of every font, so a text those fonts cover is laid out and drawn as without it.
+const SYSTEM_FALLBACK: &str = "msyh.ttc";
+
 /// The fonts this crate ships (`fonts/`: matplotlib's DejaVu, STIX and
 /// BaKoMa files and the style's face; see `fonts/NOTICE`): beside the running
-/// executable, where the desktop build copies them, else the checkout's.
+/// executable, where the desktop build copies them (a single-file program
+/// provides them there from its memory, `zlc_text::files`), else the checkout's.
 fn shipped_fonts_dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("fonts")))
-            .filter(|dir| dir.join("DejaVuSans.ttf").is_file())
+            .filter(|dir| zlc_text::files::is_file(&dir.join("DejaVuSans.ttf")))
             .unwrap_or_else(|| zlc_core::checkout::path("crates/zlc-plot/fonts"))
     })
 }
@@ -73,7 +78,7 @@ thread_local! {
 pub fn drawable_text(text: &str) -> String {
     if !text.contains('$') { return text.to_owned(); }
     let (Some(dir), Some(file)) = (math_fonts_dir(), family_file("Helvetica Light")) else { return text.to_owned() };
-    let Some(font) = font_dirs().iter().map(|d| d.join(file)).find(|p| p.is_file()) else { return text.to_owned() };
+    let Some(font) = font_dirs().iter().map(|d| d.join(file)).find(|p| zlc_text::files::is_file(p)) else { return text.to_owned() };
     let refused = CHECK.with(|cell| {
         let mut slot = cell.borrow_mut();
         let engine = slot.get_or_insert_with(|| zlc_mathtext::MathText::new(zlc_mathtext::Config::new(dir.clone())));
@@ -99,7 +104,7 @@ impl Math {
         MATH.with(|cell| {
             let mut slot = cell.borrow_mut();
             let math = slot.get_or_insert_with(|| zlc_figure::mathtext::NativeMathText::new(dir.clone(), Box::new(|name: &str| {
-                font_dirs().iter().map(|d| d.join(name)).find(|p| p.is_file())
+                font_dirs().iter().map(|d| d.join(name)).find(|p| zlc_text::files::is_file(p))
             })));
             run(math)
         })
@@ -125,8 +130,7 @@ pub fn font_data(name: &str) -> Result<Arc<Vec<u8>>, String> {
     if let Some(data) = cache.lock().unwrap().get(name) { return Ok(data.clone()); }
     for dir in font_dirs() {
         let path = dir.join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            let data = Arc::new(bytes);
+        if let Ok(data) = zlc_text::files::read(&path) {
             cache.lock().unwrap().insert(name.to_owned(), data.clone());
             return Ok(data);
         }
@@ -136,15 +140,16 @@ pub fn font_data(name: &str) -> Result<Arc<Vec<u8>>, String> {
 
 fn new_font(files: &[String], hinting_factor: i64, kerning_factor: i64) -> Result<FT2Font, String> {
     let (first, rest) = files.split_first().ok_or("an empty font file list")?;
-    let mut fallbacks = Vec::with_capacity(rest.len());
-    for file in rest {
-        let data = font_data(file)?;
-        let font = FT2Font::new((*data).clone(), hinting_factor as _, Vec::new(), kerning_factor as _)
-            .map_err(|e| e.to_string())?;
+    let mut fallbacks = Vec::with_capacity(rest.len() + 1);
+    let mut fall_back_on = |data: Arc<Vec<u8>>| -> Result<(), String> {
+        let font = FT2Font::shared(data, hinting_factor as _, Vec::new(), kerning_factor as _).map_err(|e| e.to_string())?;
         fallbacks.push(Arc::new(Mutex::new(font)));
-    }
-    let data = font_data(first)?;
-    FT2Font::new((*data).clone(), hinting_factor as _, fallbacks, kerning_factor as _).map_err(|e| e.to_string())
+        Ok(())
+    };
+    for file in rest { fall_back_on(font_data(file)?)?; }
+    // A computer without the system font draws those characters as before: as missing.
+    if let Ok(data) = font_data(SYSTEM_FALLBACK) { fall_back_on(data)?; }
+    FT2Font::shared(font_data(first)?, hinting_factor as _, fallbacks, kerning_factor as _).map_err(|e| e.to_string())
 }
 
 fn codepoints(text: &str) -> Vec<u32> { text.chars().map(|c| c as u32).collect() }
@@ -369,5 +374,38 @@ impl crate::ticks::Measure for TextToPath {
     fn line(&self, size_pt: f64) -> f64 {
         let (_, h, d) = self.width_height_descent("lp", size_pt);
         h + d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a font lays out and draws for `text` at 7.5 pt: its size, descent, offset and pixels.
+    fn drawn(font: &mut FT2Font, text: &str) -> ((i64, i64), i64, (i64, i64), Vec<u8>) {
+        font.clear().unwrap();
+        font.set_size(7.5, 200.0).unwrap();
+        let (mut xys, mut warn) = (Vec::new(), ignore_missing);
+        font.set_text::<zlc_text::Error>(&codepoints(text), 0.0, 0, &mut xys, &mut warn).unwrap();
+        font.draw_glyphs_to_bitmap(true).unwrap();
+        let (size, offset) = (font.get_width_height(), font.get_bitmap_offset());
+        ((size.0 as i64, size.1 as i64), font.get_descent() as i64, (offset.0 as i64, offset.1 as i64), font.image().pixels().to_vec())
+    }
+
+    /// The system fallback is the last font asked: a text the style's own fonts cover is laid out and
+    /// drawn to the same pixels as by those fonts alone, and Chinese, which they lack, takes its glyphs.
+    #[test]
+    fn the_system_fallback_draws_only_what_the_style_fonts_lack() {
+        if font_data(SYSTEM_FALLBACK).is_err() { return; }
+        let files = font_files(&["Helvetica Light".to_owned(), "Arial".to_owned()]);
+        let own = |file: &String| FT2Font::shared(font_data(file).unwrap(), 8, Vec::new(), 0).unwrap();
+        let mut without = FT2Font::shared(font_data(&files[0]).unwrap(), 8, vec![Arc::new(Mutex::new(own(&files[1])))], 0).unwrap();
+        let mut with = new_font(&files, 8, 0).unwrap();
+        for text in ["Temperature / μK", "0.25", "|F=2, m=−1⟩ ± 3σ", "time (ms)"] {
+            assert_eq!(drawn(&mut with, text), drawn(&mut without, text), "{text}");
+        }
+        let (chinese, missing) = (drawn(&mut with, "温度"), drawn(&mut without, "温度"));
+        assert_ne!(chinese.3, missing.3);
+        assert!(chinese.3.iter().any(|pixel| *pixel != 0));
     }
 }

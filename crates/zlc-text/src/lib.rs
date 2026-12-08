@@ -8,6 +8,7 @@
 //! waited for. Faces are opened and closed under one library lock.
 
 pub mod ffi;
+pub mod files;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
@@ -73,10 +74,10 @@ pub fn freetype_version() -> Result<String, Error> {
 
 /// Matplotlib's stream: a read callback with an unknown (0x7fffffff) size,
 /// answering like Python's `seek(offset); read(count)` over the font bytes.
-struct Source { stream: Box<ffi::FT_StreamRec>, _data: Box<Vec<u8>> }
+struct Source { stream: Box<ffi::FT_StreamRec>, _data: Arc<Vec<u8>> }
 
 unsafe extern "C" fn read_source(stream: *mut ffi::FT_StreamRec, offset: c_ulong, buffer: *mut c_uchar, count: c_ulong) -> c_ulong {
-    // SAFETY: descriptor points at the immutable Vec owned by this stream's Source.
+    // SAFETY: descriptor points at the immutable Vec this stream's Source keeps alive.
     let data = unsafe { &*((*stream).descriptor.pointer as *const Vec<u8>) };
     let start = (offset as usize).min(data.len());
     let length = (count as usize).min(data.len() - start);
@@ -85,8 +86,7 @@ unsafe extern "C" fn read_source(stream: *mut ffi::FT_StreamRec, offset: c_ulong
 }
 
 impl Source {
-    fn new(data: Vec<u8>) -> Self {
-        let data = Box::new(data);
+    fn new(data: Arc<Vec<u8>>) -> Self {
         let stream = Box::new(ffi::FT_StreamRec {
             base: null_mut(), size: 0x7fffffff, pos: 0,
             descriptor: ffi::FT_StreamDesc { pointer: (&*data as *const Vec<u8>).cast_mut().cast() },
@@ -356,6 +356,11 @@ impl FT2Font {
     /// Opens the first face of `data` (Matplotlib's constructor followed by its
     /// binding's `set_kerning_factor`, which also reaches the fallbacks).
     pub fn new(data: Vec<u8>, hinting_factor: c_long, fallbacks: Vec<SharedFont>, kerning_factor: c_int) -> Result<Self, Error> {
+        Self::shared(Arc::new(data), hinting_factor, fallbacks, kerning_factor)
+    }
+
+    /// [`FT2Font::new`] on font bytes other fonts of the same file read too: they are not copied.
+    pub fn shared(data: Arc<Vec<u8>>, hinting_factor: c_long, fallbacks: Vec<SharedFont>, kerning_factor: c_int) -> Result<Self, Error> {
         if hinting_factor <= 0 { return Err(Error::value("hinting_factor must be greater than 0")) }
         let library = library()?;
         let mut source = Source::new(data);
