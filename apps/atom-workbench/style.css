@@ -258,8 +258,9 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .monitor-controls > summary .spacer { flex: 1; }
 .monitor-controls > summary .monitor-count { color: var(--muted-ink); }
 .monitor-controls > summary > button { font-weight: 400; }
-/* 扫描 (ui-design.md §6.25): the lab's scan plan editor under the settings, then Start or Stop and how far the scan is. */
-.scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); border-top: var(--edge) solid var(--divider); }
+/* 扫描 (ui-design.md §6.25): the run in a line, the lab's scan plan editor, then Start or Stop and how far the scan is. */
+.scan-run { color: var(--muted-ink); }
+.scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); }
 .scan-commands { display: flex; align-items: center; gap: var(--section-gap); }
 .scan-commands[hidden] { display: none; }
 .scan-progress { color: var(--muted-ink); font-variant-numeric: tabular-nums; }

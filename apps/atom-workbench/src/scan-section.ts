@@ -1,4 +1,4 @@
-// 扫描 on the dynamics page (ui-design.md §6.25): the lab's scan plan editor (apps/desktop/ui scan_plan.ts) over the
+// 扫描, a page of its own (ui-design.md §6.25): the lab's scan plan editor (apps/desktop/ui scan_plan.ts) over the
 // scene's knobs, Start and Stop, and how far the scan is. The plan is the scene's (`scene.scan`); what it plays is
 // read by the program (plot-panels.ts `ask`); a scan's points are solved one at a time on a solver client of its
 // own and committed to the scan's Datasets as they finish (scan.ts).
@@ -14,8 +14,8 @@ import {scanParameters,type ScanParameter} from './scan-parameters.js';
 import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
- * what it does when the plan changed (the fields' badges follow) and when a scan's state did (the view follows). */
-export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged(started:boolean):void}
+ * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
+export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged():void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
  * (those without a result with why), and whether it still runs. */
 export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];running:boolean}
@@ -75,7 +75,7 @@ export class ScanSection {
     else if(text!==this.read.text&&text!==this.asked&&plots.connected){
       this.asked=text;
       plots.ask({action:'scan_plan',document:JSON.parse(text)}).then(answer=>({text,preview:answer as ScanPreview}),error=>({text,preview:{...NO_PLAN,problem:error instanceof Error?error.message:String(error)}}))
-        .then(read=>{if(this.asked!==read.text)return;this.asked='';this.read=read;this.refresh();this.host.scanChanged(false);});
+        .then(read=>{if(this.asked!==read.text)return;this.asked='';this.read=read;this.refresh();this.host.scanChanged();});
     }
     const current=this.read.text===text,preview=this.read.preview,running=!!this.state?.running;
     const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.map(knob=>this.port(knob)),
@@ -105,12 +105,12 @@ export class ScanSection {
     void runScan(scene,preview,(at,settings)=>this.solver.solve(at,settings,{includeMean:false}),point=>{
       plots.scan({commit:scanEvents(point.row,motion,curves,point.result)});
       state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
-      this.refresh();this.host.scanChanged(false);
+      this.refresh();this.host.scanChanged();
     },()=>stopped).finally(()=>{
       plots.scan({seal:true});state.running=false;if(this.state===state)this.stopped=undefined;
-      this.refresh();this.host.scanChanged(false);
+      this.refresh();this.host.scanChanged();
     });
-    this.refresh();this.host.scanChanged(true);
+    this.refresh();this.host.scanChanged();
   }
   /** Stop: the point in hand is dropped; the points that ended stay. */
   private halt():void{this.stopped?.();this.solver.cancel();}

@@ -68,7 +68,7 @@ import {TEMPERATURE_UNITS,temperatureReading} from './temperature.js';
 
 installWindowChrome();
 
-type View='levels'|'dynamics'|'space';
+type View='levels'|'dynamics'|'space'|'scan';
 type Selection={kind:'field'|'laser'|'tweezer'|'reference'|'level'|'none';id:string};
 type ObjectKind=Exclude<Selection['kind'],'none'>;
 const APP_TITLE='Rb87 实验工作台';
@@ -77,7 +77,7 @@ let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})
 let populationMode:'mean'|'time'='mean',populationTimeIndex=-1;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
-type MotionView='populations'|'temperature'|'momentum'|'position'|'scan';
+type MotionView='populations'|'temperature'|'momentum'|'position';
 let motionView:MotionView='populations',motionCompare:number|undefined,photonMode:PhotonMode='interval';
 let spaceRenderer:ReturnType<typeof renderSpace3D>|undefined;const spaceMount=document.createElement('div');spaceMount.className='retained-space-view';
 let stateLabels:StateLabels={},dirty=false,renderCount=0;
@@ -165,7 +165,7 @@ const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
 strip.text.after(courseStrip.root);
 workbench.prepend(header,strip.root);
 
-// The three analysis pages (v3 FluentTabWidget); each page's own controls on its title row.
+// The analysis pages and the scan's (v3 FluentTabWidget); each page's own controls on its title row.
 const tabs=new TabWidget();tabs.root.classList.add('main-tabs');
 const page=(key:View,markup:string)=>{const node=element('div',`atom-page ${key}-page`);node.innerHTML=markup;return node;};
 const levelsPage=page('levels',`<div class="title-row page-title"><span class="chip shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
@@ -174,10 +174,14 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
 <div id="dynamics-controls" class="dynamics-controls"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
-tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dynamics','布居演化',dynamicsPage);tabs.addPermanent('space','方向与偏振',spacePage);
+// 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
+// its commands; what the panel shows; the scan's panel.
+const scanPage=page('scan',`<div class="title-row page-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
+<div id="scan-controls" class="dynamics-controls"></div><div class="population-toolbar" id="scan-toolbar" hidden></div><div class="chart-surface" id="scan-chart"></div>`);
+tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dynamics','布居演化',dynamicsPage);tabs.addPermanent('space','方向与偏振',spacePage);tabs.addPermanent('scan','扫描',scanPage);
 // TabWidget sizes a label by a canvas measure of its words; for CJK the canvas falls back to a
 // narrower face than the page does, so the labels keep their own width and nothing is cut.
-(['levels','dynamics','space'] as const).forEach((key,i)=>{const tab=tabs.strip.children[i] as HTMLElement|undefined;if(!tab)return;tab.dataset.view=key;tab.querySelector<HTMLElement>('.tab-label')?.style.removeProperty('width');});
+(['levels','dynamics','space','scan'] as const).forEach((key,i)=>{const tab=tabs.strip.children[i] as HTMLElement|undefined;if(!tab)return;tab.dataset.view=key;tab.querySelector<HTMLElement>('.tab-label')?.style.removeProperty('width');});
 tabs.setCurrent(view);
 tabs.onChange=key=>{if(view!==key)showView(key as View);};
 function showView(next:View):void{view=next;update();}
@@ -285,7 +289,7 @@ function solverStatus():[string,StatusWord,string?]{
     const last=shownCourse()?undefined:lastCheckpoint?.record.result,reached=last?.populationAccuracy?.estimatedMaximumError??(last?.mean.converged?last.mean.estimatedError:null);
     return [['计算中',...(reached!=null?[`误差 ${errorPercent(reached)}`]:[]),...(remainingTime()?.words?[remainingTime()!.words]:[])].join(' · '),'task'];
   }
-  if(view==='space')return ['就绪','idle'];
+  if(!showsResult())return ['就绪','idle'];
   if(!result)return stoppedHere()?['已停止','warning']:['待计算','idle'];
   const elapsed=formatElapsed(record?.wallMs??solverWallMs);
   // 停止 (or a failure) keeps the last checkpoint as the result.
@@ -333,7 +337,7 @@ function refreshStatus():void{
   const busy=currentSolverBusy(),result=currentResult();
   strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy);
   // The accuracy mark: only on a finished result with an error beyond its target, its reasons in its tooltip.
-  const reasons=result&&!busy&&!analysisError&&view!=='space'?beyondReasons(result):[];
+  const reasons=result&&!busy&&!analysisError&&showsResult()?beyondReasons(result):[];
   keepPlace(accuracyMark.root,reasons.length>0);accuracyMark.title=reasons.join('\n');
   const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));
   // The countdown says its next value when it changes, at least once a second; the course's clock at its next second.
@@ -985,6 +989,8 @@ let transitionRows:TransitionRow[]=[];
 // ---------------------------------------------------------------- solver
 /** The page whose results are shown. */
 function resultPage():View{return view;}
+/** Whether the page shown is one of the scene's own solve (the levels' or the dynamics'): the others ask for none. */
+function showsResult():boolean{return view==='levels'||view==='dynamics';}
 /** The page shows a trajectory: every page but the levels' long-time mode (p̄ alone). */
 function showsTrajectory():boolean{return !(resultPage()==='levels'&&populationMode==='mean');}
 /** What a mean depends on: the physics and the initial state (not the duration, the samples or T). */
@@ -1231,7 +1237,7 @@ function renderResultDetails():void{
 }
 /** A mark on the status line opens 详情 on a result page. */
 function openDetails():void{
-  if(view==='space'){view='dynamics';update();}
+  if(!showsResult()){view='dynamics';update();}
   resultDetails.open=true;renderResultDetails();requestAnimationFrame(()=>resultDetails.scrollIntoView({block:'nearest'}));
 }
 // The levels page's population row: what the cards are coloured by, the scale and the F totals.
@@ -1297,7 +1303,6 @@ function renderDynamicsControls(a:Analysis):void{
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor]').forEach(input=>setChecked(input,d.monitoredStateIds.includes(input.dataset.monitor!)));
     const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d,motionOn()).length} 条`;
     monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
-    scanSection.refresh();
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
@@ -1329,7 +1334,6 @@ function renderDynamicsControls(a:Analysis):void{
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
-  parent.append(scanSection.root);scanSection.refresh();
   fitDynamicsForms(parent);
 }
 /** The settings forms' label columns and unit pickers, measured at the window's scale now: a window
@@ -1357,24 +1361,39 @@ photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('ari
 $('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue,photonModeControl.root);
 /** The data plots: the plot engine's panels (plot-panels.ts), standing in the chart's place while a result with a time evolution is shown. */
 const plots=new Plots();
+/** The 扫描 page: the run its points are solved for, the plan with its commands, and the scan's panel -- one of its
+ * Datasets against its first axis; the rest is the panel's own Setting. */
+function renderScan():void{
+  const d=dynamics(),time=durationReading(d),scan=scanSection.state,host=$('scan-chart');
+  setText('scan-run',`${time.value} ${time.unit} · 运动 ${motionOn()?'开':'关'}`);$('scan-run').title='扫描每个点的演化；在「布居演化」页设定';
+  scanSection.refresh();
+  $('scan-toolbar').hidden=!scan?.motion;
+  if(!scan){plotPlace('',host);return;}
+  scanDataControl.setCurrent(scanData);
+  if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
+  const data:ScanData=scan.motion?scanData:'populations';
+  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);
+}
 /** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
 function curveLabels(a?:Analysis):Record<string,string>{
   return {...Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]),...PLOT_LABELS};
 }
-/** 扫描 (scan-section.ts): the scan plan under the dynamics settings, and the scan it runs. A plan change redraws the
- * fields' scan badges; a scan that starts is shown (the 扫描 view). */
+/** 扫描 (scan-section.ts): the scan plan and the scan it runs, on the 扫描 page. A plan change redraws the fields' scan
+ * badges where they stand (the page shown stays, as a field's Scan switch leaves the lab's page); the 扫描 page follows
+ * its scan while it is the one shown. */
 const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLabels(),
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
-  scanChanged:started=>{if(started)motionView='scan';update();}});
+  scanChanged:()=>{if(view==='scan')renderScan();}});
+$('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
 type ScanData=keyof typeof SCAN_SIGNALS;
 const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
 let scanData:ScanData='temperature';
-const scanDataControl=new Segmented(value=>{scanData=value as ScanData;update();});
+const scanDataControl=new Segmented(value=>{scanData=value as ScanData;renderScan();});
 scanDataControl.setChoices([['temperature','总温度'],['axes','各轴温度'],['occupation','n̄'],['photons','光子数'],['populations','布居']]);
-scanDataControl.root.id='scan-data';scanDataControl.root.setAttribute('aria-label','扫描结果');scanDataControl.root.hidden=true;
-$('motion-toolbar').append(scanDataControl.root);
+scanDataControl.root.id='scan-data';scanDataControl.root.setAttribute('aria-label','扫描结果');
+$('scan-toolbar').append(scanDataControl.root);
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
 function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{
@@ -1392,9 +1411,9 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
  * plot is four rows high; plots stacked in one view are two each. Four columns is the widest preset the result area
  * holds. */
 const SINGLE_PLOT='4x4',STACKED_PLOT='2x4';
-/** The data plots' place: the plots (the board of plot panels) when `markup` is undefined, else words standing there. */
-function plotPlace(markup?:string):void{
-  const host=$('population-chart');
+/** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
+ * panels, on the page shown) when `markup` is undefined, else words standing there. */
+function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
   if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);}
   else{if(plots.root.parentElement===host)plots.root.remove();if(host.innerHTML!==markup)host.innerHTML=markup;}
 }
@@ -1403,24 +1422,14 @@ function renderDynamics(a:Analysis):void{
   // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
-  // A scan, once one was started, is a view of its own beside the single solve's; else the scene's refusal, or the plots the view asks for.
-  const scan=scanSection.state;if(motionView==='scan'&&!scan)motionView='populations';
-  const shown=motionView==='scan'?'scan':motionOn()?motionView:'populations',refusal=solveRefusal(scene),evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
+  const shown=motionOn()?motionView:'populations',refusal=solveRefusal(scene),evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':'计算中…'}</div>`;
-  motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[]),...(scan?[['scan','扫描']] as const:[])]);
-  motionViewControl.root.hidden=!motionOn()&&!scan;motionViewControl.setCurrent(shown);
+  motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[])]);
+  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);
   const distribution:DistributionKind|undefined=shown==='momentum'||shown==='position'?shown:undefined;
   const times=raw?.timesUs??[],photons=!refusal&&motion?photonData(times,motion,photonMode):undefined;
   distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,times,shown==='temperature'&&!!photons);
   const caption=(markup:string)=>{if($('population-caption').innerHTML!==markup)$('population-caption').innerHTML=markup;};
-  // The scan's panel: one of its Datasets against its first axis; the rest is the panel's own Setting.
-  scanDataControl.root.hidden=shown!=='scan'||!scan?.motion;
-  if(shown==='scan'&&scan){
-    $('motion-toolbar').hidden=!scan.motion;scanDataControl.setCurrent(scanData);caption('');
-    if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>');return;}
-    const data:ScanData=scan.motion?scanData:'populations';
-    plotPlace();plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);return;
-  }
   // Why is the status line's to say (ui-design.md §7): here only that there is no result.
   if(refusal){plotPlace('<div class="empty-state error">未计算</div>');caption('');return;}
   // Without a time evolution: the long-time populations where the result has them (the populations' view), else what is awaited.
@@ -1506,6 +1515,7 @@ function showAnalysisError():void{
   if(view==='levels'){$('levels-chart').innerHTML=markup;$('selection-readout').hidden=true;$('population-toolbar').hidden=true;$('levels-details').replaceChildren();}
   else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
   else if(view==='space'){spaceMount.remove();$('space-chart').innerHTML=markup;}
+  else plotPlace(markup,$('scan-chart'));
 }
 
 function renderResults(allowSolve=true):void{
@@ -1542,6 +1552,7 @@ function renderResults(allowSolve=true):void{
     const slot=$('levels-details').querySelector('.transition-slot');if(slot&&transitionTable$.root.parentElement!==slot)slot.replaceChildren(transitionTable$.root);
     transitionRows=table.rows;transitionTable$.titles({frequency:table.heading});transitionTable$.setRows(transitionRows,null);
   }else if(view==='dynamics'){summary(fieldPart);renderDynamics(a);}
+  else if(view==='scan'){summary(fieldPart);renderScan();}
   else{
     summary(fieldPart);
     spaceViews.setWithheld('k',!laser||!pol);
@@ -1552,7 +1563,7 @@ function renderResults(allowSolve=true):void{
   renderResultDetails();
   paintStateBadges();renderCount++;renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());refreshStatus();root.dataset.renderCount=String(renderCount);root.dataset.energyRenderedAt=String(performance.now());
   if(focusHost&&focusAttribute&&focusValue)focusHost.querySelector<HTMLElement>(`[${focusAttribute}="${CSS.escape(focusValue)}"]`)?.focus({preventScroll:true});
-  if(allowSolve&&view!=='space')requestSolve();
+  if(allowSolve&&showsResult())requestSolve();
 }
 
 // ---------------------------------------------------------------- the scene as a document
