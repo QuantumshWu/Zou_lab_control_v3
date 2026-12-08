@@ -1,0 +1,93 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
+import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
+import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
+import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
+import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
+import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
+
+const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
+const sweep=()=>({unit:'MHz',values:[],range:{start:-26.2,stop:-21.7,count:10}});
+const axis=(port,unit,extra={})=>({port,unit,mode:'range',values:[],value_text:'',range:{start:0,stop:1,count:2},...extra});
+
+test('a knob is named by its object\'s symbol and its own, and written through the inspector\'s setter',()=>{
+ const scene=exampleScene('pgc1d'),knobs=scanParameters(scene),knob=knobs.find(k=>k.port===DETUNING);
+ assert.deepEqual([knob.name,knob.unit,knob.owner,knob.leaf],['λ₂ Δ','MHz','λ₂','Δ']);
+ assert.deepEqual(knobs.filter(k=>['field:bias:magnitude','dynamics:duration','motion:temperature'].includes(k.port)).map(k=>k.name),['B₁','t','T₀']);
+ assert.ok(knobs.some(k=>k.owner==='⊙'&&k.leaf==='λ'&&k.unit==='nm'));
+ assert.ok(Math.abs(knob.read()-frequencyValue(scene.lasers.find(l=>l.id==='pgc')).value)<1e-12);
+ // Another unit keeps the digits (ui-design.md §0.4): 3 kHz is 0.003 MHz from the base.
+ knob.write(3,'kHz');assert.ok(Math.abs(scene.lasers.find(l=>l.id==='pgc').frequency.offsetMHz-0.003)<1e-15);
+ // A value the knob cannot take is refused with the reason, and nothing changes.
+ const power=scanParameters(scene).find(k=>k.port===POWER),before=power.read();
+ assert.throws(()=>power.write(-1,power.unit),/λ₂ P/);assert.throws(()=>power.write(1,'MHz'),/MHz/);assert.equal(power.read(),before);
+ const field=scanParameters(scene).find(k=>k.port==='field:bias:magnitude');assert.throws(()=>field.write(21,'G'),/0 至 20 G/);
+});
+
+test('the badge puts a knob on a new axis or takes it off; a plan loses what the scene no longer offers',()=>{
+ const one=toggledPlan(undefined,DETUNING,sweep);
+ assert.deepEqual(one,{axes:[{port:DETUNING,unit:'MHz',values:[],range:{start:-26.2,stop:-21.7,count:10},mode:'range',value_text:''}]});
+ assert.equal(toggledPlan(one,DETUNING,sweep),undefined);
+ const linked={axes:[{...one.axes[0],link_enabled:true,links:[{port:POWER,unit:'μW',mode:'formula',formula:'x',values:[],value_text:''}]},axis('field:bias:magnitude','G')]};
+ assert.deepEqual(scannedPorts(linked),[DETUNING,POWER,'field:bias:magnitude']);
+ // A link's knob comes off alone; an axis's with its links.
+ assert.deepEqual(scannedPorts(toggledPlan(linked,POWER,sweep)),[DETUNING,'field:bias:magnitude']);
+ assert.deepEqual(scannedPorts(toggledPlan(linked,DETUNING,sweep)),['field:bias:magnitude']);
+ assert.deepEqual(scannedPorts(offeredPlan(linked,[DETUNING,POWER])),[DETUNING,POWER]);
+ assert.equal(offeredPlan(linked,[]),undefined);
+});
+
+test('the plan is saved in the scene file, strictly; it is no input of the scene\'s own solve',()=>{
+ const scene=exampleScene('pgc1d'),key=trajectoryInputsKey(scene,scene.dynamics);
+ scene.scan=toggledPlan(undefined,DETUNING,sweep);
+ assert.equal(trajectoryInputsKey(scene,scene.dynamics),key);
+ const file=JSON.parse(JSON.stringify(scene));assert.deepEqual(validateScene(file).scan,scene.scan);
+ assert.equal(validateScene(JSON.parse(JSON.stringify(exampleScene('pgc1d')))).scan,undefined);
+ const bad=change=>{const f=JSON.parse(JSON.stringify(scene));change(f.scan);return f;};
+ assert.throws(()=>validateScene(bad(s=>{s.axes[0].port='laser:nobody:power';})),/scan\.axes\[0\]\.port/);
+ assert.throws(()=>validateScene(bad(s=>{s.axes[0].unit='mW';})),/scan\.axes\[0\]\.unit/);
+ assert.throws(()=>validateScene(bad(s=>{s.axes.push(s.axes[0]);})),/重复/);
+ assert.throws(()=>validateScene(bad(s=>{s.axes=[];})),/scan\.axes/);
+ assert.throws(()=>validateScene(bad(s=>{s.axes[0].extra=1;})),/未知字段 extra/);
+});
+
+test('a point is the scene with the plan\'s values written, solved for its end alone',()=>{
+ const scene=exampleScene('pgc1d');scene.scan=toggledPlan(undefined,DETUNING,sweep);
+ const at=sceneAtPoint(scene,[{port:DETUNING,unit:'MHz'},{port:'field:bias:magnitude',unit:'G'}],[-25.5,2]);
+ assert.equal(at.scan,undefined);assert.equal(at.lasers.find(l=>l.id==='pgc').frequency.offsetMHz,-25.5);assert.equal(at.fields[0].magnitudeG,2);
+ // The scene itself is untouched.
+ assert.notEqual(scene.lasers.find(l=>l.id==='pgc').frequency.offsetMHz,-25.5);assert.equal(scene.fields[0].magnitudeG,3);
+ assert.deepEqual([endOnly(at.dynamics).samples,endOnly(at.dynamics).durationUs],[2,scene.dynamics.durationUs]);
+ assert.throws(()=>sceneAtPoint(scene,[{port:POWER,unit:'μW'}],[-1]),/λ₂ P/);
+ assert.throws(()=>sceneAtPoint(scene,[{port:'laser:tweezer:power',unit:'mW'}],[0]),/光镊/);
+ assert.throws(()=>sceneAtPoint(scene,[{port:'laser:gone:power',unit:'mW'}],[1]),/不是场景的可扫描参数/);
+});
+
+test('a scan solves its points in order; a refused or failed point is one without a result, and the scan goes on',async()=>{
+ const scene=exampleScene('pgc1d'),preview={rows:[],axis_facts:[],axes:[{port:POWER,values:[50,-1,150,200],unit:'μW'}],shape:[4],point_count:4,problem:'',points:[[50],[-1],[150],[200]]};
+ const solved=[],ended=[];let stop=false;
+ await runScan(scene,preview,async(at,settings)=>{solved.push([at.lasers.find(l=>l.id==='pgc').powerMW,settings.samples]);if(solved.length===2)throw new Error('no convergence');return {tag:solved.length};},
+  point=>{ended.push([point.row,point.result?.tag,point.problem]);if(point.row===2)stop=true;},()=>stop);
+ assert.deepEqual(solved,[[.05,2],[.15,2]]);
+ assert.equal(ended.length,3);assert.deepEqual(ended[0],[0,1,undefined]);assert.equal(ended[1][0],1);assert.match(ended[1][2],/λ₂ P/);assert.deepEqual(ended[2],[2,undefined,'no convergence']);
+});
+
+test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{
+ const scene=exampleScene('pgc1d'),curves=scanCurves(scene.dynamics),knobs=scanParameters(scene);
+ const axes=scanPlotAxes({axes:[{port:DETUNING,values:[-26,-25],unit:'MHz'},{port:POWER,values:[1,2],unit:'μW',coordinate_of:DETUNING}]},knobs);
+ assert.deepEqual(axes.map(a=>[a.label,a.identity,a.coordinate_of]),[['λ₂ Δ',DETUNING,undefined],['λ₂ P',POWER,DETUNING]]);
+ const signals=scanSignals(axes,true,curves,{'F:ground:2':'F=2',loss:'Lost'});
+ assert.deepEqual(signals.map(s=>s.signal),Object.values(SCAN_SIGNALS));
+ assert.ok(signals.every(s=>s.storage==='finite'&&s.scan.axes===signals[0].scan.axes||s.scan.axes.length===2));
+ assert.deepEqual(scanSignals(axes,false,curves,{}).map(s=>s.signal),[SCAN_SIGNALS.populations]);
+ const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
+ const result={timesUs:[0,1000],populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
+  lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
+ const events=scanEvents(7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
+ assert.ok(events.every(e=>e.ordinal===7&&e.origin[0]===0&&e.origin[1]===7));
+ assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
+ assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
+ const shown=by[SCAN_SIGNALS.populations].values;
+ assert.equal(shown[curves.indexOf('F:ground:2')],1);assert.equal(shown[curves.indexOf('loss')],.01);assert.equal(shown.length,signals.at(-1).cell[0].labels.length);
+ for(const event of scanEvents(3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
+});

@@ -5,14 +5,17 @@
 // and its pictures are the experiment windows'. Nothing here draws.
 import {Transport} from '../../desktop/ui/src/transport.js';
 import {PanelBoard} from '../../desktop/ui/src/views/board.js';
-import type {PlotDataset} from './plot-data.js';
+import type {PlotDataset,PlotEvent,PlotSignal} from './plot-data.js';
 
 /** A panel on the board: its name (the card's), the signal it shows, its engine size preset and the unit its
- * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it). */
-export interface PlotPanel {id:string;signal:string;size:string;xUnit?:string}
+ * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it).
+ * `x`: the Point axis drawn along x, for a signal that is not among the result's Datasets (a scan's). */
+export interface PlotPanel {id:string;signal:string;size:string;xUnit?:string;x?:string}
 
 /** The run every result's Datasets are committed under: a new result replaces the last. */
 const OWNER='atom';
+/** The run a scan's points are committed under, one event a signal a point: a new scan replaces the last. */
+const SCAN_OWNER='atom-scan';
 
 export class Plots {
   private readonly transport=new Transport(1);
@@ -49,21 +52,30 @@ export class Plots {
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
 
+  /** The program's answer to a query of the page's own (desktop-native/src/scan.rs `scan_plan`). */
+  ask(command:{action:string}&Record<string,unknown>):Promise<unknown>{return this.transport.request(command);}
+  /** A scan's run: begun with its signals' declarations, a finished point's events committed, sealed when it ends. */
+  scan(part:{begin?:readonly PlotSignal[];commit?:readonly PlotEvent[];seal?:true}):void{
+    this.transport.send({action:'run',owner:SCAN_OWNER,...(part.begin?{begin:{record:{},signals:part.begin}}:{}),...(part.commit?{commit:part.commit}:{}),...(part.seal?{seal:{}}:{})});
+  }
+
   /** A result's Datasets and the panels now on the board. Datasets that differ from the last committed are
-   * committed: one run, begun with every signal's declaration, one event each, sealed. Panels no longer shown
-   * leave, new ones are placed, a panel shown another signal or time unit is told; one the operator closed stays
-   * closed. */
-  show(datasets:readonly PlotDataset[],panels:readonly PlotPanel[]):void{
+   * committed: one run, begun with every signal's declaration, one event each, sealed; none (`undefined`: the
+   * panels show a scan's signals) leaves the last result's as they are. Panels no longer shown leave, new ones are
+   * placed, a panel shown another signal or time unit is told; one the operator closed stays closed. */
+  show(datasets:readonly PlotDataset[]|undefined,panels:readonly PlotPanel[]):void{
     for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){if(!old.closed)this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
-    const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
-    const text=JSON.stringify(run);
-    if(text!==this.committed){this.committed=text;this.transport.send({action:'run',...run});}
+    if(datasets){
+      const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
+      const text=JSON.stringify(run);
+      if(text!==this.committed){this.committed=text;this.transport.send({action:'run',...run});}
+    }
     for(const panel of panels){
       const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
       let request=old?.request??0;
       // What each axis is in the picture is said, not left to the engine's choice: the Point axis is x and
       // the curves are groups, whatever the Point axis's role and however many curves there are.
-      const point=datasets.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
+      const point=panel.x??datasets?.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
       const semantic={kind:'curve',...(point===undefined?{}:{[`fate:point:${point}`]:'x'}),'fate:cell_data:curve':'group'};
       if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
       else if(!old.closed){

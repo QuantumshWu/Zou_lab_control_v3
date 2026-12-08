@@ -123,7 +123,17 @@ export interface Scene {
   /** Display preferences, when any were chosen: never physics, never part of a request or a cache key. */
   display?: {readouts?: Record<string,{unit?:string;base?:string}>};
   dynamics: DynamicsSettings;
+  /** The scan plan (scan.ts), while it has an axis: which of the scene's numbers a scan steps, and through what.
+   * Never part of a solve of the scene itself. */
+  scan?: ScanDocument;
 }
+/** A scan plan as the lab's scan plan editor writes it (apps/desktop/ui scan_plan.ts) and the lab's scan authoring
+ * reads it: its axes, outermost first, each a port (scan-parameters.ts), the unit its values are written in, a
+ * Range bank and a Values bank with the mode that says which plays, and the ports linked to it by a formula. */
+export interface ScanDocument {axes:ScanAxisDocument[]}
+export interface ScanAxisDocument {port:string;unit:string;mode:'range'|'values';values:number[];value_text:string;range?:{start:number;stop:number;count:number};
+  coordinate_of?:string|null;link_enabled?:boolean;links?:ScanLinkDocument[]}
+export interface ScanLinkDocument {port:string;unit:string;mode:'formula';formula:string;values:number[];value_text:string}
 export interface ReferenceLevel {
   id: string; name: string;
   /** Annotation energy = anchor physical state's energy + offsetMHz. Not a dynamical state. */

@@ -1,0 +1,117 @@
+// 扫描 on the dynamics page (ui-design.md §6.25): the lab's scan plan editor (apps/desktop/ui scan_plan.ts) over the
+// scene's knobs, Start and Stop, and how far the scan is. The plan is the scene's (`scene.scan`); what it plays is
+// read by the program (plot-panels.ts `ask`); a scan's points are solved one at a time on a solver client of its
+// own and committed to the scan's Datasets as they finish (scan.ts).
+import {command} from '../../desktop/ui/src/fluent/button.js';
+import {element} from '../../desktop/ui/src/fluent/dom.js';
+import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
+import type {LogicRow} from '../../desktop/ui/src/workbench.js';
+import type {ScanDocument,Scene} from './types.js';
+import type {ScanPlotAxis} from './plot-data.js';
+import type {Plots} from './plot-panels.js';
+import {DynamicsClient} from './solver-client.js';
+import {scanParameters,type ScanParameter} from './scan-parameters.js';
+import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
+
+/** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
+ * what it does when the plan changed (the fields' badges follow) and when a scan's state did (the view follows). */
+export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged(started:boolean):void}
+/** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
+ * (those without a result with why), and whether it still runs. */
+export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];running:boolean}
+
+const EMPTY='{"axes":[]}';
+const NO_PLAN:ScanPreview={rows:[],axis_facts:[],axes:[],shape:[],point_count:0,problem:''};
+
+export class ScanSection {
+  readonly root=element('section','scan-section');
+  private readonly editor=new ScanPlanEditor(values=>this.write(String(values.plan)),false,false);
+  private readonly start=command('开始扫描',()=>this.run(),{role:'primary'});
+  private readonly stop=command('停止',()=>this.halt());
+  private readonly progress=element('span','scan-progress');
+  /** The plan text last read by the program, with its reading; the text being read now. */
+  private read:{text:string;preview:ScanPreview}={text:EMPTY,preview:NO_PLAN};
+  private asked='';
+  private revision=0;
+  private epoch=0;
+  private stopped:(()=>void)|undefined;
+  /** The scan's own solver client: the page's solves and a scan's points do not supersede each other. */
+  private readonly solver=new DynamicsClient({debounceMs:0});
+  state:ScanState|undefined;
+
+  constructor(private readonly host:ScanHost){
+    const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress);
+    this.root.append(this.editor.root,commands);
+  }
+  private text():string{const plan=this.host.scene().scan;return plan?JSON.stringify(plan):EMPTY;}
+  /** Whether a scan steps `port`. */
+  scanned(port:string):boolean{return scannedPorts(this.host.scene().scan).includes(port);}
+  /** The badge of a field: its knob goes on a new axis, starting as the lab's editor starts one, or comes off. */
+  toggle(port:string):void{
+    const scene=this.host.scene(),knobs=scanParameters(scene),knob=knobs.find(item=>item.port===port);if(!knob||this.state?.running)return;
+    this.assign(toggledPlan(scene.scan,port,()=>firstSweep(this.port(knob))));
+  }
+  private write(text:string):number{this.assign((JSON.parse(text) as ScanDocument).axes.length?JSON.parse(text) as ScanDocument:undefined);return this.revision;}
+  private assign(plan:ScanDocument|undefined):void{
+    const scene=this.host.scene();if(plan)scene.scan=plan;else delete scene.scan;
+    this.revision++;this.host.planChanged();this.refresh();
+  }
+  /** A new scene: the last scan is over and its editor's memory gone. */
+  reset():void{this.halt();this.state=undefined;this.epoch++;this.revision=0;this.read={text:EMPTY,preview:NO_PLAN};this.asked='';this.refresh();}
+
+  private port(knob:ScanParameter):Port{
+    let current:number|null=null;try{const value=knob.read();if(Number.isFinite(value))current=value;}catch{/* a knob whose scene does not resolve stands nowhere */}
+    return {port:knob.port,label:knob.leaf,unit:knob.unit,lo:knob.lo,hi:knob.hi,group:knob.owner||'Run',leaf:knob.leaf,current,grid:null,display_unit:knob.unit,
+      units:knob.units.map(([symbol,decade])=>[symbol,decade]),limits:{},currents:{},families:Object.fromEntries(knob.units.map(([symbol])=>[symbol,knob.family||symbol]))};
+  }
+  /** The section as the scene now is: a plan stepping a knob the scene no longer has loses it; a plan not yet
+   * read is read; the editor shows the plan with the last reading that is of it. */
+  refresh():void{
+    const scene=this.host.scene(),knobs=scanParameters(scene),plots=this.host.plots;
+    const kept=offeredPlan(scene.scan,knobs.map(knob=>knob.port));
+    if(JSON.stringify(kept)!==JSON.stringify(scene.scan)){this.assign(kept);return;}
+    const text=this.text();
+    if(text===EMPTY)this.read={text,preview:NO_PLAN};
+    else if(text!==this.read.text&&text!==this.asked&&plots.connected){
+      this.asked=text;
+      plots.ask({action:'scan_plan',document:JSON.parse(text)}).then(answer=>({text,preview:answer as ScanPreview}),error=>({text,preview:{...NO_PLAN,problem:error instanceof Error?error.message:String(error)}}))
+        .then(read=>{if(this.asked!==read.text)return;this.asked='';this.read=read;this.refresh();this.host.scanChanged(false);});
+    }
+    const current=this.read.text===text,preview=this.read.preview,running=!!this.state?.running;
+    const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.map(knob=>this.port(knob)),
+      withheld:{},unoffered:{},summary:current&&preview.point_count?`${preview.shape.length>1?`${preview.shape.join(' × ')} = `:''}${preview.point_count} points`:'',
+      rows:preview.rows as Facts['rows'],axis_facts:preview.axis_facts as Facts['axis_facts'],plan_source:this.read.text,problem:current?preview.problem:'',api:null};
+    const row={node_id:`atom-scan-${this.epoch}`,name:'Scan',type_id:'atom-scan',node_kind:'task',draft_revision:this.revision,values:{plan:text},controls:[],source_signal:null,source_label:null,
+      source_choices:[],device_keys:{},artifact_inputs:{}} as unknown as LogicRow;
+    this.editor.update(row,facts,running?'A scan is running':'');
+    const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
+    this.start.hidden=running||text===EMPTY;this.start.disabled=!ready;this.stop.hidden=!running;
+    const state=this.state,words=state?`${state.done}/${state.total}${state.problems.length?` · 无效 ${state.problems.length}`:''}`:'';
+    if(this.progress.textContent!==words)this.progress.textContent=words;
+    const why=state?.problems.join('\n')??'';if(this.progress.title!==why)this.progress.title=why;
+    this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
+  }
+
+  /** Start: the scene and the plan as they are now, every point in the plan's order. */
+  private run():void{
+    const text=this.text(),preview=this.read.preview;
+    if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
+    const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
+    const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
+    let stopped=false;
+    this.state=state;this.stopped=()=>{stopped=true;};
+    plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
+    const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
+    void runScan(scene,preview,(at,settings)=>this.solver.solve(at,settings,{includeMean:false}),point=>{
+      plots.scan({commit:scanEvents(point.row,motion,curves,point.result)});
+      state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
+      this.refresh();this.host.scanChanged(false);
+    },()=>stopped).finally(()=>{
+      plots.scan({seal:true});state.running=false;if(this.state===state)this.stopped=undefined;
+      this.refresh();this.host.scanChanged(false);
+    });
+    this.refresh();this.host.scanChanged(true);
+  }
+  /** Stop: the point in hand is dropped; the points that ended stay. */
+  private halt():void{this.stopped?.();this.solver.cancel();}
+}

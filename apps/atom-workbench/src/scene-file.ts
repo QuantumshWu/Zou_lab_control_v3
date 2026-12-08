@@ -3,7 +3,7 @@
 // tweezer one of its lasers, named by `tweezerId` -- is read as the scene it was (fromVersion3); a file
 // of any other version is refused with the reason.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
-  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Scene,Tweezer} from './types.js';
+  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
 import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION,defaultTweezer,lights} from './types.js';
 import {STARTUP_EXAMPLE,exampleScene} from './examples.js';
 import {DERIVED_CURVE_IDS} from './population-selection.js';
@@ -14,6 +14,7 @@ import {INTENSITY_MODES,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,checkNumericalAp
 import {TEMPERATURE_UNITS} from './temperature.js';
 import {AXIS_NAMES,referenceAxis} from './direction.js';
 import {initialPopulations} from './full-master-model.js';
+import {scanParameters} from './scan-parameters.js';
 
 type Obj=Record<string,unknown>;
 const FREQUENCY_UNITS:readonly string[]=[...DETUNING_UNITS,'nm','μm'];
@@ -163,6 +164,36 @@ function fromVersion3(input:Obj):Obj{
   const reflection=lasers.find(l=>l&&typeof l==='object'&&(l.reflection as Obj|undefined)?.of===beam.id);
   return {...rest,version:SCENE_VERSION,lasers:lasers.filter(l=>l!==beam&&l!==reflection),tweezer:{beam}};
 }
+/** The most axes a scan plan has, the most ports linked to one, and the most values one bank lists. */
+const MAXIMUM_SCAN_AXES=8,MAXIMUM_SCAN_VALUES=65536;
+/** The scan plan (types.ts ScanDocument): its form, and that every port it steps is one of the scene's knobs, each
+ * in a unit of that knob. What its numbers play is the lab's scan authoring's to read (scan.ts). */
+function scanPlan(value:unknown,scene:Scene):ScanDocument{
+  const knobs=scanParameters(scene),seen=new Set<string>();
+  const port=(r:Reader):{port:string;unit:string}=>{
+    const name=r.text('port',128),unit=r.o.unit,knob=knobs.find(knob=>knob.port===name);
+    if(!knob)fail(r.at('port'),'应为场景的可扫描参数');
+    if(seen.has(name))fail(r.at('port'),'重复');seen.add(name);
+    if(typeof unit!=='string'||!knob.units.some(([symbol])=>symbol===unit))fail(r.at('unit'),`应为 ${knob.units.map(([symbol])=>JSON.stringify(symbol)).join('、')} 之一`);
+    return {port:name,unit:unit as string};
+  };
+  const words=(r:Reader,key:string):string=>{const v=r.o[key];if(typeof v!=='string'||v.length>MAXIMUM_SCAN_VALUES)fail(r.at(key),'应为文本');return v as string;};
+  const numbers=(r:Reader,key:string,most:number):number[]=>r.list(key,most).map((v,i)=>{if(typeof v!=='number'||!Number.isFinite(v))fail(`${r.at(key)}[${i}]`,'应为有限数值');return v as number;});
+  const axes=Reader.of(value,'scan',['axes']).list('axes',MAXIMUM_SCAN_AXES).map((entry,i):ScanAxisDocument=>{
+    const a=Reader.of(entry,`scan.axes[${i}]`,['port','unit','mode','values','value_text'],['range','coordinate_of','link_enabled','links']);
+    const axis:ScanAxisDocument={...port(a),mode:a.choice('mode',['range','values'] as const),values:numbers(a,'values',MAXIMUM_SCAN_VALUES),value_text:words(a,'value_text')};
+    if(a.has('range')){const r=Reader.of(a.o.range,a.at('range'),['start','stop','count']);axis.range={start:r.number('start'),stop:r.number('stop'),count:r.integer('count',1,MAXIMUM_SCAN_VALUES)};}
+    if(a.has('coordinate_of')&&a.o.coordinate_of!==null)fail(a.at('coordinate_of'),'应为 null');
+    if(a.has('link_enabled'))axis.link_enabled=a.boolean('link_enabled');
+    if(a.has('links'))axis.links=a.list('links',MAXIMUM_SCAN_AXES).map((link,k):ScanLinkDocument=>{
+      const l=Reader.of(link,`${a.at('links')}[${k}]`,['port','unit','mode','formula','values','value_text']);
+      return {...port(l),mode:l.choice('mode',['formula'] as const),formula:words(l,'formula'),values:numbers(l,'values',0),value_text:words(l,'value_text')};
+    });
+    return axis;
+  });
+  if(!axes.length)fail('scan.axes','至少一个扫描轴（没有扫描的场景不写 scan）');
+  return {axes};
+}
 const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
 
 /** A scene file, validated strictly against the current schema; throws why it is not one. */
@@ -174,7 +205,7 @@ function readScene(input:unknown):Scene {
   const version=input&&typeof input==='object'&&!Array.isArray(input)?(input as Obj).version:SCENE_VERSION,migrated=version===3;
   if(migrated)input=fromVersion3(input as Obj);
   else if(version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify(version)}，应为 ${SCENE_VERSION}`);
-  const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display']);
+  const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display','scan']);
   const ids=new Set<string>(),id=(r:Reader):string=>{const v=r.text('id');if(!/^[A-Za-z0-9_-]+$/.test(v)||['__proto__','constructor','prototype'].includes(v)||ids.has(v))fail(r.at('id'),'非法或重复');ids.add(v);return v;};
   const fields:MagneticField[]=s.list('fields',8).map((v,i)=>{const f=Reader.of(v,`fields[${i}]`,['id','name','enabled','magnitudeG','direction']);
     return {id:id(f),name:f.text('name'),enabled:f.boolean('enabled'),magnitudeG:f.number('magnitudeG',0,20),direction:direction(f.o.direction,f.at('direction'))};});
@@ -249,6 +280,7 @@ function readScene(input:unknown):Scene {
   // A thermal initial state has its temperature's unit, and only it has one.
   if((dynamics.initialState?.kind==='thermal')!==d.has('temperatureUnit'))fail('dynamics.temperatureUnit',dynamics.initialState?.kind==='thermal'?'热分布初态缺少温度单位':'只用于热分布初态');
   if(d.has('temperatureUnit'))dynamics.temperatureUnit=d.choice('temperatureUnit',TEMPERATURE_UNITS);
+  if(s.has('scan'))scene.scan=scanPlan(s.o.scan,scene);
   return scene;
 }
 

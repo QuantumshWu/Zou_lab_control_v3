@@ -43,6 +43,8 @@ import {distributionData,distributionSignal,distributions,occupationData,photonD
 import {Plots,type PlotPanel} from './plot-panels.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
+import {ScanSection} from './scan-section.js';
+import {SCAN_SIGNALS} from './scan.js';
 import {incidentTransitions,laserEmits,laserReferenceStateId,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
 import {escapeHtml as esc,levelsChart,number} from './charts.js';
 import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
@@ -74,7 +76,7 @@ let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})
 let populationMode:'mean'|'time'='mean',populationTimeIndex=-1;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
-type MotionView='populations'|'temperature'|'momentum'|'position';
+type MotionView='populations'|'temperature'|'momentum'|'position'|'scan';
 let motionView:MotionView='populations',motionCompare:number|undefined,photonMode:PhotonMode='interval';
 let spaceRenderer:ReturnType<typeof renderSpace3D>|undefined;const spaceMount=document.createElement('div');spaceMount.className='retained-space-view';
 let stateLabels:StateLabels={},dirty=false,renderCount=0;
@@ -187,7 +189,7 @@ $('levels-commands').replaceWith(manifoldFocus.root);
 // With motion the chart shows the populations (with 丢失), the temperature and n̄, or the momentum or
 // position distribution.
 const motionViewControl=new Segmented(value=>{motionView=value as MotionView;update();});
-motionViewControl.setChoices([['populations','布居'],['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']]);motionViewControl.root.id='motion-view';motionViewControl.root.setAttribute('aria-label','运动结果');
+motionViewControl.root.id='motion-view';motionViewControl.root.setAttribute('aria-label','运动结果');
 $('dynamics-commands').replaceWith(motionViewControl.root);
 // 方向与偏振: where the camera looks, the field animation, the reference plane and the zoom.
 let spaceView:SpaceViewName='free';
@@ -487,11 +489,13 @@ type BindOptions={unit?:(unit:string)=>void;after?:()=>void;
   /** The row shows a kept draft its constraints refuse: marked invalid until the next edit. */
   invalid?:()=>boolean;
   /** A computed value where an input stands in another mode: the row unavailable, its unit picker live. */
-  computed?:true};
+  computed?:true;
+  /** The knob a scan steps this number by (scan-parameters.ts): its box carries the scan slot's badge. */
+  port?:string};
 /** A v3 Field on the scene: `apply` writes the operator's value (or throws its
  * problem, shown under the row); the row is then re-projected from the scene. */
 function bindField(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,spec:()=>FieldSpec,apply:(value:Value)=>void,options:BindOptions={}):Field{
-  const key=`${prefix}:${options.scope??''}:${spec().name}`,current=():FieldSpec=>({...spec(),problem:fieldProblems.get(key)});
+  const key=`${prefix}:${options.scope??''}:${spec().name}`,port=options.port,current=():FieldSpec=>({...spec(),problem:fieldProblems.get(key),...(port?{scan:scanSection.scanned(port)}:{})});
   const after=options.after??(()=>{renderObjects();update();});
   const show=(response?:number,failed=false):void=>{
     field.update(current(),response,failed);
@@ -511,6 +515,7 @@ function bindField(registry:Map<string,BoundField>,parent:HTMLElement,prefix:str
       queueMicrotask(()=>show(id,failed));after();return id;
     }:undefined,
     cancel:()=>{options.cancel?.();fieldProblems.delete(key);show();},
+    ...(port?{scan:()=>scanSection.toggle(port)}:{}),
   },false);
   parent.append(field.root);registry.set(key,{field,refresh:()=>show()});show();return field;
 }
@@ -524,11 +529,11 @@ const unitChoices=(units:readonly string[],group:string):NonNullable<FieldSpec['
  * scene stays as it was, until the next edit; Escape drops it. */
 type Quantity={read():Reading;write(value:number,unit:string):void;units():NonNullable<FieldSpec['units']>};
 const unitDrafts=new Map<string,Reading>();
-function bindQuantity(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:()=>Omit<FieldSpec,'kind'|'value'|'unit'|'units'>,quantity:Quantity,after?:()=>void):Field{
+function bindQuantity(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:()=>Omit<FieldSpec,'kind'|'value'|'unit'|'units'>,quantity:Quantity,after?:()=>void,port?:string):Field{
   const key=`${prefix}:${scope}:${spec().name}`,shown=():Reading=>unitDrafts.get(key)??quantity.read();
   const field=bindField(registry,parent,prefix,()=>({...spec(),kind:'number',...shown(),units:quantity.units()}),
     v=>{quantity.write(Number(v),shown().unit);unitDrafts.delete(key);},
-    {scope,after,cancel:()=>unitDrafts.delete(key),invalid:()=>unitDrafts.has(key),unit:unit=>{
+    {scope,after,port,cancel:()=>unitDrafts.delete(key),invalid:()=>unitDrafts.has(key),unit:unit=>{
       // The digits in the box -- the operator's, a refused entry's included -- without float dust.
       const digits=typedDigits(Number(field.value));
       try{quantity.write(digits,unit);unitDrafts.delete(key);}catch(error){unitDrafts.set(key,{value:digits,unit});throw error;}
@@ -589,8 +594,8 @@ function directionSection(g:HTMLElement,object:MagneticField|Laser,kind:'field'|
     bindField(fields,g,'inspector',()=>numberSpec('reference-theta','参考 θ',angles().thetaDeg,'°',{minimum:0,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:Number(v),phiDeg:angles().phiDeg}}));
     bindField(fields,g,'inspector',()=>numberSpec('reference-phi','参考 φ',angles().phiDeg,'°',{minimum:-180,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:angles().thetaDeg,phiDeg:Number(v)}}));
   }
-  bindField(fields,g,'inspector',()=>numberSpec('offset-theta','偏离 θ′',object.direction.thetaDeg,'°',{minimum:0,maximum:180,step:1,description:'相对参考轴的极角'}),v=>set({...object.direction,thetaDeg:Number(v)}));
-  bindField(fields,g,'inspector',()=>numberSpec('offset-phi','偏离 φ′',object.direction.phiDeg,'°',{minimum:-180,maximum:180,step:1,description:'相对参考轴的方位角'}),v=>set({...object.direction,phiDeg:Number(v)}));
+  bindField(fields,g,'inspector',()=>numberSpec('offset-theta','偏离 θ′',object.direction.thetaDeg,'°',{minimum:0,maximum:180,step:1,description:'相对参考轴的极角'}),v=>set({...object.direction,thetaDeg:Number(v)}),{port:`${kind}:${object.id}:offset-theta`});
+  bindField(fields,g,'inspector',()=>numberSpec('offset-phi','偏离 φ′',object.direction.phiDeg,'°',{minimum:-180,maximum:180,step:1,description:'相对参考轴的方位角'}),v=>set({...object.direction,phiDeg:Number(v)}),{port:`${kind}:${object.id}:offset-phi`});
   if(kind==='laser'){
     const actions=element('div','preset-actions full-form-row');actions.role='group';actions.setAttribute('aria-label','相对磁场方向');
     for(const [mode,text] of [['parallel','沿 +B'],['anti','沿 −B'],['perpendicular','垂直 B']] as const){
@@ -625,7 +630,7 @@ function renderInspector():void{
   }else if(selection.kind==='field'){
     const field=scene.fields.find(f=>f.id===selection.id);if(!field)return;
     const g=group('大小与方向');
-    bindField(fields,g,'inspector',()=>numberSpec('magnitude','大小',field.magnitudeG,'G',{minimum:0,maximum:20,spin:true}),v=>{field.magnitudeG=Number(v);});
+    bindField(fields,g,'inspector',()=>numberSpec('magnitude','大小',field.magnitudeG,'G',{minimum:0,maximum:20,spin:true}),v=>{field.magnitudeG=Number(v);},{port:`field:${field.id}:magnitude`});
     directionSection(g,field,'field');
   }else{
     const l=scene.lasers.find(l=>l.id===selection.id);if(!l)return;normalizeLaserIntensity(l);
@@ -648,17 +653,17 @@ function strengthRows(strength:HTMLElement,l:Laser,modes:[IntensityMode,string][
   const fields=inspectorFields,scope=`laser:${l.id}`,mode=l.intensityMode;
   bindField(fields,strength,'inspector',()=>({name:'intensity-mode',label:'给定',kind:'choice',choices:modes,value:l.intensityMode}),v=>{setLaserIntensityMode(l,v as IntensityMode);},{scope,after:()=>{renderInspector();renderObjects();update();}});
   if(mode!=='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'power',label:'功率 P',minimum:0,spin:true,inexact:true}),
-    {read:()=>powerReading(l),write:(v,u)=>writeLaserPower(l,v,u as PowerUnit),units:()=>unitChoices(POWER_UNITS,'功率')});
+    {read:()=>powerReading(l),write:(v,u)=>writeLaserPower(l,v,u as PowerUnit),units:()=>unitChoices(POWER_UNITS,'功率')},undefined,`${scope}:power`);
   if(mode==='power')bindQuantity(fields,strength,'inspector',scope,()=>({name:'waist',label:'束腰 w₀',minimum:0,spin:true,inexact:true}),
-    {read:()=>waistReading(l),write:(v,u)=>writeLaserWaist(l,v,u as WaistUnit),units:()=>unitChoices(WAIST_UNITS,'长度')});
+    {read:()=>waistReading(l),write:(v,u)=>writeLaserWaist(l,v,u as WaistUnit),units:()=>unitChoices(WAIST_UNITS,'长度')},undefined,`${scope}:waist`);
   if(mode==='na'){
     bindField(fields,strength,'inspector',()=>numberSpec('numerical-aperture','数值孔径 NA',l.numericalAperture??DEFAULT_NUMERICAL_APERTURE,'',{spin:true}),
-      v=>setLaserNumericalAperture(l,Number(v)),{scope});
+      v=>setLaserNumericalAperture(l,Number(v)),{scope,port:`${scope}:numerical-aperture`});
     bindDerived(fields,strength,'inspector',scope,{name:'output-waist',label:'束腰 w₀',description:'w₀ = λ/(π·NA)',from:'w₀ = λ/(π·NA)'},
       ()=>attempt(()=>waistReading(l),()=>l.waistUnit),unitChoices(WAIST_UNITS,'长度'),u=>{l.waistUnit=u as WaistUnit;});
   }
   if(mode==='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'intensity',label:'强度 I',minimum:0,spin:true,inexact:true}),
-    {read:()=>intensityReading(l),write:(v,u)=>writeLaserIntensity(l,v,u as IntensityUnit),units:()=>unitChoices(INTENSITY_UNITS,'强度')});
+    {read:()=>intensityReading(l),write:(v,u)=>writeLaserIntensity(l,v,u as IntensityUnit),units:()=>unitChoices(INTENSITY_UNITS,'强度')},undefined,`${scope}:intensity`);
   else bindDerived(fields,strength,'inspector',scope,{name:'intensity',label:'强度 I',description:'I = 2P/(πw₀²)',from:'I = 2P/(πw₀²)'},
     ()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
 }
@@ -666,12 +671,12 @@ function strengthRows(strength:HTMLElement,l:Laser,modes:[IntensityMode,string][
  * quantization axis, and under 相位 the optical phase at the atom. */
 function polarizationSection(l:Laser):void{
   const fields=inspectorFields,host=$('inspector-controls'),p=group('偏振');
-  bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);});
-  bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'0 线偏振；±45° 圆偏振，+ 为左旋'}),v=>{l.ellipticityDeg=Number(v);});
+  bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);},{port:`laser:${l.id}:polarization`});
+  bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'0 线偏振；±45° 圆偏振，+ 为左旋'}),v=>{l.ellipticityDeg=Number(v);},{port:`laser:${l.id}:ellipticity`});
   const shape=polarizationButtons(l,POLARIZATION_PRESETS,'偏振预设');shape.classList.add('full-form-row');p.append(shape);
   const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
   const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form();more.append(phase);
-  bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);});
+  bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);},{port:`laser:${l.id}:laser-phase`});
 }
 /** 显示光移 (ui-design.md §4): every beam drives the dynamics; this only chooses the levels chart's background. Beside
  * it, the one warning of a light too close to resonance for a static shift. */
@@ -685,7 +690,7 @@ function tweezerInspector():void{
   const fields=inspectorFields,trap=scene.tweezer,l=trap.beam,scope=`laser:${l.id}`,after=()=>{renderInspector();renderObjects();update();};normalizeLaserIntensity(l);
   const beam=group('光束');
   bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueLabel(l),spin:true,inexact:true}),
-    {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after);
+    {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after,`${scope}:frequency-value`);
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
   directionSection(group('方向'),l,'laser');
   polarizationSection(l);
@@ -705,9 +710,9 @@ function reflectionAction(g:HTMLElement,l:Laser):void{
 function mirrorFields(m:HTMLElement,l:Laser):void{
   const fields=inspectorFields,mirror=l.reflection!,scope=`laser:${l.id}`;
   bindField(fields,m,'inspector',()=>numberSpec('reflectivity','反射率 R',Number((mirror.reflectivity*100).toPrecision(12)),'%',{minimum:0,maximum:100,step:1}),
-    v=>{const r=Number(v);if(!(r>=0&&r<=100))throw new Error('反射率应为 0 至 100%');mirror.reflectivity=r/100;},{scope});
+    v=>{const r=Number(v);if(!(r>=0&&r<=100))throw new Error('反射率应为 0 至 100%');mirror.reflectivity=r/100;},{scope,port:`${scope}:reflectivity`});
   bindField(fields,m,'inspector',()=>numberSpec('mirror-phase','相位 φ',mirror.phaseDeg,'°',{minimum:-180,maximum:180,step:1,description:'反射光在原子处相对源的相位'}),
-    v=>{const p=Number(v);if(!(Math.abs(p)<=180))throw new Error('相位应为 −180° 至 180°');mirror.phaseDeg=p;},{scope});
+    v=>{const p=Number(v);if(!(Math.abs(p)<=180))throw new Error('相位应为 −180° 至 180°');mirror.phaseDeg=p;},{scope,port:`${scope}:mirror-phase`});
   bindField(fields,m,'inspector',()=>({name:'quarter-wave',label:'λ/4 波片',kind:'boolean',value:mirror.quarterWave,description:'两次通过：圆偏振的旋向保持，线偏振以快轴为镜像'}),
     v=>{mirror.quarterWave=v===true;},{scope,after:()=>{renderInspector();renderObjects();update();}});
   bindField(fields,m,'inspector',()=>({...numberSpec('plate-angle','快轴角 θ',mirror.plateAngleDeg,'°',{minimum:-90,maximum:90,step:1}),
@@ -790,7 +795,9 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:Frequenc
     v=>{const base=parseBase(String(v));if(!base)throw new Error('未知的频率基准');setFrequencyBase(scene,object,base);},{after:()=>{renderInspector();renderObjects();update();}});
   bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueLabel(object),spin:true,inexact:true}),
     {read:()=>frequencyValue(object),write:(v,u)=>setFrequencyValue(scene,object,v,u as FrequencyDisplayUnit),
-      units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]});
+      units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]},undefined,
+    // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
+    key.startsWith('laser:')?`${key}:frequency-value`:undefined);
   // The absolute frequency the definition gives, in its natural unit; an absolute definition is it already.
   if(expressionBase(object.frequency!).kind!=='absolute')f.append(fieldRow('频率 ν',readout.readout.root));
   readout.show(anchorValue(objectAnchor(scene,object)),scene);
@@ -1289,13 +1296,14 @@ function renderDynamicsControls(a:Analysis):void{
     parent.querySelectorAll<HTMLButtonElement>('[data-monitor]').forEach(input=>setChecked(input,d.monitoredStateIds.includes(input.dataset.monitor!)));
     const count=parent.querySelector('.monitor-count');if(count)count.textContent=`${populationDisplayIds(d,motionOn()).length} 条`;
     monitorAll.disabled=d.monitoredStateIds.length===states.length;monitorNone.disabled=populationDisplayIds(d,motionOn()).length===0;
+    scanSection.refresh();
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
   const time=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,motion);
   const after=()=>update();
   bindQuantity(dynamicsFields,time,'dynamics','dynamics',()=>({name:'duration',label:'时长',spin:true,inexact:true}),
-    {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after);
+    {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after,'dynamics:duration');
   bindField(dynamicsFields,time,'dynamics',()=>({name:'samples',label:'采样点数',kind:'integer',value:d.samples,minimum:2,maximum:MAXIMUM_SAMPLES,step:1}),v=>{const n=Number(v);if(!Number.isInteger(n))throw new Error('采样点数必须为整数');if(n<2||n>MAXIMUM_SAMPLES)throw new Error(`采样点数应为 2 至 ${MAXIMUM_SAMPLES}`);d.samples=n;},{after});
   // 运动 (on by default): the atom in the tweezer moving in 3D and its initial temperature, kept while off.
   bindField(dynamicsFields,motion,'motion',()=>({name:'motion',label:'运动',kind:'boolean',value:motionOn(),description:'关：原子静止于光镊焦点'}),
@@ -1303,7 +1311,7 @@ function renderDynamicsControls(a:Analysis):void{
   if(motionOn()){
     const settings=()=>dynamics().motion;
     bindQuantity(dynamicsFields,motion,'motion','motion',()=>({name:'temperature',label:'初始温度',spin:true,inexact:true}),
-      {read:()=>motionTemperatureReading(settings()),write:(v,u)=>setMotionTemperature(settings(),v,u as TemperatureUnit),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},after);
+      {read:()=>motionTemperatureReading(settings()),write:(v,u)=>setMotionTemperature(settings(),v,u as TemperatureUnit),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},after,'motion:temperature');
   }
   const monitors=element('details','monitor-controls');monitors.open=monitorsWereOpen;
   const summary=element('summary');summary.append(element('span','monitor-title','观察曲线'),element('span','monitor-count',`${populationDisplayIds(d,motionOn()).length} 条`),element('span','spacer'),monitorAll.root,monitorNone.root);
@@ -1320,6 +1328,7 @@ function renderDynamicsControls(a:Analysis):void{
       rowNode.append(choices);section.append(rowNode);
     }list.append(section);
   }
+  parent.append(scanSection.root);scanSection.refresh();
   fitDynamicsForms(parent);
 }
 /** The settings forms' label columns and unit pickers, measured at the window's scale now: a window
@@ -1347,6 +1356,24 @@ photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('ari
 $('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue,photonModeControl.root);
 /** The data plots: the plot engine's panels (plot-panels.ts), standing in the chart's place while a result with a time evolution is shown. */
 const plots=new Plots();
+/** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
+function curveLabels(a?:Analysis):Record<string,string>{
+  return {...Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]),...PLOT_LABELS};
+}
+/** 扫描 (scan-section.ts): the scan plan under the dynamics settings, and the scan it runs. A plan change redraws the
+ * fields' scan badges; a scan that starts is shown (the 扫描 view). */
+const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLabels(),
+  planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
+  scanChanged:started=>{if(started)motionView='scan';update();}});
+/** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
+ * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
+type ScanData=keyof typeof SCAN_SIGNALS;
+const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
+let scanData:ScanData='temperature';
+const scanDataControl=new Segmented(value=>{scanData=value as ScanData;update();});
+scanDataControl.setChoices([['temperature','总温度'],['axes','各轴温度'],['occupation','n̄'],['photons','光子数'],['populations','布居']]);
+scanDataControl.root.id='scan-data';scanDataControl.root.setAttribute('aria-label','扫描结果');scanDataControl.root.hidden=true;
+$('motion-toolbar').append(scanDataControl.root);
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
 function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{
@@ -1375,14 +1402,24 @@ function renderDynamics(a:Analysis):void{
   // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
-  // With motion: its refusal, or the plots its view asks for.
-  const shown=motionOn()?motionView:'populations',refusal=motionOn()?motionRefusal(scene):'',evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
+  // A scan, once one was started, is a view of its own beside the single solve's; with motion: its refusal, or the plots its view asks for.
+  const scan=scanSection.state;if(motionView==='scan'&&!scan)motionView='populations';
+  const shown=motionView==='scan'?'scan':motionOn()?motionView:'populations',refusal=motionOn()?motionRefusal(scene):'',evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':'计算中…'}</div>`;
-  motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);
+  motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[]),...(scan?[['scan','扫描']] as const:[])]);
+  motionViewControl.root.hidden=!motionOn()&&!scan;motionViewControl.setCurrent(shown);
   const distribution:DistributionKind|undefined=shown==='momentum'||shown==='position'?shown:undefined;
   const times=raw?.timesUs??[],photons=!refusal&&motion?photonData(times,motion,photonMode):undefined;
   distributionToolbar(!refusal&&motion&&distribution?distributions(motion,distribution,distributionAxis):undefined,times,shown==='temperature'&&!!photons);
   const caption=(markup:string)=>{if($('population-caption').innerHTML!==markup)$('population-caption').innerHTML=markup;};
+  // The scan's panel: one of its Datasets against its first axis; the rest is the panel's own Setting.
+  scanDataControl.root.hidden=shown!=='scan'||!scan?.motion;
+  if(shown==='scan'&&scan){
+    $('motion-toolbar').hidden=!scan.motion;scanDataControl.setCurrent(scanData);caption('');
+    if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>');return;}
+    const data:ScanData=scan.motion?scanData:'populations';
+    plotPlace();plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);return;
+  }
   // Why is the status line's to say (ui-design.md §7): here only that there is no result.
   if(refusal){plotPlace('<div class="empty-state error">未计算</div>');caption('');return;}
   // Without a time evolution: the long-time populations where the result has them (the populations' view), else what is awaited.
@@ -1521,7 +1558,7 @@ function renderResults(allowSolve=true):void{
 function replaceScene(next:Scene,text:string):void{
   unitDrafts.clear();fieldProblems.clear();solver.cancel();solverRevision++;clearTimeout(solverTimer);lastCheckpoint=undefined;course=undefined;requestedKey='';requestedKind=undefined;running=undefined;stoppedKey='';solverError='';solverBusy=false;solverQueued=false;controlsKey='';trajectories.clear();means.clear();
   disposeTrees($('levels-details'));$('levels-details').replaceChildren();$('selection-readout').dataset.selectionKey='';
-  normalizeScene(next);scene=next;stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));populationTimeIndex=-1;
+  normalizeScene(next);scene=next;scanSection.reset();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));populationTimeIndex=-1;
   selection=firstObject(scene);
   renderInitial();renderObjects();renderInspector();markBaseline();update();note(text);
 }

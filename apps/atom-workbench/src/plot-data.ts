@@ -6,9 +6,9 @@
 // second one. A time series has the result's actual samples as its Point axis and its curves as a Cell axis; a value
 // the result does not have (null) is absent in the Dataset, never a number.
 //
-// A parameter scan will declare the same signals with the scanned parameter as a Point axis and `finite` storage,
-// and commit one event per finished point at its `origin` (service.rs): nothing here assumes a single solve but
-// `single`, which commits a whole result as one event.
+// A parameter scan (scan.ts) declares its signals with the plan's axes (`scan`) and `finite` storage, and commits
+// one event per finished point at its `origin` (service.rs): nothing here assumes a single solve but `single`,
+// which commits a whole result as one event.
 import type {DurationUnit} from './types.js';
 import type {Distributions,MotionResult} from './solver-types.js';
 import {MOTION_AXES} from './motion.js';
@@ -16,12 +16,17 @@ import {durationText,timeDisplayUnit} from './duration.js';
 
 /** An axis: its numeric coordinates, or one word per coordinate. */
 export interface PlotAxis {id:string;name:string;role:string;unit?:string;values?:number[];labels?:string[]}
+/** An axis of a scan's plan: the knob's port, the name a plot shows for it, its unit, the values it plays and, for
+ * one that follows another, that one's port. */
+export interface ScanPlotAxis {port:string;identity:string;label:string;unit:string;values:number[];coordinate_of?:string}
 /** A signal's declaration: its domains, its value and how the Runtime keeps it. `validity`: the Cell axes a value
- * can be absent along. */
+ * can be absent along. `scan`: the signal is a scan's -- what is declared is one point's Dataset, and the scan's
+ * axes are its plan's (service.rs `scan_plan`). */
 export interface PlotSignal {signal:string;storage:'latest'|'finite'|'snapshot';repeat:PlotAxis[];point:PlotAxis[];cell:PlotAxis[];
-  value:{name:string;unit?:string;validity?:string[]}}
-/** One event of a signal: its values in Point-then-Cell order. */
-export interface PlotEvent {signal:string;ordinal:number;origin?:[number,number];values:(number|null)[]}
+  value:{name:string;unit?:string;validity?:string[]};scan?:{axes:ScanPlotAxis[]}}
+/** One event of a signal: its values in Point-then-Cell order and, where they have one, each value's standard
+ * error. A scan's event is one point's, at `origin` ([repeat, point row]). */
+export interface PlotEvent {signal:string;ordinal:number;origin?:[number,number];values:(number|null)[];sigma?:(number|null)[]}
 /** A signal with the one event a single solve gives it. */
 export interface PlotDataset {declaration:PlotSignal;event:PlotEvent}
 /** A curve against the Point axis: its name and a value per coordinate. */
