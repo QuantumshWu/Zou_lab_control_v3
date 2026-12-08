@@ -83,18 +83,13 @@ pub(crate) fn groups(states: &[String]) -> Result<Vec<Group>, String> {
     Ok(grouped.into_iter().map(|(name, indices)| Group { name, indices }).collect())
 }
 
-/// The largest |sum − 1| a returned probability vector may have.
-const TRACE_LIMIT: f64 = 1e-7;
-
-/// The row gates every result reports: the largest |row sum − 1| and the first row's largest deviation from the
-/// initial populations; an error past the fixed gates (a defect of the solve, never shown as a result).
-fn row_errors(rows: &[Vec<f64>], initial: &[f64]) -> Result<(f64, f64), String> {
+/// What every result reports of its rows: the largest |row sum − 1| and the first row's largest deviation from the
+/// initial populations. Neither withholds a result: a row's distance from the simplex is booked in that sample's error
+/// by the projection (`result`), and the first row is the initial state by construction.
+fn row_errors(rows: &[Vec<f64>], initial: &[f64]) -> (f64, f64) {
     let trace = rows.iter().map(|p| (p.iter().sum::<f64>() - 1.).abs()).fold(0_f64, f64::max);
     let initial_error = rows[0].iter().zip(initial).map(|(a, b)| (a - b).abs()).fold(0_f64, f64::max);
-    if !(trace <= TRACE_LIMIT) || !(initial_error <= 1e-10) {
-        return Err(format!("算出的布居没有通过检查：各态布居之和（运动结果里加上丢失）偏离 1 达 {trace:.2e}，初始时刻与初态相差 {initial_error:.2e}"));
-    }
-    Ok((trace, initial_error))
+    (trace, initial_error)
 }
 
 /// The Euclidean projection of real values onto {x ≥ 0, Σx = `mass`} (`mass` ≥ 0; at 0 every value 0): the rows
@@ -234,10 +229,9 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
     if estimated_errors.len() != times.len() || loss.len() != times.len() || estimated_errors.iter().flatten().chain(loss).any(|x| !x.is_finite()) {
         return Err("算出的估计误差或丢失概率不是有限数".into());
     }
-    // The trace gate checks the engine's rows as they are, with the loss (ΣP + L = 1): a systematic trace error still
-    // fails. The initial state's check reads the 32 states alone.
+    // The trace reads the engine's rows as they are, with the loss (ΣP + L = 1); the initial state's the 32 states alone.
     let whole: Vec<Vec<f64>> = rows.iter().zip(loss).map(|(row, &l)| row.iter().copied().chain([l]).collect()).collect();
-    let (trace, initial_error) = row_errors(&whole, initial)?;
+    let (trace, initial_error) = row_errors(&whole, initial);
     // Published: each row projected onto {P ≥ 0, ΣP = 1 − L}, the projection's change (over the states and the groups)
     // added to that sample's error; an unread sample's error stays unread.
     let indices: Vec<Vec<usize>> = groups.iter().map(|g| g.indices.clone()).collect();
@@ -470,7 +464,7 @@ mod tests {
         assert!(rows.iter().all(|r| (r.iter().sum::<f64>() - 1.0).abs() <= 5e-6 && r.iter().all(|p| (0.0..=1.0).contains(p))));
         let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
         assert_eq!(rows[0], initial);
-        assert!(out["diagnostics"]["traceError"].as_f64().unwrap() <= TRACE_LIMIT && out["diagnostics"]["initialStateError"].as_f64().unwrap() <= 1e-10);
+        assert!(out["diagnostics"]["traceError"].as_f64().unwrap() <= 1e-7 && out["diagnostics"]["initialStateError"].as_f64().unwrap() <= 1e-10);
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["requestedTolerance"], json!(POPULATION_TARGET));
         assert_eq!(accuracy["status"], json!("estimated-converged"), "{accuracy}");

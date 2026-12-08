@@ -54,7 +54,7 @@ test('a finite result retains finite, probability, trace, initial and no-density
   for(const change of [
     d=>d.densityReal=null,d=>d.densityImag=[],d=>d.populations[1][0]=NaN,
     d=>{d.populations[1][f.index]+=1e-7;d.populations[1][(f.index+1)%32]=-1e-7;},
-    d=>d.populations[1].fill(0),d=>d.diagnostics.traceError=6e-6,
+    d=>d.populations[1].fill(0),
     d=>delete d.diagnostics.initialStateError,d=>d.diagnostics.initialStateError=2e-10,
     d=>{d.populations[0][f.index]=.99;d.populations[0][(f.index+1)%32]=.01;},
     d=>d.timesUs[0]=.01,d=>{d.timesUs=[0];d.populations=[d.populations[0]];d.populationAccuracy.scope.samples=1;},

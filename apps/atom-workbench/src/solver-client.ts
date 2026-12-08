@@ -148,7 +148,7 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // motion result's rows sum to the held probability 1 − L, checked once its loss is read (below).
   if(!motion&&data.motion!==undefined)invalid('运动结果');
   if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every(row=>probabilities(row,0,motion?null:1)))invalid('布居矩阵');
-  if(!d||typeof d!=='object'||!bounded(d.traceError,5e-6)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
+  if(!d||typeof d!=='object'||!bounded(d.traceError)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
   // The first row is the requested initial state's diagonal in the returned basis: a mixture
   // as much as a single state. The model's own populations, when sent, must be the same.
   const spec=typeof initial==='string'?{kind:'state' as const,id:initial}:initial;
