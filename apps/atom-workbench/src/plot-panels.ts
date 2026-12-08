@@ -61,7 +61,11 @@ export class Plots {
     for(const panel of panels){
       const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
       let request=old?.request??0;
-      if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic:{kind:'curve'},parameters,size:panel.size}});
+      // What each axis is in the picture is said, not left to the engine's choice: the Point axis is x and
+      // the curves are groups, whatever the Point axis's role and however many curves there are.
+      const point=datasets.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
+      const semantic={kind:'curve',...(point===undefined?{}:{[`fate:point:${point}`]:'x'}),'fate:cell_data:curve':'group'};
+      if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
       else if(!old.closed){
         if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
         if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});
