@@ -107,19 +107,38 @@ def _design(center, sigma, quantum):
     return sorted(set(int(hz) for hz in settings if hz >= 0))
 
 
-def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1):
+def coarse_line(coarse_hz, coarse_curve):
+    """The line the coarse sweep alone gives a site: ``(centre, width)`` in Hz, its Gaussian's."""
+    peak, _note = measured_peak(coarse_hz, coarse_curve)
+    warm = _coarse_line(coarse_hz, coarse_curve, peak)
+    return warm[3], warm[2]
+
+
+def _loss(distance, narrowest):
+    """Percent of a line's height lost at this distance from its centre, at its narrowest width."""
+    return 100. if narrowest <= 0 else float(100 * (1 - np.exp(-.5 * (distance / narrowest) ** 2)))
+
+
+def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1, crosstalk=None):
     """The resonance's centre by a Gaussian line fitted to repeated readings on a design about it, and a
     bound on what setting the card to that centre costs: in Hz (``frequency``) or in peak intensity
     (``intensity``, percent of the line's height above its offset).
+
+    ``crosstalk`` (percent of the line's height its own setting may give up) spends that allowance
+    differently: once the centre is known well enough that some setting keeps the loss within it, the
+    setting is the one of those that lights the other waveguides least. ``crosstalk`` then names a
+    function of a frequency, the other waveguides' light there relative to their own peaks (largest).
 
     The coarse sweep places the design; the fine readings alone decide the result. A setting that
     stands off the line by many of its own errors is left out and named in the review. The bound is
     the fit's confidence interval (Student t, the 5 % allowance split over the looks); more repeats are
     taken until it meets the tolerance or the exposure limit is reached.
     """
-    if mode not in ("intensity", "frequency") or not np.isfinite(tolerance) or tolerance <= 0:
+    if mode not in ("intensity", "frequency", "crosstalk") or not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("Select a positive frequency tolerance or relative intensity loss")
-    if mode == "intensity" and tolerance >= 100:
+    if mode == "crosstalk" and crosstalk is None:
+        raise ValueError("Minimal cross-talk needs the other waveguides' lines")
+    if mode != "frequency" and tolerance >= 100:
         raise ValueError("Relative intensity loss must be below 100%")
     if quantum_hz < 1 or int(quantum_hz) != quantum_hz:
         raise ValueError("Frequency command increment must be a positive integer in Hz")
@@ -223,10 +242,21 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
             bound = int(np.ceil(distance))
             allowed = tolerance
         else:
-            bound = 100. if narrowest <= 0 else float(100 * (1 - np.exp(-.5 * (distance / narrowest) ** 2)))
+            bound = _loss(distance, narrowest)
             allowed = max(narrowest, sigma / 2) * np.sqrt(-2 * np.log(1 - tolerance / 100))
         if bound <= tolerance:
             reason = ""
+            if mode == "crosstalk":
+                # Every setting whose loss bound stays within the allowance, the centre's uncertainty
+                # included; of those, the one that lights the other waveguides least (nearest the centre
+                # on a tie).
+                reach = narrowest * np.sqrt(-2 * np.log(1 - tolerance / 100)) - critical * errors["center"]
+                low, high = int(np.ceil((center - reach) / quantum)), int(np.floor((center + reach) / quantum))
+                steps = np.unique(np.linspace(low, high, min(high - low + 1, 201)).round().astype(np.int64)) * quantum
+                steps = [int(hz) for hz in steps if _loss(critical * errors["center"] + abs(hz - center), narrowest) <= tolerance]
+                if steps:
+                    chosen = min(steps, key=lambda hz: (crosstalk(hz), abs(hz - center)))
+                    bound = _loss(critical * errors["center"] + abs(chosen - center), narrowest)
             break
         # The interval narrows as one over the root of the repeats: take what it says the tolerance needs.
         shrink = critical * errors["center"] / max(allowed - abs(chosen - center), 1e-9 * allowed)

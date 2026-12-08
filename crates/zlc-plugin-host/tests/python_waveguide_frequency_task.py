@@ -233,12 +233,29 @@ class CalibrationTaskTest(Rested):
         self.assertEqual([s["measured_peak_hz"] for s in document["sites"]], [133, 177])
         np.testing.assert_allclose([(s["sensor_x_px"], s["sensor_y_px"]) for s in document["sites"]], [(34, 26), (86, 56)], atol=0.1)
         self.assertFalse(any(s["review"] for s in document["sites"]))
-        self.assertEqual(set(self.context.plots), {"discovery", "coarse", "site_1_fine", "site_2_fine"})
+        self.assertEqual(set(self.context.plots), {"discovery", "coarse", "crosstalk", "site_1_fine", "site_2_fine"})
+        # Two lines 44 Hz apart light each other's waveguide by nothing measurable; the diagonal is empty.
+        crosstalk = self.context.plots["crosstalk"]["data"]["data"]["values"][0, 0]
+        np.testing.assert_allclose(crosstalk, 0., atol=1e-3)
         self.assertEqual(self.context.plots["discovery"]["overlay"]["labels"], ["1", "2"])
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[1], 2)
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[0], 1)
         self.assertEqual(self.card.frequency, 99)
         self.assertFalse(self.camera.capture_state())
+
+    def test_minimal_crosstalk_moves_each_setting_away_from_its_neighbour_within_the_allowed_loss(self):
+        self.camera.facet.resonances = (133, 150)
+        self.task.settings = replace(self.task.settings, stop_mode="crosstalk", intensity_tolerance_percent=10.)
+        self.task.execute(self.context)
+        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
+        self.assertTrue(all(row["converged"] for row in rows), rows)
+        low, high = (row["measured_peak_hz"] for row in rows)
+        self.assertLess(low, 133)
+        self.assertGreater(high, 150)
+        for row, centre in zip(rows, (133, 150)):
+            true_loss = 100 * (1 - np.exp(-((row["measured_peak_hz"] - centre) / self.camera.facet.width_hz) ** 2))
+            self.assertLessEqual(true_loss, row["loss_bound_percent"])
+            self.assertLessEqual(row["loss_bound_percent"], 10.)
 
     def test_sites_are_numbered_by_frequency(self):
         self.camera.facet.resonances = (177, 133)  # the upper-left waveguide has the higher frequency

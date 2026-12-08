@@ -76,7 +76,18 @@ def addressing_configuration(awg, rows):
     return CardConfig().with_awg(AwgConfig(number, tones))
 
 
-def save_results(context, point, previews, results, rows, spatial_review, awg):
+def _crosstalk_image(context, matrix):
+    """The cross-talk matrix as an image: rows the site whose setting played, columns the site lit."""
+    count = len(matrix)
+    played = AxisSpec(AxisId("waveguide.played_site"), "Setting of site", SITE, count, tuple(range(1, count + 1)))
+    lit = AxisSpec(AxisId("waveguide.lit_site"), "Light in site", SITE, count, tuple(range(1, count + 1)))
+    valid = np.isfinite(matrix)
+    return snapshot_from_array(np.where(valid, matrix, 0.)[None], producer=NODE_NAME, signal="crosstalk",
+                               cell_axes=(played, lit), validity=valid[None], value_unit="1",
+                               generation=context.generation, revision=1), played, lit
+
+
+def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk):
     # Keep the measured frequencies even if a later Figure cannot be rendered.
     document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
     notes = list(spatial_review)
@@ -113,6 +124,11 @@ def save_results(context, point, previews, results, rows, spatial_review, awg):
                                     point_ids=labels, labels=labels)
         image = ImageFrame(image, overlay)
     figure("discovery", image, image_plot)
+    if np.isfinite(crosstalk).any():
+        matrix, played, lit = _crosstalk_image(context, crosstalk)
+        figure("crosstalk", matrix, ImagePlot(
+            x=AxisRef.cell_data(str(lit.axis_id)), y=AxisRef.cell_data(str(played.axis_id)),
+            labels=PlotLabels(title="Cross-talk: light in each site at another site's setting, over its own")))
     frequency = AxisRef.point(FREQUENCY_AXIS)
     if rows:
         figure("coarse", previews[COARSE_CURVES.name].snapshot,

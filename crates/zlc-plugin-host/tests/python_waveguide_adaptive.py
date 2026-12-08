@@ -90,6 +90,20 @@ class AdaptiveRefinement(unittest.TestCase):
         self.assertTrue(result["converged"], result)
         self.assertLessEqual(abs(result["measured_peak_hz"] - 2003), result["frequency_error_bound_hz"])
 
+    def test_minimal_crosstalk_spends_the_allowed_loss_away_from_a_neighbour(self):
+        neighbour = lambda f: np.exp(-.5*((f - 150.)/WIDTH)**2)
+        frequencies = np.arange(100, 191, 2)
+        rng = np.random.default_rng(42)
+        result = refine_peak(frequencies, line(frequencies), lambda f: line(f) + rng.normal(0, 4), mode="crosstalk",
+                             tolerance=10, crosstalk=neighbour)
+        self.assertTrue(result["converged"], result)
+        self.assertLess(result["measured_peak_hz"], CENTER - 1)
+        true_loss = 100*(1-np.exp(-.5*((result["measured_peak_hz"]-CENTER)/WIDTH)**2))
+        self.assertLessEqual(true_loss, result["loss_bound_percent"])
+        self.assertLessEqual(result["loss_bound_percent"], 10)
+        centred = self.run_peak("intensity", 10)
+        self.assertLess(neighbour(result["measured_peak_hz"]), neighbour(centred["measured_peak_hz"]))
+
     def test_flat_and_boundary_responses_remain_unconfirmed(self):
         for curve in (lambda f: 1., lambda f: float(f)):
             grid = [100, 110, 120, 130, 140]

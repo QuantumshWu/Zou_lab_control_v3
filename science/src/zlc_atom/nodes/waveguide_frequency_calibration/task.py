@@ -14,7 +14,7 @@ from zlc_data import SPATIAL_X, SPATIAL_Y
 from zlc_atom.devices.camera import CameraAcquisitionMode
 from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
-from .adaptive import refine_peak
+from .adaptive import coarse_line, refine_peak
 from .analysis import fit_scan_sites, measured_peak
 from .outputs import DISCOVERY_MAP, coarse_outputs, declare_outputs, modulation_response, response_output, save_results
 
@@ -120,6 +120,10 @@ def _undersampled(curve):
     return not any(np.all(curve[start:start+3] > half) for start in starts)
 
 
+#: Exposures at each chosen setting for the cross-talk matrix (the fine stage's count toward them).
+CROSSTALK_REPEATS = 4
+
+
 @dataclass(frozen=True)
 class ScanSettings:
     start_hz: int
@@ -141,7 +145,9 @@ class ScanSettings:
     def __post_init__(self):
         if self.stop_hz <= self.start_hz:
             raise ValueError("Stop frequency must exceed start frequency")
-        if self.stop_mode == "intensity" and not (self.tolerance is not None and 0 < self.tolerance < 100):
+        if self.stop_mode not in ("intensity", "frequency", "crosstalk"):
+            raise ValueError(f"Unknown refinement mode {self.stop_mode!r}")
+        if self.stop_mode != "frequency" and not (self.tolerance is not None and 0 < self.tolerance < 100):
             raise ValueError("Allowed peak intensity loss must be greater than 0% and less than 100%")
         if self.stop_mode == "frequency" and not (self.tolerance is not None and self.tolerance >= 1):
             raise ValueError("Peak frequency error radius must be at least 1 Hz")
@@ -153,7 +159,7 @@ class ScanSettings:
 
     @property
     def tolerance(self):
-        return self.intensity_tolerance_percent if self.stop_mode == "intensity" else self.frequency_tolerance_hz
+        return self.frequency_tolerance_hz if self.stop_mode == "frequency" else self.intensity_tolerance_percent
 
     def discovery_passes(self):
         """Cover the full interval first, then probe halfway between samples for narrower lines."""
@@ -223,7 +229,7 @@ class WaveguideFrequencyCalibration:
         """The camera's own run record, with this scan's settings beside its parameters."""
         settings = {key: value for key, value in asdict(self.settings).items()
                     if value is not None and key != "exposure_seconds"}
-        inactive = "frequency_tolerance_hz" if self.settings.stop_mode == "intensity" else "intensity_tolerance_percent"
+        inactive = "intensity_tolerance_percent" if self.settings.stop_mode == "frequency" else "frequency_tolerance_hz"
         settings.pop(inactive, None)
         if self.roi_source:
             # Where the ROI came from; the rectangle itself is the camera's working point above.
@@ -302,7 +308,8 @@ class WaveguideFrequencyCalibration:
             try:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
                 previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
-                results = self._fine(context, expose, fit, coarse_hz, coarse)
+                results, measured = self._fine(context, expose, fit, coarse_hz, coarse)
+                crosstalk = self._crosstalk(context, expose, fit, results, measured)
             finally:
                 self.addressing.end_tone_scan(session)
             reader.stop()
@@ -321,7 +328,7 @@ class WaveguideFrequencyCalibration:
         rows = self._map_rows(fit, point, coarse_hz, coarse, results)
         context.seal_terminal()
         context.report_progress("Saving the waveguide map and measured frequency responses")
-        return save_results(context, point, previews, results, rows, fit.review, settings.awg)
+        return save_results(context, point, previews, results, rows, fit.review, settings.awg, crosstalk)
 
     def _coarse(self, context, camera, expose, reader):
         settings = self.settings
@@ -404,6 +411,15 @@ class WaveguideFrequencyCalibration:
         # at a frequency, consume the next independent exposure at that frequency.
         measured = defaultdict(list)
         results = []
+        # Each site's line as the coarse sweep gives it: what a setting lights in the other waveguides.
+        lines = [coarse_line(frequencies, trace) for trace in coarse.T] if self.settings.stop_mode == "crosstalk" else []
+
+        def crosstalk(site):
+            if not lines:
+                return None
+            others = [line for other, line in enumerate(lines) if other != site]
+            return lambda hz: max((float(np.exp(-.5 * ((hz - centre) / width) ** 2)) for centre, width in others), default=0.)
+
         for site, trace in enumerate(coarse.T):
             used = defaultdict(int)
             def sample(hz):
@@ -416,8 +432,29 @@ class WaveguideFrequencyCalibration:
                 return float(measured[hz][repetition][site])
 
             results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
-                                       tolerance=self.settings.tolerance))
-        return results
+                                       tolerance=self.settings.tolerance, crosstalk=crosstalk(site)))
+        return results, measured
+
+    def _crosstalk(self, context, expose, fit, results, measured):
+        """``matrix[i, j]``: waveguide j's light at site i's setting over its light at its own setting.
+
+        Measured at the settings the run chose, every waveguide in each exposure, with the fine stage's
+        exposures at a setting reused; a site with no setting has an empty row and column."""
+        chosen = [result["measured_peak_hz"] for result in results]
+        settings = sorted({hz for hz in chosen if hz is not None})
+        for index, hz in enumerate(settings, 1):
+            while len(measured[hz]) < CROSSTALK_REPEATS:
+                check_cancelled(context)
+                context.report_progress(f"Cross-talk at {hz} Hz", current=index, total=len(settings))
+                measured[hz].append(fit.signals(expose(hz)))
+        light = {hz: np.mean(measured[hz], axis=0) for hz in settings}
+        matrix = np.full((len(chosen), len(chosen)), np.nan)
+        for i, played in enumerate(chosen):
+            for j, own in enumerate(chosen):
+                # The diagonal is one by definition; left empty, the colour scale spans the cross-talk.
+                if i != j and played is not None and own is not None and light[own][j] > 0:
+                    matrix[i, j] = light[played][j] / light[own][j]
+        return matrix
 
     def _map_rows(self, fit, point, frequencies, coarse, results):
         rows = []

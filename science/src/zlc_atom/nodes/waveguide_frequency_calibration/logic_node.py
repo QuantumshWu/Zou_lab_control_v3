@@ -52,10 +52,13 @@ SCHEMA = AuthoringSchema((
     _frequency_field("minimum_gap_hz", "Minimum spacing between resonances",
                      description="Sets the spacing of the initial sweep. Very narrow resonances can fall between measurements."),
     AuthoringField("stop_mode", "choice", "Refine until", "intensity", group="Frequency scan", segmented=True,
-                   choices=(AuthoringChoice("intensity", "Intensity tolerance"), AuthoringChoice("frequency", "Frequency tolerance"))),
+                   choices=(AuthoringChoice("intensity", "Intensity tolerance"), AuthoringChoice("frequency", "Frequency tolerance"),
+                            AuthoringChoice("crosstalk", "Minimal cross-talk"))),
     AuthoringField("intensity_tolerance_percent", "float", "Allowed net peak intensity loss (%)", 2., minimum=0.,
-                   maximum=100., enabled_when=("stop_mode", ("intensity",)), group="Frequency scan",
-                   description="Stop when the remaining loss is within this percentage of the site's peak brightness above background."),
+                   maximum=100., enabled_when=("stop_mode", ("intensity", "crosstalk")), group="Frequency scan",
+                   description="Stop when the remaining loss is within this percentage of the site's peak brightness above background. "
+                               "Minimal cross-talk spends what the centre's uncertainty leaves of it moving the setting away from "
+                               "the other waveguides' lines."),
     _frequency_field("frequency_tolerance_hz", "Peak frequency error radius", 1000, display="kHz",
                      enabled_when=("stop_mode", ("frequency",))),
     AuthoringField("settle_seconds", "float", "Settle after changing frequency", 0.02, minimum=0,
