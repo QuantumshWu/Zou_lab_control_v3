@@ -110,11 +110,11 @@ def coarse_outputs(context, point, response, frequencies, signals):
 
 def addressing_configuration(awg, rows):
     """The run's result as the addressing card's own configuration, nothing else in it: the scanned output's
-    tones are the waveguides whose peak frequency the run confirmed, tone k the k-th in site order (by coarse peak
+    tones are the waveguides whose peak frequency the run measured, tone k the k-th in site order (by coarse peak
     frequency), labelled by its site.  A site the run equalized holds its tone on at its equalized amplitude.
-    What the run could not confirm, and why, is in the waveguide map."""
-    confirmed = [row for row in sorted(rows, key=lambda row: row["site"])
-                 if row["measured_peak_hz"] is not None and row["converged"]]
+    A measured peak whose tolerance the run could not confirm is still the best setting measured: it is a tone
+    too, and the waveguide map says how far it is confirmed and why (only a site with no peak has no tone)."""
+    confirmed = [row for row in sorted(rows, key=lambda row: row["site"]) if row["measured_peak_hz"] is not None]
     number = awg_index(awg)
     tones = tuple(Tone(index, int(row["measured_peak_hz"]), label=f"waveguide {row['site']}",
                        **({"idle_mode": "custom", "idle_custom": int(row["amplitude"])} if "amplitude" in row else {}))

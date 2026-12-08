@@ -313,15 +313,17 @@ class CalibrationTaskTest(Rested):
                          [(0, 133, "waveguide 1"), (1, 177, "waveguide 2")])
         self.assertEqual((opened.awgs[0].tones, opened.awgs[1].program, opened.shapes), ((), (), ()))
 
-    def test_a_waveguide_whose_peak_is_unconfirmed_is_only_in_the_map(self):
+    def test_a_waveguide_whose_peak_is_unconfirmed_is_a_tone_and_the_map_says_why(self):
         from zlc_atom.devices.addressing.store import ConfigStore
         # The second waveguide's response ripples about its line: no 1 Hz confirmation within the exposure limit.
         self.camera.facet.ripples = {1: .3}
         result = self.task.execute(self.context)
         tones = ConfigStore(result["artifact_path"]).load().awgs[1].tones
-        self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in tones], [(0, 133, "waveguide 1")])
         rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
         self.assertEqual([row["converged"] for row in rows], [True, False])
+        self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in tones],
+                         [(0, 133, "waveguide 1"), (1, rows[1]["measured_peak_hz"], "waveguide 2")])
+        self.assertTrue(rows[1]["review"])
 
     def test_every_exposure_is_live_and_the_response_image_grows_during_the_sweep(self):
         self.task.execute(self.context)
