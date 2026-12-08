@@ -3,8 +3,9 @@
 //!
 //! One `.npy` per signal and run: every kept event of it stacked on a leading axis, in the order it was
 //! committed. `data/index.json` says, for each file, the signal, its run (as the journal names it), each
-//! event's ordinal and commit time (the journal's clock), its validity and the dataset's schema -- so a
-//! line of the journal that names a publication is found here by signal, run and ordinal.
+//! event's ordinal, commit time (the journal's clock) and the events it is of, its validity and the
+//! dataset's schema -- so a line of the journal that names a publication is found here by signal, run and
+//! ordinal. A commit kept here is not said in the journal as well.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,15 +99,24 @@ pub fn members(recent: RecentData) -> Vec<(String, Vec<u8>)> {
             "events": same.len(), "left_out": events.len() - same.len(), "shape": shape, "valid": valid,
             "ordinals": same.iter().map(|(_, publication)| publication.key().ordinal).collect::<Vec<_>>(),
             "us": same.iter().map(|(us, _)| *us).collect::<Vec<_>>(),
+            "of": of(&same),
             "schema": zlc_plugin_host::wire::schema_tree(&schema),
         }));
     }
     if index.is_empty() { return out; }
     let about = "Each file holds every kept event of one signal of one run, stacked on its first axis in commit order. `us` is when each \
-                 was committed (the journal's clock), `ordinals` the publication ordinals the journal's `runtime commit` lines name, `run` \
-                 the run as those lines name it. `valid` is one flag per event, or the file of a mask shaped as the values.";
+                 was committed (the journal's clock), `ordinals` its publication ordinal, `run` the run as the journal names it, `of` \
+                 (present when any event has them) the events each is of, as `signal#ordinal`. A commit kept here is not also a \
+                 `runtime commit` line of the journal. `valid` is one flag per event, or the file of a mask shaped as the values.";
     out.insert(0, ("data/index.json".into(), serde_json::to_vec_pretty(&json!({"about": about, "budget_mib": recent.budget >> 20, "files": index})).unwrap_or_default()));
     out
+}
+
+/// The events each kept event is of, as `signal#ordinal` (as the journal names them); Null when none has any.
+fn of(events: &[&(u64, Arc<Publication>)]) -> Value {
+    if events.iter().all(|(_, publication)| publication.event().parents.is_empty()) { return Value::Null; }
+    json!(events.iter().map(|(_, publication)| publication.event().parents.iter().map(|parent| match parent.key.ordinal {
+        Some(ordinal) => format!("{}#{ordinal}", parent.key.signal), None => parent.key.signal.to_string() }).collect::<Vec<_>>()).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -140,6 +150,7 @@ mod tests {
         assert_eq!((&file["signal"], &file["owner"], &file["events"], &file["ordinals"], &file["valid"]),
                    (&json!("@logic/camera/frames"), &json!("camera"), &json!(3), &json!([0, 1, 2]), &json!([true, false, true])));
         assert_eq!(file["shape"], json!([3, 1, 1, 2, 3]));
+        assert_eq!(file["of"], Value::Null, "events of nothing carry no parents");
         assert_eq!(file["run"].as_str().unwrap(), &generation.id().as_uuid().simple().to_string()[..8], "the run as the journal names it");
         // The file is numpy's: its header, then eighteen little-endian u16 in commit order.
         let npy = &carried[1].1;

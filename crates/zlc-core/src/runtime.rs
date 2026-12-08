@@ -1032,14 +1032,18 @@ impl RecentData {
     }
 }
 
-/// One committed event, as the journal keeps it: each output's ordinal, and the events it is of.
+/// One committed event. Recent data keeps it whole (its data, ordinals, commit time and the events it is
+/// of, carried by a diagnostics archive), so the journal says it only when Recent cannot: no recent data
+/// kept, or an output without data.
 fn commit_locked(state: &mut State, generation: &Generation, bundle: &Bundle, newest: bool, garbage: &mut Garbage) -> Result<Arc<Delivery>> {
     let committed = commit_checked(state, generation, bundle, newest, garbage);
+    let mut kept = false;
     if let (Ok(delivery), Some(recent)) = (&committed, state.recent.as_mut()) {
         let now = crate::journal::now_us();
         for publication in delivery.publications.iter() { recent.keep(now, publication, &mut garbage.publications); }
+        kept = delivery.publications.iter().all(|publication| publication.data.is_some());
     }
-    if committed.is_ok() {
+    if committed.is_ok() && !kept {
         crate::journal::note_with("runtime", "commit", || {
             let (owner, run) = journal_run(generation);
             let outputs: serde_json::Map<String, Value> = bundle.inputs.iter().map(|input| (input.signal().to_string(), input.ordinal().into())).collect();

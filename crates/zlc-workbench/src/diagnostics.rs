@@ -44,7 +44,9 @@ journal/journal-<start us>.jsonl
     in data/index.json, and a line is written when one goes wrong. Past a burst of 200, the
     journal takes each kind of line (src, ev and a fact's `fact`) at most 20 a second.
 
-    runtime begin/commit/seal/retire   a run's publications: `out` is signal -> ordinal, `of` its parents
+    runtime begin/commit/seal/retire   a run's publications: `out` is signal -> ordinal, `of` its parents.
+                                       A commit is a line only when data/index.json does not keep it
+                                       (no recent data kept, or an output without data)
     workbench launch/event/refused     node runs: the configuration launched, each plugin fact, each refusal
     app action/drawn/report            commands a window sent, the reads each panel was drawn from,
                                        the console's line whenever it changed
