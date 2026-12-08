@@ -30,7 +30,7 @@ test('mean cache hit: another T, another duration or other samples find the mean
   scene.dynamics.durationUs*=3;scene.dynamics.samples=51;cache.activate(key());
   assert.notEqual(trajectoryInputsKey(scene,scene.dynamics),trajectory,'the trajectory is solved again');
   assert.strictEqual(cache.get(key(),scene.dynamics.meanHorizonUs),means[String(scene.dynamics.meanHorizonUs)],'its mean is not');
-  scene.name='Renamed';scene.lasers[1].showLightShift=!scene.lasers[1].showLightShift;scene.dynamics.monitoredGroupIds=['F:ground:1'];cache.activate(key());
+  scene.name='Renamed';scene.tweezer.beam.showLightShift=!scene.tweezer.beam.showLightShift;scene.dynamics.monitoredGroupIds=['F:ground:1'];cache.activate(key());
   assert.strictEqual(cache.get(key(),1e6),means['1000000'],'display settings leave the mean');
 });
 
@@ -44,7 +44,7 @@ test('mean cache miss: a T no result carried yet, or other inputs',()=>{
 
 test('mean cache invalidation: exactly a change of the physics or of the initial state drops every T',()=>{
   for(const [label,change] of [
-    ['field',s=>{s.fields[0].magnitudeG+=1;}],['laser intensity',s=>{s.lasers[0].intensityMWcm2*=2;}],['laser off',s=>{s.lasers[1].enabled=false;}],
+    ['field',s=>{s.fields[0].magnitudeG+=1;}],['laser intensity',s=>{s.lasers[0].intensityMWcm2*=2;}],['tweezer off',s=>{s.tweezer.beam.enabled=false;}],
     ['initial state',s=>{s.dynamics.initialStateId='ground-1-0';}],
   ]){
     const {scene,cache,key,epoch}=filled(),original=key(),before=structuredClone(scene);

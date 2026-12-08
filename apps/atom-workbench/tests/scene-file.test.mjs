@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {analyze} from '../dist/js/atom-workbench/src/physics.js';
+import {defaultScene,lights} from '../dist/js/atom-workbench/src/types.js';
+
+import {laserIntensityMWcm2} from '../dist/js/atom-workbench/src/laser-intensity.js';
+import {analyze,laserFrequencyMHz} from '../dist/js/atom-workbench/src/physics.js';
 import {startupScene,validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
@@ -32,15 +34,15 @@ test('scene duration and sample imports enforce the same explicit UI bounds with
   const fractional=defaultScene();fractional.dynamics.samples=161.5;assert.throws(()=>roundtrip(fractional),/dynamics\.samples 应为整数/);
 });
 
-// One scene schema (types.ts SCENE_VERSION): a file is the current schema exactly, or refused with the reason.
-test('a file in an older format is refused cleanly, naming what does not match',()=>{
+// One scene schema (types.ts SCENE_VERSION): a file is the current schema exactly, a version 3 file read as the scene it was, or refused with the reason.
+test('a file in another format is refused cleanly, naming what does not match',()=>{
   const file=()=>JSON.parse(JSON.stringify(defaultScene()));
   // A version-1 file: an F/m initial state, a laser given by its detuning, a field by its angles.
   const old={version:1,name:'old',initialF:2,initialM:2,fields:[{id:'b',name:'b',enabled:true,magnitudeG:3,thetaDeg:0,phiDeg:0}],
     lasers:[{id:'probe',name:'probe',enabled:true,line:'D2',detuningMHz:0,intensityMWcm2:1,referenceTransition:{line:'D2',Fg:2,Fe:2},thetaDeg:0,phiDeg:0,polarizationAngleDeg:0,ellipticityDeg:0}]};
-  assert.throws(()=>validateScene(old),/^Error: 场景文件不符合当前格式（version 3）：version 为 1，应为 3$/);
-  // A version-2 file (before the designated tweezer and 3D-only motion) is refused the same way.
-  assert.throws(()=>validateScene({...file(),version:2}),/^Error: 场景文件不符合当前格式（version 3）：version 为 2，应为 3$/);
+  assert.throws(()=>validateScene(old),/^Error: 场景文件不符合当前格式（version 4）：version 为 1，应为 4$/);
+  // A version-2 file is refused the same way.
+  assert.throws(()=>validateScene({...file(),version:2}),/^Error: 场景文件不符合当前格式（version 4）：version 为 2，应为 4$/);
   for(const [label,change,reason] of [
     ['no dynamics (an F/m-only file)',f=>{delete f.dynamics;},/场景 缺少 dynamics/],
     ['an initial F and m',f=>{f.initialF=2;f.initialM=0;},/场景 含有未知字段 initialF/],
@@ -53,17 +55,43 @@ test('a file in an older format is refused cleanly, naming what does not match',
     ['a legacy detuning',f=>{f.lasers[0].detuningMHz=0;},/lasers\[0\] 含有未知字段 detuningMHz/],
     ['no 显示光移 switch',f=>{delete f.lasers[0].showLightShift;},/lasers\[0\] 缺少 showLightShift/],
     ['no intensity mode',f=>{delete f.lasers[0].intensityMode;},/lasers\[0\] 缺少 intensityMode/],
-    ['no power unit',f=>{delete f.lasers[1].powerUnit;},/lasers\[1\] 缺少 powerUnit/],
+    ['no power unit',f=>{delete f.tweezer.beam.powerUnit;},/tweezer\.beam 缺少 powerUnit/],
     ['no phase',f=>{delete f.lasers[0].phaseDeg;},/lasers\[0\] 缺少 phaseDeg/],
     ['a field given by its angles',f=>{f.fields[0]={...f.fields[0],thetaDeg:0,phiDeg:0};delete f.fields[0].direction;},/fields\[0\]/],
     ['a laser with a preset label',f=>{f.lasers[0].polarizationPreset='sigma-plus';},/含有未知字段 polarizationPreset/],
-    ['a wavelength written in THz',f=>{f.lasers[1].frequencyUnit='THz';},/lasers\[1\]\.frequencyUnit/],
+    ['a wavelength written in THz',f=>{f.tweezer.beam.frequencyUnit='THz';},/tweezer\.beam\.frequencyUnit/],
+    ['no tweezer section',f=>{delete f.tweezer;},/场景 缺少 tweezer/],
+    ['a designated tweezer laser',f=>{f.tweezerId='probe';},/场景 含有未知字段 tweezerId/],
+    ['a tweezer that follows a laser',f=>{f.tweezer.beam.frequency={base:{kind:'laser',id:'probe'},offsetMHz:0};f.tweezer.beam.frequencyUnit='MHz';},/tweezer\.beam\.frequency 应为波长或绝对光频/],
+    ['a tweezer given by its intensity',f=>{f.tweezer.beam.intensityMode='intensity';},/tweezer\.beam\.intensityMode/],
     ['a reference level without its offset unit',f=>{f.references=[{id:'r',name:'r',anchorId:'ground-2-0',anchorMode:'follow',offsetMHz:0}];},/references\[0\] 缺少 offsetUnit/],
     ['a thermal state without its unit',f=>{f.dynamics.initialState={kind:'thermal',temperatureK:1e-3};},/热分布初态缺少温度单位/],
     ['a temperature unit without a thermal state',f=>{f.dynamics.temperatureUnit='mK';},/只用于热分布初态/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
   // Display preferences are genuinely optional; derived anchors may be absent (they are resolved).
-  const bare=file();delete bare.display;for(const l of bare.lasers){delete l.frequencyAnchor;delete l.intensityAnchor;}assert.equal(validateScene(bare).lasers.length,2);
+  const bare=file();delete bare.display;for(const l of [...bare.lasers,bare.tweezer.beam]){delete l.frequencyAnchor;delete l.intensityAnchor;}assert.equal(lights(validateScene(bare)).length,2);
+});
+
+// A version 3 file's tweezer was one of its lasers, named by tweezerId (scene-file.ts fromVersion3).
+test('a version 3 file opens as the same scene, its tweezer moved from the laser list to the tweezer section',()=>{
+  const current=()=>JSON.parse(JSON.stringify(roundtrip(defaultScene())));
+  const old=(change=()=>{})=>{const f=current(),{tweezer,...rest}=f,v3={...rest,version:3,lasers:[...f.lasers,tweezer.beam],tweezerId:tweezer.beam.id};change(v3);return v3;};
+  assert.deepEqual(validateScene(old()),roundtrip(defaultScene()),'the same scene');
+  // The tweezer has no reflection: the file's is dropped, whichever of the pair it named.
+  const mirrored=named=>old(f=>{const beam=f.lasers.find(l=>l.id==='tweezer');f.lasers.push({...beam,id:'back',name:'反射',reflection:{of:'tweezer',reflectivity:.5,phaseDeg:0,quarterWave:false}});f.tweezerId=named;});
+  for(const named of ['tweezer','back']){
+    const loaded=validateScene(mirrored(named));
+    assert.deepEqual(loaded.lasers.map(l=>l.id),['probe']);assert.equal(loaded.tweezer.beam.id,'tweezer');assert.deepEqual(Object.keys(loaded.tweezer),['beam']);
+  }
+  // A tweezer that followed a line, given by its intensity: the same light, written as the section writes it.
+  const linked=old(f=>{const t=f.lasers.find(l=>l.id==='tweezer');t.frequency={base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:-5e6};t.frequencyUnit='THz';t.intensityMode='intensity';t.intensityMWcm2=1.25e8;});
+  const before=validateScene({...linked,version:3,tweezerId:undefined,lasers:linked.lasers}),was=before.lasers.find(l=>l.id==='tweezer'),now=validateScene(linked).tweezer.beam;
+  assert.equal(now.frequency.base.kind,'absolute');assert.equal(now.intensityMode,'power');
+  assert.ok(Math.abs(laserFrequencyMHz(now)/laserFrequencyMHz(was)-1)<1e-14);assert.ok(Math.abs(laserIntensityMWcm2(now)/laserIntensityMWcm2(was)-1)<1e-12);
+  // No tweezer named: the default tweezer, off, and every laser stays in the list.
+  const none=validateScene(old(f=>{delete f.tweezerId;}));
+  assert.deepEqual(none.lasers.map(l=>l.id),['probe','tweezer']);assert.equal(none.tweezer.beam.enabled,false);assert.equal(none.tweezer.beam.id,'tweezer-2');
+  assert.throws(()=>validateScene(old(f=>{f.tweezerId='gone';})),/tweezerId 应为场景中一束激光的 ID/);
 });
 
 test('a fresh start always shows the default scene, the startup example; scene data an earlier version kept is removed',()=>{
@@ -81,7 +109,7 @@ test('a fresh start always shows the default scene, the startup example; scene d
 
 test('independent per-laser reference states roundtrip without changing rho0, Hamiltonian or physical cache identity',()=>{
   const s=roundtrip(defaultScene()),initial=s.dynamics.initialStateId,before=buildFullMasterModel(s),key=meanInputsKey(s,s.dynamics);
-  for(const id of ids){s.lasers[0].referenceStateId=id;const loaded=roundtrip(s);assert.equal(loaded.lasers[0].referenceStateId,id);assert.equal(laserReferenceStateId(loaded,loaded.lasers[0]),id);assert.equal(laserReferenceStateId(loaded,loaded.lasers[1]),initial);assert.equal(loaded.dynamics.initialStateId,initial);assert.equal(meanInputsKey(loaded,loaded.dynamics),key);const after=buildFullMasterModel(loaded);assert.deepEqual(after.hReal,before.hReal);assert.deepEqual(after.hImag,before.hImag);assert.deepEqual(after.drives,before.drives);assert.equal(after.initialIndex,before.initialIndex);}
+  for(const id of ids){s.lasers[0].referenceStateId=id;const loaded=roundtrip(s);assert.equal(loaded.lasers[0].referenceStateId,id);assert.equal(laserReferenceStateId(loaded,loaded.lasers[0]),id);assert.equal(laserReferenceStateId(loaded,loaded.tweezer.beam),initial);assert.equal(loaded.dynamics.initialStateId,initial);assert.equal(meanInputsKey(loaded,loaded.dynamics),key);const after=buildFullMasterModel(loaded);assert.deepEqual(after.hReal,before.hReal);assert.deepEqual(after.hImag,before.hImag);assert.deepEqual(after.drives,before.drives);assert.equal(after.initialIndex,before.initialIndex);}
   delete s.lasers[0].referenceStateId;assert.equal(laserReferenceStateId(roundtrip(s),s.lasers[0]),initial);
   for(const invalid of ['reference-1','',42]){s.lasers[0].referenceStateId=invalid;assert.throws(()=>roundtrip(s));}
 });
@@ -106,9 +134,9 @@ test('mixed initial states round-trip, a single state is initialStateId alone, a
 
 test('显示光移 is saved with the scene and is no part of the dynamics request identity',()=>{
   const s=roundtrip(defaultScene()),key=trajectoryInputsKey(s,s.dynamics);
-  assert.deepEqual(s.lasers.map(l=>l.showLightShift),[false,true]);
-  s.lasers[1].showLightShift=false;assert.equal(trajectoryInputsKey(s,s.dynamics),key);
-  assert.equal(roundtrip(s).lasers[1].showLightShift,false,'the switch survives a save, also for a laser called tweezer');
-  s.lasers[1].showLightShift='yes';assert.throws(()=>roundtrip(s),/showLightShift/);
+  assert.deepEqual(lights(s).map(l=>l.showLightShift),[true,false]);
+  s.tweezer.beam.showLightShift=false;assert.equal(trajectoryInputsKey(s,s.dynamics),key);
+  assert.equal(roundtrip(s).tweezer.beam.showLightShift,false,'the switch survives a save, also for the tweezer');
+  s.tweezer.beam.showLightShift='yes';assert.throws(()=>roundtrip(s),/showLightShift/);
 });
 

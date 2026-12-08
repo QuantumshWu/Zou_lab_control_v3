@@ -1,7 +1,7 @@
 import {captureLaserFrequencyAnchor,composeMagneticField,laserIntensityMWcm2} from './physics.js';
 import {directionFrame} from './direction.js';
 import type {DynamicsSettings,Scene} from './types.js';
-import {canonicalInitialState,resolveInitialState} from './types.js';
+import {canonicalInitialState,lights,resolveInitialState} from './types.js';
 import {motionRequest} from './motion.js';
 import {laserWaistUm} from './laser-intensity.js';
 
@@ -13,13 +13,13 @@ import {laserWaistUm} from './laser-intensity.js';
  * neither are the trajectory's duration and samples: a mean run returns every standard T. */
 export function meanInputsKey(scene:Scene,settings:DynamicsSettings):string {
   const {fieldVector,fieldAxis,frame}=composeMagneticField(scene.fields);
-  return JSON.stringify({field:fieldVector,fieldAxis,frame,lasers:scene.lasers.filter(l=>l.enabled).map(l=>{const anchor=captureLaserFrequencyAnchor(l);return [l.id,anchor.line,anchor.offsetMHz,laserIntensityMWcm2(l),directionFrame(scene.fields,l.direction),l.polarizationAngleDeg,l.ellipticityDeg,l.phaseDeg??0];}),initialState:canonicalInitialState(resolveInitialState(settings))});
+  return JSON.stringify({field:fieldVector,fieldAxis,frame,lasers:lights(scene).filter(l=>l.enabled).map(l=>{const anchor=captureLaserFrequencyAnchor(l);return [l.id,anchor.line,anchor.offsetMHz,laserIntensityMWcm2(l),directionFrame(scene.fields,l.direction),l.polarizationAngleDeg,l.ellipticityDeg,l.phaseDeg??0];}),initialState:canonicalInitialState(resolveInitialState(settings))});
 }
 /** What a finite trajectory depends on: the mean's inputs, the duration and the samples (not T),
- * and with motion on its initial temperature, the tweezer and each laser's
+ * and with motion on its initial temperature and each beam's
  * waist (a Gaussian beam's profile; none for a plane wave). A motion that is off is no part of it. */
 export function trajectoryInputsKey(scene:Scene,settings:DynamicsSettings):string {
-  const motion=motionRequest(settings),waists=()=>scene.lasers.filter(l=>l.enabled).map(l=>l.intensityMode==='intensity'?null:laserWaistUm(l));
+  const motion=motionRequest(settings),waists=()=>lights(scene).filter(l=>l.enabled).map(l=>l.intensityMode==='intensity'?null:laserWaistUm(l));
   return JSON.stringify({mean:meanInputsKey(scene,settings),durationUs:settings.durationUs,samples:settings.samples,
-    ...(motion?{motion,tweezer:scene.tweezerId??null,waists:waists()}:{})});
+    ...(motion?{motion,waists:waists()}:{})});
 }

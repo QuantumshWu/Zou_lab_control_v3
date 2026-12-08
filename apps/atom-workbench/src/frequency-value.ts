@@ -2,7 +2,8 @@
 // frequency is kept as a large fixed part (a fine-structure centroid, or 0)
 // plus a small offset, so a difference of two frequencies subtracts the large
 // parts first and keeps Hz-level offsets on a ~380 THz carrier.
-import type {DetuningUnit,FrequencyBaseSpec,Laser,LaserFrequencyAnchor,Level,ReferenceLevel,Scene,SpectralLine,ZeroFieldTransition} from './types.js';
+import type {DetuningUnit,FrequencyBaseSpec,Laser,LaserFrequencyAnchor,Level,LightScene,ReferenceLevel,Scene,SpectralLine,ZeroFieldTransition} from './types.js';
+import {lights} from './types.js';
 import {RB87,captureLaserFrequencyAnchor,transitionReferenceMHz} from './physics.js';
 import {referenceEnergyMHz,zeroFieldLevel} from './reference-energy.js';
 import {formatNumber,TERMS,fSymbol} from './format.js';
@@ -63,7 +64,7 @@ export function zeroFieldStateValue(id:string,levels:readonly Level[],scene:Stat
 // ------------------------------------------------------------ bases
 /** What a frequency is read relative to: nothing (the absolute frequency), a zero-field transition, a laser. */
 export type FrequencyBase=FrequencyBaseSpec;
-type FrequencyScene=Pick<Scene,'lasers'|'referenceFrequencies'>;
+type FrequencyScene=LightScene&Pick<Scene,'referenceFrequencies'>;
 export function transitionKey(t:ZeroFieldTransition):string{return `transition:${t.fromManifold??'ground'}-${t.line}-${t.Fg}-${t.Fe}`;}
 export function baseKey(base:FrequencyBase):string{return base.kind==='absolute'?'absolute':base.kind==='laser'||base.kind==='reference'?`${base.kind}:${base.id}`:transitionKey(base);}
 export function parseBase(key:string):FrequencyBase|undefined{
@@ -77,7 +78,7 @@ export function baseValue(base:FrequencyBase,scene:FrequencyScene):FrequencyValu
   if(base.kind==='absolute')return value(0,0);
   if(base.kind==='transition')return transitionValue(base);
   if(base.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===base.id);return r?.frequencyAnchor?anchorValue(r.frequencyAnchor):undefined;}
-  const laser=scene.lasers.find(l=>l.id===base.id);return laser?laserValue(laser):undefined;
+  const laser=lights(scene).find(l=>l.id===base.id);return laser?laserValue(laser):undefined;
 }
 export function transitionName(t:ZeroFieldTransition):string{
   const from=t.fromManifold??'ground';return `${TERMS[from]} ${fSymbol(from)}=${t.Fg} → ${TERMS[t.line]} ${fSymbol(t.line)}=${t.Fe}`;
@@ -89,7 +90,7 @@ export function readingHeading(base:FrequencyBase,scene:FrequencyScene,unit:Freq
   return base.kind==='absolute'?`ν / ${unit}`:`ν − ν(${baseName(base,scene)}) / ${unit}`;
 }
 export function baseName(base:FrequencyBase,scene:FrequencyScene):string{
-  return base.kind==='absolute'?'绝对':base.kind==='transition'?transitionName(base):base.kind==='reference'?scene.referenceFrequencies.find(r=>r.id===base.id)?.name??base.id:scene.lasers.find(l=>l.id===base.id)?.name??base.id;
+  return base.kind==='absolute'?'绝对':base.kind==='transition'?transitionName(base):base.kind==='reference'?scene.referenceFrequencies.find(r=>r.id===base.id)?.name??base.id:lights(scene).find(l=>l.id===base.id)?.name??base.id;
 }
 
 // ------------------------------------------------------------ reading

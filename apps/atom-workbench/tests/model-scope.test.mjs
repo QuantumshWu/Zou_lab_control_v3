@@ -23,7 +23,7 @@ test('a laser that photoionizes 5P is named, with the thresholds it is below; th
   const s=sceneWith(beam('蓝光',450));
   const notes=modelScope(s);
   assert.equal(notes.length,1);assert.equal(notes[0].kind,'photoionization');assert.deepEqual(notes[0].laserIds,['蓝光']);
-  assert.match(notes[0].text,/「蓝光」的波长 450 nm 短于 5P₃\/₂ 和 5P₁\/₂ 的光电离阈值（479\.1 nm、473\.7 nm）：光电离不在模型内/);
+  assert.match(notes[0].text,/「蓝光」450 nm 短于 5P₃\/₂ 和 5P₁\/₂ 的光电离阈值（479\.1 nm、473\.7 nm）：光电离不在模型内/);
   assert.doesNotThrow(()=>buildFullMasterModel(s,s.dynamics),'a warning, not a refusal');
   // Between the two thresholds only 5P₃/₂ ionizes; above both, nothing.
   assert.match(modelScope(sceneWith(beam('b',476)))[0].text,/短于 5P₃\/₂ 的光电离阈值 479\.1 nm/);
@@ -38,7 +38,7 @@ test('a laser near a resonance of a state outside the model is named with it; th
   const close=sceneWith(nearLine('telecom',196.0239,5));
   const notes=modelScope(close);
   assert.equal(notes.length,1);assert.equal(notes[0].kind,'outside-resonance');assert.deepEqual(notes[0].laserIds,['telecom']);
-  assert.match(notes[0].text,/「telecom」离 4D5\/2 的虚跃迁失谐只有 \S+ GHz（不足 10 GHz）：32 态以外的能级（6P、nS、nD）只作为二阶静态光移进入模型，这里超出它的适用范围/);
+  assert.match(notes[0].text,/「telecom」离 4D5\/2 只有 \S+ GHz（下限 10 GHz）：模型外的能级不再只是静态光移/);
   assert.equal(OUTSIDE_GAP_MHZ,1e4);
   assert.doesNotThrow(()=>buildFullMasterModel(close,close.dynamics),'the release refused this model; now it is built and the result shown');
   // The levels chart's rule for a static shift is the same one: shown there, it is not drawn.
@@ -48,7 +48,7 @@ test('a laser near a resonance of a state outside the model is named with it; th
   const far=sceneWith(nearLine('telecom',196.0239,60));assert.deepEqual(modelScope(far),[]);
   const strong=sceneWith(nearLine('telecom',196.0239,60,1e5));
   const strongNotes=modelScope(strong);assert.equal(strongNotes.length,1);
-  assert.match(strongNotes[0].text,/对 4D5\/2 的混合比 \|Ω\/2Δ\| 为 \S+%（超过 1%）/);assert.equal(STATIC_MIXING_LIMIT,.01);
+  assert.match(strongNotes[0].text,/对 4D5\/2 的 \|Ω\/2Δ\| 为 \S+%（上限 1%）/);assert.equal(STATIC_MIXING_LIMIT,.01);
   const strongShown=structuredClone(strong);strongShown.lasers.at(-1).showLightShift=true;
   assert.equal(spectroscopyAnalysis(strongShown).spectroscopy.status,'unresolved');
   assert.doesNotThrow(()=>buildFullMasterModel(strong,strong.dynamics));

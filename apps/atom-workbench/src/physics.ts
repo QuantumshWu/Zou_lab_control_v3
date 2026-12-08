@@ -1,4 +1,5 @@
-import type { Analysis, AxisAngles, ComplexAmplitude, FrequencyExpr, MagneticField, Laser, LaserFrequencyAnchor, Level, Polarization, Scene, SpectralLine, Vec3 } from './types.js';
+import type { Analysis, AxisAngles, ComplexAmplitude, FrequencyExpr, MagneticField, Laser, LaserFrequencyAnchor, Level, Polarization, LightScene, Scene, SpectralLine, Vec3 } from './types.js';
+import { lights } from './types.js';
 import {laserIntensityMWcm2} from './laser-intensity.js';
 import {accurateSum,sinCosDegrees,sinCosSum,vectorAxis} from './angles.js';
 import {directionFrame,frameAxis,invert,referenceFrame,rotate,simplify,sphericalFrame,withoutTrailingZ,type Frame} from './direction.js';
@@ -80,9 +81,9 @@ export type PolarizationPreset='linear'|'circular-minus'|'circular-plus';
  * into the oncoming light, the field turns counter-clockwise), χ = +45° (`circular-plus`: along +B it is pure σ⁺,
  * against B pure σ⁻); 右旋 the spin −ħ along k, χ = −45°. */
 export const POLARIZATION_PRESETS:readonly (readonly [PolarizationPreset,string,string])[]=[
-  ['circular-plus','左旋圆偏振','左旋：自旋沿传播方向（迎着光看电场逆时针转），χ = +45°'],
+  ['circular-plus','左旋圆偏振','自旋沿传播方向，χ = +45°'],
   ['linear','线偏振','线偏振：χ = 0，主轴为 ψ'],
-  ['circular-minus','右旋圆偏振','右旋：自旋逆传播方向，χ = −45°'],
+  ['circular-minus','右旋圆偏振','自旋逆传播方向，χ = −45°'],
 ];
 /** A shape preset sets the ellipticity χ alone: the direction and the axis ψ stay as they are. */
 export function setPolarizationPreset(laser:Laser,preset:PolarizationPreset):void {
@@ -272,10 +273,10 @@ const sameExpression=(viewKey:string,expr:FrequencyExpr):boolean=>{try{const key
  * A base that does not exist, a cycle, or a frequency that is not positive is refused. A
  * reflection defines no frequency of its own (nothing follows one): once its source is resolved
  * it takes its whole beam from it (reflection.ts). */
-export function resolveSceneFrequencies(scene:Pick<Scene,'lasers'|'referenceFrequencies'>):void{
+export function resolveSceneFrequencies(scene:LightScene&Pick<Scene,'referenceFrequencies'>):void{
   const objects=new Map<string,{object:FrequencyObject;laser?:Laser}>();
   for(const r of scene.referenceFrequencies)objects.set(`reference:${r.id}`,{object:r});
-  for(const l of scene.lasers)if(!l.reflection)objects.set(`laser:${l.id}`,{object:l,laser:l});
+  for(const l of lights(scene))if(!l.reflection)objects.set(`laser:${l.id}`,{object:l,laser:l});
   const done=new Map<string,{line:SpectralLine;offsetMHz:number}>(),visiting=new Set<string>();
   const visit=(key:string):{line:SpectralLine;offsetMHz:number}=>{
     const saved=done.get(key);if(saved)return saved;
@@ -305,7 +306,7 @@ export function captureLaserFrequencyAnchor(laser:Laser):LaserFrequencyAnchor {
 }
 
 /** The lasers that drive the dynamics: every enabled laser of nonzero intensity. */
-export function drivingLasers(scene:Pick<Scene,'lasers'>):Laser[]{return scene.lasers.filter(l=>l.enabled&&laserIntensityMWcm2(l)>0);}
+export function drivingLasers(scene:LightScene):Laser[]{return lights(scene).filter(l=>l.enabled&&laserIntensityMWcm2(l)>0);}
 
 export function laserFrequencyMHz(laser:Laser):number {
   const coordinate=captureLaserFrequencyAnchor(laser);
@@ -399,7 +400,7 @@ export function analyze(scene:Scene):Analysis {
   const initial=[...ground,...D1,...D2].find(state=>state.id===initialId);
   if(!initial)throw new Error(`Unknown initial state: ${initialId}`);
   const polarizations:Analysis['polarizations']={},transitions:Analysis['transitions']=[];
-  for(const laser of scene.lasers) {
+  for(const laser of lights(scene)) {
     const pol=polarization(laser,scene.fields,field);polarizations[laser.id]=pol;
     if(!laser.enabled) continue;
     const reference=transitionReferenceMHz(laser.line);

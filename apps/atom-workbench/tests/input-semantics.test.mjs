@@ -7,15 +7,14 @@ import {meanInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {setLaserIntensityMode,setLaserLocalIntensity,setLaserPowerMW,setLaserWaistUm} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {expressionBase,setFrequencyBase,setFrequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
-import {keepTweezer} from '../dist/js/atom-workbench/src/tweezer.js';
 import {field,spherical} from './directions.mjs';
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
 const key=scene=>meanInputsKey(scene,scene.dynamics);
-function cycling(){const s=defaultScene();s.fields=[field('b',3,61,19)];s.lasers=s.lasers.slice(0,1);keepTweezer(s);Object.assign(s.lasers[0],{direction:spherical(61,19),ellipticityDeg:45});s.dynamics.initialStateId='ground-2-2';return s;}
+function cycling(){const s=defaultScene();s.fields=[field('b',3,61,19)];s.tweezer.beam.enabled=false;Object.assign(s.lasers[0],{direction:spherical(61,19),ellipticityDeg:45});s.dynamics.initialStateId='ground-2-2';return s;}
 function connected(model){const found=new Set([model.initialIndex]);for(let previous=-1;previous!==found.size;){previous=found.size;for(const i of found)for(let j=0;j<model.dimension;j++)if(model.hReal[j*model.dimension+i]!==0||model.hImag[j*model.dimension+i]!==0)found.add(j);}return [...found].sort((a,b)=>a-b);}
 
 test('power/intensity conversion preserves exact local I, edits replace the canonical value, and JSON roundtrips retain it',()=>{
-  let s=defaultScene(),l=s.lasers[1];setLaserIntensityMode(l,'intensity');setLaserLocalIntensity(l,1);
+  let s=defaultScene();s.lasers.push({...structuredClone(s.tweezer.beam),id:'far',name:'远失谐光'});let l=s.lasers[1];setLaserIntensityMode(l,'intensity');setLaserLocalIntensity(l,1);
   for(let i=0;i<100;i++){setLaserIntensityMode(l,'power');assert.equal(laserIntensityMWcm2(l),1);assert.notEqual(l.powerMW,4);s=roundtrip(s);l=s.lasers[1];setLaserIntensityMode(l,'intensity');assert.equal(laserIntensityMWcm2(l),1);}
   setLaserIntensityMode(l,'power');const p=l.powerMW;setLaserWaistUm(l,2.4);assert.equal(l.powerMW,p);assert.equal(laserIntensityMWcm2(l),2*p/(Math.PI*2.4**2)*1e8);
   setLaserPowerMW(l,4);assert.equal(laserIntensityMWcm2(l),2*4/(Math.PI*2.4**2)*1e8);

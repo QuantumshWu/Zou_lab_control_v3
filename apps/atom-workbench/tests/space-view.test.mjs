@@ -13,9 +13,8 @@ test('a view along a direction puts that direction toward the viewer, x right at
   assert.ok(Math.abs(cameraAlong([0,0,1]).yaw+Math.PI/2)<1e-12);
   assert.deepEqual(cameraAlong([0,0,0]),{yaw:-1.03,pitch:.5});
 });
-test('each laser keeps one identity colour slot, by its place in the list',()=>{
+test('each laser keeps one identity colour slot, by its place in the list; the tweezer has its own colour and takes none',()=>{
   const scene=defaultScene();
-  assert.equal(laserSlot(scene,'probe'),0);assert.equal(laserSlot(scene,'tweezer'),1);
-  assert.equal(laserColour(scene,'tweezer'),'var(--identity-1)');
+  assert.equal(laserSlot(scene,'probe'),0);assert.equal(laserColour(scene,'probe'),'var(--identity-0)');assert.equal(laserColour(scene,'tweezer'),'var(--tweezer-ink)');
   assert.equal(identityToken(9),'--identity-1');assert.equal(identityToken(-1),'--identity-7');
 });
