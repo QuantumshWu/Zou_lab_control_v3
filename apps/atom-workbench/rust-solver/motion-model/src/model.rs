@@ -231,14 +231,16 @@ impl Model {
     /// `duration` the run's length T (µs, the last output time). Guarantee: the drop tier and the split chosen by their
     /// own rules (the drop with held share 1); the split's error left to the run's model-error reading (`split`
     /// module), the norm of its products on dropped beats in the drop's Y. Work: the parts' work summed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        scene: Arc<Scene>,
-        atom: Arc<Atom>,
-        tweezer: Arc<Tweezer>,
-        p: Retained,
-        duration: f64,
-    ) -> Result<(Model, Work), String> {
+    pub fn build(scene: Arc<Scene>, atom: Arc<Atom>, tweezer: Arc<Tweezer>, p: Retained, duration: f64) -> Result<(Model, Work), String> {
+        Self::build_as(scene, atom, tweezer, p, duration, true)
+    }
+    /// The same model not split, whatever the certificate would say: every element between parts kept. The reference
+    /// the fold's error is read against (motion-solve `model_error.rs`); it walks no trajectory. Precondition,
+    /// guarantee and work: `build`'s, less the split.
+    pub fn build_whole(scene: Arc<Scene>, atom: Arc<Atom>, tweezer: Arc<Tweezer>, p: Retained, duration: f64) -> Result<(Model, Work), String> {
+        Self::build_as(scene, atom, tweezer, p, duration, false)
+    }
+    fn build_as(scene: Arc<Scene>, atom: Arc<Atom>, tweezer: Arc<Tweezer>, p: Retained, duration: f64, splitting: bool) -> Result<(Model, Work), String> {
         let frame = Floquet::choose(&scene, &tweezer.energies());
         let (mut structure, mut work) = Structure::of(&tweezer, &frame, &p)?;
         let (mut rs, w) = Rs::of(tweezer.clone(), &structure, &p)?;
@@ -300,7 +302,7 @@ impl Model {
         let waves = generator_waves(&scene);
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         debug_assert_eq!(path.plan.k, p.states, "P is the plan's K");
-        let (split, w) = split_path(&mut path, &scene, &frame, &kinematics, &state_waves)?;
+        let (split, w) = if splitting { split_path(&mut path, &scene, &frame, &kinematics, &state_waves)? } else { (Split::refused("不拆的参照".into()), Work::default()) };
         work += w;
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         let FoldPath { plan: fold, layout, structure, .. } = path;

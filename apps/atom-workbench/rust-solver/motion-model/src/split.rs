@@ -131,7 +131,7 @@ impl Split {
         if self.split { self.parts.iter().flatten().cloned().collect() } else { structure.blocks.clone() }
     }
 
-    fn refused(why: String) -> Split {
+    pub(crate) fn refused(why: String) -> Split {
         Split { record: SplitRecord { refused: Some(why), ..SplitRecord::default() }, ..Split::default() }
     }
 }

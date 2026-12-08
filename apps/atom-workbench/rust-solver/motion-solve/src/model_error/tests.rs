@@ -51,7 +51,7 @@ fn a_point_reads_the_steady_states() {
     let (setup, g_model, f_model) = models();
     let hm = setup.hbar_over_mass;
     let at = (0.0, [0.0, 0.0, 0.05], [0.0, 0.0, 1.0]);
-    let (p, _) = point(&g_model, &f_model, hm, at).unwrap();
+    let (p, _) = point(&g_model, &f_model, None, hm, at).unwrap();
     let n = (p.g.len() as f64).sqrt() as usize;
     let trace = |x: &[C64]| (0..n).fold(C64::ZERO, |acc, i| acc + x[i * n + i]);
     assert!((trace(&p.g) - C64::ONE).abs() <= 1e-12, "tr g = {:?}", trace(&p.g));
@@ -93,14 +93,14 @@ fn every_path_is_read_at_each_output_it_is_held_at() {
     let (setup, g_model, f_model) = models();
     let hm = setup.hbar_over_mass;
     let paths = vec![path(0, 4, None), path(1, 2, Some(2.5)), path(2, 3, None)];
-    let made = read_paths(&g_model, &f_model, hm, &paths, 0);
+    let made = read_paths(&g_model, &f_model, None, hm, &paths, 0);
     assert_eq!(made.points, 4 + 2 + 3, "every point made once");
     let mut work = Work::default();
     for (path, read) in paths.iter().zip(&made.read) {
         let read = read.as_ref().unwrap();
         assert_eq!(read.len(), path.points.len());
         for (j, (&at, got)) in path.points.iter().zip(read).enumerate() {
-            let (p, w) = point(&g_model, &f_model, hm, at).unwrap();
+            let (p, w) = point(&g_model, &f_model, None, hm, at).unwrap();
             let (want, w2) = p.frozen();
             work += w + w2;
             assert_eq!(got, &(j, want), "at {at:?}");
@@ -108,7 +108,7 @@ fn every_path_is_read_at_each_output_it_is_held_at() {
     }
     assert_eq!(made.point_work.0.to_bits(), work.0.to_bits(), "the work in the paths' order");
     // Rung 1: every other output from the first, and the last; the same readings as rung 0's there, bit for bit.
-    let coarse = read_paths(&g_model, &f_model, hm, &paths, 1);
+    let coarse = read_paths(&g_model, &f_model, None, hm, &paths, 1);
     assert_eq!(coarse.points, 3 + 2 + 2, "outputs 1, 3, 4; 1, 2; 1, 3");
     for (fine, coarse) in made.read.iter().zip(&coarse.read) {
         let (fine, coarse) = (fine.as_ref().unwrap(), coarse.as_ref().unwrap());
@@ -144,13 +144,13 @@ fn the_rungs_reach_while_the_next_holds_a_point_between_the_ends() {
 /// for bit; a path read at one output is that output alone.
 #[test]
 fn the_outputs_between_are_the_line_between_the_read_ones() {
-    let v = |x: f64| -> Value { [std::array::from_fn(|s| x * (s + 1) as f64), std::array::from_fn(|s| -x * s as f64), std::array::from_fn(|s| x + s as f64)] };
+    let v = |x: f64| -> Value { [std::array::from_fn(|s| x * (s + 1) as f64), std::array::from_fn(|s| -x * s as f64), std::array::from_fn(|s| x + s as f64), std::array::from_fn(|s| 2.0 * x - s as f64)] };
     let times = [1.0, 2.0, 4.0, 5.0, 8.0];
     let (out, _) = interpolate(&[(0, v(1.0)), (2, v(4.0)), (4, v(8.0))], &times);
     assert_eq!(out.len(), 5);
     assert_eq!((out[0], out[2], out[4]), (v(1.0), v(4.0), v(8.0)));
     for (j, want) in [(1, 2.0), (3, 5.0)] {
-        for o in 0..3 {
+        for o in 0..4 {
             for s in 0..STATES {
                 assert!((out[j][o][s] - v(want)[o][s]).abs() <= 1e-13, "output {j}");
             }
@@ -203,15 +203,37 @@ fn the_account_counts_the_lost_as_zero_and_caps_at_the_target_over_root_two() {
     assert!((r.3 - 0.005).abs() < 1e-15 && (error_of(r) - (a1 + 0.005)).abs() < 1e-15);
 }
 
+/// The two lines: the structure's is F against U, capped at ε/√2 in the account; the fold's is U against G, booked
+/// whole beside it; the true A reported is their sum.
+#[test]
+fn the_folds_error_is_booked_whole_beside_the_structures_cap() {
+    let at = |x: f64| -> [f64; STATES] { std::array::from_fn(|s| if s == 0 { x } else if s == 1 { 1.0 - x } else { 0.0 }) };
+    let outputs = [1.0];
+    let mut sums = Sums::new(1);
+    for _ in 0..3 {
+        sums.add_path(&outputs, &[[at(0.06), at(0.06), at(0.0), at(0.01)]], None);
+    }
+    let summary = summarize(&sums, None, &outputs, 0);
+    let r = summary[0].1.as_ref().unwrap()[0];
+    assert!((r.0 - 0.05).abs() < 1e-12 && (r.4 - 0.01).abs() < 1e-12, "structure {} fold {}", r.0, r.4);
+    assert!(r.1 < 1e-6 && r.5 < 1e-6 && r.2 == 0.0, "no spread, no next order: {r:?}");
+    let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
+    assert!(structure_of(r) > cap);
+    let account = account_of(&summary);
+    assert!((account.error(1.0, Quantity::Row(0)).unwrap() - (cap + fold_of(r))).abs() < 1e-15, "the cap is the structure's alone");
+    assert!((account.reported(1.0, Quantity::Row(0)).unwrap() - (structure_of(r) + fold_of(r))).abs() < 1e-15);
+}
+
 /// The early signal: a start whose next order changes the frozen reading by more than the reading flags the model;
 /// no change at all does not.
 #[test]
 fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
     let start = |z4: f64, z6: f64| {
-        let mut z = [[0.0; STATES]; 3];
+        let mut z = [[0.0; STATES]; 4];
         (z[0][0], z[0][3]) = (1.0 - z4, z4);
         (z[1][0], z[1][3]) = (1.0 - z6, z6);
         z[2][0] = 1.0;
+        z[3][0] = 1.0;
         z
     };
     assert_eq!(early_signal(&[start(0.01, 0.0105), start(0.0, 0.0)]), None);
@@ -224,6 +246,7 @@ fn the_early_signal_flags_a_start_whose_next_order_outgrows_the_reading() {
 fn reading_of(sums: Vec<Sums>, outputs: Vec<f64>, read: usize, total: usize, held: usize, point_work: f64) -> Reading {
     Reading {
         f_model: None,
+        whole: None,
         hbar_over_mass: 1.0,
         tau: 1.0,
         paths: (0..total as u64).map(|k| path(k, held, None)).collect(),
@@ -250,7 +273,7 @@ fn reading_of(sums: Vec<Sums>, outputs: Vec<f64>, read: usize, total: usize, hel
 /// the counted trajectories' mean of x, the lost as zeros, as an equal-weight mean.
 fn one(x4: f64, x6: f64) -> Value {
     let at = |x: f64| std::array::from_fn(|s| if s == 0 { x } else if s == 1 { 1.0 - x } else { 0.0 });
-    [at(x4), at(x6), at(0.0)]
+    [at(x4), at(x6), at(0.0), at(0.0)]
 }
 
 /// One group of eight readings at t = 1, ±x about `mean`, no next-order change.
@@ -435,7 +458,7 @@ fn a_reading_made_finer_is_the_reading_made_fine_at_once() {
     paths[3] = path(3, 5, Some(5.5));
     paths[6] = path(6, 7, None);
     let start = |paths: &[Path]| {
-        let (mut r, _) = Reading::start(&setup, build_f_timed(&setup, 9.0), &g_model, &[([0.0, 0.0, 0.05], [0.0, 0.0, 1.0])], &times);
+        let (mut r, _) = Reading::start(&setup, build_compared(&setup, 9.0, g_model.split().split), &g_model, &[([0.0, 0.0, 0.05], [0.0, 0.0, 1.0])], &times);
         r.on(&g_model, 1.0, paths, &mut || {});
         r
     };
@@ -451,10 +474,16 @@ fn a_reading_made_finer_is_the_reading_made_fine_at_once() {
     for l in 0..3 {
         for (a, b) in coarse.sums[l].at.iter().zip(&fine.sums[l].at) {
             assert_eq!((a.counted, a.held), (b.counted, b.held), "rung {l}: the counts");
-            assert_eq!(a.weights.map(f64::to_bits), b.weights.map(f64::to_bits), "rung {l}");
-            for (x, y) in a.states.iter().zip(&b.states) {
-                assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits), "rung {l}");
-            }
+            let bits = |at: &At| -> Vec<u64> {
+                let mut all: Vec<f64> = at.structure.0.iter().chain(&at.fold.0).copied().collect();
+                all.push(at.sixth);
+                for (structure, fold, sixth) in &at.states {
+                    all.extend(structure.0.iter().chain(&fold.0));
+                    all.push(*sixth);
+                }
+                all.into_iter().map(f64::to_bits).collect()
+            };
+            assert_eq!(bits(a), bits(b), "rung {l}");
         }
     }
     assert!(coarse.points > points_coarse);

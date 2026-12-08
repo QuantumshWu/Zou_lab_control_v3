@@ -140,10 +140,11 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));
 
-    // F, the model error's 32-state model, is a function of the setup alone: built on its own thread beside the scout
+    // F, the model error's 32-state model (and U, G not split, where G splits), is a function of the setup alone: built on its own thread beside the scout
     // and the purchase (each of which runs on the pool), and handed to the pilot.
+    let splits = g.split().split;
     let (model, scouted, f) = std::thread::scope(|scope| -> Result<_, String> {
-        let f = scope.spawn(|| model_error::build_f_timed(&setup, duration));
+        let f = scope.spawn(|| model_error::build_compared(&setup, duration, splits));
         let t0 = Instant::now();
         let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
         refuse_if_all_failed(&scouted.runs, &schedule)?;
