@@ -70,9 +70,17 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     times.extend(phases.iter().flat_map(|&phase| x.iter().map(move |&xa| phase * xa)));
     STATE.with(|area| {
         let turned = &mut *area.borrow_mut();
-        layout.turn(state, phases, x, turned);
+        // The channels' dressing on the state, where the caller hands S (a split model whose diffusion reads the
+        // channels dressed); without it a channel only S fills has nothing.
+        let dressed = !state.0.is_empty();
+        if dressed {
+            layout.turn(state, phases, x, turned);
+        }
         for o in 0..layout.count() {
             let (source, _, list) = layout.elements(o);
+            if list.is_empty() && !dressed {
+                continue;
+            }
             // The channel's u on the states it lands on alone, in the states' order (the others' are zero: nothing
             // of them in any sum).
             let (local, landed) = layout.landed(o);
@@ -94,7 +102,7 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
                 sums_b.into(&mut u[at..at + 8]);
             }
             // A split model's −L·S P_b x on the elements S reaches (none where the model does not split).
-            let list = layout.turned(o);
+            let list: &[(u32, u32, u16)] = if dressed { layout.turned(o) } else { &[] };
             let mut i = 0;
             while i < list.len() {
                 let row = list[i].2;

@@ -276,7 +276,7 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     if let Some(split) = &record.split {
         notes.push(match &split.refused {
             Some(why) => format!("不拆块：{why}"),
-            None => format!("拆块：{} 组，最小 κ_split/κ_max = {:.3}，折 {} 个拍（其中组内带频率的矩阵元 {} 个；折叠的误差单列在布居的模型误差里）", split.groups, split.least_ratio, split.folded, split.within),
+            None => format!("拆块：{} 组，最小 κ_split/κ_max = {:.3}，折 {} 个拍（其中组内带频率的矩阵元 {} 个；折叠的误差单列在布居的模型误差里）{}", split.groups, split.least_ratio, split.folded, split.within, if split.diffusion_share > 0.0 { format!("；扩散里折叠对辐射算符的修正当零，记进节点的温度偏差（结构点处 {:.2e}）", split.diffusion_share) } else { String::new() }),
         });
     }
     if !record.tables.is_empty() {

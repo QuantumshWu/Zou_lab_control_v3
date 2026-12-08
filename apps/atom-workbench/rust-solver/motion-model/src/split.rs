@@ -62,7 +62,8 @@
 //! v = (ħ/m)κ the node's velocity, d the node's rest diagonal, ∇S⁰ by the quotient rule (the iṠ term: S moves along
 //! the path as the envelope does, at first order in v·∇/den); ½(S_k V_k′ − V_k′ S_k) on Ω_k + Ω_k′ with the product
 //! rule's gradient; the elements between parts zeroed; the channels L′ = L(1 − S) kept as L and S (no element of L′
-//! is made: the diffusion and the photon apply 1 − S to the state, `Node::split_s`); the decay
+//! is made: the diffusion and the photon apply 1 − S to the state, `Node::split_s`; the diffusion reads L alone where
+//! L·S is small by the rule's first step, booked in the node's x_T, `SplitLayout::plain_diffusion`); the decay
 //! Γ′ = Σ_c Σ_b (L′_c P_b)†(L′_c P_b) = Σ_b P_b (1 − S)†(Σ_c L_c†L_c)(1 − S) P_b made once by whole matrices
 //! (`MatrixDecay`). ∇S is ∇S⁰ (the iṠ term's own gradient is a second
 //! derivative of the envelope over den, the next order). The node's deviation is carried through S (a table's or the
@@ -114,6 +115,10 @@ pub struct SplitRecord {
     pub groups: usize,
     /// The folded elements whose two states are of one group: elements on a turning beat (reader: the result's notes).
     pub within: usize,
+    /// The temperature deviation the diffusion's undressed channels book at the structure point, where the run's
+    /// diffusion reads them so (`SplitLayout::plain_diffusion`; 0 where it reads them dressed; reader: the result's
+    /// notes).
+    pub diffusion_share: f64,
 }
 
 /// The split of a model, fixed for the run (spec §6.1).
@@ -512,6 +517,14 @@ pub struct SplitLayout {
     /// The most terms on one product target and on one element of L·S (the deviation's carry bounds a target's sum
     /// by them).
     pub crowd: [u32; 2],
+    /// The jump elements S reaches, each once per part it is reached from: the elements of L·S the diffusion sums on
+    /// the state where it reads the channels dressed (motion-step `ChannelLayout`'s turned elements).
+    pub turned: u32,
+    /// The diffusion reads the channels as L, not L(1 − S): the element L·S of size |L||S| is taken as zero there and
+    /// booked, the rule's first step (spec 12 §6.1), chosen once for the run by the drop's own measure
+    /// (`Model::build`); every node books it in its x_T (`split_into_flat`). The decay, the products and the photon
+    /// keep the dressing: there L·S stands at the fold's own order.
+    pub plain_diffusion: bool,
     /// Every between-parts generator value cell on every slot, zeroed (values and gradients) after the products.
     pub between: Vec<u32>,
     /// The decay's terms (`MatrixDecay`).

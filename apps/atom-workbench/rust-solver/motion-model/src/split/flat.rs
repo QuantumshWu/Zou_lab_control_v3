@@ -114,6 +114,11 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         *count.entry(t.0).or_default() += 1;
     }
     lay.crowd = [count.into_values().max().unwrap_or(0), dressed.into_values().max().unwrap_or(0)];
+    // The jump elements S reaches, once per part reached from (`SplitLayout::turned`).
+    lay.turned = plan.jump_elements.iter().map(|e| {
+        let from: std::collections::BTreeSet<u32> = lay.folded.iter().flat_map(|(_, pk)| pk.iter()).filter(|x| x.0 as usize == place[e.a as usize]).map(|x| part[x.1 as usize]).collect();
+        from.len() as u32
+    }).sum();
     // One sum per target made; a target whose terms are the mirror of an earlier target's takes that sum's conjugate
     // (`SplitLayout::product_adds`): the mirror of (τ; a, c) is (−τ; c, a), of a term its S entry's and its V cell's
     // mirrors with the sign turned.
@@ -225,7 +230,7 @@ thread_local! {
 /// Per node the S entries' largest numbers `carry_deviation` reads: |S|, |∇S| (the largest axis), |δS|, |δ∇S|,
 /// |S| + |δS|, |∇S| + |δ∇S|, and of the folded V (the products' second factors) |V| and |∇V|.
 #[derive(Clone, Copy, Default)]
-struct Largest {
+pub(super) struct Largest {
     s: f64,
     g: f64,
     ds: f64,
@@ -234,6 +239,12 @@ struct Largest {
     g_dgs: f64,
     v: f64,
     grad_v: f64,
+}
+
+/// (tests) The largest numbers with |S|, |∇S|, |S| + |δS|, |∇S| + |δ∇S| given.
+#[cfg(test)]
+pub(super) fn largest_of(s: f64, g: f64, s_ds: f64, g_dgs: f64) -> Largest {
+    Largest { s, g, s_ds, g_dgs, ..Largest::default() }
 }
 
 /// The node's deviation [x_pop, x_T] carried through S (module `split` documentation). The maker's contract, on the
@@ -259,6 +270,20 @@ fn carry_deviation(crowd: [u32; 2], m: &Largest, most: [[f64; 2]; 2], x: [f64; 2
     let values = larger(of(product[0], most_h), of(dressing[0], most_l));
     let gradients = larger(of(product[1], most_g), of(dressing[1], most_gl));
     [x[0] + values, x[1] + larger(values, gradients)]
+}
+
+/// The node's x_T for a diffusion read on L where the channels are L(1 − S) (`SplitLayout::plain_diffusion`): the
+/// element left out is L·S, at most `crowd` terms on one element, each within (|L| + δ_L)(|S| + |δS|) in value and
+/// (|∇L| + δ_∇L)(|S| + |δS|) + (|L| + δ_L)(|∇S| + |δ∇S|) in gradient -- a deviation of the jump elements the
+/// diffusion reads, over the sizes the node's maker reads its deviation against, the larger of the two as x_T reads
+/// values and gradients (`carry_deviation`). x the node's deviation before the carry. Not a number of any size where
+/// a move has nothing to be read against. Work: counted by the caller.
+pub(super) fn plain_diffusion_deviation(crowd: u32, m: &Largest, most: [[f64; 2]; 2], x: [f64; 2]) -> f64 {
+    let [_, [most_l, most_gl]] = most;
+    let (l, gl) = (most_l * (1.0 + x[0]), most_gl * (1.0 + x[1]));
+    let cd = crowd as f64;
+    let of = |move_: f64, most: f64| -> f64 { if move_ > 0.0 { if most > 0.0 { move_ / most } else { f64::INFINITY } } else { 0.0 } };
+    larger(of(cd * l * m.s_ds, most_l), of(cd * (gl * m.s_ds + l * m.g_dgs), most_gl))
 }
 
 /// One entry's |δS| and |δ∇S| (`carry_deviation`) from |den|, |S|, |∇S| and the deviations δ_H, δ_G, most_G.
@@ -289,6 +314,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
     let sn2 = layout.beats.len() * n2;
     let mut count = 0usize;
     let carry = node.deviation != [0.0; 2];
+    let plain = lay.plain_diffusion;
     let deviation = (most[0][0] * node.deviation[0], most[0][1] * node.deviation[1], most[0][1]);
     let mut largest = Largest::default();
     // A split node makes no probes (`Node::probes`).
@@ -330,13 +356,16 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
                 let sab = s0 + C64::new(-along.im, along.re).scale(inv);
                 s.push(sab);
                 ds.push(grad);
-                if carry {
+                if carry || plain {
                     let axis = |z: [C64; 3]| z.iter().map(|w| w.norm_sqr()).fold(0.0, larger).sqrt();
                     let (sm, gm) = (sab.norm_sqr().sqrt(), axis(grad));
-                    let (ds, dgs) = entry_moves(denominator.abs(), sm, gm, deviation);
+                    let (ds, dgs) = if carry { entry_moves(denominator.abs(), sm, gm, deviation) } else { (0.0, 0.0) };
                     let m = &mut largest;
                     (m.s, m.g, m.ds, m.dgs) = (larger(m.s, sm), larger(m.g, gm), larger(m.ds, ds), larger(m.dgs, dgs));
                     (m.s_ds, m.g_dgs) = (larger(m.s_ds, sm + ds), larger(m.g_dgs, gm + dgs));
+                }
+                if carry {
+                    let m = &mut largest;
                     // the squares' largest; their roots after the entries (the root of the largest is the largest root)
                     m.v = larger(m.v, node.elements[cell].norm_sqr());
                     m.grad_v = larger(m.grad_v, [node.elements[sn2 + cell], node.elements[2 * sn2 + cell], node.elements[3 * sn2 + cell]].iter().map(|w| w.norm_sqr()).fold(0.0, larger));
@@ -344,10 +373,16 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
             }
         }
         count += s.len() * 16;
+        // The diffusion's undressed channels (`SplitLayout::plain_diffusion`), on the deviation the maker gave.
+        let left_out = if plain { plain_diffusion_deviation(lay.crowd[1], &largest, most, node.deviation) } else { 0.0 };
         if carry {
             (largest.v, largest.grad_v) = (largest.v.sqrt(), largest.grad_v.sqrt());
             node.deviation = carry_deviation(lay.crowd, &largest, most, node.deviation);
             count += 12 * s.len();
+        }
+        if plain {
+            node.deviation[1] += left_out;
+            count += 4 * s.len() + 12;
         }
         // The products' sums (value and three gradients each), then onto their targets, a mirrored target its
         // conjugate (`SplitLayout::product_adds`).

@@ -256,7 +256,26 @@ fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state
             best = Some((measure, y, l));
         }
     }
-    let (_, y, (split, plan, layout, _)) = best.expect("the prefix of none is always laid");
+    let (_, y, (mut split, plan, layout, node_work)) = best.expect("the prefix of none is always laid");
+    // The diffusion's L·S (the same first step, on the same measure): read dressed, the step sums the turned
+    // elements and S on the state each step; read on L alone, every node books the element left out in its x_T --
+    // the structure point's as the run's share of the temperature's account.
+    {
+        let mut plain = split.clone();
+        plain.layout.plain_diffusion = true;
+        let mut node = crate::node::flat::Node::template(&layout);
+        let mut buf = FoldScratch::default();
+        work += Work(point_into(&plan, None, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), Some(&plain), &mut buf, &mut node)?.0);
+        let share = node.deviation()[1];
+        let entries: usize = split.layout.folded.iter().map(|f| f.1.len()).sum();
+        let dressing = COMPLEX * (6.0 * f64::from(split.layout.turned) + 4.0 * entries as f64);
+        let dressed = (node_work + dressing) * per_step * factor(account, y, duration, 1.0);
+        let left_out = node_work * per_step * factor(&Account { temperature: account.temperature + share, ..*account }, y, duration, 1.0);
+        if left_out < dressed {
+            plain.record.diffusion_share = share;
+            split = plain;
+        }
+    }
     path.structure.dropped_bound.y = y;
     path.layout = layout;
     // The decay's slots enter Ĝ(t): beats the step reads by node slot (spec §1).
@@ -366,7 +385,7 @@ impl Model {
         let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
         let y = self.structure.dropped_bound.y;
         let factor = |whole: [f64; 2]| {
-            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] };
+            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] + self.split.record.diffusion_share };
             crate::structure::factor(&account, y, self.duration, 1.0)
         };
         let side = ModelSide {

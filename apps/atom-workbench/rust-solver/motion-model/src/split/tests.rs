@@ -60,6 +60,8 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         product_terms: vec![(0, 0, 2, 0.5), (1, 1, 1, 0.5), (0, 1, 1, -0.5), (1, 0, 2, -0.5)],
         product_adds: vec![(0, 0, false), (3, 1, false)],
         crowd: [2, 1],
+        turned: 0,
+        plain_diffusion: false,
         between: vec![1, 2],
         // G = L†L on (1, 1) alone; N(1, 1) = G(1, 1), N(1, 0) = −G(1, 1)·S(1, 0); Γ′(1, 1) = N(1, 1),
         // Γ′(0, 0) = −conj(S(1, 0))·N(1, 0).
@@ -254,6 +256,8 @@ fn split_into_flat_folds_a_turning_element_within_a_part() {
         product_terms: vec![(0, 0, 10, 0.5), (1, 0, 10, -0.5), (1, 1, 5, 0.5), (0, 1, 5, -0.5)],
         product_adds: vec![(0, 0, false), (3, 1, false)],
         crowd: [2, 0],
+        turned: 0,
+        plain_diffusion: false,
         between: vec![5, 10],
         matrix: Default::default(),
     };
@@ -286,4 +290,21 @@ fn split_small_candidates_pair_the_hermitian_partner() {
     assert_eq!((split.cells[&1].clone(), split.sizes[&1].clone()), (vec![(1, 2)], vec![1e-9]));
     assert_eq!(split.small, [(1, vec![(0, 2)]), (2, vec![(2, 0)])].into_iter().collect());
     assert_eq!((split.record.folded, split.record.within), (2, 1));
+}
+
+/// The diffusion read on L alone books L·S as a deviation of the jump elements: per element at most `crowd` terms of
+/// (|L| + δ_L)(|S| + |δS|), gradients by the product rule, each over the size its kind is read against, the larger.
+#[test]
+fn split_plain_diffusion_books_l_times_s() {
+    let m = super::flat::largest_of(1e-3, 2e-3, 4e-3, 6e-3);
+    // exact node (x = 0): values 3·1e-3 (ds counted in s_ds), gradients 3·(1e-3·… ) below
+    let x = super::flat::plain_diffusion_deviation(3, &m, [[9.0, 9.0], [2.0, 0.5]], [0.0, 0.0]);
+    let (value, gradient) = (3.0 * 2.0 * 4e-3 / 2.0, 3.0 * (0.5 * 4e-3 + 2.0 * 6e-3) / 0.5);
+    assert!((x - gradient).abs() < 1e-15 && gradient > value, "{x} {value} {gradient}");
+    // a table node's own deviation widens |L| and |∇L|
+    let y = super::flat::plain_diffusion_deviation(3, &m, [[9.0, 9.0], [2.0, 0.5]], [0.1, 0.2]);
+    assert!((y - 3.0 * (0.5 * 1.2 * 4e-3 + 2.0 * 1.1 * 6e-3) / 0.5).abs() < 1e-15, "{y}");
+    // nothing folded: nothing booked; a move with nothing to be read against is no number of any size
+    assert_eq!(super::flat::plain_diffusion_deviation(3, &super::flat::largest_of(0.0, 0.0, 0.0, 0.0), [[9.0, 9.0], [2.0, 0.5]], [0.0, 0.0]), 0.0);
+    assert!(super::flat::plain_diffusion_deviation(3, &m, [[9.0, 9.0], [2.0, 0.0]], [0.0, 0.0]).is_infinite());
 }
