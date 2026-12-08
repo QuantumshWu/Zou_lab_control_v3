@@ -1,17 +1,23 @@
-//! The F=1/F=2 split (spec `12_structure_fold.md` §6). Owner (`20_ownership.md` §1–§2) of "μ_eff" (`parts_gap`),
+//! The split of the ground states into parts (spec `12_structure_fold.md` §6). Owner (`20_ownership.md` §1–§2) of "μ_eff" (`parts_gap`),
 //! "拆块的范围认证、κ_split" (`certify`), "拆块的二阶项与缀饰" (`split_into_flat`) and of the judgement "拆不拆（整次运行）"
 //! (`certify`).
 //!
+//! **The parts are grown from the matrix** (the rule of 2026-12-07: the rule sees matrix elements, never the name of
+//! a level). Every state of P starts as its own part. A pair of states is asked on every generator cell that joins
+//! them (its slot's Ω_k) and at rest (Ω = 0: a pair no element joins still carries a coherence the jumps feed); where
+//! its gap on some box of the reach, less the Doppler at the box's κ_max, is not a positive number, its two parts
+//! join. The radii grow with the parts, so the pairs are asked again until none joins; joining only brings more
+//! joining, so the result is the finest grouping closed under it. The number of parts is what comes out (the ground
+//! F = 1 and F = 2 on most scenes; a Zeeman-shifted state alone where its shift clears its couplings).
+//!
 //! **One set of elements between parts, one path.** Everything below reads the fold's plan after the drop (B11, B12)
-//! and the structure made from it (`Structure::of_plan`): the parts are the structure's exact blocks cut by the
-//! states' fast parts (`Floquet::state_fast`: the ground F = 1 and F = 2 differ by one φ), numbered once over every
-//! block's parts in block order (`Split::part`); the generator elements between parts are the plan's generator places
-//! whose row and column lie in different parts (`between_cells`); the decay's between parts are the channel
-//! components' products with columns in different parts. A part is a fast part over all of P (the photons' frequency
-//! class: the jumps are cut by it, `structure::layout_of_plan`), and the step's blocks are the exact blocks cut by
-//! the parts (`Split::blocks`): no other numbering. The certificate, the node's targets (`lay_split`), the layout's
-//! cut by part and the step's blocks all read these. The bounds on the reach are the drop's (`structure::CellBounds`
-//! on the plan's own boxes, `Reach::boxes`), the one reach bound.
+//! and the structure made from it (`Structure::of_plan`): the parts are numbered once in the exact blocks' order
+//! (`Split::part`); the generator elements between parts are the plan's generator places whose row and column lie in
+//! different parts (`between_cells`); the decay's between parts are the channel components' products with columns
+//! in different parts. A part lies over all of P (the jumps are cut by it, `structure::layout_of_plan`), and the
+//! step's blocks are the exact blocks cut by the parts (`Split::blocks`): no other numbering. The certificate, the
+//! node's targets (`lay_split`), the layout's cut by part and the step's blocks all read these. The bounds on the
+//! reach are the drop's (`structure::CellBounds` on the plan's own boxes, `Reach::boxes`), the one reach bound.
 //!
 //! **What the split is, and where its error lives** (derivation in `research/FIX_split_unify.md` §9). The split is a
 //! model reduction: the parts' generator to second order in the elements between parts (the frame change S, its
@@ -95,6 +101,8 @@ pub struct SplitRecord {
     pub least_ratio: f64,
     /// The beats folded (every beat with elements between parts).
     pub folded: usize,
+    /// The parts grown from the matrix, over all of P (reader: the result's notes).
+    pub groups: usize,
 }
 
 /// The split of a model, fixed for the run (spec §6.1).
@@ -167,40 +175,19 @@ fn least_modulus(alpha: f64, beta: f64, lo: f64, hi: f64) -> f64 {
     smaller(at(lo), at(hi))
 }
 
-/// The reach certificate and κ_split (spec §6.1; owner "拆块的范围认证、κ_split"; judgement "拆不拆（整次运行）"), on the
-/// plan after the drop and its structure (module documentation). `state_fast` per model state its fast part;
-/// `state_waves` per state of P its wave vector K_a (rad/µm, `fold::frame_wave`, the step's); `reach` the boxes on the
-/// plan's own columns. Guarantee: `split` only for an all-ground model whose every box holds κ_split ≥ κ_max(s_hi)
-/// with every margin a positive number; the reason otherwise; where it splits, the slots with elements between parts
-/// (all folded). Work: per box the cells' bounds and the elements' margins, counted.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64; 2]], state_waves: &[Vec3], kinematics: &Kinematics, reach: &Reach, hbar_over_mass: f64) -> (Split, Vec<usize>, Work) {
+/// The parts, the reach certificate and κ_split (spec §6.1; owner "拆块的范围认证、κ_split"; judgement "拆不拆（整次运行）"),
+/// on the plan after the drop and its structure (module documentation). `state_waves` per state of P its wave vector
+/// K_a (rad/µm, `fold::frame_wave`, the step's); `reach` the boxes on the plan's own columns. Guarantee: the parts
+/// are the finest grouping of P's states whose every pair of states in two parts is apart on every box (module
+/// documentation: grown from the matrix, no name of a level read); `split` only for an all-ground model some exact
+/// block of which holds two parts; the reason otherwise; where it splits, the slots with elements between parts (all
+/// folded). Work: per box the cells' bounds, per sweep the pairs' margins, counted.
+pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec3], kinematics: &Kinematics, reach: &Reach, hbar_over_mass: f64) -> (Split, Vec<usize>, Work) {
     let n = plan.k.len();
     let n2 = n * n;
     if plan.k.iter().any(|&s| s >= motion_atom::GROUND) {
         return (Split::refused("模型含激发态".into()), Vec::new(), Work::default());
     }
-    // The parts: the states by fast part (one number per fast part, ascending), and each exact block cut by them.
-    let fast: std::collections::BTreeSet<[i64; 2]> = plan.k.iter().map(|&s| state_fast[s]).collect();
-    let fast: Vec<[i64; 2]> = fast.into_iter().collect();
-    let part: Vec<u32> = plan.k.iter().map(|&s| fast.iter().position(|f| *f == state_fast[s]).unwrap_or(0) as u32).collect();
-    let parts: Vec<Vec<Vec<usize>>> = structure
-        .blocks
-        .iter()
-        .map(|block| {
-            let mut by: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-            for &i in block {
-                by.entry(part[i]).or_default().push(i);
-            }
-            by.into_values().collect()
-        })
-        .collect();
-    if parts.iter().all(|p| p.len() < 2) {
-        return (Split::refused("每个块里只有一种 F".into()), Vec::new(), Work::default());
-    }
-    let between = between_cells(plan, &part);
-    let slots: Vec<usize> = between.keys().copied().collect();
-    let cells: Vec<Vec<(u16, u16)>> = between.values().cloned().collect();
     // The rest slot's exact diagonal d⁰ + s·t (P's order).
     let (mut d0, mut slope) = (plan.frame_diagonal.clone(), vec![0.0; n]);
     for dct in plan.directs.iter().filter(|d| d.target == crate::fold::TableTarget::Generator) {
@@ -220,41 +207,107 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
             }
         }
     }
-    // Per element between parts its wave |q| = |K_a − K_b + K_k| (the step's frame).
-    let waves: Vec<Vec<f64>> = slots
-        .iter()
-        .zip(&cells)
-        .map(|(&k, list)| list.iter().map(|&(a, c)| (0..3).map(|i| (state_waves[a as usize][i] - state_waves[c as usize][i] + plan.beats[k].wave[i]).powi(2)).sum::<f64>().sqrt()).collect())
-        .collect();
     let (bounds, mut work) = CellBounds::of(plan, kinematics);
-    let mut certificate = Vec::with_capacity(reach.boxes.len());
-    let mut least_ratio = f64::INFINITY;
-    for bx in &reach.boxes {
-        let (b, w) = bounds.on_box(bx);
-        work += w;
-        let (lo, hi) = (bx.s_lo, bx.s_hi);
-        // The parts' spectral radii ρ̄_a: everything else of H in row a within a's part, on every slot -- the rest
-        // diagonal's far part and the generator's other cells (the decay is not in it: module documentation).
+    let on: Vec<crate::structure::BoxBounds> = reach
+        .boxes
+        .iter()
+        .map(|bx| {
+            let (b, w) = bounds.on_box(bx);
+            work += w;
+            b
+        })
+        .collect();
+    // The radii ρ̄_a of a grouping on a box: everything else of H in row a within a's part, on every slot -- the rest
+    // diagonal's far part and the generator's other cells (the decay is not in it: module documentation).
+    let radii_of = |b: &crate::structure::BoxBounds, part: &[u32]| -> Vec<f64> {
         let mut radius = b.far_diagonal.clone();
         for (k, h) in b.h.iter().enumerate() {
             for a in 0..n {
                 radius[a] += (0..n).filter(|&c| part[c] == part[a] && !(k == 0 && c == a)).map(|c| h[a * n + c]).sum::<f64>();
             }
         }
-        work += Work((b.h.len() * n2) as f64);
-        // The generator elements between parts: margins and κ_split.
+        radius
+    };
+    // An element's wave |q| = |K_a − K_c + K_k| (the step's frame) and its gap on a box: the least of its denominator
+    // less the two radii.
+    let wave = |k: usize, a: usize, c: usize| -> f64 { (0..3).map(|i| (state_waves[a][i] - state_waves[c][i] + plan.beats[k].wave[i]).powi(2)).sum::<f64>().sqrt() };
+    let gap = |bi: usize, k: usize, a: usize, c: usize, radius: &[f64]| -> f64 {
+        let bx = &reach.boxes[bi];
+        let denominator = least_modulus(d0[a] - d0[c] - plan.beats[k].value, slope[a] - slope[c], bx.s_lo, bx.s_hi);
+        parts_gap(&[GapElement { a, b: c, denominator }], radius)
+    };
+    // The pairs asked: every generator cell off the diagonal on its slot, and every pair of states at rest (a pair no
+    // element joins still carries a coherence the jumps feed: it is one part unless its energies are apart).
+    let mut asked: Vec<(usize, usize, usize)> = plan.generator_places().into_iter().map(|p| (p as usize / n2, (p as usize % n2) / n, p as usize % n)).filter(|&(_, a, c)| a != c).collect();
+    asked.extend((0..n).flat_map(|a| (a + 1..n).map(move |c| (0, a, c))));
+    asked.sort_unstable();
+    asked.dedup();
+    // The parts, grown from the matrix: every state its own part; a pair not apart on some box -- its gap less the
+    // Doppler at the box's κ_max not a positive number -- joins its two parts; the radii grow with the parts, so the
+    // pairs are asked again until none joins. Joining only brings more joining: the result is the finest grouping
+    // closed under it, whatever the order.
+    let mut part: Vec<u32> = (0..n as u32).collect();
+    loop {
+        let radii: Vec<Vec<f64>> = on.iter().map(|b| radii_of(b, &part)).collect();
+        work += Work((on.len() * plan.beats.len() * n2) as f64);
+        let mut joined = false;
+        for &(k, a, c) in &asked {
+            if part[a] == part[c] {
+                continue;
+            }
+            let doppler = hbar_over_mass * wave(k, a, c);
+            let apart = (0..on.len()).all(|bi| gap(bi, k, a, c, &radii[bi]) - doppler * reach.boxes[bi].kappa_max > 0.0);
+            work += Work((on.len() * 12) as f64);
+            if !apart {
+                let (keep, gone) = (part[a].min(part[c]), part[a].max(part[c]));
+                part.iter_mut().filter(|p| **p == gone).for_each(|p| *p = keep);
+                joined = true;
+            }
+        }
+        if !joined {
+            break;
+        }
+    }
+    // Numbered once in the exact blocks' order (a part may lie over several exact blocks: no element joins them, their
+    // energies do); each exact block cut by them.
+    let mut number: BTreeMap<u32, u32> = BTreeMap::new();
+    for &i in structure.blocks.iter().flatten() {
+        let next = number.len() as u32;
+        number.entry(part[i]).or_insert(next);
+    }
+    let part: Vec<u32> = part.iter().map(|p| number.get(p).copied().unwrap_or(0)).collect();
+    let parts: Vec<Vec<Vec<usize>>> = structure
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut by: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for &i in block {
+                by.entry(part[i]).or_default().push(i);
+            }
+            by.into_values().collect()
+        })
+        .collect();
+    if parts.iter().all(|p| p.len() < 2) {
+        return (Split::refused("每个精确块里的态都分不开，只有一组".into()), Vec::new(), work);
+    }
+    let between = between_cells(plan, &part);
+    let slots: Vec<usize> = between.keys().copied().collect();
+    let cells: Vec<Vec<(u16, u16)>> = between.values().cloned().collect();
+    let mut certificate = Vec::with_capacity(reach.boxes.len());
+    let mut least_ratio = f64::INFINITY;
+    for (bi, bx) in reach.boxes.iter().enumerate() {
+        let (lo, hi) = (bx.s_lo, bx.s_hi);
+        let radius = radii_of(&on[bi], &part);
+        // The generator elements between parts: κ_split, the momentum their gaps hold to.
         let mut ks = f64::INFINITY;
         let mut positive = true;
-        for ((&k, list), q) in slots.iter().zip(&cells).zip(&waves) {
-            let omega_k = plan.beats[k].value;
-            for (&(r, c), &q) in list.iter().zip(q) {
+        for (&k, list) in slots.iter().zip(&cells) {
+            for &(r, c) in list {
                 let (a, c) = (r as usize, c as usize);
-                let denominator = least_modulus(d0[a] - d0[c] - omega_k, slope[a] - slope[c], lo, hi);
-                let g = parts_gap(&[GapElement { a, b: c, denominator }], &radius);
-                let doppler = hbar_over_mass * q;
+                let g = gap(bi, k, a, c, &radius);
+                let doppler = hbar_over_mass * wave(k, a, c);
                 ks = smaller(ks, g / doppler);
-                let margin = g - doppler * bx.kappa_max;
-                positive &= margin > 0.0;
+                positive &= g - doppler * bx.kappa_max > 0.0;
             }
             work += Work((list.len() * 12) as f64);
         }
@@ -265,7 +318,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_fast: &[[i64
         }
         certificate.push(CertifiedBox { s_lo: lo, s_hi: hi, kappa_split: ks });
     }
-    let record = SplitRecord { least_ratio, folded: slots.len(), ..SplitRecord::default() };
+    let record = SplitRecord { least_ratio, folded: slots.len(), groups: 1 + part.iter().copied().max().unwrap_or(0) as usize, ..SplitRecord::default() };
     (Split { split: true, parts, part, certificate, record, ..Split::default() }, slots, work)
 }
 

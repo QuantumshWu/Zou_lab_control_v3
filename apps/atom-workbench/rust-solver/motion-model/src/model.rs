@@ -205,12 +205,12 @@ fn fold_path(
 /// folded, the targets laid on the plan's own slots, the layout laid again with the parts. `state_waves` per state of
 /// P its wave vector.
 /// Work: the reach and the certificate.
-fn split_path(path: &mut FoldPath, scene: &Scene, frame: &Floquet, kinematics: &Kinematics, state_waves: &[Vec3]) -> Result<(Split, Work), String> {
+fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state_waves: &[Vec3]) -> Result<(Split, Work), String> {
     let mut work = Work::default();
     let gone = path.structure.dropped_bound.beats.clone();
     let (reach, w) = Reach::boxes(kinematics, &path.plan.blocks, &path.plan.reach_columns(scene))?;
     work += w;
-    let (mut split, folded, w) = certify(&path.plan, &path.structure, &frame.state_fast, state_waves, kinematics, &reach, scene.hbar_over_mass());
+    let (mut split, folded, w) = certify(&path.plan, &path.structure, state_waves, kinematics, &reach, scene.hbar_over_mass());
     work += w;
     if !split.split {
         return Ok((split, work));
@@ -302,7 +302,7 @@ impl Model {
         let waves = generator_waves(&scene);
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         debug_assert_eq!(path.plan.k, p.states, "P is the plan's K");
-        let (split, w) = if splitting { split_path(&mut path, &scene, &frame, &kinematics, &state_waves)? } else { (Split::refused("不拆的参照".into()), Work::default()) };
+        let (split, w) = if splitting { split_path(&mut path, &scene, &kinematics, &state_waves)? } else { (Split::refused("不拆的参照".into()), Work::default()) };
         work += w;
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         let FoldPath { plan: fold, layout, structure, .. } = path;
