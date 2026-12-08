@@ -137,6 +137,13 @@ fn warmup() -> Result<(), String> {
     }
 }
 
+/// The sources this solver was compiled from, with their hashes: the release packaging compares them with the
+/// source tree (`scripts/numeric-source-manifest.mjs`). Written by `desktop-native/solver/build.rs`.
+#[cfg(feature = "embedded")]
+pub fn embedded_source_manifest() -> &'static str {
+    include_str!(env!("ATOM_NUMERIC_MANIFEST"))
+}
+
 /// Shared JSONL entry used by the ordinary solver executable and the native
 /// desktop executable's isolated --worker process. Numerical code is shared.
 pub fn main() {

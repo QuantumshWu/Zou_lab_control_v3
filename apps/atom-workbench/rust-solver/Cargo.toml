@@ -6,6 +6,10 @@ edition = "2021"
 [workspace]
 members = ["motion-core", "motion-atom", "motion-stats", "motion-model", "motion-step", "motion-solve"]
 
+# Set only by the desktop's embedded build (desktop-native/solver), which compiles src/main.rs as its library.
+[features]
+embedded = []
+
 [dependencies]
 motion-solve = { path = "motion-solve" }
 motion-atom = { path = "motion-atom" }

@@ -10,6 +10,11 @@ build = "build.rs"
 [lib]
 path = "../../rust-solver/src/main.rs"
 
+# This build carries the list of its sources (`embedded_source_manifest`); the plain worker does not.
+[features]
+default = ["embedded"]
+embedded = []
+
 [dependencies]
 # The motion solver: the crates rust-solver/src/main.rs uses, as its own manifest names them.
 motion-solve = { path = "../../rust-solver/motion-solve" }
