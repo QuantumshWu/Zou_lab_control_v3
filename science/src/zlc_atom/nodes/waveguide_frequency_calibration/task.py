@@ -392,7 +392,12 @@ class WaveguideFrequencyCalibration:
                                       "narrow resonances between samples may remain undetected")
                     break
                 acquire("Coarse sweep (checking narrower resonances)", midpoints, len(midpoints))
-        return published, fit, frequencies, curves
+        # Sites are numbered by their coarse peak frequency, so the map, the Figures and the final tones
+        # read in the card's frequency order; sites peaking at one setting keep their sensor order.
+        peaks = [frequencies[measured_peak(frequencies, curve)[0]] for curve in curves.T]
+        order = sorted(range(len(fit.sites)), key=lambda i: peaks[i])
+        fit.reorder(order)
+        return published, fit, frequencies, curves[:, order]
 
     def _fine(self, context, expose, fit, frequencies, coarse):
         # An exposure measures all spots together. For each site's request for a repeat

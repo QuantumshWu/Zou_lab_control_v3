@@ -239,6 +239,14 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(self.card.frequency, 99)
         self.assertFalse(self.camera.capture_state())
 
+    def test_sites_are_numbered_by_frequency(self):
+        self.camera.facet.resonances = (177, 133)  # the upper-left waveguide has the higher frequency
+        self.task.execute(self.context)
+        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
+        self.assertEqual([(row["site"], row["measured_peak_hz"]) for row in rows], [(1, 133), (2, 177)])
+        np.testing.assert_allclose([(row["sensor_x_px"], row["sensor_y_px"]) for row in rows], [(86, 56), (34, 26)], atol=.1)
+        self.assertEqual(self.context.plots["discovery"]["overlay"]["labels"], ["1", "2"])
+
     def test_the_final_file_is_an_addressing_configuration_of_the_confirmed_waveguides(self):
         from zlc_atom.devices.addressing.store import ConfigStore
         result = self.task.execute(self.context)

@@ -44,6 +44,14 @@ class SpatialFit:
     site_review: list[list[str]] = field(default_factory=list)
     _regions: list[_Region] = field(default_factory=list)
 
+    def reorder(self, order) -> None:
+        """Renumber the sites: site k becomes the one that was site ``order[k]``."""
+        inverse = np.argsort(order)
+        for region in self._regions:
+            region.output_indices = [int(inverse[i]) for i in region.output_indices]
+        self.sites = [self.sites[i] for i in order]
+        self.site_review = [self.site_review[i] for i in order]
+
     def signals(self, frame) -> np.ndarray:
         """Solve all overlapping spots together, including when the scan is targeting only one."""
         values = np.empty(len(self.sites), dtype=float)
@@ -391,12 +399,7 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         # response is max-minus-min of the same raw exposures. This records a clipped coarse
         # peak even when no fine frequency revisits it or the caller does not replay every frame.
         fit._check_saturation(region, region.background.astype(float) + response[w])
-    order = sorted(range(len(fit.sites)), key=lambda i: (fit.sites[i][1], fit.sites[i][0]))
-    inverse = np.argsort(order)
-    for region in fit._regions:
-        region.output_indices = [int(inverse[i]) for i in region.output_indices]
-    fit.sites = [fit.sites[i] for i in order]
-    fit.site_review = [fit.site_review[i] for i in order]
+    fit.reorder(sorted(range(len(fit.sites)), key=lambda i: (fit.sites[i][1], fit.sites[i][0])))
     return fit
 
 

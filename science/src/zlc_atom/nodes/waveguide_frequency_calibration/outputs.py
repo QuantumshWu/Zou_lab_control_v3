@@ -66,8 +66,8 @@ def coarse_outputs(context, point, response, frequencies, signals):
 
 def addressing_configuration(awg, rows):
     """The run's result as the addressing card's own configuration, nothing else in it: the scanned output's
-    tones are the waveguides whose peak frequency the run confirmed, tone k the k-th in site order (sensor rows,
-    then columns), labelled by its site.  What the run could not confirm, and why, is in the waveguide map."""
+    tones are the waveguides whose peak frequency the run confirmed, tone k the k-th in site order (by coarse peak
+    frequency), labelled by its site.  What the run could not confirm, and why, is in the waveguide map."""
     confirmed = [row for row in sorted(rows, key=lambda row: row["site"])
                  if row["measured_peak_hz"] is not None and row["converged"]]
     number = awg_index(awg)
