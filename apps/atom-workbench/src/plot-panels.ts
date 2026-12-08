@@ -1,0 +1,76 @@
+// The data plots (ui-design.md §6.16, §6.20): the lab desktop's plot panels, drawn by its plot engine inside this
+// program (desktop-native/src/plots.rs). The page commits a result's Datasets (plot-data.ts) to the program's
+// Runtime and says which panels stand on the board; the board and its cards are the desktop's own code
+// (apps/desktop/ui/src/views/board.ts) over the desktop's own transport, so a panel's Setting, its pointer readout
+// and its pictures are the experiment windows'. Nothing here draws.
+import {Transport} from '../../desktop/ui/src/transport.js';
+import {PanelBoard} from '../../desktop/ui/src/views/board.js';
+import type {PlotDataset} from './plot-data.js';
+
+/** A panel on the board: its name (the card's), the signal it shows, its engine size preset and the unit its
+ * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it). */
+export interface PlotPanel {id:string;signal:string;size:string;xUnit?:string}
+
+/** The run every result's Datasets are committed under: a new result replaces the last. */
+const OWNER='atom';
+
+export class Plots {
+  private readonly transport=new Transport(1);
+  private readonly board=new PanelBoard(this.transport,'plot-panels');
+  /** What the plots could not do, in the engine's words: above the board, gone with the next command that is done. */
+  private readonly refusal=document.createElement('p');
+  /** The plots' node: the host puts it where the plots stand. */
+  readonly root=document.createElement('div');
+  /** The panels the page's view asked for: what each was placed with -- its signal and its time unit -- by which
+   * command, and whether the operator has closed its card since. The document owns which panels stand: a closed
+   * one is not placed again while the view goes on asking for it; it is asked anew when the view asks again
+   * after having dropped it. */
+  private placed=new Map<string,{signal:string;xUnit?:string;request:number;closed:boolean}>();
+  /** The Datasets last committed, as sent. */
+  private committed='';
+
+  constructor(){
+    this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
+    this.root.append(this.refusal,this.board.root);
+    this.transport.attach({
+      state:state=>{
+        // A card the operator closed: commands are answered in order, so a state that answers a panel's
+        // placing or anything after it, and has no row for it, is one after its closing.
+        if(state.panels&&state.request!==undefined)for(const [id,panel] of this.placed)if(state.request>=panel.request&&!state.panels.some(row=>row.id===id))panel.closed=true;
+        this.board.accept(state);
+      },
+      frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
+      shared:event=>this.board.shared(event),releaseMappings:mapping=>this.board.releaseMappings(mapping),
+      changed:()=>{const words=this.transport.lastError;if(this.refusal.textContent!==words)this.refusal.textContent=words;this.refusal.hidden=!words;},
+    });
+    // The pictures are drawn at the device ratio the desktop's are (scale.ts), shown 1:1.
+    if(this.transport.connected)this.transport.send({action:'ready',dpr:Number(document.documentElement.dataset.qtDpr)||devicePixelRatio});
+  }
+  /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
+  get connected():boolean{return this.transport.connected;}
+
+  /** A result's Datasets and the panels now on the board. Datasets that differ from the last committed are
+   * committed: one run, begun with every signal's declaration, one event each, sealed. Panels no longer shown
+   * leave, new ones are placed, a panel shown another signal or time unit is told; one the operator closed stays
+   * closed. */
+  show(datasets:readonly PlotDataset[],panels:readonly PlotPanel[]):void{
+    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){if(!old.closed)this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
+    const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
+    const text=JSON.stringify(run);
+    if(text!==this.committed){this.committed=text;this.transport.send({action:'run',...run});}
+    for(const panel of panels){
+      const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
+      let request=old?.request??0;
+      // What each axis is in the picture is said, not left to the engine's choice: the Point axis is x and
+      // the curves are groups, whatever the Point axis's role and however many curves there are.
+      const point=datasets.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
+      const semantic={kind:'curve',...(point===undefined?{}:{[`fate:point:${point}`]:'x'}),'fate:cell_data:curve':'group'};
+      if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
+      else if(!old.closed){
+        if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
+        if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});
+      }
+      this.placed.set(panel.id,{signal:panel.signal,request,closed:old?.closed??false,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
+    }
+  }
+}

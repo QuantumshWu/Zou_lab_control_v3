@@ -16,13 +16,13 @@ pub fn inspect(window:&Window)->serde_json::Value{
         let at=|x:i32,y:i32|if hit.is_null(){-1}else{SendMessageW(hit,WM_NCHITTEST,0,point(x,y))};
         let hits=json!({"caption":at(100*qt,16*qt),"minimize":at(width-button*5/2,16*qt),"maximize":at(width-button*3/2,16*qt),"close":at(width-button/2,16*qt),"topLeft":at(1,1),"bottom":at(width/2,height-1)});
         if !hit.is_null(){SendMessageW(hit,WM_NCMOUSEMOVE,HTMAXBUTTON as usize,point(width-button*3/2,16*qt));}
-        let hover=crate::frame::caption(window);
+        let hover=zlc_shell::frame::caption(window);
         if !hit.is_null(){SendMessageW(hit,WM_NCLBUTTONDOWN,HTMAXBUTTON as usize,point(width-button*3/2,16*qt));}
-        let pressed=crate::frame::caption(window);
+        let pressed=zlc_shell::frame::caption(window);
         if !hit.is_null(){SendMessageW(hit,WM_NCMOUSELEAVE,0,0);}
-        let clear=crate::frame::caption(window);let mut corner=0i32;
+        let clear=zlc_shell::frame::caption(window);let mut corner=0i32;
         let corner_status=DwmGetWindowAttribute(hwnd,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&mut corner as *mut i32).cast(),4);
         let style=GetWindowLongPtrW(hwnd,GWL_STYLE)as u32;
-        json!({"visible":window.is_visible(),"hitWindows":count,"clientWidth":width,"clientHeight":height,"dpi":dpi,"barDeviceHeight":crate::frame::bar_height(window),"captionStyle":style&WS_CAPTION==WS_CAPTION,"resizeStyle":style&WS_THICKFRAME!=0,"cornerPreference":if corner_status==0{Some(corner)}else{None},"hits":hits,"hover":hover,"pressed":pressed,"clear":clear})
+        json!({"visible":window.is_visible(),"hitWindows":count,"clientWidth":width,"clientHeight":height,"dpi":dpi,"barDeviceHeight":zlc_shell::frame::bar_height(window),"captionStyle":style&WS_CAPTION==WS_CAPTION,"resizeStyle":style&WS_THICKFRAME!=0,"cornerPreference":if corner_status==0{Some(corner)}else{None},"hits":hits,"hover":hover,"pressed":pressed,"clear":clear})
     }
 }

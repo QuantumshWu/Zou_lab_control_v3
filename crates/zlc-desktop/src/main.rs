@@ -5,24 +5,17 @@
 mod diagnostics;
 mod dialog;
 mod figure_file;
-mod delta;
 mod recent_export;
 mod resources;
 mod state_journal;
 mod reply;
-mod pixels;
 mod windows;
 mod science;
-mod overlay;
-mod panels;
 mod derivation;
-mod trace;
 mod archive;
 mod manual;
 mod remote;
 mod record;
-mod chrome;
-mod frame;
 mod workbench_host;
 mod animation;
 mod pulse_host;
@@ -43,6 +36,8 @@ mod cadence;
 mod present;
 mod pointer_queue;
 mod installer;
+use zlc_plot::host::{overlay, panels};
+use zlc_shell::{chrome, delta, frame, pixels, trace};
 
 use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,mpsc,atomic::Ordering}};
 use serde_json::{Map, Value, json};
@@ -2271,41 +2266,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }else{None};
                     // Authoring belongs to the native accepted panel, not to a
                     // solver cache. A missing fit RESULT cannot erase its request.
-                    let mut targets = serde_json::Map::new();
-                    let mut target_requests=serde_json::Map::new();
-                    if let Some(panels) = shown["panels"].as_array() {
-                        for panel in panels {
-                            if let Some(id) = panel["id"].as_str() {
-                                targets.insert(id.to_owned(), panel["target"].clone());
-                                target_requests.insert(id.to_owned(),panel["target_request"].clone());
-                            }
-                        }
-                    }
-                    // A panel the workbench added (a layout, a preview) is prepared with its target.
-                    for (panel, target) in pending_targets.iter().filter(|_| !in_viewer) {
-                        if targets.get(panel).is_none_or(Value::is_null) { targets.insert(panel.clone(), target.clone()); }
-                    }
-                    // A data preview starts from the archive recipe its copy kept.
-                    for (panel, target) in viewers.get(&document).into_iter().flat_map(|viewer| viewer.targets.iter()) {
-                        if targets.get(panel).is_none_or(Value::is_null) { targets.insert(panel.clone(), target.clone()); }
-                    }
-                    if let Some(target) = command["panel"].as_str().and_then(|id| targets.get_mut(id)).filter(|target|target.is_object()) {
-                        for key in ["semantic", "parameters"] {
-                            if let Some(patch) = command[key].as_object() {
-                                if let Some(values) = target[key].as_object_mut() { values.extend(patch.clone()); }
-                            }
-                        }
-                        // Interaction state a client sets directly (selectors, viewport, focus,
-                        // thresholds) replaces the target field, exactly as a gesture would.
-                        for key in ["fit", "size", "selectors", "viewport", "facet_focus", "classifier_thresholds"] {
-                            if let Some(value) = command.get(key) { target[key] = value.clone(); }
-                        }
-                    }
+                    // A panel the workbench added (a layout, a preview) is prepared with its target;
+                    // a data preview starts from the archive recipe its copy kept.
+                    let prepared = pending_targets.iter().filter(|_| !in_viewer)
+                        .chain(viewers.get(&document).into_iter().flat_map(|viewer| viewer.targets.iter()));
+                    let (targets, target_requests) = panels::authored(shown, prepared, &command);
                     command["targets"] = Value::Object(targets);
                     if let Some(candidate)=importing {command["targets"]=Value::Object(candidate.data.targets());}
-                    if !matches!(command["action"].as_str(),Some("describe"|"save"|"ready"|"get_fit")) && command["id"].as_u64().unwrap_or(0)!=0 {
-                        if let Some(panel)=command["panel"].as_str() {target_requests.insert(panel.to_owned(),command["id"].clone());}
-                    }
                     command["target_requests"]=Value::Object(target_requests);
                     command["published_outputs"]=Value::Object(workbench.published_outputs());
                     if let Some(candidate)=importing {

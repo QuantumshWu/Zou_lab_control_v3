@@ -11,6 +11,8 @@ export const POPULATION_GROUPS=[
 /** 丢失: a motion result's probability that the atom has left the trap, a curve beside the states'
  * (each the probability that the atom is held and in that state): together they add up to one. */
 export const LOSS_CURVE={id:'loss',label:'丢失'} as const;
+/** What a plot calls the curves whose label here is Chinese: a plot's text is English (ui-design.md §6.24). */
+export const PLOT_LABELS:Readonly<Record<string,string>>={'F:excited':'Excited',[LOSS_CURVE.id]:'Lost'};
 /** The curves a scene may show besides single states: the F groups, and with motion 丢失. */
 export const DERIVED_CURVE_IDS:readonly string[]=[...POPULATION_GROUPS.map(g=>g.id),LOSS_CURVE.id];
 /** The curves shown: the chosen states, then the chosen derived curves; 丢失 only with motion (`motion`

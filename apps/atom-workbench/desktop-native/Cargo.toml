@@ -20,13 +20,34 @@ sha2 = "=0.10.9"
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 atom-lindblad-embedded = { path = "solver", optional = true }
+# The data plots: the lab desktop's plot engine with its Runtime and panels (src/plots.rs), and the lab
+# desktop's window shell: frame, icon and the pixels' way into the page (src/host.rs).
+zlc-plot = { path = "../../../crates/zlc-plot" }
+zlc-shell = { path = "../../../crates/zlc-shell" }
+zlc-text = { path = "../../../crates/zlc-text" }
 
 [build-dependencies]
 zlc-resources = { path = "../../../crates/zlc-resources" }
-sha2 = "=0.10.9"
-serde_json = "1"
 
 [profile.release]
 opt-level = 3
 codegen-units = 1
 lto = "thin"
+
+# The plot engine is the largest part of this EXE (measured by link map: zlc-plot alone 9.0 MB of 20.6 MB of code at
+# opt-level 3; its projection kernels are generated per number type and reduction, for the lab's images and long
+# histories). This program draws a few curves of a thousand points, so the engine's crates are built for size here:
+# host 24,578,560 -> 21,762,048 bytes, commit-to-pixels unchanged (57 ms against 56 ms, one run each). The solver
+# and everything else stay at opt-level 3; the lab desktop's own build is untouched.
+[profile.release.package.zlc-plot]
+opt-level = "s"
+[profile.release.package.zlc-core]
+opt-level = "s"
+[profile.release.package.zlc-render]
+opt-level = "s"
+[profile.release.package.zlc-figure]
+opt-level = "s"
+[profile.release.package.zlc-agg]
+opt-level = "s"
+[profile.release.package.zlc-mathtext]
+opt-level = "s"

@@ -29,12 +29,13 @@ files.set('app/dist/index.html',Buffer.from(nativeIndex));source.packaging={kind
 const indexOutput=source.outputs.find(file=>file.path==='index.html');indexOutput.sha256=sha(nativeIndex);indexOutput.bytes=Buffer.byteLength(nativeIndex);
 files.set('app/dist/ui-source-manifest.json',Buffer.from(JSON.stringify(source,null,2)+'\n'));
 const icon=await readFile(join(source.source.repositoryRoot,'crates/zlc-desktop/assets/zlc.ico'));
-if(backend.windowChromeSource?.schema!=='zlc-shared-window-chrome/1')throw Error('The native host lacks the shared v3 window frame; rebuild it.');
-for(const file of backend.windowChromeSource.files)if(sha(await readFile(join(source.source.repositoryRoot,file.path)))!==file.sha256)throw Error('Compiled v3 native frame is stale: '+file.path);
 if(!files.get('app/dist/zlc.ico').equals(icon))throw Error('Application icon differs from current v3.');
 if(backend.v3IconSha256!==sha(icon))throw Error('Compiled native icon is stale; rebuild against the current v3 icon.');
 const add=async(name,path)=>files.set(name,await readFile(path));
 async function addTree(name,path){for(const file of await readdir(path,{withFileTypes:true})){if(file.isDirectory())await addTree(name+'/'+file.name,join(path,file.name));else if(file.isFile())await add(name+'/'+file.name,join(path,file.name));}}
+// The plot engine's fonts (crates/zlc-plot/fonts, their licences among them): provided from memory
+// to the engine where it looks for its shipped fonts (desktop-native/src/plots.rs).
+await addTree('fonts',join(source.source.repositoryRoot,'crates/zlc-plot/fonts'));
 await add('licenses/KaTeX.txt',join(app,'node_modules/katex/LICENSE'));
 await add('licenses/Microsoft-WebView2.html',join(app,'native/licenses/Microsoft-WebView2.html'));
 const common=execFileSync('git',['rev-parse','--path-format=absolute','--git-common-dir'],{cwd:app,encoding:'utf8'}).trim(),tools=process.env.ZLC_V3_TOOLS??join(dirname(common),'.tools'),rust=join(tools,'rust-1.99.1-x86_64-pc-windows-gnu/bin');

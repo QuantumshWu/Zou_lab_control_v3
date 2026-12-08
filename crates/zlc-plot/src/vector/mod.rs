@@ -233,7 +233,7 @@ impl VectorBackend {
         let mut glyphs = Vec::with_capacity(parse.glyphs.len());
         for g in &parse.glyphs {
             let path = g.font_file.clone();
-            let face = self.face(&path.to_string_lossy(), || std::fs::read(&path).map(Arc::new).map_err(|e| format!("{}: {e}", path.display())))?;
+            let face = self.face(&path.to_string_lossy(), || zlc_text::files::read(&path).map_err(|e| format!("{}: {e}", path.display())))?;
             let gid = u16::try_from(g.glyph_id).map_err(|_| err("a glyph index beyond 65535"))?;
             let text = char::from_u32(g.num).map(String::from).unwrap_or_default();
             self.page.faces[face].used.entry(gid).or_insert(text);

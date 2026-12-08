@@ -5,7 +5,7 @@
 import {Readout} from '../../desktop/ui/src/fluent/readout.js';
 import {TreeCombo,type TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
 import {element} from '../../desktop/ui/src/fluent/dom.js';
-import type {Scene} from './types.js';
+import type {LightScene,Scene} from './types.js';
 import {FREQUENCY_UNITS,TEMPERATURE_EQUIVALENT_UNITS,WAVELENGTH_UNITS,baseName,baseValue,difference,inUnit,isTemperatureEquivalentUnit,isWavelengthUnit,parseBase,readoutText,
   type FrequencyBase,type FrequencyUnit,type FrequencyValue} from './frequency-value.js';
 import {naturalDetuningUnit} from './laser-frequency.js';
@@ -49,7 +49,7 @@ export class FrequencyReadout{
   readonly unit:TreeCombo;
   readonly base:TreeCombo|undefined;
   readonly baseLabel=element('span','frequency-base-label','相对');
-  private last:{value:FrequencyValue|undefined;scene:Pick<Scene,'lasers'|'referenceFrequencies'>}|undefined;
+  private last:{value:FrequencyValue|undefined;scene:LightScene&Pick<Scene,'referenceFrequencies'>}|undefined;
   private automaticWords:string|null=null;
   constructor(readonly key:string,private prefs:ReadoutPreferences,private options:ReadoutOptions){
     this.readout.root.classList.add('frequency-reading');
@@ -64,7 +64,7 @@ export class FrequencyReadout{
   chosenUnit():FrequencyUnit|undefined{return this.prefs.get(this.key).unit;}
   /** The base the reading is relative to and its frequency: the operator's, else the readout's
    * default (a base whose frequency is gone reads absolutely); undefined while the automatic base stands. */
-  fixedBase(scene:Pick<Scene,'lasers'|'referenceFrequencies'>):{base:FrequencyBase;value:FrequencyValue}|undefined{
+  fixedBase(scene:LightScene&Pick<Scene,'referenceFrequencies'>):{base:FrequencyBase;value:FrequencyValue}|undefined{
     const key=this.chosenBase();if(key===undefined&&this.options.automatic)return undefined;
     const base=parseBase(key??this.options.defaultBase??'absolute'),value=base&&baseValue(base,scene);
     return base&&value?{base,value}:{base:{kind:'absolute'},value:baseValue({kind:'absolute'},scene)!};
@@ -76,7 +76,7 @@ export class FrequencyReadout{
     if(chosen&&offered)return chosen;
     return Number.isFinite(reading)?naturalDetuningUnit(reading):'MHz';
   }
-  show(value:FrequencyValue|undefined,scene:Pick<Scene,'lasers'|'referenceFrequencies'>):void{this.last={value,scene};this.refresh();}
+  show(value:FrequencyValue|undefined,scene:LightScene&Pick<Scene,'referenceFrequencies'>):void{this.last={value,scene};this.refresh();}
   private refresh():void{
     if(!this.last)return;
     const {value,scene}=this.last,fixed=this.fixedBase(scene),automatic=this.options.automatic?.();

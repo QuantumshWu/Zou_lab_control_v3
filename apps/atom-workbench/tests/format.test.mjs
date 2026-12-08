@@ -41,5 +41,5 @@ test('known solver sentences are shown in Chinese; unknown text is kept',()=>{
   assert.equal(solverText('an unforeseen native message'),'an unforeseen native message');
   // The hint of lost checkpoints (adapter.rs `lost_checkpoints`) carries its first reason in these words.
   const hint='2 个中间结果没有生成（首个原因：The trajectory duration must be a positive finite time）';
-  assert.equal(solverText(hint),'2 个中间结果没有生成（首个原因：轨迹时长必须是正的有限时间）');
+  assert.equal(solverText(hint),'2 个中间结果没有生成（首个原因：时长应为正的有限值）');
 });

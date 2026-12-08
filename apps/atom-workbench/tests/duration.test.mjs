@@ -4,7 +4,7 @@ import {durationReading,durationText,durationValue,setDuration} from '../dist/js
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
-import {populationLayout} from '../dist/js/atom-workbench/src/population-chart.js';
+import {timeAxisUnit} from '../dist/js/atom-workbench/src/plot-data.js';
 test('the duration is an input: a unit picked for it keeps its digits, a new duration solved anew',()=>{
  const s=defaultScene(),d=s.dynamics;setDuration(d,10,'μs');const key=trajectoryInputsKey(s,d);
  // 总时长 10 μs read in ms is 10 ms: the digits stay, the quantity and the request change.
@@ -37,7 +37,7 @@ test('sample count roundtrips and changes the output request independently of ti
  assert.equal(MAXIMUM_SAMPLES,2000);
  for(const count of [1,2001,2002,3.5]){s.dynamics.samples=count;assert.throws(()=>validateScene(JSON.parse(JSON.stringify(s))),/dynamics\.samples/,String(count));}
 });
-test('chart axes follow the selected time unit for long simulations',()=>{
- const data={timesUs:[0,2.5e6,5e6],populations:{g:[1,1,1]},totalExcited:[0,0,0]};
- const layout=populationLayout(data,['g'],{timeUnit:'s'});assert.equal(layout.unit.name,'s');assert.equal(layout.maxTime*layout.unit.factor,5);
+test('a plot\'s time axis is shown in the selected time unit, else the one that fits its span (the engine\'s unit words)',()=>{
+ assert.equal(timeAxisUnit([0,2.5e6,5e6],'s'),'s');assert.equal(timeAxisUnit([0,2.5e6,5e6]),'s');
+ assert.equal(timeAxisUnit([0,50,100],'μs'),'\u00b5s');assert.equal(timeAxisUnit([0,50,100],'ms'),'ms');
 });

@@ -67,7 +67,10 @@ export class Transport {
   readonly webview = window.chrome?.webview;
   /** Served to a browser by Browser sharing (share.rs): it watches, it never commands. */
   readonly shared = document.documentElement.dataset.share === "1";
-  readonly connected = this.shared || Boolean(window.chrome?.webview && window.ipc);
+  /** Served to a browser by a program's windowless plot service: the page receives as a shared view does
+   * (the event stream, each picture fetched) and its commands go back to the service. */
+  readonly served = document.documentElement.dataset.served === "1";
+  readonly connected = this.shared || this.served || Boolean(window.chrome?.webview && window.ipc);
   /** The shared view's ticket for pictures, once the operator allowed it. */
   private token = "";
   /** Per panel: the newest picture told of, and whether one is on its way. */
@@ -91,7 +94,7 @@ export class Transport {
 
   attach(handlers: Handlers): void {
     this.handlers = handlers;
-    if (this.shared) { this.watch(); return; }
+    if (this.shared || this.served) { this.watch(); return; }
     this.webview?.addEventListener("sharedbufferreceived", event => handlers.shared(event as SharedBuffer));
     this.webview?.addEventListener("message", event => {
       try { this.receive(typeof event.data === "string" ? JSON.parse(event.data) : event.data); }
@@ -107,9 +110,11 @@ export class Transport {
       if (command.action !== "pointer" && command.action !== "frontend_error" && command.action !== "journal") this.note(READ_ONLY, "warning");
       return id;
     }
-    if (!window.ipc) { this.lastError = "The native desktop connection is unavailable."; this.handlers?.changed(); return id; }
+    if (!this.served && !window.ipc) { this.lastError = "The native desktop connection is unavailable."; this.handlers?.changed(); return id; }
     if (feedback) { this.pending.set(id, feedback); this.lastError = ""; this.notice = null; this.handlers?.changed(); }
-    window.ipc.postMessage(JSON.stringify({ id, ...command }));
+    const text = JSON.stringify({ id, ...command });
+    if (this.served) void fetch("command", { method: "POST", body: text }).catch(error => { this.lastError = `The plot service is unavailable: ${error instanceof Error ? error.message : String(error)}`; this.handlers?.changed(); });
+    else window.ipc!.postMessage(text);
     return id;
   }
 
@@ -217,9 +222,12 @@ export class Transport {
       if (message.type === "pending") this.notice = [String(message.message), "warning"];
       else if (message.type === "hello") {
         this.token = String(message.token);
-        // The pictures are drawn at the operator's pixel ratio; they show at its size here.
-        document.documentElement.dataset.frameScale = String(Number(message.dpr) || 1);
-        this.notice = ["Shared view of the experiment computer: watching only", "idle"];
+        // A served page's pictures are drawn at its own pixel ratio (its `ready` says it).
+        if (this.shared) {
+          // The pictures are drawn at the operator's pixel ratio; they show at its size here.
+          document.documentElement.dataset.frameScale = String(Number(message.dpr) || 1);
+          this.notice = ["Shared view of the experiment computer: watching only", "idle"];
+        }
       } else if (message.type === "closed") {
         stream.close();
         this.token = "";
@@ -227,7 +235,8 @@ export class Transport {
       } else if (message.type === "frame") {
         this.wanted.set(String(message.panel), message as unknown as Frame);
         void this.fetchPicture(String(message.panel));
-      } else if (message.type === "state") this.handlers?.state(message as unknown as State);
+      } else if (this.served) { this.receive(message); return; }
+      else if (message.type === "state") this.handlers?.state(message as unknown as State);
       this.handlers?.changed();
     };
     stream.onerror = () => {

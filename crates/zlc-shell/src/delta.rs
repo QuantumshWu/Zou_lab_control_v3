@@ -11,6 +11,9 @@ use serde_json::{Map, Value};
 /// Keys of a state message that belong to the message, not to the document.
 pub const ENVELOPE: [&str; 4] = ["type", "request", "error", "result"];
 
+/// Whether a message answers a request (a positive id): request 0, or none, is no request.
+pub fn answers(request: &Value) -> Option<u64> { request.as_u64().filter(|request| *request > 0) }
+
 #[derive(Default)]
 pub struct Sent { sections: Map<String, Value> }
 
@@ -45,7 +48,7 @@ impl Sent {
             }
             if changes.0.len() != before { changed(key); }
         }
-        let request = state.get("request").filter(|request| crate::reply::answers(request).is_some());
+        let request = state.get("request").filter(|request| answers(request).is_some());
         let error = state.get("error").is_some_and(|error| !error.is_null());
         if changes.0.is_empty() && !request.is_some_and(&owns) && !(error && request.is_none()) { return None; }
         let envelope: Map<String, Value> = ENVELOPE.iter().filter_map(|key| state.get(*key).map(|value| ((*key).to_owned(), value.clone()))).collect();

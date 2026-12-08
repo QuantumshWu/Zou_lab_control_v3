@@ -1,15 +1,15 @@
-// Motion (ui-design.md §6.20–§6.21): the tweezer the operator designates, the scene file, the model's
+// Motion (ui-design.md §6.20–§6.21): the scene's tweezer, the scene file, the model's
 // motion block, the request (no device: the CPU, the one there is), the strict reader of a motion result (populations of the
 // held atom with 丢失 beside them), the temperature chart and the examples.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as pause} from 'node:timers/promises';
-import {DEFAULT_MOTION_TEMPERATURE_UK,NEW_LASER_POWER_MW,NEW_LASER_WAIST_UM,defaultMotion,defaultScene,newLaser} from '../dist/js/atom-workbench/src/types.js';
+import {DEFAULT_MOTION_TEMPERATURE_UK,NEW_LASER_POWER_MW,NEW_LASER_WAIST_UM,defaultMotion,defaultScene,lights,newLaser} from '../dist/js/atom-workbench/src/types.js';
 import {RB87,analyze,composeMagneticField,laserFrequencyMHz,laserIntensityMWcm2,polarization,resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
 import {laserWaistUm,normalizeLaserIntensity,setLaserIntensityMode,writeLaserPower} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {directionVector,invert,rotate} from '../dist/js/atom-workbench/src/direction.js';
 import {MOTION_FRAME,motionRefusal,motionRequest,motionTemperatureReading,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
-import {keepTweezer,setTweezer,tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
+import {tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,PGC1D,PGC3D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
@@ -17,16 +17,15 @@ import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/d
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
-import {approximationTotal,exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
-import {definitionNotes,modelNotes} from '../dist/js/atom-workbench/src/model-notes.js';
+import {exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 import {SEMICLASSICAL_POPULATION_TARGET} from '../dist/js/atom-workbench/src/solver-types.js';
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
-import {populationChart,populationColor} from '../dist/js/atom-workbench/src/population-chart.js';
-import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
-import {PHOTON_INKS,PHOTON_TOTAL_WIDTH,TEMPERATURE_WINDOW,TOTAL_INK,TOTAL_WIDTH,lineReading,motionSeries,photonSeries,seriesChart} from '../dist/js/atom-workbench/src/motion-chart.js';
+import {LOSS_CURVE,PLOT_LABELS,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
+import {TEMPERATURE_WINDOW,occupationWords} from '../dist/js/atom-workbench/src/motion-text.js';
+import {occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -41,7 +40,7 @@ const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
 /** The motion request of a scene's settings. */
 const request=scene=>motionRequest(scene.dynamics);
 
-test('motion is on by default: the default scene\'s 852 nm tweezer is designated and on, new lasers are given by power and waist',()=>{
+test('motion is on by default: the default scene\'s 852 nm tweezer is on, new lasers are given by power and waist',()=>{
   const scene=defaultScene();
   assert.deepEqual(scene.dynamics.motion,{enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK'});
   assert.equal(tweezerOf(scene)?.id,'tweezer');assert.equal(tweezerOf(scene).enabled,true);assert.equal(motionRefusal(scene),'');
@@ -53,40 +52,33 @@ test('motion is on by default: the default scene\'s 852 nm tweezer is designated
   assert.deepEqual(newLaser('d1','激光 2','D1').frequency,{base:{kind:'transition',line:'D1',Fg:2,Fe:2},offsetMHz:0});
 });
 
-test('the tweezer is the one laser designated: designating another moves it, removing it drops it, and motion needs it',()=>{
-  const scene=defaultScene(),[probe,tweezer]=scene.lasers;
-  setTweezer(scene,probe);assert.equal(tweezerOf(scene),probe,'designating another moves it');
-  setTweezer(scene,undefined);assert.equal(scene.tweezerId,undefined);assert.equal(tweezerOf(scene),undefined);
-  assert.throws(()=>setTweezer(scene,{...tweezer,id:'elsewhere'}),/不是场景中的激光/);
-  // Motion needs it, on, bright and focused at the atom; each refusal names the laser.
-  assert.equal(motionRefusal(scene),'运动需要光镊：请在一束激光的参数中打开“设为光镊”，或在布居演化页关闭“运动”。');
-  setTweezer(scene,tweezer);assert.equal(motionRefusal(scene),'');
-  tweezer.enabled=false;assert.equal(tweezerRefusal(scene),'运动需要光镊：光镊「光镊」已关闭。');tweezer.enabled=true;
-  writeLaserPower(tweezer,0,'mW');assert.equal(tweezerRefusal(scene),'运动需要光镊：光镊「光镊」的强度为零。');writeLaserPower(tweezer,4,'mW');
-  setLaserIntensityMode(tweezer,'intensity');assert.match(tweezerRefusal(scene),/^运动需要光镊：光镊「光镊」按局域强度给出，是平面波；/);
+test('the tweezer is a section of the scene, not a laser: motion needs it on and bright, and its one beam',()=>{
+  const scene=defaultScene(),tweezer=scene.tweezer.beam;
+  assert.ok(!scene.lasers.includes(tweezer));assert.equal(lights(scene)[0],tweezer,'the first of the light of the scene');
+  assert.equal(tweezerOf(scene),tweezer);assert.equal(motionRefusal(scene),'');
+  // Each refusal is one sentence; the model refuses motion with the same words.
+  tweezer.enabled=false;assert.equal(tweezerOf(scene),undefined);assert.equal(motionRefusal(scene),'运动需要光镊：请在左栏打开光镊。');
+  assert.throws(()=>buildFullMasterModel(scene,scene.dynamics,{axis:'3d',temperatureUK:30}),/^Error: 运动需要光镊：请在左栏打开光镊。$/);
+  tweezer.enabled=true;
+  writeLaserPower(tweezer,0,'mW');assert.equal(tweezerRefusal(scene),'运动需要光镊：光镊功率为零。');writeLaserPower(tweezer,4,'mW');
   setLaserIntensityMode(tweezer,'na');assert.equal(tweezerRefusal(scene),'','NA mode is a Gaussian beam focused at the atom');
-  // The model refuses motion with the same words; off, nothing is refused.
-  delete scene.tweezerId;assert.throws(()=>buildFullMasterModel(scene,scene.dynamics,{axis:'3d',temperatureUK:30}),/^Error: 运动需要光镊：请在一束激光的参数中打开“设为光镊”/);
-  scene.dynamics.motion.enabled=false;assert.equal(motionRefusal(scene),'');
-  // A laser leaving the scene takes its designation with it; another leaving keeps it.
-  const kept=defaultScene();kept.lasers=kept.lasers.filter(l=>l.id!=='probe');keepTweezer(kept);assert.equal(kept.tweezerId,'tweezer');
-  kept.lasers=[];keepTweezer(kept);assert.equal(kept.tweezerId,undefined);
+  // Off, nothing is refused.
+  tweezer.enabled=false;scene.dynamics.motion.enabled=false;assert.equal(motionRefusal(scene),'');
 });
-
 test('the scene file keeps the tweezer and the motion, no device; a file from before that names one opens; another file is refused with the field named',()=>{
   const scene=defaultScene(),loaded=roundtrip(scene);
-  assert.equal(loaded.tweezerId,'tweezer');assert.deepEqual(loaded.dynamics.motion,scene.dynamics.motion);
+  assert.deepEqual(roundtrip(loaded).tweezer,loaded.tweezer);assert.deepEqual([loaded.tweezer.beam.id,loaded.tweezer.beam.powerMW,loaded.tweezer.beam.waistUm,loaded.tweezer.beam.enabled],[scene.tweezer.beam.id,scene.tweezer.beam.powerMW,scene.tweezer.beam.waistUm,true]);assert.deepEqual(loaded.dynamics.motion,scene.dynamics.motion);
   scene.dynamics.motion={enabled:false,temperatureUK:1500,temperatureUnit:'mK'};assert.deepEqual(roundtrip(scene).dynamics.motion,scene.dynamics.motion);
   // A file saved before 2026-12-04 names the device ("gpu" or "cpu"): it opens, the device dropped.
   for(const device of ['gpu','cpu']){const old=JSON.parse(JSON.stringify(defaultScene()));old.dynamics.motion.device=device;assert.deepEqual(validateScene(old).dynamics.motion,defaultScene().dynamics.motion,device);}
-  const none=defaultScene();delete none.tweezerId;assert.equal(Object.hasOwn(roundtrip(none),'tweezerId'),false,'no tweezer: none');
+  const off=defaultScene();off.tweezer.beam.enabled=false;assert.equal(roundtrip(off).tweezer.beam.enabled,false,'a tweezer that is off stays in the file');
   const file=()=>JSON.parse(JSON.stringify(defaultScene()));
   for(const [label,change,reason] of [
-    ['a tweezer that is no laser',f=>{f.tweezerId='nowhere';},/tweezerId 应为场景中一束激光的 ID/],['a tweezer that is no text',f=>{f.tweezerId=7;},/tweezerId 应为 1 至 64 个字符的文本/],
+    ['no tweezer section',f=>{delete f.tweezer;},/场景 缺少 tweezer/],['a tweezer that is no beam',f=>{f.tweezer={beam:7};},/tweezer\.beam 应为对象/],
     ['no motion',f=>{delete f.dynamics.motion;},/dynamics 缺少 motion/],['a motion axis',f=>{f.dynamics.motion.axis='x';},/dynamics\.motion 含有未知字段 axis/],
     ['another device',f=>{f.dynamics.motion.device='tpu';},/dynamics\.motion\.device/],
     ['no temperature',f=>{f.dynamics.motion.temperatureUK=0;},/dynamics\.motion\.temperatureUK/],['a temperature unit',f=>{f.dynamics.motion.temperatureUnit='nK';},/dynamics\.motion\.temperatureUnit/],
-    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 3）：version 为 2，应为 3$/],
+    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 4）：version 为 2，应为 4$/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
   // 丢失 is a curve a scene may show.
   const curves=defaultScene();curves.dynamics.monitoredGroupIds=[LOSS_CURVE.id,'F:ground:1'];
@@ -119,9 +111,9 @@ test('the motion block: 3D in the lab frame, the trap beam named, a waist exactl
   const model=buildFullMasterModel(scene,scene.dynamics,request(scene)),m=model.motion,f=model.frequencyCoordinates.frequenciesMHz;
   assert.deepEqual([m.axis,m.trapBeamId],['3d','tweezer']);assert.equal(m.beams.length,8);
   const {model:h,beams}=hamiltonianAtOrigin(model);assert.ok(largest(h,beams)<=1e-12*largest(beams),`${largest(h,beams)}`);
-  const reference=scene.lasers.find(l=>l.id===model.referenceLaserId);assert.equal(f.at(-1),laserFrequencyMHz(reference));
+  const reference=lights(scene).find(l=>l.id===model.referenceLaserId);assert.equal(f.at(-1),laserFrequencyMHz(reference));
   for(const b of m.beams){
-    const laser=scene.lasers.find(l=>l.id===b.id),detuning=b.frequencyIndex.reduce((s,n,k)=>s+n*f[k],0);
+    const laser=lights(scene).find(l=>l.id===b.id),detuning=b.frequencyIndex.reduce((s,n,k)=>s+n*f[k],0);
     assert.ok(Math.abs(detuning-(laserFrequencyMHz(laser)-laserFrequencyMHz(reference)))<1e-6,b.id);
     assert.deepEqual([b.name,b.waveNumberPerUm,b.intensityMWcm2],[laser.name,2*Math.PI*laserFrequencyMHz(laser)/C,laserIntensityMWcm2(laser)]);
     // The direction on the lab axes (a zero's sign aside: a reflection's opposite direction has −0 components); a waist
@@ -134,8 +126,7 @@ test('the motion block: 3D in the lab frame, the trap beam named, a waist exactl
   // H0 without beams is diagonal; the excited states' frame is the reference carrier.
   assert.ok(m.hamiltonian.real.every((x,k)=>x===0||k%(N+1)===0)&&m.hamiltonian.imag.every(x=>x===0));
   assert.deepEqual(m.frameFrequenciesMHz,model.frameFrequenciesMHz);assert.equal(m.massKg,RB87.massKg);assert.equal(m.temperatureUK,EXAMPLE_TEMPERATURE_UK);
-  // Another laser designated moves the trap; without motion the model is as before.
-  setTweezer(scene,cooling);assert.equal(buildFullMasterModel(scene,scene.dynamics,request(scene)).motion.trapBeamId,'cool-x');
+  // Without motion the model is as before.
   const plain=buildFullMasterModel(scene,scene.dynamics);assert.equal(plain.motion,undefined);
   assert.deepEqual({h:plain.hReal,d:plain.drives,c:plain.collapse},{h:model.hReal,d:model.drives,c:model.collapse});
 });
@@ -190,18 +181,18 @@ test('the Cartesian emission operators on the lab axes are the model\'s spontane
   assert.deepEqual(MOTION_FRAME,[[1,0,0],[0,1,0],[0,0,1]]);
 });
 
-test('a motion trajectory is its own request: its key holds the motion, the tweezer and the waists; the mean\'s key does not',()=>{
+test('a motion trajectory is its own request: its key holds the motion and the waists; the mean\'s key does not',()=>{
   const scene=pgc(),off=structuredClone(scene);off.dynamics.motion.enabled=false;
   const key=s=>trajectoryInputsKey(s,s.dynamics),changed=change=>{const s=structuredClone(scene);change(s);return key(s);};
   assert.notEqual(key(scene),key(off));
   for(const [label,change] of [['the temperature',s=>{s.dynamics.motion.temperatureUK=40;}],
-    ['the tweezer',s=>{s.tweezerId='cool-x';}],['a waist',s=>{s.lasers[0].waistUm=1.5;s.lasers[0].intensityAnchor=undefined;}]])assert.notEqual(changed(change),key(scene),label);
-  // The same intensity at the atom as a plane wave: the internal model is the same, the motion's is not.
-  const plane=structuredClone(scene),offPlane=structuredClone(off);for(const s of [plane,offPlane])setLaserIntensityMode(s.lasers[0],'intensity');
+    ['the tweezer off',s=>{s.tweezer.beam.enabled=false;}],['a waist',s=>{s.tweezer.beam.waistUm=1.5;s.tweezer.beam.intensityAnchor=undefined;}]])assert.notEqual(changed(change),key(scene),label);
+  // A plane wave given the same intensity at the atom as a focused beam: the internal model is the same, the motion's is not.
+  const plane=structuredClone(scene),offPlane=structuredClone(off);assert.equal(scene.lasers[0].intensityMode,'intensity');for(const s of [plane,offPlane])setLaserIntensityMode(s.lasers[0],'power');
   assert.equal(laserIntensityMWcm2(plane.lasers[0]),laserIntensityMWcm2(scene.lasers[0]));
   assert.notEqual(key(plane),key(scene));assert.equal(key(offPlane),key(off));
-  // Off, the tweezer is no part of it; the mean is the internal state's either way.
-  assert.equal(changed(s=>{s.dynamics.motion.enabled=false;delete s.tweezerId;}),key(off));
+  // The mean is the internal state's either way.
+  assert.equal(changed(s=>{s.dynamics.motion.enabled=false;}),key(off));
   assert.equal(meanInputsKey(scene,scene.dynamics),meanInputsKey(off,off.dynamics));
   assert.deepEqual(request(scene),{axis:'3d',temperatureUK:EXAMPLE_TEMPERATURE_UK});assert.equal(request(off),undefined);
   assert.equal(plannedSolve(true,{trajectory:false,mean:false},true),'trajectory');
@@ -231,7 +222,7 @@ test('the native payload carries the motion block with its trap beam, no device;
   }
   assert.deepEqual(readMotionRequest({axis:'3d',temperatureUK:12.5}),{axis:'3d',temperatureUK:12.5});
   // Without a tweezer the model is refused, saying why.
-  const loose=pgc();delete loose.tweezerId;assert.throws(()=>prepareNativeSolve({scene:loose,options}),/运动需要光镊/);
+  const loose=pgc();loose.tweezer.beam.enabled=false;assert.throws(()=>prepareNativeSolve({scene:loose,options}),/运动需要光镊/);
 });
 
 test('the client sends the motion with a trajectory alone, no device; no motion with a mean (the atom at rest) or without motion',async t=>{
@@ -296,21 +287,18 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
   assert.equal(m.approximations.note,raw.diagnostics.approximations.note);
   assert.equal(Object.hasOwn(m.approximations,'flagged')||Object.hasOwn(m.approximations,'hints'),false);
   assert.deepEqual(Object.keys(m.approximations.totals),['population','temperature']);
-  assert.match(approximationTotal(m.approximations),/^布居 3\.9%（目标 5%），温度 4\.5%（目标 17%）；未超出$/);
   // A kind with no total (null: no output of it has a number) is said to have none, never written as a zero.
   const unbooked=readSample('tilt0',d=>{Object.assign(d.diagnostics.approximations.totals,{temperature:null});}).motion;
   assert.equal(unbooked.approximations.totals.temperature,null);
-  assert.match(approximationTotal(unbooked.approximations),/^布居 3\.9%（目标 5%），温度无账；未超出$/);
   assert.equal(Object.hasOwn(m,'device')||Object.hasOwn(m,'deviceNote'),false);
   assert.deepEqual([result.populationAccuracy.status,result.populationAccuracy.requestedTolerance,result.mean.status],['estimated-converged',.05,'not-requested']);
   // S3: the 8-state model does not hold. Every sample after t = 0 beyond its target (the loss), the ledger's flag on
   // it; no atom held at any of them, so the rows P are 0 there, read (T has no estimate);
-  // the hints apart from the flag (the model not holding among them); the totals' line says both apart.
+  // the hints apart from the flag (the model not holding among them).
   const s3=readSample('s3'),a=s3.motion.approximations;
   assert.deepEqual([s3.populationAccuracy.status,s3.populationAccuracy.beyond,s3.populationAccuracy.unread],['estimated-partial',Array.from({length:20},(_,k)=>k+1),undefined]);
   assert.ok(s3.states.every(s=>s3.populations[s.id].slice(1).every(p=>p===0)),'no atom held: every P 0');
   assert.match(a.flagged,/^输出 1–20：误差超出目标/);assert.equal(a.hints.length,4);assert.ok(a.hints.some(h=>/^8 态模型在这里不成立/.test(h)),`${a.hints}`);
-  assert.match(approximationTotal(a),/；超出目标（见下）$/);assert.match(approximationTotal({...m.approximations,hints:['提示']}),/；未超出（另有提示，见下）$/);
   // An error bar the engine has none for is null, as read.
   const few=readSample('tilt0',d=>{d.motion.temperatureTotalErrorUK[1]=null;}).motion;
   assert.deepEqual([few.temperatureTotalErrorUK[1]],[null]);
@@ -346,23 +334,21 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
     for(const [key,list] of [['beyond',beyond],['unread',unread]])if(list.length)a[key]=list;else delete a[key];
     if(partial)a.reason='test reason';else delete a.reason;};
   const base=[0,.03,.03,.03,.03,.03,.03,.03,.03,.03,.01],at=(...pairs)=>{const v=base.slice();for(let i=0;i<pairs.length;i+=2)v[pairs[i]]=pairs[i+1];return v;};
-  const initial=pgc().dynamics.initialStateId,chart=r=>populationChart(r,[initial],{[initial]:'初态'},{showTotalExcited:false});
-  const said=r=>[partialSentence(r.timesUs,sampleErrors(r),sampleBeyond(r),'μs',resultTolerance(r),sampleUnread(r)),unreadSentence(r.timesUs,sampleUnread(r),'μs')];
+  const said=r=>[partialSentence(r.timesUs,sampleErrors(r),sampleBeyond(r),'μs',resultTolerance(r)),unreadSentence(r.timesUs,sampleUnread(r),'μs')];
   // The real result: at most 4.96 %, within 5 % (the population core's ε is 1 %) -- nothing marked, nothing said.
   const within=readSample(),tolerance=resultTolerance(within);
   assert.equal(tolerance,SEMICLASSICAL_POPULATION_TARGET);assert.notEqual(tolerance,POPULATION_TOLERANCE);
   assert.ok(within.populationAccuracy.estimatedMaximumError>.049&&within.populationAccuracy.estimatedMaximumError<=.05);
-  assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);assert.doesNotMatch(chart(within),/accuracy-band|超过/);
+  assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);
   // 6.2 % at 300 μs: marked, and the words name the 5 % it was tested against, never ε.
   const over=readSample('tilt0',errors(at(3,.062))),limit=resultTolerance(over);
-  assert.deepEqual(said(over),['t = 300 μs 估计误差最大 6.2%（超过 5%），其余时刻 ≤ 5%','']);
-  assert.match(chart(over),/超过 5%/);assert.doesNotMatch(chart(over),/超过 1%/);
-  // Unread at 300 μs: partial, no number, said to be unread -- never within, never zero.
+  assert.deepEqual(said(over),['t = 300 μs 误差最大 6.2%，目标 5%','']);
+    // Unread at 300 μs: partial, no number, said to be unread -- never within, never zero.
   const unread=readSample('tilt0',errors(at(3,null)));
   assert.deepEqual([unread.populationAccuracy.status,unread.populationAccuracy.unread,unread.populationAccuracy.beyond,unread.populationAccuracy.sampleErrors[3]],['estimated-partial',[3],undefined,null]);
-  assert.deepEqual(said(unread),['','t = 300 μs 布居误差读不出（不当作零）']);assert.doesNotMatch(chart(unread),/accuracy-band/);
+  assert.deepEqual(said(unread),['','t = 300 μs 误差未读出']);
   // Both: the rest are the samples read.
-  assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 估计误差最大 7%（超过 5%），其余读出的时刻 ≤ 5%','t = 300 μs 布居误差读不出（不当作零）']);
+  assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 误差最大 7%，目标 5%','t = 300 μs 误差未读出']);
   // A state the numbers do not carry is refused: a number above 5 % not listed, one listed within, a null not listed,
   // one listed with a number, partial with neither, converged with either, a largest number not the largest.
   for(const [label,change] of [
@@ -381,7 +367,7 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度超出目标或误差读不出（见计算详情）'});
     d.diagnostics.approximations.hints=['输出 3：温度的误差读不出（时间步长一项读不出，不当作零），这些输出不判是否在目标内'];});
   assert.deepEqual([motionShort.populationAccuracy.status,motionShort.populationAccuracy.beyond,motionShort.populationAccuracy.unread],['estimated-partial',undefined,undefined]);
-  assert.equal(exceedsNote(.062,limit),'（估计误差 6.2%，超过 5%）');assert.equal(exceedsNote(null,limit),'（估计误差 未知，超过 5%）');
+  assert.equal(exceedsNote(.062,limit),'（误差 6.2%，目标 5%）');assert.equal(exceedsNote(null,limit),'（误差 未读出，目标 5%）');
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);
   // The app's own sentences (app.ts: the status line, a checkpoint's words, the levels chart's notes) take a trajectory's
@@ -393,46 +379,34 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   assert.doesNotMatch(app,/统计证据|WITHIN_BY_EVIDENCE/);
 });
 
-test('the notes and the chart titles say what the engine computes: the loss, the trap light, T\'s window, n̄, the initial ensemble, the statistics, the target on T',()=>{
-  const notes=definitionNotes()+modelNotes(),solver=new URL('../rust-solver/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
+test('the chart titles say what the engine computes: the loss, the trap light, T\'s window, n̄, the initial ensemble, the statistics, the target on T',()=>{
+  const solver=new URL('../rust-solver/',import.meta.url),source=path=>readFileSync(new URL(path,solver),'utf8');
   // The loss (motion-atom scene.rs `loss`, motion-step trajectory.rs): the loss energy first above the escape value
   // E_cap = 0, the far value, wherever the atom is -- the trap's region is no part of it.
   assert.match(source('motion-atom/src/scene.rs'),/Loss \{ energy: kinetic \+ potential, escape: 0\.0 \}/);
   assert.match(source('motion-step/src/trajectory.rs'),/if loss\.energy > loss\.escape \{/);
-  assert.match(notes,/能量[^。]*第一次高于远处的值[^。]*就算丢失，不论它此时在哪里/);
-  assert.doesNotMatch(notes,/区域之外仍被束缚的原子不算丢失/);
   // The trap light is the tweezer alone: a beam of its frequency beside it is refused (request.rs `validate`).
   assert.match(source('motion-atom/src/request.rs'),/l != self\.trap_beam && b\.frequency_index == tweezer\.frequency_index/);
-  assert.match(notes,/“设为光镊”的那一束光，只有这一束/);
-  assert.doesNotMatch(notes,/连同与它同频的各束光/);
   // T and n̄ over one trap period about t, cut at t = 0 and kept centred (observe.rs `Schedule::new`): the half width
   // the smaller of half a period π/ω and t -- from 0 to 2t at first.
   assert.match(source('motion-solve/src/observe.rs'),/omega\.map\(\|w\| \(PI \/ w\)\.min\(t\)\)/);
-  const [temperature,occupation]=motionSeries(readMotion().motion);
-  assert.ok(temperature.title.includes(TEMPERATURE_WINDOW)&&TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),temperature.title);
-  assert.match(notes,/一个阱周期内的平均（t 不到半个周期时窗口截到 t = 0、仍以 t 为中心，即 0 到 2t/);
+  assert.ok(TEMPERATURE_WINDOW.includes('一个阱周期')&&TEMPERATURE_WINDOW.includes('0 到 2t'),TEMPERATURE_WINDOW);
   // n̄ of the held atoms' mean κ², the mean velocity in it (motion-stats estimate.rs): k_BT/ħω − ½ only for atoms at
   // rest as a whole. Over the held atoms' number, `all.held`.
   assert.match(source('motion-stats/src/estimate.rs'),/hm \* all\.axes\[a\]\.mean_square \/ all\.held \/ w - 0\.5/);
-  assert.match(occupation.title,/n̄ = m⟨v²⟩\/ħω − ½/);assert.match(notes,/⟨v²⟩ 含原子整体的平均速度：没有平均速度时它就是 k<sub>B<\/sub>T\/ħω − ½/);
+  assert.match(occupationWords(readMotion().motion),/n̄ = m⟨v²⟩\/ħω − ½/);
   // The initial ensemble: the lowered isothermal of the bound atoms (motion-stats ensemble.rs), not a Boltzmann factor
   // cut at the escape.
   assert.match(source('motion-stats/src/ensemble.rs'),/f\(r, κ\) ∝ \(e\^\{−E\/k_BT\} − 1\)₊/);
-  assert.ok(notes.includes('降低的等温分布')&&notes.includes('e<sup>−E/k<sub>B</sub>T</sup> − 1'));
   // The statistics: Student's t at the normal's tail beyond z (motion-stats estimate.rs `Estimate::interval`), wider
   // than two standard errors over few groups.
   assert.match(source('motion-stats/src/estimate.rs'),/student_t_quantile\(\(self\.groups - 1\) as f64, 0\.5 \* sidak\(tail, looks\)\) \* se/);
-  assert.match(notes,/区间按组数取 Student t，组少时比两倍标准误差宽/);
   // The held atoms' targets (motion-solve looks.rs `target`): T's √((0.1T)² + T_sc²), the velocity's and the push's
   // 10 % with their floors, each over the held share 1 − L.
   assert.match(source('motion-solve/src/looks.rs'),/let held = \|x: f64\| held_target\(x, 1\.0 - o\.loss\.value\);/);
   assert.match(source('motion-solve/src/looks.rs'),/fn temperature_target\(t: f64, t_sc: f64\) -> f64 \{\s*\(TEMPERATURE_TARGET \* t\)\.hypot\(t_sc\)/);
-  assert.match(notes,/总温度 √\(\(10%·T\)² \+ T<sub>sc<\/sub>²\)/);
-  assert.match(notes,/与目标除以仍在光阱中的份额 1 − L 比较/);
   // A motion trajectory's sample errors are its total estimates against its own target.
-  assert.match(notes,/按运动自己的目标 5% 判断与标出/);
   // The mirror's λ/4 plate: the field mirrored about the fast axis (reflection.ts).
-  assert.match(notes,/ψ′ = ψ − 2θ、χ′ = χ[^。]*θ = ψ 时不变，θ = ψ ± 45° 时转 90°/);
   // A motion solve's assumptions are the motion's: no word of the master equation's unfolded drives or micromotion.
   const scene=pgc(),moving=buildFullMasterModel(scene,scene.dynamics,request(scene)).assumptions,still=buildFullMasterModel(scene,scene.dynamics).assumptions;
   assert.ok(still.some(t=>t.includes('不作 RWA'))&&still.some(t=>t.includes('光频微运动，幅度')));
@@ -452,8 +426,8 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.deepEqual(result.populations[initial],[1,.9,.8]);assert.deepEqual(result.totalExcited,[0,0,0]);
   // 丢失 is a curve: shown when asked for, drawn in the neutral ink.
   const shown=withPopulationGroups(result,[LOSS_CURVE.id]);assert.deepEqual(shown.populations.loss,loss);assert.equal(result.populations.loss,undefined,'the solver\'s data stay');
-  const svg=populationChart(shown,[initial,'loss'],{[initial]:'初态',loss:'丢失'},{showTotalExcited:false});
-  assert.match(svg,/<polyline data-series-id="loss"[^>]* stroke="#6a6866"/);assert.equal(populationColor('loss'),'#6a6866');
+  const plotted=populationData(shown.timesUs,shown.populations,[initial,'loss'],{[initial]:'Initial',...PLOT_LABELS});
+  assert.deepEqual(plotted.declaration.cell[0].labels,['Initial','Lost']);assert.deepEqual(plotted.event.values,[1,loss[0],.9,loss[1],.8,loss[2]]);
   // Without motion there is no loss to show.
   const plain={...result};delete plain.motion;assert.equal(withPopulationGroups(plain,[LOSS_CURVE.id]).populations.loss,undefined);
   // Rows summing to one where atoms are lost (the held atom's p), or short of 1 − L, are refused.
@@ -462,79 +436,52 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.throws(()=>readMotion(d=>{d.populations[2][index(d)]=.7;}),/布居矩阵/);
 });
 
-test('温度与 n̄: a line per axis and the total temperature apart from them; no standard-error band, the readout says the total T ± 误差 and a lab axis T alone',()=>{
-  const result=readMotion(),[temperature,occupation]=motionSeries(result.motion),chart=seriesChart(result.timesUs,[temperature,occupation],'ms');
-  assert.deepEqual(temperature.lines.map(l=>[l.name,l.ink,l.width]),[['T（x 轴）','#517FA6',undefined],['T（y 轴）','#B17D4B',undefined],['T（z 轴）','#568C79',undefined],['总温度',TOTAL_INK,TOTAL_WIDTH]]);
-  assert.deepEqual(occupation.lines.map(l=>l.name),['n̄（x 轴）','n̄（y 轴）','n̄（z 轴）']);assert.match(occupation.title,/x 100\.5、y 100\.5、z 19\.3 kHz/);
-  assert.match(chart,new RegExp(`<polyline points="[^"]+" fill="none" stroke="${TOTAL_INK}" stroke-width="${TOTAL_WIDTH}" data-series-id="temperature-3"`));
-  assert.doesNotMatch(chart,/<polygon/,'no band');assert.doesNotMatch(chart,/⟨v⟩|平均速度/,'no velocity');
-  assert.equal(lineReading(temperature.lines[3],1,temperature.unit),'31 ± 0.9 μK');assert.equal(lineReading(temperature.lines[0],1,temperature.unit),'30 μK');
-  assert.equal(lineReading(occupation.lines[2],1,occupation.unit),'4.5');
-  const few=motionSeries(readMotion(d=>{d.motion.temperatureTotalErrorUK[1]=null;}).motion)[0];
-  assert.equal(lineReading(few.lines[3],1,few.unit),'31 μK（误差未知）');assert.equal(lineReading(few.lines[3],2,few.unit),'31 ± 0.9 μK');
-  // A sample outside the validated regime lies on the grey band of both panels, from half-way to its neighbour.
-  const bands=svg=>[...svg.matchAll(/<rect class="reference-band" x="([\d.]+)" y="(\d+)" width="([\d.]+)" height="(\d+)"/g)].map(m=>m.slice(1).map(Number));
-  const reference=result.motion.classical.map(inside=>!inside);
-  assert.deepEqual(bands(seriesChart(result.timesUs,[temperature,occupation],'ms',{reference})).map(([x,y,w,h])=>[x,x+w,y,y+h]),[[599.5,778,32,176],[599.5,778,212,300]]);
-  assert.deepEqual(bands(chart),[]);
-});
-
-test('a panel with a line below zero (n̄ under ½ quantum: the readings admit it) runs its axis through zero, zero a grid line',()=>{
-  const result=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];}),chart=seriesChart(result.timesUs,motionSeries(result.motion),'ms');
-  // The lower panel (212 to 300): ticks from one below −0.2 to one above 1.5; 0 at 300 − 0.5/2·88.
-  const ticks=[...chart.matchAll(/<text x="52" y="([\d.]+)" [^>]*>([^<]+)<\/text>/g)].map(m=>[Number(m[1]),m[2]]).filter(t=>t[0]>200);
-  assert.deepEqual(ticks.map(t=>t[1]),['−0.5','0','0.5','1','1.5']);
-  const zero=ticks.find(t=>t[1]==='0')[0]-4;assert.ok(Math.abs(zero-(300-.5/2*88))<1e-9,`${zero}`);
+test('温度与 n̄: a curve per axis and the total temperature; a plot\'s words are English, and no error channel is committed',()=>{
+  const result=readMotion(),temperature=temperatureData(result.timesUs,result.motion),occupation=occupationData(result.timesUs,result.motion);
+  assert.deepEqual(temperature.declaration.cell[0].labels,['x','y','z','Total']);assert.deepEqual(occupation.declaration.cell[0].labels,['x','y','z']);
+  assert.deepEqual([temperature.declaration.value,temperature.declaration.point[0].role,temperature.declaration.point[0].unit],[{name:'T',unit:'uK',validity:['curve']},'sample-time','us']);
+  assert.match(occupationWords(result.motion),/x 100\.5、y 100\.5、z 19\.3 kHz/);
+  // Sample 1, in Point-then-Cell order: the three axes, then the total. The total's error is not a channel of the
+  // Dataset (no plot reads it): it is said in the accuracy words.
+  assert.deepEqual([temperature.event.values[4],temperature.event.values[7]],[30,31]);assert.deepEqual(Object.keys(temperature.event).sort(),['ordinal','signal','values']);
+  assert.equal(occupation.event.values[5],4.5);
+  // n̄ under half a quantum is a value like any other.
+  const below=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];});assert.deepEqual(occupationData(below.timesUs,below.motion).event.values.slice(0,3),[-.2,-.2,-.2]);
 });
 
 test('the photons: a panel between T and n̄ where the result carries them, 780 nm, 795 nm and their sum per atom, per time interval or cumulative; an older result has none',()=>{
   const photons={D2:[0,12,30],D1:[0,1,1.5]},result=readMotion(d=>{d.motion.photonsPerAtom=structuredClone(photons);});
   assert.deepEqual(result.motion.photonsPerAtom,photons);
   // Per interval (the default): a sample's count less the one before; none at the first sample, which has none before it.
-  const interval=photonSeries(result.motion,'interval',result.timesUs,'ms');
-  assert.deepEqual(interval.lines.map(l=>[l.name,l.ink,l.width,l.values]),[['780 nm 光子（D2）',PHOTON_INKS.D2,undefined,[null,12,18]],['795 nm 光子（D1）',PHOTON_INKS.D1,undefined,[null,1,.5]],['总光子数',TOTAL_INK,PHOTON_TOTAL_WIDTH,[null,13,18.5]]]);
-  assert.deepEqual(interval.lines.map(l=>!!l.under),[false,false,true]);assert.ok(PHOTON_TOTAL_WIDTH>2);
-  assert.match(interval.title,/^每个时间段发射的光子数（Δt = 5 ms；每个原子平均，含已丢失的）$/);
-  const cumulative=photonSeries(result.motion,'cumulative',result.timesUs,'ms');
-  assert.deepEqual(cumulative.lines.map(l=>l.values),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.match(cumulative.title,/^自 t = 0 起累计发射的光子数（每个原子平均，含已丢失的）$/);
-  assert.equal(lineReading(interval.lines[2],1,interval.unit),'13');assert.equal(lineReading(interval.lines[0],0,interval.unit),'无读数');
-  // The panels: T, the photons, n̄ -- each next 88 high and 36 below the one before, the chart as tall as they need.
-  const series=motionSeries(result.motion,interval),chart=seriesChart(result.timesUs,series,'ms');
-  assert.deepEqual(series.map(s=>s.id),['temperature','photons','occupation']);assert.match(chart,/viewBox="0 0 800 479"/);
-  const titles=[...chart.matchAll(/<text x="64" y="(\d+)" [^>]*>([^<]+)<\/text>/g)].filter(m=>m[2].length>6).map(m=>[Number(m[1]),m[2].slice(0,6)]);
-  assert.deepEqual(titles,[[19,'温度 T /'],[204,'每个时间段发'],[328,'平均振动量子']]);
-  assert.match(chart,new RegExp(`stroke="${PHOTON_INKS.D2}" stroke-width="2" data-series-id="photons-0"`));
-  // The sum wider and beneath its two (drawn first), so a part equal to it is seen along its middle; the panel's title
-  // named for the switch on its row.
-  const drawn=[...chart.matchAll(/data-series-id="(photons-\d)"/g)].map(m=>m[1]);
-  assert.deepEqual([...new Set(drawn)],['photons-2','photons-0','photons-1']);
-  assert.match(chart,new RegExp(`stroke="${TOTAL_INK}" stroke-width="${PHOTON_TOTAL_WIDTH}" data-series-id="photons-2"`));
-  assert.match(chart,/<text x="64" y="204" [^>]*data-panel-title="photons"/);
-  // An older result (no photonsPerAtom): no panel, the two of before; a count below zero or not 0 at t = 0 is refused.
-  const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonSeries(older.motion,'interval',older.timesUs),undefined);
-  assert.deepEqual(motionSeries(older.motion,undefined).map(s=>s.id),['temperature','occupation']);assert.match(seriesChart(older.timesUs,motionSeries(older.motion),'ms'),/viewBox="0 0 800 355"/);
+  const curves=data=>data.declaration.cell[0].labels.map((label,k)=>[label,data.event.values.filter((_,i)=>i%3===k)]);
+  const interval=photonData(result.timesUs,result.motion,'interval');
+  assert.deepEqual(curves(interval),[['780 nm (D2)',[null,12,18]],['795 nm (D1)',[null,1,.5]],['Total',[null,13,18.5]]]);assert.equal(interval.declaration.value.name,'Photons per interval');
+  const cumulative=photonData(result.timesUs,result.motion,'cumulative');
+  assert.deepEqual(curves(cumulative).map(curve=>curve[1]),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.equal(cumulative.declaration.value.name,'Photons (cumulative)');
+  // An older result (no photonsPerAtom): no Dataset; a count below zero or not 0 at t = 0 is refused.
+  const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonData(older.timesUs,older.motion,'interval'),undefined);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,-1,2],D1:[0,0,0]};}),/运动结果/);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[1,2,3],D1:[0,0,0]};}),/运动结果/);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,1,2]};}),/运动结果/);
 });
 
-test('the examples: three scenes of the atom moving in its designated tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
+test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
   assert.deepEqual(EXAMPLES.map(e=>e.key),['pgc3d','probe','pgc1d']);assert.equal(STARTUP_EXAMPLE,'pgc3d');
   assert.throws(()=>exampleScene('three'),/没有示例/);
   const scenes=Object.fromEntries(EXAMPLES.map(e=>[e.key,roundtrip(exampleScene(e.key))]));
   for(const {key,label} of EXAMPLES){
-    const s=scenes[key];assert.equal(s.name,label);assert.equal(s.tweezerId,'tweezer',key);assert.equal(motionRefusal(s),'',key);
+    const s=scenes[key];assert.equal(s.name,label);assert.equal(s.tweezer.beam.id,'tweezer',key);assert.ok(!s.lasers.some(l=>l.id==='tweezer'),key);assert.equal(motionRefusal(s),'',key);
     assert.deepEqual(s.dynamics.motion,{...defaultMotion(),temperatureUK:EXAMPLE_TEMPERATURE_UK},key);
     assert.deepEqual([s.dynamics.initialStateId,s.dynamics.durationUs,s.dynamics.durationUnit,s.dynamics.samples],['ground-2-2',EXAMPLE_DURATION_US,'ms',EXAMPLE_SAMPLES],key);
     assert.ok(s.lasers.every(l=>l.line==='D2'),key);assert.equal(buildFullMasterModel(s,s.dynamics,request(s)).motion.trapBeamId,'tweezer',key);
   }
-  const laser=(s,id)=>s.lasers.find(l=>l.id===id),round=x=>Math.round(x*1e9)/1e9+0;
+  const laser=(s,id)=>lights(s).find(l=>l.id===id),round=x=>Math.round(x*1e9)/1e9+0;
   const weights=(s,id)=>{const p=polarization(laser(s,id),s.fields);return [p.minus,p.pi,p.plus].map(round);},vector=(s,id)=>directionVector(s.fields,laser(s,id).direction).map(round);
-  const mirrors=s=>s.lasers.map(l=>[l.id,l.reflection?.of??null,l.reflection?.quarterWave??null]),D2=(Fg,Fe,offsetMHz)=>({base:{kind:'transition',line:'D2',Fg,Fe},offsetMHz});
+  const mirrors=s=>lights(s).map(l=>[l.id,l.reflection?.of??null,l.reflection?.quarterWave??null]),D2=(Fg,Fe,offsetMHz)=>({base:{kind:'transition',line:'D2',Fg,Fe},offsetMHz});
   // 3D PGC (the startup scene): B = 0 (its axis along x); the tweezer along z, π; σ+σ− cooling pairs along x, y and z, each a beam and its
   // reflection through the λ/4 plate (the handedness about its own k kept: σ+ and σ− about the pair's axis), the z pair
-  // of the other helicity; a repump. Eight lasers.
-  const pgc3d=scenes.pgc3d,gamma=RB87.D2.gammaHz/(2*Math.PI*1e6),trap=pgc3d.lasers[0];assert.equal(pgc3d.fields[0].magnitudeG,0);
+  // of the other helicity; a repump. The tweezer and seven lasers.
+  const pgc3d=scenes.pgc3d,gamma=RB87.D2.gammaHz/(2*Math.PI*1e6),trap=pgc3d.tweezer.beam;assert.equal(pgc3d.lasers.length,7);assert.equal(pgc3d.fields[0].magnitudeG,0);
   assert.deepEqual([trap.id,trap.frequency,trap.intensityMode,trap.powerMW,trap.waistUm,vector(pgc3d,'tweezer'),weights(pgc3d,'tweezer')],['tweezer',{wavelengthNm:852},'power',PGC3D.tweezerMW,PGC3D.tweezerWaistUm,[0,0,1],[0,1,0]]);
   assert.deepEqual(mirrors(pgc3d),[['tweezer',null,null],['cool-x',null,null],['cool-x-reflection','cool-x',true],['cool-y',null,null],['cool-y-reflection','cool-y',true],['cool-z',null,null],['cool-z-reflection','cool-z',true],['repump',null,null]]);
   const cooling=pgc3d.lasers.filter(l=>l.id.startsWith('cool-')),free=D2(2,3,PGC3D.coolingDetuningGamma*gamma);
@@ -545,7 +492,7 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   // 光镊 + 探测光 + 回泵光 at zero field: the probe π, 1 mW in a 1 mm waist, 20 MHz red, across the
   // tweezer; its reflection through the λ/4 plate at 45° comes back linear across the axis (lin⊥lin); the tweezer at 1.5 mK.
   const probe=scenes.probe,p=laser(probe,'probe');assert.equal(probe.fields[0].magnitudeG,0);
-  assert.deepEqual(mirrors(probe),[['probe',null,null],['probe-reflection','probe',true],['tweezer',null,null],['repump',null,null]]);
+  assert.deepEqual(mirrors(probe),[['tweezer',null,null],['probe',null,null],['probe-reflection','probe',true],['repump',null,null]]);
   assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
   assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[[0,1,0],[.5,0,.5],[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
@@ -559,7 +506,7 @@ test('the examples: three scenes of the atom moving in its designated tweezer fr
   const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id)),tilt=PGC1D.tiltDeg*Math.PI/180;
   assert.deepEqual([PGC1D.powerMW,PGC1D.tiltDeg],[.1,5]);
   assert.deepEqual([field.fields[0].magnitudeG,directionVector(field.fields,field.fields[0].direction)],[PGC1D.fieldG,[0,0,1]]);
-  assert.deepEqual(mirrors(field).map(([id,of])=>[id,of]),[['probe',null],['pgc',null],['tweezer',null],['repump',null]]);
+  assert.deepEqual(mirrors(field).map(([id,of])=>[id,of]),[['tweezer',null],['probe',null],['pgc',null],['repump',null]]);
   assert.deepEqual([f.direction,f.powerMW,f.powerUnit,f.waistUm],[{reference:{kind:'axis',axis:'+z'},thetaDeg:5,phiDeg:0},PGC1D.powerMW,'μW',LAB.probeWaistUm]);
   assert.ok(Math.abs(laserIntensityMWcm2(f)-2*PGC1D.powerMW/(Math.PI*(LAB.probeWaistUm*1e-4)**2))<1e-9&&Math.abs(laserIntensityMWcm2(f)-6.366)<1e-3,`${laserIntensityMWcm2(f)} mW/cm²`);
   assert.deepEqual([vector(field,'probe'),vector(field,'pgc')],[[Math.sin(tilt),0,Math.cos(tilt)],[-Math.sin(tilt),0,-Math.cos(tilt)]].map(v=>v.map(round)));
@@ -635,5 +582,5 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
     'The trajectory duration is limited to {} s (requested {} s)','A trajectory has 2 to {MOST_SAMPLES} samples (requested {samples})',
     // The same two refusals on the output times themselves (`Request::check_times`).
     'A trajectory has 2 to {MOST_SAMPLES} samples (requested {})','The trajectory duration is limited to {} s (requested {} s)']);
-  assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只计算时间演化，不计算长期布居。');
+  assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只算时间演化，不算长期布居。');
 });

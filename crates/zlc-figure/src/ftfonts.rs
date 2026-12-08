@@ -33,8 +33,8 @@ impl TextFonts {
     fn open(&self, name: &str, hinting_factor: i64, fallbacks: Vec<zlc_text::SharedFont>, kerning_factor: i64)
             -> Result<FT2Font> {
         let path = (self.resolve)(name).ok_or_else(|| Error::Backend(format!("font file {name} not found")))?;
-        let data = std::fs::read(&path).map_err(|e| Error::Backend(format!("{}: {e}", path.display())))?;
-        FT2Font::new(data, hinting_factor as _, fallbacks, kerning_factor as _).map_err(text_err)
+        let data = zlc_text::files::read(&path).map_err(|e| Error::Backend(format!("{}: {e}", path.display())))?;
+        FT2Font::shared(data, hinting_factor as _, fallbacks, kerning_factor as _).map_err(text_err)
     }
 }
 

@@ -8,6 +8,8 @@ const FOOTER:u64=96;
 pub struct Assets{files:BTreeMap<String,Arc<[u8]>>,identity:String}
 impl Assets{
     pub fn get(&self,name:&str)->Option<&[u8]>{self.files.get(name).map(|value|value.as_ref())}
+    /// The files under a folder (`prefix` ends in `/`), each by its name inside it.
+    pub fn under<'a>(&'a self,prefix:&'a str)->impl Iterator<Item=(&'a str,&'a [u8])>{self.files.range(prefix.to_owned()..).take_while(move|(name,_)|name.starts_with(prefix)).map(move|(name,bytes)|(&name[prefix.len()..],bytes.as_ref()))}
     pub fn identity(&self)->&str{&self.identity}
     pub fn license_text(&self)->String{let mut text=String::from("Atom Workbench — third-party notices\n");for(name,bytes)in &self.files{if name.starts_with("licenses/"){text.push_str(&format!("\n\n===== {name} =====\n"));text.push_str(&String::from_utf8_lossy(bytes));}}text}
     pub fn report(&self)->Value{json!({"storage":"embedded-memory","payloadIdentity":self.identity,"files":self.files.len(),"resourceDirectoriesCreated":false,"numericalResultCache":false})}

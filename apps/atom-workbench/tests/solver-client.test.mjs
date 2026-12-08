@@ -270,7 +270,7 @@ test('rapid edits debounce to only the last immutable scene snapshot',async t=>{
   scene.lasers[0].id='mutated-after-submit';scene.dynamics.durationUs=9;
   assert.equal((await first).name,'AbortError');await waitCalls(mock,1);
   const call=mock.calls[0];assert.equal(call.body.scene.lasers[0].id,'latest-laser');assert.equal(call.body.options.durationUs,.2);assert.equal(Object.hasOwn(call.body.options,'quality'),false);
-  reply(call,fixture(call.body.scene,call.body.options));const result=await second;assert.equal(result.activeLaserIds[0],'latest-laser');assert.equal(result.timesUs.at(-1),.2);
+  reply(call,fixture(call.body.scene,call.body.options));const result=await second;assert.ok(result.activeLaserIds.includes('latest-laser'));assert.equal(result.timesUs.at(-1),.2);
 });
 
 test('in-flight stale fetch is aborted; late success or failure cannot settle the new promise',async t=>{

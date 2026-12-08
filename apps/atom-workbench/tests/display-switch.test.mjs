@@ -25,7 +25,7 @@ test('a laser shown in the levels chart adds its all-order static shift to the b
 });
 
 test('with the switch off the laser is not in the background, and the probe is never shown by default',()=>{
-  const s=defaultScene();s.lasers[1].showLightShift=false;
+  const s=defaultScene();s.tweezer.beam.showLightShift=false;
   const a=spectroscopyAnalysis(s),bare=analyze(s);
   assert.equal(a.spectroscopy.status,'bare');assert.deepEqual(a.spectroscopy.backgroundLaserIds,[]);
   levels(a).forEach((level,i)=>{assert.equal(level.energyMHz,levels(bare)[i].energyMHz);assert.equal(level.starkShiftMHz,0);});

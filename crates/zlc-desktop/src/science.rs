@@ -6,13 +6,13 @@ use std::{collections::{BTreeMap,BTreeSet,HashSet}, sync::{Arc,mpsc}};
 use serde_json::{Value,json};
 use zlc_core::runtime::{EventIdentity,Read,ReadKind,PublicationKey,Runtime};
 use zlc_plot::configuration::resolve::Defaults;
-use zlc_plot::document::{error_text,DocumentRead,FigureDocument};
+use zlc_plot::document::{error_text,FigureDocument};
 use zlc_plot::figure::{read_document,ArchiveSaver};
 use zlc_plot::fit::FitEngine;
 use zlc_plot::interaction::gesture::InteractionDefaults;
 use zlc_plot::projection::Source;
 use zlc_plot::render::panel::NativeRendererFactory;
-use zlc_plot::session::{EngineFitLayer,ImagePointOverlay,SessionServices};
+use zlc_plot::session::{EngineFitLayer,SessionServices};
 use crate::overlay::LiveOverlays;
 use crate::panels::{PanelInput,BindingAuthority};
 use crate::derivation::{Derivations,Effect};
@@ -23,25 +23,9 @@ pub struct Job { pub ticket:u64, pub command: Value, pub inputs: Vec<PanelInput>
     /// Which document: 0 the live board's, n Figure Viewer n's.
     pub document: u32 }
 
-/// One composed RGBA8 front, shared (never copied) up to the WebView slot.
-pub type Front = zlc_plot::session::RgbaFront;
+pub use zlc_plot::session::RgbaFront as Front;
 
-/// A Runtime read as the document sees it: the planes viewed in place.
-#[derive(Clone)]
-pub struct HostRead { pub read: Read, source: Arc<Source>, overlay: Option<Option<Arc<ImagePointOverlay>>> }
-
-impl HostRead {
-    pub fn new(read: Read) -> Result<Self,String> {
-        let source = Source::from_read(&read).map_err(|error| error.to_string())?;
-        Ok(Self { read, source: Arc::new(source), overlay: None })
-    }
-}
-
-impl DocumentRead for HostRead {
-    fn source(&self) -> &Arc<Source> { &self.source }
-    fn provenance_json(&self) -> String { self.read.provenance().to_string() }
-    fn image_overlay(&self) -> Option<Option<Arc<ImagePointOverlay>>> { self.overlay.clone() }
-}
+pub use zlc_plot::host::read::HostRead;
 
 pub struct Completion {
     pub ticket:u64,
@@ -84,20 +68,7 @@ fn selection_context(read: &Read) -> Value {
     context
 }
 
-/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps
-/// the number's own spelling (55.0 stays 55.0), never a spin box.
-pub fn spell_numbers(panel: &mut Value) {
-    for control in panel["controls"].as_array_mut().into_iter().flatten() {
-        if control["section"] != "display" || control["kind"] != "number" { continue; }
-        control["lossless"] = json!(true);
-        let text = match &control["value"] {
-            Value::Number(number) if number.is_f64() => number.as_f64().map(zlc_core::pyfmt::repr),
-            Value::Number(number) => Some(number.to_string()),
-            _ => None,
-        };
-        if let Some(text) = text { control["text"] = json!(text); }
-    }
-}
+pub use zlc_plot::host::panels::spell_numbers;
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>}
 
@@ -217,7 +188,7 @@ impl Science {
                 }
                 let mut read = held[&key].clone();
                 // A saved Figure keeps the layer it was saved with; a data copy's preview, the one its copy kept.
-                if !crate::workbench_host::plot_kind(&input.kind).is_some_and(|facts| facts.overlay) {
+                if !crate::panels::takes_overlay(&input.kind) {
                     // A kind that takes no chosen overlay: a site image owns the one resolved from this exact read.
                     read.overlay = Some(None);
                     self.overlay_errors.remove(&input.panel);
@@ -324,7 +295,7 @@ impl Drop for Science {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::tests::{event, geometry, image_schema, latest, status_schema};
+    use zlc_plot::host::fixtures::{event, geometry, image_schema, latest, status_schema};
     use crate::panels::Panels;
 
     /// The worker waits for the window's decision only after a job that presented something: an
