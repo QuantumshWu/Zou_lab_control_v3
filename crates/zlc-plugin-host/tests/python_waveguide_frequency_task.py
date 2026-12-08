@@ -72,6 +72,7 @@ class Facet:
         self.peaks = (400., 400.)
         self.resonances = (133, 177)
         self.width_hz = 8.
+        self.ripples = {}  # spot: a fixed ripple on its line, which no repeat averages away
         self.centres = [(34, 26), (86, 56)]
         self.static = (100, 62)  # a brighter static pixel has no frequency contrast
         self.rng = np.random.default_rng(7)
@@ -88,9 +89,9 @@ class Facet:
         image = np.full((height, width), self.background)
         image[(yy == self.static[1]) & (xx == self.static[0])] += 1800.
         if not self.flat:
-            widths = self.width_hz if isinstance(self.width_hz, tuple) else (self.width_hz,) * len(self.centres)
-            for (cx, cy), centre, peak, width in zip(self.centres, self.resonances, self.peaks, widths, strict=True):
-                image += peak * np.exp(-((frequency - centre) / width)**2) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
+            for spot, ((cx, cy), centre, peak) in enumerate(zip(self.centres, self.resonances, self.peaks, strict=True)):
+                line = np.exp(-((frequency - centre) / self.width_hz)**2) + self.ripples.get(spot, 0.) * np.sin(1.7 * frequency)
+                image += peak * line * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
         if self.read_noise:
             image += self.rng.normal(0., self.read_noise, image.shape)
         image = np.rint(image).astype(np.int64)
@@ -260,10 +261,8 @@ class CalibrationTaskTest(Rested):
 
     def test_a_waveguide_whose_peak_is_unconfirmed_is_only_in_the_map(self):
         from zlc_atom.devices.addressing.store import ConfigStore
-        # The second waveguide's line is broad and dim under read noise: no 1 Hz confirmation within the
-        # exposure limit.
-        facet = self.camera.facet
-        facet.width_hz, facet.peaks, facet.read_noise = (8., 60.), (400., 100.), 20.
+        # The second waveguide's response ripples about its line: no 1 Hz confirmation within the exposure limit.
+        self.camera.facet.ripples = {1: .3}
         result = self.task.execute(self.context)
         tones = ConfigStore(result["artifact_path"]).load().awgs[1].tones
         self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in tones], [(0, 133, "waveguide 1")])
