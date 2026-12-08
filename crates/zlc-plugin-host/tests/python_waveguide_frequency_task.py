@@ -248,6 +248,12 @@ class CalibrationTaskTest(Rested):
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[0], 1)
         self.assertEqual(self.card.frequency, 99)
         self.assertFalse(self.camera.capture_state())
+        # The live preview showed each site's readings and, once fitted, its line, at every fit.
+        previews = [values(output) for output in self.context.committed("fine_preview")]
+        self.assertGreaterEqual(len(previews), 2, "one at least per site")
+        self.assertTrue(np.isfinite(previews[-1]).all())
+        self.assertGreater(np.count_nonzero(previews[-1][..., 1]), 10, "the fitted line")
+        self.assertGreater(np.count_nonzero(previews[-1][..., 0]), 4, "the readings")
 
     def test_minimal_crosstalk_moves_each_setting_away_from_its_neighbour_within_the_allowed_loss(self):
         self.camera.facet.resonances = (133, 150)

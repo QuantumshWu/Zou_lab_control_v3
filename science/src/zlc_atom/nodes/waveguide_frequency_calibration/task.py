@@ -17,7 +17,8 @@ from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
 from .adaptive import coarse_line, refine_peak
 from .analysis import fit_scan_sites, measured_peak
-from .outputs import DISCOVERY_MAP, coarse_outputs, declare_outputs, modulation_response, response_output, save_results
+from .outputs import (DISCOVERY_MAP, FINE_PREVIEW, coarse_outputs, declare_outputs, fine_preview, modulation_response,
+                      response_output, save_results)
 
 
 #: How long the run waits at a time for its reader, between looks at Stop and at the reader's failure.
@@ -331,7 +332,8 @@ class WaveguideFrequencyCalibration:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
                 previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
                 amplitudes = self._first_amplitudes(coarse)
-                results, measured = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes)
+                results, measured = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes, commit,
+                                               camera.actual_working_point.count_unit)
                 spread = self._equalize(context, expose, fit, results, measured, amplitudes)
                 crosstalk = self._crosstalk(context, expose, fit, results, measured, amplitudes)
             finally:
@@ -442,7 +444,7 @@ class WaveguideFrequencyCalibration:
         return [test if not height > 0 else int(min(AMPLITUDE_LIMIT, round(test * (top / height) ** (1 / POWER_LAW))))
                 for height in heights]
 
-    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes):
+    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes, commit, unit):
         # An exposure measures all spots together. For each site's request for a repeat
         # at a frequency and amplitude, consume the next independent exposure there.
         measured = defaultdict(list)
@@ -459,8 +461,16 @@ class WaveguideFrequencyCalibration:
             return lambda hz: max((scale * float(np.exp(-.5 * ((hz - centre) / width) ** 2))
                                    for (centre, width), scale in others), default=0.)
 
+        revision = 1  # the declaration's
         for site, trace in enumerate(coarse.T):
             used = defaultdict(int)
+            centre, width = coarse_line(frequencies, trace)
+
+            def watch(readings, line):
+                # The live preview: this site's readings and its fitted line, after every fit.
+                nonlocal revision
+                revision += 1
+                commit({FINE_PREVIEW.name: fine_preview(context, unit, readings, line, centre, width, revision)})
             def sample(hz):
                 check_cancelled(context)
                 key = (hz, amplitudes[site])
@@ -472,7 +482,7 @@ class WaveguideFrequencyCalibration:
                 return float(measured[key][repetition][site])
 
             results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
-                                       tolerance=self.settings.tolerance, crosstalk=crosstalk(site)))
+                                       tolerance=self.settings.tolerance, crosstalk=crosstalk(site), watch=watch))
         return results, measured
 
     def _light(self, context, expose, fit, measured, played, title):

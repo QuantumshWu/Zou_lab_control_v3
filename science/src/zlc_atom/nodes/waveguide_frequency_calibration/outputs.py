@@ -6,9 +6,11 @@ from zlc_atom.devices.addressing.config import FORMAT as ADDRESSING_CONFIGURATIO
 from zlc_atom.devices.addressing.store import ConfigStore
 from zlc_atom.nodes._framework.frames import RUN_FINAL_FOLDER
 from zlc_atom.nodes.camera.measurement import pixel_axes
-from zlc_data import AxisId, AxisSpec, SCAN_POINT, SITE
+from zlc_data import COMPONENT, AxisId, AxisSpec, SCAN_POINT, SITE
 from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
 from zlc_plugin.figures import AxisRef, CurvePlot, ImageFrame, ImagePlot, ImagePointOverlay, PlotLabels
+
+from .adaptive import MAX_EXPOSURES
 
 NODE_NAME = "waveguide_frequency_calibration"
 MAP_CONTRACT = "zlc.waveguide-frequency-map"
@@ -16,6 +18,16 @@ DISCOVERY_MAP = DatasetOutputDeclaration("response_image", "waveguide.modulation
 COARSE_CURVES = DatasetOutputDeclaration("coarse_curves", "waveguide.frequency-response")
 FREQUENCY_AXIS = "waveguide.frequency"
 SITE_AXIS = "waveguide.site"
+#: The site being refined, live: its readings at each setting and the line fitted to them so far.
+FINE_PREVIEW = DatasetOutputDeclaration("fine_preview", "waveguide.frequency-response")
+SERIES_AXIS = "waveguide.series"
+DETUNING_AXIS = "waveguide.detuning"
+#: The fine preview's detuning axis, in the coarse line's widths (standard deviations) about its centre: the
+#: same for every site, as a live output's coordinates are fixed at Start.  The design spans two widths, a
+#: twice-widened one eight.
+PREVIEW_WIDTHS = 12.
+PREVIEW_STEP = .05
+PREVIEW_SLOTS = int(round(2 * PREVIEW_WIDTHS / PREVIEW_STEP)) + 1
 
 
 def _curve(context, frequencies, values, unit, signal, cell_axes=(), validity=None):
@@ -42,16 +54,48 @@ def _sites_axis(count):
     return AxisSpec(AxisId(SITE_AXIS), "Site", SITE, count, tuple(range(1, count + 1)))
 
 
+def fine_preview(context, unit, readings, line, centre, width, revision):
+    """One site's fine stage so far, for the live preview: series "readings" holds every reading at its
+    setting (the preview shows their mean and its error), "fitted line" the line ``line`` (a function of
+    frequency, or None before a fit) between the outer settings; along the detuning from the coarse line's
+    ``centre`` in its ``width``s, each setting at the nearest step (a setting past the axis is not shown)."""
+    detuning = np.linspace(-PREVIEW_WIDTHS, PREVIEW_WIDTHS, PREVIEW_SLOTS)
+    values = np.zeros((MAX_EXPOSURES, PREVIEW_SLOTS, 2), dtype=np.float32)
+    valid = np.zeros(values.shape, dtype=bool)
+    slots = {hz: int(round((hz - centre) / width / PREVIEW_STEP + (PREVIEW_SLOTS - 1) / 2)) for hz in readings}
+    filled = np.zeros(PREVIEW_SLOTS, dtype=int)
+    for hz, slot in sorted(slots.items()):
+        if 0 <= slot < PREVIEW_SLOTS:
+            group = readings[hz][:MAX_EXPOSURES - filled[slot]]
+            values[filled[slot]:filled[slot] + len(group), slot, 0] = group
+            valid[filled[slot]:filled[slot] + len(group), slot, 0] = True
+            filled[slot] += len(group)
+    if line is not None and len(slots) > 1:
+        span = (min(slots.values()) <= np.arange(PREVIEW_SLOTS)) & (np.arange(PREVIEW_SLOTS) <= max(slots.values()))
+        values[0, span, 1] = line(centre + width * detuning[span])
+        valid[0, span, 1] = np.isfinite(values[0, span, 1])
+    axis = AxisSpec(AxisId(DETUNING_AXIS), "Detuning from the coarse line (its widths)", SCAN_POINT, PREVIEW_SLOTS,
+                    tuple(detuning.tolist()))
+    series = AxisSpec(AxisId(SERIES_AXIS), "series", COMPONENT, 2, (0, 1), coordinate_labels=("readings", "fitted line"))
+    data = snapshot_from_array(values, producer=NODE_NAME, signal=FINE_PREVIEW.name, point_axes=(axis,),
+                               cell_axes=(series,), value_unit=unit, validity=valid,
+                               generation=context.generation, revision=revision)
+    return LiveDatasetOutput(FINE_PREVIEW, data)
+
+
 def declare_outputs(context, point):
-    """The response image, stated before the camera's first frame begins the run.
+    """The response image and the fine preview, stated before the camera's first frame begins the run.
 
     The monitor's first frame is the run's first commit, and the core takes no output it was not
     told of then, nor an event of another shape than it was told.  The image is the armed camera's
     frame shape.  The coarse curves are not an output: how many frequencies and sites they hold is
-    known only after the sweep, so they are kept in the run's coarse Figure.
+    known only after the sweep, so they are kept in the run's coarse Figure.  The fine preview is along the
+    detuning in each site's own line widths for the same reason.
     """
     image = response_output(context, point, np.zeros(tuple(point.frame_shape_yx)), 1)
     context.declare_output(DISCOVERY_MAP.name, image.snapshot.block.schema, storage="latest")
+    preview = fine_preview(context, point.count_unit, {}, None, 0., 1., 1)
+    context.declare_output(FINE_PREVIEW.name, preview.snapshot.block.schema, storage="latest")
 
 
 def coarse_outputs(context, point, response, frequencies, signals):

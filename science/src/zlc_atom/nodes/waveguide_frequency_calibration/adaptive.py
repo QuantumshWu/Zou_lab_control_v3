@@ -119,7 +119,7 @@ def _loss(distance, narrowest):
     return 100. if narrowest <= 0 else float(100 * (1 - np.exp(-.5 * (distance / narrowest) ** 2)))
 
 
-def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1, crosstalk=None):
+def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1, crosstalk=None, watch=None):
     """The resonance's centre by a Gaussian line fitted to repeated readings on a design about it, and a
     bound on what setting the card to that centre costs: in Hz (``frequency``) or in peak intensity
     (``intensity``, percent of the line's height above its offset).
@@ -128,6 +128,9 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
     differently: once the centre is known well enough that some setting keeps the loss within it, the
     setting is the one of those that lights the other waveguides least. ``crosstalk`` then names a
     function of a frequency, the other waveguides' light there relative to their own peaks (largest).
+
+    ``watch``, if given, is told after every fit: the readings so far (setting: its readings) and the fitted
+    line as a function of frequency (None when the fit failed).
 
     The coarse sweep places the design; the fine readings alone decide the result. A setting that
     stands off the line by many of its own errors is left out and named in the review. The bound is
@@ -200,6 +203,9 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
             if not off > OUTLIER_ERRORS:
                 break
             dropped.append(suspect)
+        if watch is not None:
+            fitted = values
+            watch(readings, None if fitted is None else lambda hz: _line(hz, fitted))
         x, y = _points(readings, [hz for hz in readings if hz not in dropped])
         if values is None:
             reason = f"The line shape could not be fitted: {why}"

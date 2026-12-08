@@ -12,7 +12,9 @@ from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA
 from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
 from zlc_data.units import DEFAULT_UNITS
 
-from .outputs import ADDRESSING_CONFIGURATION, DISCOVERY_MAP, NODE_NAME
+from zlc_plugin.figures import AxisRef
+
+from .outputs import ADDRESSING_CONFIGURATION, DETUNING_AXIS, DISCOVERY_MAP, FINE_PREVIEW, NODE_NAME, SERIES_AXIS
 from .task import ScanSettings, WaveguideFrequencyCalibration
 
 
@@ -105,10 +107,13 @@ LOGIC_NODE = NodeType(
     ),
     # Read once at Start for its rectangle, by name: a 'latest' input keeps no subscription.
     input_specs=(DatasetInput("roi", None, "latest", enabled_when=(ROI_FROM_DATASET, (True,))),),
-    outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP),
+    outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP, FINE_PREVIEW),
     editor_facts=_editor_facts,
     node_previews=(NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
-                   NodePreviewSpec(DISCOVERY_MAP, "image")),
+                   NodePreviewSpec(DISCOVERY_MAP, "image"),
+                   # The site being refined: its readings' means with their errors, and the line fitted so far.
+                   NodePreviewSpec(FINE_PREVIEW, "curve", semantic={AxisRef.point(DETUNING_AXIS).fate_field: "x",
+                                                                    AxisRef.cell_data(SERIES_AXIS).fate_field: "group"})),
     artifact_outputs=(ArtifactOutputSpec("artifact_path", ADDRESSING_CONFIGURATION),),
     build=_build,
 )
