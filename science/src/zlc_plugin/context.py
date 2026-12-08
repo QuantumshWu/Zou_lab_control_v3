@@ -52,9 +52,19 @@ class RunStatement:
         self.outputs[name] = entry
 
     def committing(self, name: str, entry: Any) -> None:
-        """A commit carries ``name``: the first commit states it; a later one needs it stated."""
+        """A commit carries ``name``: the first commit states it; a later one needs it stated.
+
+        A Latest output keeps the shape it was stated with: the core takes an event of another
+        shape as a changed schema (``SchemaChanged``), whenever it comes.
+        """
 
         if name in self.outputs:
+            declared = self.outputs[name]
+            if entry[1] == "latest" and declared[1] == "latest":
+                stated, carried = declared[0].physical_shape, entry[0].physical_shape
+                if stated != carried:
+                    raise RuntimeError(f"{name} is committed with shape {carried}, but its shape at run.begin "
+                                       f"is {stated}; an output keeps the shape the run states for it")
             return
         if self.begun:
             raise RuntimeError(f"{name} was not declared at run.begin")
