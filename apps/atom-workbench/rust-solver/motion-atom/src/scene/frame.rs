@@ -13,11 +13,14 @@
 //! # The choice
 //! θ is an exact change of variables, any choice is exact; the choice only keeps the strong couplings static: the
 //! couplings of the light other than the tweezer ranked by their first-order amplitude |V|/|E_e − E_g − f − iΓ_e/2|,
-//! α = (f_a − f_b)/(m_a − m_b) from pairs of the strong ones on one ground level, β per level from the strongest
+//! α = (f_a − f_b)/(m_a − m_b) from pairs of them on one ground level, β per level from the strongest
 //! coupling into it -- or from a second-order (Raman) coupling W = ½V_es*V_es′(1/Δ_s + 1/Δ_s′) between two ground levels
 //! through one excited state, where its amplitude |W|/|δ| is the larger (a Raman pair far from its excited states).
-//! The constants of that choice (`STRONG`, `STATIC`, `BAND`, `TIE`, `DIGITS`) decide nothing but which exact frame is
-//! used (the old engine's, kept so that the elements are labelled as before).
+//! The choice has no constant: the α candidates are all of them (every pair of couplings on one ground level, zero
+//! first), told apart as exact vectors; a coupling is static where its residual vector is exactly zero; a candidate's
+//! score is the largest amplitude left turning, its band the largest residual frequency (the exact vector's value);
+//! the least score wins, between equal scores the least band, between equal bands the least |α| -- all compared as
+//! they are, the amplitudes being the same numbers in every candidate.
 //!
 //! # Settling
 //! Each state's θ is then moved, exactly, to the lattice point nearest its energy along φ (the ground levels' frames
@@ -37,17 +40,6 @@ use super::{tweezer_axis, Scene};
 use crate::request::{Level, Manifold, GROUND, STATES};
 use motion_core::C64;
 use std::cmp::Ordering;
-
-/// The frame's choice (module documentation, # The choice): couplings above this share of the strongest pair up for α.
-const STRONG: f64 = 0.05;
-/// A residual frequency (rad/µs) at or below this counts as static in a candidate frame's score.
-const STATIC: f64 = 1e-6;
-/// The couplings above this share of the strongest set a candidate's band.
-const BAND: f64 = 1e-6;
-/// Scores within this share of the strongest coupling tie.
-const TIE: f64 = 1e-9;
-/// α candidates equal to this many decimals are one.
-const DIGITS: usize = 10;
 
 /// The floquet frame (spec `12_structure_fold.md` §4), chosen by `Floquet::choose`. Everything in it is exact
 /// integers: the model reads an element b ← a on a component of key c as fast by n = n_c − n_b + n_a, n_c =
@@ -71,7 +63,7 @@ pub struct Floquet {
     pub generator_fast: Vec<[i64; 2]>,
     /// The frame's rate α as an exact rational combination of the generators, α = Σ_g p_g·ω_g / d: the numerators p_g
     /// (one per generator) and the least positive denominator d; None where the frame has no α (its value zero). It is
-    /// (f_a − f_b)/(m_a − m_b) of the two strong couplings it came from, (e_a − e_b)/(Δm_a − Δm_b) over the generators,
+    /// (f_a − f_b)/(m_a − m_b) of the two couplings it came from, (e_a − e_b)/(Δm_a − Δm_b) over the generators,
     /// exact. With it the α coordinate of a frame vector reads back on the generators.
     pub alpha: Option<(Vec<i64>, i64)>,
 }
@@ -330,20 +322,19 @@ impl Floquet {
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_by(|&a, &b| terms[b].0.partial_cmp(&terms[a].0).expect("finite amplitudes"));
         let terms: Vec<(f64, f64, i64, Lev, Lev, usize)> = order.iter().map(|&i| terms[i]).collect();
-        let strongest = terms.first().map_or(0.0, |t| t.0);
-        let strong: Vec<_> = terms.iter().filter(|t| t.0 > STRONG * strongest).collect();
-        // α candidates: (rounded value, value, vector over the generators), the first of each rounded value.
-        let mut candidates: Vec<(f64, f64, Vec<Ratio>)> = vec![(0.0, 0.0, vec![Ratio::ZERO; count])];
-        for (i, a) in strong.iter().enumerate() {
-            for b in &strong[i + 1..] {
-                if a.3 == b.3 && a.2 != b.2 && a.1 != b.1 {
+        // α candidates: (value, vector over the generators), the first of each exact primitive vector; zero first.
+        let mut candidates: Vec<(f64, Vec<Ratio>)> = vec![(0.0, vec![Ratio::ZERO; count])];
+        let mut seen: Vec<Vec<Ratio>> = vec![splitter.of(&candidates[0].1)];
+        for (i, a) in terms.iter().enumerate() {
+            for b in &terms[i + 1..] {
+                if a.3 == b.3 && a.2 != b.2 && a.5 != b.5 {
                     let dd = a.2 - b.2;
                     let (ua, ub) = (unit(a.5), unit(b.5));
                     let vector: Vec<Ratio> = ua.iter().zip(&ub).map(|(x, y)| Ratio::new(x.sub(*y).num, dd)).collect();
-                    let value = splitter.value(&splitter.of(&vector));
-                    let rounded: f64 = format!("{:.*}", DIGITS, value).parse().expect("a number");
-                    if !candidates.iter().any(|c| c.0 == rounded) {
-                        candidates.push((rounded, value, vector));
+                    let primitive = splitter.of(&vector);
+                    if !seen.contains(&primitive) {
+                        candidates.push((splitter.value(&primitive), vector));
+                        seen.push(primitive);
                     }
                 }
             }
@@ -383,23 +374,34 @@ impl Floquet {
             bet
         };
         let mut best: Option<(f64, usize, Vec<(Lev, f64, Vec<i64>)>, f64)> = None;
-        for (c, (_, alpha, _)) in candidates.iter().enumerate() {
+        for (c, (alpha, vector)) in candidates.iter().enumerate() {
             let bet = betas(*alpha);
-            let at = |l: Lev| bet.iter().find(|b| b.0 == l).map_or(0.0, |b| b.1);
-            let residual: Vec<(f64, f64)> = terms.iter().map(|&(amp, f, dm, lg, le, _)| (amp, f - alpha * dm as f64 - (at(le) - at(lg)))).collect();
+            splitter.alpha = vector.clone();
+            let at = |l: Lev| bet.iter().find(|b| b.0 == l).map(|b| &b.2);
+            // Per coupling its residual frequency, exact: e_g − Δm·α − (θ_e − θ_g) over (the generators, α), zero where
+            // the coupling is static in this candidate's frame.
+            let residual: Vec<(f64, f64)> = terms
+                .iter()
+                .map(|&(amp, _, dm, lg, le, g)| {
+                    let r: Vec<i64> = (0..size).map(|h| (h == g) as i64 - (h == count) as i64 * dm - at(le).map_or(0, |v| v[h]) + at(lg).map_or(0, |v| v[h])).collect();
+                    let primitive = splitter.primitive(&r);
+                    (amp, if primitive.iter().all(|x| x.num == 0) { 0.0 } else { splitter.value(&primitive) })
+                })
+                .collect();
             assert!(residual.iter().all(|r| !r.0.is_nan() && !r.1.is_nan()), "the frame's terms are not numbers");
-            let score = residual.iter().filter(|r| r.1.abs() > STATIC).map(|r| r.0).fold(0.0, larger);
-            let band = residual.iter().filter(|r| r.0 > BAND * strongest).map(|r| r.1.abs()).fold(0.0, larger);
+            let score = residual.iter().filter(|r| r.1 != 0.0).map(|r| r.0).fold(0.0, larger);
+            let band = residual.iter().map(|r| r.1.abs()).fold(0.0, larger);
             let better = match &best {
                 None => true,
-                Some((s, _, _, b)) => score < s - TIE * strongest || ((score - s).abs() <= TIE * strongest && band < b - TIE),
+                Some((s, _, _, b)) => score < *s || (score == *s && band < *b),
             };
             if better {
                 best = Some((score, c, bet, band));
             }
         }
+        splitter.alpha = vec![Ratio::ZERO; count];
         let (_, chosen, bet, _) = best.expect("the zero candidate");
-        let (_, alpha_value, alpha) = candidates.swap_remove(chosen);
+        let (alpha_value, alpha) = candidates.swap_remove(chosen);
         let exact = (alpha.iter().any(|r| r.num != 0)).then(|| {
             let d = alpha.iter().fold(1i64, |l, r| l / gcd(l, r.den) * r.den);
             (alpha.iter().map(|r| r.num * (d / r.den)).collect::<Vec<i64>>(), d)

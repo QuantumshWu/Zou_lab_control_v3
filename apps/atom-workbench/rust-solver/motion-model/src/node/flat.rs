@@ -204,6 +204,11 @@ pub struct Node {
     pub(crate) probes_made: Probing,
     /// The decay's row lists (`finish_decay`): per row its first entry of the right component, per entry the next.
     rows: Vec<u32>,
+    /// The split's S and ∇S per entry (`SplitLayout::folded`'s order) as this node made them; empty where the model
+    /// does not split. The jump elements are L, never L′ = L(1 − S): the channels' readers apply 1 − S to the state
+    /// (`split_s`; spec 12 §6.2).
+    pub(crate) s: Vec<C64>,
+    pub(crate) s_grad: Vec<[C64; 3]>,
     /// The probes' sums per cell while the decay pass runs, the fifteen parts side by side ([force 3 | emission 6 |
     /// gradient 6]): one cell's parts in four cache lines, laid out into `probes` at the pass's end.
     probe_sums: Vec<[C64; 15]>,
@@ -229,6 +234,8 @@ impl Node {
             probes: Probes::default(),
             probes_made: Probing::NONE,
             rows: Vec::new(),
+            s: Vec::new(),
+            s_grad: Vec::new(),
             probe_sums: Vec::new(),
         }
     }
@@ -250,6 +257,8 @@ impl Node {
         self.lift_tail = 0.0;
         self.work = Work(0.0);
         self.probes_made = making.probes;
+        self.s.clear();
+        self.s_grad.clear();
         let cells = self.decay.len();
         let len = |made: bool| if made { cells } else { 0 };
         let (lf, lg, le) = (len(making.probes.force), len(making.probes.gradient), len(making.probes.emission));
@@ -297,6 +306,43 @@ impl Node {
     pub fn classes(&self) -> &[ClassLayout] {
         &self.layout.classes
     }
+    /// S and ∇S per entry of a split model's node (`SplitLayout::folded`'s order), none where the model does not
+    /// split: the channels are L(1 − S), ∂L(1 − S) − L∂S on the jump elements L (`jumps`).
+    pub fn split_s(&self) -> Option<(&[C64], &[[C64; 3]])> {
+        (!self.s.is_empty()).then_some((&self.s[..], &self.s_grad[..]))
+    }
+    /// The channels' components as their readers that take whole operators need them (the model-error reading): per
+    /// (class, axis, beat) the nonzero (row, column, value) of L′ = L(1 − S) on that beat -- L's own component and,
+    /// of a split model's node (`folded` its S entries' layout, `SplitLayout::folded`), −L_m·S_k where Ω_m + Ω_k is a
+    /// slot. A view made on call. Work: none counted.
+    pub fn dressed_components(&self, folded: &[(u32, Vec<(u16, u16)>)]) -> Vec<Vec<(usize, usize, C64)>> {
+        use std::collections::BTreeMap;
+        let beats = &self.layout.beats;
+        let mut out: BTreeMap<(usize, u8, u32), BTreeMap<(usize, usize), C64>> = BTreeMap::new();
+        for (ci, class) in self.layout.classes.iter().enumerate() {
+            for c in &class.components {
+                for (e, &(b, a)) in c.entries.iter().enumerate() {
+                    let l = self.jump[c.start as usize + e];
+                    *out.entry((ci, c.axis, c.slot)).or_default().entry((b as usize, a as usize)).or_insert(C64::ZERO) += l;
+                    if self.s.is_empty() {
+                        continue;
+                    }
+                    let mut entry = 0usize;
+                    for (k, cells) in folded {
+                        let beat: Vec<i32> = beats[c.slot as usize].coordinates.iter().zip(&beats[*k as usize].coordinates).map(|(x, y)| x + y).collect();
+                        let slot = beats.iter().position(|x| x.coordinates == beat);
+                        for (i, &(r, col)) in cells.iter().enumerate() {
+                            if let (Some(slot), true) = (slot, r == a) {
+                                *out.entry((ci, c.axis, slot as u32)).or_default().entry((b as usize, col as usize)).or_insert(C64::ZERO) -= l * self.s[entry + i];
+                            }
+                        }
+                        entry += cells.len();
+                    }
+                }
+            }
+        }
+        out.into_values().map(|m| m.into_iter().filter(|(_, v)| *v != C64::ZERO).map(|((b, a), v)| (b, a, v)).collect()).collect()
+    }
     /// All jump elements and their gradients, flat.
     pub fn jumps(&self) -> (&[C64], &[[C64; 3]]) {
         (&self.jump, &self.jump_grad)
@@ -313,6 +359,7 @@ impl Node {
     /// its slot's phase -- the probes' sum in another order (equal to rounding). The node need not be made with the
     /// probes. Work: per entry 3 `COMPLEX`, per pair 18n `COMPLEX`.
     pub fn gradient_moment(&self, phases: &[C64], x: &[C64]) -> ([[f64; 3]; 3], Work) {
+        debug_assert!(self.s.is_empty(), "not of a split model's node (`probes`)");
         let n = self.layout.n;
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
         // Per component (in the classes' order) its ∂_aℓ·x, [component][axis][row] in one buffer.
@@ -367,6 +414,7 @@ impl Node {
     /// −(i/2)·e_slot·Σ_b (conj(ℓ_l x)_b (∂_aℓ_r x)_b − conj(∂_aℓ_l x)_b (ℓ_r x)_b) -- the probes' sum in another order
     /// (equal to rounding). The node need not be made with the probes. Work: 3S·n² + 4 per entry, 6n per pair, `COMPLEX`.
     pub fn force_moment(&self, phases: &[C64], x: &[C64]) -> ([f64; 3], Work) {
+        debug_assert!(self.s.is_empty(), "not of a split model's node (`probes`)");
         let n = self.layout.n;
         let slots = self.slots();
         let sn2 = slots * n * n;
@@ -466,6 +514,9 @@ impl Node {
     }
     /// The probes (F_tot, D_loc per axis and slot), where the node was made with any of them (`Making::probes`); the
     /// parts not asked are empty (`probing`).
+    /// None of a split model's node: its channels are L(1 − S) on the jump elements L (`split_s`), and the probes and
+    /// the moments (`force_moment`, `gradient_moment`) are of the elements as they lie -- they have no reader on a
+    /// split model.
     pub fn probes(&self) -> Option<&Probes> {
         self.probes_made.any().then_some(&self.probes)
     }
@@ -653,7 +704,7 @@ impl Node {
 /// The step's node's decay: decay[cell] += Σ conj(jump[a])·jump[b] over each run's products (see `finish_decay`). Safety:
 /// every index within `jump`, every cell within `decay`.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump: &[C64], decay: &mut [C64], elements: &mut [C64]) {
+pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump: &[C64], decay: &mut [C64], elements: &mut [C64]) {
     use std::arch::x86_64::*;
     let jp = jump.as_ptr() as *const f64;
     for k in 0..runs.len() - 1 {
@@ -792,51 +843,6 @@ impl Drop for NodeRef {
         if let Some(node) = self.node.take() {
             self.model.pool.lock().unwrap_or_else(|e| e.into_inner()).push(node);
         }
-    }
-}
-
-/// A dense point node (`PointNode`) as a flat node (tests only: the tests that build their nodes by hand or compare the two
-/// paths): its own layout with every channel component dense (n² entries), the decay copied per slot, the lift's
-/// values with zero gradients; classes by the point node's channels' class index, each `class` given.
-#[cfg(test)]
-impl Node {
-    pub(crate) fn from_point(old: &crate::node::PointNode, class: Class) -> Node {
-        let n = old.dimension;
-        let beats: Vec<Beat> = old.beats.iter().map(|&value| Beat { coordinates: Vec::new(), value, wave: [0.0; 3] }).collect();
-        let mut classes: Vec<ClassLayout> = Vec::new();
-        let mut jump = Vec::new();
-        let mut jump_grad = Vec::new();
-        for ch in &old.channels {
-            while classes.len() <= ch.class {
-                classes.push(ClassLayout { class: class.clone(), components: Vec::new() });
-            }
-            for part in &ch.components {
-                let start = jump.len() as u32;
-                let mut entries = Vec::with_capacity(n * n);
-                for b in 0..n {
-                    for a in 0..n {
-                        entries.push((b as u16, a as u16));
-                        jump.push(part.value.data[b * n + a]);
-                        jump_grad.push(std::array::from_fn(|i| if part.gradient[i].rows == n { part.gradient[i].data[b * n + a] } else { C64::ZERO }));
-                    }
-                }
-                classes[ch.class].components.push(ComponentLayout { axis: ch.axis as u8, slot: part.slot as u32, reference: 0, start, end: jump.len() as u32, entries });
-            }
-        }
-        let n_q = if old.lift.data.is_empty() { 0 } else { old.lift.rows };
-        let layout = Arc::new(NodeLayout { n, beats, classes, jump_len: jump.len(), decay_pairs: Vec::new(), n_q, patterns: Vec::new(), clears: Vec::new(), uid: Default::default() });
-        let mut node = Node::template(&layout);
-        node.elements.copy_from_slice(&old.elements);
-        for (k, d) in old.decay.iter().enumerate() {
-            node.decay[k * n * n..(k + 1) * n * n].copy_from_slice(&d.data);
-        }
-        node.jump = jump;
-        node.jump_grad = jump_grad;
-        if n_q > 0 {
-            node.lift = old.lift.data.clone();
-        }
-        node.work = old.work;
-        node
     }
 }
 

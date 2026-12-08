@@ -10,7 +10,7 @@
 //!   flow (`spreading`).
 
 use motion_core::larger;
-use crate::photon::ChannelLayout;
+use crate::photon::{ChannelLayout, StateSide, Turned};
 use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
 use motion_core::{Mat3, Vec3, Work, C64, DIVISION};
@@ -18,11 +18,11 @@ use motion_model::Class;
 
 thread_local! {
     /// The diffusion pass's work area on this thread (`diffusion`): one channel's u = Lx and its three gradients ∂_iu,
-    /// 8 numbers a state (`LANES`); the sources met, (class, part, Σ‖u‖², Σ Im⟨u|∂_iu⟩); and every slot's phase times
+    /// 8 numbers a state (`LANES`); the sources met, ((class, part, landing part), Σ‖u‖², Σ Im⟨u|∂_iu⟩); and every slot's phase times
     /// every x_a (slot k, state a at k·n + a) -- sized by the step at hand and kept from step to step (no fixed
     /// capacity, no allocation once grown). No number carries from one call to the next.
     #[allow(clippy::type_complexity)]
-    static AREA: std::cell::RefCell<(Vec<f64>, Vec<(usize, Option<usize>, f64, [f64; 3])>, Vec<C64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static AREA: std::cell::RefCell<(Vec<f64>, Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, Vec<C64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Where a state b's numbers lie in the work area, from 8b: the real parts of (u, ∂_yu, ∂_xu, ∂_zu), then their
@@ -41,16 +41,21 @@ const LANES: [usize; 4] = [0, 2, 1, 3];
 /// phase at the middle, x on P (every element's b and a below n). Returns the second moment's rate C = 2D (1/µm²/µs,
 /// symmetric positive semidefinite to round-off), the force F_s the jumps do not carry (1/µm/µs), and the size its
 /// entries are summed from (for `factor`'s rounding). Work: counted by the step (its end's).
-pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64]) -> (Mat3, Vec3, f64) {
+pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], state: StateSide) -> (Mat3, Vec3, f64) {
     AREA.with(|area| {
         let (u, srcs, times) = &mut *area.borrow_mut();
-        diffusion_in(layout, jumps, phases, classes, x, (u, srcs, times))
+        diffusion_in(layout, jumps, phases, classes, x, (u, srcs, times), state)
     })
+}
+
+thread_local! {
+    /// A split model's turned numbers (`ChannelLayout::turn`).
+    static STATE: std::cell::RefCell<Turned> = std::cell::RefCell::new(Turned::default());
 }
 
 /// `diffusion` on the work area (u, the sources, the phases times x).
 #[allow(clippy::type_complexity)]
-fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<(usize, Option<usize>, f64, [f64; 3])>, &mut Vec<C64>)) -> (Mat3, Vec3, f64) {
+fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64], classes: &[Class], x: &[C64], area: (&mut Vec<f64>, &mut Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])>, &mut Vec<C64>), state: StateSide) -> (Mat3, Vec3, f64) {
     let (u, srcs, times) = area;
     let n = x.len();
     let (values, gradients) = jumps;
@@ -63,29 +68,68 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     u.resize(8 * n, 0.0);
     times.clear();
     times.extend(phases.iter().flat_map(|&phase| x.iter().map(move |&xa| phase * xa)));
-    for o in 0..layout.count() {
-        let (class, part, _, list) = layout.elements(o);
-        u.fill(0.0);
-        for &(j, slot, b, a) in list {
-            debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
-            let t = times[slot as usize * n + a as usize];
-            let b = b as usize;
-            gather(&mut u[8 * b..8 * b + 8], t, values[j as usize], &gradients[j as usize]);
+    STATE.with(|area| {
+        let turned = &mut *area.borrow_mut();
+        // The channels' dressing on the state, where the caller hands S (a split model whose diffusion reads the
+        // channels dressed); without it a channel only S fills has nothing.
+        let dressed = !state.0.is_empty();
+        if dressed {
+            layout.turn(state, phases, x, turned);
         }
-        let (r, m) = moments(u, n, norm, &mut sums);
-        let k = srcs.iter().position(|q| q.0 == class && q.1 == part).unwrap_or_else(|| {
-            srcs.push((class, part, 0.0, [0.0; 3]));
-            srcs.len() - 1
-        });
-        srcs[k].2 += r;
-        for i in 0..3 {
-            srcs[k].3[i] += m[i];
+        for o in 0..layout.count() {
+            let (source, _, list) = layout.elements(o);
+            if list.is_empty() && !dressed {
+                continue;
+            }
+            // The channel's u on the states it lands on alone, in the states' order (the others' are zero: nothing
+            // of them in any sum).
+            let (local, landed) = layout.landed(o);
+            let u = &mut u[..8 * landed];
+            u.fill(0.0);
+            // The elements of one state b one after another are summed on b's 8 numbers held aside (`Sums`), written
+            // back once: the same sums in the same order, without a store and a load of u between two elements.
+            let mut i = 0;
+            while i < list.len() {
+                let b = list[i].2;
+                let at = 8 * local[b as usize] as usize;
+                let mut sums_b = Sums::of(&u[at..at + 8]);
+                while i < list.len() && list[i].2 == b {
+                    let (j, slot, _, a) = list[i];
+                    debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
+                    sums_b.gather(times[slot as usize * n + a as usize], values[j as usize], &gradients[j as usize]);
+                    i += 1;
+                }
+                sums_b.into(&mut u[at..at + 8]);
+            }
+            // A split model's −L·S P_b x on the elements S reaches (none where the model does not split).
+            let list: &[(u32, u32, u16)] = if dressed { layout.turned(o) } else { &[] };
+            let mut i = 0;
+            while i < list.len() {
+                let row = list[i].2;
+                let at = 8 * local[row as usize] as usize;
+                let mut sums_b = Sums::of(&u[at..at + 8]);
+                while i < list.len() && list[i].2 == row {
+                    let (j, p, _) = list[i];
+                    sums_b.gather_turned(turned.t[p as usize], values[j as usize], &gradients[j as usize], &turned.z[p as usize]);
+                    i += 1;
+                }
+                sums_b.into(&mut u[at..at + 8]);
+            }
+            let (r, m) = moments(u, landed, norm, &mut sums);
+            let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+                srcs.push((source, 0.0, [0.0; 3]));
+                srcs.len() - 1
+            });
+            srcs[k].1 += r;
+            for i in 0..3 {
+                srcs[k].2[i] += m[i];
+            }
         }
-    }
+    });
     let [s01, s11, s00, s22, s02, s12] = sums;
     let mut c2 = [[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]];
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
-    for &(class, _, r, m) in srcs.iter() {
+    for &((class, _, _), r, m) in srcs.iter() {
         if r == 0.0 {
             continue;
         }
@@ -107,7 +151,71 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     (c2, drift, scale)
 }
 
-/// One element into a state's 8 numbers `u` (`LANES`): u += t·value, ∂_wu += t·g_w.
+/// A state's 8 numbers (`LANES`) held aside while its elements are summed (two vectors where the build has AVX2).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+struct Sums(std::arch::x86_64::__m256d, std::arch::x86_64::__m256d);
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+struct Sums([f64; 8]);
+
+impl Sums {
+    #[inline(always)]
+    fn of(u: &[f64]) -> Sums {
+        assert!(u.len() == 8);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: u holds 8 numbers (above); the build has AVX2.
+        unsafe {
+            Sums(std::arch::x86_64::_mm256_loadu_pd(u.as_ptr()), std::arch::x86_64::_mm256_loadu_pd(u.as_ptr().add(4)))
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        Sums(u.try_into().expect("8 numbers"))
+    }
+    #[inline(always)]
+    fn into(self, u: &mut [f64]) {
+        assert!(u.len() == 8);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: u holds 8 numbers (above); the build has AVX2.
+        unsafe {
+            std::arch::x86_64::_mm256_storeu_pd(u.as_mut_ptr(), self.0);
+            std::arch::x86_64::_mm256_storeu_pd(u.as_mut_ptr().add(4), self.1);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        u.copy_from_slice(&self.0);
+    }
+    /// `gather` on the numbers held.
+    #[inline(always)]
+    fn gather(&mut self, t: C64, value: C64, g: &[C64; 3]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: C64 is two f64 side by side (`repr(C)`), g three of them; the build has AVX2.
+        unsafe {
+            let (pr, pi) = simd::products(t, value, g);
+            self.0 = std::arch::x86_64::_mm256_add_pd(self.0, pr);
+            self.1 = std::arch::x86_64::_mm256_add_pd(self.1, pi);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        gather_by_numbers(&mut self.0, t, value, g)
+    }
+    /// One element of a split model's channel where S reaches its column: u += t·value, ∂_wu += t·g_w + value·z_w
+    /// (t = phase·(−S P_b x), z = phase·(−∂S P_b x), `ChannelLayout::turn`), summed before the one addition.
+    #[inline(always)]
+    fn gather_turned(&mut self, t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: as `gather`, z three C64.
+        unsafe {
+            let (pr, pi) = simd::products_turned(t, value, g, z);
+            self.0 = std::arch::x86_64::_mm256_add_pd(self.0, pr);
+            self.1 = std::arch::x86_64::_mm256_add_pd(self.1, pi);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            gather_by_numbers(&mut self.0, t, value, g);
+            gather_by_numbers(&mut self.0, value, C64::ZERO, z);
+        }
+    }
+}
+
+/// One element into a state's 8 numbers `u` (`LANES`): u += t·value, ∂_wu += t·g_w (the pass sums a state's
+/// elements on `Sums`; this is one element of it, the tests' reference).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn gather(u: &mut [f64], t: C64, value: C64, g: &[C64; 3]) {
     assert!(u.len() == 8);
@@ -172,9 +280,9 @@ mod simd {
     use motion_core::C64;
     use std::arch::x86_64::*;
 
-    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂).
+    /// t·(value, g₀, g₁, g₂): the real parts and the imaginary parts (`super::LANES`).
     #[inline(always)]
-    pub(super) unsafe fn gather(u: *mut f64, t: C64, value: C64, g: &[C64; 3]) {
+    pub(super) unsafe fn products(t: C64, value: C64, g: &[C64; 3]) -> (__m256d, __m256d) {
         let g = g.as_ptr() as *const f64;
         let first = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(&value as *const C64 as *const f64)), _mm_loadu_pd(g));
         let second = _mm256_loadu_pd(g.add(2));
@@ -182,6 +290,28 @@ mod simd {
         let (tr, ti) = (_mm256_set1_pd(t.re), _mm256_set1_pd(t.im));
         let pr = _mm256_sub_pd(_mm256_mul_pd(tr, re), _mm256_mul_pd(ti, im));
         let pi = _mm256_add_pd(_mm256_mul_pd(tr, im), _mm256_mul_pd(ti, re));
+        (pr, pi)
+    }
+
+    /// t·(value, g₀, g₁, g₂) + value·(0, z₀, z₁, z₂): the real parts and the imaginary parts.
+    #[inline(always)]
+    pub(super) unsafe fn products_turned(t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) -> (__m256d, __m256d) {
+        let (pr, pi) = products(t, value, g);
+        let z = z.as_ptr() as *const f64;
+        let first = _mm256_insertf128_pd::<1>(_mm256_setzero_pd(), _mm_loadu_pd(z));
+        let second = _mm256_loadu_pd(z.add(2));
+        let (re, im) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
+        let (vr, vi) = (_mm256_set1_pd(value.re), _mm256_set1_pd(value.im));
+        let qr = _mm256_sub_pd(_mm256_mul_pd(vr, re), _mm256_mul_pd(vi, im));
+        let qi = _mm256_add_pd(_mm256_mul_pd(vr, im), _mm256_mul_pd(vi, re));
+        (_mm256_add_pd(pr, qr), _mm256_add_pd(pi, qi))
+    }
+
+    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(super) unsafe fn gather(u: *mut f64, t: C64, value: C64, g: &[C64; 3]) {
+        let (pr, pi) = products(t, value, g);
         _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), pr));
         _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), pi));
     }

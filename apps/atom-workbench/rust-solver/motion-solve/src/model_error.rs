@@ -1,6 +1,15 @@
 //! The model error of the populations (FINAL_8state_pipeline §2.7; CHECK_8state_model_error.md §5 the reading, §7.4
 //! the early signal; the frozen reading 甲 of the research scan, step 16). Owner of the rows' A.
 //!
+//! - **Two errors, two lines** (the user's ruling, 2026-12-07): what is read at a point is cut at U, the same
+//!   8-state model not split (`Model::build_whole`, built only where G splits; it walks no trajectory).
+//!   - *The 8-state structure's*: F's series against U. The one uncontrolled assumption of the model: read, capped at
+//!     ε/√2 in the account, reported whole, never chased down.
+//!   - *The fold's* (the split: the elements between the parts folded at second order, the jumps cut by part): U against
+//!     G. A controlled error of the 8-state model: booked whole, no cap.
+//!   Where G does not split U is G and the fold's line is zero. Both are steady states of the rest slot: a fold of
+//!   elements on a turning slot is not in U's rest slot and is not read (on the app's examples those elements are
+//!   below 1e-4 of their denominators; the rest slot's are 3e-3 to 1.3e-2).
 //! - **Input**: the trajectories of a pilot level, read through the one reading path (`Tally::keep_paths`, FINAL
 //!   §2.5): each one's (r, κ) at the outputs after t = 0 it is held at, and its loss. **The invariant** (FINAL §2.7,
 //!   corrected in step 13): the readings booked are of trajectories of the result -- those of the level the pilot
@@ -74,7 +83,7 @@ use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
 use motion_core::{gmres, larger, Lu, Mat, Vec3, Work, C64, COMPLEX, MOVED};
-use motion_model::{memory_at, Making, Model, Node, Retained};
+use motion_model::{Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
 use series::{components, rest, Series};
@@ -120,23 +129,38 @@ struct Point {
     d: [Vec<C64>; 2],
     /// N_G(g), over tr g = 1.
     ground: [f64; STATES],
+    /// N_U(u), U's own steady state's populations over tr u = 1 (`ground` where G does not split).
+    whole: [f64; STATES],
     series: Series,
 }
 
-/// F, the 32-state model (module documentation), and the seconds it took: a function of the setup alone, so the
-/// solve builds it beside the purchase and the scout (`crate::pipeline`) and hands it to `Reading::start`.
-pub(crate) fn build_f_timed(setup: &Setup, duration: f64) -> (Result<Model, String>, f64) {
+/// What G's node is compared with (module documentation): F, and U where G splits; the seconds they took.
+pub(crate) struct Compared {
+    pub f: Result<Model, String>,
+    /// U: none where G does not split; why it could not be built otherwise.
+    pub whole: Result<Option<Model>, String>,
+    pub build_s: f64,
+}
+
+/// F and U (`Compared`) of a setup: functions of the setup alone, so the solve builds them beside the purchase and
+/// the scout (`crate::pipeline`) and hands them to `Reading::start`. `splits`: whether G does.
+pub(crate) fn build_compared(setup: &Setup, duration: f64, splits: bool) -> Compared {
     let clock = std::time::Instant::now();
     let f = build_f(setup, duration);
-    (f, clock.elapsed().as_secs_f64())
+    let whole = if splits {
+        let ground = Retained { states: (0..motion_atom::GROUND).collect() };
+        Model::build_whole(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration).map(|(m, _)| Some(m))
+    } else {
+        Ok(None)
+    };
+    Compared { f, whole, build_s: clock.elapsed().as_secs_f64() }
 }
 
 /// F, the 32-state model (every state retained), built for the request as G is (`build_g`). Work: the build's, not
 /// returned.
 fn build_f(setup: &Setup, duration: f64) -> Result<Model, String> {
-    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
     let all = Retained { states: (0..STATES).collect() };
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), all, duration).map(|(m, _)| m)
 }
 
 /// The Liouvillian (n² × n², ρ row-major) of Ĝ and the jumps: −i(Ĝρ − ρĜ†) + Σ_c L_c ρ L_c†, every element pair
@@ -197,32 +221,54 @@ fn ground_populations(node: &Node, model: &Model, rho: &[C64]) -> ([f64; STATES]
     (p, work)
 }
 
-/// The point at (t, r, κ) (module documentation). Err where a part fails. Work: the nodes' and every part's.
-fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (f64, Vec3, Vec3)) -> Result<(Point, Work), String> {
-    let making = Making { lift: true, ..Making::default() };
-    let node = g_model.point_node(r, kappa, t, making)?;
-    let mut work = node.work();
-    let n = node.dimension();
+/// Λ with its first row made the trace's, factored, and its steady state (Λ·ρ = 0, tr ρ = 1). Work: the LU and the
+/// solve.
+fn steady(mut traced: Mat, n: usize, whose: &str) -> Result<(Lu, Vec<C64>, Work), String> {
     let n2 = n * n;
-    let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node));
-    work += w;
-    // Λ_G with its first row the trace's: its LU solves the steady state and preconditions the series' solves.
-    let mut traced = lambda;
     for j in 0..n2 {
         traced.data[j] = C64::ZERO;
     }
     for i in 0..n {
         traced.data[i * n + i] = C64::ONE;
     }
-    let (lu, w) = Lu::factor(&traced).map_err(|e| format!("G 的刘维尔算子奇异（第 {} 列）", e.column))?;
-    work += w;
+    let (lu, mut work) = Lu::factor(&traced).map_err(|e| format!("{whose} 的刘维尔算子奇异（第 {} 列）", e.column))?;
     let mut unit = Mat::zeros(n2, 1);
     unit.data[0] = C64::ONE;
     let (g, w) = lu.solve(&unit);
     work += w;
-    let g = g.data;
+    Ok((lu, g.data, work))
+}
+
+/// The point at (t, r, κ) (module documentation); `whole` is U, none where G does not split. Err where a part fails.
+/// Work: the nodes' and every part's.
+fn point(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass: f64, (t, r, kappa): (f64, Vec3, Vec3)) -> Result<(Point, Work), String> {
+    let making = Making { lift: true, ..Making::default() };
+    let node = g_model.point_node(r, kappa, t, making)?;
+    let mut work = node.work();
+    let n = node.dimension();
+    let n2 = n * n;
+    let (lambda, w) = liouvillian(&rest(&node, g_model, kappa, hbar_over_mass), &components(&node, g_model));
+    work += w;
+    // Λ_G with its first row the trace's: its LU solves the steady state and preconditions the series' solves.
+    let (lu, g, w) = steady(lambda, n, "G")?;
+    work += w;
     let (ground, w) = ground_populations(&node, g_model, &g);
     work += w;
+    // U's own steady state (the fold's line): G's where G does not split.
+    let whole = match whole {
+        Some(u_model) => {
+            let u_node = u_model.point_node(r, kappa, t, making)?;
+            work += u_node.work();
+            let (lambda, w) = liouvillian(&rest(&u_node, u_model, kappa, hbar_over_mass), &components(&u_node, u_model));
+            work += w;
+            let (_, u, w) = steady(lambda, n, "不拆的 G")?;
+            work += w;
+            let (populations, w) = ground_populations(&u_node, u_model, &u);
+            work += w;
+            populations
+        }
+        None => ground,
+    };
     let f_node = f_model.point_node(r, kappa, t, Making::default())?;
     work += f_node.work();
     let (series, w) = Series::new(&f_node, f_model, kappa, hbar_over_mass, n)?;
@@ -252,14 +298,14 @@ fn point(g_model: &Model, f_model: &Model, hbar_over_mass: f64, (t, r, kappa): (
         }
         d[k] = solved.x;
     }
-    Ok((Point { g, d, ground, series }, work))
+    Ok((Point { g, d, ground, whole, series }, work))
 }
 
 impl Point {
     /// Its reading (module documentation): per order N_m(p_m), and N_G(g). Work: the series'.
     fn frozen(&self) -> (Value, Work) {
         let n = (self.g.len() as f64).sqrt() as usize;
-        let mut z = [[0.0; STATES]; 3];
+        let mut z = [[0.0; STATES]; 4];
         let mut work = Work::default();
         for (k, &m) in ORDERS.iter().enumerate() {
             let p: Vec<C64> = self.g.iter().zip(&self.d[k]).map(|(a, b)| *a + *b).collect();
@@ -268,18 +314,19 @@ impl Point {
             z[k] = np;
         }
         z[2] = self.ground;
+        z[3] = self.whole;
         (z, work)
     }
 }
 
-/// One point's reading: N_4(p_4), N_6(p_6) and N_G(g), each over its retained trace (module documentation).
-type Value = [[f64; STATES]; 3];
+/// One point's reading: N_4(p_4), N_6(p_6), N_G(g) and N_U(u), each over its retained trace (module documentation).
+type Value = [[f64; STATES]; 4];
 
-/// A point's own difference at order k (0: m = 4, 1: m = 6): N_m/W_m − N_G/W_G, each over its weight -- the early
-/// signal's, a point by itself.
+/// A point's own difference of the structure at order k (0: m = 4, 1: m = 6): N_m/W_m − N_U/W_U, each over its
+/// weight -- the early signal's, a point by itself.
 fn difference(z: &Value, k: usize) -> [f64; STATES] {
-    let (wm, wg) = (z[k].iter().sum::<f64>(), z[2].iter().sum::<f64>());
-    std::array::from_fn(|s| z[k][s] / wm - z[2][s] / wg)
+    let (wm, wu) = (z[k].iter().sum::<f64>(), z[3].iter().sum::<f64>());
+    std::array::from_fn(|s| z[k][s] / wm - z[3][s] / wu)
 }
 
 /// What a reading of paths made: per path its readings at its points on the rung read (index of the output, reading),
@@ -291,20 +338,20 @@ struct Made {
 }
 
 /// Paths read on rung `rung` (`read_points` at their points on it).
-fn read_paths(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], rung: usize) -> Made {
+fn read_paths(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass: f64, paths: &[Path], rung: usize) -> Made {
     let at: Vec<Vec<usize>> = paths.iter().map(|p| p.on_rung(rung)).collect();
-    read_points(g_model, f_model, hbar_over_mass, paths, &at)
+    read_points(g_model, f_model, whole, hbar_over_mass, paths, &at)
 }
 
 /// Paths read at the outputs `at` (per path, indices ascending; module documentation): every point made at once on
 /// the pool, each kept only as its reading (a point, about 1 MB on the 3D PGC example, is let go as it is read: the
 /// memory is the readings', 512 B a point). Work: the points made, summed in the paths' order.
-fn read_points(g_model: &Model, f_model: &Model, hbar_over_mass: f64, paths: &[Path], at: &[Vec<usize>]) -> Made {
+fn read_points(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass: f64, paths: &[Path], at: &[Vec<usize>]) -> Made {
     let jobs: Vec<(usize, usize)> = at.iter().enumerate().flat_map(|(i, js)| js.iter().map(move |&j| (i, j))).collect();
     let made: Vec<Result<(Value, Work), String>> = jobs
         .par_iter()
         .map(|&(i, j)| {
-            point(g_model, f_model, hbar_over_mass, paths[i].points[j]).map(|(p, w)| {
+            point(g_model, f_model, whole, hbar_over_mass, paths[i].points[j]).map(|(p, w)| {
                 let (z, w2) = p.frozen();
                 (z, w + w2)
             })
@@ -365,12 +412,54 @@ fn add_rungs(sums: &mut [Sums], from: usize, at: &[(usize, Value)], outputs: &[f
 }
 
 /// Per output (after t = 0) the trajectories counted there, summed in their order (module documentation): the
-/// count, the held, and the held readings' sums -- per state ΣN_4, ΣN_6, ΣN_G and the products the delta method
-/// reads (N_4², N_4·N_G, N_G², N_4·W_4, N_4·W_G, N_G·W_4, N_G·W_G), and over the states ΣW_4, ΣW_6, ΣW_G, ΣW_4²,
-/// ΣW_4·W_G, ΣW_G².
+/// count, the held, and the held readings' sums -- per state the two pairs' (the structure's N_4 against N_U, the
+/// fold's N_U against N_G: `Pair`) and ΣN_6, and over the states the pairs' weights and ΣW_6.
 #[derive(Clone, Debug, Default)]
 struct Sums {
     at: Vec<At>,
+}
+
+/// One state's sums of a pair x against y over the held readings: x, y and the products the delta method reads (x²,
+/// x·y, y², x·W_x, x·W_y, y·W_x, y·W_y).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pair([f64; 9]);
+
+/// A pair's weights over the states: ΣW_x, ΣW_y, ΣW_x², ΣW_x·W_y, ΣW_y².
+#[derive(Clone, Copy, Debug, Default)]
+struct PairWeights([f64; 5]);
+
+impl Pair {
+    fn add(&mut self, x: f64, y: f64, wx: f64, wy: f64) {
+        for (o, v) in self.0.iter_mut().zip([x, y, x * x, x * y, y * y, x * wx, x * wy, y * wx, y * wy]) {
+            *o += v;
+        }
+    }
+
+    /// (D, the variance of one trajectory's influence on D), D = h·(Σx/ΣW_x − Σy/ΣW_y) over n counted, `held` of them
+    /// held. The influence of trajectory i, held (A_i = 1) or lost (0): z_i = A_i·[a·(x_i − r_x·W_x,i) − b·(y_i −
+    /// r_y·W_y,i) + r_x − r_y] − D, r the ratios, a = h/E[A·W_x], b = h/E[A·W_y] -- its variance E[z²] = E[A·u²] −
+    /// D², u the bracket, from the sums of products.
+    fn reading(&self, weights: &PairWeights, held: usize, n: f64) -> (f64, f64) {
+        let [x, y, xx, xy, yy, xwx, xwy, ywx, ywy] = self.0;
+        let [wx, wy, wxx, wxy, wyy] = weights.0;
+        let h = held as f64 / n;
+        let (a, b) = (n * h / wx, n * h / wy);
+        let (rx, ry) = (x / wx, y / wy);
+        let d = h * (rx - ry);
+        // u = c·(x, W_x, y, W_y, 1), c = (a, −a·r_x, −b, b·r_y, r_x − r_y); Σ_held u² from the products.
+        let c = [a, -a * rx, -b, b * ry, rx - ry];
+        let m = [[xx, xwx, xy, xwy, x], [xwx, wxx, ywx, wxy, wx], [xy, ywx, yy, ywy, y], [xwy, wxy, ywy, wyy, wy], [x, wx, y, wy, held as f64]];
+        let uu: f64 = (0..5).map(|i| (0..5).map(|j| c[i] * m[i][j] * c[j]).sum::<f64>()).sum();
+        (d, (uu / n - d * d).max(0.0))
+    }
+}
+
+impl PairWeights {
+    fn add(&mut self, wx: f64, wy: f64) {
+        for (o, v) in self.0.iter_mut().zip([wx, wy, wx * wx, wx * wy, wy * wy]) {
+            *o += v;
+        }
+    }
 }
 
 /// One output's sums (`Sums`).
@@ -378,13 +467,17 @@ struct Sums {
 struct At {
     counted: usize,
     held: usize,
-    states: Vec<[f64; 10]>,
-    weights: [f64; 6],
+    /// Per state: the structure's pair (N_4 against N_U), the fold's (N_U against N_G), ΣN_6.
+    states: Vec<(Pair, Pair, f64)>,
+    structure: PairWeights,
+    fold: PairWeights,
+    /// ΣW_6.
+    sixth: f64,
 }
 
 impl Sums {
     fn new(outputs: usize) -> Sums {
-        Sums { at: vec![At { counted: 0, held: 0, states: vec![[0.0; 10]; STATES], weights: [0.0; 6] }; outputs] }
+        Sums { at: vec![At { counted: 0, held: 0, states: vec![(Pair::default(), Pair::default(), 0.0); STATES], structure: PairWeights::default(), fold: PairWeights::default(), sixth: 0.0 }; outputs] }
     }
 
     /// One trajectory counted at output i, held there with `value` (None: lost before it).
@@ -393,16 +486,15 @@ impl Sums {
         at.counted += 1;
         let Some(v) = value else { return };
         at.held += 1;
-        let (w4, w6, wg) = (v[0].iter().sum::<f64>(), v[1].iter().sum::<f64>(), v[2].iter().sum::<f64>());
-        for (s, x) in at.states.iter_mut().enumerate() {
-            let (f, f6, g) = (v[0][s], v[1][s], v[2][s]);
-            for (o, y) in x.iter_mut().zip([f, f6, g, f * f, f * g, g * g, f * w4, f * wg, g * w4, g * wg]) {
-                *o += y;
-            }
+        let [w4, w6, wg, wu] = [0, 1, 2, 3].map(|k| v[k].iter().sum::<f64>());
+        for (s, (structure, fold, sixth)) in at.states.iter_mut().enumerate() {
+            structure.add(v[0][s], v[3][s], w4, wu);
+            fold.add(v[3][s], v[2][s], wu, wg);
+            *sixth += v[1][s];
         }
-        for (o, y) in at.weights.iter_mut().zip([w4, w6, wg, w4 * w4, w4 * wg, wg * wg]) {
-            *o += y;
-        }
+        at.structure.add(w4, wu);
+        at.fold.add(wu, wg);
+        at.sixth += w6;
     }
 
     /// One trajectory's readings at the outputs it is held at (`values`, in order), then those it is lost at or
@@ -419,38 +511,35 @@ impl Sums {
 }
 
 impl At {
-    /// Per state (D_4, D_6, the variance of one trajectory's influence on D_4) (module documentation), D_m =
-    /// h·(ΣN_m/ΣW_m − ΣN_G/ΣW_G); zero where none is held. The influence of trajectory i, held (A_i = 1) or lost (0):
-    /// z_i = A_i·[a·(N_4,i − r_4·W_4,i) − b·(N_G,i − r_G·W_G,i) + r_4 − r_G] − D_4, r the ratios, a = h/E[A·W_4],
-    /// b = h/E[A·W_G] -- its variance E[z²] = E[A·u²] − D_4², u the bracket, from the sums of products.
-    fn readings(&self) -> Vec<(f64, f64, f64)> {
+    /// Per state (D_4, D_6, the variance of one trajectory's influence on D_4, D_fold, its influence's variance)
+    /// (module documentation): D_m = h·(ΣN_m/ΣW_m − ΣN_U/ΣW_U), D_fold = h·(ΣN_U/ΣW_U − ΣN_G/ΣW_G) (`Pair::reading`);
+    /// zero where none is held.
+    fn readings(&self) -> Vec<(f64, f64, f64, f64, f64)> {
         let n = self.counted as f64;
-        let [w4, w6, wg, w44, w4g, wgg] = self.weights;
-        if self.held == 0 || !(w4 > 0.0 && w6 > 0.0 && wg > 0.0) {
-            return vec![(0.0, 0.0, 0.0); self.states.len()];
+        let positive = |w: &PairWeights| w.0[0] > 0.0 && w.0[1] > 0.0;
+        if self.held == 0 || !(positive(&self.structure) && positive(&self.fold) && self.sixth > 0.0) {
+            return vec![(0.0, 0.0, 0.0, 0.0, 0.0); self.states.len()];
         }
         let h = self.held as f64 / n;
-        let (a, b) = (n * h / w4, n * h / wg);
         self.states
             .iter()
-            .map(|x| {
-                let [f, f6, g, ff, fg, gg, fw4, fwg, gw4, gwg] = *x;
-                let (r4, r6, rg) = (f / w4, f6 / w6, g / wg);
-                let (d4, d6) = (h * (r4 - rg), h * (r6 - rg));
-                // u = c·(N_4, W_4, N_G, W_G, 1), c = (a, −a·r_4, −b, b·r_G, r_4 − r_G); Σ_held u² from the products.
-                let c = [a, -a * r4, -b, b * rg, r4 - rg];
-                let m = [[ff, fw4, fg, fwg, f], [fw4, w44, gw4, w4g, w4], [fg, gw4, gg, gwg, g], [fwg, w4g, gwg, wgg, wg], [f, w4, g, wg, self.held as f64]];
-                let uu: f64 = (0..5).map(|i| (0..5).map(|j| c[i] * m[i][j] * c[j]).sum::<f64>()).sum();
-                (d4, d6, (uu / n - d4 * d4).max(0.0))
+            .map(|(structure, fold, sixth)| {
+                let (d4, var) = structure.reading(&self.structure, self.held, n);
+                let d6 = h * (sixth / self.sixth - structure.0[1] / self.structure.0[1]);
+                let (df, var_fold) = fold.reading(&self.fold, self.held, n);
+                (d4, d6, var, df, var_fold)
             })
             .collect()
     }
 }
 
-/// Per output after t = 0 and state: (the reading, its interval's half width, the next order's change, the
-/// thinning's error), the half width of the standard error carried to `more` trajectories more as N^{−1/2} (module
-/// documentation); None at an output fewer than two trajectories count at.
-type Summary = Vec<(f64, Option<Vec<(f64, f64, f64, f64)>>)>;
+/// One row of a summary: the structure's (reading, its interval's half width, the next order's change, the
+/// thinning's error), then the fold's (reading, half width, thinning's error).
+type Row = (f64, f64, f64, f64, f64, f64, f64);
+
+/// Per output after t = 0 and state its `Row`, the half widths of the standard errors carried to `more` trajectories
+/// more as N^{−1/2} (module documentation); None at an output fewer than two trajectories count at.
+type Summary = Vec<(f64, Option<Vec<Row>>)>;
 
 /// The summary of a rung's sums (`Summary`); `coarser` the next rung's, on the same trajectories (none on rung 0:
 /// no thinning).
@@ -466,14 +555,15 @@ fn summarize(sums: &Sums, coarser: Option<&Sums>, outputs: &[f64], more: usize) 
             }
             let q = half_quantile(n, more);
             let thinner = coarser.map(|c| c.at[i].readings());
+            // the sample variance of the influence, n/(n − 1)·E[z²], over n + more
+            let half = |var: f64| q * (var * n as f64 / (n - 1) as f64 / (n + more) as f64).sqrt();
             let rows = at
                 .readings()
                 .into_iter()
                 .enumerate()
-                .map(|(s, (d4, d6, var))| {
-                    let thin = thinner.as_ref().map_or(0.0, |c| (d4 - c[s].0).abs());
-                    // the sample variance of the influence, n/(n − 1)·E[z²], over n + more
-                    (d4, q * (var * n as f64 / (n - 1) as f64 / (n + more) as f64).sqrt(), (d6 - d4).abs(), thin)
+                .map(|(s, (d4, d6, var, df, var_fold))| {
+                    let thin = thinner.as_ref().map_or((0.0, 0.0), |c| ((d4 - c[s].0).abs(), (df - c[s].3).abs()));
+                    (d4, half(var), (d6 - d4).abs(), thin.0, df, half(var_fold), thin.1)
                 })
                 .collect();
             (t, Some(rows))
@@ -494,9 +584,19 @@ fn counts(held: bool, lost: Option<f64>, t: f64) -> bool {
     held || lost.is_some_and(|lost| lost <= t)
 }
 
-/// A = |reading| + its interval's half width + the next order's change + the thinning's error.
-fn error_of((reading, half, next, thin): (f64, f64, f64, f64)) -> f64 {
-    reading.abs() + half + next + thin
+/// The structure's A = |reading| + its interval's half width + the next order's change + the thinning's error.
+fn structure_of(row: Row) -> f64 {
+    row.0.abs() + row.1 + row.2 + row.3
+}
+
+/// The fold's A = |reading| + its interval's half width + the thinning's error.
+fn fold_of(row: Row) -> f64 {
+    row.4.abs() + row.5 + row.6
+}
+
+/// A, the two lines together (what is reported).
+fn error_of(row: Row) -> f64 {
+    structure_of(row) + fold_of(row)
 }
 
 /// The rungs kept for `outputs` outputs (module documentation): those booked, k = 0 and every k ≥ 1 with 2^(k+1) <
@@ -515,8 +615,8 @@ fn coarsest(rungs: usize) -> usize {
     rungs.saturating_sub(2)
 }
 
-/// The account of a summary: per output each row's A booked at min(A, ε/√2) and its true A (module documentation:
-/// the cap is said nowhere).
+/// The account of a summary: per output each row's A booked -- the structure's at min(A, ε/√2), the fold's whole --
+/// and its true A (module documentation: the cap is the structure's alone and is said nowhere).
 fn account_of(summary: &Summary) -> ModelAccount {
     let cap = POPULATION_TARGET / std::f64::consts::SQRT_2;
     let mut account = ModelAccount::default();
@@ -526,8 +626,7 @@ fn account_of(summary: &Summary) -> ModelAccount {
             .iter()
             .enumerate()
             .map(|(s, &x)| {
-                let a = error_of(x);
-                (Quantity::Row(s), a.min(cap), a)
+                (Quantity::Row(s), structure_of(x).min(cap) + fold_of(x), error_of(x))
             })
             .collect();
         account.times.push((*t, entries));
@@ -565,6 +664,10 @@ pub(crate) struct Done {
     pub largest: f64,
     pub half: f64,
     pub thin: f64,
+    /// The largest structure's and fold's true A over the target (readers: the run's trace, `pilot::trace_reading`;
+    /// the result's notes through `ModelAccount::lines`).
+    pub structure: f64,
+    pub fold: f64,
     /// The rungs kept and the rung booked.
     pub rungs: usize,
     pub booked: usize,
@@ -578,6 +681,8 @@ pub(crate) struct Done {
 pub(crate) struct Reading {
     /// None where F could not be built (flagged).
     f_model: Option<Model>,
+    /// U where G splits (module documentation); none where it does not, or where U could not be built (flagged).
+    whole: Option<Model>,
     hbar_over_mass: f64,
     /// The level's τ (µs) and its paths in their numbers' order.
     tau: f64,
@@ -608,19 +713,23 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// On F as built (`build_f_timed`: the model or why it could not be built, and the seconds it took), the points at
+    /// On F and U as built (`build_compared`: each model or why it could not be built, and the seconds they took), the points at
     /// the first group's `starts` made (t = 0) and the early signal on them (module documentation). `times` the
     /// outputs, t = 0 among them. Work: the points'.
-    pub fn start(setup: &Setup, (built, build_s): (Result<Model, String>, f64), g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64]) -> (Reading, Work) {
+    pub fn start(setup: &Setup, Compared { f: built, whole, build_s }: Compared, g_model: &Model, starts: &[(Vec3, Vec3)], times: &[f64]) -> (Reading, Work) {
         let (f_model, mut flags) = match built {
             Ok(f) => (Some(f), Vec::new()),
             Err(e) => (None, vec![format!("{MODEL_READ_FAILED}：32 态模型建不起来（{e}）")]),
         };
+        let whole = whole.unwrap_or_else(|e| {
+            flags.push(format!("{MODEL_READ_FAILED}：不拆的 8 态模型建不起来（{e}），折叠的误差没有读"));
+            None
+        });
         let mut work = Work::default();
         let mut frozen = Vec::new();
         if let Some(f) = &f_model {
             let paths: Vec<Path> = starts.iter().map(|&(r, kappa)| Path { number: 0, points: vec![(0.0, r, kappa)], lost: None }).collect();
-            let made = read_paths(g_model, f, setup.hbar_over_mass, &paths, 0);
+            let made = read_paths(g_model, f, whole.as_ref(), setup.hbar_over_mass, &paths, 0);
             work += made.point_work;
             frozen.extend(made.read.into_iter().flatten().flatten().map(|(_, z)| z));
         }
@@ -629,6 +738,7 @@ impl Reading {
         let rungs = rungs_of(outputs.len());
         let reading = Reading {
             f_model,
+            whole,
             hbar_over_mass: setup.hbar_over_mass,
             tau: f64::NAN,
             paths: Vec::new(),
@@ -686,7 +796,7 @@ impl Reading {
             return Work::default();
         }
         let these = &self.paths[from..(from + count).min(self.paths.len())];
-        let made = read_paths(g_model, f_model, self.hbar_over_mass, these, rung);
+        let made = read_paths(g_model, f_model, self.whole.as_ref(), self.hbar_over_mass, these, rung);
         let mut work = made.point_work;
         let lost: Vec<Option<f64>> = these.iter().map(|p| p.lost).collect();
         for (r, lost) in made.read.into_iter().zip(lost) {
@@ -726,7 +836,7 @@ impl Reading {
                 _ => Vec::new(),
             })
             .collect();
-        let made = read_points(g_model, f_model, self.hbar_over_mass, read, &at);
+        let made = read_points(g_model, f_model, self.whole.as_ref(), self.hbar_over_mass, read, &at);
         let mut work = made.point_work;
         for (i, r) in made.read.into_iter().enumerate() {
             let Some((q, have)) = &mut self.kept[i] else { continue };
@@ -887,6 +997,10 @@ impl Reading {
         }
         flags.append(&mut account.flags);
         account.flags = flags;
+        if !account.times.is_empty() {
+            let done = self.done();
+            account.lines = Some((done.structure, done.fold));
+        }
         account
     }
 
@@ -897,6 +1011,8 @@ impl Reading {
         let largest = rows().map(|&x| error_of(x) / POPULATION_TARGET).fold(0.0, larger);
         let half = rows().map(|x| x.1 / POPULATION_TARGET).fold(0.0, larger);
         let thin = rows().map(|x| x.3 / POPULATION_TARGET).fold(0.0, larger);
+        let fold = rows().map(|&x| fold_of(x) / POPULATION_TARGET).fold(0.0, larger);
+        let structure = rows().map(|&x| structure_of(x) / POPULATION_TARGET).fold(0.0, larger);
         Done {
             groups: self.groups,
             trajectories: self.read - self.failed,
@@ -904,6 +1020,8 @@ impl Reading {
             largest,
             half,
             thin,
+            structure,
+            fold,
             rungs: self.rungs,
             booked: self.booked,
             points: self.points,

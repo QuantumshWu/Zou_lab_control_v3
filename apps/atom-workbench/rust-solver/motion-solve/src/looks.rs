@@ -165,6 +165,9 @@ pub(crate) struct ModelAccount {
     /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_READ_FAILED`): the ledger
     /// flags each (reader: `product::ledger`, then the result's notes).
     pub flags: Vec<String>,
+    /// The rows' two lines (`model_error.rs`): the largest true A of the 8-state structure's and of the fold's, each
+    /// over the population target; none where nothing is read. Reader: the result's notes (`result::account_notes`).
+    pub lines: Option<(f64, f64)>,
 }
 
 impl ModelAccount {

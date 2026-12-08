@@ -1,6 +1,6 @@
 use super::*;
 use motion_core::C64;
-use motion_model::IntensityBox;
+use motion_model::CertifiedBox;
 
 #[test]
 fn unresolved_above_the_fastest_decay_or_beyond_the_split_certificate() {
@@ -13,9 +13,7 @@ fn unresolved_above_the_fastest_decay_or_beyond_the_split_certificate() {
     assert_eq!(limit, 9.0);
     assert!(resolved(limit, None, 9.0, 0.5, &[1e9, 0.0, 0.0]));
     assert!(!resolved(limit, None, 9.0 + 1e-12, 0.5, &[0.0; 3]));
-    let boxed = |s_lo, s_hi| IntensityBox { s_lo, s_hi, kappa_max: 0.0, amplitude_bounds: Vec::new() };
-    let reach = Reach { kappa_escape: 1.0, boxes: vec![boxed(0.0, 0.5), boxed(0.5, 1.0)] };
-    let split = [10.0, 3.0];
-    assert!(resolved(limit, Some((&reach, &split)), 1.0, 0.2, &[6.0, 8.0, 0.0]));
-    assert!(!resolved(limit, Some((&reach, &split)), 1.0, 0.7, &[3.0, 0.1, 0.0]));
+    let split = [CertifiedBox { s_lo: 0.0, s_hi: 0.5, kappa_split: 10.0 }, CertifiedBox { s_lo: 0.5, s_hi: 1.0, kappa_split: 3.0 }];
+    assert!(resolved(limit, Some(&split), 1.0, 0.2, &[6.0, 8.0, 0.0]));
+    assert!(!resolved(limit, Some(&split), 1.0, 0.7, &[3.0, 0.1, 0.0]));
 }

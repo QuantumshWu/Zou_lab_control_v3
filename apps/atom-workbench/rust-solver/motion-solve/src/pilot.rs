@@ -389,9 +389,9 @@ pub(crate) fn unseen_count() -> f64 {
 /// Guarantee: the stood level the least price among those read (`decide`); c per look; the rows' model error read on
 /// the stood level's trajectories (`model_error::Reading::on`), each level's decision priced with that level's; the
 /// stood level's outputs and looks as made (`Looked`, the product's first ledger).
-/// `f`: F as built beside the purchase (`model_error::build_f_timed`). Work: the pairs' trajectories and the model
+/// `f`: F and U as built beside the purchase (`model_error::build_compared`). Work: the pairs' trajectories and the model
 /// error's reading, counted.
-pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, f: (Result<Model, String>, f64), outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
+pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, f: crate::model_error::Compared, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
     let mut work = Work::default();
@@ -802,7 +802,7 @@ fn trace_reading(at: &str, reading: &Reading, account: &ModelAccount, clock: std
     trace::line("model error", || {
         let done = reading.done();
         format!(
-            "after {at}: {} groups, {} trajectories read ({} failed), {} points made in all (every level); rung {} of {} booked (every {} outputs); the largest A {:.3}, half width {:.3} and thinning's error {:.3} of its target; {:.2} s (the pricing {:.2} s in all); flags: {}",
+            "after {at}: {} groups, {} trajectories read ({} failed), {} points made in all (every level); rung {} of {} booked (every {} outputs); the largest A {:.3} (the fold's {:.2e}), half width {:.3} and thinning's error {:.3} of its target; {:.2} s (the pricing {:.2} s in all); flags: {}",
             done.groups,
             done.trajectories,
             done.failed,
@@ -811,6 +811,7 @@ fn trace_reading(at: &str, reading: &Reading, account: &ModelAccount, clock: std
             done.rungs,
             1usize << done.booked,
             done.largest,
+            done.fold,
             done.half,
             done.thin,
             clock.elapsed().as_secs_f64(),

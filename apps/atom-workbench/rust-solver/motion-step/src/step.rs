@@ -171,8 +171,7 @@ impl<'m> Context<'m> {
         let structure = model.structure();
         let waves = model.state_waves().to_vec();
         let split = model.split();
-        let parts: Option<Vec<Vec<usize>>> = split.split.then(|| split.parts.iter().flatten().cloned().collect());
-        let blocks = parts.clone().unwrap_or_else(|| structure.blocks.clone());
+        let blocks = split.blocks(structure);
         let pattern = Pattern::of(&blocks, model.retained().states.len());
         let mut reference = [0.0; GROUND];
         reference[state.min(GROUND - 1)] = 1.0;
@@ -366,15 +365,23 @@ impl Step {
         let reference_gradient = reference.force_at(&rh);
         // The slots with any number at this node (the rest are empty in the model's structure).
         let nonzero = |m: &[C64]| m.iter().any(|z| *z != C64::ZERO);
-        // and the active ones (k > 0 with a generator or gradient number), each slot's matrices scanned once
+        // and the active ones (k > 0 with a generator or gradient number), each slot's matrices scanned once: those
+        // with a gradient number first (`kicked` of them, in slot order), then those with a generator number alone --
+        // the kick's slots are the first ones (`StepIn::grads`): a slot whose gradient is all zero adds nothing to the
+        // kick and takes no kick entry
         used.clear();
         active.clear();
+        let mut kicked = 0;
         for k in 0..slots {
-            let moves = nonzero(mid.generator(k)) || (0..3).any(|i| nonzero(mid.gradient(i, k)));
+            let pushes = (0..3).any(|i| nonzero(mid.gradient(i, k)));
+            let moves = pushes || nonzero(mid.generator(k));
             if k == 0 || moves || nonzero(mid.decay(k)) {
                 used.push(k);
             }
-            if k > 0 && moves {
+            if k > 0 && pushes {
+                active.insert(kicked, k);
+                kicked += 1;
+            } else if k > 0 && moves {
                 active.push(k);
             }
         }
@@ -406,7 +413,7 @@ impl Step {
         let mut walked = Walked::default();
         walked.note(&mid.kappa, intensity);
         let split = model.split();
-        let certificate = split.split.then(|| (model.reach(), split.kappa_split.as_slice()));
+        let certificate = split.split.then_some(split.certificate.as_slice());
         let start_hazard = {
             let norm: f64 = x0.iter().map(|c| c.norm_sqr()).sum();
             let mut h = 0.0;
@@ -426,7 +433,7 @@ impl Step {
         }
         let mut grads: Vec<[&[C64]; 3]> = retyped(grads_list);
         grads.push([mid.gradient(0, 0), mid.gradient(1, 0), mid.gradient(2, 0)]);
-        for &k in &active {
+        for &k in &active[..kicked] {
             grads.push([mid.gradient(0, k), mid.gradient(1, k), mid.gradient(2, k)]);
         }
         // The kernel's one input for the whole step: [0, τ] from the step's start state, the slots' phases at s = 0.
@@ -584,7 +591,7 @@ impl Step {
             let u = (s_a + sj) / tau - 0.5;
             let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
             // The photon from the channels at the jump, on the jump's own stream (renewed after the jump).
-            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream).map_err(StepError::Failed)?;
+            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream, mid.split_s().unwrap_or((&[], &[]))).map_err(StepError::Failed)?;
             for a in 0..3 {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }
@@ -629,7 +636,7 @@ impl Step {
                 // ~ loss rate × τ of the held atoms at that reading), never the rows (they read the internal state),
                 // and it vanishes with τ like every in-step error, read by the same difference.
                 let t = t0 + s_a;
-                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a));
+                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a), mid.split_s().filter(|_| !model.split().layout.plain_diffusion).unwrap_or((&[], &[])));
                 let (lambda, _) = factor(&rate, scale, 4 * n + 13);
                 let (dw, dz, _) = brownian.increment(t0, t0 + tau);
                 let (push, _) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
@@ -660,7 +667,7 @@ impl Step {
         tp = parts::mark(Part::Readings, tp);
         let dk: Vec3 = std::array::from_fn(|i| kick_sum[i] + tau * reference_gradient[i]);
         let x_m = x_mid.expect("the middle is passed");
-        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m);
+        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m, mid.split_s().filter(|_| !model.split().layout.plain_diffusion).unwrap_or((&[], &[])));
         tp = parts::mark(Part::DiffusionPass, tp);
         let (lambda, _) = factor(&rate, scale, 4 * n + 13);
         tp = parts::mark(Part::Factor, tp);

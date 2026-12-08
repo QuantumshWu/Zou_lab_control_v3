@@ -10,7 +10,7 @@ fn plane(gamma: f64, k: f64) -> (ChannelLayout, Vec<C64>, Vec<[C64; 3]>) {
 /// The diffusion of `plane` at phase 1.
 fn plane_diffusion(gamma: f64, k: f64, classes: &[Class]) -> (Mat3, Vec3, f64) {
     let (layout, values, gradients) = plane(gamma, k);
-    diffusion(&layout, (&values, &gradients), &[C64::ONE], classes, &[C64::real(0.7)])
+    diffusion(&layout, (&values, &gradients), &[C64::ONE], classes, &[C64::real(0.7)], (&[], &[]))
 }
 
 #[test]
@@ -67,9 +67,9 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
     let (values, gradients) = jumps;
     let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
     let (mut c2, mut drift) = ([[0.0f64; 3]; 3], [0.0; 3]);
-    let mut srcs: Vec<(usize, Option<usize>, f64, [f64; 3])> = Vec::new();
+    let mut srcs: Vec<((usize, Option<usize>, Option<usize>), f64, [f64; 3])> = Vec::new();
     for o in 0..layout.count() {
-        let (class, part, _, list) = layout.elements(o);
+        let (source, _, list) = layout.elements(o);
         let mut u = vec![vec![C64::ZERO; n]; 4];
         for &(j, slot, b, a) in list {
             let t = phases[slot as usize] * x[a as usize];
@@ -89,13 +89,13 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
                 }
             }
         }
-        let k = srcs.iter().position(|q| q.0 == class && q.1 == part).unwrap_or_else(|| {
-            srcs.push((class, part, 0.0, [0.0; 3]));
+        let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+            srcs.push((source, 0.0, [0.0; 3]));
             srcs.len() - 1
         });
-        srcs[k].2 += r;
+        srcs[k].1 += r;
         for i in 0..3 {
-            srcs[k].3[i] += m[i];
+            srcs[k].2[i] += m[i];
         }
     }
     for i in 0..3 {
@@ -104,7 +104,7 @@ fn diffusion_by_numbers(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
         }
     }
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
-    for &(class, _, r, m) in srcs.iter() {
+    for &((class, _, _), r, m) in srcs.iter() {
         if r == 0.0 {
             continue;
         }
@@ -156,7 +156,7 @@ fn the_diffusion_pass_is_the_scalar_sums_bit_for_bit() {
             channels.push(((class, c % 3, part), list));
         }
         let layout = ChannelLayout::of_channels(channels);
-        let got = diffusion(&layout, (&values, &gradients), &phases, &classes, &x);
+        let got = diffusion(&layout, (&values, &gradients), &phases, &classes, &x, (&[], &[]));
         let want = diffusion_by_numbers(&layout, (&values, &gradients), &phases, &classes, &x);
         let bits = |(c, f, s): (Mat3, Vec3, f64)| (c.map(|r| r.map(f64::to_bits)), f.map(f64::to_bits), s.to_bits());
         assert_eq!(bits(got), bits(want), "n {n}");

@@ -813,23 +813,28 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
     let most_h = node.elements[..sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
     let most_l = node.jump.iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
     stage(20, &mut clock, work, &mut last);
-    // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
-    work += match split {
-        Some(sp) if sp.split => {
-            let layout = node.layout.clone();
-            crate::split::split_into_flat(sp, &layout, node)
-        }
-        _ => node.finish_decay(),
-    };
-    stage(5, &mut clock, work, &mut last);
     // ---- N8: the deviation (spec §5.2, §7.2 N8): the span's dropped share and the tweezer's truncation in the direct
     // terms, s·Δ_T/most_H and √s·W·Δ_Λ/most_L (the larger), over the node's largest generator value and jump element
     // (before the decay). Nothing more is booked (the prototype's point fold books none; AUDIT2 node §2–§4, E19, E20):
-    // the table road's ΔG, the truncation through the folded blocks and the members' W spread are left out.
+    // the table road's ΔG, the truncation through the folded blocks and the members' W spread are left out. Set before
+    // the split, which carries it through S (`split_into_flat`).
     let (_, tail) = super::truncation_of(&atoms.power_sizes, &atoms.power_coefficients, atoms.radius, atoms.recoil, atoms.terms, point.tweezer_delta);
     let direct_h = if most_h > 0.0 { point.s * tail[0] / most_h } else { 0.0 };
     let direct_l = if most_l > 0.0 { point.s.sqrt() * w_most * tail[1] / most_l } else { 0.0 };
     let x = plan.dropped + direct_h.max(direct_l);
+    node.deviation = [x, x];
+    // The decay once: Σ L†L here, or where the run splits after the dressing (spec §6.2, `13_node.md` §8 D12).
+    work += match split {
+        Some(sp) if sp.split => {
+            let layout = node.layout.clone();
+            // The point fold's share x on its own largest value and gradient of each kind (x_pop = x_T, spec §5).
+            let most_g = node.elements[sn2..4 * sn2].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            let most_gl = node.jump_grad.iter().flatten().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+            crate::split::split_into_flat(sp, &layout, node, [[most_h, most_g], [most_l, most_gl]])
+        }
+        _ => node.finish_decay(),
+    };
+    stage(5, &mut clock, work, &mut last);
     // The lift's tail (with the lift): every lift element through the folded blocks' resolvent, so the tweezer's
     // truncation's share there ε_tw = x_tw/(1 − x_tw), x_tw = r·s·Δ_T, and the span's dropped share, on the largest
     // lift element: absolute, the reading's account (`Node::lift_tail`), not the node's deviation.
@@ -840,7 +845,6 @@ pub fn point_into(plan: &FoldPlan, spectra: Option<&SpectralTables>, scene: &Sce
         node.lift_tail = (eps_tw + plan.dropped) * most_lift;
     }
     work += Work((2 * (sn2 + node.jump.len())) as f64);
-    node.deviation = [x, x];
     stage(16, &mut clock, work, &mut last);
     node.work = work;
     Ok(work)

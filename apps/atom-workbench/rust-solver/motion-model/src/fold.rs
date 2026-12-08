@@ -44,7 +44,7 @@
 //! **Conventions**: a beat slot's value is the rest frequency of its lab vector (`fold/slots.rs`), never with Doppler;
 //! the photon frequency's F_e is the carrier generator's value ν, the excited states' frame frequency
 //! (`photon_frequency`); the tweezer's focus field goes to the lab axes by the atom's one map (`Atom::lab_map`); the
-//! node's `fast_noise` is left None (the step makes the explicit model's K_f at its middle by `riccati`).
+//! node's `fast_noise` is left None.
 
 use motion_core::larger;
 mod atoms;
@@ -135,7 +135,10 @@ pub(crate) fn truncation_of(sizes: &[Vec<f64>; 2], coefficients: &[Vec<f64>; 2],
     // the resolvent's relative change at most 2r·r_tw/(1 − (|δ| + 2r)·r_tw), booked with the tails (spec 12 §5.2).
     let recoil_share = if recoil > 0.0 { 2.0 * recoil * radius / (1.0 - (d + 2.0 * recoil) * radius).max(f64::MIN_POSITIVE) } else { 0.0 };
     let bound = |c: &[f64]| -> f64 {
-        let tail = if j_pt < c.len() { d.powi(j_pt as i32) * c[j_pt] / denominator } else { 0.0 };
+        // Past the powers made, C_j ≤ r_tw·C_{j−1} (Y_j = R^{j+1}H, ‖R‖ ≤ r_tw: the geometric tail's own step).
+        let last = c.len().saturating_sub(1);
+        let coefficient = if j_pt < c.len() { c[j_pt] } else { c.get(last).copied().unwrap_or(0.0) * radius.powi((j_pt - last) as i32) };
+        let tail = d.powi(j_pt as i32) * coefficient / denominator;
         let kept: f64 = (0..j_pt.min(c.len())).map(|j| d.powi(j as i32) * c[j]).sum();
         tail + recoil_share * (kept + tail)
     };
@@ -238,20 +241,20 @@ impl Tweezer {
         (t, l)
     }
     /// B3 (spec §5.2): J_tw, the least J with Δ_T(J, δ_max) ≤ u·A_0 and Δ_Λ(J, δ_max) ≤ u·(Λ's J = 0 size),
-    /// Δ(J, δ) = |δ|^J·A_J/(1 − |δ|·r_tw). Err where δ_max·r_tw ≥ 1 or no J below POWERS suffices.
-    pub fn powers(&self, delta_max: f64) -> Result<usize, String> {
+    /// Δ(J, δ) = |δ|^J·A_J/(1 − |δ|·r_tw); where no J among the powers made suffices (or δ_max·r_tw ≥ 1), every
+    /// power made: the remainder is the node's booked truncation (`truncation_of`), never a refusal.
+    pub fn powers(&self, delta_max: f64) -> usize {
         let r = self.unit.radius;
-        if !(delta_max * r < 1.0) {
-            return Err(format!("光镊的多普勒级数不收敛：δ_max·r_tw = {}", delta_max * r));
-        }
         let (t, l) = self.sizes();
-        for j in 1..t.len() {
-            let tail = |a: &[f64]| delta_max.powi(j as i32) * a[j] / (1.0 - delta_max * r);
-            if tail(&t) <= UNIT_ROUNDOFF * t[0] && tail(&l) <= UNIT_ROUNDOFF * l[0].max(f64::MIN_POSITIVE) {
-                return Ok(j);
+        if delta_max * r < 1.0 {
+            for j in 1..t.len() {
+                let tail = |a: &[f64]| delta_max.powi(j as i32) * a[j] / (1.0 - delta_max * r);
+                if tail(&t) <= UNIT_ROUNDOFF * t[0] && tail(&l) <= UNIT_ROUNDOFF * l[0].max(f64::MIN_POSITIVE) {
+                    return j;
+                }
             }
         }
-        Err(format!("光镊的多普勒级数在 δ_max = {delta_max} rad/µs 处需要超过 {} 阶", t.len()))
+        t.len()
     }
     /// The point's terms j_pt = min(J_tw, the least j with |δ|^j·size_j < u·size_0) and the truncation [Δ_T, Δ_Λ]
     /// after them (spec §5.2, N8; the table node reads the same): absolute, the bound on the pair's remainder per unit

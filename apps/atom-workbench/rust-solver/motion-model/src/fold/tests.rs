@@ -405,6 +405,27 @@ fn fold_tweezer_truncation_is_absolute() {
     }
 }
 
+/// `Tweezer::powers` never refuses (spec §5.2): where no J among the powers made reaches round-off, and where
+/// δ_max·r_tw ≥ 1, it gives every power made; `truncation_of` then books the tail past them, C_J ≤ r_tw·C_{J−1}: on
+/// geometric coefficients C_j = r^j exactly Σ_{j ≥ J}(δr)^j, and beyond the radius no finite bound.
+#[test]
+fn fold_tweezer_powers_never_refuse_and_the_tail_past_them_is_booked() {
+    let (_, _, tweezer, _) = setup("tweezer-beam");
+    let r = tweezer.radius();
+    let made = tweezer.pair_powers(usize::MAX).len();
+    assert_eq!(tweezer.powers(0.9 / r), made);
+    assert_eq!(tweezer.powers(2.0 / r), made);
+    assert!(tweezer.powers(1e-9 / r) < made);
+    let (radius, d) = (0.5_f64, 1.0_f64);
+    let c: Vec<f64> = (0..4).map(|j| radius.powi(j)).collect();
+    let (j_pt, [tail, _]) = truncation_of(&[c.clone(), c.clone()], &[c.clone(), c.clone()], radius, 0.0, 4, d);
+    assert_eq!(j_pt, 4);
+    let exact = (d * radius).powi(4) / (1.0 - d * radius);
+    assert!((tail - exact).abs() <= 1e-15 * exact, "{tail:e} against {exact:e}");
+    let (_, [beyond, _]) = tweezer.truncation(made, 2.0 / r);
+    assert!(beyond > 1e100, "{beyond:e}");
+}
+
 /// `dipole_patterns` (the layout's `patterns`, B10): on the standard spherical vectors (quantization along z) the π
 /// axis ⟨n_z²⟩ = 1/5, ⟨n_x²⟩ = ⟨n_y²⟩ = 2/5, the σ axes 3/10, 3/10, 2/5; every trace 1, symmetric, no off-diagonal.
 #[test]
@@ -429,7 +450,7 @@ fn fold_dipole_patterns_on_the_lab_axes() {
 #[test]
 fn fold_point_members_weight_spread() {
     let (scene, atom, tweezer) = crate::model::tests::pgc3d();
-    let (model, _) = crate::model::Model::build(scene, atom, tweezer, ground(), 3.0, &|_, _| 0.0).unwrap();
+    let (model, _) = crate::model::Model::build(scene, atom, tweezer, ground(), 3.0).unwrap();
     let making = crate::node::flat::Making::default();
     let r = [0.05, 0.01, -0.02];
     let small = model.point_node(r, [0.0, 0.0, 0.0], 0.0, making).unwrap().deviation()[0];

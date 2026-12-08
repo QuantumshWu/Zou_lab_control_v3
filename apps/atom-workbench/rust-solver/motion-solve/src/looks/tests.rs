@@ -27,7 +27,7 @@ fn two_sided_tail_at_two_sigma() {
 
 #[test]
 fn the_model_error_is_read_at_its_output_alone_and_none_where_unread() {
-    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01, 0.04)]), (3.0, vec![(Quantity::Loss, 0.03, 0.06)])], flags: Vec::new() };
+    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01, 0.04)]), (3.0, vec![(Quantity::Loss, 0.03, 0.06)])], flags: Vec::new(), lines: None };
     assert_eq!(e.error(1.0, Quantity::Loss), Some(0.01));
     assert_eq!(e.reported(3.0, Quantity::Loss), Some(0.06), "the read A, uncapped");
     assert_eq!(e.error(2.0, Quantity::Loss), None, "an output not read borrows no neighbour's value");

@@ -38,7 +38,7 @@ pub use scout::{Ladder, Scouted};
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
 use motion_core::units::SEED;
-use motion_model::{memory_at, nodes_made, Model, Node, Retained, Walked};
+use motion_model::{nodes_made, Model, Retained, Walked};
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::Schedule;
 use result::{assemble, notes, Assembly};
@@ -96,11 +96,9 @@ fn ground_model() -> Retained {
     Retained { states: (0..GROUND).collect() }
 }
 
-/// G built for the request (FINAL §2.1): τ_mem for the split's prior by `motion_model::memory_at`. Work: the build's,
-/// not returned.
+/// G built for the request (FINAL §2.1). Work: the build's, not returned.
 fn build_g(setup: &Setup, duration: f64) -> Result<Model, String> {
-    let memory = |node: &Node, blocks: &[Vec<usize>]| memory_at(node, blocks);
-    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration, &memory).map(|(m, _)| m)
+    Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration).map(|(m, _)| m)
 }
 
 /// The milliseconds since an instant (the run record's stage times; decides nothing).
@@ -142,10 +140,11 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));
 
-    // F, the model error's 32-state model, is a function of the setup alone: built on its own thread beside the scout
+    // F, the model error's 32-state model (and U, G not split, where G splits), is a function of the setup alone: built on its own thread beside the scout
     // and the purchase (each of which runs on the pool), and handed to the pilot.
+    let splits = g.split().split;
     let (model, scouted, f) = std::thread::scope(|scope| -> Result<_, String> {
-        let f = scope.spawn(|| model_error::build_f_timed(&setup, duration));
+        let f = scope.spawn(|| model_error::build_compared(&setup, duration, splits));
         let t0 = Instant::now();
         let (scouted, w) = scout::scout(&runner, &g, &ladder, &mut outbox)?;
         refuse_if_all_failed(&scouted.runs, &schedule)?;
@@ -192,6 +191,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     assembly.record.stage_work.push(("正式运行".into(), w.0));
     assembly.record.tables = model.all_tables().iter().map(|plan| plan.record()).collect();
     assembly.notes = notes(&assembly.record);
+    assembly.notes.extend(result::account_notes(&run.ledger, &errors));
     let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)

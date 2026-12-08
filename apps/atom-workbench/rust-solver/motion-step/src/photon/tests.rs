@@ -22,7 +22,7 @@ fn dipole(k_abs: f64) -> Dipole {
 
 impl Dipole {
     fn emit(&self, classes: &[Class], lab: &[[C64; 3]; 3], x: f64, stream: &mut Stream) -> Result<(Photon, Work), String> {
-        emit(&self.layout, (&self.values, &self.gradients), &[C64::ONE], classes, lab, &[C64::real(x)], stream)
+        emit(&self.layout, (&self.values, &self.gradients), &[C64::ONE], classes, lab, &[C64::real(x)], stream, (&[], &[]))
     }
 }
 
