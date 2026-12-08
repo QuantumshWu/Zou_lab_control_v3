@@ -58,7 +58,7 @@ function answer(scene,options){
   const states=buildFullMasterModel(scene,settings).states,initialIndex=states.findIndex(s=>s.id===settings.initialStateId);
   // Each T its own error, so the test sees which T it is shown.
   return {...nativeResult({states,initialIndex,timesUs,mean:options.includeMean,horizonUs:options.meanHorizonUs,meanError:.0011,horizonErrors:{'100000':.0012,'1000000':.0011}}),
-    assumptions:['test assumption'],service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}};
+    service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}};
 }
 
 test('request flow: a horizon switch makes no request; a new duration asks for the trajectory alone and keeps the mean',async t=>{

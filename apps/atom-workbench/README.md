@@ -117,17 +117,16 @@ and its result name no device (an older request's `options.device`, "gpu" or
 "cpu", is accepted and computed on the CPU). Nothing is started, awaited or shown
 for a GPU when the app starts. A GPU engine is to follow as separate code.
 
-Every request asks for the same absolute population error,
-`populationTolerance: 0.01` on the probability scale (1%); it is not a user
-setting. The estimates are calibrated a-posteriori estimates (checked against
-independent references), not certified bounds; a safety factor of 1.5 is
-applied. A result that does not reach the target is reported as a failure,
-never as a relaxed result.
+Every solve is run to the same absolute population error, 0.05 on the
+probability scale (5%), the solver's own target; it is not a user setting and
+no request carries it. A result states the target it was run to and its
+estimated error at every sample; one that does not reach the target is
+returned with its errors and marked, never withheld.
 
-Every enabled laser is an explicit drive of the master equation, with its co-
-and counter-rotating terms on every allowed D1/D2 dipole, whatever its
-detuning. Spontaneous emission has one collapse operator per photon
-polarization across both D lines and both ground F (no secular
+Every enabled laser couples every allowed D1/D2 dipole, whatever its
+detuning; the tweezer's counter-rotating coupling is in the model, the other
+beams' is not (rotating-wave approximation, said in the result's notes).
+Spontaneous emission is across both D lines and both ground F (no secular
 approximation). The static H0 holds the magnetic field and, for every laser,
 the second-order shift through the states outside the 32-state model and the
 Rb⁺ core polarizability. A laser's "显示光移" switch only adds its all-order

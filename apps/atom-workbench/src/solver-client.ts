@@ -1,5 +1,5 @@
 import type {DynamicsResult,MeanResult,MeanStatus,MotionResult,PopulationAccuracy,SolveStage} from './solver-types.js';
-import {CONVERGED_MEAN_STATUSES,MEAN_STATUSES,SEMICLASSICAL_POPULATION_TARGET,readMotionResult,readPopulationAccuracy,readStage} from './solver-types.js';
+import {CONVERGED_MEAN_STATUSES,MEAN_STATUSES,readMotionResult,readPopulationAccuracy,readStage} from './solver-types.js';
 import type {DynamicsSettings,InitialStateSpec,Scene,Level} from './types.js';
 import {MEAN_HORIZONS_US,POPULATION_TOLERANCE,canonicalInitialState,resolveInitialState} from './types.js';
 import {initialPopulations} from './full-master-model.js';
@@ -47,7 +47,7 @@ export class DynamicsClient {
     try{
       const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:job.controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:!!job.onProgress,request:{clientId:this.clientId,sequence:job.id},scene:job.scene,options:{
         initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
-        populationTolerance:POPULATION_TOLERANCE,meanHorizonUs:job.settings.meanHorizonUs,
+        meanHorizonUs:job.settings.meanHorizonUs,
         includeMean:job.includeMean,meanOnly:job.meanOnly,...(motion?{motion}:{}),
       }})}).catch(error=>{if(error instanceof TypeError)throw new RequestFailure('本机 Rust 求解服务连接暂时失败。',0,'network-error',true);throw error;});
       if(!response.ok){const detail=await response.json().catch(()=>({error:''}));evidence=detail;throw new RequestFailure(detail.error||`Local solver: ${response.status}`,response.status,detail.code??'',(response.status===502||response.status===503)&&!/invalid|incompatible|numerical/.test(detail.code??''));}
@@ -163,8 +163,7 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   if(Object.hasOwn(data,'densityReal')||Object.hasOwn(data,'densityImag'))invalid('布居结果契约');
   let populationAccuracy:PopulationAccuracy|undefined;
   if(timesUs.length>1&&typeof d.method!=='string')invalid('时间演化方法');
-  // A motion result (semiclassical) states its own target; every other the population tolerance.
-  const tolerance=motion?SEMICLASSICAL_POPULATION_TARGET:POPULATION_TOLERANCE;
+  const tolerance=POPULATION_TOLERANCE;
   // A motion result's ledger that flags or hints something may make it partial with every population sample within
   // (its temperature, velocity or push beyond or unread); the ledger itself is read strictly with the motion below.
   const ledger=d.approximations,ledgerSays=!!motion&&!!ledger&&typeof ledger==='object'&&(typeof ledger.flagged==='string'||Array.isArray(ledger.hints)&&ledger.hints.length>0);
@@ -217,13 +216,11 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   if(loss&&!rows.every((row:number[],k:number)=>probabilities(row,0,1-loss[k]!)))invalid('布居矩阵');
   // A motion result's state is read from its structured fields alone (`beyond`, `unread`); the ledger's `flagged` and
   // `hints` are sentences to show, never matched against it.
-  const assumptions=data.assumptions;
-  if(!Array.isArray(assumptions)||assumptions.some((text:unknown)=>typeof text!=='string'))invalid('模型假设');
   // Shown as the engine gives them, a motion result's P too (the engine's ledger books the same numbers).
   const populations=Object.fromEntries(states.map((state,i)=>[state.id,rows.map((row:number[])=>row[i]!)]));
   const active=drivingLasers(scene);
   return {states,timesUs,populations,totalExcited:timesUs.map((_,i)=>states.filter(s=>s.manifold!=='ground').reduce((sum,s)=>sum+populations[s.id]![i]!,0)),
     activeLaserIds:active.map(l=>l.id),mean,...(horizonMeans?{horizonMeans}:{}),
     metrics:{totalMs:d.elapsedMs,...(remaining!==undefined?{estimatedRemainingMs:remaining as number}:{})},validation:{maxTraceError:d.traceError,minPopulation:Math.min(...rows.flat())},
-    ...(populationAccuracy?{populationAccuracy,method:d.method}:{}),...(motionResult?{motion:motionResult}:{}),assumptions};
+    ...(populationAccuracy?{populationAccuracy,method:d.method}:{}),...(motionResult?{motion:motionResult}:{})};
 }

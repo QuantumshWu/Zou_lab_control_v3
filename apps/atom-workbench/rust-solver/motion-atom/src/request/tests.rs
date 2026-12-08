@@ -31,12 +31,11 @@ fn native(r: &Request) -> Value {
         .collect();
     let samples = r.times_us.len();
     json!({"id": 7, "modelSchema": "rb87-full/2", "progress": true,
-        "options": {"durationUs": r.times_us[samples - 1], "samples": samples, "populationTolerance": 0.01, "includeMean": false,
+        "options": {"durationUs": r.times_us[samples - 1], "samples": samples, "includeMean": false,
             "meanOnly": false, "meanHorizonUs": 1e6, "device": "gpu"},
-        "model": {"dimension": STATES, "states": r.states, "hReal": vec![0.0; STATES * STATES], "hImag": vec![0.0; STATES * STATES],
-            "collapse": [], "initialIndex": 0, "initialReal": r.initial_density.data.iter().map(|z| z.re).collect::<Vec<_>>(),
-            "initialImag": r.initial_density.data.iter().map(|z| z.im).collect::<Vec<_>>(), "drives": [],
-            "frequencyCoordinates": {"frequenciesMHz": r.frequencies_mhz, "frequencies": [], "driveIndices": [], "frameIndices": [], "frameSectors": []},
+        "model": {"dimension": STATES, "states": r.states, "initialReal": r.initial_density.data.iter().map(|z| z.re).collect::<Vec<_>>(),
+            "initialImag": r.initial_density.data.iter().map(|z| z.im).collect::<Vec<_>>(),
+            "frequencyCoordinates": {"frequenciesMHz": r.frequencies_mhz},
             "motion": {"axis": "3d", "trapBeamId": r.beams[r.trap_beam].id, "temperatureUK": r.temperature_uk, "massKg": r.mass_kg,
                 "fieldVectorG": [0.0, 0.0, 1.5], "hamiltonian": operator(&r.hamiltonian), "frameFrequenciesMHz": r.frame_frequencies_mhz,
                 "beams": beams, "outsideForms": forms, "emission": r.emission.iter().map(operator).collect::<Vec<_>>()}}})

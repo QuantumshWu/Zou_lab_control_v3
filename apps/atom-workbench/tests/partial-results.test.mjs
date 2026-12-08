@@ -14,7 +14,7 @@ const P=errorPercent;
 
 const scene=defaultScene(),states=buildFullMasterModel(scene,scene.dynamics).states,initialIndex=states.findIndex(s=>s.id===scene.dynamics.initialStateId);
 const times=n=>Array.from({length:n},(_,i)=>i*scene.dynamics.durationUs/(n-1));
-const result=options=>({...nativeResult({states,initialIndex,...options}),assumptions:[]});
+const result=options=>({...nativeResult({states,initialIndex,...options})});
 const read=data=>normalizeDynamicsResult(data,scene);
 
 test('a converged trajectory reads its per-sample errors',()=>{

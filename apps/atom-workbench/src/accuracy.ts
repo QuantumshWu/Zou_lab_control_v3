@@ -60,7 +60,7 @@ function partialSummary(timesUs:readonly number[],errors:readonly (number|null)[
   return {worst,where:runs.length>1?`${runs.length} 段时刻（最早 t = ${at(a)}）`:a<=1?`t ≤ ${at(b)}`:b===last?`t ≥ ${at(a)}`:a===b?`t = ${at(a)}`:`t = ${at(a)}–${at(b)}`};
 }
 /** One line for a trajectory some of whose samples miss their tolerance: where, their largest error and the tolerance
- * ("t ≤ 0.021 μs 误差最大 1.2%，目标 1%"; several runs by their number and the earliest); empty when none does. */
+ * ("t ≤ 0.021 μs 误差最大 6.2%，目标 5%"; several runs by their number and the earliest); empty when none does. */
 export function partialSentence(timesUs:readonly number[],errors:readonly (number|null)[],marked:readonly boolean[],unit?:DurationUnit,tolerance=POPULATION_TOLERANCE):string{
   const s=partialSummary(timesUs,errors,marked,unit);
   return s?`${s.where} 误差最大 ${errorPercent(s.worst)}，目标 ${errorPercent(tolerance)}`:'';

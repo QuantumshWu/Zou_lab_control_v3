@@ -12,9 +12,9 @@ import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 function mixed(spec){
   const scene=defaultScene();scene.dynamics.samples=3;scene.dynamics.durationUs=.2;scene.dynamics.initialState=spec;
   const model=buildFullMasterModel(scene,scene.dynamics),states=model.states,p=model.initialPopulations;
-  const data=nativeResult({states,initialIndex:model.initialIndex,timesUs:[0,.1,.2],mean:false});
+  const data=nativeResult({states,initialIndex:p.indexOf(Math.max(...p)),timesUs:[0,.1,.2],mean:false});
   data.populations=data.populations.map(()=>p.slice());
-  Object.assign(data,{assumptions:[],initialState:model.initialState,initialPopulations:p.slice()});
+  Object.assign(data,{initialState:model.initialState,initialPopulations:p.slice()});
   return {scene,data,p,states};
 }
 

@@ -7,7 +7,7 @@ import {POPULATION_GROUPS} from '../dist/js/atom-workbench/src/population-select
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {entryAt,nativeResult} from './native-result.mjs';
 
-const response=data=>({...data,assumptions:['test assumption'],
+const response=data=>({...data,
   service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA],binarySha256:'binary',buildSha256:'build'}});
 /** The default scene's internal state alone (motion off), on three samples. */
 function fixture(){

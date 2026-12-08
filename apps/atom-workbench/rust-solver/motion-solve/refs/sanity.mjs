@@ -222,7 +222,7 @@ function series(result,raw,states){
 async function solve(scene,name){
   const w=worker(),started=performance.now(),settings=scene.dynamics,motion=motionRequest(settings);
   const options={initialStateId:settings.initialStateId,initialState:types.canonicalInitialState(types.resolveInitialState(settings)),durationUs:settings.durationUs,samples:settings.samples,
-    populationTolerance:types.POPULATION_TOLERANCE,meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion,device:settings.motion.device};
+    meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,motion,device:settings.motion.device};
   const native=prepareNativeSolve({modelSchema:FULL_MODEL_SCHEMA,scene,options}),token={clientId:'sanity',sequence:2};
   const read=r=>normalizeDynamicsResult(native.respond(r,token),scene,types.resolveInitialState(settings),settings.meanHorizonUs,motion);
   // A checkpoint the app's reader rejects is recorded (the app would show "求解结果不完整或无效") and the run read on.
