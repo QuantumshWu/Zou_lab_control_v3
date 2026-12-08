@@ -530,7 +530,9 @@ class CameraQualityRows(Rested):
                                 amplitude=240, settle_seconds=0., min_distance_px=5, threshold_sigma=5.,
                                 radius_px=2, intensity_tolerance_percent=8.)
         clipped, healthy = self.run_task(device, card, settings)["sites"]
-        self.assertFalse(clipped["converged"])
+        # The clipped core's height is read from its unclipped pixels, so its line is measured too.
+        self.assertTrue(clipped["converged"], clipped["review"])
+        self.assertEqual(clipped["measured_peak_hz"], 133)
         self.assertIn("saturation", " ".join(clipped["review"]).lower())
         self.assertTrue(healthy["converged"], healthy["review"])
         self.assertNotIn("saturation", " ".join(healthy["review"]).lower())

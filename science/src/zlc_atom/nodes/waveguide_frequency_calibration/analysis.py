@@ -28,6 +28,8 @@ class _Spot:
 class _Region:
     window: tuple[slice, slice]
     output_indices: list[int]
+    #: Each spot's unit-flux profile and the shared planar background, one column each, over the window's pixels.
+    design: np.ndarray
     reducer: np.ndarray
     background: np.ndarray
     core_pixels: list[np.ndarray]
@@ -47,24 +49,34 @@ class SpatialFit:
         values = np.empty(len(self.sites), dtype=float)
         for region in self._regions:
             raw = np.asarray(frame[region.window])
-            self._check_saturation(region, raw)
-            residual = raw.astype(float) - region.background
-            values[region.output_indices] = region.reducer @ residual.ravel()
+            residual = (raw.astype(float) - region.background).ravel()
+            clipped = self._check_saturation(region, raw)
+            if clipped is None:
+                values[region.output_indices] = region.reducer @ residual
+            else:
+                # The camera's ceiling hides a core's height; the pixels it did not clip, read through each
+                # spot's fitted profile, still fix it.
+                kept = ~clipped
+                solution, *_ = np.linalg.lstsq(region.design[kept], residual[kept], rcond=None)
+                values[region.output_indices] = solution[:len(region.output_indices)]
         return values
 
     def _check_saturation(self, region, pixels):
-        """Track the digital ceiling only in a spot's modulating core, on coarse and fine acquisitions."""
+        """The pixels at the camera's digital ceiling (None if none), noting each spot whose core one is in."""
         if region.background.dtype.kind != "u":
-            return
+            return None
         ceiling = np.iinfo(region.background.dtype).max
-        # A permanently stuck/full pixel is already at the ceiling in the minimum image.
-        clipped = ((pixels >= ceiling) & (region.background < ceiling)).ravel()
+        clipped = (pixels >= ceiling).ravel()
         if not clipped.any():
-            return
-        note = f"Camera saturation in the spot core (digital ceiling {ceiling} counts); peak height is clipped"
+            return None
+        # A permanently stuck/full pixel is already at the ceiling in the minimum image: no spot's light.
+        lit = clipped & (region.background < ceiling).ravel()
+        note = (f"Camera saturation in the spot core (digital ceiling {ceiling} counts): its height is read from the "
+                "unclipped pixels through its fitted profile")
         for i, core in zip(region.output_indices, region.core_pixels):
-            if clipped[core].any() and note not in self.site_review[i]:
+            if lit[core].any() and note not in self.site_review[i]:
                 self.site_review[i].append(note)
+        return clipped
 
 
 #: The standard deviation of a reading rounded to whole counts: no camera reads finer than its own step.
@@ -371,7 +383,7 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
             continue
         design = _spatial_model(spots, cube.shape[1:])
         indices = list(range(len(fit.sites), len(fit.sites)+len(spots)))
-        region = _Region(w, indices, np.linalg.pinv(design)[:len(spots)], baseline[w].copy(),
+        region = _Region(w, indices, design, np.linalg.pinv(design)[:len(spots)], baseline[w].copy(),
                          _core_pixels(spots, cube.shape[1:]))
         fit._regions.append(region)
         fit.sites.extend((spot.x+x0, spot.y+y0) for spot in spots)
@@ -385,7 +397,6 @@ def fit_scan_sites(response_image, minimum_image, frequencies_hz, frames, *,
         region.output_indices = [int(inverse[i]) for i in region.output_indices]
     fit.sites = [fit.sites[i] for i in order]
     fit.site_review = [fit.site_review[i] for i in order]
-    fit.unassignable = {int(inverse[i]) for i in fit.unassignable}
     return fit
 
 
