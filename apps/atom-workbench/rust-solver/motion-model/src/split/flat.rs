@@ -338,6 +338,9 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
             // SAFETY: the pairs are jump elements of this model's plan, the runs' cells below g_len (`lay_matrix`).
             unsafe { crate::node::flat::decay_runs(&m.g_runs, &m.g_pairs, &node.jump, g, beside) };
         }
+        for &(to, from) in &m.g_mirrors {
+            g[to as usize] = g[from as usize].conj();
+        }
         for &(c, gc) in &m.n_copies {
             nn[c as usize] += g[gc as usize];
         }
@@ -359,7 +362,7 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
         }
     });
     (node.s, node.s_grad) = (s, ds);
-    let w = Work(COMPLEX * (count + m.g_pairs.len() + m.n_terms.len() + m.f_terms.len() + m.targets.len()) as f64 + DIVISION * lay.waves.len() as f64 + MOVED * (4 * lay.between.len() + 4 * lay.product_adds.len() + m.n_copies.len() + m.f_copies.len() + m.mirrors.len()) as f64);
+    let w = Work(COMPLEX * (count + m.g_pairs.len() + m.n_terms.len() + m.f_terms.len() + m.targets.len()) as f64 + DIVISION * lay.waves.len() as f64 + MOVED * (4 * lay.between.len() + 4 * lay.product_adds.len() + m.n_copies.len() + m.f_copies.len() + m.mirrors.len() + m.g_mirrors.len()) as f64);
     node.work += w;
     w
 }

@@ -528,6 +528,9 @@ pub struct MatrixDecay {
     /// cell and a last (MAX, pairs), and the pairs (l, r).
     pub g_runs: Vec<(u32, u32)>,
     pub g_pairs: Vec<(u32, u32)>,
+    /// g[cell] = conj(g[cell′]): G is Hermitian, G[−σ](r, l) the conjugate of G[σ](l, r); of two such cells that both
+    /// reach a target one is summed.
+    pub g_mirrors: Vec<(u32, u32)>,
     /// n[cell] += g[cell′].
     pub n_copies: Vec<(u32, u32)>,
     /// n[cell] −= g[cell′]·S[entry].
@@ -653,7 +656,18 @@ pub(crate) fn lay_matrix(folded: &[(u32, Vec<(u16, u16)>)], part: &[u32], plan: 
         }
     }
     (m.n_copies, m.n_terms, m.n_len, m.g_len) = (n_copies, n_terms, n_count as usize, g_index.len());
-    let mut products: Vec<(u32, u32, u32)> = g_index.iter().flat_map(|(key, &cell)| g_of[key].iter().map(move |&(l, r)| (cell, l, r))).collect();
+    // G's cells summed: of a cell and its mirror (−σ; r, l) the earlier key; the later one is its conjugate.
+    let mirror_of = |key: &Key| -> Key { (key.0.iter().map(|x| -x).collect(), key.2, key.1) };
+    for (key, &cell) in &g_index {
+        let other = mirror_of(key);
+        if other < *key {
+            if let Some(&from) = g_index.get(&other) {
+                m.g_mirrors.push((cell, from));
+            }
+        }
+    }
+    let mirrored: std::collections::BTreeSet<u32> = m.g_mirrors.iter().map(|x| x.0).collect();
+    let mut products: Vec<(u32, u32, u32)> = g_index.iter().filter(|(_, cell)| !mirrored.contains(cell)).flat_map(|(key, &cell)| g_of[key].iter().map(move |&(l, r)| (cell, l, r))).collect();
     products.sort_unstable();
     for (i, p) in products.iter().enumerate() {
         if m.g_runs.last().is_none_or(|r| r.0 != p.0) {
