@@ -1,6 +1,6 @@
 import type {ComplexAmplitude,Scene,DynamicsSettings,Laser,Level,InitialStateSpec,Vec3} from './types.js';
 import {resolveInitialState} from './types.js';
-import {laserModelCorrection,outsideFieldForm,staticModelBackground} from './spectroscopy.js';
+import {laserModelCorrection,nextModelForms,outsideFieldForm,staticModelBackground} from './spectroscopy.js';
 import {atomicSystem,composeMagneticField,drivingLasers,laserIntensityMWcm2,laserCarrierOffsetMHz,laserFrequencyMHz,captureLaserFrequencyAnchor,RB87,sinCosDegrees,accurateSum} from './physics.js';
 import {directionVector,invert,rotate,type Frame} from './direction.js';
 import {MOTION_FRAME,type MotionRequest} from './motion.js';
@@ -189,6 +189,7 @@ function cartesianEmission(n:Vec3,frame:Frame,spherical:readonly MasterMatrix[])
  * here, saying why (tweezer.ts tweezerRefusal). */
 export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSettings>,motion?:MotionRequest){
  const refusal=tweezerRefusal(scene);if(refusal)throw new Error(refusal);
+ nextModelForms();
  // One basis for H0, C, the initial density and the returned populations:
  // eigenstates of the static H0 (B field + second-order shifts from states
  // outside the model and the Rb+ core). No D-line dressing: those couplings

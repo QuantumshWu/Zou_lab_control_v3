@@ -194,6 +194,9 @@ const modelCorrectionCache=new Map<string,ModelCorrection>();
 function modelCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
   const key=JSON.stringify([analysis.fieldMagnitudeG,beams.map(g=>[laserCarrierOffsetMHz(g.beams[0]!,'D1'),laserCarrierOffsetMHz(g.beams[0]!,'D2'),g.field])]);
   const cached=modelCorrectionCache.get(key);if(cached)return cached;
+  const result=computedCorrection(analysis,beams);modelCorrectionCache.set(key,result);if(modelCorrectionCache.size>12)modelCorrectionCache.delete(modelCorrectionCache.keys().next().value!);return result;
+}
+function computedCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
   const states=cachedAtom(analysis.fieldMagnitudeG).states,outside=outsideStates(states,analysis.fieldMagnitudeG),matrix=zero(N);let maximumMixingRatio=0;
   const carriers:OutsideReach[]=[],mixing=new Map<string,{matrix:Matrix;shift:Matrix}>();
   for(const group of beams){
@@ -217,7 +220,7 @@ function modelCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
     const squared=accurateSum(group.field.flatMap(q=>[q.re*q.re,q.im*q.im]));
     states.forEach((state,i)=>{matrix.real[i*N+i]!+=-CORE_POLARIZABILITY_AU[state.manifold]*POLARIZABILITY_AU*squared/(4*H*1e6);});
   }
-  const result={matrix,maximumMixingRatio,carriers,mixing:[...mixing].map(([name,own])=>({name,...own}))};modelCorrectionCache.set(key,result);if(modelCorrectionCache.size>12)modelCorrectionCache.delete(modelCorrectionCache.keys().next().value!);return result;
+  return {matrix,maximumMixingRatio,carriers,mixing:[...mixing].map(([name,own])=>({name,...own}))};
 }
 /** Cyclic complex-Hermitian Jacobi. No amplitude pruning; a rotation is skipped only when
  * its off-diagonal entry is exactly zero. The residual is checked against the input. */
@@ -268,9 +271,23 @@ export function laserModelCorrection(scene:Scene,laser:Laser):Matrix{
  * And per transition to a level outside the model its mixing and its own shift as forms in the same
  * coordinates (1/(V/m)² and MHz/(V/m)², `OutsideMixing`: Hermitian and quadratic in E alike): the
  * second-order term's error, (coupling/detuning)² of that term, which the motion engine books (motion,
- * full-master-model.ts). */
-export function outsideFieldForm(analysis:Analysis,laser:Laser):{matrices:Matrix[];transitions:{name:string;matrices:Matrix[];shift:Matrix[]}[]}{
-  const at=(field:Z[])=>modelCorrection(analysis,[{beams:[laser],field}]),unit=(q:number,z:Z={re:1,im:0}):Z[]=>[0,1,2].map(k=>k===q?z:{re:0,im:0});
+ * full-master-model.ts).
+ *
+ * A form depends on the magnetic field's magnitude and the laser's frequency alone -- not on its power, its
+ * polarization or any other light -- so it is kept by those: the forms a master model asked for, and those of the
+ * model before it (`nextModelForms`, one model's forms being the next one's but for what changed between them: a
+ * scan's points, a parameter edited). Its nine corrections are its own and are not kept singly. */
+export type OutsideFieldForm={matrices:Matrix[];transitions:{name:string;matrices:Matrix[];shift:Matrix[]}[]};
+let formsNow=new Map<string,OutsideFieldForm>(),formsBefore=new Map<string,OutsideFieldForm>();
+/** A master model begins: the forms kept are the last model's, until this one asks for its own. */
+export function nextModelForms():void{formsBefore=formsNow;formsNow=new Map();}
+export function outsideFieldForm(analysis:Analysis,laser:Laser):OutsideFieldForm{
+  const key=JSON.stringify([analysis.fieldMagnitudeG,laserCarrierOffsetMHz(laser,'D1'),laserCarrierOffsetMHz(laser,'D2')]);
+  let form=formsNow.get(key);if(!form){form=formsBefore.get(key)??computedForm(analysis,laser);formsNow.set(key,form);}
+  return form;
+}
+function computedForm(analysis:Analysis,laser:Laser):OutsideFieldForm{
+  const at=(field:Z[])=>computedCorrection(analysis,[{beams:[laser],field}]),unit=(q:number,z:Z={re:1,im:0}):Z[]=>[0,1,2].map(k=>k===q?z:{re:0,im:0});
   const diagonal=[0,1,2].map(q=>at(unit(q))),pairs:ModelCorrection[]=[];
   for(let p=0;p<3;p++)for(let q=p+1;q<3;q++)for(const z of [{re:1,im:0},{re:0,im:1}])pairs.push(at(unit(p).map((x,k)=>k===q?z:x)));
   const less=(both:Matrix,a:Matrix,b:Matrix):Matrix=>({real:both.real.map((x,k)=>x-a.real[k]!-b.real[k]!),imag:both.imag.map((x,k)=>x-a.imag[k]!-b.imag[k]!)});
