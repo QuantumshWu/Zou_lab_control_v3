@@ -7,7 +7,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows_core::{Interface, HSTRING};
 use wry::{WebView, WebViewExtWindows};
-use crate::science::Front;
+/// One composed RGBA8 front, shared (never copied) up to the WebView slot.
+pub type Front = zlc_plot::session::RgbaFront;
+
+/// Who else is shown what this window is (the desktop's browser sharing): told every picture.
+pub trait Watcher {
+    fn publish_front(&self, panel: &str, sequence: u64, front: &Front);
+    fn retain(&self, panels: &[String]);
+}
 
 struct Slot { buffer: ICoreWebView2SharedBuffer, ready: bool, borrowed: Option<u64>, closed: bool }
 struct Mapping {
@@ -24,7 +31,7 @@ pub struct Pixels {
     next_mapping: u64,
     failed: Option<String>,
     /// Browsers watching (share.rs): told every state and every picture the window is.
-    share: Option<crate::share::Share>,
+    share: Option<Box<dyn Watcher>>,
     /// What the page holds of the state (delta.rs).
     sent: std::cell::RefCell<crate::delta::Sent>,
 }
@@ -38,7 +45,7 @@ impl Pixels {
             replacement: BTreeMap::new(), next_mapping: 1, failed: None, share: None, sent: Default::default() })
     }
 
-    pub fn set_share(&mut self, share: crate::share::Share) { self.share = Some(share); }
+    pub fn set_share(&mut self, share: impl Watcher + 'static) { self.share = Some(Box::new(share)); }
 
     /// A message that is not a state (frames, mappings, errors), as it is.
     pub fn send(&self, value: &Value) -> Result<(), String> {

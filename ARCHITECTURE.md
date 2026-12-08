@@ -1,6 +1,6 @@
 # Architecture
 
-The Cargo workspace has 17 crates. Scan, scientific, parameter and capture rules
+The Cargo workspace has 18 crates. Scan, scientific, parameter and capture rules
 extend the existing core and workbench modules; they are not separate workspace
 products.
 
@@ -12,6 +12,7 @@ products.
 | `zlc-workbench` | Application state and authoring; `scan` and `services` adapt requests, schemas, diagnostics and service handles to the typed core. |
 | `zlc-archive` | Artifact formats, durable publication primitives and generic inline array codecs in `array_wire`. |
 | `zlc-plugin-host` | Processes, framing, deadlines, authoritative run lifecycle, device claims, exact inputs, shared-memory holds and opaque run/process resources. The application installs its service handler. |
+| `zlc-panels` | What any program needs to show Runtime data in plot panels of a WebView window: the panels' signal bindings and reads, a read as the Figure document sees it, an image's live point layer, the finished pixels' shared-memory way into the page and the state deltas. The lab desktop and the Atom Workbench both link it; each keeps its own event loop. |
 | `zlc-desktop` | Composes and injects Workbench services, connects scan execution to Runtime/Pulse, applies service cancellation policy, and owns UI/run-artifact integration. The same executable provides the offline service entry point. |
 | Python / TypeScript | Python owns device SDK glue, driver queues and scientific workflow/payload authoring. TypeScript owns controls, interaction and draft edits. |
 

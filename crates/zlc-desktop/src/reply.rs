@@ -52,9 +52,6 @@ impl Reply {
     }
 }
 
-/// Whether a message answers a request (a positive id): request 0, or none, is no request.
-pub fn answers(request: &Value) -> Option<u64> { request.as_u64().filter(|request| *request > 0) }
-
 #[cfg(test)]
 mod tests {
     use super::*;

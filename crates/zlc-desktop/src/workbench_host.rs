@@ -15,14 +15,7 @@ use zlc_workbench::{Event, Host, Lane, PanelContent, Plugins, RunSpec, SerialFau
 
 use crate::panels::Panels;
 
-/// v2 topology.format_signal_shape: "(1) × (3) × (96 × 128)", an empty domain "(1)".
-pub fn shape_text(schema: &zlc_core::schema::DatasetSchema) -> String {
-    use zlc_core::schema::DomainRole;
-    [DomainRole::Repeat, DomainRole::Point, DomainRole::Cell].iter().map(|role| {
-        let sizes = schema.domain(*role).axes().iter().map(|axis| axis.len().to_string()).collect::<Vec<_>>();
-        format!("({})", if sizes.is_empty() { "1".to_owned() } else { sizes.join(" × ") })
-    }).collect::<Vec<_>>().join(" × ")
-}
+pub use crate::panels::shape_text;
 
 pub fn signals(runtime: &Runtime) -> Vec<SignalInfo> {
     // The Figure Viewer's data is not the apparatus's: no node of the apparatus reads it.

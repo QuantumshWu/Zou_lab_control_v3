@@ -359,7 +359,7 @@ impl Panels {
                 requests.push((binding.generation.as_ref().unwrap().clone(), binding.signal.clone(), width));
                 // The Overlay is a member of the picture's group whatever its run's state: the
                 // Runtime keeps the last shot both have until its judgement of a newer one comes.
-                let judgement = overlays.get(panel).filter(|_| width.is_none() && crate::workbench_host::plot_kind(kind).is_some_and(|facts| facts.overlay))
+                let judgement = overlays.get(panel).filter(|_| width.is_none() && takes_overlay(kind))
                     .and_then(|overlay| sources.iter().find(|source| *source.signal == **overlay));
                 if let Some(judgement) = judgement {
                     positions.push((inputs.len(), true));
@@ -431,13 +431,27 @@ impl Panels {
         state["signals"] = Value::Array(runtime.signals().into_iter().filter(|source| offered(&source.signal)).map(|source| json!({
             "id":source.signal.as_ref(), "label":source.signal.as_ref(), "available":source.published,
             // A viewer's Signal tree files it under its owner and reads its shape (v2 signal_groups).
-            "owner":source.generation.owner(), "shape":crate::workbench_host::shape_text(&source.schema),
+            "owner":source.generation.owner(), "shape":shape_text(&source.schema),
             "reason":if source.published { "" } else { "Waiting for data" },
             "finite":source.finite, "sealed":source.sealed,
             "history_capable":source.history_capable,
             "history_capacity":source.history_capacity,"retained_events":source.retained_events,
         })).collect());
     }
+}
+
+/// Whether a panel of this plot kind is drawn with a chosen judgement (the plotting owner's table).
+pub fn takes_overlay(kind: &str) -> bool {
+    zlc_plot::kinds::PlotKind::parse(kind).is_some_and(|kind| zlc_plot::configuration::handler(kind).overlay)
+}
+
+/// v2 topology.format_signal_shape: "(1) × (3) × (96 × 128)", an empty domain "(1)".
+pub fn shape_text(schema: &zlc_core::schema::DatasetSchema) -> String {
+    use zlc_core::schema::DomainRole;
+    [DomainRole::Repeat, DomainRole::Point, DomainRole::Cell].iter().map(|role| {
+        let sizes = schema.domain(*role).axes().iter().map(|axis| axis.len().to_string()).collect::<Vec<_>>();
+        format!("({})", if sizes.is_empty() { "1".to_owned() } else { sizes.join(" × ") })
+    }).collect::<Vec<_>>().join(" × ")
 }
 
 fn lease_for(runtime: &Runtime, source: Option<&SignalDescription>, window: usize) -> Result<Option<HistoryLease>, String> {
@@ -471,39 +485,9 @@ pub(crate) mod tests {
     //! (`Panels::capture`) and builds the image's point layer (`LiveOverlays::layer`).
     use super::*;
     use crate::overlay::LiveOverlays;
-    use zlc_core::dataset::{DataBlock, Validity};
-    use zlc_core::runtime::{Bundle, Declaration, GenerationId, Input, Publication, Storage};
-    use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
-    use zlc_core::{DType, OwnedBuffer};
+    use zlc_core::runtime::{GenerationId, Publication};
 
-    const SITES: usize = 2;
-    fn axis(id: &str, role: &str, len: usize, frame: Option<&str>) -> Arc<Axis> {
-        Axis::new(id.into(), id.into(), role.into(), Coordinates::Index { origin: 0, len }, None, frame.map(Into::into), None, None).unwrap()
-    }
-    pub(crate) fn image_schema() -> Arc<DatasetSchema> {
-        DatasetSchema::new(Domain::dense(vec![1], vec![axis("repeat", "repeat", 1, None)]).unwrap(),
-            Domain::dense(vec![3], vec![axis("frame", "readout-event", 3, None)]).unwrap(),
-            Domain::dense(vec![2, 3], vec![axis("y", "spatial-y", 2, Some("camera")), axis("x", "spatial-x", 3, Some("camera"))]).unwrap(),
-            ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap()
-    }
-    pub(crate) fn status_schema() -> Arc<DatasetSchema> {
-        let image = image_schema();
-        DatasetSchema::new(image.domain(DomainRole::Repeat).clone(), image.domain(DomainRole::Point).clone(),
-            Domain::dense(vec![SITES], vec![axis("site", "site", SITES, None)]).unwrap(),
-            ValueSchema::new(DType::Bool, None, None, ValidityContract::Value).unwrap()).unwrap()
-    }
-    /// The run record of an Occupancy run: where its sites are on the camera's image.
-    pub(crate) fn geometry() -> Value {
-        json!({"image_point_overlay_geometry": {"coordinate_frame": "camera", "x_axis_id": "x", "y_axis_id": "y", "point_ids": ["a", "b"],
-            "coordinates_xy": [[0.0, 0.0], [1.0, 1.0]], "labels": ["a", "b"], "status_axis_id": "site", "status_coordinates": [0, 1]}})
-    }
-    pub(crate) fn event(schema: &Arc<DatasetSchema>, signal: &str, ordinal: u64, parents: Vec<Arc<Publication>>) -> Bundle {
-        let data: zlc_core::AnyBuffer = if schema.value().dtype() == DType::Bool { OwnedBuffer::from_vec(vec![true; schema.value_len()]).into() }
-            else { OwnedBuffer::from_vec(vec![ordinal as f64; schema.value_len()]).into() };
-        Bundle { inputs: vec![Input::Event { signal: signal.into(), ordinal, origin: None, shot_time: None,
-            data: DataBlock::new(schema.clone(), data, Validity::Uniform(true), None).unwrap() }], metadata: json!({}), parents }
-    }
-    pub(crate) fn latest(signal: &str, schema: &Arc<DatasetSchema>) -> Vec<Declaration> { vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }] }
+    use crate::fixtures::{event, geometry, image_schema, latest, status_schema};
 
     /// What the board's turns showed of `panel-1`, the image with its Overlay.
     #[derive(Debug, Default, Clone, Copy, PartialEq)]

@@ -5,18 +5,13 @@
 mod diagnostics;
 mod dialog;
 mod figure_file;
-mod delta;
 mod recent_export;
 mod resources;
 mod state_journal;
 mod reply;
-mod pixels;
 mod windows;
 mod science;
-mod overlay;
-mod panels;
 mod derivation;
-mod trace;
 mod archive;
 mod manual;
 mod remote;
@@ -43,6 +38,7 @@ mod cadence;
 mod present;
 mod pointer_queue;
 mod installer;
+use zlc_panels::{delta, overlay, panels, pixels, trace};
 
 use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,mpsc,atomic::Ordering}};
 use serde_json::{Map, Value, json};
