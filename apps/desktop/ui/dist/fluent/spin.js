@@ -246,7 +246,9 @@ export class SpinBox {
         return Number.isFinite(value) ? value : null;
     }
     target(steps) {
-        const value = this.current();
+        // A box showing a rounding ("≈ 5") steps from what it shows: the digits it hides are not the operator's.
+        const rounded = this.full !== null && this.input.value === this.shown && this.shown.startsWith("≈ ") ? Number(this.shown.slice(2)) : NaN;
+        const value = Number.isFinite(rounded) ? rounded : this.current();
         if (value === null)
             return null;
         const [low, high] = this.options.bounds();

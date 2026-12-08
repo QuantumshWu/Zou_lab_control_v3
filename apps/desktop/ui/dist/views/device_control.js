@@ -10,7 +10,7 @@
 // in (defaultUnit), chosen once, at the window's first reading; a unit the
 // operator picks stays, and the apparatus keeps it (read_device keep): the
 // field opens in it next time, and is recorded and scanned in it.
-import { Field, StatusStrip, alignUnitPickers, command, defaultUnit, element, readoutText, setChecked, setElided, setState, shifted, statusDot, switchButton, titleRow, heldNote, showHeld, } from "../fluent/index.js";
+import { Field, StatusStrip, alignUnitPickers, approximateText, command, defaultUnit, element, readoutText, setChecked, setElided, setState, shifted, statusDot, switchButton, titleRow, heldNote, showHeld, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 /** How long a live field waits after an edit before it tunes (v2: 75 ms). */
 const LIVE_DELAY_MS = 75;
@@ -152,7 +152,12 @@ export class DeviceControlView {
                     row.error = failed ? this.ctx.transport.lastError : "";
                     if (!failed) {
                         const reply = result;
-                        row.draft = reply?.device === this.id && reply.readback !== undefined ? reply.readback : completed.value;
+                        // A device that keeps its own grid (a camera's gain: 5 dB reads back 4.999976 dB) read back what the
+                        // operator asked, as the ≈ rule shows it: the box keeps the asked value, so it shows and steps from it.
+                        const back = reply?.device === this.id ? reply.readback : undefined;
+                        const asked = typeof back === "number" && typeof completed.value === "number"
+                            && Number(approximateText(String(back), spec.unit ?? "", spec.step ?? null).replace(/^≈ /, "")) === completed.value;
+                        row.draft = back === undefined || asked ? completed.value : back;
                         row.field.acceptEdit();
                     }
                 }

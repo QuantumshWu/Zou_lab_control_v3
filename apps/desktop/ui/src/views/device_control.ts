@@ -11,7 +11,7 @@
 // operator picks stays, and the apparatus keeps it (read_device keep): the
 // field opens in it next time, and is recorded and scanned in it.
 import {
-  Field, StatusStrip, alignUnitPickers, command, defaultUnit, element, readoutText, setChecked, setElided, setState, shifted, statusDot, switchButton, titleRow,
+  Field, StatusStrip, alignUnitPickers, approximateText, command, defaultUnit, element, readoutText, setChecked, setElided, setState, shifted, statusDot, switchButton, titleRow,
   type FieldSpec, type Value, heldNote, showHeld,
 } from "../fluent/index.js";
 import { queueStatus, type ViewContext } from "../shell.js";
@@ -163,7 +163,12 @@ export class DeviceControlView {
           row.error = failed ? this.ctx.transport.lastError : "";
           if (!failed) {
             const reply = result as { device?: string; readback?: Value } | undefined;
-            row.draft = reply?.device === this.id && reply.readback !== undefined ? reply.readback : completed.value;
+            // A device that keeps its own grid (a camera's gain: 5 dB reads back 4.999976 dB) read back what the
+            // operator asked, as the ≈ rule shows it: the box keeps the asked value, so it shows and steps from it.
+            const back = reply?.device === this.id ? reply.readback : undefined;
+            const asked = typeof back === "number" && typeof completed.value === "number"
+              && Number(approximateText(String(back), spec.unit ?? "", spec.step ?? null).replace(/^≈ /, "")) === completed.value;
+            row.draft = back === undefined || asked ? completed.value : back;
             row.field.acceptEdit();
           }
         }
