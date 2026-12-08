@@ -436,6 +436,53 @@ class CameraMeasurementRequest:
         object.__setattr__(self, "trigger_channel", str(self.trigger_channel or "").strip() or None)
 
 
+#: How often a measurement says the frames it read (seconds): one line for thousands of frames.
+FRAMES_EVERY = 5.0
+
+
+class FrameTally:
+    """The frames a measurement read since it last said so, said as one ``camera frames`` line every
+    ``FRAMES_EVERY`` seconds and when its capture closes. A frame is said when something goes wrong with it
+    (``frame_dropped``, ``shot_incomplete``); one that came as it should is only counted here."""
+
+    def __init__(self) -> None:
+        self._said = monotonic()
+        self._clear()
+
+    def _clear(self) -> None:
+        self.frames = self.cycle_ends = self.reads = self.full_reads = 0
+        self.first = self.last = None
+        self.camera = self.host = None
+        self.longest_gap_ns = 0
+
+    def take(self, records, *, full: bool, cycle_ends) -> None:
+        """Count one read: its frames and whether it took all it could (the reader behind the camera)."""
+        self.reads += 1
+        self.full_reads += bool(full)
+        for record in records:
+            ordinal, host = int(record.source_ordinal), int(record.host_received_at_ns)
+            if self.host is not None:
+                self.longest_gap_ns = max(self.longest_gap_ns, host - self.host[1])
+            self.first = ordinal if self.first is None else self.first
+            self.last = ordinal
+            self.cycle_ends += ordinal in cycle_ends
+            stamp = frame_time(record)
+            self.camera = (stamp, stamp) if self.camera is None else (self.camera[0], stamp)
+            self.host = (host, host) if self.host is None else (self.host[0], host)
+            self.frames += 1
+
+    def say(self, key: str, *, now: bool = False) -> None:
+        """Say the frames counted, once ``FRAMES_EVERY`` has passed (or ``now``), and count afresh."""
+        if not self.frames or not (now or monotonic() - self._said >= FRAMES_EVERY):
+            return
+        journal.note("camera", "frames", key=key, frames=self.frames, ordinals=[self.first, self.last],
+                     cycle_ends=self.cycle_ends, camera_seconds=round(self.camera[1] - self.camera[0], 6),
+                     host_seconds=round((self.host[1] - self.host[0]) / 1e9, 6),
+                     longest_gap_ms=round(self.longest_gap_ns / 1e6, 3), reads=self.reads, full_reads=self.full_reads)
+        self._said = monotonic()
+        self._clear()
+
+
 class FiniteCapture:
     """An armed finite capture whose triggers are supplied by another owner."""
 
@@ -596,6 +643,7 @@ class FiniteCapture:
         self._terminal_proof = proof
         self.closed = True
         self.terminal = terminal
+        self.node.frame_tally.say(self.node.request.camera_key, now=True)
         return terminal
 
 
@@ -696,6 +744,7 @@ class MonitorCapture:
             self._pending_records.clear()
             terminal = replace(terminal, no_more_frames=True)
         self.terminal = terminal
+        self.node.frame_tally.say(self.node.request.camera_key, now=True)
         return terminal
 
 
@@ -857,6 +906,7 @@ class AlignedCapture:
             self._end_play()
             terminal = replace(terminal, no_more_frames=True)
         self.terminal = terminal
+        self.node.frame_tally.say(self.node.request.camera_key, now=True)
         return terminal
 
 
@@ -895,6 +945,8 @@ class CameraMeasurementNode:
         self._canonical: tuple[DatasetSchema, DatasetSchema] | None = None
         #: The frames of one cycle as the trigger lane's pulse has them, once that pulse is known.
         self._aligned_frames: int | None = None
+        #: The frames read since the journal was last told (``camera frames``).
+        self.frame_tally = FrameTally()
 
     @property
     def request(self) -> CameraMeasurementRequest:
@@ -958,6 +1010,7 @@ class CameraMeasurementNode:
         self._run_record = None
         self._next_record_ordinal = 0
         self._capture_group_ends: frozenset[int] = frozenset()
+        self.frame_tally = FrameTally()
         self._canonical = None
         # This measurement owns both: it exists to point the camera.  The
         # geometry first, because it is the expensive one to get wrong.  A
@@ -1071,14 +1124,10 @@ class CameraMeasurementNode:
                                       group_size=self.frames_per_cycle if group_size is None else group_size)
             self._next_record_ordinal = int(accepted["next"])
             self._capture_group_ends = frozenset(accepted["group_ends"])
+        self.frame_tally.take(records, full=not self.emptied,
+                              cycle_ends=self._capture_group_ends if group_size is None else frozenset())
+        self.frame_tally.say(self.request.camera_key)
         for record in records:
-            # Every frame as this measurement took it: which, when the camera and the host each
-            # say it came, and whether it closes a cycle. The journal's one line per frame.
-            journal.note("camera", "frame", key=self.request.camera_key, ordinal=int(record.source_ordinal),
-                         cycle_end=record.source_ordinal in self._capture_group_ends if group_size is None else None,
-                         frame_stamp=record.frame_stamp, camera_stamp=record.camera_stamp,
-                         camera_seconds=record.timestamp_seconds, camera_microseconds=record.timestamp_microseconds,
-                         host_received_at_ns=record.host_received_at_ns)
             if self._record_received is not None:
                 self._record_received(record)
         if not self.reads_photoelectrons:

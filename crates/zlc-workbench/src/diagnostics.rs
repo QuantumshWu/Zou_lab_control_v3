@@ -62,7 +62,13 @@ journal/journal-<start us>.jsonl
                                        when the board itself was done
     scan segment_armed/segment_filled  a scan's segments; `dropped` is what arrived before one was armed
     plugins call/device                what the core asked of a plugin, and a run of a device
-    camera arm/finish/frame            a camera's captures and each frame as its measurement read it
+    camera arm/finish                  a camera's captures
+    camera frames                      every 5 s and when a capture closes, the frames its measurement
+                                       read: `frames`, first and last `ordinals`, `cycle_ends`, the span
+                                       on the camera's clock and the host's (`camera_seconds`,
+                                       `host_seconds`: the frame rate), `longest_gap_ms` between two
+                                       frames reaching the host, `reads` and `full_reads` (reads that took
+                                       all they asked: the reader behind the camera)
     camera aligned_to/frame_dropped/   a measurement that follows a trigger channel: the play it aligned to, a
       shot_incomplete/shot_abandoned   frame no trigger asked for, a shot one or more of whose frames never came
     ui click/key/popup/error           what the operator did in a window

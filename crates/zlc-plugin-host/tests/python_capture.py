@@ -74,6 +74,7 @@ class Capture(unittest.TestCase):
         node._record_received = None
         node._next_record_ordinal = 0
         node._capture_group_ends = frozenset()
+        node.frame_tally = measurement.FrameTally()
         reads = []
         batches = iter([records, ()])
         def read(count, **options): reads.append(count); return next(batches)
@@ -99,6 +100,7 @@ class Capture(unittest.TestCase):
         node._record_received = None
         node._next_record_ordinal = 0
         node._capture_group_ends = frozenset()
+        node.frame_tally = measurement.FrameTally()
         batches = iter([records[:4], records[4:]])
         node.camera = types.SimpleNamespace(read_frame_records=lambda count, **options: next(batches))
         output = []
@@ -109,6 +111,25 @@ class Capture(unittest.TestCase):
             self.assertTrue(capture.emptied, "four frames where sixteen could be read: the host's queue was emptied")
             self.assertIs(capture.poll(), records[4])
         self.assertEqual([data["frames"] for data in output], [(3,), (4,)])
+
+    def test_the_frames_a_measurement_reads_are_said_as_one_line_not_one_each(self):
+        from zlc_atom.nodes.camera import measurement
+        records = [types.SimpleNamespace(source_ordinal=i, timestamp_seconds=10 + i // 1000, timestamp_microseconds=i % 1000 * 1000,
+                                         host_received_at_ns=i * 1_000_000 + (5_000_000 if i >= 500 else 0)) for i in range(1000)]
+        tally = measurement.FrameTally()
+        with mock.patch.object(measurement.journal, "note") as note:
+            for start in range(0, 1000, 100):
+                tally.take(records[start:start + 100], full=start < 300, cycle_ends=frozenset(range(1, 1000, 2)))
+                tally.say("camera")
+            self.assertEqual(note.call_count, 0, "within its period nothing is said")
+            tally.say("camera", now=True)
+            tally.say("camera", now=True)
+        self.assertEqual(note.call_count, 1, "a thousand frames are one line, and said once")
+        args, facts = note.call_args
+        self.assertEqual(args, ("camera", "frames"))
+        self.assertEqual((facts["frames"], facts["ordinals"], facts["cycle_ends"], facts["reads"], facts["full_reads"]), (1000, [0, 999], 500, 10, 3))
+        self.assertAlmostEqual(facts["camera_seconds"], .999)
+        self.assertAlmostEqual(facts["longest_gap_ms"], 6.0)
 
     def test_native_groups_and_terminal_evidence_distinguish_complete_and_partial_cycles(self):
         validate_group([4, 5], start=4, size=2)

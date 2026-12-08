@@ -45,6 +45,7 @@ class Bench:
         node._record_received = None
         node._next_record_ordinal = 0
         node._capture_group_ends = frozenset()
+        node.frame_tally = measurement.FrameTally()
         node._aligned_frames = None
         self.batches, self.board, self.published, self.said = [], answer(0, "none"), [], []
         node.camera = types.SimpleNamespace(read_frame_records=lambda count, **options: self.batches.pop(0) if self.batches else ())
