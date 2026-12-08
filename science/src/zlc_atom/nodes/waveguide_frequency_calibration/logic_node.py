@@ -15,7 +15,6 @@ from zlc_data.units import DEFAULT_UNITS
 from zlc_plugin.figures import AxisRef
 
 from .outputs import ADDRESSING_CONFIGURATION, DETUNING_AXIS, DISCOVERY_MAP, FINE_PREVIEW, NODE_NAME, SERIES_AXIS
-from .task import ScanSettings, WaveguideFrequencyCalibration
 
 
 def _frequency_field(name, label, default=None, *, display="MHz", **options):
@@ -90,6 +89,8 @@ SCHEMA = AuthoringSchema((
 
 
 def _settings(values):
+    # The task's code (and its analysis') is imported when a node is made, never at plugin discovery.
+    from .task import ScanSettings
     return ScanSettings(**{name: value for name, value in values.items() if name != ROI_FROM_DATASET})
 
 
@@ -97,6 +98,7 @@ def _build(*, addressing, addressing_key, camera, camera_key, source_signal="", 
     authored = SCHEMA.project_values(values)
     # The input is enabled, so chosen, only while the switch is on (the core refuses a Start without it).
     roi_source = str(source_signal or "").strip() if authored[ROI_FROM_DATASET] else ""
+    from .task import WaveguideFrequencyCalibration
     return WaveguideFrequencyCalibration(addressing, addressing_key, camera, camera_key, _settings(authored), roi_source)
 
 

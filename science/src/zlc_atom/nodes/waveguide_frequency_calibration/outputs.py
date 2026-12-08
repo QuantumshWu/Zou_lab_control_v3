@@ -10,7 +10,6 @@ from zlc_data import COMPONENT, AxisId, AxisSpec, SCAN_POINT, SITE
 from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
 from zlc_plugin.figures import AxisRef, CurvePlot, ImageFrame, ImagePlot, ImagePointOverlay, PlotLabels
 
-from .adaptive import MAX_EXPOSURES
 
 NODE_NAME = "waveguide_frequency_calibration"
 MAP_CONTRACT = "zlc.waveguide-frequency-map"
@@ -59,6 +58,7 @@ def fine_preview(context, unit, readings, line, centre, width, revision):
     setting (the preview shows their mean and its error), "fitted line" the line ``line`` (a function of
     frequency, or None before a fit) between the outer settings; along the detuning from the coarse line's
     ``centre`` in its ``width``s, each setting at the nearest step (a setting past the axis is not shown)."""
+    from .adaptive import MAX_EXPOSURES  # the refinement's code, imported when it runs, never at plugin discovery
     detuning = np.linspace(-PREVIEW_WIDTHS, PREVIEW_WIDTHS, PREVIEW_SLOTS)
     values = np.zeros((MAX_EXPOSURES, PREVIEW_SLOTS, 2), dtype=np.float32)
     valid = np.zeros(values.shape, dtype=bool)
