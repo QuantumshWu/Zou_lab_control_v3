@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde_json::{Value, json};
-pub use zlc_plot::fit::spots::SpotGroupsAnswer as SpotsAnswer;
-use zlc_core::AnyBuffer;
-use zlc_plot::fit::finder::{find_spots, FinderOptions, FoundSpots, Stack};
-use zlc_plot::fit::spots::{fit_spot_patches, SpotGroupInputs};
-use zlc_plot::fit::{builtin_fit_models, CellData, CellOutcome, FitCell, FitEngine, FitError, FitModelSpec, FitRequest, FitTarget,
+use zlc_plot::fit::models::Axes;
+use zlc_plot::fit::prepare::spot_moments;
+use zlc_plot::fit::spec::gaussian_spots;
+use zlc_plot::fit::spots::fit_spot_groups;
+use zlc_plot::fit::{builtin_fit_models, CellData, CellOutcome, FitCell, FitEngine, FitError, FitModelSpec, FitOptions, FitRequest, FitTarget,
                     RegularImageFitInput, Samples, UnitRelation};
 use zlc_plot::session::real_values;
 use zlc_plugin_host::wire::Array;
@@ -203,18 +203,37 @@ pub struct SpotInputs<'a> {
     pub amplitude_bounds: Option<&'a Array>,
 }
 
-/// The reply of a batch of spot groups, each parameter by name; a number JSON cannot write (NaN) is null.
-fn spots_json(answer: &SpotsAnswer) -> Value {
-    let named = |shared: &dyn Fn(usize) -> Value, spot: &dyn Fn(usize) -> Value| {
-        let mut map = serde_json::Map::new();
-        for (index, name) in ["offset", "radius_x", "radius_y"].iter().enumerate() { map.insert((*name).into(), shared(index)); }
-        for (index, name) in ["amplitude", "center_x", "center_y"].iter().enumerate() { map.insert((*name).into(), spot(index)); }
-        Value::Object(map)
-    };
-    let values = named(&|i| json!(answer.shared.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(answer.spots.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
-    let errors = named(&|i| json!(answer.shared_errors.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(answer.spot_errors.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
-    let at_bound = named(&|i| json!(answer.shared_at_bound.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(answer.spot_at_bound.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
-    json!({"values": values, "errors": errors, "at_bound": at_bound, "success": answer.success, "reduced_chi_square": answer.reduced_chi_square, "messages": answer.messages})
+/// What a batch of spot groups answers, a row per cell: the shared `[offset, radius_x,
+/// radius_y]` and each spot's `[amplitude, center_x, center_y]` (centres in the frame's
+/// coordinates), their standard errors, and whether the solve left each on a bound. A cell that
+/// could not be fitted is NaN, `success` false and its reason in `messages`; a padding spot is NaN.
+#[derive(Debug, Clone, Default)]
+pub struct SpotsAnswer {
+    pub shared: Vec<[f64; 3]>,
+    pub shared_errors: Vec<[f64; 3]>,
+    pub shared_at_bound: Vec<[bool; 3]>,
+    pub spots: Vec<Vec<[f64; 3]>>,
+    pub spot_errors: Vec<Vec<[f64; 3]>>,
+    pub spot_at_bound: Vec<Vec<[bool; 3]>>,
+    pub success: Vec<bool>,
+    pub reduced_chi_square: Vec<f64>,
+    pub messages: Vec<String>,
+}
+
+impl SpotsAnswer {
+    /// The reply, each parameter by name; a number JSON cannot write (NaN) is null.
+    fn to_json(&self) -> Value {
+        let named = |shared: &dyn Fn(usize) -> Value, spot: &dyn Fn(usize) -> Value| {
+            let mut map = serde_json::Map::new();
+            for (index, name) in ["offset", "radius_x", "radius_y"].iter().enumerate() { map.insert((*name).into(), shared(index)); }
+            for (index, name) in ["amplitude", "center_x", "center_y"].iter().enumerate() { map.insert((*name).into(), spot(index)); }
+            Value::Object(map)
+        };
+        let values = named(&|i| json!(self.shared.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(self.spots.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
+        let errors = named(&|i| json!(self.shared_errors.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(self.spot_errors.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
+        let at_bound = named(&|i| json!(self.shared_at_bound.iter().map(|row| row[i]).collect::<Vec<_>>()), &|i| json!(self.spot_at_bound.iter().map(|cell| cell.iter().map(|row| row[i]).collect::<Vec<_>>()).collect::<Vec<_>>()));
+        json!({"values": values, "errors": errors, "at_bound": at_bound, "success": self.success, "reduced_chi_square": self.reduced_chi_square, "messages": self.messages})
+    }
 }
 
 /// The values of an array of exactly `shape`.
@@ -225,10 +244,20 @@ fn shaped(array: &Array, name: &str, shape: &[usize]) -> Result<Vec<f64>, FitErr
     reals(array, name)
 }
 
+/// The middle of the finite values (NaN without one).
+fn median(values: &[f64]) -> f64 {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|value| value.is_finite()).collect();
+    if finite.is_empty() { return f64::NAN; }
+    finite.sort_by(f64::total_cmp);
+    let middle = finite.len() / 2;
+    if finite.len() % 2 == 1 { finite[middle] } else { 0.5 * (finite[middle - 1] + finite[middle]) }
+}
+
 /// The batch of `images` `(cells, height, width)` (pixel `(row, column)` at `origin[cell] +
 /// (column, row)`, NaN outside a patch), each a group of Gaussian spots that share an offset and
-/// their widths, fitted together from `centers` and `inputs` ([`SpotInputs`]) by the engine's
-/// [`fit_spot_patches`].
+/// their widths, fitted together from `centers` and `inputs` ([`SpotInputs`]). Cells with as many
+/// spots fit as one batch; a cell's offset starts at its median, a missing height at its pixel's
+/// light above that, missing radii at the patch's moments.
 pub fn spots_answer(images: &Array, origin: Option<&Array>, centers: &Array, inputs: SpotInputs, cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<SpotsAnswer, FitError> {
     let [cells, height, width] = images.shape[..] else {
         return Err(FitError::value(format!("run.fit: images has shape {:?}, not (cells, height, width)", images.shape)))
@@ -238,67 +267,136 @@ pub fn spots_answer(images: &Array, origin: Option<&Array>, centers: &Array, inp
     let centre = shaped(centers, "centers", &[cells, spots, 2])?;
     let pixels = reals(images, "images")?;
     let origin = origin.map(|origin| rows(origin, "origin", cells, 2)).transpose()?;
+    if origin.as_ref().is_some_and(|origin| origin.iter().any(|value| !value.is_finite())) {
+        return Err(FitError::value("run.fit: origin must be finite"));
+    }
     let amplitudes = inputs.amplitudes.map(|a| shaped(a, "amplitudes", &[cells, spots])).transpose()?;
     let radius = inputs.radius.map(|r| shaped(r, "radius", &[2])).transpose()?;
+    if radius.as_ref().is_some_and(|r| r.iter().any(|value| !(*value > 0.0 && value.is_finite()))) {
+        return Err(FitError::value("run.fit: radius must be positive and finite"));
+    }
     let center_lower = inputs.center_lower.map(|c| shaped(c, "center_lower", &[cells, spots, 2])).transpose()?;
     let center_upper = inputs.center_upper.map(|c| shaped(c, "center_upper", &[cells, spots, 2])).transpose()?;
     let radius_bounds = inputs.radius_bounds.map(|r| shaped(r, "radius_bounds", &[2, 2])).transpose()?;
     let amplitude_bounds = inputs.amplitude_bounds.map(|a| shaped(a, "amplitude_bounds", &[2])).transpose()?;
-    let inputs = SpotGroupInputs { amplitudes: amplitudes.as_deref(), radius: radius.as_deref(), center_lower: center_lower.as_deref(),
-                                   center_upper: center_upper.as_deref(), radius_bounds: radius_bounds.as_deref(), amplitude_bounds: amplitude_bounds.as_deref() };
-    fit_spot_patches(&pixels, [cells, height, width], origin.as_deref(), &centre, spots, inputs, cancelled)
-}
-
-/// `run.fit {frames, ...}`: how to look for spots, from the request's numbers.
-fn finder_options(params: &Value) -> Result<FinderOptions, FitError> {
-    let number = |field: &str| params[field].as_f64().ok_or_else(|| FitError::value(format!("run.fit: {field} must be a number")));
-    let measurement_radius = match &params["measurement_radius"] {
-        Value::Null => 0,
-        value => value.as_u64().ok_or_else(|| FitError::value("run.fit: measurement_radius must be a whole number of pixels"))? as usize,
+    let at = |cell: usize| origin.as_ref().map_or([0.0, 0.0], |origin| [origin[2 * cell], origin[2 * cell + 1]]);
+    // Each cell's spots: the rows with a centre (a row with one coordinate is refused).
+    let mut present: Vec<Vec<usize>> = Vec::with_capacity(cells);
+    for cell in 0..cells {
+        let mut list = Vec::new();
+        for spot in 0..spots {
+            let (x, y) = (centre[(cell * spots + spot) * 2], centre[(cell * spots + spot) * 2 + 1]);
+            match (x.is_finite(), y.is_finite()) {
+                (true, true) => list.push(spot),
+                (false, false) => {}
+                _ => return Err(FitError::value("run.fit: a centre has both coordinates or neither")),
+            }
+        }
+        present.push(list);
+    }
+    let nan3 = [f64::NAN; 3];
+    let mut answer = SpotsAnswer {
+        shared: vec![nan3; cells], shared_errors: vec![nan3; cells], shared_at_bound: vec![[false; 3]; cells],
+        spots: vec![vec![nan3; spots]; cells], spot_errors: vec![vec![nan3; spots]; cells], spot_at_bound: vec![vec![[false; 3]; spots]; cells],
+        success: vec![false; cells], reduced_chi_square: vec![f64::NAN; cells], messages: vec![String::new(); cells],
     };
-    let electrons_per_count = match &params["electrons_per_count"] { Value::Null => None, _ => Some(number("electrons_per_count")?) };
-    Ok(FinderOptions { spot_sigma: number("spot_sigma")?, detection_sigma: number("detection_sigma")?, measurement_radius,
-                       electrons_per_count, count_step: number("count_step")? })
-}
-
-/// The spots of `frames` `(frames, height, width)`, read in the camera's own storage, by the
-/// engine's spot finder ([`find_spots`]).
-pub fn finder_answer(frames: &Array, options: &FinderOptions, cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<FoundSpots, FitError> {
-    let [count, height, width] = frames.shape[..] else {
-        return Err(FitError::value(format!("run.fit: frames has shape {:?}, not (frames, height, width)", frames.shape)))
-    };
-    let shape = [count, height, width];
-    macro_rules! found { ($($variant:ident),*) => { match &frames.values {
-        $(AnyBuffer::$variant(values) => find_spots(&Stack::new(values.as_slice(), shape)?, options, cancelled),)*
-        _ => Err(FitError::value("run.fit: frames must be real numbers")),
-    } } }
-    found!(Bool, U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
-}
-
-/// The reply of a spot search; a number JSON cannot write (NaN) is null.
-fn found_json(found: &FoundSpots) -> Value {
-    json!({"centers_xy": found.centers, "sigmas_xy": found.sigmas, "quality": found.quality, "brightest_frame": found.brightest_frame})
+    let (x, y): (Arc<[f64]>, Arc<[f64]>) = ((0..width).map(|column| column as f64).collect(), (0..height).map(|row| row as f64).collect());
+    let area = height * width;
+    let mut counts: Vec<usize> = present.iter().map(Vec::len).collect();
+    counts.sort_unstable();
+    counts.dedup();
+    for count in counts {
+        let members: Vec<usize> = (0..cells).filter(|&cell| present[cell].len() == count).collect();
+        if count == 0 {
+            for &cell in &members { answer.messages[cell] = "no spot to fit".into(); }
+            continue;
+        }
+        let model = gaussian_spots(count);
+        let parameters = model.parameters.len();
+        let mut items = Vec::with_capacity(members.len());
+        let mut seeds = Vec::with_capacity(members.len());
+        let mut bounds = Vec::with_capacity(members.len());
+        for &cell in &members {
+            let patch = &pixels[cell * area..(cell + 1) * area];
+            let valid: Vec<bool> = patch.iter().map(|value| value.is_finite()).collect();
+            let valid_mask = valid.iter().any(|v| !v).then(|| valid.clone().into());
+            items.push(Arc::new(RegularImageFitInput { x: x.clone(), y: y.clone(), observations: Samples::F64(patch.into()), valid_mask, selected_indices: None }));
+            let shift = at(cell);
+            let offset = median(patch);
+            let radii = match &radius {
+                Some(radius) => [radius[0], radius[1]],
+                None => {
+                    let (xs, ys): (Vec<f64>, Vec<f64>) = (0..area).map(|p| ((p % width) as f64, (p / width) as f64)).unzip();
+                    let observed: Vec<f64> = patch.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect();
+                    match spot_moments(&Axes::two(&xs, &ys), &observed, &valid) {
+                        Ok(Some((rows, _))) => [rows[0][2], rows[0][3]],
+                        _ => [1.0, 1.0],
+                    }
+                }
+            };
+            let mut seed = vec![offset, radii[0], radii[1]];
+            let (mut lower, mut upper) = (vec![f64::NAN; parameters], vec![f64::NAN; parameters]);
+            if let Some(r) = &radius_bounds { (lower[1], upper[1], lower[2], upper[2]) = (r[0], r[1], r[2], r[3]); }
+            for (k, &spot) in present[cell].iter().enumerate() {
+                let at_spot = (cell * spots + spot) * 2;
+                let (cx, cy) = (centre[at_spot] - shift[0], centre[at_spot + 1] - shift[1]);
+                let height_at = || {
+                    let (column, row) = (cx.round().clamp(0.0, (width - 1) as f64) as usize, cy.round().clamp(0.0, (height - 1) as f64) as usize);
+                    let value = patch[row * width + column];
+                    if value.is_finite() { value - offset } else { patch.iter().copied().filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max) - offset }
+                };
+                let amplitude = amplitudes.as_ref().map_or(f64::NAN, |a| a[cell * spots + spot]);
+                seed.extend([if amplitude.is_finite() { amplitude } else { height_at() }, cx, cy]);
+                if let Some(a) = &amplitude_bounds { (lower[3 + 3 * k], upper[3 + 3 * k]) = (a[0], a[1]); }
+                for axis in 0..2 {
+                    if let Some(c) = &center_lower { lower[4 + 3 * k + axis] = c[at_spot + axis] - shift[axis]; }
+                    if let Some(c) = &center_upper { upper[4 + 3 * k + axis] = c[at_spot + axis] - shift[axis]; }
+                }
+            }
+            seeds.push(seed);
+            bounds.push((lower, upper));
+        }
+        let fitted = fit_spot_groups(&model, &items, &seeds, &bounds, &FitOptions::default(), cancelled)?;
+        for (&cell, outcome) in members.iter().zip(fitted) {
+            match outcome {
+                Ok(fit) => {
+                    let (values, errors) = (&fit.result.parameter_values, &fit.result.standard_errors);
+                    let shift = at(cell);
+                    answer.shared[cell] = [values[0], values[1], values[2]];
+                    answer.shared_errors[cell] = [errors[0], errors[1], errors[2]];
+                    answer.shared_at_bound[cell] = [fit.at_bound[0], fit.at_bound[1], fit.at_bound[2]];
+                    for (k, &spot) in present[cell].iter().enumerate() {
+                        let i = 3 + 3 * k;
+                        answer.spots[cell][spot] = [values[i], values[i + 1] + shift[0], values[i + 2] + shift[1]];
+                        answer.spot_errors[cell][spot] = [errors[i], errors[i + 1], errors[i + 2]];
+                        answer.spot_at_bound[cell][spot] = [fit.at_bound[i], fit.at_bound[i + 1], fit.at_bound[i + 2]];
+                    }
+                    answer.success[cell] = fit.result.success;
+                    answer.reduced_chi_square[cell] = fit.result.reduced_chi_square;
+                    answer.messages[cell] = fit.result.message;
+                }
+                Err(message) => answer.messages[cell] = message,
+            }
+        }
+    }
+    Ok(answer)
 }
 
 /// One `run.fit` request, its arrays read by `array`: a series batch `{model, x, y, sigma,
-/// sigma_dof, trials, warm}`, an image batch `{model, images, origin, warm}`, a batch of spot
+/// sigma_dof, trials, warm}`, an image batch `{model, images, origin, warm}`, or a batch of spot
 /// groups `{images, origin, centers, amplitudes, radius, center_lower, center_upper,
-/// radius_bounds, amplitude_bounds}`, or a spot search `{frames, spot_sigma, detection_sigma,
-/// count_step, measurement_radius, electrons_per_count}`.
+/// radius_bounds, amplitude_bounds}`.
 fn respond(params: &Value, array: &dyn Fn(&Value) -> Result<Array, String>, cancelled: Option<&(dyn Fn() -> bool + Sync)>) -> Result<Value, FitError> {
     let read = |field: &str| array(&params[field]).map_err(FitError::value);
     let optional = |field: &str| (!params[field].is_null()).then(|| read(field)).transpose();
     let model = params["model"].as_str().unwrap_or("");
-    if !params["frames"].is_null() {
-        return Ok(found_json(&finder_answer(&read("frames")?, &finder_options(params)?, cancelled)?));
-    }
     if !params["centers"].is_null() {
         let (origin, centers) = (optional("origin")?, read("centers")?);
         let (amplitudes, radius, center_lower, center_upper) = (optional("amplitudes")?, optional("radius")?, optional("center_lower")?, optional("center_upper")?);
         let (radius_bounds, amplitude_bounds) = (optional("radius_bounds")?, optional("amplitude_bounds")?);
         let inputs = SpotInputs { amplitudes: amplitudes.as_ref(), radius: radius.as_ref(), center_lower: center_lower.as_ref(), center_upper: center_upper.as_ref(),
                                   radius_bounds: radius_bounds.as_ref(), amplitude_bounds: amplitude_bounds.as_ref() };
-        return Ok(spots_json(&spots_answer(&read("images")?, origin.as_ref(), &centers, inputs, cancelled)?));
+        return Ok(spots_answer(&read("images")?, origin.as_ref(), &centers, inputs, cancelled)?.to_json());
     }
     let answer = if params["images"].is_null() {
         let (x, y) = (read("x")?, read("y")?);
@@ -602,37 +700,6 @@ mod tests {
             _ => array(centres.clone(), &[3, 2, 2]) }), None).unwrap();
         assert_eq!(reply["success"], json!([true, true, true]));
         assert_eq!(reply["values"]["center_x"][2][1], Value::Null);
-    }
-
-    /// A spot search reaches the finder by its `frames`, in the camera's own storage, and answers
-    /// each site's centre, widths, quality and brightest frame; a bad request is refused.
-    #[test]
-    fn a_spot_search_answers_its_sites() {
-        let (frames, height, width) = (12, 32, 40);
-        let mut state = 9;
-        let mut values = Vec::with_capacity(frames * height * width);
-        for t in 0..frames {
-            for row in 0..height {
-                for column in 0..width {
-                    let r2 = (column as f64 - 17.4).powi(2) + (row as f64 - 13.8).powi(2);
-                    let lit = if t == 7 { 3.0 } else { 1.0 };
-                    let value = 4.0 + lit * 60.0 * (-0.5 * r2 / 1.44).exp() + noise(&mut state);
-                    values.push(value.round().clamp(0.0, 255.0) as u8);
-                }
-            }
-        }
-        let stack = |shape: &[usize]| Array { values: AnyBuffer::from(OwnedBuffer::from_vec(values.clone())), shape: shape.to_vec() };
-        let request = json!({"frames": "frames", "spot_sigma": 1.2, "detection_sigma": 6.0, "count_step": 1.0});
-        let reply = respond(&request, &|_| Ok(stack(&[frames, height, width])), None).unwrap();
-        assert_eq!(reply["centers_xy"].as_array().unwrap().len(), 1, "{reply}");
-        let (x, y) = (reply["centers_xy"][0][0].as_f64().unwrap(), reply["centers_xy"][0][1].as_f64().unwrap());
-        assert!((x - 17.4).abs() < 0.1 && (y - 13.8).abs() < 0.1, "{reply}");
-        assert!((reply["sigmas_xy"][0][0].as_f64().unwrap() - 1.2).abs() < 0.15, "{reply}");
-        assert_eq!(reply["brightest_frame"][0], 7);
-        assert!(reply["quality"][0].as_f64().unwrap() > 6.0);
-        // Without its count step, or with frames of another shape, the request is refused.
-        assert!(respond(&json!({"frames": "frames", "spot_sigma": 1.2, "detection_sigma": 6.0}), &|_| Ok(stack(&[frames, height, width])), None).is_err());
-        assert!(respond(&request, &|_| Ok(stack(&[frames * height, width])), None).is_err());
     }
 
     #[test]
