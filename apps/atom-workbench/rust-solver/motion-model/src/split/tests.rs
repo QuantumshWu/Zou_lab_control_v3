@@ -211,3 +211,49 @@ fn split_groups_carry_the_beat_offsets() {
     k.join(1, 0, &b);
     assert!(k.inside(0, 0, &[2, 1]) && k.inside(1, 0, &[3, 0]) && !k.inside(1, 0, &[2, 0]));
 }
+
+/// A turning element of one group's states folded (the rule's element on a beat that is apart): two states of one
+/// part at one energy, H = g|0⟩⟨1|e^{−iΩt} + h.c. on the beats ±Ω. In the frame that turns state 1 this is a static
+/// coupling g with state 1 at Ω, so the second order is −g²/Ω on state 0 and +g²/Ω on state 1, on the rest slot;
+/// nothing is left on the turning slots.
+#[test]
+fn split_into_flat_folds_a_turning_element_within_a_part() {
+    use crate::node::flat::{Node as Flat, NodeLayout};
+    use crate::structure::Beat;
+    let (g, omega) = (0.02, 5.0);
+    let beat = |c: i32| Beat { coordinates: vec![c], value: c as f64 * omega, wave: [0.0; 3] };
+    let layout = std::sync::Arc::new(NodeLayout {
+        uid: Default::default(),
+        n: 2,
+        beats: vec![beat(0), beat(1), beat(-1)],
+        classes: Vec::new(),
+        jump_len: 0,
+        decay_pairs: Vec::new(),
+        n_q: 0,
+        patterns: Vec::new(),
+        clears: (0..48).collect(),
+    });
+    let mut node = Flat::template(&layout);
+    node.start([0.0; 3], [0.0; 3], 0.0, crate::node::flat::Making::default());
+    node.elements[4 + 1] = C64::real(g);
+    node.elements[8 + 2] = C64::real(g);
+    let mut split = Split { split: true, parts: vec![vec![vec![0, 1]]], part: vec![0, 0], ..Split::default() };
+    split.layout = SplitLayout {
+        uid: Default::default(),
+        folded: vec![(1, vec![(0, 1)]), (2, vec![(1, 0)])],
+        waves: vec![[0.0; 3]; 2],
+        hbar_over_mass: 0.0,
+        products: vec![(0, 1, 0), (1, 0, 0)],
+        dressings: Vec::new(),
+        product_terms: vec![(0, 0, 10, 0.5), (3, 0, 10, -0.5), (3, 1, 5, 0.5), (0, 1, 5, -0.5)],
+        dressing: super::Dressing::new(Vec::new()),
+        crowd: [2, 0],
+        between: vec![5, 10],
+    };
+    split_into_flat(&split, &layout, &mut node, [[1.0, 0.0], [0.0, 0.0]]);
+    let rest = node.generator(0).to_vec();
+    let shift = g * g / omega;
+    assert!((rest[0].re + shift).abs() < 1e-18 && (rest[3].re - shift).abs() < 1e-18, "{:?} {:?}", rest[0], rest[3]);
+    assert!(rest[1] == C64::ZERO && rest[2] == C64::ZERO);
+    assert!(node.generator(1).iter().chain(node.generator(2)).all(|z| *z == C64::ZERO));
+}
