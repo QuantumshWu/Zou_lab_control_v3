@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::runtime::{Bundle, Declaration, Generation, Input, ReadKind, Runtime, Storage};
+use zlc_core::scan::{AxisSpec, Plan, PlanSpec};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
 use zlc_core::{DType, OwnedBuffer};
 use crate::configuration::resolve::Defaults;
@@ -90,6 +91,20 @@ fn domain(wire: &Value, what: &str) -> Result<Arc<Domain>, String> {
     Domain::dense(axes.iter().map(|axis| axis.len()).collect(), axes)
 }
 
+/// A scan's geometry as the page states it (`scan`: its `axes`, each `{port, identity, label, unit, values}` and,
+/// for an axis that follows another, `coordinate_of` that one's port): the core's plan (`zlc_core::scan`), one play
+/// of each point.
+pub fn scan_plan(wire: &Value) -> Result<Plan, String> {
+    let axes = list(&wire["axes"], "Scan axes")?.iter().map(|axis| Ok(AxisSpec {
+        port: text(&axis["port"], "Scan port")?.to_owned(), identity: text(&axis["identity"], "Scan axis identity")?.to_owned(),
+        label: text(&axis["label"], "Scan axis label")?.to_owned(), unit: text(&axis["unit"], "Scan axis unit")?.to_owned(),
+        values: list(&axis["values"], "Scan axis values")?.iter().map(|value| value.as_f64().ok_or("Scan axis values must be numbers")).collect::<Result<_, _>>()?,
+        coordinate_of: optional(axis.get("coordinate_of").unwrap_or(&Value::Null), "Scan axis coordinate_of")?.map(|port| port.to_string()),
+        host_advanced: false,
+    })).collect::<Result<Vec<_>, String>>()?;
+    Plan::new(PlanSpec { axes, scan_repeats: 1, run_repeats: 1 })
+}
+
 /// A signal's declaration: its three domains, its value (float64; unit and name where it has
 /// them; `validity`: the Cell axes a value can be absent along) and how the Runtime keeps it.
 fn declaration(wire: &Value) -> Result<Declaration, String> {
@@ -101,6 +116,8 @@ fn declaration(wire: &Value) -> Result<Declaration, String> {
     };
     let schema = DatasetSchema::new(domain(&wire["repeat"], "Repeat axes")?, domain(&wire["point"], "Point axes")?, domain(&wire["cell"], "Cell axes")?,
         ValueSchema::new(DType::F64, optional(&value["unit"], "Value unit")?, optional(&value["name"], "Value name")?, validity)?)?;
+    // A scan's signal: what is declared is one point's Dataset, and the scan's axes are the plan's.
+    let schema = match wire.get("scan") { None => schema, Some(scan) => scan_plan(scan)?.dataset_schema(&schema)? };
     let storage = match text(&wire["storage"], "Storage")? {
         "latest" => Storage::Latest, "finite" => Storage::Finite, "snapshot" => Storage::Snapshot,
         other => return Err(format!("Unknown storage {other:?}")),
@@ -357,6 +374,31 @@ mod tests {
         }
         let sealed = service.execute(json!({"id": 9, "action": "run", "owner": "scan", "seal": {}}));
         assert_eq!(sealed.message["signals"][0]["sealed"], true, "{}", sealed.message["signals"]);
+    }
+
+    #[test]
+    fn a_scan_signal_has_the_plans_axes_and_takes_a_point_at_its_row() {
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let scan = json!({"axes": [
+            {"port": "a", "identity": "a", "label": "a Δ", "unit": "MHz", "values": [1.0, 2.0, 3.0]},
+            {"port": "b", "identity": "b", "label": "b Δ", "unit": "MHz", "values": [5.0, 6.0, 7.0], "coordinate_of": "a"},
+            {"port": "c", "identity": "c", "label": "c P", "unit": "mW", "values": [0.1, 0.2]}]});
+        assert_eq!(scan_plan(&scan).unwrap().rows(zlc_core::scan::Scope::All, 0, 6).unwrap()[1], vec![1.0, 5.0, 0.2]);
+        let signal = json!({"signal": "end", "storage": "finite", "repeat": [], "point": [], "scan": scan,
+            "cell": [{"id": "axis", "name": "axis", "role": "site", "labels": ["x", "Total"]}], "value": {"name": "T", "unit": "uK", "validity": ["axis"]}});
+        let begun = service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [signal]}}));
+        assert_eq!(begun.message["type"], "state", "{}", begun.message);
+        let schema = service.runtime().signals()[0].schema.clone();
+        let point = schema.domain(DomainRole::Point);
+        assert_eq!(point.size(), 6);
+        assert_eq!(point.axes().iter().map(|axis| axis.id().to_owned()).collect::<Vec<_>>(), ["scan.a", "scan.b", "scan.c"]);
+        assert_eq!(point.axes()[1].coordinate_of(), Some("scan.a"));
+        service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "curve"}));
+        let answer = service.execute(json!({"id": 4, "action": "run", "owner": "scan",
+            "commit": [{"signal": "end", "ordinal": 0, "origin": [0, 4], "values": [30.0, null], "sigma": [3.0, null]}]}));
+        assert_eq!(answer.message["type"], "state", "{}", answer.message);
+        assert!(answer.message["panels"][0]["error"].is_null(), "{}", answer.message["panels"][0]);
     }
 
     #[test]
