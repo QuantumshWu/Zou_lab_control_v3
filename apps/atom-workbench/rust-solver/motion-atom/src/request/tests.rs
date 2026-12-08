@@ -189,4 +189,15 @@ fn a_native_line_maps_onto_its_request_and_its_faults_are_refused() {
     assert_eq!(held(&|l| l["options"]["meanOnly"] = json!(true)), Request { temperature_uk: None, mean_horizons_us: MEAN_HORIZONS_US.to_vec(), times_us: vec![], ..r.clone() });
     refused(&|l| drop(l["model"]["motion"].as_object_mut().unwrap().remove("temperatureUK")), MOVING_OR_HELD);
     refused(&|l| drop(l["model"]["motion"].as_object_mut().unwrap().remove("axis")), MOVING_OR_HELD);
+    // A scene without a tweezer is refused, moving or held, with the one reason.
+    refused(&|l| drop(l["model"]["motion"].as_object_mut().unwrap().remove("trapBeamId")), NEEDS_TRAP);
+    refused(
+        &|l| {
+            let motion = l["model"]["motion"].as_object_mut().unwrap();
+            motion.remove("trapBeamId");
+            motion.remove("axis");
+            motion.remove("temperatureUK");
+        },
+        NEEDS_TRAP,
+    );
 }

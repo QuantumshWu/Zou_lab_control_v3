@@ -24,12 +24,14 @@ use motion_core::units::D_LINES_UM;
 /// Why a motion block along an axis or in a plane is refused (contract §2.4; shown in the app).
 pub(crate) const ONLY_3D: &str = "运动只按三维计算（半经典）：不计算沿单个轴或在平面内的运动";
 /// Why a tweezer without a waist is refused (contract §2.4; shown in the app).
-pub(crate) const NO_WAIST: &str = "光镊需要束腰（按功率与束腰或按数值孔径给出的聚焦光束）：运动计算的是聚焦在原子处的光镊中的单个原子";
+pub(crate) const NO_WAIST: &str = "光镊需要束腰（按功率与束腰或按数值孔径给出的聚焦光束）：原子在聚焦于它的光镊里";
 /// Why an initial state with population in an excited state is refused (shown in the app): each initial component
 /// sits in its own prepared well, and no prepared well describes an excited state's motion.
 pub(crate) const ON_GROUND: &str = "运动计算的初态需在基态上：初态在激发态上有布居";
 /// Why a request of a moving atom with the mean is refused (translated by the app).
 pub(crate) const TRAJECTORY_ALONE: &str = "A motion request is a trajectory alone: meanOnly and includeMean are false";
+/// Why a scene without a tweezer is refused, moving or held (shown in the app).
+pub(crate) const NEEDS_TRAP: &str = "需要光镊：场景里没有打开的光镊";
 /// Why the atom's description is refused.
 pub(crate) const ATOM: &str = "The motion block needs a positive temperature and mass";
 /// Why a block with one of the motion's two fields alone is refused.
@@ -316,7 +318,7 @@ impl Request {
         let frame_frequencies_mhz = numbers(field("frameFrequenciesMHz")?, "motion.frameFrequenciesMHz")?;
         let beams = array(field("beams")?, "motion.beams")?.iter().map(beam).collect::<Result<Vec<Beam>, String>>()?;
         let outside_forms = array(field("outsideForms")?, "motion.outsideForms")?.iter().map(outside_form).collect::<Result<Vec<OutsideForm>, String>>()?;
-        let trap_id = text(field("trapBeamId")?, "motion.trapBeamId")?;
+        let trap_id = text(motion.get("trapBeamId").filter(|v| !v.is_null()).ok_or(NEEDS_TRAP)?, "motion.trapBeamId")?;
         let trap_beam = beams.iter().position(|b| b.id == trap_id).ok_or_else(|| format!("The motion block's trapBeamId {trap_id} names none of its beams"))?;
         let emission: Vec<Mat> = array(field("emission")?, "motion.emission")?.iter().map(|m| operator(m, "An emission operator")).collect::<Result<_, _>>()?;
         let emission: [Mat; 3] = emission.try_into().map_err(|_| "The motion block has three emission operators, one per lab axis".to_string())?;
@@ -431,7 +433,7 @@ impl Request {
         if self.trap_beam >= self.beams.len() {
             return Err("The motion block's trap beam names none of its beams".into());
         }
-        if self.temperature_uk.is_some() && self.beams[self.trap_beam].waist.is_none() {
+        if self.beams[self.trap_beam].waist.is_none() {
             return Err(NO_WAIST.into());
         }
         // The tweezer's light is the one beam the user names: a beam of its frequency beside it -- its reflection or

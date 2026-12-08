@@ -62,7 +62,7 @@ interface MasterDrive {omega:number;cos:MasterMatrix;sin:MasterMatrix;laserIds:s
  * - `axis` ("3d"), `trapBeamId` (the tweezer among `beams`), `temperatureUK` (the initial motion,
  *   thermal along each axis), `massKg` and the lab field `fieldVectorG` (G). */
 export interface MotionModel {
-  axis?:'3d';trapBeamId?:string;temperatureUK?:number;massKg:number;fieldVectorG:Vec3;
+  axis?:'3d';trapBeamId:string;temperatureUK?:number;massKg:number;fieldVectorG:Vec3;
   hamiltonian:MasterMatrix;frameFrequenciesMHz:number[];beams:MotionModelBeam[];outsideForms:MotionOutsideForm[];emission:[MasterMatrix,MasterMatrix,MasterMatrix];
 }
 export interface MotionModelBeam {
@@ -205,11 +205,11 @@ function initialText(spec:InitialStateSpec):string {
  return '初态：按给定权重（归一化）在模型基中的对角混合。';
 }
 
-/** `motion`: the model of a solve with motion carries its block (MotionModel), the designated tweezer
- * its trap; without one -- or with one off, dark or a plane wave -- it is refused here, saying why
- * (tweezer.ts tweezerRefusal). */
+/** The model carries the motion block (MotionModel) with or without motion, the designated tweezer its trap: the atom
+ * moves in it or is held at its focus. Without one -- or with one off, dark or a plane wave -- the scene is refused
+ * here, saying why (tweezer.ts tweezerRefusal). */
 export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSettings>,motion?:MotionRequest){
- const refusal=motion?tweezerRefusal(scene):'';if(refusal)throw new Error(refusal);
+ const refusal=tweezerRefusal(scene);if(refusal)throw new Error(refusal);
  // One basis for H0, C, the initial density and the returned populations:
  // eigenstates of the static H0 (B field + second-order shifts from states
  // outside the model and the Rb+ core). No D-line dressing: those couplings
@@ -218,14 +218,12 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
  const bare=bareFieldModel(a.fieldMagnitudeG),u=matrix();states.forEach((s,j)=>{for(let i=0;i<N;i++){u.real[i*N+j]=s.backgroundState?.real[i]??(i===j?1:0);u.imag[i*N+j]=s.backgroundState?.imag[i]??0;}});
  const enabled=drivingLasers(scene);
  // The optical reference -- the excited states' frame and the carrier axis -- is the beam of the largest mixing among
- // the light other than the tweezer. With motion the tweezer is the beam the motion block names its trap (`trapBeamId`,
+ // the light other than the tweezer. The tweezer is the beam the motion block names its trap (`trapBeamId`,
  // the laser the operator designates, tweezer.ts): the motion engine's trap light is that one beam (rust-solver/motion
  // request.rs). As the reference beside other light it would be the beats' root, its index zero on every axis, and the
  // engine could not tell its beats with that light (scene.rs `tweezer_axis`: refused). A tweezer alone is its own
- // reference, the carrier its frequency, with no beat to tell (R1_TWEEZER). Without motion no beam is a trap: every
- // driving laser is a candidate.
- // Without motion the same block is sent (the atom held at the focus), its trap the designated tweezer where it shines.
- const designated=tweezerOf(scene),trap=designated&&enabled.includes(designated)?designated:undefined,others=enabled.filter(l=>l!==trap),candidates=others.length?others:enabled;
+ // reference, the carrier its frequency, with no beat to tell (R1_TWEEZER).
+ const trap=tweezerOf(scene)!,others=enabled.filter(l=>l!==trap),candidates=others.length?others:enabled;
  let reference:Laser|undefined,best=-1;for(const l of candidates){const value=mixing(l,bare,a.polarizations[l.id]!.amplitudes);if(value>best){best=value;reference=l;}}
  const lasers=reference?[reference,...enabled.filter(l=>l!==reference)]:[];
  // Frequency axes: the tree of laser beats, then the reference optical
@@ -296,7 +294,7 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
  frequencyCoordinates:{frequenciesMHz,frequencies,driveIndices:sentIndices,frameIndices:states.map(()=>Array(axes).fill(0)),frameSectors:states.map(s=>s.manifold==='ground'?0:1)},
  fieldVector:a.fieldVector,fieldMagnitudeG:a.fieldMagnitudeG,laserCount:lasers.length,referenceLaserId:reference?.id,carrierMHz,
  frameFrequenciesMHz,staticMixingRatio:background.maximumMixingRatio,
- motion:{...(motion?{axis:'3d' as const,temperatureUK:motion.temperatureUK}:{}),...(trap?{trapBeamId:trap.id}:{}),massKg:RB87.massKg,fieldVectorG:a.fieldVector,hamiltonian:staticHamiltonian,frameFrequenciesMHz,
+ motion:{...(motion?{axis:'3d' as const,temperatureUK:motion.temperatureUK}:{}),trapBeamId:trap.id,massKg:RB87.massKg,fieldVectorG:a.fieldVector,hamiltonian:staticHamiltonian,frameFrequenciesMHz,
   beams:couplings.map(({laser,beat,A,R,field})=>{const k=directionVector(scene.fields,laser.direction);return {id:laser.id,name:laser.name,
    direction:MOTION_FRAME.map(n=>n[0]*k[0]+n[1]*k[1]+n[2]*k[2]) as Vec3,waveNumberPerUm:TAU*laserFrequencyMHz(laser)/C,
    ...(laser.intensityMode==='intensity'?{}:{waistUm:laserWaistUm(laser)}),intensityMWcm2:laserIntensityMWcm2(laser),frequencyIndex:beat,coupling:A,counterCoupling:R,
