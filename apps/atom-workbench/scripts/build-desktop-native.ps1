@@ -17,7 +17,8 @@ try {
   # The plot engine's text (zlc-text) links FreeType 2.6.1 as the desktop build does (tools\dev.ps1).
   if(-not $env:ZLC_FREETYPE_DIR){$env:ZLC_FREETYPE_DIR=Join-Path $taskTools 'freetype-build'}
   # The launcher does not require a separately installed MSVC redistributable.
-  # AVX2 and FMA: the solver's kernels are written for them (.cargo/config.toml; rust-solver/motion-core/src/dense/gemm.rs, motion-step/src/kernel.rs).
+  # The flags of .cargo/config.toml, which every other build of the solver takes: the same instructions and the same
+  # linked-in C runtime, so the EXE's solver computes bit for bit what the worker and the measuring entry compute.
   $env:RUSTFLAGS='-C target-feature=+crt-static,+avx2,+fma'
   $taskCargo=Join-Path $taskRust 'bin\cargo.exe'
   if($RestoreDependencies){
