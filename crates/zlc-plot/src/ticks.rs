@@ -183,8 +183,15 @@ impl Ladder {
         let Some(inward) = geometry.filter(|geometry| geometry.inward) else { return self.settle_as(lower, upper, tiers, geometry, scale, measure) };
         let chosen = self.settle_as(lower, upper, tiers, Some(Geometry { inward: false, ..inward }), scale, measure);
         let candidate = Candidate { ticks: chosen.ticks.clone(), texts: chosen.texts.clone(), payload: chosen.payload.clone() };
-        let fits = self.judge(lower, upper, &candidate, chosen.size_pt, true, true, Some(inward), scale, measure).is_some();
-        Placement { centred: !fits, ..chosen }
+        if self.judge(lower, upper, &candidate, chosen.size_pt, true, true, Some(inward), scale, measure).is_some() {
+            return Placement { centred: false, ..chosen };
+        }
+        // In the same spelling, a candidate without an optional label (a count rail's zero) may hang
+        // inside where the full set does not: a label hanging past the axis lands on its neighbour.
+        let same = tiers.iter().find(|tier| tier.iter().any(|c| c.texts == chosen.texts));
+        let inside = same.into_iter().flatten().filter(|c| self.floor <= c.ticks.len() && c.ticks.len() <= self.max_ticks)
+            .filter_map(|c| self.judge(lower, upper, c, chosen.size_pt, true, true, Some(inward), scale, measure)).last();
+        inside.unwrap_or(Placement { centred: true, ..chosen })
     }
 
     fn settle_as(&self, lower: f64, upper: f64, tiers: &[Vec<Candidate>], geometry: Option<Geometry>,

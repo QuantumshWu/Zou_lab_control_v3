@@ -77,3 +77,21 @@ fn tick_ladder_matches_the_scientific_policy() {
     }
     assert!(cases > 400 && steps > 2000, "{cases} cases, {steps} steps");
 }
+
+/// Every character five points wide, every line ten high.
+struct Even;
+impl Measure for Even {
+    fn size(&self, text: &str, _size_pt: f64) -> (f64, f64) { (5.0 * text.chars().count() as f64, 10.0) }
+    fn line(&self, _size_pt: f64) -> f64 { 10.0 }
+}
+
+#[test]
+fn an_inward_count_rail_drops_its_optional_zero_before_centring_its_labels() {
+    // A 30-point count rail from 0 to 58716: "58716" hung inside its end meets the zero's label,
+    // and centred it hangs past the axis onto its neighbour. Without the zero it hangs inside.
+    let text = |value: f64, length: Option<usize>| count_label(value, length);
+    let mut locator = DeclaredLocator::new(2, &text, vec![None], true, 10.0, Some((0.0, 58716.0)));
+    let rail = Geometry { extent: 30.0, before: 0.0, after: 0.0, across: None, horizontal: true, inward: true };
+    let ticks = locator.tick_values(0.0, 58716.0, Some(rail), &Scale::Linear, 0, &Even);
+    assert_eq!((ticks, locator.ladder.texts.clone(), locator.ladder.centred), (vec![58716.0], vec!["58716".to_owned()], false));
+}
