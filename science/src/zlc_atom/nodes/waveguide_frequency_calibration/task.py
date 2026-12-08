@@ -40,8 +40,8 @@ class _FrameReader:
         self._capture = capture
         self._changed = threading.Condition()
         self._latest = None
-        #: The newest poll that took a single new frame: (when it began, that frame).
-        self._single = None
+        #: The newest poll that took every frame the host held: (when it began, its newest frame).
+        self._emptied = None
         self._arrived = time.monotonic()
         self._failure = None
         self._stopping = threading.Event()
@@ -56,9 +56,8 @@ class _FrameReader:
                 if record is None:
                     continue
                 with self._changed:
-                    before = -1 if self._latest is None else self._latest.source_ordinal
-                    if record.source_ordinal - before == 1:
-                        self._single = (began, record)
+                    if self._capture.emptied:
+                        self._emptied = (began, record)
                     self._latest = record
                     self._arrived = time.monotonic()
                     self._changed.notify_all()
@@ -77,10 +76,11 @@ class _FrameReader:
         with self._changed:
             self._changed.wait(seconds)
 
-    def single_after(self, moment):
-        """The frame of a poll that began at or after ``moment`` and took one new frame, or None."""
-        if self._single is not None and self._single[0] >= moment:
-            return self._single[1]
+    def emptied_after(self, moment):
+        """The newest frame of a poll that began at or after ``moment`` and took every frame the host held,
+        or None."""
+        if self._emptied is not None and self._emptied[0] >= moment:
+            return self._emptied[1]
         return None
 
     def at_least(self, ordinal):
@@ -284,8 +284,10 @@ class WaveguideFrequencyCalibration:
         ended, and the one in flight when it ended, are not used.  Counted by the capture's ordinals,
         which the monitor has already checked are contiguous:
 
-        - after the settle, wait for a poll that began after it and took a single new frame: the host's
-          queue was then empty, every frame up to it (ordinal b) was delivered by then;
+        - after the settle, wait for a poll that began after it and took every frame the host held (fewer
+          than it may take at once): every frame delivered before the settle is at most its newest, b.
+          Not a poll that took a single frame: at a thousand frames a second each poll takes a few, and
+          one that takes exactly one comes seconds apart -- each setting waited that long (2026-12-08);
         - frame b+1 may have been exposing during the change: dropped;
         - frame b+2 (or any later one) is taken.
 
@@ -302,7 +304,7 @@ class WaveguideFrequencyCalibration:
         while time.monotonic() < settled:
             check_cancelled(context)
             reader.wait(min(_WAIT_SECONDS, max(0., settled - time.monotonic())))
-        drained = reader.wait_for(context, timeout, lambda: reader.single_after(settled))
+        drained = reader.wait_for(context, timeout, lambda: reader.emptied_after(settled))
         record = reader.wait_for(context, timeout, lambda: reader.at_least(drained.source_ordinal + 2))
         before, after = stamp(drained), stamp(record)
         if before is not None and after is not None and after <= before:

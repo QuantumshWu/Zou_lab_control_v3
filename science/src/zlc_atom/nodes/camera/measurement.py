@@ -619,6 +619,9 @@ class MonitorCapture:
         self._pending_records: list[CameraFrameRecord] = []
         self._revision = 0
         self._commit_live = commit_live
+        #: Whether the last poll took every frame the host held (fewer than it could take): every frame
+        #: delivered before that poll began is then at most its newest.
+        self.emptied = False
 
     def poll(self) -> CameraFrameRecord | None:
         if self.closed:
@@ -626,6 +629,7 @@ class MonitorCapture:
         records = self.node.read_records(
             16, timeout=_CANCEL_RESPONSE_SECONDS, exact=False
         )
+        self.emptied = self.node.emptied
         if not records:
             return None
         for record in records:
@@ -1047,6 +1051,8 @@ class CameraMeasurementNode:
         records = tuple(
             self.camera.read_frame_records(read_count, timeout=timeout, exact=exact)
         )
+        #: Whether this read took every frame the host held: fewer than it could have taken.
+        self.emptied = len(records) < read_count
         if records:
             accepted = validate_batch((record.source_ordinal for record in records),
                                       expected_start=self._next_record_ordinal,
