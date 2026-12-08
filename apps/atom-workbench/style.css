@@ -14,6 +14,7 @@
    * green, which is the magnetic field's; the 3D lab axes keep their own three. */
   --identity-0: #517FA6; --identity-1: #B17D4B; --identity-2: #99719B; --identity-3: #B36F72;
   --identity-4: #558F9C; --identity-5: #7E7CA5; --identity-6: #92924F; --identity-7: #8A4B1F;
+  --tweezer-ink: #5C6670;
   --field-ink: var(--config-green-dark);
   --axis-x: #865B59; --axis-y: #58795D; --axis-z: #4E6D92;
   /* One source for the layout: the page reads this word (app.ts layoutMode). */

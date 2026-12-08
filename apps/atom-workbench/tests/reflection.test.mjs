@@ -63,8 +63,8 @@ test('a reflection follows its source: the carrier bit for bit, the switch, the 
   assert.equal(captureLaserFrequencyAnchor(a).offsetMHz,captureLaserFrequencyAnchor(probe).offsetMHz);
   assert.ok(!drivingLasers(scene).includes(a));
   // The colour is the source's; a reflection added or detached moves no other laser's.
-  assert.deepEqual(scene.lasers.map(l=>laserSlot(scene,l.id)),[1,1,2,2]);
-  detachReflection(scene,a);assert.deepEqual(scene.lasers.map(l=>[l.id,laserSlot(scene,l.id)]),[['probe',1],['far',2],['far-reflection',2],['probe-reflection',3]]);
+  assert.deepEqual(scene.lasers.map(l=>laserSlot(scene,l.id)),[0,0,1,1]);
+  detachReflection(scene,a);assert.deepEqual(scene.lasers.map(l=>[l.id,laserSlot(scene,l.id)]),[['probe',0],['far',1],['far-reflection',1],['probe-reflection',2]]);
   assert.equal(a.reflection,undefined);assert.deepEqual(a.frequency,probe.frequency);assert.equal(captureLaserFrequencyAnchor(a).offsetMHz,captureLaserFrequencyAnchor(probe).offsetMHz);
   probe.ellipticityDeg=0;resolveSceneFrequencies(scene);assert.equal(a.ellipticityDeg,-30,'a detached laser is its own');
 });

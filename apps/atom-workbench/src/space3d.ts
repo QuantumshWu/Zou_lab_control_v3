@@ -5,7 +5,7 @@ import {SpaceDepthRenderer} from './space-depth-renderer.js';
 import {arrowGeometry,shadeArrow} from './space-arrow.js';
 import {direction} from './angles.js';
 import {directionVector,referenceAxis} from './direction.js';
-import {identityToken,laserSlot,resolveColour} from './identity.js';
+import {lightToken,resolveColour} from './identity.js';
 import {partnerOf} from './reflection.js';
 import {tweezerOf} from './tweezer.js';
 import {withUnit} from './format.js';
@@ -200,7 +200,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     if(chosen){
       try{
         const axis=referenceAxis(currentScene.fields,chosen.direction.reference),n=direction(axis.thetaDeg+(axis.thetaResidualDeg??0),axis.phiDeg+(axis.phiResidualDeg??0));
-        const colour=currentSelection.kind==='field'?ink.field:resolveColour(host,identityToken(laserSlot(currentScene,currentSelection.id)));
+        const colour=currentSelection.kind==='field'?ink.field:resolveColour(host,lightToken(currentScene,currentSelection.id));
         dashed(mul(n,-1.75),mul(n,1.75),colour,1,.7);labels.push({p:mul(n,1.86),text:'参考轴',color:colour,alpha:.8,rank:4});
       }catch{/* An unresolvable reference is reported where it is edited. */}
     }
@@ -210,7 +210,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
       const pol = laser.enabled?currentAnalysis.polarizations[laser.id]:undefined;
       if (!pol) return;
       const target:Target={kind:'laser',id:laser.id},selected=same(target,currentSelection),hovered=same(target,hover),paired=laser===partner;
-      const color=resolveColour(host,identityToken(laserSlot(currentScene,laser.id))),alpha=selected?1:hovered?.9:paired?.75:anySelected?.32:.75,lineWidth=selected?2.2:paired?1.5:1.1;
+      const color=resolveColour(host,lightToken(currentScene,laser.id)),alpha=selected?1:hovered?.9:paired?.75:anySelected?.32:.75,lineWidth=selected?2.2:paired?1.5:1.1;
       const {k, u, v} = pol,reflected=!!laser.reflection;
       // A reflection runs beside its source's line, off to the side the camera sees (seen along the
       // beam, along u), so the two directions read apart.
