@@ -49,7 +49,7 @@ import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './populati
 import {math} from './math.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
-import {LOSS_CURVE,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
+import {LOSS_CURVE,PLOT_LABELS,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
 import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS} from './duration.js';
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
@@ -1390,11 +1390,11 @@ function renderDynamics(a:Analysis):void{
   // The result's Datasets, every one of them whatever the view; a distribution's are its last listed time and,
   // when asked, one listed before it (this axis's own listing: an axis lists the samples it has atoms held at).
   const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
-  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,labels),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
+  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS}),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
   const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:'2x4',xUnit});
-  const panels:PlotPanel[]=shown==='temperature'?[series('温度','atom/temperature'),...(photons?[series('光子数','atom/photons')]:[]),series('n̄','atom/occupation')]
-    :distribution?[{id:distribution==='momentum'?'速度分布':'位置分布',signal:distributionSignal(distribution,distributionAxis),size:'2x4'}]:[series('布居','atom/populations')];
+  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
+    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:'2x4'}]:[series('Populations','atom/populations')];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
   // regime or above its targets (the plots themselves carry no accuracy mark).

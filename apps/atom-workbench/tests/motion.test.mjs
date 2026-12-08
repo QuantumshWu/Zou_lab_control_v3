@@ -23,7 +23,7 @@ import {SEMICLASSICAL_POPULATION_TARGET} from '../dist/js/atom-workbench/src/sol
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
-import {LOSS_CURVE,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
+import {LOSS_CURVE,PLOT_LABELS,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
 import {TEMPERATURE_WINDOW,occupationWords} from '../dist/js/atom-workbench/src/motion-text.js';
 import {occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
@@ -426,8 +426,8 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.deepEqual(result.populations[initial],[1,.9,.8]);assert.deepEqual(result.totalExcited,[0,0,0]);
   // 丢失 is a curve: shown when asked for, drawn in the neutral ink.
   const shown=withPopulationGroups(result,[LOSS_CURVE.id]);assert.deepEqual(shown.populations.loss,loss);assert.equal(result.populations.loss,undefined,'the solver\'s data stay');
-  const plotted=populationData(shown.timesUs,shown.populations,[initial,'loss'],{[initial]:'初态',loss:'丢失'});
-  assert.deepEqual(plotted.declaration.cell[0].labels,['初态','丢失']);assert.deepEqual(plotted.event.values,[1,loss[0],.9,loss[1],.8,loss[2]]);
+  const plotted=populationData(shown.timesUs,shown.populations,[initial,'loss'],{[initial]:'Initial',...PLOT_LABELS});
+  assert.deepEqual(plotted.declaration.cell[0].labels,['Initial','Lost']);assert.deepEqual(plotted.event.values,[1,loss[0],.9,loss[1],.8,loss[2]]);
   // Without motion there is no loss to show.
   const plain={...result};delete plain.motion;assert.equal(withPopulationGroups(plain,[LOSS_CURVE.id]).populations.loss,undefined);
   // Rows summing to one where atoms are lost (the held atom's p), or short of 1 − L, are refused.
@@ -436,16 +436,15 @@ test('the populations of a motion result are P, held and in each state, shown as
   assert.throws(()=>readMotion(d=>{d.populations[2][index(d)]=.7;}),/布居矩阵/);
 });
 
-test('温度与 n̄: a curve per axis and the total temperature; the total carries its error as the Dataset\'s sigma, a lab axis T none',()=>{
+test('温度与 n̄: a curve per axis and the total temperature; a plot\'s words are English, and no error channel is committed',()=>{
   const result=readMotion(),temperature=temperatureData(result.timesUs,result.motion),occupation=occupationData(result.timesUs,result.motion);
-  assert.deepEqual(temperature.declaration.cell[0].labels,['x 轴','y 轴','z 轴','总温度']);assert.deepEqual(occupation.declaration.cell[0].labels,['x 轴','y 轴','z 轴']);
+  assert.deepEqual(temperature.declaration.cell[0].labels,['x','y','z','Total']);assert.deepEqual(occupation.declaration.cell[0].labels,['x','y','z']);
   assert.deepEqual([temperature.declaration.value,temperature.declaration.point[0].role,temperature.declaration.point[0].unit],[{name:'T',unit:'uK',validity:['curve']},'sample-time','us']);
   assert.match(occupationWords(result.motion),/x 100\.5、y 100\.5、z 19\.3 kHz/);
-  // Sample 1, in Point-then-Cell order: the three axes, then the total with its error; the axes have none.
-  assert.deepEqual([temperature.event.values[4],temperature.event.values[7],temperature.event.sigma[7]],[30,31,.9]);assert.deepEqual(temperature.event.sigma.slice(4,7),[null,null,null]);
-  assert.equal(occupation.event.values[5],4.5);assert.equal(occupation.event.sigma,undefined);
-  // An error the engine does not have is absent, never zero.
-  const few=readMotion(d=>{d.motion.temperatureTotalErrorUK[1]=null;});assert.equal(temperatureData(few.timesUs,few.motion).event.sigma[7],null);
+  // Sample 1, in Point-then-Cell order: the three axes, then the total. The total's error is not a channel of the
+  // Dataset (no plot reads it): it is said in the accuracy words.
+  assert.deepEqual([temperature.event.values[4],temperature.event.values[7]],[30,31]);assert.deepEqual(Object.keys(temperature.event).sort(),['ordinal','signal','values']);
+  assert.equal(occupation.event.values[5],4.5);
   // n̄ under half a quantum is a value like any other.
   const below=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];});assert.deepEqual(occupationData(below.timesUs,below.motion).event.values.slice(0,3),[-.2,-.2,-.2]);
 });
@@ -456,9 +455,9 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
   // Per interval (the default): a sample's count less the one before; none at the first sample, which has none before it.
   const curves=data=>data.declaration.cell[0].labels.map((label,k)=>[label,data.event.values.filter((_,i)=>i%3===k)]);
   const interval=photonData(result.timesUs,result.motion,'interval');
-  assert.deepEqual(curves(interval),[['780 nm（D2）',[null,12,18]],['795 nm（D1）',[null,1,.5]],['合计',[null,13,18.5]]]);assert.equal(interval.declaration.value.name,'每段光子数');
+  assert.deepEqual(curves(interval),[['780 nm (D2)',[null,12,18]],['795 nm (D1)',[null,1,.5]],['Total',[null,13,18.5]]]);assert.equal(interval.declaration.value.name,'Photons per interval');
   const cumulative=photonData(result.timesUs,result.motion,'cumulative');
-  assert.deepEqual(curves(cumulative).map(curve=>curve[1]),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.equal(cumulative.declaration.value.name,'累计光子数');
+  assert.deepEqual(curves(cumulative).map(curve=>curve[1]),[[0,12,30],[0,1,1.5],[0,13,31.5]]);assert.equal(cumulative.declaration.value.name,'Photons (cumulative)');
   // An older result (no photonsPerAtom): no Dataset; a count below zero or not 0 at t = 0 is refused.
   const older=readMotion();assert.equal(older.motion.photonsPerAtom,undefined);assert.equal(photonData(older.timesUs,older.motion,'interval'),undefined);
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,-1,2],D1:[0,0,0]};}),/运动结果/);
