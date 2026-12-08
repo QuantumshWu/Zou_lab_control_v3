@@ -418,13 +418,8 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-period.readonly { background: var(--bg); }
 .pulse-dac > select { flex: none; width: calc(var(--pulse-unit-w) + var(--row-gap)); }
 .pulse-post { width: var(--pulse-post-w); border-color: var(--bracket-ink, var(--divider)) !important; }
-/* The end post's count: a count box with its stepper, the source badge inside its edit
- * (field_room_end of a spin box: the chevrons' ink, the badge a gap before it, on a device
- * px); the step chip and the digits stand before the badge (--spin-trailing). */
-.pulse-count { flex: none !important; width: var(--pulse-post-count-w); max-width: none;
-  --pulse-badge-right: round(calc(var(--edge) + var(--combo-width) / 2 + var(--chevron-half) + var(--chevron-stroke) / 2 + var(--edit-pad-h)), var(--dpx));
-  --spin-trailing: max(0px, calc(var(--pulse-badge-right) + var(--pulse-badge) - 2 * var(--edge) - var(--combo-width))); }
-.pulse-count > .pulse-badge { right: var(--pulse-badge-right); }
+/* The end post's count: a count box with its stepper, the source badge inside its edit (fluent.css .spin.badged). */
+.pulse-count { flex: none !important; width: var(--pulse-post-count-w); max-width: none; }
 /* The start post's Name: the post's width. */
 .pulse-post-name { flex: 1; min-width: 0; width: 100%; }
 /* A Subpulse: white with the selection edge and a derived-ink title; green while Config supplies it. */
@@ -474,21 +469,6 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
  * its binding's colours. */
 .pulse-value { position: relative; display: flex; min-width: 0; }
 .pulse-value > input { flex: 1; min-width: 0; padding-right: calc(var(--pulse-badge) + 2 * var(--edit-pad-h)); }
-.pulse-badge {
-  position: absolute; right: calc(var(--edge) + var(--edit-pad-h)); top: var(--edge); bottom: var(--edge);
-  width: var(--pulse-badge); height: auto; min-height: 0; min-width: 0; padding: 0; border: none; border-radius: 0;
-  display: block; background: transparent; cursor: pointer;
-}
-.pulse-badge:hover, .pulse-badge:active, .pulse-badge:disabled, .pulse-badge:disabled:hover { background: transparent; border-color: transparent; }
-.pulse-badge:disabled { cursor: default; }
-.pulse-badge > svg { display: block; }
-.pulse-badge circle { --badge-fill: var(--placeholder); fill: var(--badge-fill); }
-.pulse-badge circle[data-source="scan"] { --badge-fill: var(--orange-dark); }
-.pulse-badge circle[data-source="api"] { --badge-fill: var(--api-violet-dark); }
-.pulse-badge circle[data-source="config"] { --badge-fill: var(--config-green-dark); }
-/* Under the pointer each badge is its colour darker(120). */
-.pulse-badge:hover:not(:disabled) circle { fill: color-mix(in srgb, var(--badge-fill) 83.333%, black); }
-.pulse-badge text { fill: var(--surface); }
 .pulse-value[data-tone="scan"] > input { border-color: var(--orange); color: var(--orange-dark); }
 .pulse-value[data-tone="api"] > input { border-color: var(--api-violet); color: var(--api-violet-dark); }
 .pulse-value[data-tone="api-applied"] > input { border-color: var(--api-violet); background: var(--api-violet-dark); color: var(--surface); }

@@ -3,6 +3,7 @@
 // their owner; none of them decides anything a command should decide.
 export * from "./dom.js";
 export * from "./ink.js";
+export * from "./badge.js";
 export * from "./button.js";
 export * from "./toggles.js";
 export * from "./spin.js";

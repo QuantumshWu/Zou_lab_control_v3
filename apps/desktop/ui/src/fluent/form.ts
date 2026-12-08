@@ -2,6 +2,7 @@ import { assign, element, labelColumnWidth, setText, setTitle, token, type Value
 import { fontOf, measurer, setMiddle, wholeText } from "./elide.js";
 import { comboFace, hintWidest } from "./combo.js";
 import { SpinBox, approximateText, decimals, numberText } from "./spin.js";
+import { drawBadges } from "./badge.js";
 import { TreeCombo, type TreeGroup } from "./tree_combo.js";
 import { Segmented, setChecked, switchButton } from "./toggles.js";
 import { PathEdit } from "./info_pane.js";
@@ -77,6 +78,8 @@ export type FieldSpec = {
   /** A number that may be an inexact conversion's result (a reading in another
    * unit): its spin box shows it by the ≈ rule while it is not edited (`approximateText`). */
   inexact?: boolean;
+  /** A number a scan can sweep: its box carries the scan slot's badge (badge.ts), on while a scan axis sweeps it. */
+  scan?: boolean;
 };
 
 /** Units set in fixed notches, by spelling: the notch. */
@@ -114,6 +117,8 @@ export type FieldHandlers = {
   browse?(ask: PathAsk): Promise<string | null>;
   /** A path's Refresh: read its file again. */
   refresh?(spec: FieldSpec): void;
+  /** The scan slot's badge was clicked: put the field on a scan axis, or take it off. */
+  scan?(on: boolean, spec: FieldSpec): void;
 };
 
 /** What a Browse… asks: the dialog's caption and v2 filter, where it starts (the path's text), the
@@ -136,7 +141,7 @@ export function normalField(spec: FieldSpec & { blank_label?: string }): FieldSp
 /** Which editor a spec needs; a field whose kind changes is rebuilt. */
 export function fieldKind(raw: FieldSpec): string {
   const spec = normalField(raw);
-  return `${spec.kind}/${Boolean(spec.allow_none)}/${Boolean(spec.segmented)}/${Boolean(spec.automatic)}/${Boolean(spec.units?.length)}/${Boolean(spec.tree)}`;
+  return `${spec.kind}/${Boolean(spec.allow_none)}/${Boolean(spec.segmented)}/${Boolean(spec.automatic)}/${Boolean(spec.units?.length)}/${Boolean(spec.tree)}/${spec.scan !== undefined}`;
 }
 
 type Editor = HTMLInputElement | HTMLSelectElement | HTMLButtonElement | Segmented;
@@ -157,6 +162,7 @@ export class Field {
   private unitPicker: TreeCombo | null = null;
   private spin: SpinBox | null = null;
   private path: PathEdit | null = null;
+  private slot: HTMLButtonElement | null = null;
   /** Its step where the field declares none (1, or `firstStep` for a device's number). */
   private firstStep = 1;
   private spec: FieldSpec;
@@ -233,6 +239,15 @@ export class Field {
           decimal: spec.kind === "number",
           approximate: () => this.spec.inexact ? { unit: this.spec.unit ?? "", step: this.spec.step ?? null } : null,
         });
+        if (spec.scan !== undefined && handlers.scan) {
+          const slot = this.slot = element("button", "pulse-badge");
+          slot.type = "button";
+          slot.tabIndex = -1;
+          slot.title = "Scan";
+          slot.addEventListener("click", () => this.handlers.scan!(!this.spec.scan, this.spec));
+          holder.classList.add("badged");
+          holder.append(slot);
+        }
         this.cell.append(holder);
       } else this.cell.append(edit);
     }
@@ -325,6 +340,11 @@ export class Field {
     // _fit_label: a label wider than the column the form gives it keeps its start and its end.
     setMiddle(this.label, words, "none");
     setTitle(this.label, spec.description || spec.label);
+    if (this.slot) {
+      drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
+      const holder = this.slot.parentElement!;
+      if (spec.scan) holder.dataset.tone = "scan"; else delete holder.dataset.tone;
+    }
     const reason = this.reason();
     // What the row must say: what is wrong with it, or why it alone cannot be edited (a
     // whole page held says so once, above its rows).

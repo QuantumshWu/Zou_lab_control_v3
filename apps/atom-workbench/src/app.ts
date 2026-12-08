@@ -12,7 +12,7 @@ import {StatusStrip,type StatusWord} from '../../desktop/ui/src/fluent/status.js
 import {TabWidget} from '../../desktop/ui/src/fluent/tabs.js';
 import {Menu} from '../../desktop/ui/src/fluent/menu.js';
 import {setMiddle} from '../../desktop/ui/src/fluent/elide.js';
-import {drawBadges} from '../../desktop/ui/src/pulse/widgets.js';
+import {drawBadges} from '../../desktop/ui/src/fluent/badge.js';
 import {Segmented,setChecked,switchButton,checkBox} from '../../desktop/ui/src/fluent/toggles.js';
 import {TableView} from '../../desktop/ui/src/fluent/table.js';
 import {clickState,keepLabels,labelled,swapLabels,withLabel,type LabelSlot,type StateLabels} from './transition-choice.js';

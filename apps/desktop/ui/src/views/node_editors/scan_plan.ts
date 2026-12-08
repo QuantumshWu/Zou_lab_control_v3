@@ -535,8 +535,9 @@ export class ScanPlanEditor implements NodeEditor {
 
   /** `readOnly`: Panel Edit's Direct producer (v2 `read_only_fields`) -- the
    * same axis rows and what the plan is, without Add axis, the API values or
-   * anything written back. */
-  constructor(private edit: DraftEdit, private readOnly = false) {
+   * anything written back.  `manual`: whether an axis a hand moves is offered (a program
+   * whose every knob it sets itself has none). */
+  constructor(private edit: DraftEdit, private readOnly = false, manual = true) {
     // An API value's name stands in the label column in the room the editor
     // keeps for it (labelFloor), never setting it: the column, and every field
     // after it, stays put when a pulse that binds some is chosen.
@@ -544,6 +545,7 @@ export class ScanPlanEditor implements NodeEditor {
     this.root.append(sectionTitle("Scan plan", this.add, this.addManual), this.axes, this.unread, this.problem, this.summary,
       this.apiTitle, this.apiForm, this.parked, this.apiNote);
     if (readOnly) for (const node of [this.add, this.addManual, this.apiTitle, this.apiForm, this.parked, this.apiNote]) node.hidden = true;
+    this.addManual.hidden ||= !manual;
   }
 
   labelFloor(): number { return token("--api-label-room"); }
