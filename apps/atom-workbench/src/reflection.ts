@@ -5,8 +5,8 @@
 // resolveSceneFrequencies), so it always follows the source. A resolved reflection is an ordinary
 // laser: what reads a scene -- the analysis, the master model, every motion engine -- knows no
 // reflections.
-import type {FrequencyExpr,Laser,LaserReflection,Scene} from './types.js';
-import {DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_LASERS} from './types.js';
+import type {FrequencyExpr,Laser,LaserReflection,LightScene,Scene} from './types.js';
+import {DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_LASERS,lights} from './types.js';
 import {captureLaserFrequencyAnchor,expressionKey,resolveSceneFrequencies} from './physics.js';
 import {laserIntensityMWcm2,laserIntensityViewKey} from './laser-intensity.js';
 import {oppositeDirection} from './direction.js';
@@ -14,12 +14,12 @@ import {oppositeDirection} from './direction.js';
 /** The mirror a new reflection starts with: a perfect one, the reflection in phase with the source
  * at the atom, no wave plate (its fast axis at 45° once it is put in). */
 const DEFAULT_MIRROR:Omit<LaserReflection,'of'>={reflectivity:1,phaseDeg:0,quarterWave:false,plateAngleDeg:DEFAULT_PLATE_ANGLE_DEG};
-type Lasers=Pick<Scene,'lasers'>;
+type Lasers=LightScene;
 
 /** The reflection of `source`, when it has one (a source has at most one). */
-export function reflectionOf(scene:Lasers,source:Laser):Laser|undefined{return scene.lasers.find(l=>l.reflection?.of===source.id);}
+export function reflectionOf(scene:Lasers,source:Laser):Laser|undefined{return lights(scene).find(l=>l.reflection?.of===source.id);}
 /** The laser a reflection reflects. */
-export function sourceOf(scene:Lasers,reflection:Laser):Laser|undefined{const of=reflection.reflection?.of;return of===undefined?undefined:scene.lasers.find(l=>l.id===of);}
+export function sourceOf(scene:Lasers,reflection:Laser):Laser|undefined{const of=reflection.reflection?.of;return of===undefined?undefined:lights(scene).find(l=>l.id===of);}
 /** The other beam of the source–reflection pair `laser` is in, if it is in one. */
 export function partnerOf(scene:Lasers,laser:Laser):Laser|undefined{return laser.reflection?sourceOf(scene,laser):reflectionOf(scene,laser);}
 
@@ -67,7 +67,7 @@ function deriveBeam(reflection:Laser,source:Laser):void{
 }
 /** Every reflection of the scene takes its beam from its source, whose frequency is resolved. */
 export function resolveReflections(scene:Lasers):void{
-  for(const laser of scene.lasers){
+  for(const laser of lights(scene)){
     if(!laser.reflection)continue;
     const source=sourceOf(scene,laser);
     if(!source||source===laser||source.reflection)throw new Error(`「${laser.name}」反射的激光不存在，或本身是反射光。`);
@@ -77,23 +77,38 @@ export function resolveReflections(scene:Lasers):void{
 
 /** The name a new reflection gets: the source's, marked (within the 64 characters of a name). */
 function reflectionName(source:Pick<Laser,'name'>):string{return `${source.name.slice(0,60)}（反射）`;}
-/** Adds the reflection of `source` right under it: the default mirror, named after the source.
- * Refused for a reflection, for a source that has one and at the laser limit. */
-export function addReflection(scene:Pick<Scene,'lasers'|'referenceFrequencies'>,source:Laser):Laser{
+type Listed=LightScene&Pick<Scene,'referenceFrequencies'>;
+/** A new reflection of `source`: the default mirror, named after the source, its id free in the scene.
+ * Refused for a reflection and for a source that has one. */
+function newReflection(scene:Listed,source:Laser):Laser{
   if(source.reflection)throw new Error('反射光不能再被反射。');
   if(reflectionOf(scene,source))throw new Error(`「${source.name}」已有反射光。`);
-  if(scene.lasers.length>=MAXIMUM_LASERS)throw new Error(`最多 ${MAXIMUM_LASERS} 束激光（反射光也计入）。`);
-  const used=new Set([...scene.lasers,...scene.referenceFrequencies].map(o=>o.id)),own=`${source.id}-reflection`;
+  const used=new Set([...lights(scene),...scene.referenceFrequencies].map(o=>o.id)),own=`${source.id}-reflection`;
   const id=own.length<=64&&!used.has(own)?own:`reflection-${Date.now()}`;
-  const reflection:Laser={...structuredClone(source),id,name:reflectionName(source),reflection:{of:source.id,...DEFAULT_MIRROR}};
+  return {...structuredClone(source),id,name:reflectionName(source),reflection:{of:source.id,...DEFAULT_MIRROR}};
+}
+/** Adds the reflection of the laser `source` right under it in the list. Refused at the laser limit. */
+export function addReflection(scene:Listed,source:Laser):Laser{
+  if(!scene.lasers.includes(source))throw new Error(`「${source.name}」不在激光列表中。`);
+  if(scene.lasers.length>=MAXIMUM_LASERS)throw new Error(`最多 ${MAXIMUM_LASERS} 束激光（反射光也计入）。`);
+  const reflection=newReflection(scene,source);
   scene.lasers.splice(scene.lasers.indexOf(source)+1,0,reflection);
   try{resolveSceneFrequencies(scene);}catch(error){scene.lasers.splice(scene.lasers.indexOf(reflection),1);throw error;}
   return reflection;
 }
+/** The tweezer's reflection, put in (the default mirror) or taken away; its mirror is kept nowhere once away. */
+export function setTweezerReflection(scene:Pick<Scene,'lasers'|'tweezer'|'referenceFrequencies'>,on:boolean):void{
+  const tweezer=scene.tweezer;
+  if(!on){delete tweezer.reflection;return;}
+  if(tweezer.reflection)return;
+  tweezer.reflection=newReflection(scene,tweezer.beam);
+  try{resolveSceneFrequencies(scene);}catch(error){delete tweezer.reflection;throw error;}
+}
 /** 解除关联: the reflection becomes an independent laser with the beam it has now, its frequency
  * defined as its source's is (the same carrier, bit for bit); it moves to the end of the list, so
  * every other laser keeps its place and colour. */
-export function detachReflection(scene:Pick<Scene,'lasers'|'referenceFrequencies'>,reflection:Laser):void{
+export function detachReflection(scene:Listed,reflection:Laser):void{
+  if(!scene.lasers.includes(reflection))throw new Error(`「${reflection.name}」不在激光列表中。`);
   const source=sourceOf(scene,reflection);if(!source)throw new Error(`「${reflection.name}」反射的激光不存在。`);
   resolveSceneFrequencies(scene);
   Object.assign(reflection,{frequency:structuredClone(source.frequency),frequencyUnit:source.frequencyUnit});

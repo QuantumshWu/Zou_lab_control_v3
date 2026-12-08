@@ -1,4 +1,5 @@
 import type {Analysis,Laser,Level,Scene} from './types.js';
+import {lights} from './types.js';
 import type {LevelChartOptions} from './charts.js';
 import {escapeHtml,populationAppearance} from './charts.js';
 import {absoluteEnergyMHz,laserFrequencyMHz} from './physics.js';
@@ -70,7 +71,7 @@ export function combinedLevelsChart(scene:Scene,a:Analysis,laser:Laser|undefined
  const stateLayer=svg;svg=prefix;
  // Coupling paths refer to the selected laser only; all manifolds stay visible.
  if(laser&&source)for(const tr of a.transitions.filter(tr=>tr.laserId===laser.id&&tr.rabiMHz>0)){const ends=transitionEndpoints(tr,source.id);if(!ends)continue;const from=point(ends.fromId),to=point(ends.toId),relative=tr.rabiMHz/Math.max(...a.transitions.filter(t=>t.laserId===laser.id).map(t=>t.rabiMHz),1e-30);svg+=ln(from.x,from.y,to.x,to.y,`class="transition-link" data-transition="${escapeHtml(tr.id)}" style="stroke:${identity(laser.id)}" stroke-width="1.2" opacity="${.1+.6*relative}" pointer-events="stroke"`);}
- const beams=scene.lasers.filter(b=>b.enabled),beamInfo=beams.map(b=>{const id=laserReferenceStateId(scene,b),e=energy(id),s=byId.get(id),down=laserEmits(scene,b,all);return {b,id,e,down,end:e===undefined?undefined:e+(down?-1:1)*laserFrequencyMHz(b)};}),ys=packLabels(beamInfo.map(b=>b.end===undefined?80:mapEnergy(b.end)),70,H-40,42);
+ const beams=lights(scene).filter(b=>b.enabled),beamInfo=beams.map(b=>{const id=laserReferenceStateId(scene,b),e=energy(id),s=byId.get(id),down=laserEmits(scene,b,all);return {b,id,e,down,end:e===undefined?undefined:e+(down?-1:1)*laserFrequencyMHz(b)};}),ys=packLabels(beamInfo.map(b=>b.end===undefined?80:mapEnergy(b.end)),70,H-40,42);
  for(const [i,b] of beamInfo.entries()){if(b.end===undefined)continue;const start=point(b.id),yy=mapEnergy(b.end),active=b.b.id===laser?.id;svg+=`<g class="laser-energy-marker${active?' active':''}" data-laser-id="${escapeHtml(b.b.id)}" data-initial-id="${escapeHtml(b.id)}" data-process="${b.down?'stimulated-emission':'absorption'}" data-photon-mhz="${b.end}" opacity="${laser&&!active?.18:1}" role="button" tabindex="0" aria-pressed="${active}" aria-label="选择激光 ${escapeHtml(b.b.name)}"><title>${escapeHtml(`${b.b.name} · 起点 ${idLabel(b.id,id=>refs.find(r=>r.id===id)?.name)} · ν=${fmt(laserFrequencyMHz(b.b))}`)}</title>`+ln(start.x,start.y,810,yy,`style="stroke:${identity(b.b.id)}" stroke-width="1.6" marker-end="url(#combined-photon-${laserSlot(scene,b.b.id)})"`)+ln(813,yy,825,ys[i]!,`style="stroke:${identity(b.b.id)}" stroke-width=".7" opacity=".6"`)+t(830,ys[i]!+4,short(b.b.name,65),`font-size="12" style="fill:${identity(b.b.id)}"`)+'</g>';}
  svg+=stateLayer;
  if(refs.length)svg+=t(940,33,'参考能级','text-anchor="middle" font-size="12" fill="#605e5c"');

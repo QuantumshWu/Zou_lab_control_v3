@@ -1,4 +1,4 @@
-// Motion (ui-design.md §6.20): a single atom in the tweezer -- the laser the operator designates
+// Motion (ui-design.md §6.20): a single atom in the tweezer -- the scene's own section
 // (tweezer.ts) -- moving in 3D (semiclassical); what a motion solve asks for, and the initial
 // temperature as the operator writes it (§0.4).
 import type {DynamicsSettings,MotionAxis,MotionSettings,Scene,TemperatureUnit,Vec3} from './types.js';
@@ -13,7 +13,7 @@ export const MOTION_AXES:readonly MotionAxis[]=['x','y','z'];
 export const MOTION_FRAME:readonly [Vec3,Vec3,Vec3]=[[1,0,0],[0,1,0],[0,0,1]];
 
 /** Why the scene's motion cannot be solved, or empty: nothing to refuse while 运动 is off. Motion
- * needs the designated tweezer, on, bright and focused at the atom (tweezer.ts tweezerRefusal). */
+ * needs the tweezer, on and bright (tweezer.ts tweezerRefusal). */
 export function motionRefusal(scene:Scene):string{
   if(!scene.dynamics.motion.enabled)return '';
   try{return tweezerRefusal(scene);}catch(error){return error instanceof Error?error.message:String(error);}

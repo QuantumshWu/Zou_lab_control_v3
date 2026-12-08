@@ -47,7 +47,7 @@ test('a polarization preset is the light\'s own about its k: it sets χ alone, n
 test('左旋 and 右旋 by helicity, the one convention the buttons state: along +B 左旋 is pure σ+ and 右旋 pure σ−, against B the reverse',()=>{
  assert.deepEqual(POLARIZATION_PRESETS.map(([preset,label])=>[preset,label]),[['circular-plus','左旋圆偏振'],['linear','线偏振'],['circular-minus','右旋圆偏振']]);
  const [left,,right]=POLARIZATION_PRESETS;
- assert.equal(left[2],'左旋：自旋沿传播方向（迎着光看电场逆时针转），χ = +45°');assert.equal(right[2],'右旋：自旋逆传播方向，χ = −45°');
+ assert.equal(left[2],'自旋沿传播方向，χ = +45°');assert.equal(right[2],'自旋逆传播方向，χ = −45°');
  for(const theta of [0,37,127])for(const [mode,leftIs] of [['parallel','plus'],['anti','minus']]){
   const s=defaultScene();s.fields[0].direction=along(theta,23);s.fields[0].magnitudeG=3;const l=s.lasers[0];l.direction=shortcutDirection(s.fields[0],mode);l.polarizationAngleDeg=11;
   for(const [preset,label] of [left,right]){
@@ -89,13 +89,13 @@ test('oblique weights match direct lab-vector projection independently of spheri
 
 test('true pi has exactly zero nonzero-delta-m drive in default background and in the effective Hamiltonian',()=>{
  const s=defaultScene();placeForPure(s.lasers[0],s.fields,'pi');
- for(const trap of [true,false]){s.lasers[1].enabled=trap;const a=spectroscopyAnalysis(s,'probe');for(const t of a.transitions.filter(t=>t.laserId==='probe'&&t.me!==t.mg))assert.equal(t.rabiMHz,0);
+ for(const trap of [true,false]){s.tweezer.beam.enabled=trap;const a=spectroscopyAnalysis(s,'probe');for(const t of a.transitions.filter(t=>t.laserId==='probe'&&t.me!==t.mg))assert.equal(t.rabiMHz,0);
   const model=buildFullMasterModel(s);model.states.forEach((g,i)=>model.states.forEach((e,j)=>{if(g.manifold==='ground'&&e.manifold!=='ground'&&g.m!==e.m){assert.equal(model.hReal[i*32+j],0);assert.equal(model.hImag[i*32+j],0);}}));
  }
 });
 
 test('mixed-m background labels do not misidentify the actual pi driving component',()=>{
- const s=defaultScene();placeForPure(s.lasers[0],s.fields,'pi');s.lasers[1].polarizationAngleDeg=90;
+ const s=defaultScene();placeForPure(s.lasers[0],s.fields,'pi');s.tweezer.beam.polarizationAngleDeg=90;
  const a=spectroscopyAnalysis(s,'probe'),mixed=a.transitions.filter(t=>t.laserId==='probe'&&t.me!==t.mg&&t.rabiMHz>1e-8);
  assert.ok(mixed.length>0);for(const t of mixed){assert.equal(t.q,0);assert.equal(t.mixedPolarization,false);assert.equal(t.mLabelApproximate,true);}
 });

@@ -15,10 +15,10 @@ test('new/reset scenes use 1000 points and a physically specified 852 nm tweezer
 });
 
 test('a saved scene keeps its sample count and its 850 nm carrier',()=>{
-  const old=defaultScene();old.dynamics.samples=161;old.lasers.find(x=>x.id==='tweezer').frequency={wavelengthNm:850};
+  const old=defaultScene();old.dynamics.samples=161;old.tweezer.beam.frequency={wavelengthNm:850};
   const loaded=validateScene(JSON.parse(JSON.stringify(old)));
   assert.equal(loaded.dynamics.samples,161);
-  const tweezer=loaded.lasers.find(x=>x.id==='tweezer');
+  const tweezer=loaded.tweezer.beam;
   assert.equal(tweezer.frequency.wavelengthNm,850,'the wavelength as written');
   assert.ok(Math.abs(laserFrequencyMHz(tweezer)-299792458000/850)<1e-7);
 });

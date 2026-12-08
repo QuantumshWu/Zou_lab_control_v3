@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
+import {defaultScene,lights} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {spectroscopyAnalysis,spectroscopyCoupling,staticModelBackground} from '../dist/js/atom-workbench/src/spectroscopy.js';
 import {resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
@@ -40,7 +40,7 @@ test('every enabled laser is a co- and counter-rotating drive in exact integer c
 });
 
 test('integer phase coordinates reproduce the full laboratory dipole coupling of each beam',()=>{
- const scene=threeNearBeams();scene.lasers=scene.lasers.filter(l=>l.id!=='tweezer');
+ const scene=threeNearBeams();scene.tweezer.beam.enabled=false;
  const model=buildFullMasterModel(scene),reference=scene.lasers.find(l=>l.id===model.referenceLaserId),c=model.frequencyCoordinates;
  // A beam alone is its own reference: its co-rotating coupling is static and its counter-rotating one sits at 2 nu_l.
  const single=scene.lasers.map(l=>buildFullMasterModel({...scene,lasers:[l]}));
@@ -61,7 +61,7 @@ test('integer phase coordinates reproduce the full laboratory dipole coupling of
 });
 
 test('the counter-rotating amplitude drives the opposite helicity with the conjugate optical phase',()=>{
- const build=phaseDeg=>{const scene=defaultScene();scene.lasers=scene.lasers.slice(0,1);Object.assign(scene.lasers[0],{direction:spherical(0,0),ellipticityDeg:45,phaseDeg});return buildFullMasterModel(scene);};
+ const build=phaseDeg=>{const scene=defaultScene();scene.tweezer.beam.enabled=false;Object.assign(scene.lasers[0],{direction:spherical(0,0),ellipticityDeg:45,phaseDeg});return buildFullMasterModel(scene);};
  const model=build(37),zero=build(0),states=model.states;assert.equal(model.drives.length,1);assert.deepEqual(model.frequencyCoordinates.driveIndices,[[2]]);
  const coDelta=new Set(),counterDelta=new Set(),phi=37*Math.PI/180;
  for(let e=8;e<N;e++)for(let g=0;g<8;g++){const k=e*N+g,co={re:model.hReal[k],im:model.hImag[k]},cr=plus(model.drives[0],k);
@@ -85,7 +85,7 @@ test('a true tiny D1 pair beat survives a remote D2 reference without a phase cu
 });
 
 test('exact co-carriers share phase coordinates and cancel exactly in opposite phase',()=>{
- const scene=defaultScene(),first=scene.lasers[0];scene.lasers=[first,{...first,id:'same-frequency',phaseDeg:90}];
+ const scene=defaultScene(),first=scene.lasers[0];scene.tweezer.beam.enabled=false;scene.lasers=[first,{...first,id:'same-frequency',phaseDeg:90}];
  const model=buildFullMasterModel(scene),a=buildFullMasterModel({...scene,lasers:[first]}),b=buildFullMasterModel({...scene,lasers:[scene.lasers[1]]});
  assert.equal(model.frequencyCoordinates.frequencies.length,1);assert.deepEqual(model.frequencyCoordinates.driveIndices,[[2]]);
  const scale=Math.max(...a.hReal.map((v,k)=>Math.hypot(v,a.hImag[k])));
@@ -97,7 +97,7 @@ test('exact co-carriers share phase coordinates and cancel exactly in opposite p
 
 test('authoritative MHz tree coordinates retain exact 100 and 300 MHz carrier relations before TAU conversion',()=>{
  const scene=defaultScene(),probe=scene.lasers[0],at=offsetMHz=>({base:{kind:'transition',line:'D2',Fg:2,Fe:2},offsetMHz});
- scene.lasers=[probe,{...probe,id:'plus100',frequency:at(100)},{...probe,id:'plus400',frequency:at(400)}];
+ scene.tweezer.beam.enabled=false;scene.lasers=[probe,{...probe,id:'plus100',frequency:at(100)},{...probe,id:'plus400',frequency:at(400)}];
  const model=buildFullMasterModel(scene),coordinates=model.frequencyCoordinates;
  assert.deepEqual(coordinates.frequenciesMHz,[100,300,laserFrequencyMHz(probe)]);
  assert.deepEqual(coordinates.frequencies,coordinates.frequenciesMHz.map(f=>2*Math.PI*f));
@@ -108,7 +108,7 @@ test('authoritative MHz tree coordinates retain exact 100 and 300 MHz carrier re
 
 test('the reference beam retains every allowed dipole in both ground F and both fine manifolds',()=>{
  for(const intensity of [1,2.2104853207207683e8]){
-  const s=defaultScene();s.lasers=s.lasers.slice(0,1);s.fields[0].direction=along(23,0);s.lasers[0].ellipticityDeg=17;s.lasers[0].intensityMWcm2=intensity;
+  const s=defaultScene();s.tweezer.beam.enabled=false;s.fields[0].direction=along(23,0);s.lasers[0].ellipticityDeg=17;s.lasers[0].intensityMWcm2=intensity;
   // Couplings in the model basis (the static outside-model shifts of this beam mix m slightly).
   const model=buildFullMasterModel(s),bg=staticModelBackground(s),a={...bg.analysis,ground:bg.levels.slice(0,8),D1:bg.levels.slice(8,16),D2:bg.levels.slice(16)},seen=new Set();assert.equal(model.drives.length,1);
   for(let g=0;g<8;g++)for(let e=8;e<32;e++){
@@ -122,9 +122,10 @@ test('the reference beam retains every allowed dipole in both ground F and both 
 
 test('显示光移 is display only: the model, its request identity and its validity ignore it',()=>{
  // A resonant probe with its shift shown is still an ordinary explicit drive; nothing is refused.
- const s=defaultScene();s.lasers[0].showLightShift=true;s.lasers[1].showLightShift=false;
+ const s=defaultScene();s.lasers[0].showLightShift=true;s.tweezer.beam.showLightShift=false;
  const model=buildFullMasterModel(s);assert.equal(model.laserCount,2);assert.equal(model.referenceLaserId,'probe');
- const flipped={...s,lasers:s.lasers.map(l=>({...l,showLightShift:!l.showLightShift}))},other=buildFullMasterModel(flipped);
+ const flipped=structuredClone(s);for(const l of lights(flipped))l.showLightShift=!l.showLightShift;
+ const other=buildFullMasterModel(flipped);
  for(const key of ['hReal','hImag','collapse','drives','frequencyCoordinates','initialReal','assumptions'])assert.deepEqual(other[key],model[key],key);
  assert.deepEqual(other.states,model.states);
  assert.equal(trajectoryInputsKey(flipped,s.dynamics),trajectoryInputsKey(s,s.dynamics));
@@ -145,7 +146,7 @@ test('emission: one operator per photon polarization with both D lines and both 
 test('far-detuned spin-flip Raman scattering keeps the D1/D2 interference of the emission amplitudes',()=>{
  // 852 nm tweezer, pi-polarized, out of ground-2-0: adiabatic excited amplitude
  // a_e = H_eg / (E_g - E_e) (static co-rotating coupling in its own frame).
- const s=defaultScene();s.lasers=s.lasers.slice(1);Object.assign(s.lasers[0],{direction:spherical(90,0),ellipticityDeg:0,polarizationAngleDeg:0});
+ const s=defaultScene();s.lasers=[];Object.assign(s.tweezer.beam,{direction:spherical(90,0),ellipticityDeg:0,polarizationAngleDeg:0});
  const m=buildFullMasterModel(s),g=m.states.findIndex(x=>x.id==='ground-2-0'),E=i=>m.hReal[i*N+i],a=[];
  for(let e=0;e<N;e++)a.push(e<8?{re:0,im:0}:{re:m.hReal[e*N+g]/(E(g)-E(e)),im:m.hImag[e*N+g]/(E(g)-E(e))});
  const rates=ops=>Array.from({length:8},(_,f)=>ops.reduce((sum,c)=>{let re=0,im=0;for(let e=8;e<N;e++){const cr=c.real[f*N+e],ci=c.imag[f*N+e];re+=cr*a[e].re-ci*a[e].im;im+=cr*a[e].im+ci*a[e].re;}return sum+re*re+im*im;},0)*1e6);
@@ -158,13 +159,13 @@ test('far-detuned spin-flip Raman scattering keeps the D1/D2 interference of the
 });
 
 test('the static H0 keeps only states outside the model and the Rb+ core; the D-line light shift is dynamical',()=>{
- const s=defaultScene();s.lasers=s.lasers.slice(1);assert.equal(s.lasers[0].showLightShift,true);
+ const s=defaultScene();s.lasers=[];assert.equal(s.tweezer.beam.showLightShift,true);
  const bare=analyze(s),model=staticModelBackground(s),display=spectroscopyAnalysis(s);
  const id='ground-2-0',e0=bare.ground.find(l=>l.id===id).energyMHz,staticShift=model.levels.find(l=>l.id===id).energyMHz-e0,displayShift=display.ground.find(l=>l.id===id).energyMHz-e0;
  // Independent scalar sum: core (9.1 - 0.26 au) plus the listed 6-9P states, co- and counter-rotating.
- const hartree=4.3597447222071e-18,omega=6.62607015e-34*laserFrequencyMHz(s.lasers[0])*1e6/hartree;
+ const hartree=4.3597447222071e-18,omega=6.62607015e-34*laserFrequencyMHz(s.tweezer.beam)*1e6/hartree;
  const valence=VIRTUAL_MANIFOLDS.ground.reduce((sum,v)=>{const de=v.energyEV*1.602176634e-19/hartree;return sum+v.reducedEA0**2*de/(de*de-omega*omega)/3;},0);
- const E2=2*laserIntensityMWcm2(s.lasers[0])*10/(8.8541878128e-12*299792458),expected=-(9.1-0.26+valence)*1.64877727436e-41*E2/(4*6.62607015e-34*1e6);
+ const E2=2*laserIntensityMWcm2(s.tweezer.beam)*10/(8.8541878128e-12*299792458),expected=-(9.1-0.26+valence)*1.64877727436e-41*E2/(4*6.62607015e-34*1e6);
  assert.ok(displayShift< -10,'the display includes the D-line light shift');
  assert.ok(valence>1&&valence<3);assert.ok(Math.abs(staticShift/expected-1)<1e-3,`static ${staticShift} vs ${expected}`);
  const master=buildFullMasterModel(s),k=master.states.findIndex(l=>l.id===id);assert.equal(master.states[k].energyMHz,model.levels.find(l=>l.id===id).energyMHz);

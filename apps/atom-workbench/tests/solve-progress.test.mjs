@@ -29,42 +29,42 @@ test('the steps\' order is the pipeline\'s: the model, the scout, the pilot, the
 
 test('before any stage the steps are all to come in their order, the model in progress from the request on',()=>{
   const before=courseView(course([]),2500);
-  assert.deepEqual(shown(before),['建模型|已用 2 s|current','侦察||pending','先导||pending','正式批次||pending','结果||pending']);
-  assert.match(before.nodes[0].title,/^建模型：.*8 个基态.*（开始后 0 s 开始，已用 2 s）$/);
-  assert.equal(before.nodes.slice(1).some(n=>n.title.includes('开始后')),false,'a step to come says what it does, no times');
-  assert.equal(before.gauge,undefined);assert.equal(before.words,'尚无检查点');
+  assert.deepEqual(shown(before),['建模型|2 s|current','侦察||pending','先导||pending','正式批次||pending','结果||pending']);
+  assert.equal(before.nodes[0].title,'模型与初始系综 · 已用 2 s');
+  assert.equal(before.nodes.slice(1).some(n=>/已用|用时/.test(n.title)),false,'a step to come says what it does, no times');
+  assert.equal(before.gauge,undefined);assert.equal(before.words,'');
   assert.deepEqual(currentStep(course([])),{step:'model',sinceMs:0});
 });
 
 test('a run: the model, the scout, the pilot and the product, each once; the gauge the checkpoint\'s, then the batch\'s',()=>{
   // The model's stage came 0.3 s after the request: the first step counts from the request.
   const scout=courseView(course(RUN.slice(0,3)),10500);
-  assert.deepEqual(shown(scout),['建模型|5 s|done','侦察|已用 5 s|current','先导||pending','正式批次||pending','结果||pending']);
-  assert.match(scout.nodes[0].title,/^建模型：.*（开始后 0 s 开始，用时 5 s）$/);
-  assert.equal(scout.words,'侦察 · 时间步长 3.33 → 1.67 μs · 尚无检查点');
+  assert.deepEqual(shown(scout),['建模型|5 s|done','侦察|5 s|current','先导||pending','正式批次||pending','结果||pending']);
+  assert.equal(scout.nodes[0].title,'模型与初始系综 · 用时 5 s');
+  assert.equal(scout.words,'步长 3.33 → 1.67 μs');
   assert.deepEqual(currentStep(course(RUN.slice(0,3))),{step:'scout',sinceMs:5000});
   assert.equal(clockChangesInMs(10500,currentStep(course(RUN.slice(0,3))).sinceMs),500,'the step in progress\'s clock turns at its own second');
   // The pilot: the gauge is the last checkpoint's populations.
   const pilot=courseView(course(RUN.slice(0,4),[mark(30000,88,.072)]),32000);
-  assert.deepEqual(shown(pilot).slice(1),['侦察|7 s|done','先导|已用 20 s|current','正式批次||pending','结果||pending']);
-  assert.equal(pilot.gauge.fraction,SEMICLASSICAL_POPULATION_TARGET/.072);assert.equal(pilot.gauge.words,'布居误差 7.2%，目标 5%');
-  assert.equal(pilot.words,'先导 · 时间步长 1.67 μs · 检查点 1');
+  assert.deepEqual(shown(pilot).slice(1),['侦察|7 s|done','先导|20 s|current','正式批次||pending','结果||pending']);
+  assert.equal(pilot.gauge.fraction,SEMICLASSICAL_POPULATION_TARGET/.072);assert.equal(pilot.gauge.words,'布居误差 7.2% / 5%');
+  assert.equal(pilot.words,'步长 1.67 μs · 检查点 1');
   // The product: the batch's own gauge, its largest total over target.
   const product=courseView(course(RUN,[mark(30000,88,.072),mark(80000,176,.061)]),110500);
-  assert.deepEqual(shown(product),['建模型|5 s|done','侦察|7 s|done','先导|40 s|done','正式批次|已用 58 s|current','结果||pending']);
-  assert.match(product.nodes[2].title,/^先导：.*8 态模型对 32 态的布居误差，最后按站住那一级的轨迹记账（开始后 12 s 开始，用时 40 s；时间步长 1.67 μs）$/);
+  assert.deepEqual(shown(product),['建模型|5 s|done','侦察|7 s|done','先导|40 s|done','正式批次|58 s|current','结果||pending']);
+  assert.equal(product.nodes[2].title,'检查时间步长与模型误差 · 用时 40 s · 步长 1.67 μs');
   assert.equal(product.nodes.some(n=>/选态/.test(n.title)),false,'no step says the selection\'s words');
-  assert.equal(product.gauge.fraction,1/1.2);assert.equal(product.gauge.words,'误差最大的一项是目标的 1.2 倍');
-  assert.equal(product.words,'第 2 批：176 → 352 条轨迹 · 时间步长 1.67 μs · 检查点 2');
-  assert.match(product.nodes[3].title,/^正式批次：.*（开始后 52 s 开始，已用 58 s；时间步长 1.67 μs）$/);
+  assert.equal(product.gauge.fraction,1/1.2);assert.equal(product.gauge.words,'误差 / 目标 1.2');
+  assert.equal(product.words,'第 2 批 · 176 → 352 条 · 步长 1.67 μs · 检查点 2');
+  assert.equal(product.nodes[3].title,'加轨迹，直到误差达标 · 已用 58 s · 步长 1.67 μs');
   assert.deepEqual(currentStep(course(RUN)),{step:'product',sinceMs:52000});
   // A batch with no worst: the gauge is the last checkpoint's populations.
   const unworst=courseView(course([...RUN.slice(0,4),[52000,{step:'product',stepUs:1.6667,batch:batch(1,88,176)}]],[mark(52000,88,.061)]),57000);
-  assert.equal(unworst.gauge.words,'布居误差 6.1%，目标 5%');
-  assert.equal(unworst.words,'第 1 批：88 → 176 条轨迹 · 时间步长 1.67 μs · 检查点 1');
+  assert.equal(unworst.gauge.words,'布居误差 6.1% / 5%');
+  assert.equal(unworst.words,'第 1 批 · 88 → 176 条 · 步长 1.67 μs · 检查点 1');
   // The 8-state engine's product: its step alone, the trajectories in hand the last checkpoint's.
   const stepOnly=courseView(course([...RUN.slice(0,4),[52000,{step:'product',stepUs:1.6667}]],[mark(52000,176,.061)]),57000);
-  assert.equal(stepOnly.words,'正式批次 · 时间步长 1.67 μs · 176 条轨迹 · 检查点 1');assert.equal(stepOnly.gauge.words,'布居误差 6.1%，目标 5%');
+  assert.equal(stepOnly.words,'步长 1.67 μs · 176 条 · 检查点 1');assert.equal(stepOnly.gauge.words,'布居误差 6.1% / 5%');
 });
 
 test('the course\'s clock: whole seconds, then minutes and seconds, then hours and minutes; it changes at the next whole second of the step in progress',()=>{

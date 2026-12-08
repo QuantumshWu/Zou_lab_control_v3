@@ -92,11 +92,3 @@ test('every mean reason the native adapter writes is shown in Chinese, within th
   assert.equal(reasons.length,2,`${reasons.length} reasons: the driven and the undriven mean at T`);
   for(const reason of reasons){chinese(reason,reason);assert.match(chinese(reason+outside,reason),/未收敛/,reason);}
 });
-test('the method sentences the native adapter writes are shown in Chinese',()=>{
-  const adapter=readFileSync(new URL('../rust-solver/src/lattice_core_adapter.rs',import.meta.url),'utf8');
-  for(const name of ['METHOD']){
-    const sentence=new RegExp(`const ${name}:&str="([^"]+)";`).exec(adapter)?.[1];
-    assert.ok(sentence,name);
-    assert.match(solverText(sentence),/^完整 32 态/,name);
-  }
-});

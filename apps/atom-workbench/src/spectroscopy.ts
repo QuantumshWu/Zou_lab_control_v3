@@ -1,4 +1,5 @@
 import type {Analysis,Laser,Level,Scene,SpectralLine} from './types.js';
+import {lights} from './types.js';
 import {RB87,accurateSum,analyze,atomicSystem,laserCarrierOffsetMHz,laserFrequencyDifferenceMHz,laserFrequencyMHz,laserIntensityMWcm2,sinCosDegrees,transitionReferenceMHz,wigner3j as rawWigner3j} from './physics.js';
 import type {Eigenstate} from './physics.js';
 import {CORE_POLARIZABILITY_AU,IONIZATION_ENERGY_CM,SPECTROSCOPY_SOURCES,VIRTUAL_MANIFOLDS} from './spectroscopy-data.js';
@@ -42,9 +43,10 @@ const atomicCache=new Map<number,{D1:AtomicSystem;D2:AtomicSystem;states:Eigenst
 function cachedAtom(fieldG:number){
   let item=atomicCache.get(fieldG);if(!item){const D1=atomicSystem('D1',fieldG),D2=atomicSystem('D2',fieldG);item={D1,D2,states:[...D1.ground,...D1.excited,...D2.excited]};atomicCache.set(fieldG,item);if(atomicCache.size>8)atomicCache.delete(atomicCache.keys().next().value!);}return item;
 }
-function groups(scene:Scene,analysis:Analysis,excluded?:string):Group[]{
+/** `beams` grouped by carrier, each group's total field: those on and bright, but for the `excluded` one. */
+function groups(beams:readonly Laser[],analysis:Analysis,excluded?:string):Group[]{
   const result:Group[]=[];
-  for(const beam of scene.lasers)if(beam.enabled&&beam.id!==excluded&&laserIntensityMWcm2(beam)!==0){
+  for(const beam of beams)if(beam.enabled&&beam.id!==excluded&&laserIntensityMWcm2(beam)!==0){
     let group=result.find(item=>laserFrequencyDifferenceMHz(item.beams[0]!,beam)===0);
     if(!group){group={beams:[],field:[]};result.push(group);}group.beams.push(beam);
   }
@@ -123,10 +125,10 @@ function staticMixing(problem:BackgroundProblem):{ratio:number;withinGap:boolean
   return {ratio,withinGap,failure};
 }
 /** The lasers whose light shift the levels chart shows ("显示光移"). */
-const shownLasers=(scene:Scene):Laser[]=>scene.lasers.filter(l=>l.showLightShift===true);
+const shownLasers=(scene:Scene):Laser[]=>lights(scene).filter(l=>l.showLightShift===true);
 /** The shown lasers of a scene as the Floquet problem the levels chart solves. */
 export function staticBackgroundProblem(scene:Scene,excludedLaserId?:string):BackgroundProblem{
-  const analysis=analyze(scene);return backgroundProblem(analysis,groups({...scene,lasers:shownLasers(scene)},analysis,excludedLaserId));
+  const analysis=analyze(scene);return backgroundProblem(analysis,groups(shownLasers(scene),analysis,excludedLaserId));
 }
 const solutionCache=new Map<string,BackgroundSolution>();
 /** The solved background, cached on its physical inputs only: selecting another state
@@ -254,7 +256,7 @@ function labels(v:Matrix,n:number):number[]{
  * counter-rotating couplings to the states outside the model and its core shift, the share of
  * staticModelBackground's correction that scales with its intensity (motion, full-master-model.ts). */
 export function laserModelCorrection(scene:Scene,laser:Laser):Matrix{
-  const analysis=analyze(scene);return modelCorrection(analysis,groups({...scene,lasers:[laser]},analysis)).matrix;
+  const analysis=analyze(scene);return modelCorrection(analysis,groups([laser],analysis)).matrix;
 }
 /** The same correction as a form in the field E of the laser's frequency (MHz/(V/m)², spherical
  * components q = −1, 0, +1 as `groups`' fields): its nine matrices O_k with O(E) = Σ_k c_k(E) O_k,
@@ -281,7 +283,7 @@ export function outsideFieldForm(analysis:Analysis,laser:Laser):{matrices:Matrix
  * eigenvector labelled by the magnetic eigenstate it overlaps most; and the largest mixing
  * ratio of the correction's couplings. */
 export function staticModelBackground(scene:Scene):{analysis:Analysis;levels:Level[];maximumMixingRatio:number}{
-  const analysis=analyze(scene),{matrix:correction,maximumMixingRatio}=modelCorrection(analysis,groups(scene,analysis)),zeroStates=cachedAtom(0).states,levels:Level[]=[];
+  const analysis=analyze(scene),{matrix:correction,maximumMixingRatio}=modelCorrection(analysis,groups(lights(scene),analysis)),zeroStates=cachedAtom(0).states,levels:Level[]=[];
   for(const [offset,count,key] of [[0,8,'ground'],[8,8,'D1'],[16,16,'D2']] as const){
     const original=analysis[key],h=zero(count);for(let i=0;i<count;i++)for(let j=0;j<count;j++){h.real[i*count+j]=correction.real[(offset+i)*N+offset+j]!+(i===j?original[i]!.energyMHz:0);h.imag[i*count+j]=correction.imag[(offset+i)*N+offset+j]!;}
     const eig=diagonalizeHermitian(h,count),assignment=labels(eig.vectors,count);
@@ -302,16 +304,16 @@ const nanometres=(mhz:number)=>withUnit(C*1000/mhz,'nm',{digits:4});
 /** The scope notes of a scene's enabled lasers (`analysis` its analysis). */
 export function modelScope(scene:Scene,analysis:Analysis=analyze(scene)):ScopeNote[]{
   const notes:ScopeNote[]=[];
-  for(const carrier of modelCorrection(analysis,groups(scene,analysis)).carriers){
+  for(const carrier of modelCorrection(analysis,groups(lights(scene),analysis)).carriers){
     const close=carrier.gapMHz<OUTSIDE_GAP_MHZ,strong=carrier.ratio>STATIC_MIXING_LIMIT;if(!close&&!strong)continue;
-    const reason=close?`离 ${carrier.gapState} 的虚跃迁失谐只有 ${withUnit(carrier.gapMHz/1000,'GHz',{digits:3})}（不足 ${OUTSIDE_GAP_MHZ/1000} GHz）`
-      :`对 ${carrier.ratioState} 的混合比 |Ω/2Δ| 为 ${(100*carrier.ratio).toPrecision(3)}%（超过 ${100*STATIC_MIXING_LIMIT}%）`;
-    notes.push({laserIds:carrier.laserIds,kind:'outside-resonance',text:`「${carrier.names}」${reason}：32 态以外的能级（6P、nS、nD）只作为二阶静态光移进入模型，这里超出它的适用范围。`});
+    const reason=close?`离 ${carrier.gapState} 只有 ${withUnit(carrier.gapMHz/1000,'GHz',{digits:3})}（下限 ${OUTSIDE_GAP_MHZ/1000} GHz）`
+      :`对 ${carrier.ratioState} 的 |Ω/2Δ| 为 ${(100*carrier.ratio).toPrecision(3)}%（上限 ${100*STATIC_MIXING_LIMIT}%）`;
+    notes.push({laserIds:carrier.laserIds,kind:'outside-resonance',text:`「${carrier.names}」${reason}：模型外的能级不再只是静态光移`});
   }
-  for(const laser of scene.lasers)if(laser.enabled&&laserIntensityMWcm2(laser)>0){
+  for(const laser of lights(scene))if(laser.enabled&&laserIntensityMWcm2(laser)>0){
     const nu=laserFrequencyMHz(laser),lines=(['D2','D1'] as const).filter(line=>nu>IONIZATION_THRESHOLD_MHZ[line]);if(!lines.length)continue;
     const levels=lines.map(line=>line==='D2'?'5P₃/₂':'5P₁/₂').join(' 和 '),thresholds=lines.map(line=>nanometres(IONIZATION_THRESHOLD_MHZ[line])).join('、');
-    notes.push({laserIds:[laser.id],kind:'photoionization',text:`「${laser.name}」的波长 ${nanometres(nu)} 短于 ${levels} 的光电离阈值${lines.length>1?`（${thresholds}）`:` ${thresholds}`}：光电离不在模型内。`});
+    notes.push({laserIds:[laser.id],kind:'photoionization',text:`「${laser.name}」${nanometres(nu)} 短于 ${levels} 的光电离阈值${lines.length>1?`（${thresholds}）`:` ${thresholds}`}：光电离不在模型内`});
   }
   return notes;
 }
@@ -320,12 +322,12 @@ export function modelScope(scene:Scene,analysis:Analysis=analyze(scene)):ScopeNo
  * and whether each of its virtual transitions keeps the minimum detuning. The hint beside
  * the "显示光移" switch; it changes nothing. */
 export function displayMixing(scene:Scene,laserId:string):{ratio:number;withinGap:boolean}{
-  const laser=scene.lasers.find(l=>l.id===laserId);if(!laser||laserIntensityMWcm2(laser)===0)return {ratio:0,withinGap:true};
-  const analysis=analyze(scene),m=staticMixing(backgroundProblem(analysis,groups({...scene,lasers:[{...laser,enabled:true}]},analysis)));
+  const laser=lights(scene).find(l=>l.id===laserId);if(!laser||laserIntensityMWcm2(laser)===0)return {ratio:0,withinGap:true};
+  const analysis=analyze(scene),m=staticMixing(backgroundProblem(analysis,groups([{...laser,enabled:true}],analysis)));
   return {ratio:m.ratio,withinGap:m.withinGap};
 }
 export function spectroscopyAnalysis(scene:Scene,excludedLaserId?:string,includeTransitions=true):Analysis{
-  const start=performance.now(),analysis=analyze(scene),beams=groups({...scene,lasers:shownLasers(scene)},analysis,excludedLaserId);
+  const start=performance.now(),analysis=analyze(scene),beams=groups(shownLasers(scene),analysis,excludedLaserId);
   let solution:BackgroundSolution|undefined,failure='',maximumMixingRatio:number|undefined;
   if(beams.length){
     const problem=backgroundProblem(analysis,beams),validity=staticMixing(problem);maximumMixingRatio=validity.ratio;
@@ -344,7 +346,7 @@ export function spectroscopyAnalysis(scene:Scene,excludedLaserId?:string,include
   });
   analysis.spectroscopy.requiresDensityProjection=status==='dispersive'&&allLevels(analysis).some(s=>s.mixed);
   analysis.transitions=[];
-  if(includeTransitions&&status!=='unresolved')for(const laser of scene.lasers)if(laser.enabled){
+  if(includeTransitions&&status!=='unresolved')for(const laser of lights(scene))if(laser.enabled){
     const source=allLevels(analysis).find(s=>s.id===(laser.referenceStateId??scene.dynamics.initialStateId));if(!source)continue;
     for(const target of allLevels(analysis)){if((source.manifold==='ground')===(target.manifold==='ground'))continue;const g=source.manifold==='ground'?source:target,e=source.manifold==='ground'?target:source,coupling=spectroscopyCoupling(analysis,laser,g.id,e.id);if(!coupling?.allowed)continue;
       const field=Math.sqrt(2*laserIntensityMWcm2(laser)*10/(EPS*C)),fullRabi=field*coupling.amplitudeCM/H/1e6;

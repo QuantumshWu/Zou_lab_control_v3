@@ -205,8 +205,8 @@ function initialText(spec:InitialStateSpec):string {
  return '初态：按给定权重（归一化）在模型基中的对角混合。';
 }
 
-/** `motion`: the model of a solve with motion carries its block (MotionModel), the designated tweezer
- * its trap; without one -- or with one off, dark or a plane wave -- it is refused here, saying why
+/** `motion`: the model of a solve with motion carries its block (MotionModel), the scene's tweezer
+ * its trap; without one -- its section off, or its beam dark -- it is refused here, saying why
  * (tweezer.ts tweezerRefusal). */
 export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSettings>,motion?:MotionRequest){
  const refusal=motion?tweezerRefusal(scene):'';if(refusal)throw new Error(refusal);
@@ -219,7 +219,7 @@ export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSetti
  const enabled=drivingLasers(scene);
  // The optical reference -- the excited states' frame and the carrier axis -- is the beam of the largest mixing among
  // the light other than the tweezer. With motion the tweezer is the beam the motion block names its trap (`trapBeamId`,
- // the laser the operator designates, tweezer.ts): the motion engine's trap light is that one beam (rust-solver/motion
+ // the scene's tweezer, tweezer.ts): the motion engine's trap light is that one beam (rust-solver/motion
  // request.rs). As the reference beside other light it would be the beats' root, its index zero on every axis, and the
  // engine could not tell its beats with that light (scene.rs `tweezer_axis`: refused). A tweezer alone is its own
  // reference, the carrier its frequency, with no beat to tell (R1_TWEEZER). Without motion no beam is a trap: every

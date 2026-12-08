@@ -1,4 +1,5 @@
 import type { Analysis, Laser, Polarization, Scene, Vec3 } from './types.js';
+import { lights } from './types.js';
 import {depthOpacity,splitSegment,rayDepth} from './space-depth.js';
 import {SpaceDepthRenderer} from './space-depth-renderer.js';
 import {arrowGeometry,shadeArrow} from './space-arrow.js';
@@ -110,7 +111,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     axis:resolveColour(host,'--neutral-fill'),plane:resolveColour(host,'--selection-edge'),
     triad:[resolveColour(host,'--axis-x'),resolveColour(host,'--axis-y'),resolveColour(host,'--axis-z')],
   });
-  const selectedLaser=()=>currentSelection.kind==='laser'?currentScene.lasers.find(l=>l.id===currentSelection.id&&l.enabled):undefined;
+  const selectedLaser=()=>currentSelection.kind==='laser'?lights(currentScene).find(l=>l.id===currentSelection.id&&l.enabled):undefined;
   const directionFor=(name:SpaceViewName):Vec3|undefined=>{
     if(name==='B')return currentAnalysis.fieldMagnitudeG>0?currentAnalysis.fieldVector:direction(currentAnalysis.fieldAxis.thetaDeg,currentAnalysis.fieldAxis.phiDeg);
     if(name==='k'){const laser=selectedLaser(),pol=laser?currentAnalysis.polarizations[laser.id]:undefined;return pol?.k;}
@@ -195,7 +196,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     const anySelected=currentSelection.kind!=='none';
     // The selected object's reference axis, dashed through the atom: its direction is this axis
     // and the offset (θ′, φ′) from it.
-    const chosen=currentSelection.kind==='laser'?currentScene.lasers.find(l=>l.id===currentSelection.id):currentSelection.kind==='field'?currentScene.fields.find(f=>f.id===currentSelection.id):undefined;
+    const chosen=currentSelection.kind==='laser'?lights(currentScene).find(l=>l.id===currentSelection.id):currentSelection.kind==='field'?currentScene.fields.find(f=>f.id===currentSelection.id):undefined;
     if(chosen){
       try{
         const axis=referenceAxis(currentScene.fields,chosen.direction.reference),n=direction(axis.thetaDeg+(axis.thetaResidualDeg??0),axis.phiDeg+(axis.phiResidualDeg??0));
@@ -205,7 +206,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     }
     // The other beam of the selected one's source–reflection pair, drawn forward with it.
     const partner=currentSelection.kind==='laser'&&chosen?partnerOf(currentScene,chosen as Laser):undefined,tweezer=tweezerOf(currentScene);
-    currentScene.lasers.forEach(laser => {
+    lights(currentScene).forEach(laser => {
       const pol = laser.enabled?currentAnalysis.polarizations[laser.id]:undefined;
       if (!pol) return;
       const target:Target={kind:'laser',id:laser.id},selected=same(target,currentSelection),hovered=same(target,hover),paired=laser===partner;
