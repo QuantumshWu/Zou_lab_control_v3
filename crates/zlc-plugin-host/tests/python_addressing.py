@@ -401,6 +401,10 @@ class Card(unittest.TestCase):
         opened.set_scan_frequency(session, 81_000_000)
         self.assertEqual(backend.ssb[opened.card_id, 0, 5], (81_000_000, 77, 0))
         self.assertEqual(backend.ssb[opened.card_id, 0, 1][1], 0)
+        # A step may change the amplitude too; later steps keep it.
+        opened.set_scan_frequency(session, 82_000_000, amplitude=310)
+        opened.set_scan_frequency(session, 83_000_000)
+        self.assertEqual(backend.ssb[opened.card_id, 0, 5], (83_000_000, 310, 0))
         self.assertFalse(opened.holds_saved())
         self.assertIs(opened.saved, saved)
         with self.assertRaisesRegex(RuntimeError, 'active tone scan'):

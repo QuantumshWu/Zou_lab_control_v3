@@ -11,6 +11,7 @@ import time
 import numpy as np
 from zlc_data import SPATIAL_X, SPATIAL_Y
 
+from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT
 from zlc_atom.devices.camera import CameraAcquisitionMode
 from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
@@ -120,8 +121,15 @@ def _undersampled(curve):
     return not any(np.all(curve[start:start+3] > half) for start in starts)
 
 
-#: Exposures at each chosen setting for the cross-talk matrix (the fine stage's count toward them).
+#: Exposures at each chosen setting for the cross-talk matrix and each equalization round (the stages before
+#: count toward them).
 CROSSTALK_REPEATS = 4
+#: Equalization rounds at most: each moves every amplitude by the light it measured, on the response the
+#: site's last two amplitudes show.
+EQUALIZE_ROUNDS = 6
+#: How light grows with the tone's amplitude before two amplitudes of a site measure it: as its square, an
+#: acousto-optic deflector's diffracted power in its linear range.
+POWER_LAW = 2.
 
 
 @dataclass(frozen=True)
@@ -141,6 +149,10 @@ class ScanSettings:
     frequency_tolerance_hz: int | None = None
     #: The camera's exposure, as a camera measurement points it: a blank keeps the camera's own.
     exposure_seconds: float | None = None
+    #: On: each waveguide's amplitude is raised from ``amplitude`` (the brightest's) until its light at its
+    #: setting is within ``equalize_tolerance_percent`` of the brightest's, at most the card's limit.
+    equalize: bool = False
+    equalize_tolerance_percent: float | None = None
 
     def __post_init__(self):
         if self.stop_hz <= self.start_hz:
@@ -151,6 +163,8 @@ class ScanSettings:
             raise ValueError("Allowed peak intensity loss must be greater than 0% and less than 100%")
         if self.stop_mode == "frequency" and not (self.tolerance is not None and self.tolerance >= 1):
             raise ValueError("Peak frequency error radius must be at least 1 Hz")
+        if self.equalize and not (self.equalize_tolerance_percent is not None and 0 < self.equalize_tolerance_percent < 100):
+            raise ValueError("Allowed intensity spread must be greater than 0% and less than 100%")
 
     @property
     def max_resonances(self):
@@ -231,6 +245,8 @@ class WaveguideFrequencyCalibration:
                     if value is not None and key != "exposure_seconds"}
         inactive = "intensity_tolerance_percent" if self.settings.stop_mode == "frequency" else "frequency_tolerance_hz"
         settings.pop(inactive, None)
+        if not self.settings.equalize:
+            settings.pop("equalize_tolerance_percent", None)
         if self.roi_source:
             # Where the ROI came from; the rectangle itself is the camera's working point above.
             settings["roi_dataset"] = self.roi_source
@@ -288,11 +304,17 @@ class WaveguideFrequencyCalibration:
         capture = camera.monitor(commit_live=commit,
                                  after_arm=lambda: self._require_usable(camera.actual_working_point))
         reader = None
+        playing = settings.amplitude
 
-        def expose(frequency, *, response=None):
-            """A frame exposed at this frequency, after its settle."""
+        def expose(frequency, *, amplitude=None, response=None):
+            """A frame exposed at this frequency (and amplitude, if one is given), after its settle."""
+            nonlocal playing
             check_cancelled(context)
-            self.addressing.set_scan_frequency(session, int(frequency))
+            if amplitude is None or amplitude == playing:
+                self.addressing.set_scan_frequency(session, int(frequency))
+            else:
+                self.addressing.set_scan_frequency(session, int(frequency), amplitude=int(amplitude))
+                playing = int(amplitude)
             record = self._frame_after_change(context, reader, settings.settle_seconds, timeout)
             frame = np.asarray(record.image)
             if response is not None:
@@ -308,8 +330,10 @@ class WaveguideFrequencyCalibration:
             try:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
                 previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
-                results, measured = self._fine(context, expose, fit, coarse_hz, coarse)
-                crosstalk = self._crosstalk(context, expose, fit, results, measured)
+                amplitudes = self._first_amplitudes(coarse)
+                results, measured = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes)
+                spread = self._equalize(context, expose, fit, results, measured, amplitudes)
+                crosstalk = self._crosstalk(context, expose, fit, results, measured, amplitudes)
             finally:
                 self.addressing.end_tone_scan(session)
             reader.stop()
@@ -325,10 +349,10 @@ class WaveguideFrequencyCalibration:
 
         check_cancelled(context)
         point = camera.actual_working_point
-        rows = self._map_rows(fit, point, coarse_hz, coarse, results)
+        rows = self._map_rows(fit, point, coarse_hz, coarse, results, amplitudes)
         context.seal_terminal()
         context.report_progress("Saving the waveguide map and measured frequency responses")
-        return save_results(context, point, previews, results, rows, fit.review, settings.awg, crosstalk)
+        return save_results(context, point, previews, results, rows, fit.review + spread, settings.awg, crosstalk)
 
     def _coarse(self, context, camera, expose, reader):
         settings = self.settings
@@ -406,9 +430,21 @@ class WaveguideFrequencyCalibration:
         fit.reorder(order)
         return published, fit, frequencies, curves[:, order]
 
-    def _fine(self, context, expose, fit, frequencies, coarse):
+    def _first_amplitudes(self, coarse):
+        """Each site's amplitude for the fine stage: the test amplitude, or with equalization on, what raises its
+        coarse peak to the brightest's on the square law, within the card's limit."""
+        test = self.settings.amplitude
+        if not self.settings.equalize or not coarse.size:
+            return [test] * coarse.shape[1]
+        heights = coarse.max(axis=0) - np.median(coarse, axis=0)
+        top = heights.max()
+        # A site the coarse sweep saw no light in keeps the test amplitude: nothing says how far to raise it.
+        return [test if not height > 0 else int(min(AMPLITUDE_LIMIT, round(test * (top / height) ** (1 / POWER_LAW))))
+                for height in heights]
+
+    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes):
         # An exposure measures all spots together. For each site's request for a repeat
-        # at a frequency, consume the next independent exposure at that frequency.
+        # at a frequency and amplitude, consume the next independent exposure there.
         measured = defaultdict(list)
         results = []
         # Each site's line as the coarse sweep gives it: what a setting lights in the other waveguides.
@@ -417,37 +453,102 @@ class WaveguideFrequencyCalibration:
         def crosstalk(site):
             if not lines:
                 return None
-            others = [line for other, line in enumerate(lines) if other != site]
-            return lambda hz: max((float(np.exp(-.5 * ((hz - centre) / width) ** 2)) for centre, width in others), default=0.)
+            # Another waveguide's light at this site's amplitude, over its own at its own amplitude.
+            others = [(line, (amplitudes[site] / amplitudes[other]) ** POWER_LAW)
+                      for other, line in enumerate(lines) if other != site]
+            return lambda hz: max((scale * float(np.exp(-.5 * ((hz - centre) / width) ** 2))
+                                   for (centre, width), scale in others), default=0.)
 
         for site, trace in enumerate(coarse.T):
             used = defaultdict(int)
             def sample(hz):
                 check_cancelled(context)
-                repetition = used[hz]
-                used[hz] += 1
-                if repetition == len(measured[hz]):
+                key = (hz, amplitudes[site])
+                repetition = used[key]
+                used[key] += 1
+                if repetition == len(measured[key]):
                     context.report_progress(f"Refining spot {site + 1}/{len(fit.sites)} · {hz} Hz")
-                    measured[hz].append(fit.signals(expose(hz)))
-                return float(measured[hz][repetition][site])
+                    measured[key].append(fit.signals(expose(hz, amplitude=amplitudes[site])))
+                return float(measured[key][repetition][site])
 
             results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
                                        tolerance=self.settings.tolerance, crosstalk=crosstalk(site)))
         return results, measured
 
-    def _crosstalk(self, context, expose, fit, results, measured):
-        """``matrix[i, j]``: waveguide j's light at site i's setting over its light at its own setting.
-
-        Measured at the settings the run chose, every waveguide in each exposure, with the fine stage's
-        exposures at a setting reused; a site with no setting has an empty row and column."""
-        chosen = [result["measured_peak_hz"] for result in results]
-        settings = sorted({hz for hz in chosen if hz is not None})
-        for index, hz in enumerate(settings, 1):
-            while len(measured[hz]) < CROSSTALK_REPEATS:
+    def _light(self, context, expose, fit, measured, played, title):
+        """Every site's mean light at each (frequency, amplitude) played, taking exposures up to the count."""
+        for index, key in enumerate(played, 1):
+            while len(measured[key]) < CROSSTALK_REPEATS:
                 check_cancelled(context)
-                context.report_progress(f"Cross-talk at {hz} Hz", current=index, total=len(settings))
-                measured[hz].append(fit.signals(expose(hz)))
-        light = {hz: np.mean(measured[hz], axis=0) for hz in settings}
+                context.report_progress(f"{title} at {key[0]} Hz", current=index, total=len(played))
+                measured[key].append(fit.signals(expose(key[0], amplitude=key[1])))
+        return {key: np.mean(measured[key], axis=0) for key in played}
+
+    def _equalize(self, context, expose, fit, results, measured, amplitudes):
+        """Raise each site's amplitude until its light at its setting is within the allowed spread of the
+        brightest's at the test amplitude; at most the card's limit.  ``amplitudes`` is changed in place;
+        returns the review's note when the spread could not be closed.
+
+        A round measures every site at its setting and amplitude, then moves each amplitude by the light it
+        lacks, on the response its last two amplitudes measured (the square law before they have)."""
+        settings = self.settings
+        if not settings.equalize:
+            return []
+        test, tolerance = settings.amplitude, settings.equalize_tolerance_percent / 100
+        sites = [site for site, result in enumerate(results) if result["measured_peak_hz"] is not None]
+        history = {site: [] for site in sites}  # (amplitude, light) at the site's setting
+
+        def at_test(site):
+            # The site's light at the test amplitude, on its measured response.
+            amplitude, light = history[site][-1]
+            return light * (test / amplitude) ** exponent(site)
+
+        def exponent(site):
+            pairs = [(a, b) for a, b in history[site] if b > 0]
+            if len(pairs) >= 2 and pairs[-1][0] != pairs[-2][0]:
+                (a1, b1), (a2, b2) = pairs[-2], pairs[-1]
+                return float(np.clip(np.log(b2 / b1) / np.log(a2 / a1), .5, 4.))
+            return POWER_LAW
+
+        for round_ in range(1, EQUALIZE_ROUNDS + 1):
+            played = sorted({(results[site]["measured_peak_hz"], amplitudes[site]) for site in sites})
+            light = self._light(context, expose, fit, measured, played, f"Equalizing (round {round_})")
+            for site in sites:
+                history[site].append((amplitudes[site], float(light[(results[site]["measured_peak_hz"], amplitudes[site])][site])))
+            lit = [site for site in sites if history[site][-1][1] > 0]
+            if not lit:
+                return ["Equalization: no site has measurable light at its setting"]
+            # The brightest at the test amplitude sets the level; it is measured once it plays at that amplitude.
+            brightest = max(lit, key=at_test)
+            target = at_test(brightest)
+            # A site still short at the card's limit is as even as it can be: it does not count.
+            gaps = [history[site][-1][1] / target - 1 for site in lit]
+            spread = max((abs(gap) for site, gap in zip(lit, gaps) if not (amplitudes[site] == AMPLITUDE_LIMIT and gap < 0)),
+                         default=0.)
+            if amplitudes[brightest] == test and spread <= tolerance:
+                return []
+            if round_ == EQUALIZE_ROUNDS:
+                break
+            moved = False
+            for site in lit:
+                amplitude, value = history[site][-1]
+                wanted = amplitude * (target / value) ** (1 / exponent(site))
+                new = int(min(AMPLITUDE_LIMIT, max(test, round(wanted))))
+                moved |= new != amplitude
+                amplitudes[site] = new
+            if not moved:
+                break
+        return [f"Equalization: the light at the sites' settings still differs by up to {100 * spread:.1f}% "
+                f"of the brightest's after {round_} rounds (allowed {settings.equalize_tolerance_percent:g}%)"]
+
+    def _crosstalk(self, context, expose, fit, results, measured, amplitudes):
+        """``matrix[i, j]``: waveguide j's light at site i's setting and amplitude over its light at its own.
+
+        Measured at the settings the run chose, every waveguide in each exposure, with the earlier stages'
+        exposures there reused; a site with no setting has an empty row and column."""
+        chosen = [None if result["measured_peak_hz"] is None else (result["measured_peak_hz"], amplitude)
+                  for result, amplitude in zip(results, amplitudes, strict=True)]
+        light = self._light(context, expose, fit, measured, sorted({key for key in chosen if key is not None}), "Cross-talk")
         matrix = np.full((len(chosen), len(chosen)), np.nan)
         for i, played in enumerate(chosen):
             for j, own in enumerate(chosen):
@@ -456,7 +557,7 @@ class WaveguideFrequencyCalibration:
                     matrix[i, j] = light[played][j] / light[own][j]
         return matrix
 
-    def _map_rows(self, fit, point, frequencies, coarse, results):
+    def _map_rows(self, fit, point, frequencies, coarse, results, amplitudes):
         rows = []
         oy, ox = point.roi_origin_yx
         by, bx = point.binning_yx
@@ -468,6 +569,11 @@ class WaveguideFrequencyCalibration:
             row["review"].extend(fit.site_review[i])
             row.update(site=i + 1, sensor_x_px=float(ox + bx * x), sensor_y_px=float(oy + by * y),
                        coarse_peak_hz=frequencies[seed])
+            if self.settings.equalize and result["measured_peak_hz"] is not None:
+                # The site's equalized amplitude, which the final configuration gives its tone.
+                row["amplitude"] = amplitudes[i]
+                if amplitudes[i] == AMPLITUDE_LIMIT:
+                    row["review"].append("Equalization: amplitude at the card's limit")
             rows.append(row)
         ordered = sorted((row for row in rows if row["measured_peak_hz"] is not None),
                          key=lambda row: row["measured_peak_hz"])

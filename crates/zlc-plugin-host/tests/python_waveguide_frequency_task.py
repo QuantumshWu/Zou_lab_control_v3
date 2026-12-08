@@ -34,6 +34,7 @@ SENSOR = (160, 160)
 class Card:
     def __init__(self):
         self.frequency = 99
+        self.amplitude = 240
         self.scan = None
         self.frequencies = []
         #: (monotonic time just after the change, frequency) of every change, the first being the idle one.
@@ -42,11 +43,14 @@ class Card:
     def begin_tone_scan(self, awg, tone, amplitude):
         assert (awg, tone, amplitude) == (1, 3, 240) and self.scan is None
         self.scan = "session"
+        self.amplitude = amplitude
         return self.scan
 
-    def set_scan_frequency(self, session, frequency):
+    def set_scan_frequency(self, session, frequency, amplitude=None):
         assert session == self.scan
         self.frequency = frequency
+        if amplitude is not None:
+            self.amplitude = amplitude
         self.history.append((time.monotonic(), frequency))
         self.frequencies.append(frequency)
 
@@ -91,7 +95,9 @@ class Facet:
         if not self.flat:
             for spot, ((cx, cy), centre, peak) in enumerate(zip(self.centres, self.resonances, self.peaks, strict=True)):
                 line = np.exp(-((frequency - centre) / self.width_hz)**2) + self.ripples.get(spot, 0.) * np.sin(1.7 * frequency)
-                image += peak * line * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
+                # The deflector's diffracted light grows as the square of the tone's amplitude, then saturates.
+                drive = np.sin(np.pi / 2 * min(1., self.card.amplitude / 960)) ** 2 / np.sin(np.pi / 8) ** 2
+                image += peak * drive * line * np.exp(-((yy - cy)**2 + (xx - cx)**2) / 4)
         if self.read_noise:
             image += self.rng.normal(0., self.read_noise, image.shape)
         image = np.rint(image).astype(np.int64)
@@ -256,6 +262,29 @@ class CalibrationTaskTest(Rested):
             true_loss = 100 * (1 - np.exp(-((row["measured_peak_hz"] - centre) / self.camera.facet.width_hz) ** 2))
             self.assertLessEqual(true_loss, row["loss_bound_percent"])
             self.assertLessEqual(row["loss_bound_percent"], 10.)
+
+    def test_equalization_raises_the_dimmer_waveguide_to_the_brighter_within_the_spread_and_the_file_holds_it(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
+        facet = self.camera.facet
+        facet.peaks = (400., 100.)  # the second waveguide couples a quarter of the light
+        self.task.settings = replace(self.task.settings, equalize=True, equalize_tolerance_percent=5.)
+        result = self.task.execute(self.context)
+        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
+        self.assertEqual(rows[0]["amplitude"], 240, "the brightest keeps the test amplitude")
+        self.assertGreater(rows[1]["amplitude"], 480, "on the deflector's saturating response, more than twice")
+
+        def light(row, peak, centre):
+            drive = np.sin(np.pi / 2 * min(1., row["amplitude"] / 960)) ** 2 / np.sin(np.pi / 8) ** 2
+            return peak * drive * np.exp(-((row["measured_peak_hz"] - centre) / facet.width_hz) ** 2)
+        first, second = (light(row, peak, centre) for row, peak, centre in zip(rows, facet.peaks, facet.resonances))
+        self.assertLessEqual(abs(second / first - 1), .05)
+        self.assertFalse(any(row["review"] for row in rows), rows)
+        tones = ConfigStore(result["artifact_path"]).load().awgs[1].tones
+        self.assertEqual([(tone.idle_mode, tone.idle_custom) for tone in tones],
+                         [("custom", row["amplitude"]) for row in rows])
+        # The fine stage already played the dimmer waveguide at about the brighter one's light.
+        fine = self.context.plots["site_2_fine"]["data"]["data"]["values"]
+        self.assertGreater(fine.max(), 2 * facet.peaks[1])
 
     def test_sites_are_numbered_by_frequency(self):
         self.camera.facet.resonances = (177, 133)  # the upper-left waveguide has the higher frequency

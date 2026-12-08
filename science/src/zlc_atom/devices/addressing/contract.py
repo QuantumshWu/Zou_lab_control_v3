@@ -9,8 +9,9 @@ class AddressingTone(Protocol):
         """Reserve one output and silence its other tones. Return the session handle."""
         ...
 
-    def set_scan_frequency(self, session: str, frequency_hz: int) -> None:
-        """Output the temporary tone at this frequency until the next step or cleanup."""
+    def set_scan_frequency(self, session: str, frequency_hz: int, amplitude: int | None = None) -> None:
+        """Output the temporary tone at this frequency until the next step or cleanup; at ``amplitude`` (card
+        code) from now on when one is given, else at the amplitude it had."""
         ...
 
     def end_tone_scan(self, session: str) -> None:

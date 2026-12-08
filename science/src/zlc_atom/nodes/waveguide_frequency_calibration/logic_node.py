@@ -46,7 +46,16 @@ SCHEMA = AuthoringSchema((
                    choices=tuple(AuthoringChoice(output["awg"], output["label"]) for output in AWGS)),
     AuthoringField("tone_index", "int", "Tone index", 0, minimum=0, maximum=CHANNELS - 1, group="Single test tone"),
     AuthoringField("amplitude", "int", "Test amplitude (card code)", None, required=True,
-                   minimum=1, maximum=AMPLITUDE_LIMIT, group="Single test tone"),
+                   minimum=1, maximum=AMPLITUDE_LIMIT, group="Single test tone",
+                   description="With equalization on, the brightest waveguide's amplitude and every other's least."),
+    AuthoringField("equalize", "bool", "Equalize waveguide intensities", False, group="Single test tone",
+                   description="On: each waveguide's amplitude is raised from the test amplitude until its light at its "
+                               "setting matches the brightest's (the deflection angle's and the coupling's unevenness), at "
+                               "most the card's limit. Refinement, cross-talk and the final configuration use these amplitudes."),
+    AuthoringField("equalize_tolerance_percent", "float", "Allowed intensity spread (%)", 5., minimum=0., maximum=100.,
+                   enabled_when=("equalize", (True,)), group="Single test tone",
+                   description="Equalization stops when every waveguide's light is within this percentage of the "
+                               "brightest's, or at the card's limit."),
     _frequency_field("start_hz", "Start frequency"),
     _frequency_field("stop_hz", "Stop frequency"),
     _frequency_field("minimum_gap_hz", "Minimum spacing between resonances",

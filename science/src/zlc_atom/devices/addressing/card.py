@@ -33,7 +33,7 @@ program's calls; the DLL description and manual where the program is silent
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import threading
 import time
@@ -336,14 +336,17 @@ class AddressingCard:
             self._told()
             return scan.handle
 
-    def set_scan_frequency(self, session: str, frequency_hz: int) -> None:
+    def set_scan_frequency(self, session: str, frequency_hz: int, amplitude: int | None = None) -> None:
         frequency = integer(frequency_hz, "scan frequency")
         if not 0 <= frequency <= INT32_MAX:
             raise ValueError(f"scan frequency must be 0..{INT32_MAX} Hz")
+        level = None if amplitude is None else amplitude_code(amplitude, "scan amplitude")
         with self._lock:
             scan = self._scan
             if scan is None or scan.handle != session:
                 raise RuntimeError("this tone scan has ended or was stopped")
+            if level is not None:
+                self._scan = scan = replace(scan, amplitude=level)
             self._call("ssb_param_set", scan.awg, scan.tone, frequency, scan.amplitude, 0)
             self._call("ssb_param_init", scan.awg)
             self._call("ssb_run", scan.awg)
