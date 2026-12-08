@@ -22,7 +22,7 @@ pub use complex::C64;
 pub use dense::{larger, smaller, Herm, Lu, Mat, Mat3, RMat, Singular, Vec3};
 pub use eig::{eig, eig_blocks, eig_blocks_in, eig_blocks_no_kappa, eig_in, eig_no_kappa, eigh, kappa2_up, Eig, EigBlocks, EigError, EigOptions, EigScratch, Eigh};
 pub use expm::{expm_eig, expmv};
-pub use gmres::{gmres, Gmres};
+pub use gmres::{gmres, Gmres, Stop, Vector};
 pub use quad::{gamma_lower, gamma_upper, gauss_legendre, ln_gamma, Chebyshev, Rule, GAUSS_LEGENDRE_NEWTON};
 pub use random::{Purpose, Stream};
 pub use work::{Work, COMPLEX, DIVISION, ELEMENTARY, MOVED};

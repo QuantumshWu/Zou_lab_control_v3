@@ -37,7 +37,8 @@ import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection
 import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
-import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
+import {solveRefusal} from './tweezer.js';
+import {MOTION_AXES,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
 import {PHOTON_AVERAGE,TEMPERATURE_WINDOW,lengthText,occupationWords} from './motion-text.js';
 import {distributionData,distributionSignal,distributions,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
 import {Plots,type PlotPanel} from './plot-panels.js';
@@ -275,8 +276,8 @@ function note(text:string,word:StatusWord='task'):void{notice={text,word,until:p
  * accuracy mark's, not this line's. Computing is automatic; 停止 ends a running solve. */
 function solverStatus():[string,StatusWord,string?]{
   const record=currentRecord(),result=record?.result,error=currentSolverError();
-  // Motion without a tweezer to hold the atom is not solved.
-  const refusal=moving()?motionRefusal(scene):'';if(refusal)return [refusal,'error'];
+  // A scene without a tweezer to hold the atom is not solved.
+  const refusal=solveRefusal(scene);if(refusal)return [refusal,'error'];
   if(error)return [`计算失败：${labelStateIds(solverText(error))}`,'error'];
   // While a solve runs nothing new is drawn; the line says how far its checkpoints have come and the time its latest
   // estimate leaves, counted down. A motion solve's error is on its course, after the line (solve-progress.ts).
@@ -997,8 +998,8 @@ function cachedMean():SolvedRecord|undefined{return means.get(meanKey(),dynamics
 function shownTrajectory():SolvedRecord|undefined{return trajectories.get(trajectoryKey(),'trajectory');}
 /** The request the page needs now: none when its trajectory and its mean at T are here. */
 function neededSolve():SolveKind|undefined{
-  // A motion without a tweezer to hold the atom is not asked for (motion.ts motionRefusal).
-  if(moving()&&motionRefusal(scene))return undefined;
+  // A scene without a tweezer to hold the atom is not asked for (tweezer.ts solveRefusal).
+  if(solveRefusal(scene))return undefined;
   return plannedSolve(showsTrajectory(),{trajectory:!!shownTrajectory(),mean:!!cachedMean()},motionOn());
 }
 /** A request's identity: what it computes, for which inputs. */
@@ -1059,9 +1060,9 @@ function refreshPopulationOnly():void{
  * for the trajectory alone. Nothing is solved twice, or after 停止 for those inputs. */
 function requestSolve():void{
   const kind=neededSolve(),key=requestKey(kind);
-  // A refused motion asks for nothing and its inputs' result is gone: once the refusal is lifted, the inputs of the last
+  // A refused scene asks for nothing and its inputs' result is gone: once the refusal is lifted, the inputs of the last
   // request are asked for again.
-  if(!kind&&!running&&moving()&&motionRefusal(scene)){requestedKey='';requestedKind=undefined;}
+  if(!kind&&!running&&solveRefusal(scene)){requestedKey='';requestedKind=undefined;}
   if(!kind||key===stoppedKey||key===requestedKey)return;
   // A running request that brings what is missing goes on: another view or another T must not
   // cancel or repeat it (a mean run returns every T).
@@ -1402,9 +1403,9 @@ function renderDynamics(a:Analysis):void{
   // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
-  // A scan, once one was started, is a view of its own beside the single solve's; with motion: its refusal, or the plots its view asks for.
+  // A scan, once one was started, is a view of its own beside the single solve's; else the scene's refusal, or the plots the view asks for.
   const scan=scanSection.state;if(motionView==='scan'&&!scan)motionView='populations';
-  const shown=motionView==='scan'?'scan':motionOn()?motionView:'populations',refusal=motionOn()?motionRefusal(scene):'',evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
+  const shown=motionView==='scan'?'scan':motionOn()?motionView:'populations',refusal=solveRefusal(scene),evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
   const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':'计算中…'}</div>`;
   motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[]),...(scan?[['scan','扫描']] as const:[])]);
   motionViewControl.root.hidden=!motionOn()&&!scan;motionViewControl.setCurrent(shown);

@@ -1,4 +1,4 @@
-// True single EXE: native static solver/BLAS plus in-memory UI assets.
+// True single EXE: native static solver plus in-memory UI assets.
 // No application resource is expanded to disk by the resulting executable.
 import {readFile,writeFile,readdir,mkdir,stat,rename} from 'node:fs/promises';
 import {resolve,join,dirname,basename} from 'node:path';
@@ -8,7 +8,6 @@ import {deflateRawSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {verifyUiSourceManifest} from './ui-source.mjs';
 import {DESKTOP_SOLVER_DEFAULTS} from './desktop-solver-settings.mjs';
-import {prepareNativeDependencies} from './prepare-native-deps.mjs';
 import {isGeneratedAtomExe} from './memory-exe-format.mjs';
 import {verifyNumericSourceManifest} from './numeric-source-manifest.mjs';
 const app=resolve(dirname(fileURLToPath(import.meta.url)),'..'),arg=name=>{const i=process.argv.indexOf(name);return i<0?undefined:process.argv[i+1];};
@@ -16,13 +15,11 @@ if(!arg('--out'))throw Error('Use --out <new standalone EXE>.');
 const output=resolve(arg('--out')),dist=resolve(arg('--dist')??join(app,'dist'));
 const launcher=resolve(arg('--launcher')??join(process.env.ATOM_NATIVE_TARGET_DIR??join(app,'desktop-native/target'),'x86_64-pc-windows-msvc/release/atom-workbench-native.exe'));
 verifyUiSourceManifest(dist);
-const native=await prepareNativeDependencies();
 const source=JSON.parse(await readFile(join(dist,'ui-source-manifest.json'),'utf8'));
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
-const backend=JSON.parse(execFileSync(launcher,['--backend-info'],{encoding:'utf8',windowsHide:true,env:{...process.env,OPENBLAS_NUM_THREADS:'1'}}));
+const backend=JSON.parse(execFileSync(launcher,['--backend-info'],{encoding:'utf8',windowsHide:true}));
 if(!backend.staticSolver)throw Error('The launcher does not contain the statically linked solver.');
 verifyNumericSourceManifest(app,backend.numericSource);
-for(const file of backend.numericSource.libraries)if(sha(await readFile(join(native.libDir,file.file)))!==file.sha256)throw Error('Compiled static library is stale: '+file.file);
 const files=new Map();
 for(const file of source.outputs)files.set('app/dist/'+file.path,await readFile(join(dist,file.path)));
 for(const name of ['desktop-bridge.js','desktop-model-worker.js','zlc.ico'])if(!files.has('app/dist/'+name))throw Error('Fresh UI build omitted '+name);
@@ -39,10 +36,8 @@ async function addTree(name,path){for(const file of await readdir(path,{withFile
 // The plot engine's fonts (crates/zlc-plot/fonts, their licences among them): provided from memory
 // to the engine where it looks for its shipped fonts (desktop-native/src/plots.rs).
 await addTree('fonts',join(source.source.repositoryRoot,'crates/zlc-plot/fonts'));
-await add('licenses/OpenBLAS.txt',native.licenses.openblas);
-await add('licenses/LAPACK.txt',native.licenses.lapack);
 await add('licenses/KaTeX.txt',join(app,'node_modules/katex/LICENSE'));
-await add('licenses/Microsoft-WebView2.html',native.licenses.webview2);
+await add('licenses/Microsoft-WebView2.html',join(app,'native/licenses/Microsoft-WebView2.html'));
 const common=execFileSync('git',['rev-parse','--path-format=absolute','--git-common-dir'],{cwd:app,encoding:'utf8'}).trim(),tools=process.env.ZLC_V3_TOOLS??join(dirname(common),'.tools'),rust=join(tools,'rust-1.99.1-x86_64-pc-windows-gnu/bin');
 const metadata=JSON.parse(execFileSync(join(rust,'cargo.exe'),['metadata','--manifest-path',join(app,'desktop-native/Cargo.toml'),'--features','embedded-solver','--format-version','1','--filter-platform','x86_64-pc-windows-msvc','--locked','--offline'],{env:{...process.env,CARGO_HOME:join(tools,'cargo-home'),RUSTC:join(rust,'rustc.exe')},encoding:'utf8',maxBuffer:16*1024*1024}));
 const used=new Set(metadata.resolve.nodes.map(node=>node.id)),notices=[];

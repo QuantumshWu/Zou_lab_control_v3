@@ -26,6 +26,8 @@ fn solution(trajectories: u64) -> Solution {
         totals: Totals { population: Some(t), temperature: Some(t) },
         notes: vec![],
         record: Assembly::default().record,
+        means: vec![],
+        slowest_relaxation_us: None,
     }
 }
 

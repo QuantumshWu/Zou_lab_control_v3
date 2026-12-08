@@ -9,7 +9,6 @@ import {spawn} from 'node:child_process';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {isStage,nativeCapabilities,prepareNativeSolve,validateAtomicResult} from './native-protocol.mjs';
-import {nativeChildEnvironment} from './native-child-env.mjs';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 
 const app=resolve(dirname(fileURLToPath(import.meta.url)),'..'),root=resolve(app,'dist');
@@ -27,7 +26,6 @@ async function buildIdentity(){
   entries.push({name:'scripts/solver-failure-log.mjs',sha256:hash(await readFile(resolve(app,'scripts/solver-failure-log.mjs')))});
   entries.push({name:'scripts/native-protocol.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-protocol.mjs')))});
   entries.push({name:'scripts/native-service-core.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-service-core.mjs')))});
-  entries.push({name:'scripts/native-child-env.mjs',sha256:hash(await readFile(resolve(app,'scripts/native-child-env.mjs')))});
   return {sha256:hash(JSON.stringify(entries)),files:entries,node:process.version};
 }
 
@@ -52,7 +50,7 @@ class NativeLane {
     try{
       w.identity=await fileIdentity(this.owner.executable);
       if(this.closed||w.retiring||this.worker!==w){this.worker=null;return;}
-      const child=spawn(this.owner.executable,[],{cwd:app,windowsHide:true,stdio:['pipe','pipe','pipe'],env:nativeChildEnvironment(process.env)});
+      const child=spawn(this.owner.executable,[],{cwd:app,windowsHide:true,stdio:['pipe','pipe','pipe']});
       w.child=child;w.exit=new Promise(accept=>child.once('close',accept));
       child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
       child.stdout.on('data',data=>this.receive(w,data));
@@ -80,7 +78,7 @@ class NativeLane {
         if(!w.capabilities){
           try{w.capabilities=nativeCapabilities(message);}catch(error){this.failWorker(w,failure(error.message,503,'incompatible-native-protocol'));return;}
           // Capability negotiation comes first. The warmup operation then
-          // checks the numerical runtime (a LAPACK self-check).
+          // checks the numerical runtime.
           w.child.stdin.write(JSON.stringify({id:-1,op:'warmup'})+'\n');
           continue;
         }
@@ -99,7 +97,7 @@ class NativeLane {
       if(!job||message.id!==job.nativeId){this.failWorker(w,failure('Native response identity mismatch.',502,'invalid-native-response'));return;}
       if(message.progress!==undefined){
         try{
-          // A motion solve's stage (motion_adapter.rs `stage`): passed on as it came, read by the client.
+          // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
           if(message.progress==='stage'&&job.onStage){if(!isStage(message.stage))throw Error('Invalid native stage message.');job.onStage(message.stage);continue;}
           if(message.progress!=='checkpoint'||!job.onProgress)throw Error('Unexpected native progress message.');
           const result=message.result;validateAtomicResult(result,job.payload);

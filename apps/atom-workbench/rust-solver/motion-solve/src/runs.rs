@@ -46,7 +46,7 @@ impl<'a> Runner<'a> {
         let drawn: Vec<(u64, Vec<Start>, Work)> = missing
             .par_iter()
             .map(|&g| {
-                let (starts, w) = draw_group(self.seed, g, &components, self.setup.request.temperature_uk, self.setup.hbar_over_mass);
+                let (starts, w) = draw_group(self.seed, g, &components, self.setup.temperature_uk, self.setup.hbar_over_mass);
                 (g, starts, w)
             })
             .collect();

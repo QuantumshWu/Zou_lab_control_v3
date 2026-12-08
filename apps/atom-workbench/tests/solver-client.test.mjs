@@ -87,7 +87,7 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stages'});t.after(()=>client.dispose());
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
- // The 8-state engine's product sends its step alone (motion_adapter.rs `stage`); a batch, where sent, is read whole.
+ // The 8-state engine's product sends its step alone (adapter.rs `stage`); a batch, where sent, is read whole.
  const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
  for(const stage of sent)stream.send({type:'stage',data:{request,stage}});
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});

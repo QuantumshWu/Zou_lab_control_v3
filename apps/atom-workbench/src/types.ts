@@ -225,9 +225,9 @@ export type LightScene=Pick<Scene,'lasers'>&Partial<Pick<Scene,'tweezer'>>;
 export function lights(scene:LightScene):Laser[]{
   const t=scene.tweezer;return t?[t.beam,...scene.lasers]:scene.lasers;
 }
-/** The population accuracy of every solve: an absolute error of 0.01 in probability
- * units (1%), sent with each request. */
-export const POPULATION_TOLERANCE=.01;
+/** The population accuracy of every solve: an absolute error of 0.05 in probability
+ * units (5%), sent with each request. */
+export const POPULATION_TOLERANCE=.05;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;

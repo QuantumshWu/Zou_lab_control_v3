@@ -3,7 +3,6 @@
 // temperature as the operator writes it (§0.4).
 import type {DynamicsSettings,MotionAxis,MotionSettings,Scene,TemperatureUnit,Vec3} from './types.js';
 import {TEMPERATURE_UK,TEMPERATURE_UNITS} from './temperature.js';
-import {tweezerRefusal} from './tweezer.js';
 import type {Reading} from './unit-input.js';
 
 /** The lab axes a motion result's per-axis series run along, in order. */
@@ -11,13 +10,6 @@ export const MOTION_AXES:readonly MotionAxis[]=['x','y','z'];
 /** The frame of the motion block's beam directions and Cartesian emission operators
  * (full-master-model.ts): the lab axes x, y, z. */
 export const MOTION_FRAME:readonly [Vec3,Vec3,Vec3]=[[1,0,0],[0,1,0],[0,0,1]];
-
-/** Why the scene's motion cannot be solved, or empty: nothing to refuse while 运动 is off. Motion
- * needs the tweezer, on and bright (tweezer.ts tweezerRefusal). */
-export function motionRefusal(scene:Scene):string{
-  if(!scene.dynamics.motion.enabled)return '';
-  try{return tweezerRefusal(scene);}catch(error){return error instanceof Error?error.message:String(error);}
-}
 
 /** What a motion solve asks for (the request options' `motion`): 3D, and the initial temperature (μK). */
 export interface MotionRequest {axis:'3d';temperatureUK:number}

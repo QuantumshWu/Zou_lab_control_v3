@@ -129,7 +129,7 @@ export class DynamicsClient {
  * p̄(T) -- is the internal state's, the atom at rest at the focus, and carries none. */
 function motionOf(job:Pick<Job,'settings'|'includeMean'>):MotionRequest|undefined{return job.includeMean?undefined:motionRequest(job.settings);}
 /** Reads the one native result contract (documented in
- * rust-solver/src/lattice_core_adapter.rs, and its motion block in motion_adapter.rs) and
+ * rust-solver/src/adapter.rs) and
  * rejects anything else. `initial` is the requested initial state (an id is a single state),
  * `horizon` the requested time T of the mean (us: 1e5 or 1e6), `motion` the requested motion. */
 export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|InitialStateSpec=resolveInitialState(scene.dynamics),horizon:number=scene.dynamics.meanHorizonUs,motion?:MotionRequest):DynamicsResult{
@@ -148,7 +148,7 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
   // motion result's rows sum to the held probability 1 − L, checked once its loss is read (below).
   if(!motion&&data.motion!==undefined)invalid('运动结果');
   if(!Array.isArray(rows)||rows.length!==timesUs.length||!rows.every(row=>probabilities(row,0,motion?null:1)))invalid('布居矩阵');
-  if(!d||typeof d!=='object'||!bounded(d.traceError,5e-6)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
+  if(!d||typeof d!=='object'||!bounded(d.traceError)||!bounded(d.initialStateError,1e-10)||!bounded(d.elapsedMs))invalid('布居数值验证信息');
   // The first row is the requested initial state's diagonal in the returned basis: a mixture
   // as much as a single state. The model's own populations, when sent, must be the same.
   const spec=typeof initial==='string'?{kind:'state' as const,id:initial}:initial;

@@ -1,6 +1,7 @@
 //! Tick typography for standalone surfaces (`_sync_axes_chrome` and
 //! `_fit_tick_label_text`): every drawn axis runs its locator afresh when the
-//! chrome's inputs changed, and colliding labels are resolved by a sparser
+//! chrome's inputs changed, and an axis's labels that collide with each other,
+//! with an axes box or a title, or leave the figure are resolved by a sparser
 //! lattice first, the compact size second -- with the label boxes measured
 //! by the same text layout the draw uses (zlc-figure's geometry queries).
 use zlc_figure::axis::{tick_artists, DrawnTick};
@@ -18,6 +19,8 @@ use crate::ticks::{MemoKey, Placement, MIN_TICK_LABEL_PT};
 #[derive(Clone, Debug)]
 struct Label { axes: usize, x: bool, tick: usize, loc: f64, text: String, side: u8, size: f64 }
 
+/// Whether two labels are of one axis (either side of it).
+fn same_axis(a: &Label, b: &Label) -> bool { a.axes == b.axes && a.x == b.x }
 fn boxes_meet_inclusive(a: &Points, b: &Points) -> bool { a[2] >= b[0] && a[3] >= b[1] && a[0] <= b[2] && a[1] <= b[3] }
 
 fn outside(b: &Points, figure: &Points) -> bool { b[0] < figure[0] || b[1] < figure[1] || b[2] > figure[2] || b[3] > figure[3] }
@@ -132,6 +135,8 @@ impl Renderer {
     /// `_fit_tick_label_text(axes, direction_labels, title_artists)`; `grid`:
     /// a grid's overview, whose equivalent axes keep one lattice and whose
     /// titles are the chrome's.
+    /// Unlike v2's, labels of different axes meeting each other change nothing (the user, 2026-12-08):
+    /// an axis is fitted on its own labels, the axes boxes, the titles and the figure's edge.
     pub(crate) fn fit_tick_label_text(&mut self, axes: &[usize], grid: bool) -> bool {
         // Fixed coordinate names restore their authored tier first.
         for &index in axes {
@@ -199,7 +204,9 @@ impl Renderer {
             let n = boxes.len();
             let mut touching = vec![vec![false; n + obstacles.len()]; n];
             for i in 0..n {
-                for j in 0..n { touching[i][j] = i != j && boxes_meet_inclusive(&boxes[i], &boxes[j]); }
+                // A label is crowded by its own axis's labels only: another axis's label meeting it (the first
+                // labels of x and y at a corner) asks nothing of either axis.
+                for j in 0..n { touching[i][j] = i != j && same_axis(&labels[i], &labels[j]) && boxes_meet_inclusive(&boxes[i], &boxes[j]); }
                 for (k, o) in obstacles.iter().enumerate() { touching[i][n + k] = boxes_meet_inclusive(&boxes[i], o); }
             }
             let collisions: Vec<bool> = (0..n).map(|i| touching[i].iter().any(|t| *t) || outside(&boxes[i], &figure_box)).collect();
@@ -251,8 +258,6 @@ impl Renderer {
                         }
                         continue;
                     }
-                    let blockers: Vec<Points> = (0..n).filter(|i| !indices.contains(i)).map(|i| boxes[i])
-                        .chain(obstacles.iter().copied()).collect();
                     let mut prototypes: Vec<Label> = Vec::new();
                     for &(member, mx) in &members {
                         for side in [1u8, 2u8] {
@@ -281,8 +286,8 @@ impl Renderer {
                         let trial = label_boxes(&mut fonts, &ir_figure, &requests);
                         let mut score = 0usize;
                         for (i, t) in trial.iter().enumerate() {
-                            score += blockers.iter().filter(|b| boxes_meet_inclusive(t, b)).count();
-                            score += trial.iter().enumerate().filter(|(j, u)| *j != i && boxes_meet_inclusive(t, u)).count();
+                            score += obstacles.iter().filter(|b| boxes_meet_inclusive(t, b)).count();
+                            score += trial.iter().enumerate().filter(|(j, u)| *j != i && same_axis(requests[i].0, requests[*j].0) && boxes_meet_inclusive(t, u)).count();
                             score += usize::from(outside(t, &figure_box));
                         }
                         if score < best_score {

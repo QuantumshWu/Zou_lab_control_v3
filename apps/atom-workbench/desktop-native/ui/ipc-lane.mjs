@@ -55,7 +55,7 @@ export class IpcNativeLane {
     if(message.progress!==undefined){
       try{
         if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
-        // A motion solve's stage (motion_adapter.rs `stage`): passed on as it came, read by the client.
+        // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
         else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage);
         else throw Error('Unexpected native progress message.');
       }catch(error){this.failWorker(w,failure(error.message,502,'invalid-native-response'));}return;

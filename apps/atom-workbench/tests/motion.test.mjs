@@ -327,7 +327,7 @@ test('a motion result is read strictly: v4\'s own output -- the 3D block with it
 });
 
 test('a motion trajectory is tested against its own target, 5 %: above it marked, unread said so, both from the structured fields alone',()=>{
-  // A result's sample errors with the lists the adapter writes for them (motion_adapter.rs `result`): `beyond` every one
+  // A result's sample errors with the lists the adapter writes for them (adapter.rs `result`): `beyond` every one
   // above 5 %, `unread` every one null, the state partial exactly where either has any.
   const errors=values=>d=>{const a=d.populationAccuracy,beyond=values.flatMap((e,i)=>e!==null&&e>.05?[i]:[]),unread=values.flatMap((e,i)=>e===null?[i]:[]),partial=beyond.length+unread.length>0;
     Object.assign(a,{sampleErrors:values,estimatedMaximumError:Math.max(0,...values.filter(e=>e!==null)),status:partial?'estimated-partial':'estimated-converged'});
@@ -561,7 +561,7 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
       open.push(hit);
     }
   }
-  const files=['src/motion_adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs'&&path!=='motion-core/src/parts.rs')];
+  const files=['src/adapter.rs',...reached.filter(path=>path!=='motion-atom/src/request.rs'&&path!=='motion-core/src/parts.rs')];
   assert.ok(!files.some(path=>/\/tests(\.rs|\/)|measure\.rs$/.test(path)),`a test module shipped: ${files}`);
   assert.ok(files.length>20&&files.includes('motion-model/src/fold/point.rs')&&files.includes('motion-solve/src/product.rs'),`${files.length} files`);
   let sentences=0;
@@ -573,7 +573,7 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
   assert.ok(sentences>60,`${sentences} sentences`);
   // The request (motion-atom/src/request.rs). What a scene or a setting can meet is shown: motion along an axis or in a
   // plane, a tweezer that is a plane wave and an initial state on an excited state in Chinese; the mean, the duration
-  // and the samples in the words the population core's adapter refuses them with, translated. Its other refusals are of
+  // and the samples translated. Its other refusals are of
   // requests off the contract, which the app's own model (full-master-model.ts) does not send: in English, as written.
   const request=source('motion-atom/src/request.rs'),constant=name=>new RegExp(`const ${name}: &str = "([^"]+)";`).exec(request)?.[1]??'';
   for(const name of ['ONLY_3D','NO_WAIST','ON_GROUND'])assert.ok(chinese(constant(name)),name);
@@ -583,6 +583,4 @@ test('the motion engine\'s sentences are shown in Chinese',()=>{
     // The same two refusals on the output times themselves (`Request::check_times`).
     'A trajectory has 2 to {MOST_SAMPLES} samples (requested {})','The trajectory duration is limited to {} s (requested {} s)']);
   assert.equal(solverText(constant('TRAJECTORY_ALONE')),'运动只算时间演化，不算长期布居。');
-  // The rows' check the adapter shares with the population core's.
-  assert.ok(shown(/fn row_errors[^]*?Err\("([^"]+)"/.exec(source('src/lattice_core_adapter.rs'))?.[1]??''));
 });

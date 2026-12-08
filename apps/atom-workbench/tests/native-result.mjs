@@ -1,5 +1,4 @@
-// One contract-valid native result (rust-solver/src/lattice_core_adapter.rs, and with motion
-// motion_adapter.rs) for the transport and reader tests: populations stay in the initial state.
+// One contract-valid native result (rust-solver/src/adapter.rs) for the transport and reader tests: populations stay in the initial state.
 import {readFileSync} from 'node:fs';
 import {POPULATION_GROUPS} from '../dist/js/atom-workbench/src/population-selection.js';
 import {FULL_MODEL_SCHEMA,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
@@ -56,7 +55,7 @@ export function v4Result(name,states){
   return {...result,states,assumptions:['test assumption']};
 }
 /** A motion result over timesUs: the held atom in its initial state -- the rows P (held and in each state) 1 − L
- * there, as the engine gives them (motion_adapter.rs) --, at the method's own target. */
+ * there, as the engine gives them (adapter.rs) --, at the method's own target. */
 export function motionResult({states,initialIndex,timesUs,block=motionBlock(timesUs.length),diagnostics=MOTION_DIAGNOSTICS}){
   const data=nativeResult({states,initialIndex,timesUs,mean:false,tolerance:SEMICLASSICAL_POPULATION_TARGET});
   const populations=data.populations.map((row,k)=>row.map(p=>p*(1-block.lossProbability[k])));

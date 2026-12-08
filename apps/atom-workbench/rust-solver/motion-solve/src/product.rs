@@ -210,7 +210,7 @@ fn step_of(settled: Option<&Settled>, k: usize, q: Quantity) -> f64 {
 }
 
 /// The hint of an interim checkpoint before the pilot has settled: the step error not yet read.
-pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）：此时各量的误差读不出";
+pub(crate) const STEP_UNREAD: &str = "步长误差尚未读出（先导进行中）";
 
 /// One look of a ledger before its model error (`ledger`): its output, time and quantity, its estimate and target,
 /// its strict bound and its parts, its step error.
@@ -437,7 +437,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     if !unmeasured.is_empty() {
         // The populations whose model error is not measured: their looks unread (above), said here why (`18_solve.md`
         // §7; the old engine's # The model).
-        flag(format!("{UNMEASURED}：{}（这些读数的误差读不出，不当作零）", unmeasured.join("、")));
+        flag(format!("{UNMEASURED}：{}", unmeasured.join("、")));
     }
     // What the model error's reading said besides its numbers (`ModelAccount::flags`).
     for words in accounting.errors.map_or(&[][..], |e| &e.flags[..]) {
@@ -448,17 +448,17 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     // 8-state model does not hold here -- the result is delivered all the same, flagged.
     let unresolved = runs.iter().filter(|(_, o)| matches!(o.fate, motion_step::Fate::Unresolved { .. })).count();
     if unresolved == runs.len() && unresolved > 0 {
-        flag(format!("{MODEL_INVALID}：全部 {unresolved} 条轨迹被判未分辨（8 态算出的散射率超过物理上限），之后的输出没有计数的原子"));
+        flag(format!("{MODEL_INVALID}：全部 {unresolved} 条轨迹的散射率超过物理上限"));
     } else if unresolved > 0 {
-        flag(format!("{unresolved} 条轨迹（{:.1} %）被判未分辨（8 态算出的散射率超过物理上限）：此后不计数，其份额按未计数记进严格界", 100.0 * unresolved as f64 / runs.len() as f64));
+        flag(format!("{unresolved} 条轨迹（{:.1} %）的散射率超过物理上限，此后不计数", 100.0 * unresolved as f64 / runs.len() as f64));
     }
     if let Some(s) = accounting.settled.filter(|s| s.short) {
-        flag(format!("{STEP_SHORT}：先导到步长梯底或条数上限仍读不出在目标内的步长误差，取了步长误差最小的一级（τ = {} µs）", s.tau));
+        flag(format!("{STEP_SHORT}：取误差最小的一级（τ = {} µs）", s.tau));
     }
     // Every atom lost from some output on: said once, from the first such output. The rows (the held share times a row) are 0 there,
     // a number; the held atoms' quantities have no estimate (their looks unread, `Ledger::flag`).
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
-        flag(format!("t = {} µs 起已无原子留在光阱中（丢失概率 1）：此后各态布居为 0；温度与分布没有原子可读", o.t));
+        flag(format!("t = {} µs 起原子全部丢失", o.t));
     }
     (ledger, needs, stop, tight, booked)
 }
@@ -473,9 +473,9 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     // no number, and the app refused the whole result).
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     vec![
-        Item { label: "模型误差（布居实测，含严格界）".into(), estimate: most(&|a| a.model), action: "布居：沿轨迹读 8 态对多一阶的差，与严格界相加记账；温度、丢失：只记严格界".into() },
-        Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "先导以 τ 与 2τ 成对运行，两级差分读出，取远端".into() },
-        Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "删一组刀切，加轨迹直到每个量的总误差（模型、步长、统计合在一起）在目标内或到上限".into() },
+        Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "布居实测加严格界；温度、丢失只记严格界".into() },
+        Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "τ 与 2τ 之差".into() },
+        Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "分组刀切".into() },
     ]
 }
 

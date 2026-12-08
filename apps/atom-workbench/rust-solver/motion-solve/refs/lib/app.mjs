@@ -67,8 +67,8 @@ export async function motionRequest(id,scene,{device='gpu'}={}){
   const {payload}=protocol.prepareNativeSolve({scene,options:{...scene.dynamics,includeMean:false,meanOnly:false,motion:asked,device}});
   return {id,...payload};
 }
-/** The same scene's static request (no motion block): the population core's trajectory of the atom at rest at the focus
- * (contract §1.2: the app's request with motion off). */
+/** The same scene's request with motion off: the trajectory of the atom held at the focus (the motion block without axis
+ * and temperature), as the app sends it. */
 export async function staticRequest(id,scene){
   const {protocol}=await app();
   const {motion,...dynamics}=scene.dynamics;

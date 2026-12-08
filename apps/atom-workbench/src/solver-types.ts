@@ -32,7 +32,7 @@ export interface PopulationAccuracy {
  * target the solve was run to: POPULATION_TOLERANCE, or the semiclassical 3D motion's own
  * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample.
  * `ledgerSays`: a motion result whose ledger flags or hints something -- the only way it may be
- * partial with no population sample beyond or unread (motion_adapter.rs `motion_short`). */
+ * partial with no population sample beyond or unread (adapter.rs `motion_short`). */
 export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE,ledgerSays=false):PopulationAccuracy {
   const invalid=():never=>{throw new Error('Invalid complete populationAccuracy contract');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
@@ -47,7 +47,7 @@ export function readPopulationAccuracy(value:unknown,samples:number,tolerance=PO
   if(!Array.isArray(errors)||errors.length!==samples||!errors.every(e=>e===null||finite(e))||Math.max(0,...errors.filter(finite))!==error)invalid();
   // `beyond` lists exactly the samples whose number is above the tolerance and `unread` exactly those without one, each
   // increasing and absent when empty; partial wherever either has any, and else only where a motion result's ledger
-  // says what is beyond or unread (motion_adapter.rs `result`).
+  // says what is beyond or unread (adapter.rs `result`).
   const listed=(key:'beyond'|'unread',where:(e:number|null)=>boolean):number[]=>{
     const want=(errors as (number|null)[]).flatMap((e,k)=>where(e)?[k]:[]),got=a[key];
     if(want.length?!Array.isArray(got)||JSON.stringify(got)!==JSON.stringify(want):got!==undefined)invalid();return want;};
@@ -91,7 +91,7 @@ export interface Distributions {grid:number[];samples:number[];probabilities:num
 /** A target's a-priori total in a motion solve's ledger, at the output where it takes most of the target, and the target
  * there; null where no output of its kind has a number (none looked at, or no estimate anywhere: never a stand-in). */
 export interface LedgerTotal {error:number;target:number}
-/** A motion solve's approximation ledger (`diagnostics.approximations`, motion_adapter.rs `approximations`): the
+/** A motion solve's approximation ledger (`diagnostics.approximations`, adapter.rs `approximations`): the
  * totals of the populations, of T, of the mean velocity and of the push, and each part of the account in the engine's
  * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs)
  * and what the engine did about it; `flagged`, when present, says where an output's total error is above a target;
@@ -126,14 +126,14 @@ export interface MotionResult {
   approximations:ApproximationLedger;
 }
 /** The motion block of a result on the grid `timesUs` and the motion entries of its diagnostics,
- * read strictly (rust-solver/src/motion_adapter.rs). */
+ * read strictly (rust-solver/src/adapter.rs). */
 export function readMotionResult(value:unknown,diagnostics:Record<string,unknown>,timesUs:readonly number[]):MotionResult {
   const invalid=():never=>{throw new Error('Invalid motion result');};
   const samples=timesUs.length;
   const object=(v:unknown,keys:readonly string[],optional:readonly string[]=[]):Record<string,unknown>=>{
     if(!v||typeof v!=='object'||Array.isArray(v)||!keys.every(key=>Object.hasOwn(v,key))||!Object.keys(v).every(key=>keys.includes(key)||optional.includes(key)))invalid();return v as Record<string,unknown>;};
   const series=(v:unknown,length:number,admits:(x:number)=>boolean):number[]=>{if(!Array.isArray(v)||v.length!==length||!v.every(x=>typeof x==='number'&&Number.isFinite(x)&&admits(x)))invalid();return [...(v as number[])];};
-  // An error bar: null where the engine has none (t = 0, too few atoms held, or unread: motion_adapter.rs).
+  // An error bar: null where the engine has none (t = 0, too few atoms held, or unread: adapter.rs).
   const errors=(v:unknown):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&x>=0)))invalid();return [...(v as (number|null)[])];};
   // A reading the engine may not have (null): a held atoms' value where too few atoms are held.
   const readings=(v:unknown,admits:(x:number)=>boolean):(number|null)[]=>{if(!Array.isArray(v)||v.length!==samples||!v.every(x=>x===null||(typeof x==='number'&&Number.isFinite(x)&&admits(x))))invalid();return [...(v as (number|null)[])];};
@@ -180,7 +180,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
  * order. */
 export const SOLVE_STEPS=['model','scout','pilot','product'] as const;
 export type SolveStep=typeof SOLVE_STEPS[number];
-/** Where a running motion solve's pipeline stands (rust-solver/src/motion_adapter.rs `stage`), sent as a step begins
+/** Where a running motion solve's pipeline stands (rust-solver/src/adapter.rs `stage`), sent as a step begins
  * and as its numbers change: its step; the rung τ (μs) the scout, the pilot or the product runs at (`stepUs`); and,
  * where the engine sends one, a product batch's number from 1, the trajectories in hand, the number it brings the run
  * to and its looks' largest total over its target (`worst`: 1 or below at every look stops the run; absent where it is

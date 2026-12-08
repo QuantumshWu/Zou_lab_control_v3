@@ -8,7 +8,7 @@ import type {DynamicsSettings,ScanAxisDocument,ScanDocument,Scene} from './types
 import type {DynamicsResult} from './solver-types.js';
 import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
-import {tweezerRefusal} from './tweezer.js';
+import {solveRefusal} from './tweezer.js';
 import {resolveSceneFrequencies} from './physics.js';
 import {normalizeLaserIntensity} from './laser-intensity.js';
 import {lights} from './types.js';
@@ -82,7 +82,7 @@ export function sceneAtPoint(scene:Scene,axes:readonly {port:string;unit:string}
     knob.write(values[k]!,axis.unit);
   });
   resolveSceneFrequencies(copy);for(const light of lights(copy))normalizeLaserIntensity(light);
-  const refusal=tweezerRefusal(copy);if(refusal)throw new Error(refusal);
+  const refusal=solveRefusal(copy);if(refusal)throw new Error(refusal);
   return copy;
 }
 /** The settings a point is solved with: the scene's at that point, for the end of the evolution alone -- the two
