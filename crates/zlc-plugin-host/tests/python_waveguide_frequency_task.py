@@ -237,20 +237,22 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(self.card.frequency, 99)
         self.assertFalse(self.camera.capture_state())
 
-    def test_the_final_file_holds_each_confirmed_waveguide_and_its_frequency(self):
+    def test_the_final_file_is_an_addressing_configuration_of_the_confirmed_waveguides(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
         result = self.task.execute(self.context)
         path = Path(result["artifact_path"])
-        self.assertEqual(path, self.context.run_directory / "final" / "waveguide_frequencies.json")
-        document = json.loads(path.read_text())
-        self.assertEqual(document["format"], "zlc.waveguide-frequencies")
-        self.assertEqual([(row["site"], row["frequency_hz"]) for row in document["waveguides"]], [(1, 133), (2, 177)])
-        np.testing.assert_allclose([(row["sensor_x_px"], row["sensor_y_px"]) for row in document["waveguides"]],
-                                   [(34, 26), (86, 56)], atol=0.1)
+        self.assertEqual(path, self.context.run_directory / "final" / "addressing_configuration.json")
+        # Read as the addressing Device Control's Open config reads it.
+        opened = ConfigStore(path).load()
+        self.assertEqual([(tone.index, tone.frequency_hz, tone.label) for tone in opened.awgs[1].tones],
+                         [(0, 133, "waveguide 1"), (1, 177, "waveguide 2")])
+        self.assertEqual((opened.awgs[0].tones, opened.awgs[1].program, opened.shapes), ((), (), ()))
 
     def test_a_waveguide_whose_peak_is_unconfirmed_is_only_in_the_map(self):
+        from zlc_atom.devices.addressing.store import ConfigStore
         self.camera.facet.resonances = (131, 138)  # closer than the minimum spacing: neither confirmed
         result = self.task.execute(self.context)
-        self.assertEqual(json.loads(Path(result["artifact_path"]).read_text())["waveguides"], [])
+        self.assertEqual(ConfigStore(result["artifact_path"]).load().awgs[1].tones, ())
         rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
         self.assertEqual([row["measured_peak_hz"] for row in rows], [131, 138])
 
