@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use zlc_core::runtime::{Front, Generation, HistoryLease, Read, Runtime, RuntimeError, SignalDescription, PublicationKey};
 use zlc_plot::session::{ImagePointOverlay, OverlayArray, PointStatus};
 
@@ -438,6 +438,41 @@ impl Panels {
             "history_capacity":source.history_capacity,"retained_events":source.retained_events,
         })).collect());
     }
+}
+
+/// What `command` goes to the document with: every shown panel's authored target (`shown`'s rows;
+/// one `prepared` for a panel the document has not drawn yet), the command's own change applied to
+/// its panel's, and per panel the request that authored it last.
+pub fn authored<'a>(shown: &Value, prepared: impl Iterator<Item = (&'a String, &'a Value)>, command: &Value) -> (Map<String, Value>, Map<String, Value>) {
+    let mut targets = Map::new();
+    let mut target_requests = Map::new();
+    if let Some(panels) = shown["panels"].as_array() {
+        for panel in panels {
+            if let Some(id) = panel["id"].as_str() {
+                targets.insert(id.to_owned(), panel["target"].clone());
+                target_requests.insert(id.to_owned(), panel["target_request"].clone());
+            }
+        }
+    }
+    for (panel, target) in prepared {
+        if targets.get(panel).is_none_or(Value::is_null) { targets.insert(panel.clone(), target.clone()); }
+    }
+    if let Some(target) = command["panel"].as_str().and_then(|id| targets.get_mut(id)).filter(|target| target.is_object()) {
+        for key in ["semantic", "parameters"] {
+            if let Some(patch) = command[key].as_object() {
+                if let Some(values) = target[key].as_object_mut() { values.extend(patch.clone()); }
+            }
+        }
+        // Interaction state a client sets directly (selectors, viewport, focus,
+        // thresholds) replaces the target field, exactly as a gesture would.
+        for key in ["fit", "size", "selectors", "viewport", "facet_focus", "classifier_thresholds"] {
+            if let Some(value) = command.get(key) { target[key] = value.clone(); }
+        }
+    }
+    if !matches!(command["action"].as_str(), Some("describe" | "save" | "ready" | "get_fit")) && command["id"].as_u64().unwrap_or(0) != 0 {
+        if let Some(panel) = command["panel"].as_str() { target_requests.insert(panel.to_owned(), command["id"].clone()); }
+    }
+    (targets, target_requests)
 }
 
 /// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps

@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod panels;
 pub mod pixels;
 pub mod read;
+pub mod service;
 pub mod trace;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
