@@ -151,7 +151,7 @@ fn the_diffusion_s_one_pass_is_the_gathered_channels() {
         let phases: Vec<C64> = node.beats().iter().map(|b| C64::cis(-b.value * 0.37 * t)).collect();
         let x: Vec<C64> = (0..n).map(|a| C64::new(0.3 + 0.1 * a as f64, -0.05 * a as f64)).collect();
         let norm: f64 = x.iter().map(|c| c.norm_sqr()).sum();
-        let side = ctx.state_channels.as_ref().zip(node.split_s()).map(|(c, s)| (c, s.0, s.1));
+        let side = node.split_s().expect("a split model's node carries S");
         let (rate, drift, _) = diffusion(&ctx.channels, node.jumps(), &phases, &classes, &x, side);
         // the reference: A = 1 − S and ∂_iA = −∂_iS dense at the phases; per channel (class, axis) its matrices L and
         // ∂_iL gathered dense from the components on their slots' phases; per part b, u = L·A·P_b x and

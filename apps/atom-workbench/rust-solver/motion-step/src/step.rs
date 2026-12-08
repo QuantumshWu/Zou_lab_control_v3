@@ -156,8 +156,6 @@ pub(crate) struct Context<'m> {
     pub limit: f64,
     /// The channels' layout (`photon::ChannelLayout`), made once a run.
     pub channels: ChannelLayout,
-    /// A split model's channels (`photon::StateChannels`), made once a run; none where the model does not split.
-    pub(crate) state_channels: Option<crate::photon::StateChannels>,
     /// Per photon class the line its photons are counted on (`photon::lines_of`), made once a run.
     pub lines: Vec<Option<usize>>,
     /// The blocks as the sums and forms read them (`kick::Pattern`).
@@ -186,7 +184,6 @@ impl<'m> Context<'m> {
             blocks,
             limit: fastest_decay(&model.atom().emission, GROUND),
             channels: ChannelLayout::of(model.layout(), model.split()),
-            state_channels: crate::photon::StateChannels::of(model.layout(), model.split()),
             lines: lines_of(model.classes(), model.atom()),
             pattern,
             seed,
@@ -594,7 +591,7 @@ impl Step {
             let u = (s_a + sj) / tau - 0.5;
             let ph: Vec<C64> = (0..slots).map(|k| phase(k, u)).collect();
             // The photon from the channels at the jump, on the jump's own stream (renewed after the jump).
-            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream, ctx.state_channels.as_ref().zip(mid.split_s()).map(|(c, s)| (c, s.0, s.1))).map_err(StepError::Failed)?;
+            let (photon, _) = emit(&ctx.channels, mid.jumps(), &ph, model.classes(), model.atom().lab_map(), &x_end, &mut stream, mid.split_s().unwrap_or((&[], &[]))).map_err(StepError::Failed)?;
             for a in 0..3 {
                 jump_kick[a] += photon.recoil[a] + photon.absorbed[a];
             }
@@ -639,7 +636,7 @@ impl Step {
                 // ~ loss rate × τ of the held atoms at that reading), never the rows (they read the internal state),
                 // and it vanishes with τ like every in-step error, read by the same difference.
                 let t = t0 + s_a;
-                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a), ctx.state_channels.as_ref().zip(mid.split_s()).map(|(c, s)| (c, s.0, s.1)));
+                let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), x_mid.as_ref().unwrap_or(&x_a), mid.split_s().unwrap_or((&[], &[])));
                 let (lambda, _) = factor(&rate, scale, 4 * n + 13);
                 let (dw, dz, _) = brownian.increment(t0, t0 + tau);
                 let (push, _) = spreading(&reference, hm, tau, &through(&lambda, &dw), &through(&lambda, &dz));
@@ -670,7 +667,7 @@ impl Step {
         tp = parts::mark(Part::Readings, tp);
         let dk: Vec3 = std::array::from_fn(|i| kick_sum[i] + tau * reference_gradient[i]);
         let x_m = x_mid.expect("the middle is passed");
-        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m, ctx.state_channels.as_ref().zip(mid.split_s()).map(|(c, s)| (c, s.0, s.1)));
+        let (rate, drift, scale) = diffusion(&ctx.channels, mid.jumps(), &at_middle, model.classes(), &x_m, mid.split_s().unwrap_or((&[], &[])));
         tp = parts::mark(Part::DiffusionPass, tp);
         let (lambda, _) = factor(&rate, scale, 4 * n + 13);
         tp = parts::mark(Part::Factor, tp);

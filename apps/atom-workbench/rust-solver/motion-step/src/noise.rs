@@ -10,7 +10,7 @@
 //!   flow (`spreading`).
 
 use motion_core::larger;
-use crate::photon::{ChannelLayout, StateArea, StateSide};
+use crate::photon::{ChannelLayout, StateSide, Turned};
 use crate::reference::{dot, stumpff, stumpff3, Reference};
 use motion_core::units::rounding;
 use motion_core::{Mat3, Vec3, Work, C64, DIVISION};
@@ -49,8 +49,8 @@ pub(crate) fn diffusion(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), ph
 }
 
 thread_local! {
-    /// A split model's dressed state per part (`StateChannels::dressed`).
-    static STATE: std::cell::RefCell<StateArea> = std::cell::RefCell::new(StateArea::default());
+    /// A split model's turned numbers (`ChannelLayout::turn`).
+    static STATE: std::cell::RefCell<Turned> = std::cell::RefCell::new(Turned::default());
 }
 
 /// `diffusion` on the work area (u, the sources, the phases times x).
@@ -68,59 +68,34 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     u.resize(8 * n, 0.0);
     times.clear();
     times.extend(phases.iter().flat_map(|&phase| x.iter().map(move |&xa| phase * xa)));
-    if let Some((sc, s, ds)) = state {
-        STATE.with(|area| {
-            let dressed = &mut *area.borrow_mut();
-            for b in 0..sc.parts {
-                sc.dressed(b, (s, ds), phases, x, dressed);
-                for ((class, _, r), list) in &sc.groups {
-                    u.fill(0.0);
-                    for &(j, slot, row, a) in list {
-                        if !dressed.live[a as usize] {
-                            continue;
-                        }
-                        let at = slot as usize * n + a as usize;
-                        let row = row as usize;
-                        let v = values[j as usize];
-                        if dressed.turned[a as usize] {
-                            gather_turned(&mut u[8 * row..8 * row + 8], dressed.ty[at], v, &gradients[j as usize], &dressed.tz[at]);
-                        } else {
-                            gather(&mut u[8 * row..8 * row + 8], dressed.ty[at], v, &gradients[j as usize]);
-                        }
-                    }
-                    let (rr, m) = moments(u, n, norm, &mut sums);
-                    let source = (*class, Some(b), Some(*r));
-                    let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
-                        srcs.push((source, 0.0, [0.0; 3]));
-                        srcs.len() - 1
-                    });
-                    srcs[k].1 += rr;
-                    for i in 0..3 {
-                        srcs[k].2[i] += m[i];
-                    }
-                }
+    STATE.with(|area| {
+        let turned = &mut *area.borrow_mut();
+        layout.turn(state, phases, x, turned);
+        for o in 0..layout.count() {
+            let (source, _, list) = layout.elements(o);
+            u.fill(0.0);
+            for &(j, slot, b, a) in list {
+                debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
+                let t = times[slot as usize * n + a as usize];
+                let b = b as usize;
+                gather(&mut u[8 * b..8 * b + 8], t, values[j as usize], &gradients[j as usize]);
             }
-        });
-    }
-    for o in (0..layout.count()).filter(|_| state.is_none()) {
-        let (source, _, list) = layout.elements(o);
-        u.fill(0.0);
-        for &(j, slot, b, a) in list {
-            debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
-            let t = times[slot as usize * n + a as usize];
-            let b = b as usize;
-            gather(&mut u[8 * b..8 * b + 8], t, values[j as usize], &gradients[j as usize]);
+            // A split model's −L·S P_b x on the elements S reaches (none where the model does not split).
+            for &(j, p, row) in layout.turned(o) {
+                let row = row as usize;
+                gather_turned(&mut u[8 * row..8 * row + 8], turned.t[p as usize], values[j as usize], &gradients[j as usize], &turned.z[p as usize]);
+            }
+            let (r, m) = moments(u, n, norm, &mut sums);
+            let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
+                srcs.push((source, 0.0, [0.0; 3]));
+                srcs.len() - 1
+            });
+            srcs[k].1 += r;
+            for i in 0..3 {
+                srcs[k].2[i] += m[i];
+            }
         }
-        let (r, m) = moments(u, n, norm, &mut sums);
-        let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
-            srcs.push((source, 0.0, [0.0; 3]));
-            srcs.len() - 1
-        });
-        srcs[k].1 += r;
-        for i in 0..3 {
-            srcs[k].2[i] += m[i];
-        }
-    }
+    });
     let [s01, s11, s00, s22, s02, s12] = sums;
     let mut c2 = [[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]];
     let mut scale = (0..3).map(|a| c2[a][a].abs()).fold(0.0_f64, larger);
@@ -160,7 +135,7 @@ fn gather(u: &mut [f64], t: C64, value: C64, g: &[C64; 3]) {
 }
 
 /// One element of a split model's channel into a state's 8 numbers `u` (`LANES`), where S reaches the element's
-/// column: u += t·value, ∂_wu += t·g_w + value·z_w (t = phase·y, z = phase·(−∂S P_b x), `StateChannels::dressed`),
+/// column: u += t·value, ∂_wu += t·g_w + value·z_w (t = phase·(−S P_b x), z = phase·(−∂S P_b x), `ChannelLayout::turn`),
 /// summed before the one addition to `u`.
 #[inline(always)]
 fn gather_turned(u: &mut [f64], t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
