@@ -16,8 +16,6 @@ mod archive;
 mod manual;
 mod remote;
 mod record;
-mod chrome;
-mod frame;
 mod workbench_host;
 mod animation;
 mod pulse_host;
@@ -38,7 +36,8 @@ mod cadence;
 mod present;
 mod pointer_queue;
 mod installer;
-use zlc_panels::{delta, overlay, panels, pixels, trace};
+use zlc_plot::host::{overlay, panels};
+use zlc_shell::{chrome, delta, frame, pixels, trace};
 
 use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,mpsc,atomic::Ordering}};
 use serde_json::{Map, Value, json};

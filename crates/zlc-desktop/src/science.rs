@@ -23,9 +23,9 @@ pub struct Job { pub ticket:u64, pub command: Value, pub inputs: Vec<PanelInput>
     /// Which document: 0 the live board's, n Figure Viewer n's.
     pub document: u32 }
 
-pub use zlc_panels::pixels::Front;
+pub use zlc_plot::session::RgbaFront as Front;
 
-pub use zlc_panels::read::HostRead;
+pub use zlc_plot::host::read::HostRead;
 
 pub struct Completion {
     pub ticket:u64,
@@ -68,7 +68,7 @@ fn selection_context(read: &Read) -> Value {
     context
 }
 
-pub use zlc_panels::panels::spell_numbers;
+pub use zlc_plot::host::panels::spell_numbers;
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>}
 
@@ -295,7 +295,7 @@ impl Drop for Science {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zlc_panels::fixtures::{event, geometry, image_schema, latest, status_schema};
+    use zlc_plot::host::fixtures::{event, geometry, image_schema, latest, status_schema};
     use crate::panels::Panels;
 
     /// The worker waits for the window's decision only after a job that presented something: an

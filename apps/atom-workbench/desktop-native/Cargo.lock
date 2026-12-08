@@ -64,8 +64,9 @@ dependencies = [
  "tao",
  "windows-sys 0.61.2",
  "wry",
- "zlc-panels",
+ "zlc-plot",
  "zlc-resources",
+ "zlc-shell",
  "zlc-text",
 ]
 
@@ -2983,21 +2984,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zlc-panels"
-version = "0.1.0"
-dependencies = [
- "base64",
- "png",
- "serde_json",
- "webview2-com",
- "windows-core",
- "windows-sys 0.61.2",
- "wry",
- "zlc-core",
- "zlc-plot",
-]
-
-[[package]]
 name = "zlc-plot"
 version = "0.1.0"
 dependencies = [
@@ -3026,6 +3012,21 @@ dependencies = [
 [[package]]
 name = "zlc-resources"
 version = "0.1.0"
+
+[[package]]
+name = "zlc-shell"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "tao",
+ "webview2-com",
+ "windows-core",
+ "windows-sys 0.61.2",
+ "wry",
+ "zlc-core",
+ "zlc-plot",
+]
 
 [[package]]
 name = "zlc-text"

@@ -3000,12 +3000,12 @@ dependencies = [
  "zlc-bus",
  "zlc-core",
  "zlc-fabric",
- "zlc-panels",
  "zlc-plot",
  "zlc-plugin-host",
  "zlc-pulse",
  "zlc-pulse-editor",
  "zlc-resources",
+ "zlc-shell",
  "zlc-workbench",
 ]
 
@@ -3047,21 +3047,6 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "zlc-text",
-]
-
-[[package]]
-name = "zlc-panels"
-version = "0.1.0"
-dependencies = [
- "base64",
- "png",
- "serde_json",
- "webview2-com",
- "windows-core",
- "windows-sys 0.61.2",
- "wry",
- "zlc-core",
- "zlc-plot",
 ]
 
 [[package]]
@@ -3130,6 +3115,21 @@ dependencies = [
 [[package]]
 name = "zlc-resources"
 version = "0.1.0"
+
+[[package]]
+name = "zlc-shell"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "tao",
+ "webview2-com",
+ "windows-core",
+ "windows-sys 0.61.2",
+ "wry",
+ "zlc-core",
+ "zlc-plot",
+]
 
 [[package]]
 name = "zlc-text"

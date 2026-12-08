@@ -2,9 +2,9 @@
 use std::sync::Arc;
 
 use zlc_core::runtime::Read;
-use zlc_plot::document::DocumentRead;
-use zlc_plot::projection::Source;
-use zlc_plot::session::ImagePointOverlay;
+use crate::document::DocumentRead;
+use crate::projection::Source;
+use crate::session::ImagePointOverlay;
 
 /// A Runtime read as the document sees it: the planes viewed in place.
 #[derive(Clone)]

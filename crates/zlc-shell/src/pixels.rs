@@ -8,7 +8,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use windows_core::{Interface, HSTRING};
 use wry::{WebView, WebViewExtWindows};
 /// One composed RGBA8 front, shared (never copied) up to the WebView slot.
-pub type Front = zlc_plot::session::RgbaFront;
+pub use zlc_plot::session::RgbaFront as Front;
 
 /// Who else is shown what this window is (the desktop's browser sharing): told every picture.
 pub trait Watcher {
@@ -271,20 +271,6 @@ pub fn off_thread(job: impl FnOnce() + Send + 'static) {
     });
     let sent = lane.lock().unwrap_or_else(|error| error.into_inner()).send(Box::new(job));
     if let Err(std::sync::mpsc::SendError(job)) = sent { job(); }
-}
-
-/// One front as PNG, exactly its pixels.
-pub fn png(front: &Front) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, front.width, front.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
-        writer.write_image_data(front.pixels.as_slice()).map_err(|error| error.to_string())?;
-    }
-    Ok(bytes)
 }
 
 /// A PNG's width and height (its IHDR).

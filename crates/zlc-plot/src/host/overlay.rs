@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use zlc_core::runtime::{Read, RunRecord};
 use zlc_core::schema::{DatasetSchema, DomainRole};
-use zlc_plot::projection::Source;
-use zlc_plot::session::{ImagePointOverlay, OverlayArray, PointStatus};
+use crate::projection::Source;
+use crate::session::{ImagePointOverlay, OverlayArray, PointStatus};
 
 /// The run/event record key the geometry document travels under.
 const GEOMETRY_RECORD: &str = "image_point_overlay_geometry";

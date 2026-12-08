@@ -12,16 +12,16 @@ use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::runtime::{Bundle, Declaration, Generation, Input, ReadKind, Runtime, Storage};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
 use zlc_core::{DType, OwnedBuffer};
-use zlc_plot::configuration::resolve::Defaults;
-use zlc_plot::document::{error_text, FigureDocument};
-use zlc_plot::fit::FitEngine;
-use zlc_plot::interaction::gesture::InteractionDefaults;
-use zlc_plot::render::panel::NativeRendererFactory;
-use zlc_plot::session::{EngineFitLayer, SessionServices};
+use crate::configuration::resolve::Defaults;
+use crate::document::{error_text, FigureDocument};
+use crate::fit::FitEngine;
+use crate::interaction::gesture::InteractionDefaults;
+use crate::render::panel::NativeRendererFactory;
+use crate::session::{EngineFitLayer, SessionServices};
 
-use crate::panels::{authored, spell_numbers, takes_overlay, Panels};
-use crate::pixels::Front;
-use crate::read::HostRead;
+use crate::host::panels::{authored, spell_numbers, takes_overlay, Panels};
+use crate::session::RgbaFront as Front;
+use crate::host::read::HostRead;
 
 /// The commands the document answers itself, given the panels' targets and reads.
 const DOCUMENT_ACTIONS: [&str; 10] = ["ready", "sync_panels", "configure", "pointer", "scope_step", "focus", "reset_view", "fit", "describe", "get_fit"];
@@ -34,7 +34,7 @@ pub const PIXEL_ACKNOWLEDGEMENTS: [&str; 3] = ["map_ready", "frame_consumed", "m
 pub fn served_frame(panel: &str, sequence: u64, front: &Front) -> Result<Value, String> {
     use base64::Engine;
     Ok(json!({"type": "frame", "panel": panel, "sequence": sequence, "width": front.width, "height": front.height,
-        "png": base64::engine::general_purpose::STANDARD.encode(crate::pixels::png(front)?)}))
+        "png": base64::engine::general_purpose::STANDARD.encode(crate::host::png(front)?)}))
 }
 
 /// What one command left: the message for the page (the accepted state, or the error) and the

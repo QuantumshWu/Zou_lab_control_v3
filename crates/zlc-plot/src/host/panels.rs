@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use zlc_core::runtime::{Front, Generation, HistoryLease, Read, Runtime, RuntimeError, SignalDescription, PublicationKey};
-use zlc_plot::session::{ImagePointOverlay, OverlayArray, PointStatus};
+use crate::session::{ImagePointOverlay, OverlayArray, PointStatus};
 
 /// The worker must hold this same lock across the permission check and commit.
 pub type BindingAuthority = Arc<Mutex<bool>>;
@@ -165,7 +165,7 @@ impl Panels {
         if self.bindings.contains_key(id) { return Err(format!("{id} is already on the board")); }
         let source = runtime.signals().into_iter().find(|source| source.signal.as_ref() == signal);
         // A new panel reads what its kind shows: a Rolling trace its recent history.
-        let window = zlc_plot::kinds::PlotKind::parse(kind).map_or(1, zlc_plot::kinds::PlotKind::default_window);
+        let window = crate::kinds::PlotKind::parse(kind).map_or(1, crate::kinds::PlotKind::default_window);
         let lease = lease_for(runtime, source.as_ref(), window)?;
         self.bindings.insert(id.to_owned(), Binding { signal: signal.into(), window,
             generation: source.map(|source| source.generation), lease, epoch: 1,
@@ -402,7 +402,7 @@ impl Panels {
                     // fractions through the drawn image axes, for its picking.
                     if let Some(review) = binding.frozen.as_ref().and_then(|frozen| frozen.review.as_ref()) {
                         let axis = panel["axes"].as_array().and_then(|axes| axes.iter().find(|axis| axis["role"] == "image"))
-                            .and_then(|axis| zlc_plot::document::axis_from_wire(axis).ok())
+                            .and_then(|axis| crate::document::axis_from_wire(axis).ok())
                             .filter(|axis| axis.canonical_x_scale.is_none() && axis.canonical_y_scale.is_none());
                         let points: Vec<Value> = review.points.iter().map(|(id, label, x, y)| {
                             let at = axis.as_ref().map(|axis| axis.display_to_normalized(*x, *y));
@@ -492,7 +492,7 @@ pub fn spell_numbers(panel: &mut Value) {
 
 /// Whether a panel of this plot kind is drawn with a chosen judgement (the plotting owner's table).
 pub fn takes_overlay(kind: &str) -> bool {
-    zlc_plot::kinds::PlotKind::parse(kind).is_some_and(|kind| zlc_plot::configuration::handler(kind).overlay)
+    crate::kinds::PlotKind::parse(kind).is_some_and(|kind| crate::configuration::handler(kind).overlay)
 }
 
 /// v2 topology.format_signal_shape: "(1) × (3) × (96 × 128)", an empty domain "(1)".
@@ -534,10 +534,10 @@ pub(crate) mod tests {
     //! begin, commit, seal and leave; each turn syncs the bindings, captures the board
     //! (`Panels::capture`) and builds the image's point layer (`LiveOverlays::layer`).
     use super::*;
-    use crate::overlay::LiveOverlays;
+    use crate::host::overlay::LiveOverlays;
     use zlc_core::runtime::{GenerationId, Publication};
 
-    use crate::fixtures::{event, geometry, image_schema, latest, status_schema};
+    use crate::host::fixtures::{event, geometry, image_schema, latest, status_schema};
 
     /// What the board's turns showed of `panel-1`, the image with its Overlay.
     #[derive(Debug, Default, Clone, Copy, PartialEq)]

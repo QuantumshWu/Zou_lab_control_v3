@@ -5,6 +5,7 @@ pub mod configuration;
 pub mod document;
 pub mod figure;
 pub mod fit;
+pub mod host;
 pub mod interaction;
 pub mod kinds;
 pub mod layout;

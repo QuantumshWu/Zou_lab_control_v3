@@ -331,7 +331,7 @@ pub fn signals(runtime: &Runtime) -> Value {
         "schema": schema_json(&source.schema)})).collect())
 }
 
-pub use crate::pixels::png;
+pub use zlc_plot::host::png;
 
 #[cfg(test)]
 mod tests {

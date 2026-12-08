@@ -1,11 +1,11 @@
 //! The data plots: the lab desktop's plot engine and data path inside this executable
-//! (`zlc_panels::service`: a Runtime the page commits a solve's result to, and the Figure
+//! (`zlc_plot::host::service`: a Runtime the page commits a solve's result to, and the Figure
 //! document that draws its panels). The window and the windowless service run the same
 //! document on the same commands; only where the answer goes differs -- into the window's page
 //! as shared pixels (host.rs), or out on stdout for a page served to a browser (`serve`).
 use std::{io::{BufRead,Write},path::Path,sync::{mpsc,Arc}};
 use serde_json::Value;
-use zlc_panels::service::{served_frame,Answer,Service,PIXEL_ACKNOWLEDGEMENTS};
+use zlc_plot::host::service::{served_frame,Answer,Service,PIXEL_ACKNOWLEDGEMENTS};
 
 /// The plot fonts this executable carries (`fonts/` in its memory), where the engine looks for
 /// its shipped fonts: beside the executable, by name, without a file being written.

@@ -8,7 +8,7 @@ use tao::platform::windows::WindowBuilderExtWindows;
 
 enum UiEvent{Native(Value),Caption(Value),CaptionReady,ChromeProbe,Title(String),Report(Value),
     /// A command of the page's plots (plots.rs), and the plots' answer to one.
-    Plot(Value),Plotted(Box<zlc_panels::service::Answer>)}
+    Plot(Value),Plotted(Box<zlc_plot::host::service::Answer>)}
 enum HostMessage{Ipc(Value),Line{lane:String,instance:u64,line:String},Eof{lane:String,instance:u64,error:Option<String>},Stop}
 #[derive(Default)]struct Sessions{current:Option<String>,next_instance:u64}
 impl Sessions{
@@ -160,13 +160,13 @@ fn run()->Result<(),String>{
         else{let folder=root.as_ref().unwrap().join("solver");Backend{executable:folder.join("atom-lindblad.exe"),working:folder,manifest,build_hash:format!("{:x}",Sha256::digest(&manifest_bytes)),embedded:false}};
     let event_loop=EventLoopBuilder::<UiEvent>::with_user_event().build();let proxy=event_loop.create_proxy();let(tx,rx)=mpsc::channel();let actor_sender=tx.clone();let actor_data=data.clone();
     let mut actor=Some(std::thread::spawn(move||supervisor(backend,actor_data,test_mode,proxy,rx,actor_sender)));
-    let window=WindowBuilder::new().with_title("Rb87 实验工作台 · Atom Workbench").with_window_icon(crate::chrome::icon()).with_taskbar_icon(crate::chrome::icon()).with_inner_size(LogicalSize::new(1600.,1000.)).with_visible(false).build(&event_loop).map_err(|e|e.to_string())?;
+    let window=WindowBuilder::new().with_title("Rb87 实验工作台 · Atom Workbench").with_window_icon(zlc_shell::chrome::icon()).with_taskbar_icon(zlc_shell::chrome::icon()).with_inner_size(LogicalSize::new(1600.,1000.)).with_visible(false).build(&event_loop).map_err(|e|e.to_string())?;
     let caption_proxy=event_loop.create_proxy();
-    crate::frame::install(&window,move|caption|{let _=caption_proxy.send_event(UiEvent::Caption(caption));})?;
+    zlc_shell::frame::install(&window,move|caption|{let _=caption_proxy.send_event(UiEvent::Caption(caption));})?;
     // Preserve Atom Workbench's large-screen startup policy. The shared frame
     // handles the caption/edges; it does not rescale the application content.
     if !test_mode{window.set_maximized(true);}
-    let caption=crate::frame::caption(&window).unwrap_or_else(||json!({"hover":null,"pressed":null,"maximized":false}));
+    let caption=zlc_shell::frame::caption(&window).unwrap_or_else(||json!({"hover":null,"pressed":null,"maximized":false}));
     init.push_str(&format!("window.__atomWindowChrome=true;window.__atomCaption={caption};window.__atomCaptionReceive=value=>{{window.__atomCaption=value;window.dispatchEvent(new CustomEvent('atom-caption',{{detail:value}}));}};"));
     let native_icons=crate::app_icon::window_icons_available(&window);let embedded_report=embedded.as_ref().map(|bundle|bundle.report());
     let mut context=WebContext::new(Some(data.join("WebView2")));let files=root.as_ref().map(|root|root.join("app/dist").canonicalize()).transpose().map_err(|e|e.to_string())?;let ipc=tx.clone();
@@ -185,14 +185,14 @@ fn run()->Result<(),String>{
         .with_browser_accelerator_keys(false).with_devtools(false).with_clipboard(true)
         .with_initialization_script(&init).with_url("atom://localhost/index.html").build(&window).map_err(|e|e.to_string())?;
     // The plots draw on their own thread; their pixels reach the page from this one (the window's).
-    let mut pixels=zlc_panels::pixels::Pixels::new(&webview)?;
+    let mut pixels=zlc_shell::pixels::Pixels::new(&webview)?;
     let plotted=event_loop.create_proxy();let plots=crate::plots::spawn(move|answer|{let _=plotted.send_event(UiEvent::Plotted(Box::new(answer)));});
-    crate::frame::raise(&window);window.set_visible(!test_mode);
+    zlc_shell::frame::raise(&window);window.set_visible(!test_mode);
     if test_mode{let timeout=event_loop.create_proxy();std::thread::spawn(move||{std::thread::sleep(std::time::Duration::from_secs(45));let _=timeout.send_event(UiEvent::Report(json!({"ok":false,"error":"Hidden full-app test timed out"})));});}
     event_loop.run(move|event,_,flow|{*flow=ControlFlow::Wait;match event{
         Event::UserEvent(UiEvent::Native(value))=>{let _=webview.evaluate_script(&format!("window.__atomNativeReceive&&window.__atomNativeReceive({});",value));},
         Event::UserEvent(UiEvent::Caption(value))=>{let _=webview.evaluate_script(&format!("window.__atomCaptionReceive&&window.__atomCaptionReceive({value});"));},
-        Event::UserEvent(UiEvent::CaptionReady)=>{crate::frame::raise(&window);if let Some(value)=crate::frame::caption(&window){let _=webview.evaluate_script(&format!("window.__atomCaptionReceive&&window.__atomCaptionReceive({value});"));}},
+        Event::UserEvent(UiEvent::CaptionReady)=>{zlc_shell::frame::raise(&window);if let Some(value)=zlc_shell::frame::caption(&window){let _=webview.evaluate_script(&format!("window.__atomCaptionReceive&&window.__atomCaptionReceive({value});"));}},
         Event::UserEvent(UiEvent::ChromeProbe)=>{let value=crate::chrome_probe::inspect(&window);let _=webview.evaluate_script(&format!("window.__atomChromeProbeReceive&&window.__atomChromeProbeReceive({value});"));},
         Event::UserEvent(UiEvent::Title(title))=>window.set_title(&title),
         Event::UserEvent(UiEvent::Plot(command))=>{
@@ -204,7 +204,7 @@ fn run()->Result<(),String>{
             if let Err(error)=done{let _=pixels.send(&json!({"type":"error","error":error}));}
         },
         Event::UserEvent(UiEvent::Plotted(answer))=>{
-            let zlc_panels::service::Answer{message,fronts,sequence}=*answer;
+            let zlc_plot::host::service::Answer{message,fronts,sequence}=*answer;
             let shown:Vec<String>=message["panels"].as_array().into_iter().flatten().filter_map(|panel|panel["id"].as_str().map(str::to_owned)).collect();
             let mut done=pixels.send_state(&message,|_|true,|_|true,|_|{});
             if message["type"]=="state"{

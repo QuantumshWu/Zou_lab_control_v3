@@ -1,0 +1,18 @@
+[package]
+name = "zlc-shell"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# A front's pixels (zlc_plot::session::RgbaFront) and a publication's key in the timing evidence.
+zlc-core = { path = "../zlc-core" }
+zlc-plot = { path = "../zlc-plot" }
+serde_json = "1"
+# A window capture's PNG comes base64 in its DevTools answer (pixels.rs).
+base64 = "0.22"
+tao = "=0.37.1"
+wry = "=0.57.0"
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

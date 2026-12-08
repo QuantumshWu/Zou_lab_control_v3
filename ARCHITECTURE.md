@@ -12,7 +12,7 @@ products.
 | `zlc-workbench` | Application state and authoring; `scan` and `services` adapt requests, schemas, diagnostics and service handles to the typed core. |
 | `zlc-archive` | Artifact formats, durable publication primitives and generic inline array codecs in `array_wire`. |
 | `zlc-plugin-host` | Processes, framing, deadlines, authoritative run lifecycle, device claims, exact inputs, shared-memory holds and opaque run/process resources. The application installs its service handler. |
-| `zlc-panels` | What any program needs to show Runtime data in plot panels of a WebView window: the panels' signal bindings and reads, a read as the Figure document sees it, an image's live point layer, the finished pixels' shared-memory way into the page and the state deltas. The lab desktop and the Atom Workbench both link it; each keeps its own event loop. |
+| `zlc-shell` | The window shell of a program whose pages live in WebView2 windows: the frameless window's frame and caption, its icon and placing, the finished plot pixels' shared-memory way into the page and the state deltas. The lab desktop and the Atom Workbench both link it; each keeps its own event loop. |
 | `zlc-desktop` | Composes and injects Workbench services, connects scan execution to Runtime/Pulse, applies service cancellation policy, and owns UI/run-artifact integration. The same executable provides the offline service entry point. |
 | Python / TypeScript | Python owns device SDK glue, driver queues and scientific workflow/payload authoring. TypeScript owns controls, interaction and draft edits. |
 
@@ -48,6 +48,15 @@ computed on what it shows, once per shown frame. ROI outputs follow the board's
 (`crates/zlc-plot` with `zlc-figure`, `zlc-agg`, `zlc-text`, `zlc-mathtext`,
 `zlc-render`) reproduces v2's Matplotlib figures on the CPU and writes PNG, PDF and
 SVG from the same drawing; the window only receives finished pixels.
+
+Showing Runtime data in panels is one interface of the plot engine, `zlc_plot::host`:
+given a Runtime and a Figure document it binds panels to signals, takes their reads and
+returns the fronts. The lab desktop drives it from its own loop. The Atom Workbench
+(`apps/atom-workbench`, one standalone EXE) uses `zlc_plot::host::service`: its page
+commits a solve's result as Datasets to a Runtime inside the EXE (run, commit, seal) and
+places plot panels on it with the desktop's own panel code. The same service answers a
+page served to a browser through the EXE's windowless `--plot-service` (stdin and
+stdout, PNG frames); only that last hop differs from the window's shared buffers.
 
 The finite store freezes conditional Repeat coordinate counts with each snapshot,
 using its acquired coverage rather than scientific validity. Plot titles consume

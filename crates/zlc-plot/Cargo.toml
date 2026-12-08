@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# The Runtime test data a host's own tests commit (`host::fixtures`).
+fixtures = []
+
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 # Commands and recorded values carry floats Python parses exactly.
