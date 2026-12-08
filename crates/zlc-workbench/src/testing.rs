@@ -1312,7 +1312,8 @@ mod tests {
     }
 
     /// A dataset input a switch enables (the waveguide calibration's ROI dataset): while the switch is on,
-    /// a Start without a chosen dataset is refused, saying so; off, nothing is asked for.
+    /// its row stands under the switch and a Start without a chosen dataset is refused, saying so; off,
+    /// nothing is asked for.
     #[test]
     fn an_input_a_switch_enables_must_be_chosen_while_it_is_on() {
         let mut catalog = catalog();
@@ -1330,6 +1331,7 @@ mod tests {
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "values": {"roi_from_dataset": true}})).unwrap();
         assert!(issues(&workbench, &host).contains("ROI must be selected"), "{}", issues(&workbench, &host));
         assert_eq!(picker(&workbench, &host), "ROI", "on, the source row asks for it");
+        assert_eq!(workbench.state(&host)["logic"][0]["source_gate"], "roi_from_dataset", "and stands under the switch");
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "source_signal": "@logic/frames_panel/roi_frame"})).unwrap();
         assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
     }

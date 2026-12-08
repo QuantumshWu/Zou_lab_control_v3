@@ -134,6 +134,8 @@ export type LogicRow = {
   device_labels: Record<string, string>;
   /** A device a field turns on, by argument: that field's name; its row stands under the field. */
   device_gates?: Record<string, string>;
+  /** The field that turns the dataset input on, if one does; its row stands under that field. */
+  source_gate?: string | null;
   /** Each file input as the draft holds it: a path, or the files with the frames each claims. */
   artifact_inputs: Record<string, ArtifactValue>;
   /** The node's file inputs as it declares them (label, its codec's dialog filter, frame claims). */

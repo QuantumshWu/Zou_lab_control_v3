@@ -325,18 +325,21 @@ export class LogicEditorView {
     // THE NAME: what the node is called on its row, this page and its tab.
     specs.push({ key: "name", spec: { name: "name", label: "Name", kind: "text", value: row.name, required: false, allow_none: true,
       description: `Internal ID: ${row.node_id}`, placeholder: row.node_id }, commit: value => this.intents.rename(row.node_id, String(value ?? "")) });
-    // The dataset input the draft uses, under its own words (v2 source_required, source_label).
-    const sourceLabel = row.source_label;
-    if (sourceLabel) {
-      specs.push({ key: "source", spec: { name: "source_signal", label: sourceLabel, kind: "choice", value: row.source_signal, required: true, allow_none: true,
-        placeholder: "(not selected)", choices: row.source_choices, ...(row.source_tree ? { tree: row.source_tree } : {}), held: locked },
-        commit: value => this.intents.editDraft(row.node_id, { source_signal: value }, sourceLabel) });
-    }
-    // A device a field turns on stands under that field (as Occupancy's post-selection rows stand
-    // under its switch); the others stand here, before the fields.
+    // A device or dataset input a field turns on stands under that field (as Occupancy's
+    // post-selection rows stand under its switch); the others stand here, before the fields.
     const gates = row.device_gates ?? {};
     const drawnFields = new Set(row.controls.filter(control => !control.hidden).map(control => control.name));
     const underField = new Map<string, typeof specs>();
+    // The dataset input the draft uses, under its own words (v2 source_required, source_label).
+    const sourceLabel = row.source_label;
+    if (sourceLabel) {
+      const item = { key: "source", spec: { name: "source_signal", label: sourceLabel, kind: "choice" as const, value: row.source_signal, required: true,
+        allow_none: true, placeholder: "(not selected)", choices: row.source_choices, ...(row.source_tree ? { tree: row.source_tree } : {}), held: locked },
+        commit: (value: Value) => this.intents.editDraft(row.node_id, { source_signal: value }, sourceLabel) };
+      const gate = row.source_gate;
+      if (gate && drawnFields.has(gate)) underField.set(gate, [item]);
+      else specs.push(item);
+    }
     for (const [argument, choices] of Object.entries(row.device_choices)) {
       const label = row.device_labels[argument] ?? argument;
       // v2 _add_selector_row(_device_label(name)): a device row carries no ` *` (only Signal does).

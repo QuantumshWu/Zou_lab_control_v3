@@ -2164,6 +2164,9 @@ impl Workbench {
             "source_signal": node.draft.source_signal,
             // The source row's words; none where the draft uses no dataset input (v2 source_required).
             "source_label": descriptor.and_then(|item| source_input(item.node(), &fields::effective(&item.parameters, &node.draft.values))).map(source_words),
+            // The field that turns the source row on, if one does: the row stands under that field, as a gated device does.
+            "source_gate": descriptor.and_then(|item| source_input(item.node(), &fields::effective(&item.parameters, &node.draft.values)))
+                .and_then(|input| input.enabled_when.as_ref().map(|(field, _)| field.clone())),
             "source_choices": if bundle { self.bundle_choices(node, &sources, signals).into_iter().map(|(key, text)| json!([key, text])).collect::<Vec<_>>() }
                 else { sources.iter().map(|name| json!([name, self.signal_label(name)])).collect::<Vec<_>>() },
             // Its Signal picker (v2 _source_choices): the sources under their producers; a bundle is offered flat, one entry per producer.
