@@ -121,9 +121,12 @@ export function setFrequencyValue(scene:FrequencyScene,object:DefinedFrequency,v
 }
 /** What the definition's value is called. */
 export function frequencyValueLabel(object:DefinedFrequency):string {
-  const f=object.frequency;
-  if('wavelengthNm' in f)return '波长 λ';
-  return f.base.kind==='absolute'?'频率 ν':f.base.kind==='transition'?'失谐 Δ':'偏频 Δ';
+  const f=object.frequency,symbol=frequencyValueSymbol(object);
+  return `${'wavelengthNm' in f?'波长':f.base.kind==='absolute'?'频率':f.base.kind==='transition'?'失谐':'偏频'} ${symbol}`;
+}
+/** The definition's value as a symbol: a wavelength λ, an absolute frequency ν, a difference Δ. */
+export function frequencyValueSymbol(object:DefinedFrequency):string {
+  const f=object.frequency;return 'wavelengthNm' in f?'λ':f.base.kind==='absolute'?'ν':'Δ';
 }
 /** The base at the end of an object's chain: a zero-field transition or absolute. */
 function rootBase(scene:FrequencyScene,object:DefinedFrequency):FrequencyBaseSpec {
