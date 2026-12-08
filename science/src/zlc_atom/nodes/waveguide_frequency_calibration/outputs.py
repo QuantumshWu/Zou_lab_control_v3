@@ -96,9 +96,9 @@ def save_results(context, point, previews, results, rows, spatial_review, awg):
     directory = context.run_directory / "figures"
     directory.mkdir(parents=True, exist_ok=True)
 
-    def figure(name, data, spec):
+    def figure(name, data, spec, **recipe):
         png, archive = context.save_figure(directory / f"{name}.png", plot_input=data, spec=spec,
-                                           source={"task": context.instance_id, "report": name})
+                                           source={"task": context.instance_id, "report": name}, **recipe)
         context.register_artifact(name + "_figure", archive, role="figure", contract_id="zlc.figure")
         if png is not None:
             context.register_artifact(name + "_preview", png, role="preview")
@@ -134,7 +134,10 @@ def save_results(context, point, previews, results, rows, spatial_review, awg):
             values[:len(group), column] = group
             valid[:len(group), column] = True
         curve = _curve(context, grid, values, point.count_unit, "fine_response", validity=valid)
+        # The chosen setting is the plot's crosshair, on the fitted line's height there.
+        marks = ([] if peak is None or result["marked_counts"] is None else
+                 [{"kind": "crosshair", "value": [peak, result["marked_counts"]], "revision": 1, "facet_index": None}])
         figure(f"site_{site}_fine", curve,
-               CurvePlot(x=frequency, labels=PlotLabels(title=title)))
+               CurvePlot(x=frequency, labels=PlotLabels(title=title)), selectors=marks)
 
     return {"artifact_path": str(path), "sites_detected": len(rows)}

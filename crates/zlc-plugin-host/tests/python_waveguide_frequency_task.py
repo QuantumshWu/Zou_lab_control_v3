@@ -169,9 +169,10 @@ class Context:
         path.write_text(json.dumps(document), encoding="utf-8")
         return path
 
-    def save_figure(self, path, *, plot_input, spec, source):
+    def save_figure(self, path, *, plot_input, spec, source, **configuration):
         self.plots[path.stem] = figure_request(path, plot_input=plot_input, spec=spec, source=source,
-                                              parameters={}, size="4x4", lineage=None, image=False, configuration={})
+                                              parameters={}, size="4x4", lineage=None, image=False,
+                                              configuration=configuration)
         return None, path.with_suffix(".npz")
 
 
