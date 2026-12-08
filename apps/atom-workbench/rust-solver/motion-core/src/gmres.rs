@@ -1,57 +1,166 @@
-//! GMRES (Saad & Schultz 1986; Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., §6.5): x in the Krylov
-//! space of the operator on b with the least residual ‖b − A·x‖₂, no restart. The model error's steady states solve
-//! with it (FINAL_8state_pipeline §2.7; `motion-solve` model_error.rs).
+//! GMRES (Saad & Schultz 1986; Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., §6.5 and, with the
+//! preconditioner on the right, §9.3.2): x = P·u, u in the Krylov space of A·P on b, with the least residual
+//! ‖b − A·x‖₂, no restart. The one implementation: the model error's steady states (FINAL_8state_pipeline §2.7;
+//! `motion-solve` model_error.rs) and the held atom's resolvents (`motion-step` average.rs) solve with it.
 //!
-//! - **Arnoldi** by modified Gram–Schmidt: v₁ = b/‖b‖, each A·v_j orthogonalized against v₁..v_j in turn, the
-//!   Hessenberg column h_{1..j+1, j} kept.
+//! - **The vectors** are anything with a norm, an inner product, y += α·x and a real scaling ([`Vector`]): a flat
+//!   vector, or a vector in blocks where an absent or empty block is zero (it may grow as the operator reaches
+//!   further).
+//! - **Arnoldi** by modified Gram–Schmidt: v₁ = b/‖b‖, each A·P·v_j orthogonalized against v₁..v_j in turn, the
+//!   Hessenberg column h_{1..j+1, j} kept. The caller's `step` gives both z_j = P·v_j and A·z_j (P = 1: z_j = v_j).
 //! - **The least squares** min ‖βe₁ − H̄_j y‖ by complex Givens rotations applied to each new column as it comes: the
 //!   rotation of (x, y) is c = |x|/r, s = (x/|x|)·ȳ/r, r = √(|x|² + |y|²), so that [c, s; −s̄, c]·(x, y) = ((x/|x|)·r, 0)
-//!   (x = 0: c = 0, s = 1). The rotated right-hand side's last element is the residual's norm, without forming x.
-//! - **The stop**: the relative residual within `tol`; a breakdown h_{j+1, j} = 0 (the Krylov space invariant under A,
-//!   x exact there); or the dimension reached. Then y by back substitution on the triangle, x = Σ y_l·v_l.
+//!   (x = 0: c = 0, s = 1; x = y = 0: the identity). The rotated right-hand side's last element is the residual's
+//!   norm, without forming x.
+//! - **The stop**: the residual within `tolerance` of ‖b‖; a breakdown h_{j+1, j} = 0 (the Krylov space invariant, x
+//!   exact there); `dimension` vectors reached; or stalled — the residual no lower than it was `stall` iterations ago,
+//!   `stall` being the number of applications after which every part of the operator has acted on the vector (for an
+//!   operator without that structure it is the dimension, and the rule is then the dimension's stop). Then y by back
+//!   substitution on the triangle (a zero pivot's component left zero), x = Σ y_l·z_l.
 
 use crate::work::{Work, COMPLEX, DIVISION, MOVED};
 use crate::C64;
 
+/// What GMRES needs of a vector (module documentation).
+pub trait Vector: Clone {
+    /// ‖x‖₂.
+    fn norm(&self) -> f64;
+    /// ⟨self, other⟩ = Σ s̄·o.
+    fn dot(&self, other: &Self) -> C64;
+    /// self += α·x.
+    fn axpy(&mut self, alpha: C64, x: &Self);
+    /// self ← α·self.
+    fn scale(&mut self, alpha: f64);
+    /// The zero vector of this one's kind.
+    fn zero(&self) -> Self;
+    /// The complex numbers held (the work's count).
+    fn size(&self) -> usize;
+}
+
+impl Vector for Vec<C64> {
+    fn norm(&self) -> f64 {
+        self.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
+    }
+    fn dot(&self, other: &Self) -> C64 {
+        self.iter().zip(other).fold(C64::ZERO, |acc, (a, b)| acc.mul_add(a.conj(), *b))
+    }
+    fn axpy(&mut self, alpha: C64, x: &Self) {
+        for (p, q) in self.iter_mut().zip(x) {
+            *p = p.mul_add(alpha, *q);
+        }
+    }
+    fn scale(&mut self, alpha: f64) {
+        for z in self.iter_mut() {
+            *z = z.scale(alpha);
+        }
+    }
+    fn zero(&self) -> Self {
+        vec![C64::ZERO; self.len()]
+    }
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+/// A vector in blocks; an absent or empty block is zero, and y += α·x gives y the blocks x holds.
+impl Vector for Vec<Vec<C64>> {
+    fn norm(&self) -> f64 {
+        self.iter().flatten().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
+    }
+    fn dot(&self, other: &Self) -> C64 {
+        let mut s = C64::ZERO;
+        for (x, y) in self.iter().zip(other) {
+            if x.is_empty() || y.is_empty() {
+                continue;
+            }
+            for (p, q) in x.iter().zip(y) {
+                s = s.mul_add(p.conj(), *q);
+            }
+        }
+        s
+    }
+    fn axpy(&mut self, alpha: C64, x: &Self) {
+        if self.len() < x.len() {
+            self.resize(x.len(), Vec::new());
+        }
+        for (b, xb) in self.iter_mut().zip(x) {
+            if xb.is_empty() {
+                continue;
+            }
+            if b.is_empty() {
+                b.resize(xb.len(), C64::ZERO);
+            }
+            for (p, q) in b.iter_mut().zip(xb) {
+                *p = p.mul_add(alpha, *q);
+            }
+        }
+    }
+    fn scale(&mut self, alpha: f64) {
+        for z in self.iter_mut().flatten() {
+            *z = z.scale(alpha);
+        }
+    }
+    fn zero(&self) -> Self {
+        Vec::new()
+    }
+    fn size(&self) -> usize {
+        self.iter().map(Vec::len).sum()
+    }
+}
+
+/// Where GMRES stops (module documentation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stop {
+    /// The residual's bound, relative to ‖b‖.
+    pub tolerance: f64,
+    /// The most vectors: the space's dimension.
+    pub dimension: usize,
+    /// The applications after which every part of the operator has acted.
+    pub stall: usize,
+}
+
 /// What GMRES returns (module documentation).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gmres {
-    pub x: Vec<C64>,
+pub struct Gmres<V> {
+    pub x: V,
     /// The operator's applications.
     pub calls: usize,
     /// The relative residual ‖b − A·x‖/‖b‖ as the rotations carry it (zero where b = 0).
     pub residual: f64,
 }
 
-/// The x with A·x = b (module documentation), A given by its action `op` (its own work returned with each
-/// application). Precondition: `op` maps vectors of b's length to vectors of that length. Guarantee: x of least
-/// residual over the Krylov space reached; `residual` within `tol` unless the dimension was reached first (the
-/// caller judges it). Work: the operator's, the orthogonalization's (per column j about 2(j + 1)·len `COMPLEX`), the
+/// The x with A·x = b (module documentation). `step(v)` gives (z, A·z, its work) with z = P·v, P the right
+/// preconditioner (none: z = v); an Err of it ends the solve with that Err. Guarantee: x of least residual over the
+/// space reached; `residual` within `stop.tolerance` unless the iteration stalled or reached the dimension first (the
+/// caller judges it). Work: the steps', the orthogonalization's (per column j about 2(j + 1)·size `COMPLEX`), the
 /// rotations' and the back substitution's.
-pub fn gmres(op: &mut dyn FnMut(&[C64]) -> (Vec<C64>, Work), b: &[C64], tol: f64) -> (Gmres, Work) {
-    let len = b.len();
-    let norm = |x: &[C64]| x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+pub fn gmres<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, V, Work), String>, b: &V, stop: Stop) -> Result<(Gmres<V>, Work), String> {
+    let len = b.size();
     let mut work = Work(len as f64 * (COMPLEX + 1.0) + DIVISION);
-    let beta = norm(b);
-    if beta == 0.0 {
-        return (Gmres { x: vec![C64::ZERO; len], calls: 0, residual: 0.0 }, work);
+    let beta = b.norm();
+    if !(beta > 0.0) {
+        return Ok((Gmres { x: b.zero(), calls: 0, residual: 0.0 }, work));
     }
-    let mut basis: Vec<Vec<C64>> = vec![b.iter().map(|z| z.scale(1.0 / beta)).collect()];
+    let mut first = b.clone();
+    first.scale(1.0 / beta);
+    let mut basis: Vec<V> = vec![first];
+    let mut solved: Vec<V> = Vec::new();
     let mut columns: Vec<Vec<C64>> = Vec::new();
     let (mut cs, mut sn): (Vec<f64>, Vec<C64>) = (Vec::new(), Vec::new());
     let mut g = vec![C64::real(beta)];
-    for j in 0..len {
-        let (mut w, w_op) = op(&basis[j]);
+    let mut history: Vec<f64> = Vec::new();
+    loop {
+        let j = solved.len();
+        let (z, mut w, w_op) = step(&basis[j])?;
         work += w_op;
+        solved.push(z);
         let mut column = vec![C64::ZERO; j + 2];
         for i in 0..=j {
-            let h = basis[i].iter().zip(&w).fold(C64::ZERO, |acc, (a, b)| acc.mul_add(a.conj(), *b));
+            let h = basis[i].dot(&w);
             column[i] = h;
-            for (wk, vk) in w.iter_mut().zip(&basis[i]) {
-                *wk = *wk - h * *vk;
-            }
+            w.axpy(-h, &basis[i]);
         }
-        let below = norm(&w);
+        let below = w.norm();
         column[j + 1] = C64::real(below);
         work += Work(2.0 * (j + 1) as f64 * len as f64 * COMPLEX + len as f64 * (COMPLEX + 1.0) + DIVISION);
         for i in 0..j {
@@ -61,7 +170,13 @@ pub fn gmres(op: &mut dyn FnMut(&[C64]) -> (Vec<C64>, Work), b: &[C64], tol: f64
         }
         let (x, y) = (column[j], column[j + 1]);
         let r = (x.norm_sqr() + y.norm_sqr()).sqrt();
-        let (c, s) = if x.abs() == 0.0 { (0.0, C64::ONE) } else { (x.abs() / r, x.scale(1.0 / x.abs()) * y.conj().scale(1.0 / r)) };
+        let (c, s) = if !(r > 0.0) {
+            (1.0, C64::ZERO)
+        } else if x.abs() == 0.0 {
+            (0.0, C64::ONE)
+        } else {
+            (x.abs() / r, x.scale(1.0 / x.abs()) * y.conj().scale(1.0 / r))
+        };
         cs.push(c);
         sn.push(s);
         column[j] = x.scale(c) + s * y;
@@ -71,8 +186,10 @@ pub fn gmres(op: &mut dyn FnMut(&[C64]) -> (Vec<C64>, Work), b: &[C64], tol: f64
         g.push(-(s.conj() * gj));
         work += Work(j as f64 * 6.0 * COMPLEX + 6.0 * COMPLEX + 3.0 * DIVISION);
         columns.push(column);
-        let residual = g[j + 1].abs() / beta;
-        if residual <= tol || below == 0.0 || j + 1 == len {
+        let residual = g[j + 1].abs();
+        history.push(residual);
+        let stalled = j >= stop.stall && !(residual < history[j - stop.stall]);
+        if residual <= stop.tolerance * beta || !(below > 0.0) || j + 1 >= stop.dimension || stalled {
             let k = j + 1;
             let mut y = vec![C64::ZERO; k];
             for i in (0..k).rev() {
@@ -80,20 +197,18 @@ pub fn gmres(op: &mut dyn FnMut(&[C64]) -> (Vec<C64>, Work), b: &[C64], tol: f64
                 for l in i + 1..k {
                     acc = acc - columns[l][i] * y[l];
                 }
-                y[i] = acc / columns[i][i];
+                y[i] = if columns[i][i] == C64::ZERO { C64::ZERO } else { acc / columns[i][i] };
             }
-            let mut x = vec![C64::ZERO; len];
-            for (l, yl) in y.iter().enumerate() {
-                for (xk, vk) in x.iter_mut().zip(&basis[l]) {
-                    *xk = xk.mul_add(*yl, *vk);
-                }
+            let mut x = b.zero();
+            for (yl, z) in y.iter().zip(&solved) {
+                x.axpy(*yl, z);
             }
             work += Work((k * k) as f64 * COMPLEX + k as f64 * (DIVISION + 2.0 * COMPLEX) + (k * len) as f64 * COMPLEX + len as f64 * MOVED);
-            return (Gmres { x, calls: k, residual }, work);
+            return Ok((Gmres { x, calls: k, residual: residual / beta }, work));
         }
-        basis.push(w.iter().map(|z| z.scale(1.0 / below)).collect());
+        w.scale(1.0 / below);
+        basis.push(w);
     }
-    unreachable!("the loop returns at the dimension at the latest")
 }
 
 #[cfg(test)]

@@ -57,7 +57,7 @@
 //! ‖s_k‖‖l_k‖ times what the populations hold of it. Both are booked by the caller.
 
 use motion_core::units::{KERNEL_TOLERANCE, UNIT_ROUNDOFF};
-use motion_core::{eig_blocks, eig_no_kappa, larger, Lu, Mat, C64};
+use motion_core::{eig_blocks, eig_no_kappa, gmres, larger, Lu, Mat, Stop, Vector, Work, C64};
 use motion_model::Node;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -65,50 +65,6 @@ use std::collections::HashMap;
 /// A field: per registered harmonic its n × n block (row-major, the model basis), empty where zero; harmonics past
 /// its length are zero.
 type Field = Vec<Vec<C64>>;
-
-/// ⟨a, b⟩ = Σ ā·b over the blocks both hold.
-fn dot(a: &Field, b: &Field) -> C64 {
-    let mut s = C64::ZERO;
-    for (x, y) in a.iter().zip(b) {
-        if x.is_empty() || y.is_empty() {
-            continue;
-        }
-        for (p, q) in x.iter().zip(y) {
-            s = s.mul_add(p.conj(), *q);
-        }
-    }
-    s
-}
-
-/// ‖a‖.
-fn norm(a: &Field) -> f64 {
-    a.iter().flatten().map(|z| z.norm_sqr()).sum::<f64>().sqrt()
-}
-
-/// y += α·x.
-fn axpy(y: &mut Field, alpha: C64, x: &Field) {
-    if y.len() < x.len() {
-        y.resize(x.len(), Vec::new());
-    }
-    for (b, xb) in y.iter_mut().zip(x) {
-        if xb.is_empty() {
-            continue;
-        }
-        if b.is_empty() {
-            b.resize(xb.len(), C64::ZERO);
-        }
-        for (p, q) in b.iter_mut().zip(xb) {
-            *p = p.mul_add(alpha, *q);
-        }
-    }
-}
-
-/// x·α.
-fn scale(x: &mut Field, alpha: f64) {
-    for z in x.iter_mut().flatten() {
-        *z = z.scale(alpha);
-    }
-}
 
 /// The blocks below `share` of the field's norm made zero, the trailing zero blocks let go.
 fn trim(x: &mut Field, share: f64) {
@@ -667,96 +623,30 @@ impl Average {
     /// resolvent; it stops there, or where it stalls (the solve is then as good as its vectors make it: the result is
     /// one vector of a subspace, whose quality the outputs' change measures).
     fn resolvent(&mut self, pole: usize, sigma: f64, b: &Field, tolerance: f64) -> Result<Field, String> {
-        let beta = norm(b);
-        if !(beta > 0.0) {
-            return Ok(Vec::new());
-        }
-        let coupled = !self.slots.is_empty() || self.jumps.iter().any(|(d, _)| *d != 0);
-        let mut basis: Vec<Field> = vec![b.clone()];
-        scale(&mut basis[0], 1.0 / beta);
-        let mut solved: Vec<Field> = Vec::new();
-        // The Hessenberg matrix's columns, rotated as they come; the rotations; the right-hand side.
-        let mut columns: Vec<Vec<C64>> = Vec::new();
-        let mut rotations: Vec<(f64, C64)> = Vec::new();
-        let mut rhs = vec![C64::real(beta)];
-        let mut history: Vec<f64> = Vec::new();
-        let span = self.lattice.moves.len();
-        loop {
-            let j = solved.len();
-            let z = self.own_resolvent(pole, sigma, &basis[j])?;
-            self.inner += 1;
-            if !coupled {
-                // P is the resolvent itself.
-                let mut x = z;
-                scale(&mut x, beta);
-                return Ok(x);
-            }
-            let mut w = self.apply(&z);
-            scale(&mut w, -1.0);
-            axpy(&mut w, C64::real(sigma), &z);
-            // A block below `KERNEL_TOLERANCE` of the solve's tolerance of the vector: its part in the residual is
-            // below the solve's own rounding, and carrying it would take every harmonic the weakest element reaches
-            // through the solve.
-            trim(&mut w, KERNEL_TOLERANCE * tolerance);
-            solved.push(z);
-            let mut h = Vec::with_capacity(j + 2);
-            for q in &basis {
-                let c = dot(q, &w);
-                axpy(&mut w, -c, q);
-                h.push(c);
-            }
-            let tail = norm(&w);
-            h.push(C64::real(tail));
-            for (i, &(c, s)) in rotations.iter().enumerate() {
-                let (a, b2) = (h[i], h[i + 1]);
-                h[i] = a.scale(c) + s * b2;
-                h[i + 1] = b2.scale(c) - s.conj() * a;
-            }
-            let (a, b2) = (h[j], h[j + 1]);
-            let denom = (a.norm_sqr() + b2.norm_sqr()).sqrt();
-            let (c, s) = if denom > 0.0 {
-                if a == C64::ZERO {
-                    (0.0, C64::ONE)
-                } else {
-                    let phase = a.scale(1.0 / a.abs());
-                    (a.abs() / denom, phase * b2.conj().scale(1.0 / denom))
-                }
-            } else {
-                (1.0, C64::ZERO)
-            };
-            h[j] = a.scale(c) + s * b2;
-            h[j + 1] = C64::ZERO;
-            rotations.push((c, s));
-            let g = rhs[j];
-            rhs[j] = g.scale(c);
-            rhs.push(-(s.conj() * g));
-            columns.push(h);
-            let residual = rhs[j + 1].abs();
-            history.push(residual);
+        if !self.slots.is_empty() || self.jumps.iter().any(|(d, _)| *d != 0) {
             // Stalled: no lower than it was as many iterations ago as the node has displacements (each iteration
             // carries the vector one displacement further: by then every element has acted).
-            let stalled = j >= span && !(residual < history[j - span]);
-            if residual <= tolerance * beta || stalled || !(tail > 0.0) {
-                break;
-            }
-            scale(&mut w, 1.0 / tail);
-            basis.push(w);
+            let stop = Stop { tolerance, dimension: usize::MAX, stall: self.lattice.moves.len() };
+            let mut step = |v: &Field| {
+                let z = self.own_resolvent(pole, sigma, v)?;
+                self.inner += 1;
+                let mut w = self.apply(&z);
+                w.scale(-1.0);
+                w.axpy(C64::real(sigma), &z);
+                // A block below `KERNEL_TOLERANCE` of the solve's tolerance of the vector: its part in the residual
+                // is below the solve's own rounding, and carrying it would take every harmonic the weakest element
+                // reaches through the solve.
+                trim(&mut w, KERNEL_TOLERANCE * tolerance);
+                Ok((z, w, Work(0.0)))
+            };
+            Ok(gmres(&mut step, b, stop)?.0.x)
+        } else if b.norm() > 0.0 {
+            // P is the resolvent itself.
+            self.inner += 1;
+            self.own_resolvent(pole, sigma, b)
+        } else {
+            Ok(Vec::new())
         }
-        // The triangular solve and x = Σ y_j z_j.
-        let m = solved.len();
-        let mut y = vec![C64::ZERO; m];
-        for i in (0..m).rev() {
-            let mut s = rhs[i];
-            for j in i + 1..m {
-                s = s - columns[j][i] * y[j];
-            }
-            y[i] = if columns[i][i] == C64::ZERO { C64::ZERO } else { s / columns[i][i] };
-        }
-        let mut x: Field = Vec::new();
-        for (yj, z) in y.iter().zip(&solved) {
-            axpy(&mut x, *yj, z);
-        }
-        Ok(x)
     }
 
     /// The populations at `times` and the means at `horizons` of the state that starts as `rho0` (n × n row-major,
@@ -884,28 +774,28 @@ impl Space {
     /// Adds x made orthogonal to the basis (twice) and its image; returns the share of x that was new, zero where
     /// nothing of x is left (less than √u of it: what remains is rounding) and nothing is added.
     fn push(&mut self, average: &mut Average, mut x: Field) -> f64 {
-        let before = norm(&x);
+        let before = x.norm();
         if !(before > 0.0) {
             return 0.0;
         }
         for _ in 0..2 {
             for q in &self.basis {
-                let c = dot(q, &x);
-                axpy(&mut x, -c, q);
+                let c = q.dot(&x);
+                x.axpy(-c, q);
             }
         }
-        let after = norm(&x);
+        let after = x.norm();
         if !(after > UNIT_ROUNDOFF.sqrt() * before) {
             return 0.0;
         }
-        scale(&mut x, 1.0 / after);
+        x.scale(1.0 / after);
         let image = average.apply(&x);
         let m = self.basis.len();
         for (row, q) in self.h.iter_mut().zip(&self.basis) {
-            row.push(dot(q, &image));
+            row.push(q.dot(&image));
         }
-        let mut new: Vec<C64> = self.images.iter().map(|a| dot(&x, a)).collect();
-        new.push(dot(&x, &image));
+        let mut new: Vec<C64> = self.images.iter().map(|a| x.dot(a)).collect();
+        new.push(x.dot(&image));
         debug_assert_eq!(new.len(), m + 1);
         self.h.push(new);
         self.basis.push(x);
@@ -921,25 +811,25 @@ impl Space {
         for s in 0..n {
             carrier[0][s * n + s] = C64::ONE;
         }
-        let whole = norm(&carrier);
+        let whole = carrier.norm();
         for _ in 0..2 {
             for q in &self.basis {
-                let c = dot(q, &carrier);
-                axpy(&mut carrier, -c, q);
+                let c = q.dot(&carrier);
+                carrier.axpy(-c, q);
             }
         }
-        let left = norm(&carrier);
+        let left = carrier.norm();
         let with_carrier = left > UNIT_ROUNDOFF.sqrt() * whole;
         let mut basis: Vec<&Field> = self.basis.iter().collect();
         let mut h_rows = self.h.clone();
         if with_carrier {
-            scale(&mut carrier, 1.0 / left);
+            carrier.scale(1.0 / left);
             let image = average.apply(&carrier);
             for (row, q) in h_rows.iter_mut().zip(&self.basis) {
-                row.push(dot(q, &image));
+                row.push(q.dot(&image));
             }
-            let mut new: Vec<C64> = self.images.iter().map(|a| dot(&carrier, a)).collect();
-            new.push(dot(&carrier, &image));
+            let mut new: Vec<C64> = self.images.iter().map(|a| carrier.dot(a)).collect();
+            new.push(carrier.dot(&image));
             h_rows.push(new);
             basis.push(&carrier);
         }
@@ -951,7 +841,7 @@ impl Space {
         let (h_norm, _) = h.norm_frobenius();
         let (e, _) = eig_no_kappa(&h).map_err(|e| format!("约化方程的本征分解失败（{} 维，{} 次迭代）", e.dimension, e.iterations))?;
         // y(0) = Q†X(0); c = S⁻¹y(0).
-        let y0: Vec<C64> = basis.iter().map(|q| dot(q, start)).collect();
+        let y0: Vec<C64> = basis.iter().map(|q| q.dot(start)).collect();
         let (c, _) = e.left.apply(&y0);
         // A growing Ritz value reflected.
         let theta: Vec<C64> = e.values.iter().map(|z| if z.re > 0.0 { C64::new(-z.re, z.im) } else { *z }).collect();

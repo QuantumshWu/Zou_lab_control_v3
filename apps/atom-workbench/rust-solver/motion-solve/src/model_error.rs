@@ -82,7 +82,7 @@ use crate::looks::{quantile, ModelAccount, MODEL_INVALID, MODEL_READ_FAILED};
 use crate::setup::Setup;
 use motion_atom::STATES;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES, POPULATION_TARGET, UNIT_ROUNDOFF};
-use motion_core::{gmres, larger, Lu, Mat, Vec3, Work, C64, COMPLEX, MOVED};
+use motion_core::{gmres, larger, Lu, Mat, Stop, Vec3, Work, C64, COMPLEX, MOVED};
 use motion_model::{Making, Model, Node, Retained};
 use motion_stats::Quantity;
 use rayon::prelude::*;
@@ -286,12 +286,12 @@ fn point(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass
         work += w;
         let (b, w) = solve(sg.data.iter().map(|z| -*z).collect());
         work += w;
-        let mut op = |x: &[C64]| {
+        let mut step = |x: &Vec<C64>| {
             let (s, w1) = series.apply(&as_mat(x), m);
             let (y, w2) = solve(s.data);
-            (y, w1 + w2)
+            Ok((x.clone(), y, w1 + w2))
         };
-        let (solved, w) = gmres(&mut op, &b, tolerance());
+        let (solved, w) = gmres(&mut step, &b, Stop { tolerance: tolerance(), dimension: b.len(), stall: b.len() })?;
         work += w;
         if !(solved.residual <= tolerance()) {
             return Err(format!("{m} 阶稳态的 GMRES 在 {} 次后残差 {:.1e}，未到 {:.1e}", solved.calls, solved.residual, tolerance()));
