@@ -49,6 +49,25 @@ class AdaptiveRefinement(unittest.TestCase):
         self.assertAlmostEqual(result["loss_bound_percent"], with_glare["loss_bound_percent"], places=6)
         self.assertEqual(result["exposures"], with_glare["exposures"])
 
+    def test_a_bright_asymmetric_line_is_fitted_about_its_top_and_meets_the_goal(self):
+        # A steep side and a long tail, bright over its noise: the Gaussian misses the readings across the
+        # design by far more than they scatter (a real run took the limit, 240, on 14 such sites).
+        def skewed(f):
+            f = np.asarray(f, dtype=float)
+            return 1000*np.exp(-.5*((f-CENTER)/np.where(f < CENTER, 3., 12.))**2)
+        frequencies = np.arange(100, 191, 2)
+        top = np.arange(CENTER-3, CENTER+3, .001)
+        peak = top[np.argmax(skewed(top))]
+        for seed in range(3):
+            rng = np.random.default_rng(seed)
+            result = refine_peak(frequencies, skewed(frequencies), lambda f: float(skewed(f)) + rng.normal(0, 2),
+                                 mode="intensity", tolerance=5)
+            self.assertTrue(result["converged"], result)
+            self.assertIn("not Gaussian", str(result["review"]))
+            self.assertLessEqual(result["exposures"], MAX_EXPOSURES // 2)
+            true_loss = 100*(1-float(skewed(result["measured_peak_hz"]))/float(skewed(peak)))
+            self.assertLessEqual(true_loss, result["loss_bound_percent"])
+
     def test_a_clear_line_is_confirmed_on_the_first_look(self):
         result = self.run_peak("intensity", 20)
         self.assertTrue(result["converged"], result)

@@ -31,6 +31,18 @@ OUTLIER_ERRORS = 10.
 RECENTRES = 3
 MODEL = "gaussian_offset"
 LIMIT = "Exposure limit reached before the requested precision was established"
+#: How many times more the settings' means may scatter than their repeats say and still shrink with more
+#: repeats: drift between settings, which interleaved repeats average down (a real run's settings scatter
+#: two to four times more than their repeats say, ``_points``).  Scatter beyond it is the line's shape --
+#: a response the Gaussian does not follow -- which no number of repeats takes away.
+REDUCIBLE_SCATTER = 4.
+#: How many times the design may halve about the line's top when the Gaussian does not follow the line across
+#: it: near its top any smooth peak is a Gaussian, so the fit on the settings about the top alone places the
+#: peak and its curvature.
+NARROWINGS = 3
+SHAPE = ("The line's shape, not noise, limits the precision even on the settings about its top: its readings "
+         "stand off the fitted line by far more than their repeats scatter, so more exposures cannot meet the "
+         "tolerance")
 
 
 def _fit(x, y, warm):
@@ -115,6 +127,31 @@ def coarse_line(coarse_hz, coarse_curve):
     peak, _note = measured_peak(coarse_hz, coarse_curve)
     warm = _coarse_line(coarse_hz, coarse_curve, peak)
     return warm[3], warm[2]
+
+
+def _top_width(readings, kept, warm, values, floor, critical):
+    """The top's width at the narrowest its readings allow, ``(width, narrowest)`` in Hz: the width of the
+    Gaussian of the line's height above ``floor`` that curves as the fit through the top's settings does.
+
+    About its top alone a line's height, offset and width trade off and each is loose, but the curvature
+    ``amplitude / sigma**2`` they make is not: its error is read by leaving out each setting in turn
+    (jackknife), so it needs no shape beyond a smooth top."""
+    def curvature(v):
+        return v["amplitude"] / v["sigma"] ** 2
+    height = values["amplitude"] + values["offset"] - floor
+    bent = curvature(values)
+    if not height > 0 or not bent > 0:
+        return 0., 0.
+    others = []
+    for hz in kept:
+        rest, _errors, _why = _fit(*_points(readings, [other for other in kept if other != hz]), warm)
+        if rest is not None:
+            others.append(curvature(rest))
+    if len(others) < len(kept) - 1:
+        return float(np.sqrt(height / bent)), 0.
+    others = np.asarray(others)
+    error = np.sqrt((len(others) - 1) / len(others) * np.sum((others - others.mean()) ** 2))
+    return float(np.sqrt(height / bent)), float(np.sqrt(height / (bent + critical * error)))
 
 
 def _loss(distance, narrowest):
@@ -238,6 +275,8 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
     looks = recentred = shifted = 0
     #: Settings measured besides the design, toward the least cross-talk.
     extra = set()
+    #: The design's width over the line's: below one once the fit keeps to the settings about the top.
+    narrow = 1.
     repeats = FIRST_REPEATS
     while looks < LOOKS:
         window = [hz for hz in window if hz not in dropped]
@@ -260,10 +299,13 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
                     if not np.isfinite(value):
                         raise ValueError(f"Non-finite waveguide signal at {hz} Hz")
                     samples.append(value)
+        # Once narrowed, the fit takes the settings about the top alone.
+        inside = lambda hz: hz not in dropped and (narrow == 1 or window[0] <= hz <= window[-1])
         while True:
-            used = sorted(hz for hz in readings if hz not in dropped)
+            used = sorted(hz for hz in readings if inside(hz))
             values, errors, why = _fit(*_points(readings, used), warm)
-            if values is None or len(used) <= 6:
+            # About the top alone the settings are judged by the whole design's fit, which they passed.
+            if values is None or len(used) <= 6 or narrow < 1:
                 break
             # Each setting is judged against the line the others make (its deleted residual): with it in,
             # one wrong reading drags the whole line toward itself and hides among the rest. The yardstick
@@ -290,16 +332,18 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
         if watch is not None:
             fitted = values
             watch(readings, None if fitted is None else lambda hz: _line(hz, fitted))
-        x, y = _points(readings, [hz for hz in readings if hz not in dropped])
+        kept = sorted(hz for hz in readings if inside(hz))
+        x, y = _points(readings, kept)
         if values is None:
             reason = f"The line shape could not be fitted: {why}"
-            chosen = int(max((hz for hz in readings if hz not in dropped), key=lambda hz: np.mean(readings[hz])))
+            chosen = int(max(kept, key=lambda hz: np.mean(readings[hz])))
             break
         center, sigma = float(values["center"]), abs(float(values["sigma"]))
         warm = _warm(center, sigma, values["amplitude"], values["offset"])
         critical = t.isf(.025 / LOOKS, max(len(x) - 4, 1))
         chosen = int(round(center / quantum)) * quantum
-        if values["amplitude"] - critical * errors["amplitude"] <= 0:
+        # About the top alone the height and the offset trade off: there the line need only open downward.
+        if (values["amplitude"] <= 0 if narrow < 1 else values["amplitude"] - critical * errors["amplitude"] <= 0):
             # The coarse sweep saw a line the fine readings do not yet hold above their noise. Settings that
             # read flat may sit on the top of a line broader than the coarse sweep made it (one noisy
             # coarse sample narrows its half maximum): the design widens first, then takes more repeats;
@@ -309,21 +353,22 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
             if recentred < RECENTRES:
                 recentred += 1
                 design_sigma *= 2
-                window = _design(float(np.mean(window)), design_sigma, quantum)
+                window = _design(float(np.mean(window)), design_sigma * narrow, quantum)
                 continue
             looks += 1
             repeats = 2 * max(len(readings[hz]) for hz in window)
             continue
         reason = LIMIT
-        placed = window[0] <= center <= window[-1] and abs(center - np.mean(window)) <= .5 * sigma
-        if not placed or not .5 <= sigma / design_sigma <= 2:
+        placed = window[0] <= center <= window[-1] and abs(center - np.mean(window)) <= .5 * sigma * narrow
+        # About the top alone the fit's width is loose, and the design's is set by the narrowing.
+        if not placed or narrow == 1 and not .5 <= sigma / design_sigma <= 2:
             if recentred == RECENTRES:
                 reason = "The fitted line keeps moving off the measured settings; inspect the curve"
                 break
             # The design follows the line the fine readings found; the earlier readings stay in the fit.
             recentred += 1
-            design_sigma = sigma
-            window = _design(center, sigma, quantum)
+            design_sigma = sigma if narrow == 1 else design_sigma
+            window = _design(center, design_sigma * narrow, quantum)
             continue
         looks += 1
         if mode == "crosstalk":
@@ -341,6 +386,8 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
             continue
         distance = critical * errors["center"] + abs(chosen - center)
         narrowest = sigma - critical * errors["sigma"]
+        if narrow < 1:
+            sigma, narrowest = _top_width(readings, kept, warm, values, floor, critical)
         if mode == "frequency":
             bound = int(np.ceil(distance))
             allowed = tolerance
@@ -350,10 +397,39 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
         if bound <= tolerance:
             reason = ""
             break
-        # The interval narrows as one over the root of the repeats: take what it says the tolerance needs.
-        shrink = critical * errors["center"] / max(allowed - abs(chosen - center), 1e-9 * allowed)
-        repeats = int(np.ceil(max(2., 1.2 * shrink ** 2) * max(len(readings[hz]) for hz in window)))
+        # The centre's error is read from how the settings' means scatter about the line; repeats shrink only
+        # the part noise and drift make of it (``REDUCIBLE_SCATTER``).  What stays is the line's shape: when it
+        # alone keeps the bound past the tolerance, more repeats only spend exposures (a run of bright,
+        # asymmetric lines took the limit, 240, on each of 14 sites, 2026-12-08).  Near its top the line is a
+        # Gaussian whatever its wings do: the design halves about the top and the fit keeps to it.
+        scatter = float(np.sum((y - _line(x, values)) ** 2) / max(len(x) - 4, 1))
+        repeated = [np.var(readings[hz], ddof=1) / len(readings[hz]) for hz in kept if len(readings[hz]) > 1]
+        noise = REDUCIBLE_SCATTER ** 2 * float(np.mean(repeated)) if repeated else scatter
+        fixed = np.sqrt(max(scatter - noise, 0.) / scatter) if scatter > 0 else 0.
+        # (The setting's rounding to the command quantum alone may already exceed the tolerance: that is no
+        # shape's doing, and is left to the exposure limit as before.)
+        off = abs(chosen - center)
+        if fixed > .5 and narrow > .5 ** NARROWINGS:
+            # The shape makes most of the scatter: the fit is not the line here.
+            # The top is where the readings are brightest, not the centre of a line that misses them.
+            floor = float(values["offset"]) if narrow == 1 else floor
+            narrow /= 2
+            recentred = 0
+            looks -= 1
+            window = _design(float(max(kept, key=lambda hz: np.mean(readings[hz]))), design_sigma * narrow, quantum)
+            repeats = FIRST_REPEATS
+            continue
+        if off < allowed <= critical * errors["center"] * fixed + off:
+            reason = SHAPE
+            break
+        # The rest narrows as one over the root of the repeats: take what the tolerance needs of it.
+        reach = (allowed - off) / (critical * errors["center"])
+        factor = (1 - fixed ** 2) / max(reach ** 2 - fixed ** 2, 1e-12)
+        repeats = int(np.ceil(max(2., 1.2 * factor) * max(len(readings[hz]) for hz in window)))
     review = [reason] if reason else []
+    if narrow < 1 and values is not None:
+        review.append("The line is not Gaussian across the design: its peak is fitted on the settings within "
+                      f"{window[0]}-{window[-1]} Hz alone")
     if dropped:
         review.append("Left out settings that stand off the line shape by more than "
                       f"{OUTLIER_ERRORS:g} times the others' typical miss: " + ", ".join(f"{hz} Hz" for hz in sorted(dropped)))
