@@ -110,9 +110,8 @@ export const MAXIMUM_LASERS=8;
 export const SCENE_VERSION=4;
 /** The tweezer (tweezer.ts): the trap motion holds the atom in, a section of the scene of its own. Its beam is a
  * Gaussian beam focused at the atom, given by its wavelength and by power with a waist or a numerical aperture;
- * `beam.enabled` says whether the scene has a tweezer. Its reflection, when it has one, is the beam's
- * retro-reflection (reflection.ts), derived from the beam wherever the scene is resolved. */
-export interface Tweezer { beam: Laser; reflection?: Laser }
+ * `beam.enabled` says whether the scene has a tweezer. It has no reflection: the trap's light is this one beam. */
+export interface Tweezer { beam: Laser }
 export interface Scene {
   version: typeof SCENE_VERSION; name: string; fields: MagneticField[];
   /** The lasers of the scene's list; the tweezer is not one of them. */
@@ -212,9 +211,9 @@ export const DEFAULT_TWEEZER_WAVELENGTH_NM=852;
  * frequency and reflection helpers take one, may have none). */
 export type LightScene=Pick<Scene,'lasers'>&Partial<Pick<Scene,'tweezer'>>;
 /** Every beam of the scene, in the one order all that reads its light takes them (the analysis, the master model,
- * the views): the tweezer's beam and its reflection, then the lasers of the list. */
+ * the views): the tweezer's beam, then the lasers of the list. */
 export function lights(scene:LightScene):Laser[]{
-  const t=scene.tweezer;return t?[t.beam,...(t.reflection?[t.reflection]:[]),...scene.lasers]:scene.lasers;
+  const t=scene.tweezer;return t?[t.beam,...scene.lasers]:scene.lasers;
 }
 /** The population accuracy of every solve: an absolute error of 0.01 in probability
  * units (1%), sent with each request. */

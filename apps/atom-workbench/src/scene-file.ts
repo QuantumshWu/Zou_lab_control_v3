@@ -137,18 +137,15 @@ function motion(value:unknown):MotionSettings{
   if(m.o.device!==undefined)m.choice('device',['gpu','cpu'] as const);
   return {enabled:m.boolean('enabled'),temperatureUK:m.number('temperatureUK',Number.MIN_VALUE),temperatureUnit:m.choice('temperatureUnit',TEMPERATURE_UNITS)};
 }
-/** The tweezer's section: its beam, a laser's fields, and its reflection when it has one. */
+/** The tweezer's section: its beam, a laser's fields. */
 function tweezer(value:unknown,id:(r:Reader)=>string):Tweezer{
-  const t=Reader.of(value,'tweezer',['beam'],['reflection']),beam=laser(t.o.beam,'tweezer.beam',id);
+  const t=Reader.of(value,'tweezer',['beam'],[]),beam=laser(t.o.beam,'tweezer.beam',id);
   if(beam.reflection)fail('tweezer.beam','不能是反射光');
-  if(!t.has('reflection'))return {beam};
-  const reflection=laser(t.o.reflection,'tweezer.reflection',id);
-  if(reflection.reflection?.of!==beam.id)fail('tweezer.reflection.reflection.of','应为光镊光束的 ID');
-  return {beam,reflection};
+  return {beam};
 }
 /** A version 3 file as a version 4 one. There the tweezer was the laser `tweezerId` named: it leaves the list for the
- * tweezer's section, with its reflection; named a reflection, the trap's light was that pair all the same, and its
- * source is the beam. A file that named none gets the default tweezer, off. */
+ * tweezer's section; named a reflection, its source is the beam. The tweezer has no reflection: the beam's is
+ * dropped. A file that named none gets the default tweezer, off. */
 function fromVersion3(input:Obj):Obj{
   const {tweezerId,...rest}=input,list=input.lasers;
   if(!Array.isArray(list))return {...rest,version:SCENE_VERSION};
@@ -164,7 +161,7 @@ function fromVersion3(input:Obj):Obj{
     return {...rest,version:SCENE_VERSION,tweezer:{beam:{...defaultTweezer(),id,enabled:false}}};
   }
   const reflection=lasers.find(l=>l&&typeof l==='object'&&(l.reflection as Obj|undefined)?.of===beam.id);
-  return {...rest,version:SCENE_VERSION,lasers:lasers.filter(l=>l!==beam&&l!==reflection),tweezer:{beam,...(reflection?{reflection}:{})}};
+  return {...rest,version:SCENE_VERSION,lasers:lasers.filter(l=>l!==beam&&l!==reflection),tweezer:{beam}};
 }
 const DYNAMICS_REQUIRED=['initialStateId','monitoredStateIds','monitoredGroupIds','durationUs','durationUnit','samples','meanHorizonUs','motion'];
 

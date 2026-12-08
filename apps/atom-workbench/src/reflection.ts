@@ -96,14 +96,6 @@ export function addReflection(scene:Listed,source:Laser):Laser{
   try{resolveSceneFrequencies(scene);}catch(error){scene.lasers.splice(scene.lasers.indexOf(reflection),1);throw error;}
   return reflection;
 }
-/** The tweezer's reflection, put in (the default mirror) or taken away; its mirror is kept nowhere once away. */
-export function setTweezerReflection(scene:Pick<Scene,'lasers'|'tweezer'|'referenceFrequencies'>,on:boolean):void{
-  const tweezer=scene.tweezer;
-  if(!on){delete tweezer.reflection;return;}
-  if(tweezer.reflection)return;
-  tweezer.reflection=newReflection(scene,tweezer.beam);
-  try{resolveSceneFrequencies(scene);}catch(error){delete tweezer.reflection;throw error;}
-}
 /** 解除关联: the reflection becomes an independent laser with the beam it has now, its frequency
  * defined as its source's is (the same carrier, bit for bit); it moves to the end of the list, so
  * every other laser keeps its place and colour. */

@@ -33,14 +33,13 @@ import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,t
 import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
 import {lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
-import {addReflection,detachReflection,reflectionOf,setTweezerReflection,sourceOf} from './reflection.js';
+import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {MOTION_AXES,motionRefusal,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
 import {AXIS_INKS,MOTION_INKS,PHOTON_INKS,PHOTON_TOTAL_WIDTH,TOTAL_INK,TOTAL_WIDTH,bindDistribution,bindSeries,distributionChart,distributions,lengthText,motionSeries,photonSeries,placeOnTitleRow,rootMeanSquare,seriesChart} from './motion-chart.js';
 import type {PhotonMode} from './motion-chart.js';
-import {tweezerLight} from './tweezer.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
 import {incidentTransitions,laserEmits,laserReferenceStateId,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
@@ -235,7 +234,7 @@ function activeLaser(_line?:SpectralLine):Laser|undefined{
 function selectedLight():Laser|undefined{return selection.kind==='tweezer'?scene.tweezer.beam:selection.kind==='laser'?scene.lasers.find(l=>l.id===selection.id):undefined;}
 /** A beam picked where it is drawn (a chart's arrow, the 3D view, a legend): its laser, or the tweezer for either of its beams. */
 function pickLight(id:string):void{
-  if(tweezerLight(scene,id))pick({kind:'tweezer',id:scene.tweezer.beam.id});
+  if(scene.tweezer.beam.id===id)pick({kind:'tweezer',id:scene.tweezer.beam.id});
   else if(scene.lasers.some(l=>l.id===id))pick({kind:'laser',id});
 }
 /** A reference frequency as the levels chart reads a beam: its frequency, no intensity, no geometry. */
@@ -682,7 +681,7 @@ function lightShiftField(chart:HTMLElement,l:Laser):void{
   chart.append(mixingWarning);refreshMixing(l);
 }
 /** The tweezer's parameters (tweezer.ts): its beam -- wavelength, power, waist or NA --, its direction and
- * polarization, and its reflection: a mirror's (reflection.ts), put in or taken away by a switch. */
+ * polarization. It has no reflection. */
 function tweezerInspector():void{
   const fields=inspectorFields,trap=scene.tweezer,l=trap.beam,scope=`laser:${l.id}`,after=()=>{renderInspector();renderObjects();update();};normalizeLaserIntensity(l);
   const beam=group('光束');
@@ -691,9 +690,6 @@ function tweezerInspector():void{
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
   directionSection(group('方向'),l,'laser');
   polarizationSection(l);
-  const m=group('反射');
-  bindField(fields,m,'inspector',()=>({name:'tweezer-reflection',label:'反射光',kind:'boolean',value:!!trap.reflection}),v=>setTweezerReflection(scene,v===true),{scope,after});
-  if(trap.reflection)mirrorFields(m,trap.reflection);
   lightShiftField(group('能级图'),l);
 }
 /** 方向's 反射光 (reflection.ts): a mirror far away that sends this light straight back. A light with one selects it
@@ -1451,7 +1447,7 @@ function renderSpaceLegend(a:Analysis):void{
   const fields=scene.fields.filter(f=>f.enabled&&f.magnitudeG>0),zero=a.fieldMagnitudeG===0;
   // A reflection's swatch is dashed, as its beam is drawn.
   const swatch=(colour:string,thick=false,dashed=false)=>`<span class="legend-swatch${thick?' thick':''}" style="background:${dashed?`repeating-linear-gradient(90deg, ${colour} 0 3px, transparent 3px 5px)`:colour}"></span>`;
-  const isSelected=(kind:'field'|'laser',id:string)=>kind==='laser'&&selection.kind==='tweezer'?tweezerLight(scene,id):selection.kind===kind&&selection.id===id;
+  const isSelected=(kind:'field'|'laser',id:string)=>kind==='laser'&&selection.kind==='tweezer'?scene.tweezer.beam.id===id:selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
   for(const l of lights(scene).filter(l=>l.enabled))

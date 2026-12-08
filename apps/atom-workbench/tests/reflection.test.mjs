@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_LASERS,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {analyze,captureLaserFrequencyAnchor,drivingLasers,laserIntensityMWcm2,polarization,resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
-import {addReflection,detachReflection,partnerOf,reflectionOf,setTweezerReflection,sourceOf} from '../dist/js/atom-workbench/src/reflection.js';
+import {addReflection,detachReflection,partnerOf,reflectionOf,sourceOf} from '../dist/js/atom-workbench/src/reflection.js';
 import {directionVector} from '../dist/js/atom-workbench/src/direction.js';
 import {laserWaistUm,setLaserIntensityMode,writeLaserIntensity} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {setFrequencyBase} from '../dist/js/atom-workbench/src/laser-frequency.js';
@@ -185,24 +185,17 @@ function byHand(source,reflection){
     direction:{reference:structuredClone(d.reference),thetaDeg:180-d.thetaDeg,phiDeg:d.phiDeg>0?d.phiDeg-180:d.phiDeg+180},
     polarizationAngleDeg:axis,ellipticityDeg:mirror.quarterWave?source.ellipticityDeg:0-source.ellipticityDeg,phaseDeg:phase};
 }
-test('the export: a reflection is an ordinary beam -- its master model is that of the same beam written by hand; with motion the tweezer one is refused',()=>{
+test('the export: a reflection is an ordinary beam -- its master model, with motion too, is that of the same beam written by hand',()=>{
   for(const quarterWave of [false,true]){
     const {scene,source,reflection}=pair({reference:{kind:'angles',thetaDeg:37,phiDeg:21},thetaDeg:28,phiDeg:-117},{psi:24,chi:31,phase:40,quarterWave,plate:-63,reflectivity:.64,mirrorPhase:73});
     const hand=structuredClone(scene);hand.lasers[1]=byHand(source,reflection);
     assert.deepEqual(buildFullMasterModel(scene),buildFullMasterModel(hand),quarterWave?'λ/4':'plain');
   }
-  // The tweezer and its reflection: the reflection is the laser written by hand. With motion the engine
-  // takes no second beam at the tweezer's frequency, so the scene is refused with its reason.
-  const scene=defaultScene();scene.lasers=[];setTweezerReflection(scene,true);const tweezer=scene.tweezer.beam,reflection=scene.tweezer.reflection;
-  assert.equal(reflection.reflection.of,'tweezer');assert.equal(reflectionOf(scene,tweezer),reflection);assert.deepEqual(roundtrip(scene).tweezer.reflection,reflection);
-  assert.throws(()=>addReflection(scene,tweezer),/不在激光列表中/);assert.throws(()=>detachReflection(scene,reflection),/不在激光列表中/);
-  const hand=structuredClone(scene);delete hand.tweezer.reflection;hand.lasers=[byHand(tweezer,reflection)];
-  assert.deepEqual(buildFullMasterModel(scene).drives,buildFullMasterModel(hand).drives);
-  const motion={axis:'3d',temperatureUK:30};
-  assert.throws(()=>buildFullMasterModel(scene,scene.dynamics,motion),/运动中光镊不能有反射光/);
-  // Taken away, the tweezer is its beam alone.
-  setTweezerReflection(scene,false);assert.equal(scene.tweezer.reflection,undefined);
-  const model=buildFullMasterModel(scene,scene.dynamics,motion);assert.equal(model.motion.trapBeamId,'tweezer');assert.equal(model.motion.beams.length,1);
+  // With motion: a laser's reflection is a Gaussian beam of the motion block like the one written by hand.
+  const scene=defaultScene(),source=scene.lasers[0],reflection=addReflection(scene,source);
+  const hand=structuredClone(scene);hand.lasers[scene.lasers.indexOf(reflection)]=byHand(source,reflection);
+  const motion={axis:'3d',temperatureUK:30},model=buildFullMasterModel(scene,scene.dynamics,motion);
+  assert.deepEqual(model,buildFullMasterModel(hand,hand.dynamics,motion));assert.equal(model.motion.trapBeamId,scene.tweezer.beam.id);
 });
 
 test('the MOT pair written by hand -- σ⁺ about its own k along +z and along −z, the second at phase 180° in its own frame -- is the λ/4 reflection; σ⁻ along −z is the plain one',()=>{

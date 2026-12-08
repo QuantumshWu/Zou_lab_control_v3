@@ -10,7 +10,6 @@ import {laserWaistUm,normalizeLaserIntensity,setLaserIntensityMode,writeLaserPow
 import {directionVector,invert,rotate} from '../dist/js/atom-workbench/src/direction.js';
 import {MOTION_FRAME,motionRefusal,motionRequest,motionTemperatureReading,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
 import {tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
-import {setTweezerReflection} from '../dist/js/atom-workbench/src/reflection.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,PGC1D,PGC3D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
@@ -63,8 +62,6 @@ test('the tweezer is a section of the scene, not a laser: motion needs it on and
   tweezer.enabled=true;
   writeLaserPower(tweezer,0,'mW');assert.equal(tweezerRefusal(scene),'运动需要光镊：光镊功率为零。');writeLaserPower(tweezer,4,'mW');
   setLaserIntensityMode(tweezer,'na');assert.equal(tweezerRefusal(scene),'','NA mode is a Gaussian beam focused at the atom');
-  // The trap's light is its one beam (motion-atom request.rs `validate`): a reflection is refused before the solve.
-  setTweezerReflection(scene,true);assert.equal(motionRefusal(scene),'运动中光镊不能有反射光。');setTweezerReflection(scene,false);assert.equal(motionRefusal(scene),'');
   // Off, nothing is refused.
   tweezer.enabled=false;scene.dynamics.motion.enabled=false;assert.equal(motionRefusal(scene),'');
 });

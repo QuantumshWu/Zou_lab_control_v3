@@ -75,13 +75,13 @@ test('a file in another format is refused cleanly, naming what does not match',(
 // A version 3 file's tweezer was one of its lasers, named by tweezerId (scene-file.ts fromVersion3).
 test('a version 3 file opens as the same scene, its tweezer moved from the laser list to the tweezer section',()=>{
   const current=()=>JSON.parse(JSON.stringify(roundtrip(defaultScene())));
-  const old=(change=()=>{})=>{const f=current(),{tweezer,...rest}=f,v3={...rest,version:3,lasers:[...f.lasers,tweezer.beam,...(tweezer.reflection?[tweezer.reflection]:[])],tweezerId:tweezer.beam.id};change(v3);return v3;};
+  const old=(change=()=>{})=>{const f=current(),{tweezer,...rest}=f,v3={...rest,version:3,lasers:[...f.lasers,tweezer.beam],tweezerId:tweezer.beam.id};change(v3);return v3;};
   assert.deepEqual(validateScene(old()),roundtrip(defaultScene()),'the same scene');
-  // Its reflection goes with it, whichever of the pair the file named.
+  // The tweezer has no reflection: the file's is dropped, whichever of the pair it named.
   const mirrored=named=>old(f=>{const beam=f.lasers.find(l=>l.id==='tweezer');f.lasers.push({...beam,id:'back',name:'反射',reflection:{of:'tweezer',reflectivity:.5,phaseDeg:0,quarterWave:false}});f.tweezerId=named;});
   for(const named of ['tweezer','back']){
     const loaded=validateScene(mirrored(named));
-    assert.deepEqual(loaded.lasers.map(l=>l.id),['probe']);assert.equal(loaded.tweezer.beam.id,'tweezer');assert.equal(loaded.tweezer.reflection.id,'back');assert.equal(loaded.tweezer.reflection.reflection.of,'tweezer');
+    assert.deepEqual(loaded.lasers.map(l=>l.id),['probe']);assert.equal(loaded.tweezer.beam.id,'tweezer');assert.deepEqual(Object.keys(loaded.tweezer),['beam']);
   }
   // A tweezer that followed a line, given by its intensity: the same light, written as the section writes it.
   const linked=old(f=>{const t=f.lasers.find(l=>l.id==='tweezer');t.frequency={base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:-5e6};t.frequencyUnit='THz';t.intensityMode='intensity';t.intensityMWcm2=1.25e8;});
