@@ -12,7 +12,7 @@ from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA
 from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
 from zlc_data.units import DEFAULT_UNITS
 
-from .outputs import DISCOVERY_MAP, MAP_CONTRACT, NODE_NAME
+from .outputs import DISCOVERY_MAP, FREQUENCIES_CONTRACT, NODE_NAME
 from .task import ScanSettings, WaveguideFrequencyCalibration
 
 
@@ -84,7 +84,8 @@ def _build(*, addressing, addressing_key, camera, camera_key, source_signal="", 
 LOGIC_NODE = NodeType(
     NODE_NAME, NodeKind.TASK, SCHEMA,
     description="Sweep a single addressing tone, discover fixed bright spots on the waveguide output facet, "
-                "then resolve each spot's frequency response. Saves the measured map and curves for Figure review.",
+                "then resolve each spot's frequency response. Saves the measured map and curves for Figure review, and "
+                "final/waveguide_frequencies.json: each confirmed waveguide's frequency and sensor position.",
     device_requirements=(
         DeviceRequirement("addressing.tone", "addressing", ("configuration",)),
         DeviceRequirement("camera.adapter", "camera", CAMERA_PROTECTED_FIELDS),
@@ -95,6 +96,6 @@ LOGIC_NODE = NodeType(
     editor_facts=_editor_facts,
     node_previews=(NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
                    NodePreviewSpec(DISCOVERY_MAP, "image")),
-    artifact_outputs=(ArtifactOutputSpec("artifact_path", MAP_CONTRACT),),
+    artifact_outputs=(ArtifactOutputSpec("artifact_path", FREQUENCIES_CONTRACT),),
     build=_build,
 )

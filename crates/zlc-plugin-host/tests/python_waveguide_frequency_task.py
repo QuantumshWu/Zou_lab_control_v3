@@ -226,7 +226,7 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(LOGIC_NODE.api_name, "waveguide_frequency_calibration")
         result = self.task.execute(self.context)
         self.assertEqual(result["sites_detected"], 2)
-        document = json.loads(Path(result["artifact_path"]).read_text())
+        document = json.loads((self.context.run_directory / "waveguide_map.json").read_text())
         self.assertEqual([s["measured_peak_hz"] for s in document["sites"]], [133, 177])
         np.testing.assert_allclose([(s["sensor_x_px"], s["sensor_y_px"]) for s in document["sites"]], [(34, 26), (86, 56)], atol=0.1)
         self.assertFalse(any(s["review"] for s in document["sites"]))
@@ -236,6 +236,23 @@ class CalibrationTaskTest(Rested):
         self.assertGreater(self.context.plots["site_1_fine"]["data"]["data"]["values"].shape[0], 1)
         self.assertEqual(self.card.frequency, 99)
         self.assertFalse(self.camera.capture_state())
+
+    def test_the_final_file_holds_each_confirmed_waveguide_and_its_frequency(self):
+        result = self.task.execute(self.context)
+        path = Path(result["artifact_path"])
+        self.assertEqual(path, self.context.run_directory / "final" / "waveguide_frequencies.json")
+        document = json.loads(path.read_text())
+        self.assertEqual(document["format"], "zlc.waveguide-frequencies")
+        self.assertEqual([(row["site"], row["frequency_hz"]) for row in document["waveguides"]], [(1, 133), (2, 177)])
+        np.testing.assert_allclose([(row["sensor_x_px"], row["sensor_y_px"]) for row in document["waveguides"]],
+                                   [(34, 26), (86, 56)], atol=0.1)
+
+    def test_a_waveguide_whose_peak_is_unconfirmed_is_only_in_the_map(self):
+        self.camera.facet.resonances = (131, 138)  # closer than the minimum spacing: neither confirmed
+        result = self.task.execute(self.context)
+        self.assertEqual(json.loads(Path(result["artifact_path"]).read_text())["waveguides"], [])
+        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
+        self.assertEqual([row["measured_peak_hz"] for row in rows], [131, 138])
 
     def test_every_exposure_is_live_and_the_response_image_grows_during_the_sweep(self):
         self.task.execute(self.context)
@@ -319,7 +336,7 @@ class CalibrationTaskTest(Rested):
         self.camera.facet.width_hz = .4
         self.camera.facet.resonances = (132, 177)  # both dark at every multiple of five
         result = self.task.execute(self.context)
-        found = json.loads(Path(result["artifact_path"]).read_text())["sites"]
+        found = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
         self.assertEqual([row["measured_peak_hz"] for row in found], [132, 177])
 
     def test_the_rectangle_of_a_chosen_region_dataset_is_the_camera_roi_and_its_data_is_never_read(self):
@@ -336,7 +353,7 @@ class CalibrationTaskTest(Rested):
         task = LOGIC_NODE.build(addressing=self.card, addressing_key="card1", camera=self.camera, camera_key="cam1",
                                 source_signal=signal, **draft)
         result = task.execute(self.context)
-        row, = json.loads(Path(result["artifact_path"]).read_text())["sites"]
+        row, = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
         self.assertTrue(row["converged"])
         self.assertAlmostEqual(row["sensor_x_px"], 34, delta=.1)
         self.assertAlmostEqual(row["sensor_y_px"], 26, delta=.1)
@@ -404,7 +421,7 @@ class CalibrationTaskTest(Rested):
     def test_overlapping_windows_share_exposures_and_flag_close_peaks(self):
         self.camera.facet.resonances = (131, 138)
         result = self.task.execute(self.context)
-        rows = json.loads(Path(result["artifact_path"]).read_text())["sites"]
+        rows = json.loads((self.context.run_directory / "waveguide_map.json").read_text())["sites"]
         self.assertEqual([row["measured_peak_hz"] for row in rows], list(self.camera.facet.resonances))
         for row in rows:
             self.assertIn("minimum spacing", " ".join(row["review"]))
@@ -476,8 +493,8 @@ class CameraQualityRows(Rested):
         with TemporaryDirectory() as tmp:
             context = Context(Path(tmp), card)
             task = WaveguideFrequencyCalibration(card, "card1", device, "cam1", settings)
-            result = task.execute(context)
-            return json.loads(Path(result["artifact_path"]).read_text())
+            task.execute(context)
+            return json.loads((context.run_directory / "waveguide_map.json").read_text())
 
     def test_two_spectral_peaks_at_one_optical_centre_do_not_get_two_site_assignments(self):
         card = Card()

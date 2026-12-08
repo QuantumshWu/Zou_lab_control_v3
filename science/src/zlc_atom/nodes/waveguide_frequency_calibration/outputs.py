@@ -2,6 +2,7 @@
 import numpy as np
 
 from zlc_atom.data import snapshot_from_array
+from zlc_atom.nodes._framework.frames import RUN_FINAL_FOLDER
 from zlc_atom.nodes.camera.measurement import pixel_axes
 from zlc_data import AxisId, AxisSpec, SCAN_POINT, SITE
 from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
@@ -9,6 +10,7 @@ from zlc_plugin.figures import AxisRef, CurvePlot, ImageFrame, ImagePlot, ImageP
 
 NODE_NAME = "waveguide_frequency_calibration"
 MAP_CONTRACT = "zlc.waveguide-frequency-map"
+FREQUENCIES_CONTRACT = "zlc.waveguide-frequencies"
 DISCOVERY_MAP = DatasetOutputDeclaration("response_image", "waveguide.modulation-image")
 COARSE_CURVES = DatasetOutputDeclaration("coarse_curves", "waveguide.frequency-response")
 FREQUENCY_AXIS = "waveguide.frequency"
@@ -61,6 +63,17 @@ def coarse_outputs(context, point, response, frequencies, signals):
     return outputs
 
 
+def usable_frequencies(rows):
+    """The run's result as it is used: each waveguide whose peak frequency the run confirmed, in site order (sensor
+    rows, then columns), with that frequency and where it is on the sensor.  What the run could not confirm, and
+    why, is in the waveguide map beside it."""
+    return {"format": FREQUENCIES_CONTRACT, "version": 1, "waveguides": [
+        {"site": row["site"], "frequency_hz": int(row["measured_peak_hz"]),
+         "sensor_x_px": row["sensor_x_px"], "sensor_y_px": row["sensor_y_px"]}
+        for row in sorted(rows, key=lambda row: row["site"])
+        if row["measured_peak_hz"] is not None and row["converged"]]}
+
+
 def save_results(context, point, previews, results, rows, spatial_review):
     # Keep the measured frequencies even if a later Figure cannot be rendered.
     document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
@@ -69,8 +82,12 @@ def save_results(context, point, previews, results, rows, spatial_review):
         notes.append("No resolved waveguide positions in the coarse sweep. Inspect the discovery Figure.")
     if notes:
         document["review"] = notes
-    path = context.artifacts.write_json(context.run_directory / "waveguide_map.json", document,
-                                        name="artifact_path", role="final", contract_id=MAP_CONTRACT)
+    context.artifacts.write_json(context.run_directory / "waveguide_map.json", document,
+                                 name="waveguide_map", role="summary", contract_id=MAP_CONTRACT)
+    final = context.run_directory / RUN_FINAL_FOLDER
+    final.mkdir(parents=True, exist_ok=True)
+    path = context.artifacts.write_json(final / "waveguide_frequencies.json", usable_frequencies(rows),
+                                        name="artifact_path", role="final", contract_id=FREQUENCIES_CONTRACT)
     directory = context.run_directory / "figures"
     directory.mkdir(parents=True, exist_ok=True)
 
