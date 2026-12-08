@@ -159,3 +159,55 @@ fn split_into_flat_takes_the_step_frame_and_the_motion() {
     assert!((l0[0] - want).abs() < 1e-17, "{:?} vs {want:?}", l0[0]);
     assert!(along / den != 0.0);
 }
+
+/// `Lattice`: the integer span of the vectors added, whatever their order -- a multiple or a sum is in, a half or a
+/// vector off the span is not; two vectors with a common divisor give the gcd's lattice.
+#[test]
+fn split_lattice_is_the_integer_span() {
+    let mut l = Lattice::default();
+    assert!(!l.contains(&[1, 0]) && l.contains(&[0, 0]));
+    l.add(&[4, 2]);
+    l.add(&[6, 0]);
+    for v in [[4, 2], [6, 0], [2, -2], [10, 2], [-8, -4], [12, 0], [0, 6]] {
+        assert!(l.contains(&v), "{v:?}");
+    }
+    for v in [[2, 1], [3, 0], [1, 0], [0, 2], [0, 3]] {
+        assert!(!l.contains(&v), "{v:?}");
+    }
+    let mut other = Lattice::default();
+    other.add(&[6, 0]);
+    other.add(&[4, 2]);
+    for v in [[2, -2], [0, 6], [2, 1], [0, 2]] {
+        assert_eq!(l.contains(&v), other.contains(&v), "{v:?}");
+    }
+}
+
+/// `Groups`: a ladder joined by one beat puts its states at offsets a whole number of beats apart, so the element two
+/// rungs apart on twice the beat is inside and the same pair on the beat itself is not; a chain closed with a net beat
+/// puts that beat in the group's lattice; joining in another order gives the same answers.
+#[test]
+fn split_groups_carry_the_beat_offsets() {
+    let b = [1_i64, 0];
+    let two = [2_i64, 0];
+    let other = [0_i64, 1];
+    let mut g = Groups::single(4, 2);
+    g.join(1, 0, &b);
+    g.join(2, 1, &b);
+    assert!(g.inside(2, 0, &two) && !g.inside(2, 0, &b) && !g.inside(2, 0, &[0, 0]) && !g.inside(0, 2, &two));
+    assert!(g.inside(0, 2, &[-2, 0]) && !g.inside(3, 0, &b));
+    let mut h = Groups::single(4, 2);
+    h.join(2, 1, &b);
+    h.join(1, 0, &b);
+    for (a, c, v) in [(2, 0, two), (2, 0, b), (1, 0, b), (0, 1, b), (2, 1, other)] {
+        assert_eq!(g.inside(a, c, &v), h.inside(a, c, &v), "({a}, {c}) on {v:?}");
+    }
+    // The chain 0 → 1 → 2 → 0 closed on `other`: its net beat 2·b + other joins the lattice.
+    g.join(0, 2, &other);
+    assert!(g.inside(0, 2, &other) && g.inside(0, 0, &[2, 1]) && g.inside(1, 1, &[-4, -2]) && !g.inside(0, 0, &b));
+    // Two groups with lattices joined keep both.
+    let mut k = Groups::single(3, 2);
+    k.join(0, 0, &two);
+    k.join(1, 1, &other);
+    k.join(1, 0, &b);
+    assert!(k.inside(0, 0, &[2, 1]) && k.inside(1, 0, &[3, 0]) && !k.inside(1, 0, &[2, 0]));
+}

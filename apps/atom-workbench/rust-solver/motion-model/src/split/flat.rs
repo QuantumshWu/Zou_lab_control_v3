@@ -3,10 +3,11 @@
 //! and the per-node work (`split_into_flat`) that only fills numbers.
 //!
 //! A product's target never is a cell it reads: P_k holds between-parts cells only, and a product S_k V_k′ or V_k′ S_k
-//! that would land between two parts (three parts or more: a ← b ← c over three of them) is not laid -- every element
-//! between parts is zero after the split, and that product is the reduction's next order.
+//! that would not land inside a group (three parts or more: a ← b ← c over three of them; or one group's states a
+//! beat off their offsets) is not laid -- every element outside the groups is zero after the split, and that product
+//! is the reduction's next order.
 
-use super::{between_cells, Dressing, Split, SplitLayout};
+use super::{Dressing, Split, SplitLayout};
 use crate::fold::{FoldPlan, JumpElement};
 use crate::node::flat::{Node, NodeLayout};
 use motion_core::{larger, Vec3, Work, C64, COMPLEX, DIVISION, MOVED};
@@ -31,8 +32,12 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     for (i, &x) in plan.k.iter().enumerate() {
         place[x] = i;
     }
-    // The between-parts generator cells per slot (`between_cells`, the list `certify` read).
-    let by_slot = between_cells(plan, &part);
+    // The folded generator cells per slot (the list `certify` made).
+    let by_slot = split.cells.clone();
+    // A product is laid where its target lies inside a group (module documentation).
+    let groups = split.groups.clone();
+    let slot_beats: Vec<Vec<i64>> = plan.beats.iter().map(|b| b.coordinates.iter().map(|&x| x as i64).collect()).collect();
+    let is_inside = |slot: u32, a: u16, c: u16| groups.inside(a as usize, c as usize, &slot_beats[slot as usize]);
     let between: Vec<u32> = by_slot.iter().flat_map(|(&slot, cells)| cells.iter().map(move |&(r, c)| (slot * n2 + r as usize * n + c as usize) as u32)).collect();
     let mut lay = SplitLayout { between, hbar_over_mass, ..SplitLayout::default() };
     // P_k for the folded slots; S's entries in that order, each with its wave q.
@@ -66,7 +71,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
             // S_k V_k′: (a, b) of P_k with (b, c) of P_k′ → (a, c).
             for &(a, b) in pk {
                 let si = s_index[&(fk, a, b)];
-                for &(b2, c) in pk2.iter().filter(|e| e.0 == b && part[a as usize] == part[e.1 as usize]) {
+                for &(b2, c) in pk2.iter().filter(|e| e.0 == b && is_inside(target, a, e.1)) {
                     let t = base + a as u32 * n as u32 + c as u32;
                     lay.product_terms.push((t, si, *k2 * n2 as u32 + b2 as u32 * n as u32 + c as u32, 0.5));
                     cells.push(t);
@@ -74,7 +79,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
             }
             // −V_k′ S_k: (x, z) of P_k′ with (z, y) of P_k → (x, y).
             for &(x, z) in pk2 {
-                for &(z2, y) in pk.iter().filter(|e| e.0 == z && part[x as usize] == part[e.1 as usize]) {
+                for &(z2, y) in pk.iter().filter(|e| e.0 == z && is_inside(target, x, e.1)) {
                     let si = s_index[&(fk, z2, y)];
                     let t = base + x as u32 * n as u32 + y as u32;
                     lay.product_terms.push((t, si, *k2 * n2 as u32 + x as u32 * n as u32 + z as u32, -0.5));

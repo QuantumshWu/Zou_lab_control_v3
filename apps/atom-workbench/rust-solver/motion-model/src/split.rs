@@ -2,18 +2,25 @@
 //! "拆块的范围认证、κ_split" (`certify`), "拆块的二阶项与缀饰" (`split_into_flat`) and of the judgement "拆不拆（整次运行）"
 //! (`certify`).
 //!
-//! **The parts are grown from the matrix** (the rule of 2026-12-07: the rule sees matrix elements, never the name of
-//! a level). Every state of P starts as its own part. A pair of states is asked on every generator cell that joins
-//! them (its slot's Ω_k) and at rest (Ω = 0: a pair no element joins still carries a coherence the jumps feed); where
-//! its gap on some box of the reach, less the Doppler at the box's κ_max, is not a positive number, its two parts
-//! join. The radii grow with the parts, so the pairs are asked again until none joins; joining only brings more
-//! joining, so the result is the finest grouping closed under it. The number of parts is what comes out (the ground
-//! F = 1 and F = 2 on most scenes; a Zeeman-shifted state alone where its shift clears its couplings).
+//! **The groups are grown from the matrix** (the rule of 2026-12-07: the rule sees matrix elements, never the name of
+//! a level or of a beat). An element is a generator cell (k, a, c): states a ← c on the slot of beat Ω_k; its
+//! denominator is d_a − d_c − Ω_k. Every state of P starts as its own group, at beat offset zero. Every element is
+//! asked, and every pair of states at rest (Ω = 0: a pair no element joins still carries a coherence the jumps feed);
+//! where its gap on some box of the reach, less the Doppler at the box's κ_max, is not a positive number, it is taken
+//! inside (`Groups::join`): its two groups become one, with offsets such that offset_a − offset_c = beat_k, or -- both
+//! states already of one group at other offsets -- the chain's net beat joins the group's lattice (`Lattice`). The
+//! radii grow with the groups, so the elements are asked again until none joins; joining only brings more joining, so
+//! the result is the finest grouping closed under it. An element lies inside a group where its states are of one
+//! group and offset_a − offset_c − beat_k is of its lattice; every other element is folded, whatever its beat: the
+//! elements between two groups of states (the ground F = 1 and F = 2 on most scenes; a Zeeman-shifted state alone
+//! where its shift clears its couplings) and the elements of one group's states on a beat that is apart from them (a
+//! turning element far off the group's own frequencies). The number of groups and of folded elements is what comes
+//! out. A part (`Split::part`, the step's blocks) is a group's states.
 //!
 //! **One set of elements between parts, one path.** Everything below reads the fold's plan after the drop (B11, B12)
 //! and the structure made from it (`Structure::of_plan`): the parts are numbered once in the exact blocks' order
-//! (`Split::part`); the generator elements between parts are the plan's generator places whose row and column lie in
-//! different parts (`between_cells`); the decay's between parts are the channel components' products with columns
+//! (`Split::part`); the folded generator elements are the plan's generator places that do not lie inside a group
+//! (`Split::cells`, made once by `certify`); the decay's between parts are the channel components' products with columns
 //! in different parts. A part lies over all of P (the jumps are cut by it, `structure::layout_of_plan`), and the
 //! step's blocks are the exact blocks cut by the parts (`Split::blocks`): no other numbering. The certificate, the
 //! node's targets (`lay_split`), the layout's cut by part and the step's blocks all read these. The bounds on the
@@ -103,6 +110,8 @@ pub struct SplitRecord {
     pub folded: usize,
     /// The parts grown from the matrix, over all of P (reader: the result's notes).
     pub groups: usize,
+    /// The folded elements whose two states are of one group: elements on a turning beat (reader: the result's notes).
+    pub within: usize,
 }
 
 /// The split of a model, fixed for the run (spec §6.1).
@@ -117,6 +126,10 @@ pub struct Split {
     pub part: Vec<u32>,
     /// The certificate per box of the plan's reach.
     pub certificate: Vec<CertifiedBox>,
+    /// The folded elements per slot, (row, column) in P (`certify`; `lay_split` lays them).
+    pub(crate) cells: BTreeMap<usize, Vec<(u16, u16)>>,
+    /// The groups and the states' beat offsets in them (`certify`).
+    pub(crate) groups: Groups,
     pub record: SplitRecord,
     /// The new path's pre-laid targets (spec §6.2; B13), laid by `lay_split`; empty where the run does not split.
     pub layout: SplitLayout,
@@ -144,23 +157,102 @@ impl Split {
     }
 }
 
-/// The generator elements between parts, the one list (module documentation): per slot its cells (row, column) in P
-/// whose parts differ, from the plan's generator places, ascending. Work: none counted (once per model).
-pub(crate) fn between_cells(plan: &FoldPlan, part: &[u32]) -> BTreeMap<usize, Vec<(u16, u16)>> {
-    let n = plan.k.len();
-    let n2 = n * n;
-    let mut every = plan.generator_places();
-    every.sort_unstable();
-    every.dedup();
-    let mut out: BTreeMap<usize, Vec<(u16, u16)>> = BTreeMap::new();
-    for p in every {
-        let (slot, cell) = (p as usize / n2, p as usize % n2);
-        let (r, c) = (cell / n, cell % n);
-        if part[r] != part[c] {
-            out.entry(slot).or_default().push((r as u16, c as u16));
+/// An integer lattice of beat vectors (the net beats of a group's closed chains of kept elements), its basis in row
+/// echelon form with each pivot the gcd of its column over the lattice's vectors that are zero before it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct Lattice {
+    basis: Vec<Vec<i64>>,
+}
+
+impl Lattice {
+    fn pivot(row: &[i64]) -> usize {
+        row.iter().position(|&x| x != 0).expect("a basis row is not zero")
+    }
+    /// Whether `v` is a vector of the lattice. Work: none counted (integers, once per model).
+    pub(crate) fn contains(&self, v: &[i64]) -> bool {
+        let mut v = v.to_vec();
+        for j in 0..v.len() {
+            if v[j] == 0 {
+                continue;
+            }
+            let Some(row) = self.basis.iter().find(|r| Self::pivot(r) == j) else { return false };
+            if v[j] % row[j] != 0 {
+                return false;
+            }
+            let q = v[j] / row[j];
+            v.iter_mut().zip(row).for_each(|(x, y)| *x -= q * y);
+        }
+        true
+    }
+    /// The lattice with `v` added (Euclid's steps on each pivot column, left to right).
+    pub(crate) fn add(&mut self, v: &[i64]) {
+        let mut v = v.to_vec();
+        for j in 0..v.len() {
+            if v[j] == 0 {
+                continue;
+            }
+            let Some(r) = self.basis.iter().position(|r| Self::pivot(r) == j) else {
+                self.basis.push(v);
+                return;
+            };
+            while v[j] != 0 {
+                if v[j].abs() < self.basis[r][j].abs() {
+                    std::mem::swap(&mut v, &mut self.basis[r]);
+                }
+                let q = v[j] / self.basis[r][j];
+                v.iter_mut().zip(&self.basis[r]).for_each(|(x, y)| *x -= q * y);
+            }
         }
     }
-    out
+}
+
+/// The groups grown from the matrix (module documentation): per state of P its group and its beat offset within the
+/// group -- the element (k, a, c) lies inside a group where a and c are of one group and offset_a − offset_c − beat_k
+/// is of the group's lattice (the net beats of its closed chains); every other element joins two groups.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct Groups {
+    pub(crate) group: Vec<u32>,
+    pub(crate) offset: Vec<Vec<i64>>,
+    pub(crate) lattice: BTreeMap<u32, Lattice>,
+}
+
+impl Groups {
+    /// Every state its own group, at offset zero.
+    pub(crate) fn single(states: usize, axes: usize) -> Groups {
+        Groups { group: (0..states as u32).collect(), offset: vec![vec![0; axes]; states], lattice: BTreeMap::new() }
+    }
+    fn chain(&self, a: usize, c: usize, beat: &[i64]) -> Vec<i64> {
+        (0..beat.len()).map(|i| self.offset[a][i] - self.offset[c][i] - beat[i]).collect()
+    }
+    /// Whether the element (a, c) on `beat` lies inside a group.
+    pub(crate) fn inside(&self, a: usize, c: usize, beat: &[i64]) -> bool {
+        self.group[a] == self.group[c] && {
+            let v = self.chain(a, c, beat);
+            v.iter().all(|&x| x == 0) || self.lattice.get(&self.group[a]).is_some_and(|l| l.contains(&v))
+        }
+    }
+    /// The element (a, c) on `beat` taken inside: two groups become one (the one's offsets moved so that
+    /// offset_a − offset_c = beat), or within one group the chain's net beat joins its lattice.
+    pub(crate) fn join(&mut self, a: usize, c: usize, beat: &[i64]) {
+        let v = self.chain(a, c, beat);
+        let (ga, gc) = (self.group[a], self.group[c]);
+        if ga == gc {
+            self.lattice.entry(ga).or_default().add(&v);
+            return;
+        }
+        // The larger number's group moves: by −v where it is a's, by +v where it is c's.
+        let (keep, gone, sign) = if ga < gc { (ga, gc, 1) } else { (gc, ga, -1) };
+        for x in 0..self.group.len() {
+            if self.group[x] == gone {
+                self.group[x] = keep;
+                self.offset[x].iter_mut().zip(&v).for_each(|(o, d)| *o += sign * d);
+            }
+        }
+        if let Some(l) = self.lattice.remove(&gone) {
+            let into = self.lattice.entry(keep).or_default();
+            l.basis.iter().for_each(|row| into.add(row));
+        }
+    }
 }
 
 /// The least of |α + s·β| over s ∈ [lo, hi]: at the ends, or 0 where the line crosses inside.
@@ -177,10 +269,10 @@ fn least_modulus(alpha: f64, beta: f64, lo: f64, hi: f64) -> f64 {
 
 /// The parts, the reach certificate and κ_split (spec §6.1; owner "拆块的范围认证、κ_split"; judgement "拆不拆（整次运行）"),
 /// on the plan after the drop and its structure (module documentation). `state_waves` per state of P its wave vector
-/// K_a (rad/µm, `fold::frame_wave`, the step's); `reach` the boxes on the plan's own columns. Guarantee: the parts
-/// are the finest grouping of P's states whose every pair of states in two parts is apart on every box (module
-/// documentation: grown from the matrix, no name of a level read); `split` only for an all-ground model some exact
-/// block of which holds two parts; the reason otherwise; where it splits, the slots with elements between parts (all
+/// K_a (rad/µm, `fold::frame_wave`, the step's); `reach` the boxes on the plan's own columns. Guarantee: the groups
+/// are the finest grouping whose every element outside a group is apart on every box (module documentation: grown
+/// from the matrix, no name of a level or of a beat read); `split` only for an all-ground model with an element
+/// outside the groups; the reason otherwise; where it splits, the slots with folded elements (`Split::cells`, all
 /// folded). Work: per box the cells' bounds, per sweep the pairs' margins, counted.
 pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec3], kinematics: &Kinematics, reach: &Reach, hbar_over_mass: f64) -> (Split, Vec<usize>, Work) {
     let n = plan.k.len();
@@ -217,13 +309,15 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
             b
         })
         .collect();
-    // The radii ρ̄_a of a grouping on a box: everything else of H in row a within a's part, on every slot -- the rest
-    // diagonal's far part and the generator's other cells (the decay is not in it: module documentation).
-    let radii_of = |b: &crate::structure::BoxBounds, part: &[u32]| -> Vec<f64> {
+    let beat = |k: usize| -> Vec<i64> { plan.beats[k].coordinates.iter().map(|&x| x as i64).collect() };
+    let beats: Vec<Vec<i64>> = (0..plan.beats.len()).map(beat).collect();
+    // The radii ρ̄_a of a grouping on a box: everything else of H in row a inside a's group, on every slot -- the rest
+    // diagonal's far part and the generator's cells inside the group (the decay is not in it: module documentation).
+    let radii_of = |b: &crate::structure::BoxBounds, groups: &Groups| -> Vec<f64> {
         let mut radius = b.far_diagonal.clone();
         for (k, h) in b.h.iter().enumerate() {
             for a in 0..n {
-                radius[a] += (0..n).filter(|&c| part[c] == part[a] && !(k == 0 && c == a)).map(|c| h[a * n + c]).sum::<f64>();
+                radius[a] += (0..n).filter(|&c| !(k == 0 && c == a) && h[a * n + c] != 0.0 && groups.inside(a, c, &beats[k])).map(|c| h[a * n + c]).sum::<f64>();
             }
         }
         radius
@@ -236,31 +330,37 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
         let denominator = least_modulus(d0[a] - d0[c] - plan.beats[k].value, slope[a] - slope[c], bx.s_lo, bx.s_hi);
         parts_gap(&[GapElement { a, b: c, denominator }], radius)
     };
-    // The pairs asked: every generator cell off the diagonal on its slot, and every pair of states at rest (a pair no
-    // element joins still carries a coherence the jumps feed: it is one part unless its energies are apart).
-    let mut asked: Vec<(usize, usize, usize)> = plan.generator_places().into_iter().map(|p| (p as usize / n2, (p as usize % n2) / n, p as usize % n)).filter(|&(_, a, c)| a != c).collect();
+    // The elements asked: every generator cell on its slot but the rest diagonal (a turning diagonal cell joins a state
+    // to its own copy one beat on), and every pair of states at rest (a pair no element joins still carries a
+    // coherence the jumps feed: it is one group unless its energies are apart).
+    let places: Vec<(usize, usize, usize)> = {
+        let mut every: Vec<(usize, usize, usize)> = plan.generator_places().into_iter().map(|p| (p as usize / n2, (p as usize % n2) / n, p as usize % n)).filter(|&(k, a, c)| !(k == 0 && a == c)).collect();
+        every.sort_unstable();
+        every.dedup();
+        every
+    };
+    let mut asked = places.clone();
     asked.extend((0..n).flat_map(|a| (a + 1..n).map(move |c| (0, a, c))));
     asked.sort_unstable();
     asked.dedup();
-    // The parts, grown from the matrix: every state its own part; a pair not apart on some box -- its gap less the
-    // Doppler at the box's κ_max not a positive number -- joins its two parts; the radii grow with the parts, so the
-    // pairs are asked again until none joins. Joining only brings more joining: the result is the finest grouping
-    // closed under it, whatever the order.
-    let mut part: Vec<u32> = (0..n as u32).collect();
+    // The groups, grown from the matrix: every state its own group; an element not apart on some box -- its gap less
+    // the Doppler at the box's κ_max not a positive number -- is taken inside (`Groups::join`); the radii grow with the
+    // groups, so the elements are asked again until none joins. Joining only brings more joining: the result is the
+    // finest grouping closed under it, whatever the order.
+    let mut groups = Groups::single(n, beats.first().map_or(0, Vec::len));
     loop {
-        let radii: Vec<Vec<f64>> = on.iter().map(|b| radii_of(b, &part)).collect();
+        let radii: Vec<Vec<f64>> = on.iter().map(|b| radii_of(b, &groups)).collect();
         work += Work((on.len() * plan.beats.len() * n2) as f64);
         let mut joined = false;
         for &(k, a, c) in &asked {
-            if part[a] == part[c] {
+            if groups.inside(a, c, &beats[k]) {
                 continue;
             }
             let doppler = hbar_over_mass * wave(k, a, c);
             let apart = (0..on.len()).all(|bi| gap(bi, k, a, c, &radii[bi]) - doppler * reach.boxes[bi].kappa_max > 0.0);
             work += Work((on.len() * 12) as f64);
             if !apart {
-                let (keep, gone) = (part[a].min(part[c]), part[a].max(part[c]));
-                part.iter_mut().filter(|p| **p == gone).for_each(|p| *p = keep);
+                groups.join(a, c, &beats[k]);
                 joined = true;
             }
         }
@@ -268,6 +368,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
             break;
         }
     }
+    let part = groups.group.clone();
     // Numbered once in the exact blocks' order (a part may lie over several exact blocks: no element joins them, their
     // energies do); each exact block cut by them.
     let mut number: BTreeMap<u32, u32> = BTreeMap::new();
@@ -287,18 +388,22 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
             by.into_values().collect()
         })
         .collect();
-    if parts.iter().all(|p| p.len() < 2) {
-        return (Split::refused("每个精确块里的态都分不开，只有一组".into()), Vec::new(), work);
+    // The elements folded: every generator cell that does not lie inside a group.
+    let mut between: BTreeMap<usize, Vec<(u16, u16)>> = BTreeMap::new();
+    for &(k, a, c) in places.iter().filter(|&&(k, a, c)| !groups.inside(a, c, &beats[k])) {
+        between.entry(k).or_default().push((a as u16, c as u16));
     }
-    let between = between_cells(plan, &part);
+    if between.is_empty() {
+        return (Split::refused("没有分得开的矩阵元".into()), Vec::new(), work);
+    }
     let slots: Vec<usize> = between.keys().copied().collect();
     let cells: Vec<Vec<(u16, u16)>> = between.values().cloned().collect();
     let mut certificate = Vec::with_capacity(reach.boxes.len());
     let mut least_ratio = f64::INFINITY;
     for (bi, bx) in reach.boxes.iter().enumerate() {
         let (lo, hi) = (bx.s_lo, bx.s_hi);
-        let radius = radii_of(&on[bi], &part);
-        // The generator elements between parts: κ_split, the momentum their gaps hold to.
+        let radius = radii_of(&on[bi], &groups);
+        // The generator elements between groups: κ_split, the momentum their gaps hold to.
         let mut ks = f64::INFINITY;
         let mut positive = true;
         for (&k, list) in slots.iter().zip(&cells) {
@@ -319,7 +424,9 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
         certificate.push(CertifiedBox { s_lo: lo, s_hi: hi, kappa_split: ks });
     }
     let record = SplitRecord { least_ratio, folded: slots.len(), groups: 1 + part.iter().copied().max().unwrap_or(0) as usize, ..SplitRecord::default() };
-    (Split { split: true, parts, part, certificate, record, ..Split::default() }, slots, work)
+    let within = between.values().flatten().filter(|&&(a, c)| part[a as usize] == part[c as usize]).count();
+    let record = SplitRecord { within, ..record };
+    (Split { split: true, parts, part, certificate, record, cells: between, groups, ..Split::default() }, slots, work)
 }
 
 /// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats (`lay_split`);
