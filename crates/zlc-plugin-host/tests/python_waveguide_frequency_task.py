@@ -250,8 +250,8 @@ class CalibrationTaskTest(Rested):
         # The image published at the end of the sweep is the last one published during it.
         self.assertTrue(np.array_equal(values(responses[-1]), self.context.plots["discovery"]["data"]["data"]["values"]))
         self.assertLess(np.ptp(values(responses[0])), np.ptp(values(responses[-1])))
-        self.assertIn("coarse_curves", self.context.declared)
-        self.assertEqual(len(self.context.committed("coarse_curves")), 1)
+        # The coarse curves' size is the sweep's: they are the coarse Figure, never an output of the run.
+        self.assertNotIn("coarse_curves", self.context.declared)
         # The camera's own run record, with the scan's settings beside its parameters.
         record = self.context.record
         self.assertEqual(record["named_devices"], {"camera": "cam1", "addressing": "card1"})

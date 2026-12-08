@@ -3,7 +3,6 @@ from dataclasses import replace
 from functools import lru_cache
 
 from zlc_plugin import DatasetInput, DeviceRequirement, NodeKind, NodeType
-from zlc_plugin.figures import AxisRef
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
 from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT, AWGS, CHANNELS, INT32_MAX
@@ -13,7 +12,7 @@ from zlc_atom.nodes.camera.authoring import CAMERA_MEASUREMENT_SCHEMA
 from zlc_atom.nodes.camera.measurement import CAMERA_FRAMES_OUTPUT
 from zlc_data.units import DEFAULT_UNITS
 
-from .outputs import COARSE_CURVES, DISCOVERY_MAP, FREQUENCY_AXIS, MAP_CONTRACT, NODE_NAME, SITE_AXIS
+from .outputs import DISCOVERY_MAP, MAP_CONTRACT, NODE_NAME
 from .task import ScanSettings, WaveguideFrequencyCalibration
 
 
@@ -92,14 +91,10 @@ LOGIC_NODE = NodeType(
     ),
     # Read once at Start for its rectangle, by name: a 'latest' input keeps no subscription.
     input_specs=(DatasetInput("roi", None, "latest", enabled_when=(ROI_FROM_DATASET, (True,))),),
-    outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP, COARSE_CURVES),
+    outputs=(CAMERA_FRAMES_OUTPUT, DISCOVERY_MAP),
     editor_facts=_editor_facts,
     node_previews=(NodePreviewSpec(CAMERA_FRAMES_OUTPUT, "facet_grid"),
-                   NodePreviewSpec(DISCOVERY_MAP, "image"),
-                   NodePreviewSpec(COARSE_CURVES, "curve", semantic={
-                       AxisRef.point(FREQUENCY_AXIS).fate_field: "x",
-                       AxisRef.cell_data(SITE_AXIS).fate_field: "group",
-                   })),
+                   NodePreviewSpec(DISCOVERY_MAP, "image")),
     artifact_outputs=(ArtifactOutputSpec("artifact_path", MAP_CONTRACT),),
     build=_build,
 )

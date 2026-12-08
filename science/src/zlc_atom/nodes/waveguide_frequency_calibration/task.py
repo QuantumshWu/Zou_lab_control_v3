@@ -301,7 +301,7 @@ class WaveguideFrequencyCalibration:
             session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
             try:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
-                previews = coarse_outputs(context, commit, camera.actual_working_point, response, coarse_hz, coarse)
+                previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
                 results = self._fine(context, expose, fit, coarse_hz, coarse)
             finally:
                 self.addressing.end_tone_scan(session)

@@ -40,28 +40,24 @@ def _sites_axis(count):
 
 
 def declare_outputs(context, point):
-    """The response image and the curves, stated before the camera's first frame begins the run.
+    """The response image, stated before the camera's first frame begins the run.
 
     The monitor's first frame is the run's first commit, and the core takes no output it was not
-    told of then. The image is the armed camera's frame shape; the curves' sizes are the sweep's to
-    say, so they are declared as one site at one frequency: a Latest event carries its own schema
-    when it differs.
+    told of then, nor an event of another shape than it was told.  The image is the armed camera's
+    frame shape.  The coarse curves are not an output: how many frequencies and sites they hold is
+    known only after the sweep, so they are kept in the run's coarse Figure.
     """
     image = response_output(context, point, np.zeros(tuple(point.frame_shape_yx)), 1)
     context.declare_output(DISCOVERY_MAP.name, image.snapshot.block.schema, storage="latest")
-    curves = _curve(context, (0,), np.zeros((1, 1, 1)), point.count_unit, COARSE_CURVES.name, (_sites_axis(1),))
-    context.declare_output(COARSE_CURVES.name, curves.block.schema, storage="latest")
 
 
-def coarse_outputs(context, commit, point, response, frequencies, signals):
-    """The sweep's last response image (already published) and its coarse curves, committed now by ``commit``
-    (the run's commits, one at a time with its frame reader's)."""
+def coarse_outputs(context, point, response, frequencies, signals):
+    """The sweep's last response image (already published) and its coarse curves, for the Figures."""
     outputs = {DISCOVERY_MAP.name: response}
     count = signals.shape[1]
     if count:
         curves = _curve(context, frequencies, signals[None], point.count_unit, COARSE_CURVES.name, (_sites_axis(count),))
         outputs[COARSE_CURVES.name] = LiveDatasetOutput(COARSE_CURVES, curves)
-        commit({COARSE_CURVES.name: outputs[COARSE_CURVES.name]})
     return outputs
 
 
