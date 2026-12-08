@@ -28,9 +28,10 @@ pub fn font_files(families: &[String]) -> Vec<String> {
     families.iter().filter_map(|family| family_file(family)).map(str::to_owned).collect()
 }
 
-/// The system font read for the characters none of a text's own fonts has (Chinese): the last
-/// fallback of every font, so a text those fonts cover is laid out and drawn as without it.
-const SYSTEM_FALLBACK: &str = "msyh.ttc";
+/// The shipped font asked for the characters none of a text's own fonts has: DejaVu Sans, for the
+/// subscript digits, arrows and brackets the style's faces lack ("5S₁/₂" was drawn "5S/"). It is the
+/// last fallback of every font, so a text its own fonts cover is laid out and drawn as without it.
+const LAST_FALLBACK: &str = "DejaVuSans.ttf";
 
 /// The fonts this crate ships (`fonts/`: matplotlib's DejaVu, STIX and
 /// BaKoMa files and the style's face; see `fonts/NOTICE`): beside the running
@@ -147,8 +148,7 @@ fn new_font(files: &[String], hinting_factor: i64, kerning_factor: i64) -> Resul
         Ok(())
     };
     for file in rest { fall_back_on(font_data(file)?)?; }
-    // A computer without the system font draws those characters as before: as missing.
-    if let Ok(data) = font_data(SYSTEM_FALLBACK) { fall_back_on(data)?; }
+    if !files.iter().any(|file| file == LAST_FALLBACK) { fall_back_on(font_data(LAST_FALLBACK)?)?; }
     FT2Font::shared(font_data(first)?, hinting_factor as _, fallbacks, kerning_factor as _).map_err(|e| e.to_string())
 }
 
@@ -392,20 +392,18 @@ mod tests {
         ((size.0 as i64, size.1 as i64), font.get_descent() as i64, (offset.0 as i64, offset.1 as i64), font.image().pixels().to_vec())
     }
 
-    /// The system fallback is the last font asked: a text the style's own fonts cover is laid out and
-    /// drawn to the same pixels as by those fonts alone, and Chinese, which they lack, takes its glyphs.
+    /// The last fallback is asked last: a text the style's own fonts cover is laid out and drawn to the
+    /// same pixels as by those fonts alone; subscript digits, which they lack, take their glyphs.
     #[test]
-    fn the_system_fallback_draws_only_what_the_style_fonts_lack() {
-        if font_data(SYSTEM_FALLBACK).is_err() { return; }
+    fn the_last_fallback_draws_only_what_the_style_fonts_lack() {
         let files = font_files(&["Helvetica Light".to_owned(), "Arial".to_owned()]);
         let own = |file: &String| FT2Font::shared(font_data(file).unwrap(), 8, Vec::new(), 0).unwrap();
         let mut without = FT2Font::shared(font_data(&files[0]).unwrap(), 8, vec![Arc::new(Mutex::new(own(&files[1])))], 0).unwrap();
         let mut with = new_font(&files, 8, 0).unwrap();
-        for text in ["Temperature / μK", "0.25", "|F=2, m=−1⟩ ± 3σ", "time (ms)"] {
+        for text in ["Temperature / μK", "0.25", "|F=2, m=−1| ± 3σ", "time (ms)"] {
             assert_eq!(drawn(&mut with, text), drawn(&mut without, text), "{text}");
         }
-        let (chinese, missing) = (drawn(&mut with, "温度"), drawn(&mut without, "温度"));
-        assert_ne!(chinese.3, missing.3);
-        assert!(chinese.3.iter().any(|pixel| *pixel != 0));
+        let (subscripts, dropped) = (drawn(&mut with, "5S₁/₂"), drawn(&mut without, "5S₁/₂"));
+        assert!(subscripts.0.0 > dropped.0.0, "the subscript digits take room: {:?} against {:?}", subscripts.0, dropped.0);
     }
 }
