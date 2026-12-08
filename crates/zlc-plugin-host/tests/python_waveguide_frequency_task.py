@@ -290,9 +290,13 @@ class CalibrationTaskTest(Rested):
         tones = ConfigStore(result["artifact_path"]).load().awgs[1].tones
         self.assertEqual([(tone.idle_mode, tone.idle_custom) for tone in tones],
                          [("custom", row["amplitude"]) for row in rows])
-        # The fine stage already played the dimmer waveguide at about the brighter one's light.
+        # Every stage after the coarse sweep plays the dimmer waveguide at about the brighter one's light, and the
+        # coarse Figure shows it so too.
         fine = self.context.plots["site_2_fine"]["data"]["data"]["values"]
         self.assertGreater(fine.max(), 2 * facet.peaks[1])
+        coarse = self.context.plots["coarse"]["data"]["data"]["values"]
+        tops = coarse.reshape(-1, 2).max(axis=0)
+        self.assertLessEqual(abs(tops[1] / tops[0] - 1), .1, tops)
 
     def test_sites_are_numbered_by_frequency(self):
         self.camera.facet.resonances = (177, 133)  # the upper-left waveguide has the higher frequency

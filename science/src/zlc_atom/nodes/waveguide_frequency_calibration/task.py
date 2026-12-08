@@ -344,10 +344,19 @@ class WaveguideFrequencyCalibration:
             try:
                 response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
                 previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
+                # Every stage after the coarse sweep plays each site at its equalized amplitude, when equalization
+                # is on: equalized first at the coarse peaks, then checked (and moved if need be) at the refined ones.
+                measured = defaultdict(list)
                 amplitudes = self._first_amplitudes(coarse)
-                results, measured = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes, commit,
-                                               camera.actual_working_point.count_unit)
-                spread = self._equalize(context, expose, fit, results, measured, amplitudes)
+                coarse_peaks = [int(coarse_hz[measured_peak(coarse_hz, trace)[0]]) for trace in coarse.T]
+                self._equalize(context, expose, fit, coarse_peaks, measured, amplitudes)
+                if settings.equalize:
+                    previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz,
+                                              self._equalized_coarse(coarse, coarse_peaks, measured, amplitudes))
+                results = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes, measured, commit,
+                                     camera.actual_working_point.count_unit)
+                spread = self._equalize(context, expose, fit, [result["measured_peak_hz"] for result in results],
+                                        measured, amplitudes)
                 crosstalk = self._crosstalk(context, expose, fit, results, measured, amplitudes)
             finally:
                 self.addressing.end_tone_scan(session)
@@ -368,7 +377,7 @@ class WaveguideFrequencyCalibration:
         context.seal_terminal()
         context.report_progress("Saving the waveguide map and measured frequency responses")
         return save_results(context, point, previews, results, rows, fit.review + spread, settings.awg, crosstalk,
-                            amplitude=settings.amplitude)
+                            amplitude=settings.amplitude, equalized=settings.equalize)
 
     def _coarse(self, context, camera, expose, reader):
         settings = self.settings
@@ -489,10 +498,24 @@ class WaveguideFrequencyCalibration:
         return [test if not height > 0 else int(min(AMPLITUDE_LIMIT, round(test * (top / height) ** (1 / POWER_LAW))))
                 for height in heights]
 
-    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes, commit, unit):
+    @staticmethod
+    def _equalized_coarse(coarse, peaks, measured, amplitudes):
+        """The coarse curves as each site's equalized amplitude makes them: each site's light above its floor
+        scaled by what the amplitude measured at its coarse peak over what the coarse sweep measured there."""
+        scaled = np.array(coarse, dtype=float)
+        for site, (trace, hz) in enumerate(zip(coarse.T, peaks, strict=True)):
+            floor = float(np.median(trace))
+            readings = measured.get((hz, amplitudes[site]))
+            height = float(trace.max()) - floor
+            if readings and height > 0:
+                gain = (float(np.mean(readings, axis=0)[site]) - floor) / height
+                if gain > 0:
+                    scaled[:, site] = floor + gain * (trace - floor)
+        return scaled
+
+    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes, measured, commit, unit):
         # An exposure measures all spots together. For each site's request for a repeat
         # at a frequency and amplitude, consume the next independent exposure there.
-        measured = defaultdict(list)
         results = []
         # Each site's line as the coarse sweep gives it, and its coarse height above its floor.
         lines = [coarse_line(frequencies, trace) for trace in coarse.T]
@@ -532,7 +555,7 @@ class WaveguideFrequencyCalibration:
 
             results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
                                        tolerance=self.settings.tolerance, crosstalk=neighbours(site), watch=watch))
-        return results, measured
+        return results
 
     def _light(self, context, expose, fit, measured, played, title):
         """Every site's mean light at each (frequency, amplitude) played, taking exposures up to the count."""
@@ -543,10 +566,10 @@ class WaveguideFrequencyCalibration:
                 measured[key].append(fit.signals(expose(key[0], amplitude=key[1])))
         return {key: np.mean(measured[key], axis=0) for key in played}
 
-    def _equalize(self, context, expose, fit, results, measured, amplitudes):
-        """Raise each site's amplitude until its light at its setting is within the allowed spread of the
-        brightest's at the test amplitude; at most the card's limit.  ``amplitudes`` is changed in place;
-        returns the review's note when the spread could not be closed.
+    def _equalize(self, context, expose, fit, settings_hz, measured, amplitudes):
+        """Raise each site's amplitude until its light at its setting (``settings_hz``, None: the site has
+        none) is within the allowed spread of the brightest's at the test amplitude; at most the card's limit.
+        ``amplitudes`` is changed in place; returns the review's note when the spread could not be closed.
 
         A round measures every site at its setting and amplitude, then moves each amplitude by the light it
         lacks, on the response its last two amplitudes measured (the square law before they have)."""
@@ -554,7 +577,7 @@ class WaveguideFrequencyCalibration:
         if not settings.equalize:
             return []
         test, tolerance = settings.amplitude, settings.equalize_tolerance_percent / 100
-        sites = [site for site, result in enumerate(results) if result["measured_peak_hz"] is not None]
+        sites = [site for site, hz in enumerate(settings_hz) if hz is not None]
         history = {site: [] for site in sites}  # (amplitude, light) at the site's setting
 
         def at_test(site):
@@ -570,10 +593,10 @@ class WaveguideFrequencyCalibration:
             return POWER_LAW
 
         for round_ in range(1, EQUALIZE_ROUNDS + 1):
-            played = sorted({(results[site]["measured_peak_hz"], amplitudes[site]) for site in sites})
+            played = sorted({(settings_hz[site], amplitudes[site]) for site in sites})
             light = self._light(context, expose, fit, measured, played, f"Equalizing (round {round_})")
             for site in sites:
-                history[site].append((amplitudes[site], float(light[(results[site]["measured_peak_hz"], amplitudes[site])][site])))
+                history[site].append((amplitudes[site], float(light[(settings_hz[site], amplitudes[site])][site])))
             lit = [site for site in sites if history[site][-1][1] > 0]
             if not lit:
                 return ["Equalization: no site has measurable light at its setting"]

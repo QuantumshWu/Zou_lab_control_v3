@@ -134,7 +134,7 @@ def _crosstalk_image(context, matrix):
                                generation=context.generation, revision=1), played, lit
 
 
-def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk, *, amplitude):
+def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk, *, amplitude, equalized=False):
     # Keep the measured frequencies even if a later Figure cannot be rendered.
     document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
     notes = list(spatial_review)
@@ -179,7 +179,9 @@ def save_results(context, point, previews, results, rows, spatial_review, awg, c
     frequency = AxisRef.point(FREQUENCY_AXIS)
     if rows:
         figure("coarse", previews[COARSE_CURVES.name].snapshot,
-               CurvePlot(x=frequency, group=AxisRef.cell_data(SITE_AXIS), labels=PlotLabels(title="Coarse frequency sweep")))
+               CurvePlot(x=frequency, group=AxisRef.cell_data(SITE_AXIS), labels=PlotLabels(
+                   title="Coarse frequency sweep" + (" at each site's equalized amplitude (scaled by the light measured "
+                                                     "at its peak)" if equalized else ""))))
     for row, result in zip(rows, results, strict=True):
         grid, samples = result["frequencies_hz"], result["samples"]
         if not grid:
