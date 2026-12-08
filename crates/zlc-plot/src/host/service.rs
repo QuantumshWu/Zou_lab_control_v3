@@ -55,7 +55,15 @@ pub struct Service {
     /// The open run of each owner (`run`'s `begin` until its `seal`).
     runs: BTreeMap<String, Generation>,
     sequence: u64,
+    /// The program's own queries (`answering`), and the result of the one the command in hand asked.
+    query: Option<Query>,
+    result: Option<Value>,
 }
+
+/// A program's own queries of its page, answered beside the plots (the Atom Workbench's scan plan): given a command
+/// neither the page's nor the document's, its result -- the state that answers the command carries it as `result` --
+/// or the reason it is refused; None for a command that is not the program's either.
+pub type Query = Box<dyn Fn(&Value) -> Option<Result<Value, String>> + Send>;
 
 impl Default for Service { fn default() -> Self { Self::new() } }
 
@@ -171,8 +179,11 @@ impl Service {
         let services = SessionServices { renderers: Arc::new(NativeRendererFactory), fit: Arc::new(EngineFitLayer::new(Arc::new(FitEngine::default()))),
             defaults: Arc::new(Defaults::default()), registry: None, interaction: InteractionDefaults::default() };
         Self { runtime: Runtime::new(), panels: Panels::new(), document: FigureDocument::new(services, None), accepted: json!({"panels": []}),
-            prepared: BTreeMap::new(), reads: BTreeMap::new(), runs: BTreeMap::new(), sequence: 0 }
+            prepared: BTreeMap::new(), reads: BTreeMap::new(), runs: BTreeMap::new(), sequence: 0, query: None, result: None }
     }
+
+    /// The service answering the program's own queries too.
+    pub fn answering(mut self, query: Query) -> Self { self.query = Some(query); self }
 
     pub fn runtime(&self) -> &Runtime { &self.runtime }
 
@@ -243,9 +254,12 @@ impl Service {
                 }
             }
             // A page that says it is ready holds nothing: no panel, no state, no data of an earlier page.
-            "ready" => *self = Self::new(),
+            "ready" => { let query = self.query.take(); *self = Self::new(); self.query = query; }
             action if DOCUMENT_ACTIONS.contains(&action) => {}
-            action => return Err(format!("Unknown command {action:?}")),
+            action => match self.query.as_ref().and_then(|query| query(command)) {
+                Some(result) => { self.result = Some(result?); command["action"] = json!("sync_panels"); }
+                None => return Err(format!("Unknown command {action:?}")),
+            },
         }
         Ok(())
     }
@@ -254,6 +268,7 @@ impl Service {
     /// drawn for it. All of it is accepted: there is one page and one command at a time.
     pub fn execute(&mut self, mut command: Value) -> Answer {
         let request = command["id"].clone();
+        self.result = None;
         let failed = |error: String| Answer { message: json!({"type": "error", "request": request, "error": error}), fronts: BTreeMap::new(), sequence: 0 };
         if let Err(error) = self.prepare(&mut command) { return failed(error); }
         let sync = command["action"] == "sync_panels";
@@ -318,6 +333,7 @@ impl Service {
         message.insert("type".into(), json!("state"));
         message.insert("request".into(), request);
         if let Value::Object(sections) = state { message.extend(sections); }
+        if let Some(result) = self.result.take() { message.insert("result".into(), result); }
         Answer { message: Value::Object(message), fronts, sequence: self.sequence }
     }
 }
@@ -399,6 +415,16 @@ mod tests {
             "commit": [{"signal": "end", "ordinal": 0, "origin": [0, 4], "values": [30.0, null], "sigma": [3.0, null]}]}));
         assert_eq!(answer.message["type"], "state", "{}", answer.message);
         assert!(answer.message["panels"][0]["error"].is_null(), "{}", answer.message["panels"][0]);
+    }
+
+    #[test]
+    fn a_programs_query_is_answered_in_the_state() {
+        let mut service = Service::new().answering(Box::new(|command| (command["action"] == "double").then(|| command["x"].as_f64().map(|x| json!(2.0 * x)).ok_or("x must be a number".to_owned()))));
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let answer = service.execute(json!({"id": 2, "action": "double", "x": 4.0}));
+        assert_eq!((&answer.message["type"], &answer.message["result"], &answer.message["panels"]), (&json!("state"), &json!(8.0), &json!([])), "{}", answer.message);
+        assert_eq!(service.execute(json!({"id": 3, "action": "double"})).message, json!({"type": "error", "request": 3, "error": "x must be a number"}));
+        assert!(service.execute(json!({"id": 4, "action": "sync_panels"})).message["result"].is_null());
     }
 
     #[test]
