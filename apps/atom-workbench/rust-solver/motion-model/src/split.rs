@@ -498,8 +498,13 @@ pub struct SplitLayout {
     /// Per product (k, k′) of folded beats (indices into `folded`) whose Ω_k + Ω_k′ is a slot of the plan and not a
     /// dropped beat: that slot κ(k, k′).
     pub products: Vec<(u32, u32, u32)>,
-    /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (target value cell, S entry, V value cell, ±½).
+    /// The products' terms, ½(S_k V_k′ − V_k′ S_k) element by element: (sum, S entry, V value cell, ±½), a sum per
+    /// target made (`product_adds`).
     pub product_terms: Vec<(u32, u32, u32, f64)>,
+    /// Where the products' sums go: (target value cell, sum, conjugated). The products are Hermitian -- the target
+    /// (−τ; c, a) is the conjugate of (τ; a, c), S anti-Hermitian and V Hermitian slot against opposite slot -- so of
+    /// two such targets whose terms mirror each other one sum is made and the other target takes its conjugate.
+    pub product_adds: Vec<(u32, u32, bool)>,
     /// The most terms on one product target and on one element of L·S (the deviation's carry bounds a target's sum
     /// by them).
     pub crowd: [u32; 2],
@@ -533,6 +538,9 @@ pub struct MatrixDecay {
     pub f_terms: Vec<(u32, u32, u32)>,
     /// The decay cells written (value cells slot·n² + row·n + column).
     pub targets: Vec<u32>,
+    /// decay[cell] = conj(decay[cell′]): Γ′ is Hermitian (G is, whatever S), so of the targets (τ; a′, a) and
+    /// (−τ; a, a′) one is made and the other is its conjugate.
+    pub mirrors: Vec<(u32, u32)>,
 }
 
 /// Lays `MatrixDecay` for the split's S entries `folded` on the plan's jump elements (`part` per state of P its
@@ -601,14 +609,28 @@ pub(crate) fn lay_matrix(folded: &[(u32, Vec<(u16, u16)>)], part: &[u32], plan: 
         n_index.insert(key, out);
         out
     };
+    // The opposite slot of τ where the plan has it and it is no dropped beat: its targets mirror τ's.
+    let opposite = |tau: usize| -> Option<usize> {
+        let minus: Vec<i32> = lab(tau).iter().map(|x| -x).collect();
+        if gone.contains(&minus) {
+            return None;
+        }
+        plan.beats.iter().position(|b| b.coordinates == minus)
+    };
     for tau in 0..plan.beats.len() {
         let lt = lab(tau);
         if gone.contains(&lt) {
             continue;
         }
+        let other = opposite(tau);
         for a1 in 0..n {
             for a in (0..n).filter(|&a| part[a1] == part[a]) {
                 let cell = (tau * n2 + a1 * n + a) as u32;
+                let mirror = other.map(|o| (o * n2 + a * n + a1) as u32).filter(|&m| m != cell);
+                // The later of two mirrored targets is the earlier one's conjugate (laid with it, below).
+                if mirror.is_some_and(|m| m < cell) {
+                    continue;
+                }
                 let mut any = false;
                 if let Some(i) = n_cell((lt.clone(), a1, a), &mut g_index) {
                     m.f_copies.push((cell, i));
@@ -622,6 +644,10 @@ pub(crate) fn lay_matrix(folded: &[(u32, Vec<(u16, u16)>)], part: &[u32], plan: 
                 }
                 if any {
                     m.targets.push(cell);
+                    if let Some(to) = mirror {
+                        m.targets.push(to);
+                        m.mirrors.push((to, cell));
+                    }
                 }
             }
         }

@@ -114,6 +114,47 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
         *count.entry(t.0).or_default() += 1;
     }
     lay.crowd = [count.into_values().max().unwrap_or(0), dressed.into_values().max().unwrap_or(0)];
+    // One sum per target made; a target whose terms are the mirror of an earlier target's takes that sum's conjugate
+    // (`SplitLayout::product_adds`): the mirror of (τ; a, c) is (−τ; c, a), of a term its S entry's and its V cell's
+    // mirrors with the sign turned.
+    let opposite: Vec<Option<u32>> = plan.beats.iter().map(|b| plan.beats.iter().position(|o| o.coordinates.iter().zip(&b.coordinates).all(|(x, y)| *x == -*y)).map(|s| s as u32)).collect();
+    let mirror_cell = |cell: u32| -> Option<u32> {
+        let (slot, r, c) = (cell as usize / n2, (cell as usize % n2) / n, cell as usize % n);
+        opposite[slot].map(|o| o * n2 as u32 + (c * n + r) as u32)
+    };
+    let mut mirror_entry = vec![None; s_index.len()];
+    for (&(fk, r, c), &e) in &s_index {
+        let other = opposite[lay.folded[fk].0 as usize].and_then(|o| lay.folded.iter().position(|f| f.0 == o));
+        mirror_entry[e as usize] = other.and_then(|fo| s_index.get(&(fo, c, r)).copied());
+    }
+    let mut by_target: BTreeMap<u32, Vec<(u32, u32, i8)>> = BTreeMap::new();
+    for &(t, si, v, sign) in &lay.product_terms {
+        by_target.entry(t).or_default().push((si, v, if sign > 0.0 { 1 } else { -1 }));
+    }
+    for terms in by_target.values_mut() {
+        terms.sort_unstable();
+    }
+    let mut sum_of: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut terms: Vec<(u32, u32, u32, f64)> = Vec::new();
+    for (&t, list) in &by_target {
+        let mirrored = mirror_cell(t).filter(|&m| m < t).and_then(|m| {
+            let mut turned: Option<Vec<(u32, u32, i8)>> = list.iter().map(|&(si, v, sign)| Some((mirror_entry[si as usize]?, mirror_cell(v)?, -sign))).collect();
+            if let Some(x) = turned.as_mut() {
+                x.sort_unstable();
+            }
+            (turned.as_ref() == by_target.get(&m)).then(|| sum_of[&m])
+        });
+        match mirrored {
+            Some(sum) => lay.product_adds.push((t, sum, true)),
+            None => {
+                let sum = sum_of.len() as u32;
+                sum_of.insert(t, sum);
+                lay.product_adds.push((t, sum, false));
+                terms.extend(list.iter().map(|&(si, v, sign)| (sum, si, v, 0.5 * f64::from(sign))));
+            }
+        }
+    }
+    lay.product_terms = terms;
     lay.matrix = lay_matrix(&lay.folded, &part, plan, gone);
     cells.extend(lay.matrix.targets.iter().copied());
     cells.sort_unstable();
@@ -126,6 +167,10 @@ thread_local! {
     /// The split's per-node scratch: the decay's G and N (`MatrixDecay`) and the cells `decay_runs` writes beside G
     /// (its −(i/2)Γ, not read here).
     static SCRATCH: RefCell<(Vec<C64>, Vec<C64>, Vec<C64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+thread_local! {
+    /// The products' sums per node (`SplitLayout::product_adds`): value and three gradients each.
+    static SUMS: RefCell<Vec<[C64; 4]>> = const { RefCell::new(Vec::new()) };
 }
 thread_local! {
     /// The split's diagonal per node: d_a and its three gradients ∂_id_a (4n numbers, [d | ∂_xd | ∂_yd | ∂_zd]), sized by
@@ -250,15 +295,28 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
             node.deviation = carry_deviation(lay.crowd, &largest, most, node.deviation);
             count += 12 * s.len();
         }
-        for &(t, si, v, sign) in &lay.product_terms {
-            let (t, si, v) = (t as usize, si as usize, v as usize);
-            let (sv, vv) = (s[si], node.elements[v]);
-            node.elements[t] += (sv * vv).scale(sign);
-            for i in 0..3 {
-                let g = ds[si][i] * vv + sv * node.elements[(1 + i) * sn2 + v];
-                node.elements[(1 + i) * sn2 + t] += g.scale(sign);
+        // The products' sums (value and three gradients each), then onto their targets, a mirrored target its
+        // conjugate (`SplitLayout::product_adds`).
+        SUMS.with(|sums| {
+            let mut sums = sums.borrow_mut();
+            sums.clear();
+            sums.resize(lay.product_adds.iter().filter(|a| !a.2).count(), [C64::ZERO; 4]);
+            for &(t, si, v, sign) in &lay.product_terms {
+                let (si, v) = (si as usize, v as usize);
+                let (sv, vv) = (s[si], node.elements[v]);
+                let sum = &mut sums[t as usize];
+                sum[0] += (sv * vv).scale(sign);
+                for i in 0..3 {
+                    let g = ds[si][i] * vv + sv * node.elements[(1 + i) * sn2 + v];
+                    sum[1 + i] += g.scale(sign);
+                }
             }
-        }
+            for &(cell, sum, turned) in &lay.product_adds {
+                for (i, &x) in sums[sum as usize].iter().enumerate() {
+                    node.elements[i * sn2 + cell as usize] += if turned { x.conj() } else { x };
+                }
+            }
+        });
         count += lay.product_terms.len() * 8;
         for &c in &lay.between {
             for i in 0..4 {
@@ -292,13 +350,16 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
         for &(c, e, nc) in &m.f_terms {
             node.decay[c as usize] -= s[e as usize].conj() * nn[nc as usize];
         }
+        for &(to, from) in &m.mirrors {
+            node.decay[to as usize] = node.decay[from as usize].conj();
+        }
         let half_i = C64::new(0.0, 0.5);
         for &c in &m.targets {
             node.elements[c as usize] -= half_i * node.decay[c as usize];
         }
     });
     (node.s, node.s_grad) = (s, ds);
-    let w = Work(COMPLEX * (count + m.g_pairs.len() + m.n_terms.len() + m.f_terms.len() + m.targets.len()) as f64 + DIVISION * lay.waves.len() as f64 + MOVED * (4 * lay.between.len() + m.n_copies.len() + m.f_copies.len()) as f64);
+    let w = Work(COMPLEX * (count + m.g_pairs.len() + m.n_terms.len() + m.f_terms.len() + m.targets.len()) as f64 + DIVISION * lay.waves.len() as f64 + MOVED * (4 * lay.between.len() + 4 * lay.product_adds.len() + m.n_copies.len() + m.f_copies.len() + m.mirrors.len()) as f64);
     node.work += w;
     w
 }

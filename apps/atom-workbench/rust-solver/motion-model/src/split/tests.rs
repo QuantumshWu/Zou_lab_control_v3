@@ -56,12 +56,13 @@ fn flat_two_level(g: f64, delta: f64, gamma: f64) -> (crate::node::flat::Node, s
         hbar_over_mass: 0.0,
         products: vec![(0, 0, 0)],
         // S V: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1); −V S: (0,1)(1,0) → (0,0), (1,0)(0,1) → (1,1).
-        product_terms: vec![(0, 0, 2, 0.5), (3, 1, 1, 0.5), (0, 1, 1, -0.5), (3, 0, 2, -0.5)],
+        product_terms: vec![(0, 0, 2, 0.5), (1, 1, 1, 0.5), (0, 1, 1, -0.5), (1, 0, 2, -0.5)],
+        product_adds: vec![(0, 0, false), (3, 1, false)],
         crowd: [2, 1],
         between: vec![1, 2],
         // G = L†L on (1, 1) alone; N(1, 1) = G(1, 1), N(1, 0) = −G(1, 1)·S(1, 0); Γ′(1, 1) = N(1, 1),
         // Γ′(0, 0) = −conj(S(1, 0))·N(1, 0).
-        matrix: super::MatrixDecay { g_len: 1, n_len: 2, g_runs: vec![(0, 0), (u32::MAX, 1)], g_pairs: vec![(1, 1)], n_copies: vec![(0, 0)], n_terms: vec![(1, 0, 1)], f_copies: vec![(3, 0)], f_terms: vec![(0, 1, 1)], targets: vec![0, 3] },
+        matrix: super::MatrixDecay { g_len: 1, n_len: 2, g_runs: vec![(0, 0), (u32::MAX, 1)], g_pairs: vec![(1, 1)], n_copies: vec![(0, 0)], n_terms: vec![(1, 0, 1)], f_copies: vec![(3, 0)], f_terms: vec![(0, 1, 1)], targets: vec![0, 3], mirrors: vec![] },
     };
     (node, layout, split)
 }
@@ -248,7 +249,8 @@ fn split_into_flat_folds_a_turning_element_within_a_part() {
         waves: vec![[0.0; 3]; 2],
         hbar_over_mass: 0.0,
         products: vec![(0, 1, 0), (1, 0, 0)],
-        product_terms: vec![(0, 0, 10, 0.5), (3, 0, 10, -0.5), (3, 1, 5, 0.5), (0, 1, 5, -0.5)],
+        product_terms: vec![(0, 0, 10, 0.5), (1, 0, 10, -0.5), (1, 1, 5, 0.5), (0, 1, 5, -0.5)],
+        product_adds: vec![(0, 0, false), (3, 1, false)],
         crowd: [2, 0],
         between: vec![5, 10],
         matrix: Default::default(),
