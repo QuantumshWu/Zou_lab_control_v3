@@ -153,7 +153,12 @@ const contextFor=(analysis:Analysis):BasisContext=>{let value=analysisContexts.g
 // equation and are not part of it, so nothing is counted twice.
 const zero=(n:number):Matrix=>({real:Array(n*n).fill(0),imag:Array(n*n).fill(0)});
 const entry=(m:Matrix,k:number):Z=>({re:m.real[k]!,im:m.imag[k]!});
-const amplitude=(d:number[],field:Z[]):Z=>({re:accurateSum(d.map((v,q)=>v*field[q]!.re))/(2*H*1e6),im:accurateSum(d.map((v,q)=>v*field[q]!.im))/(2*H*1e6)});
+/** A state's coupling to the field: its three dipole components (`dipoles` from `at`) on the field's, summed exactly. */
+const termsRe=[0,0,0],termsIm=[0,0,0];
+function amplitude(dipoles:ArrayLike<number>,at:number,field:Z[]):Z{
+  for(let q=0;q<3;q++){const d=dipoles[at+q]!,f=field[q]!;termsRe[q]=d*f.re;termsIm[q]=d*f.im;}
+  return {re:accurateSum(termsRe)/(2*H*1e6),im:accurateSum(termsIm)/(2*H*1e6)};
+}
 const centroid=(manifold:Level['manifold']):number=>manifold==='ground'?0:RB87[manifold].frequencyHz/1e6;
 /** Adds one virtual state's symmetric second-order term; returns its mixing ratio sqrt(Σ |V/Δ|²)
  * and its smallest detuning (MHz) over the couplings it has. Every represented amplitude is kept.
@@ -204,7 +209,7 @@ function computedCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
     const reach:OutsideReach={laserIds:group.beams.map(b=>b.id),names,ratio:0,ratioState:'',gapMHz:Infinity,gapState:''};
     for(const {name:manifold,start,size} of MANIFOLDS){const indices=Array.from({length:size},(_,k)=>start+k);
       for(const state of outside[manifold])for(const counter of [false,true]){
-        const values=indices.map((_,k)=>amplitude([state.dipoles[k*3]!,state.dipoles[k*3+1]!,state.dipoles[k*3+2]!],counter?reverse:group.field));
+        const values=indices.map((_,k)=>amplitude(state.dipoles,k*3,counter?reverse:group.field));
         const delta=indices.map(i=>centroid(states[i]!.manifold)+states[i]!.energyMHz-state.energyMHz+(counter?-frequency:frequency));
         const {ratio,gap}=addVirtual(matrix,indices,values,delta,`${state.name} 高态 / ${names}`);
         const transition=`${MANIFOLD_LEVEL[manifold]}→${state.name}`,own=mixing.get(transition)??{matrix:zero(N),shift:zero(N)};mixing.set(transition,own);
