@@ -1515,7 +1515,8 @@ pub(crate) struct Kernel {
     y_at: Vec<C64>,
     /// The counted work of the last `restart` in units of n² complex multiply-adds, as `step.rs` counts the walk's: the
     /// carry's 9 per stored node (the rule's points, the middle and the end), or the walk laid again on [s_a, τ], k + 4
-    /// per point of its rule (k the slots).
+    /// per point of its rule (k the slots); with y constant (`restart_constant`) the two block mat-vecs of the new
+    /// state. Every restart sets it: the kernel is the thread's, and what it restarted last is no part of a step.
     pub restart_units: usize,
     /// The rule's own bound at the points it took (`rule_bound`): the largest Legendre tail of the turns the points
     /// were chosen for, at the degree those points reach -- what the floor b stood for, read at its value.
@@ -2796,6 +2797,8 @@ impl Kernel {
     /// `restart` with y constant: y = E(s_a)⁻¹∘W x, ‖x(s_a)‖² = ‖V·E(s_a)∘y‖², s_from = s_a, the store from s_a on.
     fn restart_constant(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
         let n = inp.n;
+        // W·x and V·E∘y, two block mat-vecs: the count is this restart's own, not the thread's last one's.
+        self.restart_units = 2;
         self.s_from = sa;
         let (ns, npp, kc) = (self.lay.ns, self.lay.npp, inp.gk.len());
         self.wk.fit(ns, npp, kc);

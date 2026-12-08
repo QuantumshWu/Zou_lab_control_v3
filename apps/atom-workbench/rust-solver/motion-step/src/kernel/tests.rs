@@ -166,7 +166,11 @@ fn a_step_with_no_term_reads_each_piece_on_its_own_rule() {
         let booked = booked_on(&mut kern, &inp, sstar, true) * kern.force * sstar;
         assert!(err <= booked, "before {sstar}: {err:e} over the account {booked:e}");
         let xk: Vec<C64> = x_new.iter().enumerate().map(|(p, v)| *v * C64::cis(kern.centre[p] * sstar)).collect();
+        // The restart's counted work is its own, whatever this thread's kernel restarted last (another step's, or
+        // another model's in a batch).
+        kern.restart_units = 12345;
         kern.restart(&inp, sstar, &xk);
+        assert_eq!(kern.restart_units, 2);
         kern.sums_on(&inp, sstar, k.tau);
         let truth = reference(&k, &x_new, sstar, k.tau);
         let err = distance(kern.kick, truth);
