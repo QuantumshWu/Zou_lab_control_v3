@@ -1,12 +1,11 @@
 // node r0.mjs [ids...] -- R0, the static limit (contract §6): for each scene of the R0 set (scenes.mjs R0_SET) the
-// population core (the atom-lindblad worker of rust-solver/src: the complete 32-state Lindblad equation of the atom at
-// rest at the focus, ε = 0.01) solves the scene's static request (out/R0/<id>.static.json, the same model without the
-// motion block); its rows are the expectation of the motion solver run on out/R0/<id>.json (the same scene with the mass
+// worker solves the scene's request without motion (out/R0/<id>.static.json: the complete 32-state Lindblad equation of
+// the atom held at the focus, the solver's ensemble average); its rows are the expectation of the motion solver run on out/R0/<id>.json (the same scene with the mass
 // ×10⁶ and 1e-3 µK: m → ∞ decouples the motion, and the jump ensemble's mean is the Lindblad equation at the focus).
 // Written to expect/R0_<id>.json: every state that reaches 1e-3 and the nine groups (F manifolds and all excited),
-// u = the core's own per-time estimated error; L ≡ 0.
+// u = the solve's own per-time estimated error; L ≡ 0.
 //
-// The worker: lib/worker.mjs (the app's own binary; ATOM_LINDBLAD overrides), its LAPACK from ATOM_OPENBLAS_DLL.
+// The worker: lib/worker.mjs (the app's own binary; ATOM_LINDBLAD overrides).
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';

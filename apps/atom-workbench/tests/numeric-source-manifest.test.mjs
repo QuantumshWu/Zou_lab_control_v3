@@ -16,7 +16,7 @@ async function fixture(){
   await put(root,'rust-solver/src/main.rs','fn main() {}\n');
   await put(root,'rust-solver/src/nested/operator.rs','pub fn operator() {}\n');
   await put(root,'rust-solver/src/nested/ignored.txt','not Rust source\n');
-  await put(root,'rust-solver/population-core/src/lib.rs','pub fn core() {}\n');
+  await put(root,'rust-solver/motion-core/src/dense.rs','pub fn core() {}\n');
   for(const crate of ['motion-core','motion-atom','motion-stats','motion-model','motion-step','motion-solve'])await put(root,`rust-solver/${crate}/src/lib.rs`,'pub fn space() {}\n');
   return root;
 }
@@ -25,7 +25,7 @@ async function cleanup(root){
   assert.ok(rel&&rel!=='..'&&!rel.startsWith('..'+sep)&&!isAbsolute(rel),'Only the created fixture may be removed');
   await rm(target,{recursive:true,force:true});
 }
-const manifest=root=>({schema:NUMERIC_MANIFEST_SCHEMA,pathBase:'atom-workbench',inputPolicy:NUMERIC_INPUT_POLICY,files:collectNumericSourceInputs(root),libraries:[]});
+const manifest=root=>({schema:NUMERIC_MANIFEST_SCHEMA,pathBase:'atom-workbench',inputPolicy:NUMERIC_INPUT_POLICY,files:collectNumericSourceInputs(root)});
 
 test('recursive Rust/core sources and manifests share an exact relative file set',async()=>{
   const root=await fixture();
@@ -34,14 +34,13 @@ test('recursive Rust/core sources and manifests share an exact relative file set
     assert.ok(before.files.some(x=>x.path==='desktop-native/solver/Cargo.toml'));
     assert.ok(!before.files.some(x=>x.path.endsWith('ignored.txt')));
     verifyNumericSourceManifest(root,before);
-    await put(root,'rust-solver/population-core/Cargo.toml','[package]\nname="population-core"\n');
-    await put(root,'rust-solver/population-core/src/deep/solver.rs','pub fn solve() {}\n');
+    await put(root,'rust-solver/motion-solve/src/deep/solver.rs','pub fn solve() {}\n');
     assert.throws(()=>verifyNumericSourceManifest(root,before),/file set changed/);
     const current=manifest(root);verifyNumericSourceManifest(root,current);
-    assert.ok(current.files.some(x=>x.path==='rust-solver/population-core/src/deep/solver.rs'));
+    assert.ok(current.files.some(x=>x.path==='rust-solver/motion-solve/src/deep/solver.rs'));
     assert.ok(current.files.every(x=>!x.path.includes('\\')&&!isAbsolute(x.path)));
-    await put(root,'rust-solver/population-core/src/deep/solver.rs','pub fn solve() { /* changed */ }\n');
-    assert.throws(()=>verifyNumericSourceManifest(root,current),/stale.*population-core/);
+    await put(root,'rust-solver/motion-solve/src/deep/solver.rs','pub fn solve() { /* changed */ }\n');
+    assert.throws(()=>verifyNumericSourceManifest(root,current),/stale.*motion-solve/);
   }finally{await cleanup(root);}
 });
 
@@ -49,7 +48,7 @@ test('old manifests, incomplete sets, duplicate paths and traversal are rejected
   const root=await fixture();
   try{
     const good=manifest(root);
-    assert.throws(()=>verifyNumericSourceManifest(root,{...good,schema:'atom-static-numerics/1'}),/recursive canonical/);
+    assert.throws(()=>verifyNumericSourceManifest(root,{...good,schema:'atom-static-numerics/2'}),/recursive canonical/);
     assert.throws(()=>verifyNumericSourceManifest(root,{...good,files:good.files.slice(1)}),/file set changed/);
     assert.throws(()=>verifyNumericSourceManifest(root,{...good,files:[...good.files,good.files[0]]}),/duplicate/);
     assert.throws(()=>verifyNumericSourceManifest(root,{...good,files:[{path:'../outside.rs',sha256:'0'.repeat(64)}]}),/relative|escaped/);

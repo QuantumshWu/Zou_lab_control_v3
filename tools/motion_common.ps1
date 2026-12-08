@@ -34,9 +34,8 @@ function Set-ZlcMotionToolsRoot([string]$Worktree) {
 }
 
 # The environment cargo needs for the rust-solver workspace, set in this process (the caller restores it): the
-# portable toolchain, its MSVC-target linker and SDK, the private target directory, the OpenBLAS the solver's
-# linear algebra loads. Returns the cargo executable.
-$ZlcMotionEnvNames = @('PATH', 'RUSTC', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER', 'LIB', 'ATOM_OPENBLAS_DLL', 'ZLC_V3_TOOLS')
+# portable toolchain, its MSVC-target linker and SDK, the private target directory. Returns the cargo executable.
+$ZlcMotionEnvNames = @('PATH', 'RUSTC', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER', 'LIB', 'ZLC_V3_TOOLS')
 function Set-ZlcMotionCargoEnv([string]$Worktree, [string]$TargetDir) {
     Set-ZlcMotionToolsRoot $Worktree
     $paths = Get-ZlcToolchainPaths
@@ -60,10 +59,6 @@ function Set-ZlcMotionCargoEnv([string]$Worktree, [string]$TargetDir) {
     $env:CARGO_TARGET_DIR = $TargetDir
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $paths.Linker
     $env:LIB = (@('crt\lib\x86_64', 'sdk\lib\um\x86_64', 'sdk\lib\ucrt\x86_64') | ForEach-Object { Join-Path $paths.Sdk $_ }) -join ';'
-    if (-not $env:ATOM_OPENBLAS_DLL) {
-        $blas = Get-ChildItem -Path (Join-Path (Get-ZlcToolsRoot) 'science-env\Lib\site-packages\scipy.libs') -Filter 'libscipy_openblas*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($blas) { $env:ATOM_OPENBLAS_DLL = $blas.FullName }
-    }
     $paths.Cargo
 }
 

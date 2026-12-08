@@ -1,4 +1,4 @@
-param([switch]$Run,[switch]$RebuildNumerics)
+param([switch]$Run)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'tools_root.ps1')
 $taskRepository=Split-Path -Parent $PSScriptRoot
@@ -31,7 +31,6 @@ try {
     New-Item -ItemType Directory -Force -Path $taskRelease,$taskEvidence | Out-Null
     $taskBuilt=Join-Path $taskRelease 'atom_workbench.exe'
     $taskArguments=@('--prefix',$taskApp,'run','package:single-exe','--','--out',$taskBuilt,'--evidence',$taskEvidence)
-    if ($RebuildNumerics) { $taskArguments+='--rebuild-numerics' }
     Invoke-Program { & $taskNpm @taskArguments }
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $taskBuilt)) {
         throw 'Atom Workbench build failed. The previous root EXE was not changed.'

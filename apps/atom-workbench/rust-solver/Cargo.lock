@@ -6,7 +6,6 @@ version = 4
 name = "atom-lindblad"
 version = "0.1.0"
 dependencies = [
- "atom-population-core",
  "motion-atom",
  "motion-core",
  "motion-solve",
@@ -14,13 +13,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "atom-population-core"
-version = "0.1.0"
-dependencies = [
- "rayon",
 ]
 
 [[package]]

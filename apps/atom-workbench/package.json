@@ -5,7 +5,6 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "prepare:native": "node scripts/prepare-native-deps.mjs",
     "package:single-exe": "node scripts/release-single-exe.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",
     "test:build": "node --test tests/native-dependencies.test.mjs tests/memory-exe-format.test.mjs",

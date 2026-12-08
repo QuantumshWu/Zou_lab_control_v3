@@ -35,7 +35,6 @@ dependencies = [
 name = "atom-lindblad-embedded"
 version = "0.1.0"
 dependencies = [
- "atom-population-core",
  "motion-atom",
  "motion-core",
  "motion-solve",
@@ -43,13 +42,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "atom-population-core"
-version = "0.1.0"
-dependencies = [
- "rayon",
 ]
 
 [[package]]

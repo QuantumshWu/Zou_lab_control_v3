@@ -80,7 +80,7 @@ const spectroscopy=await from('dist/js/atom-workbench/src/spectroscopy.js'),scen
 const {motionRequest}=await from('dist/js/atom-workbench/src/motion.js'),{normalizeDynamicsResult}=await from('dist/js/atom-workbench/src/solver-client.js');
 const {readStage}=await from('dist/js/atom-workbench/src/solver-types.js');
 const {NATIVE_PROTOCOL,FULL_MODEL_SCHEMA}=await from('dist/js/atom-workbench/src/solver-protocol.js');
-const {prepareNativeSolve,nativeCapabilities}=await from('scripts/native-protocol.mjs'),{nativeChildEnvironment}=await from('scripts/native-child-env.mjs');
+const {prepareNativeSolve,nativeCapabilities}=await from('scripts/native-protocol.mjs');
 const model=JSON.parse(readFileSync(join(here,'sanity/model.json'),'utf8'));
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -180,14 +180,8 @@ function facts(scene){
 // ---------------------------------------------------------------------------------------------------------------------
 // The worker, driven as the app drives it (scripts/serve.mjs, src/solver-client.ts): capabilities, warm-up, a trajectory.
 const LIMIT_MS=290_000;
-function environment(){
-  const env=nativeChildEnvironment(process.env),beside=join(dirname(resolve(exe)),'libscipy_openblas.dll');
-  const tools='C:/Users/eadri/Dropbox/WorkCode/Github/Zou_lab_control_v3/.tools/science-env/Lib/site-packages/scipy.libs/libscipy_openblas-64eda39e79589aedb16f58e5547eb599.dll';
-  if(!env.ATOM_OPENBLAS_DLL)env.ATOM_OPENBLAS_DLL=existsSync(beside)?beside:tools;
-  return env;
-}
 function worker(){
-  const child=spawn(resolve(exe),[],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:environment()});
+  const child=spawn(resolve(exe),[],{stdio:['pipe','pipe','pipe'],windowsHide:true});
   child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
   let buffer='',stderr='',waiting=null;
   child.stderr.on('data',t=>{stderr+=t;if(stderr.length>200000)stderr=stderr.slice(-100000);});
