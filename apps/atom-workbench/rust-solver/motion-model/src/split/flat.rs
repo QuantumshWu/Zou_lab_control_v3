@@ -169,6 +169,49 @@ thread_local! {
     /// (its −(i/2)Γ, not read here).
     static SCRATCH: RefCell<(Vec<C64>, Vec<C64>, Vec<C64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
+/// One product term onto its sum: sum += sign·(∂S·V + S·(V, ∂V)), V and ∂_iV at `elements[i·sn2 + v]` -- the
+/// scalar products and sums in their order, four numbers a vector where the build has AVX2. Safety: v < sn2,
+/// `elements` holds 4·sn2.
+#[inline(always)]
+unsafe fn product_term(sum: &mut [C64; 4], sv: C64, dsv: &[C64; 3], elements: &[C64], v: usize, sn2: usize, sign: f64) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        let e = elements.as_ptr() as *const f64;
+        // (V, ∂_xV) and (∂_yV, ∂_zV), then their real and imaginary parts [V, ∂_y, ∂_x, ∂_z]
+        let first = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(e.add(2 * v))), _mm_loadu_pd(e.add(2 * (sn2 + v))));
+        let second = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(e.add(2 * (2 * sn2 + v)))), _mm_loadu_pd(e.add(2 * (3 * sn2 + v))));
+        let (vr, vi) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
+        let d = dsv.as_ptr() as *const f64;
+        let first = _mm256_insertf128_pd::<1>(_mm256_setzero_pd(), _mm_loadu_pd(d));
+        let second = _mm256_loadu_pd(d.add(2));
+        let (zr, zi) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
+        // ∂S·V first, S·∂V second, as the scalar sum takes them (the value's lane: 0·V + S·V)
+        let (ar, ai) = (_mm256_set1_pd((*elements.get_unchecked(v)).re), _mm256_set1_pd((*elements.get_unchecked(v)).im));
+        let qr = _mm256_sub_pd(_mm256_mul_pd(zr, ar), _mm256_mul_pd(zi, ai));
+        let qi = _mm256_add_pd(_mm256_mul_pd(zr, ai), _mm256_mul_pd(zi, ar));
+        let (tr, ti) = (_mm256_set1_pd(sv.re), _mm256_set1_pd(sv.im));
+        let pr = _mm256_sub_pd(_mm256_mul_pd(tr, vr), _mm256_mul_pd(ti, vi));
+        let pi = _mm256_add_pd(_mm256_mul_pd(tr, vi), _mm256_mul_pd(ti, vr));
+        let by = _mm256_set1_pd(sign);
+        let (gr, gi) = (_mm256_mul_pd(_mm256_add_pd(qr, pr), by), _mm256_mul_pd(_mm256_add_pd(qi, pi), by));
+        // back to pairs (re, im): the low halves' are V and ∂_x, the high halves' ∂_y and ∂_z
+        let (lo, hi) = (_mm256_unpacklo_pd(gr, gi), _mm256_unpackhi_pd(gr, gi));
+        let out = sum.as_mut_ptr() as *mut f64;
+        _mm256_storeu_pd(out, _mm256_add_pd(_mm256_loadu_pd(out), lo));
+        _mm256_storeu_pd(out.add(4), _mm256_add_pd(_mm256_loadu_pd(out.add(4)), hi));
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        let vv = elements[v];
+        sum[0] += (sv * vv).scale(sign);
+        for i in 0..3 {
+            let g = dsv[i] * vv + sv * elements[(1 + i) * sn2 + v];
+            sum[1 + i] += g.scale(sign);
+        }
+    }
+}
+
 thread_local! {
     /// The products' sums per node (`SplitLayout::product_adds`): value and three gradients each.
     static SUMS: RefCell<Vec<[C64; 4]>> = const { RefCell::new(Vec::new()) };
@@ -294,13 +337,15 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
                     let m = &mut largest;
                     (m.s, m.g, m.ds, m.dgs) = (larger(m.s, sm), larger(m.g, gm), larger(m.ds, ds), larger(m.dgs, dgs));
                     (m.s_ds, m.g_dgs) = (larger(m.s_ds, sm + ds), larger(m.g_dgs, gm + dgs));
-                    m.v = larger(m.v, node.elements[cell].norm_sqr().sqrt());
-                    m.grad_v = larger(m.grad_v, axis([node.elements[sn2 + cell], node.elements[2 * sn2 + cell], node.elements[3 * sn2 + cell]]));
+                    // the squares' largest; their roots after the entries (the root of the largest is the largest root)
+                    m.v = larger(m.v, node.elements[cell].norm_sqr());
+                    m.grad_v = larger(m.grad_v, [node.elements[sn2 + cell], node.elements[2 * sn2 + cell], node.elements[3 * sn2 + cell]].iter().map(|w| w.norm_sqr()).fold(0.0, larger));
                 }
             }
         }
         count += s.len() * 16;
         if carry {
+            (largest.v, largest.grad_v) = (largest.v.sqrt(), largest.grad_v.sqrt());
             node.deviation = carry_deviation(lay.crowd, &largest, most, node.deviation);
             count += 12 * s.len();
         }
@@ -310,15 +355,11 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
             let mut sums = sums.borrow_mut();
             sums.clear();
             sums.resize(lay.product_adds.iter().filter(|a| !a.2).count(), [C64::ZERO; 4]);
+            assert!(lay.product_terms.iter().all(|t| (t.0 as usize) < sums.len() && (t.1 as usize) < s.len() && (t.2 as usize) < sn2) && node.elements.len() >= 4 * sn2 && ds.len() == s.len());
             for &(t, si, v, sign) in &lay.product_terms {
                 let (si, v) = (si as usize, v as usize);
-                let (sv, vv) = (s[si], node.elements[v]);
-                let sum = &mut sums[t as usize];
-                sum[0] += (sv * vv).scale(sign);
-                for i in 0..3 {
-                    let g = ds[si][i] * vv + sv * node.elements[(1 + i) * sn2 + v];
-                    sum[1 + i] += g.scale(sign);
-                }
+                // SAFETY: every index within its array (asserted above for every term).
+                unsafe { product_term(sums.get_unchecked_mut(t as usize), *s.get_unchecked(si), ds.get_unchecked(si), &node.elements, v, sn2, sign) };
             }
             for &(cell, sum, turned) in &lay.product_adds {
                 for (i, &x) in sums[sum as usize].iter().enumerate() {
@@ -353,14 +394,29 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
         for &(c, gc) in &m.n_copies {
             nn[c as usize] += g[gc as usize];
         }
-        for &(c, gc, e) in &m.n_terms {
-            nn[c as usize] -= g[gc as usize] * s[e as usize];
+        // The terms of one cell lie one after another: summed aside and written once (the same sums in their order).
+        let mut i = 0;
+        while i < m.n_terms.len() {
+            let c = m.n_terms[i].0;
+            let mut sum = nn[c as usize];
+            while i < m.n_terms.len() && m.n_terms[i].0 == c {
+                sum -= g[m.n_terms[i].1 as usize] * s[m.n_terms[i].2 as usize];
+                i += 1;
+            }
+            nn[c as usize] = sum;
         }
         for &(c, nc) in &m.f_copies {
             node.decay[c as usize] += nn[nc as usize];
         }
-        for &(c, e, nc) in &m.f_terms {
-            node.decay[c as usize] -= s[e as usize].conj() * nn[nc as usize];
+        let mut i = 0;
+        while i < m.f_terms.len() {
+            let c = m.f_terms[i].0;
+            let mut sum = node.decay[c as usize];
+            while i < m.f_terms.len() && m.f_terms[i].0 == c {
+                sum -= s[m.f_terms[i].1 as usize].conj() * nn[m.f_terms[i].2 as usize];
+                i += 1;
+            }
+            node.decay[c as usize] = sum;
         }
         for &(to, from) in &m.mirrors {
             node.decay[to as usize] = node.decay[from as usize].conj();
