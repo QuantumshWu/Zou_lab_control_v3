@@ -1057,6 +1057,9 @@ function refreshPopulationOnly():void{
  * for the trajectory alone. Nothing is solved twice, or after 停止 for those inputs. */
 function requestSolve():void{
   const kind=neededSolve(),key=requestKey(kind);
+  // A refused motion asks for nothing and its inputs' result is gone: once the refusal is lifted, the inputs of the last
+  // request are asked for again.
+  if(!kind&&!running&&moving()&&motionRefusal(scene)){requestedKey='';requestedKind=undefined;}
   if(!kind||key===stoppedKey||key===requestedKey)return;
   // A running request that brings what is missing goes on: another view or another T must not
   // cancel or repeat it (a mean run returns every T).
