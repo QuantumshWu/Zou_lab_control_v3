@@ -2,9 +2,6 @@ import type {Level} from './types.js';
 import {POPULATION_TOLERANCE} from './types.js';
 import {POPULATION_GROUPS} from './population-selection.js';
 import {MOTION_AXES} from './motion.js';
-/** The semiclassical 3D motion's population accuracy target (absolute): its trajectories are run
- * until each sample's total estimated error lies within it (rust-solver/motion units.rs `POPULATION_TARGET`). */
-export const SEMICLASSICAL_POPULATION_TARGET=0.05;
 /** The semiclassical 3D motion's validated regime: k_B T ≥ SEMICLASSICAL_REGIME ħω on every axis
  * (rust-solver/motion units.rs `CLASSICAL`); its result marks each sample (`classical`). */
 export const SEMICLASSICAL_REGIME=4;
@@ -29,8 +26,7 @@ export interface PopulationAccuracy {
   scope:{states:32;samples:number;groups:string[]};
 }
 /** Explicit population-output qualification; never a density/PSD claim. `tolerance` is the
- * target the solve was run to: POPULATION_TOLERANCE, or the semiclassical 3D motion's own
- * (SEMICLASSICAL_POPULATION_TARGET), against which it reports its total estimated error per sample.
+ * target the solve was run to (POPULATION_TOLERANCE), against which it reports its total estimated error per sample.
  * `ledgerSays`: a motion result whose ledger flags or hints something -- the only way it may be
  * partial with no population sample beyond or unread (adapter.rs `motion_short`). */
 export function readPopulationAccuracy(value:unknown,samples:number,tolerance=POPULATION_TOLERANCE,ledgerSays=false):PopulationAccuracy {
@@ -221,5 +217,5 @@ export interface DynamicsResult {
   /** Estimated error of returned populations and all declared groups only. */
   populationAccuracy?:PopulationAccuracy;
   /** The finite trajectory's method; a mean-only result has none. */
-  method?:string;assumptions:string[];
+  method?:string;
 }

@@ -13,6 +13,7 @@ import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {laserSlot} from '../dist/js/atom-workbench/src/identity.js';
 import {along,field} from './directions.mjs';
+import {operators,scaleOf} from './model-operators.mjs';
 
 const DEG=Math.PI/180;
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
@@ -188,7 +189,7 @@ function byHand(source,reflection){
 test('the export: a reflection is an ordinary beam -- its master model, with motion too, is that of the same beam written by hand',()=>{
   for(const quarterWave of [false,true]){
     const {scene,source,reflection}=pair({reference:{kind:'angles',thetaDeg:37,phiDeg:21},thetaDeg:28,phiDeg:-117},{psi:24,chi:31,phase:40,quarterWave,plate:-63,reflectivity:.64,mirrorPhase:73});
-    const hand=structuredClone(scene);hand.lasers[1]=byHand(source,reflection);
+    scene.tweezer.beam.enabled=true;const hand=structuredClone(scene);hand.lasers[1]=byHand(source,reflection);
     assert.deepEqual(buildFullMasterModel(scene),buildFullMasterModel(hand),quarterWave?'λ/4':'plain');
   }
   // With motion: a laser's reflection is a Gaussian beam of the motion block like the one written by hand.
@@ -203,13 +204,13 @@ test('the MOT pair written by hand -- σ⁺ about its own k along +z and along �
   // hand-written beam at the opposite sign, φ = 180°.
   for(const quarterWave of [false,true]){
     const {scene,source,reflection}=pair(axis('+z'),{chi:45,quarterWave,fields:[{...field('bias',3),direction:axis('+z')}]});
-    const hand=structuredClone(scene),{reflection:_,...own}=structuredClone(reflection);
+    scene.tweezer.beam.enabled=true;const hand=structuredClone(scene),{reflection:_,...own}=structuredClone(reflection);
     hand.lasers[1]={...own,frequency:structuredClone(source.frequency),frequencyUnit:source.frequencyUnit,frequencyAnchor:structuredClone(source.frequencyAnchor),
       direction:axis('-z'),polarizationAngleDeg:0,ellipticityDeg:quarterWave?45:-45,phaseDeg:180};
-    const a=buildFullMasterModel(scene),b=buildFullMasterModel(hand),scale=Math.max(...a.drives.flatMap(d=>[...d.cos.real,...d.cos.imag].map(Math.abs)));
-    assert.equal(a.drives.length,b.drives.length);
-    a.drives.forEach((drive,j)=>{for(const part of ['cos','sin'])for(const re of ['real','imag'])drive[part][re].forEach((v,k)=>close(v,b.drives[j][part][re][k],1e-12*scale,`${quarterWave?'λ/4':'plain'} drive ${j} ${part}.${re}[${k}]`));});
-    for(const key of ['hReal','hImag'])a[key].forEach((v,k)=>close(v,b[key][k],1e-12*Math.max(1,Math.abs(v)),`${key}[${k}]`));
-    assert.deepEqual(a.collapse,b.collapse);
+    const a=operators(buildFullMasterModel(scene)),b=operators(buildFullMasterModel(hand)),scale=Math.max(...a.beams.map(beam=>scaleOf(beam.coupling)));
+    assert.deepEqual(a.beams.map(beam=>[beam.id,beam.frequencyIndex]),b.beams.map(beam=>[beam.id,beam.frequencyIndex]));
+    a.beams.forEach((beam,j)=>{for(const part of ['coupling','counterCoupling'])for(const re of ['real','imag'])beam[part][re].forEach((v,k)=>close(v,b.beams[j][part][re][k],1e-12*scale,`${quarterWave?'λ/4':'plain'} ${beam.id} ${part}.${re}[${k}]`));});
+    for(const re of ['real','imag'])a.hamiltonian[re].forEach((v,k)=>close(v,b.hamiltonian[re][k],1e-12*Math.max(1,Math.abs(v)),`H0.${re}[${k}]`));
+    assert.deepEqual(a.emission,b.emission);
   }
 });

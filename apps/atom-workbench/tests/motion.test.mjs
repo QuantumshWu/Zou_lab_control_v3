@@ -8,8 +8,8 @@ import {DEFAULT_MOTION_TEMPERATURE_UK,NEW_LASER_POWER_MW,NEW_LASER_WAIST_UM,defa
 import {RB87,analyze,composeMagneticField,laserFrequencyMHz,laserIntensityMWcm2,polarization,resolveSceneFrequencies} from '../dist/js/atom-workbench/src/physics.js';
 import {laserWaistUm,normalizeLaserIntensity,setLaserIntensityMode,writeLaserPower} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {directionVector,invert,rotate} from '../dist/js/atom-workbench/src/direction.js';
-import {MOTION_FRAME,motionRefusal,motionRequest,motionTemperatureReading,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
-import {tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
+import {MOTION_FRAME,motionRequest,motionTemperatureReading,readMotionRequest,setMotionTemperature} from '../dist/js/atom-workbench/src/motion.js';
+import {solveRefusal,tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,PGC1D,PGC3D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
@@ -19,7 +19,6 @@ import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
 import {exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
-import {SEMICLASSICAL_POPULATION_TARGET} from '../dist/js/atom-workbench/src/solver-types.js';
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
@@ -27,7 +26,7 @@ import {LOSS_CURVE,PLOT_LABELS,withPopulationGroups} from '../dist/js/atom-workb
 import {TEMPERATURE_WINDOW,occupationWords} from '../dist/js/atom-workbench/src/motion-text.js';
 import {occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
-import {spherical} from './directions.mjs';
+import {placeForPure,spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
 import {chinese,english,filled,rustLiterals,rustModules} from './rust-sentences.mjs';
 
@@ -43,7 +42,7 @@ const request=scene=>motionRequest(scene.dynamics);
 test('motion is on by default: the default scene\'s 852 nm tweezer is on, new lasers are given by power and waist',()=>{
   const scene=defaultScene();
   assert.deepEqual(scene.dynamics.motion,{enabled:true,temperatureUK:DEFAULT_MOTION_TEMPERATURE_UK,temperatureUnit:'μK'});
-  assert.equal(tweezerOf(scene)?.id,'tweezer');assert.equal(tweezerOf(scene).enabled,true);assert.equal(motionRefusal(scene),'');
+  assert.equal(tweezerOf(scene)?.id,'tweezer');assert.equal(tweezerOf(scene).enabled,true);assert.equal(solveRefusal(scene),'');
   // A new laser: a cooling or probe beam, 50 μW in a 1 mm waist -- about 3.2 mW/cm² at the atom.
   const laser=normalizeLaserIntensity(newLaser('new','激光 1','D2'));
   assert.deepEqual([laser.intensityMode,laser.powerMW,laser.waistUm,laser.powerUnit,laser.waistUnit,laser.intensityUnit],['power',NEW_LASER_POWER_MW,NEW_LASER_WAIST_UM,'μW','mm','mW/cm²']);
@@ -55,15 +54,16 @@ test('motion is on by default: the default scene\'s 852 nm tweezer is on, new la
 test('the tweezer is a section of the scene, not a laser: motion needs it on and bright, and its one beam',()=>{
   const scene=defaultScene(),tweezer=scene.tweezer.beam;
   assert.ok(!scene.lasers.includes(tweezer));assert.equal(lights(scene)[0],tweezer,'the first of the light of the scene');
-  assert.equal(tweezerOf(scene),tweezer);assert.equal(motionRefusal(scene),'');
-  // Each refusal is one sentence; the model refuses motion with the same words.
-  tweezer.enabled=false;assert.equal(tweezerOf(scene),undefined);assert.equal(motionRefusal(scene),'运动需要光镊：请在左栏打开光镊。');
-  assert.throws(()=>buildFullMasterModel(scene,scene.dynamics,{axis:'3d',temperatureUK:30}),/^Error: 运动需要光镊：请在左栏打开光镊。$/);
+  assert.equal(tweezerOf(scene),tweezer);assert.equal(solveRefusal(scene),'');
+  // Each refusal is one sentence; the model refuses the scene with the same words, with motion and without.
+  tweezer.enabled=false;assert.equal(tweezerOf(scene),undefined);assert.equal(solveRefusal(scene),'需要光镊：请在左栏打开光镊。');
+  assert.throws(()=>buildFullMasterModel(scene,scene.dynamics,{axis:'3d',temperatureUK:30}),/^Error: 需要光镊：请在左栏打开光镊。$/);
+  assert.throws(()=>buildFullMasterModel(scene,scene.dynamics),/^Error: 需要光镊：请在左栏打开光镊。$/);
   tweezer.enabled=true;
-  writeLaserPower(tweezer,0,'mW');assert.equal(tweezerRefusal(scene),'运动需要光镊：光镊功率为零。');writeLaserPower(tweezer,4,'mW');
+  writeLaserPower(tweezer,0,'mW');assert.equal(tweezerRefusal(scene),'需要光镊：光镊功率为零。');writeLaserPower(tweezer,4,'mW');
   setLaserIntensityMode(tweezer,'na');assert.equal(tweezerRefusal(scene),'','NA mode is a Gaussian beam focused at the atom');
-  // Off, nothing is refused.
-  tweezer.enabled=false;scene.dynamics.motion.enabled=false;assert.equal(motionRefusal(scene),'');
+  // With motion off the atom is held at the tweezer's focus: the same refusal.
+  tweezer.enabled=false;scene.dynamics.motion.enabled=false;assert.equal(solveRefusal(scene),'需要光镊：请在左栏打开光镊。');
 });
 test('the scene file keeps the tweezer and the motion, no device; a file from before that names one opens; another file is refused with the field named',()=>{
   const scene=defaultScene(),loaded=roundtrip(scene);
@@ -93,25 +93,15 @@ test('the initial temperature keeps its digits when its unit changes (§0.4); it
   assert.deepEqual([motion.temperatureUK,motion.temperatureUnit],[30000,'mK'],'a refused temperature leaves it as it was');
 });
 
-/** Σ_j drive.cos + (H0 − H0 without beams) = H(t = 0, r = 0), from the model; and from the beams. */
-function hamiltonianAtOrigin(model){
-  const re=model.hReal.map((h,k)=>h-model.motion.hamiltonian.real[k]+model.drives.reduce((s,d)=>s+d.cos.real[k],0));
-  const im=model.hImag.map((h,k)=>h-model.motion.hamiltonian.imag[k]+model.drives.reduce((s,d)=>s+d.cos.imag[k],0));
-  const fromBeams={re:Array(N*N).fill(0),im:Array(N*N).fill(0)};
-  for(const b of model.motion.beams)for(const X of [b.coupling,b.counterCoupling])for(let i=0;i<N;i++)for(let j=0;j<N;j++){
-    const k=i*N+j,t=j*N+i;fromBeams.re[k]+=X.real[k]+X.real[t];fromBeams.im[k]+=X.imag[k]-X.imag[t];
-  }
-  return {model:{re,im},beams:fromBeams};
-}
-const largest=(a,b)=>Math.max(...a.re.map((x,k)=>Math.hypot(x-(b?b.re[k]:0),a.im[k]-(b?b.im[k]:0))));
+/** The beam the frame rotates with: the one whose index is zero on every axis. */
+const referenceId=model=>model.motion.beams.find(b=>b.frequencyIndex.every(n=>n===0))?.id;
 
-test('the motion block: 3D in the lab frame, the trap beam named, a waist exactly on the Gaussian beams; at the atom the beams add up to the drives',()=>{
+test('the motion block: 3D in the lab frame, the trap beam named, a waist exactly on the Gaussian beams; without motion the same block less its axis and temperature',()=>{
   // A cooling beam given by power and waist is a Gaussian beam too: it carries its waist, and is no trap.
   const scene=pgc(),cooling=scene.lasers.find(l=>l.id==='cool-x');setLaserIntensityMode(cooling,'power');resolveSceneFrequencies(scene);
   const model=buildFullMasterModel(scene,scene.dynamics,request(scene)),m=model.motion,f=model.frequencyCoordinates.frequenciesMHz;
   assert.deepEqual([m.axis,m.trapBeamId],['3d','tweezer']);assert.equal(m.beams.length,8);
-  const {model:h,beams}=hamiltonianAtOrigin(model);assert.ok(largest(h,beams)<=1e-12*largest(beams),`${largest(h,beams)}`);
-  const reference=lights(scene).find(l=>l.id===model.referenceLaserId);assert.equal(f.at(-1),laserFrequencyMHz(reference));
+  const reference=lights(scene).find(l=>l.id===referenceId(model));assert.equal(f.at(-1),laserFrequencyMHz(reference));
   for(const b of m.beams){
     const laser=lights(scene).find(l=>l.id===b.id),detuning=b.frequencyIndex.reduce((s,n,k)=>s+n*f[k],0);
     assert.ok(Math.abs(detuning-(laserFrequencyMHz(laser)-laserFrequencyMHz(reference)))<1e-6,b.id);
@@ -125,48 +115,49 @@ test('the motion block: 3D in the lab frame, the trap beam named, a waist exactl
   assert.deepEqual(m.beams.find(b=>b.id==='tweezer').direction,[0,0,1]);assert.deepEqual(m.beams.find(b=>b.id==='cool-x-reflection').direction,[-1,0,0]);
   // H0 without beams is diagonal; the excited states' frame is the reference carrier.
   assert.ok(m.hamiltonian.real.every((x,k)=>x===0||k%(N+1)===0)&&m.hamiltonian.imag.every(x=>x===0));
-  assert.deepEqual(m.frameFrequenciesMHz,model.frameFrequenciesMHz);assert.equal(m.massKg,RB87.massKg);assert.equal(m.temperatureUK,EXAMPLE_TEMPERATURE_UK);
-  // Without motion the model is as before.
-  const plain=buildFullMasterModel(scene,scene.dynamics);assert.equal(plain.motion,undefined);
-  assert.deepEqual({h:plain.hReal,d:plain.drives,c:plain.collapse},{h:model.hReal,d:model.drives,c:model.collapse});
+  assert.ok(m.frameFrequenciesMHz.every((x,i)=>x===(model.states[i].manifold==='ground'?0:f.at(-1))));assert.equal(m.massKg,RB87.massKg);assert.equal(m.temperatureUK,EXAMPLE_TEMPERATURE_UK);
+  // Without motion: the atom held at the tweezer's focus, the same block with neither axis nor temperature.
+  const plain=buildFullMasterModel(scene,scene.dynamics).motion,{axis:_,temperatureUK:__,...same}=m;
+  assert.ok(!('axis' in plain)&&!('temperatureUK' in plain));assert.deepEqual(plain,same);
 });
 
 test('the optical reference is of the light other than the tweezer: beside that light the tweezer has a frequency axis of its own; alone it is the reference',()=>{
   // The default scene's probe made weak and far (1e-6 mW/cm², 2 GHz off F=2 → F′=2): the 852 nm tweezer mixes most.
   const scene=defaultScene(),probe=scene.lasers.find(l=>l.id==='probe');Object.assign(probe,{intensityMWcm2:1e-6});probe.frequency.offsetMHz=2000;resolveSceneFrequencies(scene);
-  assert.equal(buildFullMasterModel(scene,scene.dynamics).referenceLaserId,'tweezer','without motion no beam is a trap: the largest mixing, the tweezer');
+  assert.equal(referenceId(buildFullMasterModel(scene,scene.dynamics)),'probe','without motion the tweezer is the trap all the same');
   const model=buildFullMasterModel(scene,scene.dynamics,request(scene)),f=model.frequencyCoordinates.frequenciesMHz,beams=model.motion.beams;
-  assert.equal(model.referenceLaserId,'probe');assert.equal(f.at(-1),laserFrequencyMHz(probe));
+  assert.equal(referenceId(model),'probe');assert.equal(f.at(-1),laserFrequencyMHz(probe));
   // The engine's test (scene.rs `tweezer_axis`): an axis before the carrier on which the tweezer's index is nonzero and every other beam's zero.
   const tweezer=beams.find(b=>b.id==='tweezer'),own=f.slice(0,-1).findIndex((_,i)=>tweezer.frequencyIndex[i]!==0&&beams.every(b=>b===tweezer||b.frequencyIndex[i]===0));
   assert.ok(own>=0,JSON.stringify(beams.map(b=>[b.id,b.frequencyIndex])));
   // No light but the tweezer: it is the reference, its index zero, the carrier its own frequency.
   probe.enabled=false;
   const alone=buildFullMasterModel(scene,scene.dynamics,request(scene));
-  assert.equal(alone.referenceLaserId,'tweezer');assert.deepEqual(alone.motion.beams.map(b=>[b.id,b.frequencyIndex]),[['tweezer',[0]]]);
+  assert.equal(referenceId(alone),'tweezer');assert.deepEqual(alone.motion.beams.map(b=>[b.id,b.frequencyIndex]),[['tweezer',[0]]]);
   assert.deepEqual(alone.frequencyCoordinates.frequenciesMHz,[laserFrequencyMHz(tweezerOf(scene))]);
 });
 
-/** C ρ C† summed over operators. */
-function dissipated(operators,rho){
-  const out={re:Array(N*N).fill(0),im:Array(N*N).fill(0)};
-  for(const c of operators)for(let i=0;i<N;i++)for(let j=0;j<N;j++)for(let k=0;k<N;k++){
-    const a={re:c.real[i*N+k],im:c.imag[i*N+k]};if(!a.re&&!a.im)continue;
-    for(let l=0;l<N;l++){const b={re:c.real[j*N+l],im:-c.imag[j*N+l]};if(!b.re&&!b.im)continue;const r={re:rho.re[k*N+l],im:rho.im[k*N+l]};
-      const ar={re:a.re*r.re-a.im*r.im,im:a.re*r.im+a.im*r.re};out.re[i*N+j]+=ar.re*b.re-ar.im*b.im;out.im[i*N+j]+=ar.re*b.im+ar.im*b.re;}
+test('the Cartesian emission operators are on the lab axes: along the field z is π and x ± iy are σ; a tilted field turns them with its frame, in the beams\' polarization convention',()=>{
+  // The tweezer alone, placed for a pure π on the field: its static shifts mix no m, and the model basis is the field's |F, m⟩.
+  const held=direction=>{const s=defaultScene();s.lasers=[];Object.assign(s.fields[0],{magnitudeG:2.5,direction});placeForPure(s.tweezer.beam,s.fields,'pi');resolveSceneFrequencies(s);
+    return buildFullMasterModel(s,s.dynamics,request(s));};
+  const model=held(axis('+z')),states=model.states,[cx,cy,cz]=model.motion.emission,scale=Math.max(...cz.real.map(Math.abs));
+  // Along the field (z, at B along z): z changes no m, exactly; x + iy and x − iy change it by one, each its own way.
+  const by={plus:new Set(),minus:new Set()};
+  for(let g=0;g<8;g++)for(let e=8;e<N;e++){const k=g*N+e,dm=states[e].m-states[g].m;
+    if(dm!==0){assert.equal(cz.real[k],0);assert.equal(cz.imag[k],0);}
+    if(Math.hypot(cx.real[k]-cy.imag[k],cx.imag[k]+cy.real[k])>1e-12*scale)by.plus.add(dm);
+    if(Math.hypot(cx.real[k]+cy.imag[k],cx.imag[k]-cy.real[k])>1e-12*scale)by.minus.add(dm);
   }
-  return out;
-}
-test('the Cartesian emission operators on the lab axes are the model\'s spontaneous emission, in the drives\' polarization convention',()=>{
-  // A tilted field: the quantization frame is not the lab's.
-  const scene=pgc();Object.assign(scene.fields[0],{magnitudeG:2.5,direction:{reference:{kind:'angles',thetaDeg:37,phiDeg:-21},thetaDeg:0,phiDeg:0}});
-  const model=buildFullMasterModel(scene,scene.dynamics,request(scene)),rho={re:Array(N*N).fill(0),im:Array(N*N).fill(0)};
-  for(let i=0;i<N;i++)for(let j=0;j<=i;j++){const a=Math.sin(3*i+7*j),b=i===j?0:Math.cos(5*i-2*j);rho.re[i*N+j]=rho.re[j*N+i]=a;rho.im[i*N+j]=b;rho.im[j*N+i]=-b;}
-  const cartesian=dissipated(model.motion.emission,rho),spherical$=dissipated(model.collapse,rho);
-  assert.ok(largest(cartesian,spherical$)<=1e-13*largest(spherical$));
+  assert.ok(cz.real.some(x=>x!==0));assert.equal(by.plus.size,1);assert.equal(by.minus.size,1);assert.deepEqual([...by.plus,...by.minus].sort(),[-1,1]);
+  // A tilted field: the quantization frame is not the lab's, and each lab axis is its components on that frame.
+  const direction={reference:{kind:'angles',thetaDeg:37,phiDeg:-21},thetaDeg:0,phiDeg:0},turned=held(direction).motion.emission;
+  const scene=pgc();Object.assign(scene.fields[0],{magnitudeG:2.5,direction});
+  const frame=composeMagneticField(scene.fields).frame;
+  MOTION_FRAME.forEach((n,a)=>{const v=rotate(invert(frame),n);
+    for(const re of ['real','imag'])turned[a][re].forEach((x,k)=>assert.ok(Math.abs(x-model.motion.emission.reduce((sum,c,b)=>sum+v[b]*c[re][k],0))<=1e-12*scale,`axis ${a} ${re}[${k}]`));});
   // The convention: a laser's amplitudes are e_q*·ε on the quantization axis (q = −1, 0, +1), the
   // basis the emission operators are combined in.
-  const frame=composeMagneticField(scene.fields).frame;
   for(const [theta,phi,psi,chi] of [[0,0,0,45],[90,30,10,-20],[133,-71,-40,7],[180,0,25,45]]){
     const laser={...structuredClone(scene.lasers[1]),direction:spherical(theta,phi),polarizationAngleDeg:psi,ellipticityDeg:chi},p=polarization(laser,scene.fields);
     const c=Math.cos(chi*Math.PI/180),s=Math.sin(chi*Math.PI/180),re=p.u.map(x=>c*x),im=p.v.map(x=>s*x);
@@ -174,10 +165,6 @@ test('the Cartesian emission operators on the lab axes are the model\'s spontane
     const expected=[{re:h*(xr-yi),im:h*(xi+yr)},{re:zr,im:zi},{re:-h*(xr+yi),im:-h*(xi-yr)}];
     expected.forEach((e,q)=>assert.ok(Math.hypot(e.re-p.amplitudes[q].re,e.im-p.amplitudes[q].im)<1e-12,`${theta},${phi},${psi},${chi}: q=${q-1}`));
   }
-  // Along the field (z, at B along z) the z component is the π operator itself.
-  const along=pgc();Object.assign(along.fields[0],{magnitudeG:3,direction:axis('+z')});
-  const pi=buildFullMasterModel(along,along.dynamics,request(along)),axial=pi.motion.emission[2];
-  assert.ok(axial.real.every((x,k)=>x===pi.collapse[1].real[k])&&axial.imag.every((x,k)=>x===pi.collapse[1].imag[k]));
   assert.deepEqual(MOTION_FRAME,[[1,0,0],[0,1,0],[0,0,1]]);
 });
 
@@ -212,9 +199,13 @@ test('the native payload carries the motion block with its trap beam, no device;
   const size=Math.max(...shift.real.map(Math.abs)),transposed=k=>(k%N)*N+Math.floor(k/N);
   assert.ok(shift.real.every((x,k)=>Math.abs(x-shift.real[transposed(k)])<=1e-12*size)&&shift.imag.every((x,k)=>Math.abs(x+shift.imag[transposed(k)])<=1e-12*size));
   assert.ok(Math.abs(shift.real[two*N+two]/(2*Math.PI)+.113)<.01,`${shift.real[two*N+two]/(2*Math.PI)} MHz`);
-  // No motion: no block.
+  // No motion: the block with neither axis nor temperature (the atom held at the tweezer's focus).
   const plain=prepareNativeSolve({scene,options:{...options,motion:undefined}}).payload;
-  assert.equal(plain.model.motion,undefined);
+  assert.deepEqual(Object.keys(plain.model.motion).sort(),['beams','emission','fieldVectorG','frameFrequenciesMHz','hamiltonian','massKg','outsideForms','trapBeamId']);
+  assert.equal(plain.model.motion.trapBeamId,'tweezer');
+  // What the worker reads of the model, and no more (rust-solver/motion-atom request.rs `from_native`).
+  assert.deepEqual(Object.keys(payload.model).sort(),['dimension','frequencyCoordinates','initialImag','initialReal','motion','states']);
+  assert.deepEqual(Object.keys(payload.options).sort(),['durationUs','includeMean','meanHorizonUs','meanOnly','samples']);
   for(const [label,change] of [['an axis',o=>{o.motion={axis:'x',temperatureUK:30};}],['a plane',o=>{o.motion={axis:'xy',temperatureUK:30};}],['no temperature',o=>{o.motion={axis:'3d',temperatureUK:-1};}],
     ['an unknown motion key',o=>{o.motion={axis:'3d',temperatureUK:30,trajectories:64};}],['no motion object',o=>{o.motion=null;}],
     ['a mean',o=>{o.includeMean=true;}]]){
@@ -222,7 +213,7 @@ test('the native payload carries the motion block with its trap beam, no device;
   }
   assert.deepEqual(readMotionRequest({axis:'3d',temperatureUK:12.5}),{axis:'3d',temperatureUK:12.5});
   // Without a tweezer the model is refused, saying why.
-  const loose=pgc();loose.tweezer.beam.enabled=false;assert.throws(()=>prepareNativeSolve({scene:loose,options}),/运动需要光镊/);
+  const loose=pgc();loose.tweezer.beam.enabled=false;assert.throws(()=>prepareNativeSolve({scene:loose,options}),/需要光镊/);
 });
 
 test('the client sends the motion with a trajectory alone, no device; no motion with a mean (the atom at rest) or without motion',async t=>{
@@ -335,9 +326,9 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
     if(partial)a.reason='test reason';else delete a.reason;};
   const base=[0,.03,.03,.03,.03,.03,.03,.03,.03,.03,.01],at=(...pairs)=>{const v=base.slice();for(let i=0;i<pairs.length;i+=2)v[pairs[i]]=pairs[i+1];return v;};
   const said=r=>[partialSentence(r.timesUs,sampleErrors(r),sampleBeyond(r),'μs',resultTolerance(r)),unreadSentence(r.timesUs,sampleUnread(r),'μs')];
-  // The real result: at most 4.96 %, within 5 % (the population core's ε is 1 %) -- nothing marked, nothing said.
+  // The real result: at most 4.96 %, within 5 % -- nothing marked, nothing said.
   const within=readSample(),tolerance=resultTolerance(within);
-  assert.equal(tolerance,SEMICLASSICAL_POPULATION_TARGET);assert.notEqual(tolerance,POPULATION_TOLERANCE);
+  assert.equal(tolerance,POPULATION_TOLERANCE);
   assert.ok(within.populationAccuracy.estimatedMaximumError>.049&&within.populationAccuracy.estimatedMaximumError<=.05);
   assert.deepEqual([outsideRuns(sampleBeyond(within)),said(within)],[[],['','']]);
   // 6.2 % at 300 μs: marked, and the words name the 5 % it was tested against, never ε.
@@ -407,11 +398,6 @@ test('the chart titles say what the engine computes: the loss, the trap light, T
   assert.match(source('motion-solve/src/looks.rs'),/fn temperature_target\(t: f64, t_sc: f64\) -> f64 \{\s*\(TEMPERATURE_TARGET \* t\)\.hypot\(t_sc\)/);
   // A motion trajectory's sample errors are its total estimates against its own target.
   // The mirror's λ/4 plate: the field mirrored about the fast axis (reflection.ts).
-  // A motion solve's assumptions are the motion's: no word of the master equation's unfolded drives or micromotion.
-  const scene=pgc(),moving=buildFullMasterModel(scene,scene.dynamics,request(scene)).assumptions,still=buildFullMasterModel(scene,scene.dynamics).assumptions;
-  assert.ok(still.some(t=>t.includes('不作 RWA'))&&still.some(t=>t.includes('光频微运动，幅度')));
-  assert.ok(!moving.some(t=>t.includes('不作 RWA')||t.includes('光频微运动，幅度')),moving.join('\n'));
-  assert.ok(moving.some(t=>t.includes('反向旋转项按裸能级二阶绝热消去'))&&moving.some(t=>t.includes('不含光频微运动')));
 });
 
 test('the populations of a motion result are P, held and in each state, shown as the engine gives them: with 丢失 they add up to one; rows that do not are refused',()=>{
@@ -470,7 +456,7 @@ test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩
   assert.throws(()=>exampleScene('three'),/没有示例/);
   const scenes=Object.fromEntries(EXAMPLES.map(e=>[e.key,roundtrip(exampleScene(e.key))]));
   for(const {key,label} of EXAMPLES){
-    const s=scenes[key];assert.equal(s.name,label);assert.equal(s.tweezer.beam.id,'tweezer',key);assert.ok(!s.lasers.some(l=>l.id==='tweezer'),key);assert.equal(motionRefusal(s),'',key);
+    const s=scenes[key];assert.equal(s.name,label);assert.equal(s.tweezer.beam.id,'tweezer',key);assert.ok(!s.lasers.some(l=>l.id==='tweezer'),key);assert.equal(solveRefusal(s),'',key);
     assert.deepEqual(s.dynamics.motion,{...defaultMotion(),temperatureUK:EXAMPLE_TEMPERATURE_UK},key);
     assert.deepEqual([s.dynamics.initialStateId,s.dynamics.durationUs,s.dynamics.durationUnit,s.dynamics.samples],['ground-2-2',EXAMPLE_DURATION_US,'ms',EXAMPLE_SAMPLES],key);
     assert.ok(s.lasers.every(l=>l.line==='D2'),key);assert.equal(buildFullMasterModel(s,s.dynamics,request(s)).motion.trapBeamId,'tweezer',key);

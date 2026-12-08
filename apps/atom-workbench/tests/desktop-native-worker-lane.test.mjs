@@ -61,7 +61,7 @@ test('IPC lane fails the worker on any progress but a checkpoint or a stage: the
   lane.receive({kind:'closed',generation:1});await lane.close();
 });
 
-const fakeResult=({model,options})=>nativeResult({states:model.states,initialIndex:model.initialIndex,tolerance:options.populationTolerance,mean:options.includeMean,
+const fakeResult=({model,options})=>nativeResult({states:model.states,initialIndex:Array.from({length:32},(_,i)=>model.initialReal[i*33]).findIndex(p=>p===1),mean:options.includeMean,
   timesUs:options.meanOnly?[0]:Array.from({length:options.samples},(_,i)=>options.durationUs*i/(options.samples-1))});
 
 test('Worker sends the identical complete model, finite jobs to the trajectory lane and means to the mean lane',async()=>{
@@ -81,7 +81,7 @@ test('Worker sends the identical complete model, finite jobs to the trajectory l
   await worker.receive({kind:'solve',channel:'invalid',request:{}});
   await worker.receive({kind:'native',event:{kind:'configuration',binarySha256:'binary',buildSha256:'build',defaults:{ATOM_SOLVER_THREADS:'8'}}});
   await tick();assert.equal(events.find(e=>e.channel==='invalid').status,400);
-  const scene=defaultScene();scene.lasers[1].enabled=false;scene.lasers.push({...scene.lasers[0],id:'second',frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:2},offsetMHz:100}});
+  const scene=defaultScene();scene.lasers.push({...scene.lasers[0],id:'second',frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:2},offsetMHz:100}});
   const options={durationUs:0.1,samples:3,populationTolerance:.003731,meanOnly:false,includeMean:true};const request={scene,modelSchema:FULL_MODEL_SCHEMA,stream:true,request:{clientId:'worker-test',sequence:1},options};
   await worker.receive({kind:'solve',channel:'valid',request});
   for(let i=0;i<50&&!events.some(e=>e.channel==='valid'&&e.event?.type==='result');i++)await tick();
@@ -91,27 +91,26 @@ test('Worker sends the identical complete model, finite jobs to the trajectory l
   assert.equal(requests[0].options.includeMean,true);assert.equal(requests[0].progress,true);
   const model=buildFullMasterModel(scene,{...scene.dynamics,...options});
   for(const sent of requests){
-    // A tolerance in the options is not read: every native request asks for POPULATION_TOLERANCE.
-    assert.equal(sent.options.populationTolerance,POPULATION_TOLERANCE);
+    // A tolerance in the options is not read and none is sent: the solver has its own target.
+    assert.ok(!('populationTolerance' in sent.options));
     assert.equal(sent.modelSchema,FULL_MODEL_SCHEMA);
-    // Exactly the fields the worker reads; e.g. no frameFrequenciesMHz: the
-    // native solver returns the laboratory-frame mean itself.
+    // Exactly the fields the worker reads (rust-solver/motion-atom request.rs `from_native`).
     assert.deepEqual(Object.keys(sent).filter(key=>key!=='lane').sort(),['id','model','modelSchema','options','progress']);
-    assert.deepEqual(Object.keys(sent.model).sort(),['collapse','dimension','drives','frequencyCoordinates','hImag','hReal','initialImag','initialIndex','initialReal','states']);
-    for(const key of ['dimension','hReal','hImag','collapse','initialIndex','initialReal','initialImag','drives','frequencyCoordinates'])assert.deepEqual(sent.model[key],model[key],key);
+    assert.deepEqual(Object.keys(sent.model).sort(),['dimension','frequencyCoordinates','initialImag','initialReal','motion','states']);assert.deepEqual(Object.keys(sent.model.frequencyCoordinates),['frequenciesMHz']);
+    for(const key of ['dimension','initialReal','initialImag','frequencyCoordinates','motion'])assert.deepEqual(sent.model[key],model[key],key);
     assert.deepEqual(sent.model.states,model.states.map(s=>s.id));
   }
   assert.equal(messages.at(-1).event.data.service.lane,'trajectory');
   assert.equal(messages.at(-1).event.data.service.meanCacheHit,false);
   // The Worker's response is exactly what the UI reader accepts.
   const finite=normalizeDynamicsResult(messages.at(-1).event.data,scene);
-  assert.equal(finite.timesUs.length,3);assert.equal(finite.mean.converged,true);assert.deepEqual(finite.assumptions,model.assumptions);
-  // A scene that still carries a tolerance of its own: the mean asks for POPULATION_TOLERANCE too.
+  assert.equal(finite.timesUs.length,3);assert.equal(finite.mean.converged,true);
+  // A scene that still carries a tolerance of its own: the mean's request carries none either.
   const old=structuredClone(scene);old.dynamics.populationTolerance=.021;
   await worker.receive({kind:'solve',channel:'mean',request:{scene:old,modelSchema:FULL_MODEL_SCHEMA,
     request:{clientId:'worker-test',sequence:2},options:{durationUs:.1,samples:3,meanOnly:true,includeMean:true}}});
   for(let i=0;i<50&&!events.some(e=>e.channel==='mean'&&e.kind==='response');i++)await tick();
-  assert.equal(requests.at(-1).options.populationTolerance,POPULATION_TOLERANCE);assert.equal(requests.at(-1).lane,'mean');
+  assert.ok(!('populationTolerance' in requests.at(-1).options));assert.equal(requests.at(-1).lane,'mean');
   const mean=normalizeDynamicsResult(events.find(e=>e.channel==='mean'&&e.kind==='response').data,old);
   assert.equal(mean.timesUs.length,1);assert.equal(mean.mean.converged,true);
   await worker.receive({kind:'shutdown'});assert.equal(events.at(-1).kind,'shutdown-complete');

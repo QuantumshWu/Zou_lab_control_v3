@@ -195,7 +195,7 @@ mod tests {
     }
     #[test]
     fn solves_require_the_full_model_schema() {
-        let model = json!({"dimension":1,"states":["a"],"hReal":[0],"hImag":[0],"collapse":[]});
+        let model = json!({"dimension":1,"states":["a"]});
         for schema in [Value::Null, json!("generic-lindblad/1")] {
             let out = request(json!({"id":2,"modelSchema":schema,"model":model,"options":{"meanOnly":true}}));
             assert!(out["error"].as_str().unwrap().contains("Unsupported native model schema"), "{out}");

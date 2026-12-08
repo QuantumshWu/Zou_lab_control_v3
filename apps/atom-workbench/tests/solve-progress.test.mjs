@@ -5,7 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {addMark,clockChangesInMs,clockWords,courseMark,courseView,currentStep} from '../dist/js/atom-workbench/src/solve-progress.js';
-import {SEMICLASSICAL_POPULATION_TARGET,SOLVE_STEPS} from '../dist/js/atom-workbench/src/solver-types.js';
+import {SOLVE_STEPS} from '../dist/js/atom-workbench/src/solver-types.js';
+import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 
 const mark=(atMs,trajectories,error,stepUs=1.6667)=>({atMs,trajectories,stepUs,error});
 const course=(stages,marks=[])=>({startedAt:0,stages:stages.map(([atMs,stage])=>({atMs,stage})),marks});
@@ -47,7 +48,7 @@ test('a run: the model, the scout, the pilot and the product, each once; the gau
   // The pilot: the gauge is the last checkpoint's populations.
   const pilot=courseView(course(RUN.slice(0,4),[mark(30000,88,.072)]),32000);
   assert.deepEqual(shown(pilot).slice(1),['侦察|7 s|done','先导|20 s|current','正式批次||pending','结果||pending']);
-  assert.equal(pilot.gauge.fraction,SEMICLASSICAL_POPULATION_TARGET/.072);assert.equal(pilot.gauge.words,'布居误差 7.2% / 5%');
+  assert.equal(pilot.gauge.fraction,POPULATION_TOLERANCE/.072);assert.equal(pilot.gauge.words,'布居误差 7.2% / 5%');
   assert.equal(pilot.words,'步长 1.67 μs · 检查点 1');
   // The product: the batch's own gauge, its largest total over target.
   const product=courseView(course(RUN,[mark(30000,88,.072),mark(80000,176,.061)]),110500);

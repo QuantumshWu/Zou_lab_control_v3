@@ -12,7 +12,8 @@
 // the run stands from its targets: a batch's own (its looks' largest total over target, the stop's number), before the
 // product the last checkpoint's largest population error against the target.
 import type {DynamicsResult,SolveStage,SolveStep} from './solver-types.js';
-import {SEMICLASSICAL_POPULATION_TARGET,SOLVE_STEPS} from './solver-types.js';
+import {SOLVE_STEPS} from './solver-types.js';
+import {POPULATION_TOLERANCE} from './types.js';
 import {errorPercent} from './accuracy.js';
 import {formatNumber,withUnit} from './format.js';
 import {Keyed,element,reconcileChildren,setText,setTitle} from '../../desktop/ui/src/fluent/dom.js';
@@ -117,7 +118,7 @@ export function courseView(course:Course,nowMs:number):CourseView{
     :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}`:'';
   const words=[doing,...(marks.length?[`检查点 ${marks.length}`]:[])].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
-  const target=SEMICLASSICAL_POPULATION_TARGET;
+  const target=POPULATION_TOLERANCE;
   const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差 / 目标 ${formatNumber(batch.worst,{digits:2})}`,
       title:'各量误差与目标之比的最大值，到 1 即完成'}
     :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)} / ${errorPercent(target)}`,
