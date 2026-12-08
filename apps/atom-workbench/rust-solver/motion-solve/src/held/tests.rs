@@ -115,3 +115,26 @@ fn held_long_time_mean_of_a_driven_closed_line_is_the_steady_state() {
     assert!(mean.error < POPULATION_TARGET);
     assert!(s.populations.len() <= 1);
 }
+
+#[test]
+fn held_points_of_a_batch_are_each_their_own_solve() {
+    let requests = [held(20.0, "ground-2-2"), held(5.0, "ground-2-2"), held(20.0, "ground-2-2")];
+    let mut events: Vec<Vec<String>> = vec![Vec::new(); requests.len()];
+    let mut ended: Vec<Option<Solution>> = vec![None; requests.len()];
+    crate::solve_batch(&requests, &mut |point, event| {
+        assert!(ended[point].is_none(), "a point's end is its last event");
+        match event {
+            crate::Event::Message(m) => events[point].push(format!("{m:?}")),
+            crate::Event::Ended(result) => ended[point] = Some(result.unwrap()),
+        }
+    });
+    for (point, request) in requests.iter().enumerate() {
+        let mut alone = Vec::new();
+        let solution = solve(request, &mut |m| alone.push(format!("{m:?}"))).unwrap();
+        let batched = ended[point].as_ref().expect("every point ends");
+        assert_eq!(batched.populations, solution.populations, "point {point}");
+        assert_eq!(batched.estimated_errors, solution.estimated_errors, "point {point}");
+        assert_eq!(events[point], alone, "point {point}: the messages of its own solve");
+    }
+    assert_ne!(ended[0].as_ref().unwrap().populations, ended[1].as_ref().unwrap().populations, "the points are told apart");
+}

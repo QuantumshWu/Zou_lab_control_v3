@@ -343,7 +343,7 @@ fn axes() {
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
-        let mut outbox = Outbox::new(tx);
+        let mut outbox = Outbox::new(0, tx);
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
         let mut model = g;
         model.buy(&scouted.walked).unwrap();
@@ -426,7 +426,7 @@ fn fates() {
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
-        let mut outbox = Outbox::new(tx);
+        let mut outbox = Outbox::new(0, tx);
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
         let mut model = g;
         model.buy(&scouted.walked).unwrap();
@@ -472,4 +472,48 @@ fn fates() {
         std::fs::write(&out, format!("i\tfate\tt\tsteps\trefused\tjumps\n{}\n", lines.join("\n"))).unwrap();
         eprintln!("{} trajectories written to {out} at {:.1} s", lines.len(), begun.elapsed().as_secs_f64());
     });
+}
+
+/// A batch's measurement (a tool, tests only): the requests named in `ZLC_REQUESTS` (paths, `;` between) solved as one
+/// batch (`solve_batch`), or one after another where `ZLC_SERIAL=1` (`solve`, the same process and pool). Per point
+/// its trajectories, step, digest and the seconds from the start to its end; then the whole wall and process CPU.
+/// `ZLC_TRACE=1` the stage log to standard error (the points' lines interleaved).
+#[test]
+#[ignore = "a measurement"]
+fn batch() {
+    let paths: Vec<String> = std::env::var("ZLC_REQUESTS").expect("ZLC_REQUESTS").split(';').map(str::to_string).collect();
+    let requests: Vec<Request> = paths
+        .iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            Request::from_native(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("refused: {e}"))
+        })
+        .collect();
+    let serial = std::env::var("ZLC_SERIAL").as_deref() == Ok("1");
+    let (begun, cpu) = (Instant::now(), cpu_seconds());
+    if std::env::var("ZLC_TRACE").as_deref() == Ok("1") {
+        motion_core::trace::set_sink(Some(motion_core::trace::to_stderr()));
+    }
+    let mut ended: Vec<Option<(Result<Solution, String>, f64)>> = (0..requests.len()).map(|_| None).collect();
+    if serial {
+        for (point, request) in requests.iter().enumerate() {
+            ended[point] = Some((solve(request, &mut |_| {}), begun.elapsed().as_secs_f64()));
+        }
+    } else {
+        crate::solve_batch(&requests, &mut |point, event| {
+            if let crate::Event::Ended(result) = event {
+                ended[point] = Some((result, begun.elapsed().as_secs_f64()));
+            }
+        });
+    }
+    let (wall, cpu) = (begun.elapsed().as_secs_f64(), cpu_seconds() - cpu);
+    println!();
+    for (path, end) in paths.iter().zip(&ended) {
+        let name = std::path::Path::new(path).file_stem().unwrap().to_string_lossy();
+        match end.as_ref().expect("every point ends") {
+            (Ok(s), at) => println!("point {name} trajectories {} tau_us {} digest {} ended_s {at:.2}", s.trajectories, s.time_step_us, digest(s)),
+            (Err(e), at) => println!("point {name} refused {} ended_s {at:.2}", e.replace(' ', "_")),
+        }
+    }
+    println!("batch points {} serial {serial} threads {} wall_s {wall:.2} cpu_s {cpu:.2} peak_gb {:.2}", requests.len(), crate::threads::workers(), memory_gb().0);
 }

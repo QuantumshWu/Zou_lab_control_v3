@@ -31,7 +31,7 @@ mod threads;
 #[cfg(test)]
 mod testkit;
 
-pub use messages::{Message, Stage};
+pub use messages::{Event, Message, Stage};
 pub use pilot::Settled;
 pub use result::{LongMean, RunRecord, Solution, Totals};
 pub use scout::{Ladder, Scouted};
@@ -45,6 +45,7 @@ use observe::Schedule;
 use result::{assemble, notes, Assembly};
 use runs::Runner;
 use setup::Setup;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Instant;
 
@@ -57,37 +58,80 @@ pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solutio
     solve_seeded(request, SEED, send)
 }
 
-/// `solve` at the seed `seed` (the measurement entry draws the same request again with another seed).
+/// `solve` at the seed `seed` (the measurement entry draws the same request again with another seed): a batch of
+/// one point.
 pub(crate) fn solve_seeded(request: &Request, seed: u64, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
+    let mut ended = None;
+    batch_seeded(std::slice::from_ref(request), seed, &mut |_, event| match event {
+        Event::Message(message) => send(message),
+        Event::Ended(result) => ended = Some(result),
+    });
+    ended.expect("a point ends")
+}
+
+/// The solves of a batch of requests (spec §9), each `solve`'s own: `send` is told each point's messages with its
+/// place in `requests`, then its end (`Event::Ended`, the point's last event) as soon as that point is done. The
+/// points run side by side in the solve's one pool, their trajectories taken by its threads from one queue, so the
+/// stretches of one point that few threads can work on (its models, its tables, its readings) are filled by the
+/// others' trajectories. Guarantee: every point's result bit for bit that of `solve` on its request alone, whatever
+/// the batch, its order and the threads; a panic of a point's pipeline is raised again on the caller's thread once
+/// the others have ended. Work: the points' own.
+pub fn solve_batch(requests: &[Request], send: &mut dyn FnMut(usize, Event)) {
+    batch_seeded(requests, SEED, send)
+}
+
+/// `solve_batch` at the seed `seed`. At most as many points are under way at once as the pool has threads -- a point
+/// more could not be worked on, and would only hold its models and trajectories in memory --, taken in the
+/// requests' order; which points share the pool changes none of their results.
+pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut(usize, Event)) {
     let (tx, rx) = channel();
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(move || threads::pool().install(|| pipeline(request, seed, Outbox::new(tx))));
-        let mut clock = Clock::new(nodes_made());
+        let lanes: Vec<_> = (0..requests.len().min(threads::workers()))
+            .map(|_| {
+                let (tx, next) = (tx.clone(), &next);
+                scope.spawn(move || loop {
+                    let point = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(request) = requests.get(point) else { break };
+                    let result = threads::pool().install(|| pipeline(request, seed, Outbox::new(point, tx.clone())));
+                    let _ = tx.send((point, Event::Ended(result)));
+                })
+            })
+            .collect();
+        drop(tx);
+        // Each point's clock, from its first message on.
+        let mut clocks: Vec<Option<Clock>> = vec![None; requests.len()];
         loop {
-            match rx.recv_timeout(clock.left()) {
-                Ok(message) => {
-                    clock.sent(&message);
-                    send(message);
+            let left = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::CHECKPOINT);
+            match rx.recv_timeout(left) {
+                Ok((point, Event::Message(message))) => {
+                    clocks[point].get_or_insert_with(|| Clock::new(nodes_made())).sent(&message);
+                    send(point, Event::Message(message));
+                }
+                Ok((point, ended)) => {
+                    clocks[point] = None;
+                    send(point, ended);
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if !clock.due() {
-                        continue;
-                    }
-                    if let Some(stage) = clock.resend(nodes_made()) {
-                        let message = Message::Stage(stage);
-                        clock.sent(&message);
-                        send(message);
-                    } else {
-                        // Nothing to resend: wait another interval; the UI's own timeout catches a stuck worker.
-                        clock.last = Instant::now();
+                    for (point, clock) in clocks.iter_mut().enumerate() {
+                        let Some(clock) = clock.as_mut().filter(|c| c.due()) else { continue };
+                        if let Some(stage) = clock.resend(nodes_made()) {
+                            let message = Message::Stage(stage);
+                            clock.sent(&message);
+                            send(point, Event::Message(message));
+                        } else {
+                            // Nothing to resend: wait another interval; the UI's own timeout catches a stuck worker.
+                            clock.last = Instant::now();
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        match worker.join() {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
+        for lane in lanes {
+            if let Err(panic) = lane.join() {
+                std::panic::resume_unwind(panic);
+            }
         }
     })
 }
