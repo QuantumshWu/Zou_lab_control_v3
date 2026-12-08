@@ -105,14 +105,15 @@ pub struct Panels {
 
 impl Default for Panels { fn default() -> Self { Self::new() } }
 
-/// The reads the live board's panels are drawn from, said to the journal whenever any of them
-/// changes: which run and which event each picture and its overlay are of.
+/// The reads the live board's panels are drawn from, said to the journal whenever what a panel shows
+/// changes: which signal of which run each picture and its overlay are of. A new event of the same
+/// signal is not a change (a live view draws one each frame); which event was drawn is the runtime's.
 pub fn journal_drawn(inputs: &[PanelInput]) {
     if !zlc_core::journal::is_open() { return; }
     static SAID: Mutex<String> = Mutex::new(String::new());
     let key = |read: &Read| {
         let key = read.key();
-        json!({"signal": &*key.signal, "run": key.generation.as_uuid().simple().to_string()[..8], "ordinal": key.ordinal, "revision": key.revision})
+        json!({"signal": &*key.signal, "run": key.generation.as_uuid().simple().to_string()[..8]})
     };
     let drawn = Value::Array(inputs.iter().map(|input| json!({"panel": input.panel, "kind": input.kind, "window": input.window,
         "source": input.read.as_ref().map(key), "overlay": input.overlay.as_ref().map(key), "reason": input.reason})).collect());

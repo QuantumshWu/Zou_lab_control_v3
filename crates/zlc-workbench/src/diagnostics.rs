@@ -48,8 +48,9 @@ journal/journal-<start us>.jsonl
                                        A commit is a line only when data/index.json does not keep it
                                        (no recent data kept, or an output without data)
     workbench launch/event/refused     node runs: the configuration launched, each plugin fact, each refusal
-    app action/drawn/report            commands a window sent, the reads each panel was drawn from,
-                                       the console's line whenever it changed
+    app action/drawn/report            commands a window sent, which signal of which run each panel
+                                       draws (when that changes, not at each new event), the console's
+                                       line whenever it changed
     app state_snapshot / state         the application's whole state at the start of each file, then every
                                        change: `changes` is a list of [path, value] (set), [path] (delete a
                                        key) and [path, items, start, removed] (splice an array); a line with
