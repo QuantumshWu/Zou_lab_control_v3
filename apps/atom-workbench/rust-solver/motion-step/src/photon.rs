@@ -97,6 +97,11 @@ pub(crate) struct ChannelLayout {
     pairs: Vec<(u32, u16)>,
     pair_ranges: Vec<u32>,
     entries: Vec<Vec<(u32, u16, u16, u32)>>,
+    /// Per channel the states its elements land on, numbered 0.. in the states' order: `local[o·stride + b]` state
+    /// b's number (the diffusion's pass sums a channel on these alone), `landed[o]` their count.
+    local: Vec<u16>,
+    landed: Vec<u16>,
+    stride: usize,
 }
 
 /// `ChannelLayout::turn`'s numbers, kept from call to call (no allocation once grown): per turned number
@@ -169,27 +174,27 @@ impl ChannelLayout {
             turned.extend(t.into_iter().map(|(j, pair, row)| (j, pair_ranges[from] + pair, row)));
             turned_ranges.push(turned.len() as u32);
         }
-        ChannelLayout { channels, list, ranges, turned, turned_ranges, pairs: pairs.into_iter().flatten().collect(), pair_ranges, entries }
+        ChannelLayout { channels, list, ranges, turned, turned_ranges, pairs: pairs.into_iter().flatten().collect(), pair_ranges, entries, local: Vec::new(), landed: Vec::new(), stride: 0 }.sealed()
     }
 
     /// One channel (class, axis, part) with its elements `list` (tests).
     #[cfg(test)]
     pub fn single(class: usize, axis: usize, part: Option<usize>, list: Vec<(u32, u32, u16, u16)>) -> ChannelLayout {
         let ranges = vec![0, list.len() as u32];
-        ChannelLayout { channels: vec![(class, axis, part, None)], list, ranges, turned: Vec::new(), turned_ranges: vec![0, 0], pairs: Vec::new(), pair_ranges: vec![0], entries: Vec::new() }
+        ChannelLayout { channels: vec![(class, axis, part, None)], list, ranges, turned: Vec::new(), turned_ranges: vec![0, 0], pairs: Vec::new(), pair_ranges: vec![0], entries: Vec::new(), local: Vec::new(), landed: Vec::new(), stride: 0 }.sealed()
     }
 
     /// Channels (class, axis, part) with their elements (tests).
     #[cfg(test)]
     pub fn of_channels(channels: Vec<((usize, usize, Option<usize>), Vec<(u32, u32, u16, u16)>)>) -> ChannelLayout {
-        let mut layout = ChannelLayout { channels: Vec::new(), list: Vec::new(), ranges: vec![0], turned: Vec::new(), turned_ranges: vec![0], pairs: Vec::new(), pair_ranges: vec![0], entries: Vec::new() };
+        let mut layout = ChannelLayout { channels: Vec::new(), list: Vec::new(), ranges: vec![0], turned: Vec::new(), turned_ranges: vec![0], pairs: Vec::new(), pair_ranges: vec![0], entries: Vec::new(), local: Vec::new(), landed: Vec::new(), stride: 0 };
         for (key, list) in channels {
             layout.channels.push((key.0, key.1, key.2, None));
             layout.list.extend(list);
             layout.ranges.push(layout.list.len() as u32);
             layout.turned_ranges.push(0);
         }
-        layout
+        layout.sealed()
     }
 
     /// The channels' number.
@@ -202,6 +207,29 @@ impl ChannelLayout {
     pub fn elements(&self, o: usize) -> ((usize, Option<usize>, Option<usize>), usize, &[(u32, u32, u16, u16)]) {
         let c = &self.channels[o];
         ((c.0, c.2, c.3), c.1, &self.list[self.ranges[o] as usize..self.ranges[o + 1] as usize])
+    }
+
+    /// The layout with each channel's landed states numbered (`local`, `landed`).
+    fn sealed(mut self) -> ChannelLayout {
+        let rows = |o: usize| self.list[self.ranges[o] as usize..self.ranges[o + 1] as usize].iter().map(|e| e.2).chain(self.turned[self.turned_ranges[o] as usize..self.turned_ranges[o + 1] as usize].iter().map(|e| e.2));
+        self.stride = 1 + (0..self.channels.len()).flat_map(rows).max().unwrap_or(0) as usize;
+        let (mut local, mut landed) = (vec![u16::MAX; self.stride * self.channels.len()], Vec::new());
+        for o in 0..self.channels.len() {
+            let mut on: Vec<u16> = rows(o).collect();
+            on.sort_unstable();
+            on.dedup();
+            for (i, b) in on.iter().enumerate() {
+                local[o * self.stride + *b as usize] = i as u16;
+            }
+            landed.push(on.len() as u16);
+        }
+        (self.local, self.landed) = (local, landed);
+        self
+    }
+
+    /// Channel o's landed states: per state its number among them (`u16::MAX` off them) and their count.
+    pub fn landed(&self, o: usize) -> (&[u16], usize) {
+        (&self.local[o * self.stride..(o + 1) * self.stride], self.landed[o] as usize)
     }
 
     /// Channel o's turned elements (element, turned number, row): the element by `Turned::t` and `Turned::z` at that

@@ -73,19 +73,41 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
         layout.turn(state, phases, x, turned);
         for o in 0..layout.count() {
             let (source, _, list) = layout.elements(o);
+            // The channel's u on the states it lands on alone, in the states' order (the others' are zero: nothing
+            // of them in any sum).
+            let (local, landed) = layout.landed(o);
+            let u = &mut u[..8 * landed];
             u.fill(0.0);
-            for &(j, slot, b, a) in list {
-                debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
-                let t = times[slot as usize * n + a as usize];
-                let b = b as usize;
-                gather(&mut u[8 * b..8 * b + 8], t, values[j as usize], &gradients[j as usize]);
+            // The elements of one state b one after another are summed on b's 8 numbers held aside (`Sums`), written
+            // back once: the same sums in the same order, without a store and a load of u between two elements.
+            let mut i = 0;
+            while i < list.len() {
+                let b = list[i].2;
+                let at = 8 * local[b as usize] as usize;
+                let mut sums_b = Sums::of(&u[at..at + 8]);
+                while i < list.len() && list[i].2 == b {
+                    let (j, slot, _, a) = list[i];
+                    debug_assert!((a as usize) < n, "an element's source {a} beyond the {n} states");
+                    sums_b.gather(times[slot as usize * n + a as usize], values[j as usize], &gradients[j as usize]);
+                    i += 1;
+                }
+                sums_b.into(&mut u[at..at + 8]);
             }
             // A split model's −L·S P_b x on the elements S reaches (none where the model does not split).
-            for &(j, p, row) in layout.turned(o) {
-                let row = row as usize;
-                gather_turned(&mut u[8 * row..8 * row + 8], turned.t[p as usize], values[j as usize], &gradients[j as usize], &turned.z[p as usize]);
+            let list = layout.turned(o);
+            let mut i = 0;
+            while i < list.len() {
+                let row = list[i].2;
+                let at = 8 * local[row as usize] as usize;
+                let mut sums_b = Sums::of(&u[at..at + 8]);
+                while i < list.len() && list[i].2 == row {
+                    let (j, p, _) = list[i];
+                    sums_b.gather_turned(turned.t[p as usize], values[j as usize], &gradients[j as usize], &turned.z[p as usize]);
+                    i += 1;
+                }
+                sums_b.into(&mut u[at..at + 8]);
             }
-            let (r, m) = moments(u, n, norm, &mut sums);
+            let (r, m) = moments(u, landed, norm, &mut sums);
             let k = srcs.iter().position(|q| q.0 == source).unwrap_or_else(|| {
                 srcs.push((source, 0.0, [0.0; 3]));
                 srcs.len() - 1
@@ -121,7 +143,71 @@ fn diffusion_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[
     (c2, drift, scale)
 }
 
-/// One element into a state's 8 numbers `u` (`LANES`): u += t·value, ∂_wu += t·g_w.
+/// A state's 8 numbers (`LANES`) held aside while its elements are summed (two vectors where the build has AVX2).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+struct Sums(std::arch::x86_64::__m256d, std::arch::x86_64::__m256d);
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+struct Sums([f64; 8]);
+
+impl Sums {
+    #[inline(always)]
+    fn of(u: &[f64]) -> Sums {
+        assert!(u.len() == 8);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: u holds 8 numbers (above); the build has AVX2.
+        unsafe {
+            Sums(std::arch::x86_64::_mm256_loadu_pd(u.as_ptr()), std::arch::x86_64::_mm256_loadu_pd(u.as_ptr().add(4)))
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        Sums(u.try_into().expect("8 numbers"))
+    }
+    #[inline(always)]
+    fn into(self, u: &mut [f64]) {
+        assert!(u.len() == 8);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: u holds 8 numbers (above); the build has AVX2.
+        unsafe {
+            std::arch::x86_64::_mm256_storeu_pd(u.as_mut_ptr(), self.0);
+            std::arch::x86_64::_mm256_storeu_pd(u.as_mut_ptr().add(4), self.1);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        u.copy_from_slice(&self.0);
+    }
+    /// `gather` on the numbers held.
+    #[inline(always)]
+    fn gather(&mut self, t: C64, value: C64, g: &[C64; 3]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: C64 is two f64 side by side (`repr(C)`), g three of them; the build has AVX2.
+        unsafe {
+            let (pr, pi) = simd::products(t, value, g);
+            self.0 = std::arch::x86_64::_mm256_add_pd(self.0, pr);
+            self.1 = std::arch::x86_64::_mm256_add_pd(self.1, pi);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        gather_by_numbers(&mut self.0, t, value, g)
+    }
+    /// One element of a split model's channel where S reaches its column: u += t·value, ∂_wu += t·g_w + value·z_w
+    /// (t = phase·(−S P_b x), z = phase·(−∂S P_b x), `ChannelLayout::turn`), summed before the one addition.
+    #[inline(always)]
+    fn gather_turned(&mut self, t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: as `gather`, z three C64.
+        unsafe {
+            let (pr, pi) = simd::products_turned(t, value, g, z);
+            self.0 = std::arch::x86_64::_mm256_add_pd(self.0, pr);
+            self.1 = std::arch::x86_64::_mm256_add_pd(self.1, pi);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            gather_by_numbers(&mut self.0, t, value, g);
+            gather_by_numbers(&mut self.0, value, C64::ZERO, z);
+        }
+    }
+}
+
+/// One element into a state's 8 numbers `u` (`LANES`): u += t·value, ∂_wu += t·g_w (the pass sums a state's
+/// elements on `Sums`; this is one element of it, the tests' reference).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn gather(u: &mut [f64], t: C64, value: C64, g: &[C64; 3]) {
     assert!(u.len() == 8);
@@ -132,24 +218,6 @@ fn gather(u: &mut [f64], t: C64, value: C64, g: &[C64; 3]) {
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     gather_by_numbers(u, t, value, g)
-}
-
-/// One element of a split model's channel into a state's 8 numbers `u` (`LANES`), where S reaches the element's
-/// column: u += t·value, ∂_wu += t·g_w + value·z_w (t = phase·(−S P_b x), z = phase·(−∂S P_b x), `ChannelLayout::turn`),
-/// summed before the one addition to `u`.
-#[inline(always)]
-fn gather_turned(u: &mut [f64], t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
-    assert!(u.len() == 8);
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    // SAFETY: u holds 8 numbers (above); C64 is two f64 side by side (`repr(C)`), g and z three of them; AVX2 in the build.
-    unsafe {
-        simd::gather_turned(u.as_mut_ptr(), t, value, g, z)
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        gather_by_numbers(u, t, value, g);
-        gather_by_numbers(u, value, C64::ZERO, z);
-    }
 }
 
 /// `gather` number by number (the build without AVX2, and the vector pass's reference).
@@ -204,9 +272,9 @@ mod simd {
     use motion_core::C64;
     use std::arch::x86_64::*;
 
-    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂).
+    /// t·(value, g₀, g₁, g₂): the real parts and the imaginary parts (`super::LANES`).
     #[inline(always)]
-    pub(super) unsafe fn gather(u: *mut f64, t: C64, value: C64, g: &[C64; 3]) {
+    pub(super) unsafe fn products(t: C64, value: C64, g: &[C64; 3]) -> (__m256d, __m256d) {
         let g = g.as_ptr() as *const f64;
         let first = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(&value as *const C64 as *const f64)), _mm_loadu_pd(g));
         let second = _mm256_loadu_pd(g.add(2));
@@ -214,28 +282,30 @@ mod simd {
         let (tr, ti) = (_mm256_set1_pd(t.re), _mm256_set1_pd(t.im));
         let pr = _mm256_sub_pd(_mm256_mul_pd(tr, re), _mm256_mul_pd(ti, im));
         let pi = _mm256_add_pd(_mm256_mul_pd(tr, im), _mm256_mul_pd(ti, re));
-        _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), pr));
-        _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), pi));
+        (pr, pi)
     }
 
-    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂) + value·(0, z₀, z₁, z₂).
+    /// t·(value, g₀, g₁, g₂) + value·(0, z₀, z₁, z₂): the real parts and the imaginary parts.
     #[inline(always)]
-    pub(super) unsafe fn gather_turned(u: *mut f64, t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) {
-        let (g, z) = (g.as_ptr() as *const f64, z.as_ptr() as *const f64);
-        let first = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(&value as *const C64 as *const f64)), _mm_loadu_pd(g));
-        let second = _mm256_loadu_pd(g.add(2));
-        let (re, im) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
-        let (tr, ti) = (_mm256_set1_pd(t.re), _mm256_set1_pd(t.im));
-        let pr = _mm256_sub_pd(_mm256_mul_pd(tr, re), _mm256_mul_pd(ti, im));
-        let pi = _mm256_add_pd(_mm256_mul_pd(tr, im), _mm256_mul_pd(ti, re));
+    pub(super) unsafe fn products_turned(t: C64, value: C64, g: &[C64; 3], z: &[C64; 3]) -> (__m256d, __m256d) {
+        let (pr, pi) = products(t, value, g);
+        let z = z.as_ptr() as *const f64;
         let first = _mm256_insertf128_pd::<1>(_mm256_setzero_pd(), _mm_loadu_pd(z));
         let second = _mm256_loadu_pd(z.add(2));
         let (re, im) = (_mm256_unpacklo_pd(first, second), _mm256_unpackhi_pd(first, second));
         let (vr, vi) = (_mm256_set1_pd(value.re), _mm256_set1_pd(value.im));
         let qr = _mm256_sub_pd(_mm256_mul_pd(vr, re), _mm256_mul_pd(vi, im));
         let qi = _mm256_add_pd(_mm256_mul_pd(vr, im), _mm256_mul_pd(vi, re));
-        _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), _mm256_add_pd(pr, qr)));
-        _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), _mm256_add_pd(pi, qi)));
+        (_mm256_add_pd(pr, qr), _mm256_add_pd(pi, qi))
+    }
+
+    /// u (8 numbers, `super::LANES`) += t·(value, g₀, g₁, g₂).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(super) unsafe fn gather(u: *mut f64, t: C64, value: C64, g: &[C64; 3]) {
+        let (pr, pi) = products(t, value, g);
+        _mm256_storeu_pd(u, _mm256_add_pd(_mm256_loadu_pd(u), pr));
+        _mm256_storeu_pd(u.add(4), _mm256_add_pd(_mm256_loadu_pd(u.add(4)), pi));
     }
 
     /// `super::moments` on n states of u: per state the real parts re = (a, y, x, z) and imaginary parts im; lanes 1–3
