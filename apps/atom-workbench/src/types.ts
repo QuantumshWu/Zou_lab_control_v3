@@ -203,9 +203,9 @@ export const MAXIMUM_DURATION_US=1e7;
 export const MAXIMUM_SAMPLES=2000;
 export const DEFAULT_DYNAMICS_SAMPLES=1000;
 export const DEFAULT_TWEEZER_WAVELENGTH_NM=852;
-/** The population accuracy of every solve: an absolute error of 0.01 in probability
- * units (1%), sent with each request. */
-export const POPULATION_TOLERANCE=.01;
+/** The population accuracy of every solve: an absolute error of 0.05 in probability
+ * units (5%), sent with each request. */
+export const POPULATION_TOLERANCE=.05;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;
