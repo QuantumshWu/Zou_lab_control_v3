@@ -257,3 +257,26 @@ fn split_into_flat_folds_a_turning_element_within_a_part() {
     assert!(rest[1] == C64::ZERO && rest[2] == C64::ZERO);
     assert!(node.generator(1).iter().chain(node.generator(2)).all(|z| *z == C64::ZERO));
 }
+
+/// The small elements' candidates and their taking (the rule's first step): an element with its Hermitian partner on
+/// the opposite beat, its Y their sizes' sum, by Y ascending; taken, they leave the folded list for the zeroed one and
+/// a slot left without folded elements is no folded slot.
+#[test]
+fn split_small_candidates_pair_the_hermitian_partner() {
+    use crate::structure::Beat;
+    let beat = |c: i32| Beat { coordinates: vec![c], value: c as f64, wave: [0.0; 3] };
+    let beats = [beat(0), beat(1), beat(-1)];
+    let mut split = Split { split: true, part: vec![0, 1, 1], ..Split::default() };
+    split.cells = [(0, vec![(0, 1), (1, 0)]), (1, vec![(0, 2), (1, 2)]), (2, vec![(2, 0)])].into_iter().collect();
+    split.sizes = [(0, vec![0.5, 0.5]), (1, vec![0.25e-9, 1e-9]), (2, vec![0.5e-9])].into_iter().collect();
+    let c = split.small_candidates(&beats);
+    assert_eq!(c.len(), 3);
+    assert!(c[0].0 == vec![(1, 0, 2), (2, 2, 0)] && (c[0].1 - 0.75e-9).abs() < 1e-20);
+    assert_eq!(c[1], (vec![(1, 1, 2)], 1e-9));
+    assert_eq!(c[2], (vec![(0, 0, 1), (0, 1, 0)], 1.0));
+    split.take_small(&c[0].0);
+    assert_eq!(split.cells.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!((split.cells[&1].clone(), split.sizes[&1].clone()), (vec![(1, 2)], vec![1e-9]));
+    assert_eq!(split.small, [(1, vec![(0, 2)]), (2, vec![(2, 0)])].into_iter().collect());
+    assert_eq!((split.record.folded, split.record.within), (2, 1));
+}

@@ -71,7 +71,7 @@
 use crate::fold::FoldPlan;
 use crate::structure::{exact, CellBounds, Structure};
 use crate::tables::{Kinematics, Reach};
-use motion_core::{smaller, Vec3, Work};
+use motion_core::{larger, smaller, Vec3, Work};
 use std::collections::BTreeMap;
 
 /// One structural element between parts as `parts_gap` takes it (spec §6.3).
@@ -128,6 +128,12 @@ pub struct Split {
     pub certificate: Vec<CertifiedBox>,
     /// The folded elements per slot, (row, column) in P (`certify`; `lay_split` lays them).
     pub(crate) cells: BTreeMap<usize, Vec<(u16, u16)>>,
+    /// Per folded element its largest size over the reach's boxes (rad/µs), in `cells`' order (`certify`; read by the
+    /// small elements' choice, `small_candidates`).
+    pub(crate) sizes: BTreeMap<usize, Vec<f64>>,
+    /// The elements outside the groups taken as zero and not folded (`take_small`): zeroed on the node with the folded
+    /// ones, their sizes in the drop's Y.
+    pub(crate) small: BTreeMap<usize, Vec<(u16, u16)>>,
     /// The groups and the states' beat offsets in them (`certify`).
     pub(crate) groups: Groups,
     pub record: SplitRecord,
@@ -152,6 +158,48 @@ impl Split {
         if self.split { self.parts.iter().flatten().cloned().collect() } else { structure.blocks.clone() }
     }
 
+    /// The folded elements as candidates to be taken as zero (the rule's first step: a small element is zero, and
+    /// booked): each with its Hermitian partner (c, a) on −Ω_k where that is folded too, its Y the sum of their largest
+    /// sizes -- a bound on the norm of what is left out, as the drop's Y is -- by Y ascending.
+    pub(crate) fn small_candidates(&self, beats: &[crate::structure::Beat]) -> Vec<(Vec<(usize, u16, u16)>, f64)> {
+        let minus = |k: usize| beats.iter().position(|b| b.coordinates.iter().zip(&beats[k].coordinates).all(|(x, y)| *x == -*y));
+        let mut seen: std::collections::BTreeSet<(usize, u16, u16)> = Default::default();
+        let mut out = Vec::new();
+        for (&k, list) in &self.cells {
+            for (i, &(a, c)) in list.iter().enumerate() {
+                if seen.contains(&(k, a, c)) {
+                    continue;
+                }
+                let mut elements = vec![(k, a, c)];
+                let mut y = self.sizes[&k][i];
+                if let Some(k2) = minus(k).filter(|&k2| (k2, c, a) != (k, a, c)) {
+                    if let Some(j) = self.cells.get(&k2).and_then(|l| l.iter().position(|&e| e == (c, a))) {
+                        elements.push((k2, c, a));
+                        y += self.sizes[&k2][j];
+                    }
+                }
+                seen.extend(elements.iter().copied());
+                out.push((elements, y));
+            }
+        }
+        out.sort_by(|x, y| x.1.total_cmp(&y.1));
+        out
+    }
+    /// Takes folded elements as zero: out of `cells` (and `sizes`), into `small`; the record's counts follow.
+    pub(crate) fn take_small(&mut self, elements: &[(usize, u16, u16)]) {
+        for &(k, a, c) in elements {
+            let Some(i) = self.cells.get(&k).and_then(|l| l.iter().position(|&e| e == (a, c))) else { continue };
+            self.cells.get_mut(&k).expect("found above").remove(i);
+            self.sizes.get_mut(&k).expect("sizes follow cells").remove(i);
+            self.small.entry(k).or_default().push((a, c));
+            if self.cells[&k].is_empty() {
+                self.cells.remove(&k);
+                self.sizes.remove(&k);
+            }
+        }
+        self.record.folded = self.cells.len();
+        self.record.within = self.cells.values().flatten().filter(|&&(a, c)| self.part[a as usize] == self.part[c as usize]).count();
+    }
     pub(crate) fn refused(why: String) -> Split {
         Split { record: SplitRecord { refused: Some(why), ..SplitRecord::default() }, ..Split::default() }
     }
@@ -397,6 +445,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
         return (Split::refused("没有分得开的矩阵元".into()), Vec::new(), work);
     }
     let slots: Vec<usize> = between.keys().copied().collect();
+    let sizes: BTreeMap<usize, Vec<f64>> = between.iter().map(|(&k, list)| (k, list.iter().map(|&(a, c)| on.iter().map(|b| b.h[k][a as usize * n + c as usize]).fold(0.0, larger)).collect())).collect();
     let cells: Vec<Vec<(u16, u16)>> = between.values().cloned().collect();
     let mut certificate = Vec::with_capacity(reach.boxes.len());
     let mut least_ratio = f64::INFINITY;
@@ -426,7 +475,7 @@ pub(crate) fn certify(plan: &FoldPlan, structure: &Structure, state_waves: &[Vec
     let record = SplitRecord { least_ratio, folded: slots.len(), groups: 1 + part.iter().copied().max().unwrap_or(0) as usize, ..SplitRecord::default() };
     let within = between.values().flatten().filter(|&&(a, c)| part[a as usize] == part[c as usize]).count();
     let record = SplitRecord { within, ..record };
-    (Split { split: true, parts, part, certificate, record, cells: between, groups, ..Split::default() }, slots, work)
+    (Split { split: true, parts, part, certificate, record, cells: between, sizes, groups, ..Split::default() }, slots, work)
 }
 
 /// The split's pre-laid targets (spec `12_structure_fold.md` §6.2), laid at model build by integer beats (`lay_split`);

@@ -38,7 +38,7 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
     let groups = split.groups.clone();
     let slot_beats: Vec<Vec<i64>> = plan.beats.iter().map(|b| b.coordinates.iter().map(|&x| x as i64).collect()).collect();
     let is_inside = |slot: u32, a: u16, c: u16| groups.inside(a as usize, c as usize, &slot_beats[slot as usize]);
-    let between: Vec<u32> = by_slot.iter().flat_map(|(&slot, cells)| cells.iter().map(move |&(r, c)| (slot * n2 + r as usize * n + c as usize) as u32)).collect();
+    let between: Vec<u32> = by_slot.iter().chain(&split.small).flat_map(|(&slot, cells)| cells.iter().map(move |&(r, c)| (slot * n2 + r as usize * n + c as usize) as u32)).collect();
     let mut lay = SplitLayout { between, hbar_over_mass, ..SplitLayout::default() };
     // P_k for the folded slots; S's entries in that order, each with its wave q.
     let mut s_index: BTreeMap<(usize, u16, u16), u32> = BTreeMap::new();

@@ -203,21 +203,62 @@ fn fold_path(
 /// B13 on the new path (spec §6; `split` module): the reach's boxes over the plan's own columns (B7, the boxes the
 /// drop read on the draft's), the certificate on them, and where it splits every beat with elements between parts
 /// folded, the targets laid on the plan's own slots, the layout laid again with the parts. `state_waves` per state of
-/// P its wave vector.
-/// Work: the reach and the certificate.
-fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state_waves: &[Vec3]) -> Result<(Split, Work), String> {
+/// P its wave vector. The elements outside the groups that are small are taken as zero first, not folded: the drop's
+/// third step, on the drop's account (`account`, `duration`, `per_step` as `fold_path`'s), their sizes added to the
+/// drop's Y (`Structure::dropped_bound`).
+/// Work: the reach, the certificate and the prefixes' point folds.
+fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state_waves: &[Vec3], (account, duration, per_step): (&Account, f64, f64)) -> Result<(Split, Work), String> {
     let mut work = Work::default();
     let gone = path.structure.dropped_bound.beats.clone();
     let (reach, w) = Reach::boxes(kinematics, &path.plan.blocks, &path.plan.reach_columns(scene))?;
     work += w;
-    let (mut split, folded, w) = certify(&path.plan, &path.structure, state_waves, kinematics, &reach, scene.hbar_over_mass());
+    let (split, _, w) = certify(&path.plan, &path.structure, state_waves, kinematics, &reach, scene.hbar_over_mass());
     work += w;
     if !split.split {
         return Ok((split, work));
     }
-    let mut plan = (*path.plan).clone();
-    let cells = lay_split(&mut split, &mut plan, &folded, &gone, state_waves, scene.hbar_over_mass());
-    path.layout = Arc::new(layout_of_plan(&plan, path.absorbed, &gone, Some(LayoutSplit { parts: &split.part, cells: &cells })));
+    // The split with the first q candidates taken as zero, laid: its plan, its layout and the structure point's node
+    // work (trap centre, at rest, t = 0; the drop's own measure, `fold_path`).
+    let candidates = split.small_candidates(&path.plan.beats);
+    let (draft, absorbed) = (path.plan.clone(), path.absorbed);
+    let laid = |q: usize| -> Result<(Split, FoldPlan, Arc<NodeLayout>, f64), String> {
+        let mut split = split.clone();
+        for (elements, _) in &candidates[..q] {
+            split.take_small(elements);
+        }
+        let mut plan = (*draft).clone();
+        let folded: Vec<usize> = split.cells.keys().copied().collect();
+        let cells = lay_split(&mut split, &mut plan, &folded, &gone, state_waves, scene.hbar_over_mass());
+        let layout = Arc::new(layout_of_plan(&plan, absorbed, &gone, Some(LayoutSplit { parts: &split.part, cells: &cells })));
+        let mut node = crate::node::flat::Node::template(&layout);
+        let mut buf = FoldScratch::default();
+        let w = point_into(&plan, None, scene, [0.0; 3], [0.0; 3], 0.0, Making::default(), Some(&split), &mut buf, &mut node)?.0;
+        Ok((split, plan, layout, w))
+    };
+    // The small elements (the rule's first step; spec 12 §6.1): on top of the beats and parts dropped, the folded
+    // elements by size ascending while the drop's account has room -- the same measure as the drop's two steps, the
+    // node's work times the W factor at the Y so far. None taken where the account has no room at all.
+    let mut y = path.structure.dropped_bound.y;
+    let mut best: Option<(f64, f64, (Split, FoldPlan, Arc<NodeLayout>, f64))> = None;
+    for q in 0..=candidates.len() {
+        if q > 0 {
+            y += candidates[q - 1].1;
+        }
+        let w_factor = factor(account, y, duration, 1.0);
+        if q > 0 && !w_factor.is_finite() {
+            break;
+        }
+        let l = laid(q)?;
+        work += Work(l.3);
+        let measure = l.3 * per_step * w_factor;
+        // Strictly less: a tie keeps the shorter prefix.
+        if best.as_ref().is_none_or(|b| measure < b.0) {
+            best = Some((measure, y, l));
+        }
+    }
+    let (_, y, (split, plan, layout, _)) = best.expect("the prefix of none is always laid");
+    path.structure.dropped_bound.y = y;
+    path.layout = layout;
     // The decay's slots enter Ĝ(t): beats the step reads by node slot (spec §1).
     path.structure.set_beats(&path.layout.beats);
     path.plan = Arc::new(plan);
@@ -302,7 +343,7 @@ impl Model {
         let waves = generator_waves(&scene);
         let state_waves: Vec<Vec3> = state_frames.iter().map(|theta| frame_wave(&waves, frame.alpha.as_ref(), theta)).collect();
         debug_assert_eq!(path.plan.k, p.states, "P is the plan's K");
-        let (split, w) = if splitting { split_path(&mut path, &scene, &kinematics, &state_waves)? } else { (Split::refused("不拆的参照".into()), Work::default()) };
+        let (split, w) = if splitting { split_path(&mut path, &scene, &kinematics, &state_waves, (&account, duration, per_step))? } else { (Split::refused("不拆的参照".into()), Work::default()) };
         work += w;
         let classes_of = |layout: &NodeLayout| -> Vec<Class> { layout.classes.iter().map(|c| c.class.clone()).collect() };
         let FoldPath { plan: fold, layout, structure, .. } = path;
