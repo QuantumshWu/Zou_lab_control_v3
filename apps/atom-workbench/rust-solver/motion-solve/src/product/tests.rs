@@ -87,3 +87,24 @@ fn only_the_controlled_quantities_looks_are_rebooked() {
     assert_eq!(rows.rows, all.rows);
     assert!(of(Control { temperature: false, loss: false, populations: false }).looks.is_empty());
 }
+
+/// The unseen share's count is a need where the loss or a population is controlled, and none where only T is: on a
+/// look of T within its target the count is the trajectories read on, however few.
+#[test]
+fn the_unseen_shares_need_is_the_probabilities_alone() {
+    assert_eq!(unseen_need([Quantity::Temperature].into_iter()), Vec::<f64>::new());
+    assert_eq!(unseen_need([Quantity::Temperature, Quantity::Loss].into_iter()), vec![unseen_count()]);
+    assert_eq!(unseen_need([Quantity::Row(3)].into_iter()), vec![unseen_count()]);
+    // A look not yet within on 24 trajectories, its need 40: the next batch 16 with T alone, 24 (towards the unseen
+    // share's 80) with the loss beside.
+    let look = |quantity: Quantity, statistics: f64| Look {
+        output: 1,
+        quantity,
+        account: Account { model: 0.0, step: 0.0, statistics, target: 1.0 },
+        read: motion_stats::Read { x: 0.0, se: statistics / own_interval(&motion_stats::Estimate { value: 0.0, se: Some(1.0), groups: 3 }), nu: 2.0 },
+    };
+    let alone = stop_count(&[look(Quantity::Temperature, 1.2)], 24, 24).expect("reached");
+    let beside = stop_count(&[look(Quantity::Temperature, 1.2), look(Quantity::Row(0), 0.0)], 24, 24).expect("reached");
+    assert!(alone < unseen_count() as usize, "{alone}");
+    assert!(beside >= alone, "{beside} {alone}");
+}

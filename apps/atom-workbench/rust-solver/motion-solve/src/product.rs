@@ -5,15 +5,15 @@
 //! - After each batch: read at the outputs (the runs reduced as they end, `Tally::add`); the stop by `15_stats.md` §6
 //!   (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
-//!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
-//!   the stop not yet reached (a need read at N, the look read again at more), one group.
+//!   where the loss or the populations are controlled no fewer than the unseen share gives (`unseen_need`). Where the
+//!   needs are met and the stop not yet reached (a need read at N, the look read again at more), one group.
 //! - **Stop** (FINAL §2.8): every chased look's whole account √(A² + c² + S²) within its target -- the error the
 //!   result shows; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; nor is an unread one (fewer than two groups read it: a held atoms'
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{controlled, held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
+use crate::looks::{controlled, held_atoms, held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -48,6 +48,16 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     let whole = want.div_ceil(GROUP) * GROUP;
     let capped = whole.min(current.max(GROUP)).min(room);
     capped / GROUP * GROUP
+}
+
+/// The need the unseen share gives (`pilot::unseen_count`), among the controlled quantities given: the share of an
+/// event no trajectory showed bounds a probability -- the loss, a population --, so it is a need where one of those
+/// is controlled and none where only the held atoms' quantities are (an uncontrolled quantity takes part in no
+/// decision, `looks::controlled`; its account books the share at the trajectories the run ended with all the same,
+/// `looks::interval`). T has no such term: what its trajectories did not show is in its groups' spread at their t
+/// quantile.
+fn unseen_need(mut controlled: impl Iterator<Item = Quantity>) -> Vec<f64> {
+    if controlled.any(|q| !held_atoms(q)) { vec![unseen_count()] } else { Vec::new() }
 }
 
 /// The trajectories the product stops at (`LIMIT_P_pilot_spread.md` §4.2 item 2) on these
@@ -97,7 +107,7 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
         // The one-look quantile at these groups, taken once: a look's own interval is it times its SE
         // (`own_interval`, the same product), not a quantile solved per look.
         let unit = own_interval(&motion_stats::Estimate { value: 0.0, se: Some(1.0), groups });
-        let mut needs = vec![unseen_count()];
+        let mut needs = unseen_need(looks.iter().map(|l| l.quantity));
         let mut scaled = Vec::with_capacity(chased.len());
         for &(i, l) in &chased {
             let (spread, target) = match draw {
@@ -384,7 +394,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     let mut looks = Vec::with_capacity(pending.len());
     let mut booked = Vec::with_capacity(pending.len());
     let mut chased = Vec::with_capacity(pending.len());
-    let mut needs = vec![unseen_count()];
+    let mut needs = unseen_need(pending.iter().map(|p| p.quantity).filter(|q| controlled(accounting.control, *q)));
     let mut unmeasured: Vec<&'static str> = Vec::new();
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
