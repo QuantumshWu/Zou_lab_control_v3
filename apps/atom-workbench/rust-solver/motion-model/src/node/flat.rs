@@ -758,8 +758,15 @@ pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump:
 /// wherever its handle drops, so the pool holds at most the nodes in use at once at their peak (each thread's own
 /// pool kept the nodes handed back on it, which the threads that took them never took again: in the removed selection
 /// on PGC3D, nodes made on one set of threads and dropped on another left 2.59 GB in 160 000 nodes; any node made on
-/// one thread and dropped on another, as a pool's jobs may, does the same under per-thread pools). One lock
-/// a take and one a give-back.
+/// one thread and dropped on another, as a pool's jobs may, does the same under per-thread pools).
+///
+/// In front of the pool each thread keeps the nodes it gives back, up to the most it ever held at once (taken and not
+/// yet given back, on that thread): its next takes are its own, under a lock no other thread takes. What it is handed
+/// beyond that -- the nodes other threads made -- goes to the pool, where the threads that run dry take it; so the
+/// nodes kept are bounded by the nodes in use, a thread's and the model's, wherever they are dropped. (The pool's one
+/// lock was taken twice a node by every thread: on the app's 1D PGC scene at 10 ms the 14 threads of a solve ran 7 at a
+/// time, half of them waiting for it or for a processor after it; with the threads' own, 11 -- the most this machine
+/// gives 14 busy threads -- and the solve 45 s -> 25 s, the same bits.)
 ///
 /// The buffers are the model's own, one set a thread that made a node of it, and end with the model: every thread's,
 /// whichever thread drops the model's last clone. (They were each thread's own, keyed by the model's number, and the
@@ -769,7 +776,34 @@ pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump:
 #[derive(Debug, Default)]
 pub(crate) struct ModelId {
     pool: std::sync::Mutex<Vec<Box<Node>>>,
-    buffers: std::sync::RwLock<HashMap<std::thread::ThreadId, Box<std::sync::Mutex<NodeBuffers>>>>,
+    buffers: std::sync::RwLock<HashMap<std::thread::ThreadId, Box<Mine>>>,
+}
+
+/// A thread's own of a model: its buffers, and the nodes it keeps for its next takes.
+#[derive(Debug, Default)]
+struct Mine {
+    buffers: std::sync::Mutex<NodeBuffers>,
+    kept: std::sync::Mutex<Kept>,
+}
+
+/// The nodes a thread keeps (module documentation): `held` the nodes it has taken and not given back, `peak` the most
+/// that ever was.
+#[derive(Debug, Default)]
+struct Kept {
+    nodes: Vec<Box<Node>>,
+    held: usize,
+    peak: usize,
+}
+
+/// Runs `f` on this thread's own of `model`, made empty at the thread's first use of it; the map is written once a
+/// thread and model, read otherwise.
+fn with_mine<R>(model: &ModelId, f: impl FnOnce(&Mine) -> R) -> R {
+    let me = std::thread::current().id();
+    if !model.buffers.read().unwrap_or_else(|e| e.into_inner()).contains_key(&me) {
+        model.buffers.write().unwrap_or_else(|e| e.into_inner()).entry(me).or_default();
+    }
+    let all = model.buffers.read().unwrap_or_else(|e| e.into_inner());
+    f(&all[&me])
 }
 
 impl ModelId {
@@ -799,22 +833,25 @@ impl std::fmt::Debug for NodeBuffers {
 /// makes no nested call for the same thread and model (it panics). A thread's set is locked by that thread alone; the
 /// map is written once a thread and model, read otherwise.
 pub(crate) fn with_buffers<R>(model: &ModelId, f: impl FnOnce(&mut NodeBuffers) -> R) -> R {
-    let me = std::thread::current().id();
-    if !model.buffers.read().unwrap_or_else(|e| e.into_inner()).contains_key(&me) {
-        model.buffers.write().unwrap_or_else(|e| e.into_inner()).entry(me).or_default();
-    }
-    let all = model.buffers.read().unwrap_or_else(|e| e.into_inner());
-    let mut mine = match all[&me].try_lock() {
-        Ok(mine) => mine,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => panic!("a nested use of a thread's node buffers"),
-    };
-    f(&mut mine)
+    with_mine(model, |mine| {
+        let mut buffers = match mine.buffers.try_lock() {
+            Ok(buffers) => buffers,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => panic!("a nested use of a thread's node buffers"),
+        };
+        f(&mut buffers)
+    })
 }
 
 /// A node from the pool of `model` (or the template cloned where the pool is empty).
 pub(crate) fn take_node(model: &Arc<ModelId>, layout: &Arc<NodeLayout>) -> NodeRef {
-    let node = model.pool.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Box::new(Node::template(layout)));
+    let kept = with_mine(model, |mine| {
+        let mut kept = mine.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.held += 1;
+        kept.peak = kept.peak.max(kept.held);
+        kept.nodes.pop()
+    });
+    let node = kept.or_else(|| model.pool.lock().unwrap_or_else(|e| e.into_inner()).pop()).unwrap_or_else(|| Box::new(Node::template(layout)));
     NodeRef { model: model.clone(), node: Some(node) }
 }
 
@@ -840,7 +877,19 @@ impl DerefMut for NodeRef {
 impl Drop for NodeRef {
     fn drop(&mut self) {
         if let Some(node) = self.node.take() {
-            self.model.pool.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+            let over = with_mine(&self.model, |mine| {
+                let mut kept = mine.kept.lock().unwrap_or_else(|e| e.into_inner());
+                kept.held = kept.held.saturating_sub(1);
+                if kept.nodes.len() < kept.peak {
+                    kept.nodes.push(node);
+                    None
+                } else {
+                    Some(node)
+                }
+            });
+            if let Some(node) = over {
+                self.model.pool.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+            }
         }
     }
 }
@@ -942,8 +991,21 @@ mod tests {
         let first = take_node(&model, &l);
         let at = &*first as *const Node;
         drop(first);
+        assert!(model.pool.lock().unwrap().is_empty(), "kept by its thread, not handed to the pool");
         let again = take_node(&model, &l);
         assert_eq!(&*again as *const Node, at);
+        // Two held at once, both kept; a third handed in beyond the most ever held goes to the pool.
+        let other = take_node(&model, &l);
+        drop((again, other));
+        assert!(model.pool.lock().unwrap().is_empty());
+        let made_elsewhere = std::thread::spawn({
+            let (model, l) = (model.clone(), l.clone());
+            move || take_node(&model, &l)
+        })
+        .join()
+        .unwrap();
+        drop(made_elsewhere);
+        assert_eq!(model.pool.lock().unwrap().len(), 1, "beyond the thread's most: the pool's");
     }
 
     /// A node given back on another thread is the next one taken on this one: the pool is the model's, not a
