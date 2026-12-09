@@ -4,8 +4,8 @@
 // version 4 or 5 file, which is the current schema without a scan plan (4) and without what the 扫描 page shows; a file of any other version
 // is refused with the reason.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
-  ControlledQuantity,LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanData,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
-import {CONTROLLED_QUANTITIES,DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCAN_DATA,SCENE_VERSION,defaultTweezer,lights} from './types.js';
+  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanData,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
+import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCAN_DATA,SCENE_VERSION,defaultTweezer,lights} from './types.js';
 import {STARTUP_EXAMPLE,exampleScene} from './examples.js';
 import {DERIVED_CURVE_IDS} from './population-selection.js';
 import {DURATION_UNITS} from './duration.js';
@@ -209,11 +209,10 @@ function readScene(input:unknown):Scene {
     if(version!==5&&Object.hasOwn(input as Obj,'scan'))fail('scan',`version ${version} 的文件没有扫描计划`);
     const display=(input as Obj).display;
     if(display&&typeof display==='object'&&Object.hasOwn(display,'scan'))fail('display.scan',`version ${version} 的文件没有扫描页显示的量`);
-    if(Object.hasOwn(input as Obj,'scanControl'))fail('scanControl',`version ${version} 的文件没有扫描控制的量`);
     input=migrated?fromVersion3(input as Obj):{...(input as Obj),version:SCENE_VERSION};
   }
   else if(version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify(version)}，应为 ${SCENE_VERSION}`);
-  const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display','scan','scanControl']);
+  const s=Reader.of(input,'场景',['version','name','fields','lasers','tweezer','referenceFrequencies','references','marks','dynamics'],['display','scan']);
   const ids=new Set<string>(),id=(r:Reader):string=>{const v=r.text('id');if(!/^[A-Za-z0-9_-]+$/.test(v)||['__proto__','constructor','prototype'].includes(v)||ids.has(v))fail(r.at('id'),'非法或重复');ids.add(v);return v;};
   const fields:MagneticField[]=s.list('fields',8).map((v,i)=>{const f=Reader.of(v,`fields[${i}]`,['id','name','enabled','magnitudeG','direction']);
     return {id:id(f),name:f.text('name'),enabled:f.boolean('enabled'),magnitudeG:f.number('magnitudeG',0,20),direction:direction(f.o.direction,f.at('direction'))};});
@@ -291,12 +290,6 @@ function readScene(input:unknown):Scene {
   if((dynamics.initialState?.kind==='thermal')!==d.has('temperatureUnit'))fail('dynamics.temperatureUnit',dynamics.initialState?.kind==='thermal'?'热分布初态缺少温度单位':'只用于热分布初态');
   if(d.has('temperatureUnit'))dynamics.temperatureUnit=d.choice('temperatureUnit',TEMPERATURE_UNITS);
   if(s.has('scan'))scene.scan=scanPlan(s.o.scan,scene);
-  // Every quantity is what a file that says nothing means: never written.
-  if(s.has('scanControl')){
-    const named=s.list('scanControl',CONTROLLED_QUANTITIES.length);
-    if(named.some(name=>!CONTROLLED_QUANTITIES.includes(name as ControlledQuantity))||new Set(named).size!==named.length||named.length===CONTROLLED_QUANTITIES.length)fail('scanControl','应为 temperature、populations、loss 中不重复的若干个，且不是全部（全部不写）');
-    scene.scanControl=CONTROLLED_QUANTITIES.filter(name=>named.includes(name));
-  }
   return scene;
 }
 

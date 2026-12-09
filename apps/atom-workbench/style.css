@@ -191,7 +191,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .empty-state .solver-readouts { margin: var(--row-gap) 0; text-align: left; }
 
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
-.scan-control { display: flex; align-items: center; gap: var(--row-gap); }
 .population-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
 #population-mode { flex: none; width: auto; min-width: var(--combo-min, 0px); }
 .population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }

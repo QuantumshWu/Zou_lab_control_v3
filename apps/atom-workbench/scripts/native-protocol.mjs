@@ -27,9 +27,7 @@ export function prepareNativeSolve(input){
   const options={durationUs:settings.durationUs??5,samples:settings.samples??DEFAULT_DYNAMICS_SAMPLES,
     includeMean:input.options?.includeMean??true,meanOnly:input.options?.meanOnly??false,
     // The time T of the mean the app reads (us: 1e5 or 1e6; the solver's default 1e6 when absent).
-    ...(input.options&&Object.hasOwn(input.options,'meanHorizonUs')?{meanHorizonUs:input.options.meanHorizonUs}:{}),
-    // The quantities the solver controls (every one when absent); the solver reads and refuses it.
-    ...(input.options&&Object.hasOwn(input.options,'control')?{control:input.options.control}:{})};
+    ...(input.options&&Object.hasOwn(input.options,'meanHorizonUs')?{meanHorizonUs:input.options.meanHorizonUs}:{})};
   if(typeof options.meanOnly!=='boolean'||typeof options.includeMean!=='boolean')throw requestError('Invalid solver options','invalid-options');
   if(motion&&(options.meanOnly||options.includeMean))throw requestError('A motion solve is a trajectory alone: meanOnly and includeMean are false','invalid-options');
   const payload={modelSchema:model.modelSchema,options,model:{dimension:model.dimension,states:model.states.map(state=>state.id),

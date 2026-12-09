@@ -92,20 +92,19 @@ export class ScanSection {
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
   }
 
-  /** Start: the scene and the plan as they are now, every point of the plan; the solver controls every quantity,
-   * as in a single solve, or those the scene's scan names (`scanControl`) -- never by what the page shows. */
+  /** Start: the scene and the plan as they are now, every point of the plan, each solved as a single solve is --
+   * whatever the page shows. */
   private run():void{
     const text=this.text(),preview=this.read.preview;
     if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
     const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
-    const controlled=scene.scanControl;
     const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
     let stopped=false;
     this.state=state;this.stopped=()=>{stopped=true;};
     plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
     const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
     // A batch has at most one point per logical processor of this machine (scan.ts runScan).
-    void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended)=>this.solver.solveBatch(points,controlled,ended),point=>{
+    void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended)=>this.solver.solveBatch(points,ended),point=>{
       plots.scan({commit:scanEvents(state.done,point.row,motion,curves,point.result)});
       state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
       this.refresh();this.host.scanChanged();

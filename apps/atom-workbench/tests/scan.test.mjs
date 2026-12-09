@@ -55,19 +55,15 @@ test('the plan is saved in the scene file, strictly; it is no input of the scene
  assert.throws(()=>validateScene({...file,version:4}),/version 4 的文件没有扫描计划/);
 });
 
-test('what the scan page shows and what a scan controls are two choices kept in the scene file; the total temperature and every quantity are never written',()=>{
+test('what the scan page shows is kept in the scene file, the total temperature never written; a scan has no quantities to choose for the solver',()=>{
  const scene=exampleScene('pgc1d'),key=trajectoryInputsKey(scene,scene.dynamics);scene.scan=toggledPlan(undefined,DETUNING,sweep);
  scene.display={readouts:{},scan:'populations'};
  assert.equal(trajectoryInputsKey(scene,scene.dynamics),key);
  const file=JSON.parse(JSON.stringify(scene));assert.equal(validateScene(file).display.scan,'populations');
  assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'temperature'}}),/display.scan/);
  assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'loss'}}),/display.scan/);
- // What a scan controls: some of the three, in the one order; all of them is the file that says nothing.
- assert.equal(validateScene(file).scanControl,undefined);
- assert.deepEqual(validateScene({...file,scanControl:['loss','temperature']}).scanControl,['temperature','loss']);
- assert.deepEqual(validateScene({...file,scanControl:[]}).scanControl,[]);
- for(const bad of [['temperature','populations','loss'],['temperature','temperature'],['axes'],'temperature'])assert.throws(()=>validateScene({...file,scanControl:bad}),/scanControl/);
- assert.throws(()=>validateScene({...file,version:5,display:{readouts:{}},scanControl:['temperature']}),/version 5 的文件没有扫描控制的量/);
+ // A file an unreleased build wrote with the quantities a scan controls is refused: the field is none of the schema's.
+ assert.throws(()=>validateScene({...file,scanControl:['temperature']}),/scanControl/);
  // A version 5 file is the same scene, its plan with it; it never said what the page shows.
  const five={...file,version:5,display:{readouts:{}}},read=validateScene(five);
  assert.equal(read.version,6);assert.deepEqual(read.scan,scene.scan);assert.equal(read.display.scan,undefined);

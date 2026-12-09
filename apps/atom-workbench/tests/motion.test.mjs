@@ -192,9 +192,8 @@ test('the native payload carries the motion block with its trap beam, no device;
   const {payload}=prepareNativeSolve({scene,options});
   assert.deepEqual(Object.keys(payload.model.motion).sort(),['axis','beams','emission','fieldVectorG','frameFrequenciesMHz','hamiltonian','massKg','outsideForms','temperatureUK','trapBeamId']);
   assert.deepEqual([payload.model.motion.axis,payload.model.motion.trapBeamId,Object.hasOwn(payload.options,'device')],['3d','tweezer',false]);
-  // The quantities the solver controls go as they are named; none named, none sent (every one is controlled).
-  assert.equal(Object.hasOwn(payload.options,'control'),false);
-  assert.deepEqual(prepareNativeSolve({scene,options:{...options,control:['temperature']}}).payload.options.control,['temperature']);
+  // The solver controls every quantity: an option that would name some is not one, and is not sent.
+  assert.equal(Object.hasOwn(prepareNativeSolve({scene,options:{...options,control:['temperature']}}).payload.options,'control'),false);
   assert.deepEqual(Object.keys(payload.model.motion.beams.find(b=>b.id==='tweezer')).sort(),
     ['counterCoupling','coupling','direction','electricField','frequencyIndex','id','intensityMWcm2','name','outsideShift','waistUm','waveNumberPerUm']);
   // Each beam's static shift through the states outside the model: Hermitian; the tweezer's on |2,+2⟩ about −0.11 MHz at its focus.

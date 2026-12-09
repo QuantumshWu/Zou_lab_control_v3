@@ -32,7 +32,7 @@ import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
 import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
-import {CONTROLLED_QUANTITIES,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
+import {lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
@@ -1369,7 +1369,6 @@ function renderScan():void{
   scanSection.refresh();
   $('scan-toolbar').hidden=!(scan?scan.motion:motionOn());
   const scanData=scene.display?.scan??'temperature';scanDataControl.setCurrent(scanData);
-  for(const [name,box] of scanControlBoxes)setChecked(box,(scene.scanControl??CONTROLLED_QUANTITIES).includes(name));
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
@@ -1390,22 +1389,14 @@ $('scan-controls').append(scanSection.root);
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
 const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
 /** The choice is the scene's (`display.scan`, written only when it is not the total temperature); it may change
- * before a scan or after one, and is never what the scan controls. */
+ * before a scan or after one: a scan solves each point whole, as a single solve, whatever is shown. */
 const scanDataControl=new Segmented(value=>{
   const display=scene.display??={};if(value==='temperature')delete display.scan;else display.scan=value as Exclude<ScanData,'temperature'>;
   renderScan();
 });
 scanDataControl.setChoices([['temperature','总温度'],['axes','各轴温度'],['occupation','n̄'],['photons','光子数'],['populations','布居']]);
 scanDataControl.root.id='scan-data';scanDataControl.root.setAttribute('aria-label','扫描结果');
-/** What a scan has the solver control (the scene's `scanControl`, written only when it is not every quantity):
- * chosen before the scan, apart from what the page shows. */
-const scanControlBoxes=([['temperature','T'],['populations','布居'],['loss','丢失']] as const).map(([name,text])=>[name,checkBox(text,on=>{
-  const chosen=CONTROLLED_QUANTITIES.filter(q=>q===name?on:(scene.scanControl??CONTROLLED_QUANTITIES).includes(q));
-  if(chosen.length===CONTROLLED_QUANTITIES.length)delete scene.scanControl;else scene.scanControl=chosen;
-})] as const);
-const scanControlGroup=document.createElement('div');scanControlGroup.className='scan-control';scanControlGroup.id='scan-control';scanControlGroup.title='扫描把这些量的误差控制到目标内；未选的量照样给出，误差较大';
-scanControlGroup.append(Object.assign(document.createElement('span'),{className:'field-label',textContent:'控制'}),...scanControlBoxes.map(([,box])=>box));
-$('scan-toolbar').append(scanDataControl.root,scanControlGroup);
+$('scan-toolbar').append(scanDataControl.root);
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
 function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{

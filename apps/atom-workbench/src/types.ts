@@ -108,17 +108,12 @@ export const DEFAULT_PLATE_ANGLE_DEG=45;
 export const MAXIMUM_LASERS=8;
 /** The one scene schema (scene-file.ts validates files strictly against it; a version 3, 4 or 5 file is migrated there).
  * Version 5 (2026-12-08) may carry the scan plan (`scan`), which a version 4 reader refuses as an unknown field;
- * version 6 (2026-12-08) what the 扫描 page shows (`display.scan`) and what a scan controls (`scanControl`), which
- * a version 5 reader refuses likewise. */
+ * version 6 (2026-12-08) what the 扫描 page shows (`display.scan`), which a version 5 reader refuses likewise. */
 export const SCENE_VERSION=6;
 /** What the 扫描 page's panel shows of a scan with motion (scan.ts SCAN_SIGNALS): the total temperature (the
  * start), the temperature or n̄ on each axis, the photons, or the end populations. */
 export const SCAN_DATA=['temperature','axes','occupation','photons','populations'] as const;
 export type ScanData=typeof SCAN_DATA[number];
-/** A quantity a solve has the solver control (the native request's `options.control`): bring within its target
- * by the step and the number of trajectories. The others come with their own, larger errors. */
-export const CONTROLLED_QUANTITIES=['temperature','populations','loss'] as const;
-export type ControlledQuantity=typeof CONTROLLED_QUANTITIES[number];
 /** The tweezer (tweezer.ts): the trap motion holds the atom in, a section of the scene of its own. Its beam is a
  * Gaussian beam focused at the atom, given by its wavelength and by power with a waist or a numerical aperture;
  * `beam.enabled` says whether the scene has a tweezer. It has no reflection: the trap's light is this one beam. */
@@ -132,15 +127,12 @@ export interface Scene {
   references: ReferenceLevel[];
   referenceFrequencies: ReferenceFrequency[];
   /** Display preferences, when any were chosen: never physics, never part of a request or a cache key. */
-  /** `scan`: what the 扫描 page shows when it is not the total temperature. Never what a scan controls. */
+  /** `scan`: what the 扫描 page shows when it is not the total temperature. */
   display?: {readouts?: Record<string,{unit?:string;base?:string}>;scan?:Exclude<ScanData,'temperature'>};
   dynamics: DynamicsSettings;
   /** The scan plan (scan.ts), while it has an axis: which of the scene's numbers a scan steps, and through what.
    * Never part of a solve of the scene itself. */
   scan?: ScanDocument;
-  /** The quantities a scan has the solver control, when they are not all of them (absent: every one, as a single
-   * solve): the user's choice on the 扫描 page, apart from what the page shows. Read by scan-section.ts `run`. */
-  scanControl?: ControlledQuantity[];
 }
 /** A scan plan as the lab's scan plan editor writes it (apps/desktop/ui scan_plan.ts) and the lab's scan authoring
  * reads it: its axes, outermost first, each a port (scan-parameters.ts), the unit its values are written in, a

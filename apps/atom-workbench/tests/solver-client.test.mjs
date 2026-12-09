@@ -262,24 +262,12 @@ test('a trajectory alone: includeMean false is sent, and its answer carries no m
  await assert.rejects(client.solve(scene,scene.dynamics,{meanOnly:true,includeMean:false}),/mean-only solve asks for its mean/);assert.equal(mock.calls.length,3);
 });
 
-test('a motion solve names the quantities the solver controls only when its caller does',async t=>{
- const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'controlled'});t.after(()=>client.dispose());
- const scene=exampleScene('pgc3d');Object.assign(scene.dynamics,{samples:2,durationUs:1000});
- const named=client.solve(scene,scene.dynamics,{includeMean:false,controlled:['temperature']});await waitCalls(mock,1);
- assert.deepEqual(mock.calls[0].body.options.control,['temperature']);assert.ok(mock.calls[0].body.options.motion);
- const all=client.solve(scene,scene.dynamics,{includeMean:false});await assert.rejects(named,{name:'AbortError'});await waitCalls(mock,2);
- assert.equal(Object.hasOwn(mock.calls[1].body.options,'control'),false);
- // An atom held at the focus has the populations alone: nothing to name.
- const held=scenario(),still=client.solve(held,held.dynamics,{includeMean:false,controlled:['temperature']});await assert.rejects(all,{name:'AbortError'});await waitCalls(mock,3);
- assert.equal(Object.hasOwn(mock.calls[2].body.options,'control'),false);client.cancel();await assert.rejects(still,{name:'AbortError'});
-});
-
 test('a batch sends its points in one request and takes each as it ends, in whatever order; a point that fails is that point alone',async t=>{
  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'batch'});t.after(()=>client.dispose());
  const scene=scenario(),points=[0,1,2].map(()=>({scene,settings:scene.dynamics})),ended=[];
- const pending=client.solveBatch(points,undefined,(point,outcome)=>ended.push([point,outcome.result?.timesUs.length,outcome.problem]));await waitCalls(mock,1);
+ const pending=client.solveBatch(points,(point,outcome)=>ended.push([point,outcome.result?.timesUs.length,outcome.problem]));await waitCalls(mock,1);
  const body=mock.calls[0].body,request=body.request;assert.equal(body.batch.length,3);assert.equal(body.scene,undefined);
- assert.equal(body.batch[1].options.includeMean,false);assert.equal(body.batch[1].options.control,undefined);
+ assert.equal(body.batch[1].options.includeMean,false);
  const stream=streamReply(mock.calls[0]);
  stream.send({type:'stage',data:{request,point:0,stage:{}}});
  stream.send({type:'point',data:{request,point:2,result:trajectoryOnly(fixture(scene))}});
@@ -289,7 +277,7 @@ test('a batch sends its points in one request and takes each as it ends, in what
  assert.deepEqual(ended[0],[2,3,undefined]);assert.deepEqual(ended[1],[0,undefined,'no convergence']);
  assert.equal(ended[2][0],1);assert.match(ended[2][2],/长期布居与本次请求不符/);
  // Cancelled: the batch ends as cancelled, and what its stream still carries is not taken.
- const later=[],stopped=client.solveBatch(points,['temperature'],point=>later.push(point)),refused=assert.rejects(stopped,{name:'AbortError'});await waitCalls(mock,2);
+ const later=[],stopped=client.solveBatch(points,point=>later.push(point)),refused=assert.rejects(stopped,{name:'AbortError'});await waitCalls(mock,2);
  client.cancel();await refused;assert.equal(mock.calls[1].init.signal.aborted,true);assert.deepEqual(later,[]);
 });
 

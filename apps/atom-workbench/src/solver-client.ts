@@ -1,6 +1,6 @@
 import type {DynamicsResult,MeanResult,MeanStatus,MotionResult,PopulationAccuracy,SolveStage} from './solver-types.js';
 import {CONVERGED_MEAN_STATUSES,MEAN_STATUSES,readMotionResult,readPopulationAccuracy,readStage} from './solver-types.js';
-import type {ControlledQuantity,DynamicsSettings,InitialStateSpec,Scene,Level} from './types.js';
+import type {DynamicsSettings,InitialStateSpec,Scene,Level} from './types.js';
 import {MEAN_HORIZONS_US,POPULATION_TOLERANCE,canonicalInitialState,resolveInitialState} from './types.js';
 import {initialPopulations} from './full-master-model.js';
 import {drivingLasers} from './physics.js';
@@ -10,7 +10,7 @@ import {motionRequest,type MotionRequest} from './motion.js';
 
 export interface SolverFailureRecord {time:string;request:{clientId:string;sequence:number};scene:Scene;options:object;attempt:number;willRetry:boolean;error:string;status?:number;code?:string;response?:unknown;page?:string;}
 class RequestFailure extends Error {constructor(message:string,readonly status:number,readonly code:string,readonly retryable:boolean){super(message);}}
-type Job={id:number;attempt:number;scene:Scene;settings:DynamicsSettings;meanOnly:boolean;includeMean:boolean;controlled?:readonly ControlledQuantity[];controller:AbortController;
+type Job={id:number;attempt:number;scene:Scene;settings:DynamicsSettings;meanOnly:boolean;includeMean:boolean;controller:AbortController;
   resolve:(value:DynamicsResult)=>void;reject:(error:Error)=>void;onProgress?:(value:DynamicsResult)=>void;onStage?:(stage:SolveStage)=>void;started:number;timer?:ReturnType<typeof setTimeout>};
 type ClientOptions={baseUrl?:string;debounceMs?:number;fetch?:typeof fetch;clientId?:string;onFailure?:(record:SolverFailureRecord)=>void};
 
@@ -30,25 +30,24 @@ export class DynamicsClient {
   }
   /** A solve: the trajectory with its mean (by default), the mean alone (`meanOnly`), or the
    * trajectory alone (`includeMean` false, its mean already at hand). `onProgress` takes each checkpoint, `onStage`
-   * each stage of a motion solve's pipeline. `controlled`: the quantities a motion solve has the solver bring
-   * within their targets (every one when not given); the others come with their own, larger errors. */
-  solve(scene:Scene,settings:DynamicsSettings,control:{meanOnly?:boolean;includeMean?:boolean;controlled?:readonly ControlledQuantity[];onProgress?:(value:DynamicsResult)=>void;onStage?:(stage:SolveStage)=>void}={}):Promise<DynamicsResult>{
+   * each stage of a motion solve's pipeline. */
+  solve(scene:Scene,settings:DynamicsSettings,control:{meanOnly?:boolean;includeMean?:boolean;onProgress?:(value:DynamicsResult)=>void;onStage?:(stage:SolveStage)=>void}={}):Promise<DynamicsResult>{
     if(this.disposed)return Promise.reject(new DOMException('Disposed.','AbortError'));
     if(control.meanOnly&&control.includeMean===false)return Promise.reject(new Error('A mean-only solve asks for its mean.'));
     this.abortCurrent('Superseded.');
     const id=++this.sequence;
     return new Promise((resolve,reject)=>{
       const job:Job={id,attempt:0,scene:structuredClone(scene),settings:structuredClone(settings),meanOnly:control.meanOnly??false,includeMean:control.includeMean??true,
-        ...(control.controlled?{controlled:[...control.controlled]}:{}),controller:new AbortController(),resolve,reject,onProgress:control.onProgress,onStage:control.onStage,started:performance.now()};
+        controller:new AbortController(),resolve,reject,onProgress:control.onProgress,onStage:control.onStage,started:performance.now()};
       this.current=job;job.timer=setTimeout(()=>{job.timer=undefined;void this.run(job);},this.debounceMs);
     });
   }
   /** A scan's points as one batch (the worker's `batch`, main.rs): each the trajectory alone of its scene and
-   * settings, with the motion where they have it and what the solver controls there (`controlled`, as `solve`'s).
+   * settings, with the motion where they have it.
    * `ended` takes each point as it ends -- its result, read as a solve's, or why it has none --, in whatever order
    * the points end. Resolves when every point has ended; rejects when the batch itself fails (the points that have
    * not ended have no outcome) or is cancelled. It takes the place of the solve or batch in hand, as `solve`. */
-  solveBatch(points:readonly {scene:Scene;settings:DynamicsSettings}[],controlled:readonly ControlledQuantity[]|undefined,
+  solveBatch(points:readonly {scene:Scene;settings:DynamicsSettings}[],
     ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void):Promise<void>{
     if(this.disposed)return Promise.reject(new DOMException('Disposed.','AbortError'));
     this.abortCurrent('Superseded.');
@@ -57,7 +56,7 @@ export class DynamicsClient {
       const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:true,request:{clientId:this.clientId,sequence:id},
         batch:jobs.map(job=>{const motion=motionRequest(job.settings);return {scene:job.scene,options:{
           initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
-          meanHorizonUs:job.settings.meanHorizonUs,includeMean:false,meanOnly:false,...(motion?{motion,...(controlled?{control:controlled}:{})}:{})}};})})});
+          meanHorizonUs:job.settings.meanHorizonUs,includeMean:false,meanOnly:false,...(motion?{motion}:{})}};})})});
       if(!response.ok){const detail=await response.json().catch(()=>({error:''}));throw new Error(detail.error||`Local solver: ${response.status}`);}
       if(!response.body)throw new Error('求解流为空。');
       const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',final=false;
@@ -100,7 +99,7 @@ export class DynamicsClient {
       const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:job.controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:!!job.onProgress,request:{clientId:this.clientId,sequence:job.id},scene:job.scene,options:{
         initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
         meanHorizonUs:job.settings.meanHorizonUs,
-        includeMean:job.includeMean,meanOnly:job.meanOnly,...(motion?{motion,...(job.controlled?{control:job.controlled}:{})}:{}),
+        includeMean:job.includeMean,meanOnly:job.meanOnly,...(motion?{motion}:{}),
       }})}).catch(error=>{if(error instanceof TypeError)throw new RequestFailure('本机 Rust 求解服务连接暂时失败。',0,'network-error',true);throw error;});
       if(!response.ok){const detail=await response.json().catch(()=>({error:''}));evidence=detail;throw new RequestFailure(detail.error||`Local solver: ${response.status}`,response.status,detail.code??'',(response.status===502||response.status===503)&&!/invalid|incompatible|numerical/.test(detail.code??''));}
       const data=await this.readResponse(response,job);if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('求解结果不完整或无效：响应对象。');

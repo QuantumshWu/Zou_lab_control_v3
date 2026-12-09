@@ -86,7 +86,7 @@ export function scanEvents(ended:number,row:number,motion:boolean,curves:readonl
  * `axes` order), its frequencies and intensities resolved. Throws why the point cannot be solved: a value its knob
  * refuses, a scene no frequency resolves in, no tweezer to hold the atom. */
 export function sceneAtPoint(scene:Scene,axes:readonly {port:string;unit:string}[],values:readonly number[]):Scene{
-  const copy=structuredClone(scene);delete copy.scan;delete copy.scanControl;
+  const copy=structuredClone(scene);delete copy.scan;
   axes.forEach((axis,k)=>{
     // The knobs are read again after each write: one may change what another is (a frequency written as a wavelength).
     const knob=scanParameters(copy).find(parameter=>parameter.port===axis.port);
