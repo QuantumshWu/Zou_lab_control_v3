@@ -221,4 +221,54 @@ pub fn main(){if let Err(error)=run(){let args:Vec<_>=std::env::args().collect()
         assert!(!sessions.reader_matches("page-a",old,old));
         assert!(sessions.reader_matches("page-b",new,new));assert!(!sessions.activate("page-b"));
     }
+    /// The window's worker supervision without a window: the supervisor spawns the built EXE's `--worker` in its Job,
+    /// reads its lines, times its handshake (capabilities, the numerical startup check -- no solve), and a page reload
+    /// (a new session) closes the old page's lane with its process. tao's event loop only carries the events here (a
+    /// message-only window, nothing shown). Needs a built EXE: ATOM_WORKBENCH_WORKER=<atom_workbench.exe>, run by name
+    /// with --ignored.
+    #[test]#[ignore="needs a built atom_workbench.exe in ATOM_WORKBENCH_WORKER"]
+    fn the_supervisor_spawns_a_worker_answers_its_handshake_and_reaps_it_on_reload(){
+        use tao::platform::{run_return::EventLoopExtRunReturn,windows::EventLoopBuilderExtWindows};
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0,System::Threading::{OpenProcess,WaitForSingleObject,PROCESS_SYNCHRONIZE}};
+        let exe=PathBuf::from(std::env::var_os("ATOM_WORKBENCH_WORKER").expect("ATOM_WORKBENCH_WORKER names the built EXE"));
+        let data=std::env::temp_dir().join(format!("atom-host-test-{}",std::process::id()));fs::create_dir_all(&data).unwrap();
+        let mut event_loop=EventLoopBuilder::<UiEvent>::with_user_event().with_any_thread(true).build();
+        let(tx,rx)=mpsc::channel();let(proxy,sender)=(event_loop.create_proxy(),tx.clone());
+        let backend=Backend{working:exe.parent().unwrap().to_owned(),executable:exe,build_hash:"build".into(),embedded:true};
+        let actor=std::thread::spawn({let data=data.clone();move||supervisor(backend,data,false,proxy,rx,sender)});
+        let timeout=event_loop.create_proxy();std::thread::spawn(move||{std::thread::sleep(std::time::Duration::from_secs(60));let _=timeout.send_event(UiEvent::Title("timed out".into()));});
+        let ipc=|value:Value|tx.send(HostMessage::Ipc(value)).unwrap();
+        let write=|id:i64,op:&str|ipc(json!({"op":"write","session":"page-a","lane":"trajectory","generation":1,"message":{"id":id,"op":op}}));
+        ipc(json!({"op":"hello","session":"page-a"}));ipc(json!({"op":"open","session":"page-a","lane":"trajectory","generation":1}));
+        let(mut seen,mut pid,mut failure)=(Vec::<String>::new(),0u32,None::<String>);
+        event_loop.run_return(|event,_,flow|{*flow=ControlFlow::Wait;match event{
+            Event::UserEvent(UiEvent::Native(value))=>{
+                let kind=value["kind"].as_str().unwrap_or_default();let session=value["session"].as_str().unwrap_or_default().to_owned();
+                match kind{
+                    // Each page is told the configuration on its hello: the old one first, the reloaded one after its lanes closed.
+                    "configuration"=>assert_eq!(value["binarySha256"].as_str().map(str::len),Some(64),"{value}"),
+                    "opened"=>{pid=value["pid"].as_u64().unwrap() as u32;write(0,"capabilities");},
+                    "message"=>match value["message"]["id"].as_i64(){
+                        Some(0)=>{assert!(value["message"]["capabilities"].is_array(),"{value}");assert_eq!(value["transport"]["stage"],"capabilities");write(-1,"warmup");},
+                        // Ready: the page reloads -- a new session closes every lane of the old one.
+                        Some(-1)=>{assert_eq!(value["message"]["ready"],true,"{value}");assert_eq!(value["transport"]["stage"],"numerical-ready");ipc(json!({"op":"hello","session":"page-b"}));},
+                        _=>failure=Some(format!("unexpected message {value}")),
+                    },
+                    "closed"=>assert_eq!(value["generation"],1),
+                    _=>{failure=Some(format!("unexpected event {value}"));*flow=ControlFlow::Exit;},
+                }
+                seen.push(format!("{} {session}",match kind{"message"=>format!("message {}",value["message"]["id"]),_=>kind.to_owned()}));
+                if session=="page-b"{*flow=ControlFlow::Exit;}
+            },
+            Event::UserEvent(UiEvent::Title(text))=>{failure=Some(text);*flow=ControlFlow::Exit;},
+            _=>{}
+        }});
+        tx.send(HostMessage::Stop).unwrap();actor.join().unwrap();
+        assert_eq!(failure,None);
+        assert_eq!(seen,["configuration page-a","opened page-a","message 0 page-a","message -1 page-a","closed page-a","configuration page-b"]);
+        // The worker is gone once its lane says closed: the supervisor waited for it.
+        let handle=unsafe{OpenProcess(PROCESS_SYNCHRONIZE,0,pid)};
+        if !handle.is_null(){let ended=unsafe{WaitForSingleObject(handle,0)};unsafe{CloseHandle(handle);}assert_eq!(ended,WAIT_OBJECT_0,"worker {pid} still runs");}
+        let _=fs::remove_dir_all(&data);
+    }
 }
