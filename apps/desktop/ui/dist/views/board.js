@@ -9,6 +9,7 @@ import { BoardMetrics, GeomProxy, drop, firstFreeSlot, minBoardWidth, pack, slot
 import { CanvasPointer } from "./pointer.js";
 /** A panel's Edit (`edit-<panel>`): drawn on its Edit page, never a card on the board. */
 export const isEdit = (id) => id.startsWith("edit-");
+const OPERATOR = { placesPanels: false };
 /** A run's point review (`review-<node>`): its image on its own surface, never a board card. */
 export const isReview = (id) => id.startsWith("review-");
 /** An SLM Editor's pictures (`slm-<device>-<plot>`): drawn in its window, never board cards. */
@@ -27,6 +28,7 @@ const mapKey = (mapping, slot) => JSON.stringify([mapping, slot]);
  * as long as the window; the workbench keeps the order (order_panels). */
 export class PanelBoard {
     transport;
+    host;
     /** #panels: the cards, absolutely placed in whole device px a card pad apart (the padding's left
      * and top are BoardMetrics' margins), over the extent that makes the board scroll. */
     root = element("main");
@@ -57,8 +59,11 @@ export class PanelBoard {
     changed = () => { };
     /** Setting's Edit (v2 Panel Edit): the board's host opens the panel's Edit page. */
     onEdit = null;
-    constructor(transport, id = "panels") {
+    /** Setting's Save figure…, for a host without Edit pages: the host shows the panel's Save figure rows (save_figure.ts). */
+    onSave = null;
+    constructor(transport, id = "panels", host = OPERATOR) {
         this.transport = transport;
+        this.host = host;
         this.root.id = id;
         this.root.classList.add("panel-board");
         this.root.setAttribute("aria-label", "Figure panels");
@@ -636,6 +641,7 @@ export class PanelView {
         // Removing a plot panel takes two clicks (the header × and Setting's Remove).
         const close = armable(button("×", () => { }, "destructive glyph square close"), "remove this panel", () => this.board.send({ action: "close_panel", panel: id }, "Closing panel…"));
         close.setAttribute("aria-label", `Close ${id}`);
+        close.hidden = board.host.placesPanels;
         const commands = element("div", "panel-commands");
         this.closeButton = close;
         commands.append(this.settingButton, close);
@@ -707,11 +713,14 @@ export class PanelView {
             this.board.send({ action: "close_panel", panel: this.id }, "Closing panel…");
         });
         this.removeButton = remove;
+        remove.hidden = this.board.host.placesPanels;
         // v2's Setting row: Edit holds the panel still on its current data, in a page of its own
         // (where its Save figure group saves it); a double click returns the view (v2's gestures).
         const edit = button("Edit", () => { this.setSettingsOpen(false); this.board.onEdit?.(this.id); });
         edit.hidden = !this.board.onEdit || isEdit(this.id);
-        actions.append(edit, element("span", "spacer"), remove);
+        const save = button("Save figure…", () => { this.setSettingsOpen(false); this.board.onSave?.(this.id); });
+        save.hidden = !this.board.onSave;
+        actions.append(edit, save, element("span", "spacer"), remove);
         this.form.append(this.held, ...SECTIONS.map(([key]) => this.titles.get(key)), actions);
         body.append(this.settingsStatus, this.form);
         this.settings.append(header, body);
@@ -863,7 +872,8 @@ export class PanelView {
         const signal = saved || (entry ? entry.name : label || source);
         // v2 opens an archive's dataset as a panel titled with its label: "figure-1 Site map".
         const title = entry?.title || (source.startsWith("@figure/") ? label : "");
-        const words = title ? ` ${title}` : signal ? `@${signal}` : "";
+        const placed = this.board.host.placesPanels;
+        const words = placed ? "" : title ? ` ${title}` : signal ? `@${signal}` : "";
         const shownId = panel.caption_id ?? this.id;
         // What the panel has pinned (v2 data_scope): each Scope row's axis and the coordinate it shows.
         const pinned = (panel.controls ?? []).flatMap(control => control.section === "semantic" && control.cycle && control.cycle.index !== null
@@ -892,7 +902,7 @@ export class PanelView {
         }
         const kind = [];
         const domains = ["domain-repeat", "domain-point", "domain-cell"];
-        if (panel.structure) {
+        if (panel.structure && !placed) {
             name.push({ text: " ", elide: null });
             for (const [line, names] of [[name, false], [kind, true]]) {
                 for (let domain = 0; domain < 3; domain++) {
@@ -914,10 +924,12 @@ export class PanelView {
             kind.push({ text: `${axis}=${coordinate}`, className: domains[domain], elide: "middle" });
         }
         // v2 _vacancy_note: why the card holds no picture, as the operator's next step.
-        if (!kind.length)
+        if (!kind.length && !(placed && panel.structure))
             kind.push({ text: `${this.board.plotKinds.find(item => item.id === panel.kind)?.label || panel.kind} · ${source ? "No data yet" : "Choose a signal in Setting"}`, className: "vacancy", elide: "right" });
         setFragments(this.name, name);
         setFragments(this.kind, kind);
+        // A strip with nothing on its second line is its name alone, on the strip's middle.
+        this.kind.hidden = !kind.length;
         const whole = (line) => line.map(fragment => fragment.text).join("");
         this.name.title = `${whole(name)}\n${whole(kind)}\n${panel.kind}${panel.focus == null ? "" : ` · Cell ${panel.focus + 1}`}`;
         this.kind.title = this.name.title;
@@ -993,17 +1005,20 @@ export class PanelView {
         // stands where the plot's own spec declares one (its `bound` display row: a curve, a
         // histogram, a rolling, and a grid of curve or histogram cells), and only there: which
         // kinds have one is the plotting owner's to say, never a list kept here.
-        const window = panel.binding && (panel.controls ?? []).some(control => control.bound)
-            ? { section: "binding", name: "window", label: "Window", kind: "integer", value: panel.binding.window, minimum: 1, required: true } : null;
+        const binding = this.board.host.placesPanels ? undefined : panel.binding;
+        const window = binding && (panel.controls ?? []).some(control => control.bound)
+            ? { section: "binding", name: "window", label: "Window", kind: "integer", value: binding.window, minimum: 1, required: true } : null;
+        // Where the host places the panels, an axis with one value has no row: nothing there to send anywhere.
+        const single = new Set(this.board.host.placesPanels ? (panel.structure ?? []).flat().filter(([, size]) => size === 1).map(([name]) => name) : []);
         const controls = [
-            ...(panel.binding ? [
-                { section: "binding", name: "signal", label: "Signal", kind: "choice", value: panel.binding.signal,
+            ...(binding ? [
+                { section: "binding", name: "signal", label: "Signal", kind: "choice", value: binding.signal,
                     // The live board's picker is v2's tree (its producers' signals); a viewer's lists its data.
                     ...(this.board.boardPanel(this.subject)?.signal_tree ? { tree: this.board.boardPanel(this.subject).signal_tree }
-                        : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || panel.binding.signal)) }) },
+                        : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || binding.signal)) }) },
             ] : []),
             // v2 PanelEditorView's Panel card has no Cell kind (the Setting frame's has).
-            ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind"))).flatMap(control => {
+            ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
                 if (control.bound)
                     return window ? [window] : [];
                 if (control.section !== "semantic" || control.name !== "cell_kind")
