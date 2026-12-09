@@ -14,7 +14,7 @@ use motion_core::larger;
 use motion_core::parts::{self, Part};
 use crate::fold::{frame_wave, generator_waves, point_into, SpectralTables, Atoms, Blocks, FoldPlan, FoldPoint, FoldScratch, Rs, Tweezer};
 use crate::node::flat::{take_node, with_buffers, Making, ModelId, NodeLayout, NodeRef};
-use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit};
+use crate::structure::{factor, layout_of_plan, sup_norms_plan, Account, LayoutSplit, TemperatureScale};
 use crate::node::Class;
 use crate::split::{certify, lay_split, Split};
 use crate::structure::{DropBound, DropCandidate, Retained, Structure};
@@ -284,6 +284,38 @@ fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state
     Ok((split, work))
 }
 
+/// The floor of T's target that needs no reading (`TemperatureScale::floor`): the least zero point ħω̄/2k_B of P's
+/// ground states' trap-light wells, each found by `Scene::trap` as the set-up's prepared wells are (motion-solve
+/// setup.rs). The reported trap's reference state is among them; the other light's smooth shift, which the reported
+/// trap adds, is left out: the floor prices the drop's choice, the ledger books T on the reported trap's own. A ground
+/// state whose well holds no atom gives none; where none holds, the search's reason refuses. Work: the searches'.
+fn zero_point_floor(scene: &Scene, tweezer: &Tweezer, p: &Retained) -> Result<(f64, Work), String> {
+    let depths = tweezer.still();
+    let mut work = Work::default();
+    let mut floor = f64::INFINITY;
+    let mut refusal: Option<String> = None;
+    for &g in p.states.iter().filter(|&&s| s < GROUND) {
+        let well = |r: &Vec3| -> (Quadratic, Work) {
+            let (q, w) = scene.trap_potential(&depths, r);
+            (q[g], w)
+        };
+        match scene.trap(&well) {
+            Ok((trap, w)) => {
+                work += w;
+                floor = floor.min(motion_core::units::zero_point(trap.frequencies));
+            }
+            Err(e) => {
+                refusal.get_or_insert(e);
+            }
+        }
+    }
+    if floor.is_finite() {
+        Ok((floor, work))
+    } else {
+        Err(refusal.unwrap_or_else(|| "P 没有基态：温度目标的下限读不出".to_string()))
+    }
+}
+
 impl Model {
     /// The model of P: structure, fold, reach, drop tier and split (`02_pipeline.md` step 5); no tables yet -- every
     /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
@@ -308,8 +340,12 @@ impl Model {
         let (mut reach, w) = Reach::of(&rs, structure.draft().kappa_escape)?;
         work += w;
         // The drop tier, beats and K's sideband parts alike (spec 12 §3), at the targets (target E_l, model error A_l
-        // none, whether it is the temperature: `DropBound::choose`).
+        // none, whether it is the temperature: `DropBound::choose`); T priced as the ledger books it
+        // (`TemperatureScale`): K_max at the escape momentum, against the floor of T's target.
         let readings = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
+        let (floor, w) = zero_point_floor(&scene, &tweezer, &p)?;
+        work += w;
+        let scale = TemperatureScale { kinetic: 0.5 * scene.hbar_over_mass() * structure.draft().kappa_escape.powi(2), floor };
         {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);
             work += w;
@@ -337,7 +373,7 @@ impl Model {
                 per_prefix.push(current.max(0.0));
             }
             let sups: Vec<f64> = candidates.iter().map(|c| c.1).collect();
-            let bound = DropBound::choose(&sups, &per_prefix, &readings, duration, ORDER, 1.0);
+            let bound = DropBound::choose(&sups, &per_prefix, &readings, duration, ORDER, 1.0, &scale);
             if !bound.prefix.is_empty() {
                 structure = structure.dropping(&candidates, bound);
                 let (r, w) = Rs::of(tweezer.clone(), &structure, &p)?;
@@ -353,6 +389,7 @@ impl Model {
         let account = Account {
             population: readings.iter().filter(|r| !r.2).map(|r| r.1).fold(0.0, larger),
             temperature: readings.iter().filter(|r| r.2).map(|r| r.1).fold(0.0, larger),
+            scale,
         };
         let per_step = if p.states.len() > GROUND { 3.0 } else { 1.0 };
         let (mut path, w) = fold_path(&scene, &atom, &tweezer, &frame, &p, &reach, &account, duration, per_step)?;
@@ -385,7 +422,7 @@ impl Model {
         let point = |r: Vec3, kappa: Vec3| FoldPoint::of(&self.fold, &self.scene, r, kappa, 0.0).0;
         let y = self.structure.dropped_bound.y;
         let factor = |whole: [f64; 2]| {
-            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] + self.split.record.diffusion_share };
+            let account = Account { population: self.account.population + whole[0], temperature: self.account.temperature + whole[1] + self.split.record.diffusion_share, ..self.account };
             crate::structure::factor(&account, y, self.duration, 1.0)
         };
         let side = ModelSide {

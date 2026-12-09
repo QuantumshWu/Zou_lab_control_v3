@@ -47,7 +47,7 @@ impl Scales {
     /// The scales from the mean emitted k² (none without a photon), the reported trap's lab-axis frequencies
     /// (rad/µs) and ħ/m (µm²/µs).
     pub fn of(photon_k2: Option<f64>, frequencies: Vec3, hbar_over_mass: f64) -> Scales {
-        let trap = (frequencies[0] + frequencies[1] + frequencies[2]) / 3.0 / (2.0 * KT_PER_UK);
+        let trap = motion_core::units::zero_point(frequencies);
         let t_sc = match photon_k2 {
             None => trap,
             Some(k2) => (SUB_DOPPLER_RECOILS * hbar_over_mass * k2 / KT_PER_UK).max(trap),

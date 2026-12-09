@@ -93,6 +93,31 @@ pub fn hbar_over_mass(mass_kg: f64) -> f64 {
     HBAR / mass_kg * 1e6
 }
 
+/// A trap's zero point ħω̄/2k_B (µK), ω̄ the mean of its frequencies (rad/µs): the floor of T's target that needs no
+/// reading (`01_principles.md` §2, T_sc ≥ it). Readers: the ledger's scales (motion-solve `Scales::of`) and the drop's
+/// price of T (motion-model `TemperatureScale`), one formula.
+#[inline]
+pub fn zero_point(frequencies: [f64; 3]) -> f64 {
+    (frequencies[0] + frequencies[1] + frequencies[2]) / 3.0 / (2.0 * KT_PER_UK)
+}
+
+/// The share-move bound on T (`15_stats.md` §2.3; its owner motion-stats `Estimate::moved`, whose implementation this
+/// is, here so that the drop's choice in motion-model prices T with it too): a share w of the held atoms moved anywhere
+/// in the bound set moves k_B·T by at most w·(a + max(‖x̄_P‖, min(a, ‖x̄_P‖ + 2aw)))², a = √(2K_max). Inputs: w;
+/// K_max the bound set's largest kinetic energy (rad/µs); ‖x̄_P‖ the held mean's norm in the same units as a
+/// (√(rad/µs)). Returns the bound in µK, one axis's. A share beyond 1 is 1; none at w = 0. Precondition: w ≥ 0.
+/// Work: 12.
+#[inline]
+pub fn share_move(share: f64, kinetic_max: f64, mean_norm: f64) -> f64 {
+    if share == 0.0 {
+        return 0.0;
+    }
+    let w = share.min(1.0);
+    let a = (2.0 * kinetic_max).sqrt();
+    let far = mean_norm.max(a.min(mean_norm + 2.0 * a * w));
+    w * (a + far) * (a + far) / KT_PER_UK
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The floating-point format.
 

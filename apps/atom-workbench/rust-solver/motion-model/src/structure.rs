@@ -33,7 +33,7 @@ mod judge;
 mod layout;
 mod of_plan;
 
-pub use drop::{factor, Account, DropBound, DropCandidate};
+pub use drop::{factor, Account, DropBound, DropCandidate, TemperatureScale};
 pub use drop_plan::sup_norms_plan;
 pub(crate) use drop_plan::{exact, BoxBounds, CellBounds};
 #[allow(unused_imports)]

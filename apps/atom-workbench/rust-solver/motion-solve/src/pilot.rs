@@ -47,7 +47,7 @@ use crate::result::Assembly;
 use crate::observe::{photon_k2, Schedule};
 use crate::runs::{numbers_of_groups, Runner};
 use crate::tally::Tally;
-use crate::scout::{work_per_us, Ladder, Scouted, SCOUT_GROUPS};
+use crate::scout::{scout_groups, work_per_us, Ladder, Scouted};
 use motion_core::units::{CONFIDENCE, MOST_TRAJECTORIES, ORDER, POPULATION_TARGET, STEP_SHARE};
 use motion_core::units::rounding;
 use motion_core::{trace, Work};
@@ -573,7 +573,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads, scout_sized);
     // The levels whose read against their companion was no size (`outside`), by τ.
     let mut unsized_at: Vec<u64> = Vec::new();
-    let mut groups = SCOUT_GROUPS;
+    let mut groups = scout_groups();
     // The level that may stand with the least price (N − n)⁺·w so far, the first of equals: the only one the pilot can
     // still stand on (a price never changes once read). Its tally the level's own in `levels` until that level is run
     // on (`snapshot`), so a level standing where it was read last is never copied.

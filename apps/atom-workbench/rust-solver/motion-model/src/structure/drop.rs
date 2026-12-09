@@ -7,7 +7,8 @@
 //!   ½‖ℓ_l‖‖ℓ_r‖ over the decay products ℓ_l†ℓ_r falling in the cell, each spherical channel component's norm by its
 //!   own element bounds.
 //! - **On the readings**: the shown rows and the loss move by at most D; T: the held atom moves at most the share
-//!   D/(n − D) within the bound set (`15_stats.md` §2.3 `Estimate::moved`).
+//!   D/(n − D) within the bound set, which moves T by at most the share-move bound (`15_stats.md` §2.3
+//!   `Estimate::moved`, µK) -- the ledger's booking, and the choice's price of T (`TemperatureScale`).
 //! - **The choice**: the candidates sorted by Y ascending, a prefix dropped, or none; the one of least
 //!   W = w·max_l (E_l² − A_l²)^{−(1 + 1/2p)}, E the user's target, A the model error given plus this drop's bound
 //!   (added linearly, both biases), w the work per step the beats change. The model's build gives A = 0
@@ -223,11 +224,11 @@ impl DropBound {
     /// (target E_l, the model error A_l without the drop in the target's units -- T's in shares; the model's build
     /// passes 0 --, whether it is the temperature); the run's length T (µs); the order p; `held` the held share n
     /// (the model's build passes 1: the ensemble at t = 0 held whole; it decides the choice alone, the ledger books
-    /// T's bound with the run's own n). The drop's D(T) is added linearly to A_l (both biases), as D/(held − D) to the
-    /// temperature's. Guarantee: Y of the chosen prefix (D by `distance`); none dropped where no prefix has a lower W
-    /// than dropping none, nor where no prefix is feasible (E_l > A_l + its bound for every l). Work: 4 per candidate
-    /// and reading.
-    pub fn choose(sup_norms: &[f64], work: &[f64], readings: &[(f64, f64, bool)], t: f64, order: i32, held: f64) -> DropBound {
+    /// T's bound with the run's own n); `scale` how D moves T. The drop's D(T) is added linearly to A_l (both biases),
+    /// to the temperature's as the ledger books it (`TemperatureScale::share`). Guarantee: Y of the chosen prefix (D
+    /// by `distance`); none dropped where no prefix has a lower W than dropping none, nor where no prefix is feasible
+    /// (E_l > A_l + its bound for every l). Work: 4 per candidate and reading.
+    pub fn choose(sup_norms: &[f64], work: &[f64], readings: &[(f64, f64, bool)], t: f64, order: i32, held: f64, scale: &TemperatureScale) -> DropBound {
         assert_eq!(work.len(), sup_norms.len() + 1, "work per prefix, none dropped first");
         let targets: Vec<f64> = readings.iter().map(|r| r.0).collect();
         let mut y = 0.0;
@@ -239,15 +240,7 @@ impl DropBound {
             let d = distance(y, t);
             let errors: Vec<f64> = readings
                 .iter()
-                .map(|&(_, a, temperature)| {
-                    if !temperature {
-                        a + d
-                    } else if d < held {
-                        a + d / (held - d)
-                    } else {
-                        f64::INFINITY
-                    }
-                })
+                .map(|&(_, a, temperature)| if temperature { a + scale.share(d, held) } else { a + d })
                 .collect();
             let w = least_work_measure(work[k], &targets, &errors, order);
             // Strictly less: a tie keeps the shorter prefix (dropping nothing first).
@@ -263,22 +256,57 @@ impl DropBound {
 }
 
 /// The model-error account the W factor reads (spec 12 §3.1): the populations' and losses' A (absolute) and the
-/// temperature's A_T (a share of T). Both are 0: the model's build gives the drop tier no model error (`Model::build`;
-/// the rows' model error is read after it, motion-solve `model_error.rs`).
+/// temperature's A_T (a share of T), and how the drop's D moves T (`scale`). The A are 0 at the drop: the model's build
+/// gives the drop tier no model error (`Model::build`; the rows' model error is read after it, motion-solve
+/// `model_error.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Account {
     pub population: f64,
     pub temperature: f64,
+    pub scale: TemperatureScale,
+}
+
+/// How the drop's D moves the total T, priced as the ledger books it (motion-solve looks.rs `Strict`, T's "share
+/// move"): the share w = D/(n − D) of the held atoms moved anywhere in the bound set moves T by at most
+/// `motion_core::units::share_move(w, K_max, ‖x̄_P‖)` µK -- here at the held mean at rest, the ensemble at t = 0
+/// held whole, as the build's held share n = 1 -- against the floor of T's target that needs no reading,
+/// ħω̄/2k_B: δT = √((ε_T·T)² + T_sc²) ≥ T_sc ≥ the floor whatever T the run reaches. T's account in shares, A_T, and
+/// the drop's µK then add as A_T/ε_T + moved/floor, each against what the target is at least (ε_T·T and the floor):
+/// within 1, A_T·T + moved is within δT. Before 2026-12-09 the choice priced the share w itself as a share of T, the
+/// ledger the moved µK: one D two ways, 2K_max/T apart (about 3600 on two-level-rest).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct TemperatureScale {
+    /// K_max = ½(ħ/m)κ_esc² (rad/µs): the bound set's largest kinetic energy, the ledger's (motion-solve product.rs).
+    pub kinetic: f64,
+    /// The floor (µK): the least zero point ħω̄/2k_B (`motion_core::units::zero_point`) of P's ground states'
+    /// trap-light wells (`Model::build`).
+    pub floor: f64,
+}
+
+impl TemperatureScale {
+    /// The drop's D at the held share n in T's account's units (a share of T, against ε_T):
+    /// ε_T·share_move(D/(n − D), K_max, 0)/floor. 0 for no D; +∞ where D ≥ n or the floor is not positive. Work: 16.
+    pub fn share(&self, d: f64, held: f64) -> f64 {
+        use motion_core::units::{share_move, TEMPERATURE_TARGET};
+        if d == 0.0 {
+            return 0.0;
+        }
+        if !(d < held && self.floor > 0.0) {
+            return f64::INFINITY;
+        }
+        TEMPERATURE_TARGET * share_move(d / (held - d), self.kinetic, 0.0) / self.floor
+    }
 }
 
 /// The W factor, the one implementation (spec 12 §3.1; read by the drop, the split's second order and the tables'
-/// terms): room_pop = POPULATION_TARGET² − (A_pop + D)², room_T = 1 − ((A_T + D/(held − D))/TEMPERATURE_TARGET)²,
-/// D = ½(e^{2yt} − 1); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is not positive. Work: `ELEMENTARY`·3.
+/// terms): room_pop = POPULATION_TARGET² − (A_pop + D)², room_T = 1 − ((A_T + the drop's share of T)/TEMPERATURE_TARGET)²
+/// (`TemperatureScale::share`), D = ½(e^{2yt} − 1); factor = max_l room_l^{−(1 + 1/2p)}, +∞ where a room is not
+/// positive. Work: `ELEMENTARY`·3.
 pub fn factor(account: &Account, y: f64, t: f64, held: f64) -> f64 {
     use motion_core::units::{ORDER, POPULATION_TARGET, TEMPERATURE_TARGET};
     let d = distance(y, t);
     let room_pop = POPULATION_TARGET * POPULATION_TARGET - (account.population + d).powi(2);
-    let moved = if d < held { d / (held - d) } else { f64::INFINITY };
+    let moved = account.scale.share(d, held);
     let room_t = 1.0 - ((account.temperature + moved) / TEMPERATURE_TARGET).powi(2);
     if !(room_pop > 0.0 && room_t > 0.0) {
         return f64::INFINITY;
