@@ -54,8 +54,14 @@ export class IpcNativeLane {
     };
     if(message.progress!==undefined){
       try{
-        // A checkpoint: a solve's, or one point's of a batch (main.rs `batch`: with its `point`).
-        if(message.progress==='checkpoint'&&job.onProgress&&(!job.payload.points||job.payload.points[message.point]))job.onProgress(job.payload.points?convert(job.payload.points[message.point]):convert(),message.point);
+        // One point's checkpoint of a batch (main.rs `batch`: with its `point`): one that cannot be read is that
+        // checkpoint lost, never the batch -- the other points run on (src/solver-client.ts `batch`).
+        if(message.progress==='checkpoint'&&job.payload.points){
+          const asked=job.payload.points[message.point];
+          if(asked&&job.onProgress)try{job.onProgress(convert(asked),message.point);}catch{/* that checkpoint alone */}
+        }
+        // A solve's checkpoint: read strictly, as its client does (the solve is the one request).
+        else if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
         // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
         else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage,message.point);
         // A batch's point as it ended (main.rs `batch`): its result, read as a solve's, or why it has none.
