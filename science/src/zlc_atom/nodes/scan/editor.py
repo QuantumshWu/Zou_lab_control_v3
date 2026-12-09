@@ -255,7 +255,7 @@ def _api(pulse: Mapping[str, object], rows: Sequence[Mapping], text: object) -> 
             "name": name, "label": labels[name], "kind": "integer" if whole else "number",
             "unit": "" if code else authored[name][1], "units": [] if code else _ladder(authored[name][1]),
             "families": {} if code else _families(symbol for symbol, _decade in _ladder(authored[name][1])),
-            "description": name,
+            "description": labels[name],
             "minimum": number_of(low),
             "maximum": number_of(high),
             "authored": number_of(authored[name][0]),

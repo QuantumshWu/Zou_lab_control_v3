@@ -18,7 +18,7 @@
 // displayed quantity and keeps a number the operator wrote: an axis's values
 // and an API override keep their digits, read in the new unit; an API box
 // still at the pulse's own number is that number re-read in it.
-import { Field, Segmented, SpinBox, TreeCombo, switchButton, setChecked, alignUnitPickers, button, choiceTree, defaultUnit, element, sectionTitle, setText, shifted, token, unitTree } from "../../fluent/index.js";
+import { Field, Segmented, SpinBox, TreeCombo, switchButton, setChecked, alignUnitPickers, button, choiceTree, defaultUnit, element, sectionTitle, setText, shifted, unitTree } from "../../fluent/index.js";
 const copyAxis = (entry) => ({ ...entry, values: [...entry.values], ...(entry.range ? { range: { ...entry.range } } : {}), ...(entry.links ? { links: entry.links.map(link => ({ ...link, values: [...link.values] })) } : {}) });
 /** The word a manual axis carries in the label column: a hand moves it. */
 const BY_HAND = "By hand";
@@ -525,17 +525,12 @@ export class ScanPlanEditor {
     constructor(edit, readOnly = false, manual = true) {
         this.edit = edit;
         this.readOnly = readOnly;
-        // An API value's name stands in the label column in the room the editor
-        // keeps for it (labelFloor), never setting it: the column, and every field
-        // after it, stays put when a pulse that binds some is chosen.
-        this.apiForm.dataset.labelRoom = "";
         this.root.append(sectionTitle("Scan plan", this.add, this.addManual), this.axes, this.unread, this.problem, this.summary, this.apiTitle, this.apiForm, this.parked, this.apiNote);
         if (readOnly)
             for (const node of [this.add, this.addManual, this.apiTitle, this.apiForm, this.parked, this.apiNote])
                 node.hidden = true;
         this.addManual.hidden ||= !manual;
     }
-    labelFloor() { return token("--api-label-room"); }
     /** Editor-local identity, not run identity: a Start or live read changes
      * neither the node's selected pulse nor the devices owning its scan ports. */
     contextKey(row) {

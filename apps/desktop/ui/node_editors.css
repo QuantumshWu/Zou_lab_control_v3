@@ -2,8 +2,6 @@
  * controls on the Edit page's one label column (--label-width, set by
  * shareLabelColumn on the page body).  Every value is a token. */
 :root {
-  /* ScanPlanEditor._API_LABEL_ROOM: the label column an API value's name gets */
-  --api-label-room: calc(max(1px, round(calc(180px * var(--fluent)), 1px)) * var(--qt));
   /* A Range bank's boxes, as wide as the numbers they hold: an end a dozen
    * digits, the count six (FluentSpinBox 1..100000). */
   --range-end-w: calc(12ch + 2 * var(--field-text-inset) + var(--stepper-extent));
@@ -54,10 +52,8 @@
 .axis-notes { grid-column: 2 / -1; display: flex; flex-direction: column; padding-left: var(--field-text-inset); margin-top: calc(-1 * var(--row-gap) / 2); }
 .axis-notes:not(:has(> :not([hidden]))) { display: none; }
 
-/* The API values: a section of its own, its names in the label column's room. */
+/* The API values: a section of its own, its names in the page's one label column. */
 .scan-plan > .section-title:not(:first-child) { margin-top: calc(var(--section-gap) - var(--row-gap)); }
-.api-values { --label-width: inherit; }
-.api-values .field-label { max-width: var(--label-width, var(--api-label-room)); }
 .parked-line { display: flex; align-items: flex-start; gap: var(--row-gap); }
 .parked-line > p { flex: 1; min-width: 0; padding-top: calc((var(--control) - var(--font-line)) / 2); }
 

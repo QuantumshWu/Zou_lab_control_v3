@@ -81,10 +81,6 @@ try {
    const port=producer.querySelector('.scan-axes > .axis-port').getBoundingClientRect().left;
    const control=save.querySelector('.field-control').getBoundingClientRect().left;
    assert(Math.abs(port-control)<0.5,`the axis starts at ${port}, the Save figure controls at ${control}`);
-   const probe=document.createElement('div');probe.style.width='var(--api-label-room)';document.body.append(probe);
-   const floor=probe.getBoundingClientRect().width;probe.remove();
-   const room=parseFloat(getComputedStyle(producer).getPropertyValue('--label-width'));
-   assert(floor>0&&room>=floor-0.5,`the column (${room}px) keeps the scan editor's API label room (${floor}px)`);
  });
  await check('a new plan re-points the same rows; a manual axis\'s "By hand" stands in the column',async()=>{
    const before=card().querySelector('.scan-axes > .axis-port');

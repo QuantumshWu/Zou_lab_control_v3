@@ -6,6 +6,7 @@
 // Run with tools/test_ui.ps1. No model runs: the editor's facts are written here and every draft edit is recorded.
 import {ScanPlanEditor} from '../dist/views/node_editors/scan_plan.js';
 import {scanFacts,range as rangeOf} from './scan_facts.js';
+import {shareLabelColumn} from '../dist/fluent/form.js';
 const wait = (ms=100) => new Promise(resolve=>setTimeout(resolve,ms));
 const assert = (condition, message) => { if (!condition) throw Error(message); };
 const equal = (actual,expected,message) => assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
@@ -204,6 +205,24 @@ try {
    moved.again([ports.repeats,ports.hold]);
    equal(shown(moved),["Plays 1 … 10 count (5 points): 3 moved onto the knob's grid","Plays 0.04 … 0.3 µs (5 points): 2 moved onto the knob's grid"],
      'said again once the preview of the plan as written is in');
+ });
+ await check("an API value's name sets the page's one label column, whole while it takes no more than half the page",async()=>{
+   const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='../style.css';
+   await new Promise(resolve=>{sheet.onload=resolve;document.head.append(sheet)});
+   const name='MOT coil ramp to molasses end.delay';
+   const api=delay(0.001);api.fields.push({...api.fields[0],name:'delay:31',label:name,description:name});
+   const host=document.createElement('div');document.body.append(host);host.style.width='900px';
+   const editors=document.body.querySelectorAll('.scan-plan');editors.forEach(node=>node.remove());
+   const t=setup([],api);host.append(t.editor.root);
+   const label=()=>[...host.querySelectorAll('.api-values .field-label')].find(node=>node.title===name);
+   shareLabelColumn(host);await wait();
+   equal(label().textContent,name,'the whole name, the page wide enough');
+   host.style.width='300px';shareLabelColumn(host);await wait();
+   // The column stops at half the page; the name is cut to it in its next frame (elide.ts), which a headless page may never draw.
+   const column=parseFloat(host.style.getPropertyValue('--label-width'));
+   assert(column<=150.5&&label().getBoundingClientRect().width<=column+0.5,`past half the page the column stops there: ${column}px`);
+   equal(label().title,name,'its tooltip the whole name');
+   sheet.remove();host.remove();
  });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
 } catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}

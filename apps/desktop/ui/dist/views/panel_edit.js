@@ -252,7 +252,7 @@ export class PanelEditView {
         assign(this.producerError, "hidden", !problem);
         this.producerDrawn.hidden = editors.length === 0;
         // One label column down the page (v2 _share_label_column), measured when its words change: the forms'
-        // labels, and the room the producer's editors keep in it (a scan's "By hand", its API values' room).
+        // labels, and the room the producer's editors keep in it.
         const floor = this.producerEditors.labelFloor();
         const labels = [floor, ...[...this.body.querySelectorAll(".form .field-label, .label-column")].map(wholeText)].join("|");
         if (labels !== this.labels) {

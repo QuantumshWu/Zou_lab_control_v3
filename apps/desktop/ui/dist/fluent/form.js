@@ -660,15 +660,16 @@ export function alignUnitPickers(host) {
         picker.style.minWidth = width;
 }
 /** One label column for several forms (share_label_column): as wide as the
- * widest label any of them has, never below the setting label minimum. */
+ * widest label any of them has, never below the setting label minimum (or the
+ * room an editor keeps, `floor`), never past half the page: the controls keep
+ * the other half, and only a label longer than that keeps its start and its end. */
 export function shareLabelColumn(host, floor = 0) {
-    // A `.label-column` word stands in the column outside a form ("By hand");
-    // words that come and go (a pulse's API values, `[data-label-room]`) get
-    // the room their owner keeps for them (`floor`) and never set it.
+    // A `.label-column` word stands in the column outside a form ("By hand").
     const advances = [...host.querySelectorAll(".form .field-label, .label-column")]
-        .filter(label => wholeText(label) && label.offsetParent && !label.closest("[data-label-room]"))
+        .filter(label => wholeText(label) && label.offsetParent)
         .map(label => measurer(fontOf(getComputedStyle(label)))(wholeText(label)));
-    const width = advances.length ? `${labelColumnWidth(advances, Math.max(floor, token("--label-min")))}px` : "";
+    const least = Math.max(floor, token("--label-min")), half = host.clientWidth / 2;
+    const width = advances.length ? `${Math.min(labelColumnWidth(advances, least), Math.max(least, half || Infinity))}px` : "";
     if (host.style.getPropertyValue("--label-width") !== width) {
         if (width)
             host.style.setProperty("--label-width", width);

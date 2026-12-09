@@ -161,6 +161,8 @@ class ScanEditorFacts(unittest.TestCase):
         self.assertEqual({key: field[key] for key in ('kind', 'minimum', 'maximum', 'authored', 'value', 'unit')},
                          {'kind': 'integer', 'minimum': 1, 'maximum': 4294967295, 'authored': 2, 'value': 2, 'unit': 'count'})
         self.assertIsInstance(field['value'], int)
+        # Its tooltip says the name a person reads, never the field's internal id.
+        self.assertEqual(field['description'], 'Loop.repeats')
         draft = {'plan': json.dumps({'axes': [{'port': 'manual:power', 'values': [1.0]}]}), 'repeats': 1, 'shots_per_point': 1}
         for written, issue in (('bracket_count:loop = 2.5', "API value 'bracket_count:loop' is 2.5: bracket_count:loop takes whole numbers"),
                                ('Loop.repeats = 2.5', "API value 'Loop.repeats' is 2.5: bracket_count:loop takes whole numbers"),
