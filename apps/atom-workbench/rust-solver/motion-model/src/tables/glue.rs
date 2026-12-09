@@ -99,7 +99,7 @@ pub(crate) fn table_node(model: &Arc<ModelId>, side: &ModelSide, tables: &Tables
     let (truncation, member_spread) = inputs_at(side, point);
     let inputs = NodeInputs { truncation, member_spread };
     let rule = TermsRule::Share(tables.share);
-    let made = with_buffers(model.id, |b| {
+    let made = with_buffers(model, |b| {
         let sc = table_scratch(b, place);
         node_into(side.fold, tables, point, making, rule, &inputs, side.split, sc, &mut node)
     });
