@@ -78,7 +78,7 @@ test('the scene file keeps the tweezer and the motion, no device; a file from be
     ['no motion',f=>{delete f.dynamics.motion;},/dynamics 缺少 motion/],['a motion axis',f=>{f.dynamics.motion.axis='x';},/dynamics\.motion 含有未知字段 axis/],
     ['another device',f=>{f.dynamics.motion.device='tpu';},/dynamics\.motion\.device/],
     ['no temperature',f=>{f.dynamics.motion.temperatureUK=0;},/dynamics\.motion\.temperatureUK/],['a temperature unit',f=>{f.dynamics.motion.temperatureUnit='nK';},/dynamics\.motion\.temperatureUnit/],
-    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 5）：version 为 2，应为 5$/],
+    ['a version-2 file',f=>{f.version=2;},/^Error: 场景文件不符合当前格式（version 6）：version 为 2，应为 6$/],
   ]){const f=file();change(f);assert.throws(()=>validateScene(f),reason,label);}
   // 丢失 is a curve a scene may show.
   const curves=defaultScene();curves.dynamics.monitoredGroupIds=[LOSS_CURVE.id,'F:ground:1'];
@@ -192,6 +192,9 @@ test('the native payload carries the motion block with its trap beam, no device;
   const {payload}=prepareNativeSolve({scene,options});
   assert.deepEqual(Object.keys(payload.model.motion).sort(),['axis','beams','emission','fieldVectorG','frameFrequenciesMHz','hamiltonian','massKg','outsideForms','temperatureUK','trapBeamId']);
   assert.deepEqual([payload.model.motion.axis,payload.model.motion.trapBeamId,Object.hasOwn(payload.options,'device')],['3d','tweezer',false]);
+  // The quantities the solver controls go as they are named; none named, none sent (every one is controlled).
+  assert.equal(Object.hasOwn(payload.options,'control'),false);
+  assert.deepEqual(prepareNativeSolve({scene,options:{...options,control:['temperature']}}).payload.options.control,['temperature']);
   assert.deepEqual(Object.keys(payload.model.motion.beams.find(b=>b.id==='tweezer')).sort(),
     ['counterCoupling','coupling','direction','electricField','frequencyIndex','id','intensityMWcm2','name','outsideShift','waistUm','waveNumberPerUm']);
   // Each beam's static shift through the states outside the model: Hermitian; the tweezer's on |2,+2⟩ about −0.11 MHz at its focus.

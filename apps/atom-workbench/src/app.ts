@@ -34,7 +34,7 @@ import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectr
 import type {ScopeNote} from './spectroscopy.js';
 import {lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
-import type {Analysis,AxisName,Direction,DynamicsSettings,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
+import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
 import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {solveRefusal} from './tweezer.js';
@@ -1367,9 +1367,10 @@ function renderScan():void{
   const d=dynamics(),time=durationReading(d),scan=scanSection.state,host=$('scan-chart');
   setText('scan-run',`${time.value} ${time.unit} · 运动 ${motionOn()?'开':'关'}`);$('scan-run').title='扫描每个点的演化；在「布居演化」页设定';
   scanSection.refresh();
-  $('scan-toolbar').hidden=!scan?.motion;
+  // What is shown is chosen before a scan too: its points control it.
+  $('scan-toolbar').hidden=!(scan?scan.motion:motionOn());
+  const scanData=scene.display?.scan??'temperature';scanDataControl.setCurrent(scanData);
   if(!scan){plotPlace('',host);return;}
-  scanDataControl.setCurrent(scanData);
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
   plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);
@@ -1387,12 +1388,16 @@ const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLa
 $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
-type ScanData=keyof typeof SCAN_SIGNALS;
 const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
-let scanData:ScanData='temperature';
-const scanDataControl=new Segmented(value=>{scanData=value as ScanData;renderScan();});
+/** The choice is the scene's (`display.scan`, written only when it is not the total temperature): a scan started
+ * has the solver control what is shown then (scan.ts scanControl). */
+const scanDataControl=new Segmented(value=>{
+  const display=scene.display??={};if(value==='temperature')delete display.scan;else display.scan=value as Exclude<ScanData,'temperature'>;
+  renderScan();
+});
 scanDataControl.setChoices([['temperature','总温度'],['axes','各轴温度'],['occupation','n̄'],['photons','光子数'],['populations','布居']]);
 scanDataControl.root.id='scan-data';scanDataControl.root.setAttribute('aria-label','扫描结果');
+scanDataControl.root.title='开始扫描时显示的量按目标控制误差；其余的量误差较大';
 $('scan-toolbar').append(scanDataControl.root);
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */

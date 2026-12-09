@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
-import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
+import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanControl,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 
@@ -50,8 +50,24 @@ test('the plan is saved in the scene file, strictly; it is no input of the scene
  assert.throws(()=>validateScene(bad(s=>{s.axes=[];})),/scan\.axes/);
  assert.throws(()=>validateScene(bad(s=>{s.axes[0].extra=1;})),/未知字段 extra/);
  // A version 4 file is the same scene without a plan; it never had one.
- const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,5);assert.equal(validateScene(old).scan,undefined);
+ const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,6);assert.equal(validateScene(old).scan,undefined);
  assert.throws(()=>validateScene({...file,version:4}),/version 4 的文件没有扫描计划/);
+});
+
+test('a scan controls what the page shows when it starts; the choice is kept in the scene file, the total temperature never written',()=>{
+ assert.deepEqual(scanControl('temperature'),['temperature']);
+ for(const shown of ['axes','occupation','photons'])assert.deepEqual(scanControl(shown),['temperature']);
+ assert.deepEqual(scanControl('populations'),['temperature','loss','populations']);
+ const scene=exampleScene('pgc1d'),key=trajectoryInputsKey(scene,scene.dynamics);scene.scan=toggledPlan(undefined,DETUNING,sweep);
+ scene.display={readouts:{},scan:'populations'};
+ assert.equal(trajectoryInputsKey(scene,scene.dynamics),key);
+ const file=JSON.parse(JSON.stringify(scene));assert.equal(validateScene(file).display.scan,'populations');
+ assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'temperature'}}),/display.scan/);
+ assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'loss'}}),/display.scan/);
+ // A version 5 file is the same scene, its plan with it; it never said what the page shows.
+ const five={...file,version:5,display:{readouts:{}}},read=validateScene(five);
+ assert.equal(read.version,6);assert.deepEqual(read.scan,scene.scan);assert.equal(read.display.scan,undefined);
+ assert.throws(()=>validateScene({...file,version:5}),/version 5 的文件没有扫描页显示的量/);
 });
 
 test('a point is the scene with the plan\'s values written, solved for its end alone',()=>{

@@ -11,7 +11,7 @@ import type {ScanPlotAxis} from './plot-data.js';
 import type {Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
-import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
+import {offeredPlan,runScan,scanControl,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
  * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
@@ -92,17 +92,19 @@ export class ScanSection {
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
   }
 
-  /** Start: the scene and the plan as they are now, every point in the plan's order. */
+  /** Start: the scene and the plan as they are now, every point in the plan's order; the solver controls what the
+   * page shows now (scan.ts scanControl). */
   private run():void{
     const text=this.text(),preview=this.read.preview;
     if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
     const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
+    const controlled=scanControl(scene.display?.scan??'temperature');
     const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
     let stopped=false;
     this.state=state;this.stopped=()=>{stopped=true;};
     plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
     const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
-    void runScan(scene,preview,(at,settings)=>this.solver.solve(at,settings,{includeMean:false}),point=>{
+    void runScan(scene,preview,(at,settings)=>this.solver.solve(at,settings,{includeMean:false,controlled}),point=>{
       plots.scan({commit:scanEvents(point.row,motion,curves,point.result)});
       state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
       this.refresh();this.host.scanChanged();

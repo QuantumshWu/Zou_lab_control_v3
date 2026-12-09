@@ -262,6 +262,18 @@ test('a trajectory alone: includeMean false is sent, and its answer carries no m
  await assert.rejects(client.solve(scene,scene.dynamics,{meanOnly:true,includeMean:false}),/mean-only solve asks for its mean/);assert.equal(mock.calls.length,3);
 });
 
+test('a motion solve names the quantities the solver controls only when its caller does',async t=>{
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'controlled'});t.after(()=>client.dispose());
+ const scene=exampleScene('pgc3d');Object.assign(scene.dynamics,{samples:2,durationUs:1000});
+ const named=client.solve(scene,scene.dynamics,{includeMean:false,controlled:['temperature']});await waitCalls(mock,1);
+ assert.deepEqual(mock.calls[0].body.options.control,['temperature']);assert.ok(mock.calls[0].body.options.motion);
+ const all=client.solve(scene,scene.dynamics,{includeMean:false});await assert.rejects(named,{name:'AbortError'});await waitCalls(mock,2);
+ assert.equal(Object.hasOwn(mock.calls[1].body.options,'control'),false);
+ // An atom held at the focus has the populations alone: nothing to name.
+ const held=scenario(),still=client.solve(held,held.dynamics,{includeMean:false,controlled:['temperature']});await assert.rejects(all,{name:'AbortError'});await waitCalls(mock,3);
+ assert.equal(Object.hasOwn(mock.calls[2].body.options,'control'),false);client.cancel();await assert.rejects(still,{name:'AbortError'});
+});
+
 test('rapid edits debounce to only the last immutable scene snapshot',async t=>{
   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:20,clientId:'debounce'});t.after(()=>client.dispose());
   const scene=scenario();scene.dynamics.quality='verified';const first=client.solve(scene,scene.dynamics).catch(error=>error);
