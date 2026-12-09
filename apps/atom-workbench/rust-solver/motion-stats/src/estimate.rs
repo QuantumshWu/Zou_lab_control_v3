@@ -201,13 +201,14 @@ fn legendre(w: &AxisWindow) -> (Vec<f64>, f64) {
     let mut work = 2.0 * DIVISION + 3.0;
     for l in 0..=p {
         c.push((0..=l).map(|j| now[j] * w.moments[j]).sum::<f64>() / w.one);
-        let mut next = vec![0.0; p + 2];
+        // P_{ℓ+1} is written over P_{ℓ−1}, no new list a degree: each entry j is read before it is written, and the
+        // entries past ℓ + 1 are still zero (P_{ℓ−1} reaches ℓ − 1). The same operations as a fresh list's.
         for j in 0..=(l + 1).min(p + 1) {
             let times = beta * now[j] + if j > 0 { alpha * now[j - 1] } else { 0.0 };
-            next[j] = ((2 * l + 1) as f64 * times - l as f64 * before[j]) / (l + 1) as f64;
+            before[j] = ((2 * l + 1) as f64 * times - l as f64 * before[j]) / (l + 1) as f64;
         }
         work += (l + 1) as f64 + DIVISION + 5.0 * (l + 2) as f64;
-        before = std::mem::replace(&mut now, next);
+        std::mem::swap(&mut before, &mut now);
     }
     (c, work)
 }
