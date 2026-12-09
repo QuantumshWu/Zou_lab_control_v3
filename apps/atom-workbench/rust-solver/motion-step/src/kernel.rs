@@ -414,6 +414,8 @@ pub(crate) struct Lay {
     pub lpos: Vec<usize>,
     /// Each pair of `Kernel::pairs`, in its order, at its place.
     pub pidx: Vec<usize>,
+    /// ‖v_p‖ of the state at each place (column p of V in its block, `Kernel::layout`): the rests' bound (`node_rest`).
+    pub cn: Vec<f64>,
 }
 
 impl Lay {
@@ -766,22 +768,22 @@ fn second_term(l: &Lay, a: (&[f64], &[f64]), b: (&[f64], &[f64]), f: f64, yr: &[
     }
 }
 
-/// The walk's rest at a node, in the state's own norm: 2‖V(E∘acc)‖/‖x‖ (E the node's phases in `wk`, acc the rests
-/// summed from the walk's start, ‖x‖² = `nrm`); twice the relative state error bounds the error of ρ̂ = x x†/‖x‖²,
-/// the kick's and the law's form. The rests move from their gap to the node with the walk, which in y is the identity
-/// to the walk's own first order (the interaction picture's slow part). With `gap` the same norm of the latest gap's
-/// second Magnus term w2 instead (the partial gaps, `TAYLOR`).
-fn node_rest(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch, gap: bool) -> f64 {
-    let ns = l.ns;
-    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, w2r, w2i, .. } = sc;
-    let (acc_r, acc_i) = if gap { (&*w2r, &*w2i) } else { (&*acc_r, &*acc_i) };
-    for j in 0..ns {
-        ur[j] = wk.er[j] * acc_r[j] - wk.ei[j] * acc_i[j];
-        ui[j] = wk.er[j] * acc_i[j] + wk.ei[j] * acc_r[j];
-    }
-    bmv(l, v_r, v_i, ur, ui, v1r, v1i);
-    let d: f64 = v1r[..ns].iter().zip(&v1i[..ns]).map(|(a, b)| a * a + b * b).sum();
-    2.0 * (d / nrm.max(f64::MIN_POSITIVE)).sqrt()
+/// The walk's rest at a node, in the state's own norm: a bound of 2‖V(E∘acc)‖/‖x‖ (E the node's phases in `wk`, acc
+/// the rests summed from the walk's start, ‖x‖² = `nrm`) by the columns of V, ‖V u‖ ≤ Σ_j ‖v_j‖·|u_j| (`Lay::cn`:
+/// one pass over the states, no product by V; at most √m_b of the norm itself in a block of m_b states); twice the
+/// relative state error bounds the error of ρ̂ = x x†/‖x‖², the kick's and the law's form. The rests move from their
+/// gap to the node with the walk, which in y is the identity to the walk's own first order (the interaction
+/// picture's slow part). With `gap` the same bound of the latest gap's second Magnus term w2 instead (the partial
+/// gaps, `TAYLOR`).
+fn node_rest(l: &Lay, wk: &Work, nrm: f64, sc: &AdvScratch, gap: bool) -> f64 {
+    let (acc_r, acc_i) = if gap { (&sc.w2r, &sc.w2i) } else { (&sc.acc_r, &sc.acc_i) };
+    rest_bound(l, wk, acc_r, acc_i, nrm)
+}
+
+/// 2·Σ_j ‖v_j‖·|E_j|·|u_j| over ‖x‖ (`node_rest`).
+fn rest_bound(l: &Lay, wk: &Work, ur: &[f64], ui: &[f64], nrm: f64) -> f64 {
+    let d: f64 = (0..l.ns).map(|j| l.cn[j] * ((wk.er[j] * wk.er[j] + wk.ei[j] * wk.ei[j]) * (ur[j] * ur[j] + ui[j] * ui[j])).sqrt()).sum();
+    2.0 * d / nrm.max(f64::MIN_POSITIVE).sqrt()
 }
 
 /// out = a − b over the pair arrays.
@@ -792,22 +794,9 @@ fn difference(a: &[f64], b: &[f64], out: &mut [f64]) {
     }
 }
 
-/// `node_rest` without and with `gap` at once (the two products by V side by side, `bmv2`): the same two numbers.
-fn node_rests(l: &Lay, v_r: &[f64], v_i: &[f64], wk: &Work, nrm: f64, sc: &mut AdvScratch) -> (f64, f64) {
-    let ns = l.ns;
-    let AdvScratch { ur, ui, v1r, v1i, acc_r, acc_i, w2r, w2i, tr, ti, v2r, v2i } = sc;
-    for j in 0..ns {
-        ur[j] = wk.er[j] * acc_r[j] - wk.ei[j] * acc_i[j];
-        ui[j] = wk.er[j] * acc_i[j] + wk.ei[j] * acc_r[j];
-        tr[j] = wk.er[j] * w2r[j] - wk.ei[j] * w2i[j];
-        ti[j] = wk.er[j] * w2i[j] + wk.ei[j] * w2r[j];
-    }
-    bmv2(l, (v_r, v_i), (ur, ui), (v1r, v1i), (v_r, v_i), (tr, ti), (v2r, v2i));
-    let rest = |a: &[f64], b: &[f64]| {
-        let d: f64 = a[..ns].iter().zip(&b[..ns]).map(|(a, b)| a * a + b * b).sum();
-        2.0 * (d / nrm.max(f64::MIN_POSITIVE)).sqrt()
-    };
-    (rest(v1r, v1i), rest(v2r, v2i))
+/// `node_rest` without and with `gap`.
+fn node_rests(l: &Lay, wk: &Work, nrm: f64, sc: &AdvScratch) -> (f64, f64) {
+    (rest_bound(l, wk, &sc.acc_r, &sc.acc_i, nrm), rest_bound(l, wk, &sc.w2r, &sc.w2i, nrm))
 }
 
 /// Node i's pair arrays in a pair store (2·npp a node, `LANES` places after the last): its real and imaginary parts,
@@ -1530,7 +1519,7 @@ pub(crate) struct Kernel {
     /// each part where it is done, on the sizes it is done on: the decomposition and the term table's products on the
     /// blocks given (8 + 2 per slot + 9 per gradient slot, times Σ m_b³); the table's lists and their sorts (`terms`);
     /// the allocation's bounds, its ranking and its caps (`allocate`), every time it is made; the walk's nodes, each
-    /// the slots on the walk + 4 passes over the blocks' pairs (`walk_nodes`), every time it is laid; a carry's 9
+    /// the slots on the walk + 2 passes over the blocks' pairs and one over the states (`walk_nodes`), every time it is laid; a carry's 9
     /// passes per stored node. Reader: `step.rs`, into the step's work.
     spent: f64,
     /// The rule's own bound at the points it took (`rule_bound`): the largest Legendre tail of the turns the points
@@ -1755,6 +1744,8 @@ impl Kernel {
     fn layout(&mut self, inp: &StepIn) {
         let n = inp.n;
         self.lay.set(inp.blocks, n);
+        self.lay.cn.clear();
+        self.lay.cn.extend(self.lay.perm.iter().map(|&p| self.colnorm[p]));
         for &(a, b) in &self.pairs {
             let p = self.lay.pair(self.block_of[a], a, b);
             self.lay.pidx.push(p);
@@ -2418,8 +2409,8 @@ impl Kernel {
         let slots = inp.grads.len();
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         let m = self.points;
-        // every node laid: the rule's points, the middle and the end
-        self.spent += COMPLEX * ((m + 2) * (self.walked.len() + 4) * npp) as f64;
+        // every node laid: the rule's points, the middle and the end; a node's rests one pass over the states
+        self.spent += COMPLEX * ((m + 2) * ((self.walked.len() + 2) * npp + ns)) as f64;
         {
             let rule = crate::quadrature::rule(m);
             self.g_t.clear();
@@ -2593,7 +2584,7 @@ impl Kernel {
             if self.has_coupling {
                 // the node's rest, and that of a dense reading inside the gap before it: the gap's start node's rest
                 // and the gap's second Magnus term, which a partial gap leaves out (`TAYLOR`)
-                let (r, o2) = node_rests(l, &self.v_r, &self.v_i, wk, nrm, ad);
+                let (r, o2) = node_rests(l, wk, nrm, ad);
                 self.walk_err = self.walk_err.max(r).max(prev_rest + o2);
                 prev_rest = r;
             }
@@ -2931,7 +2922,7 @@ impl Kernel {
             }
             let nrm = store.at(k + 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
-                prev = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+                prev = node_rest(l, wk, nrm, ad, false);
                 rest = rest.max(prev);
             }
             seen_node(&mut self.seen, &mut self.prev, l, (&wk.yr, &wk.yi), (&wk.er, &wk.ei), nrm, inv0, &self.colsum, false);
@@ -2943,7 +2934,7 @@ impl Kernel {
                 let nrm = store.at(i, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
                 if self.has_coupling {
                     // the node's rest, and a dense reading's inside the gap before it (`TAYLOR`)
-                    let (r, o2) = node_rests(l, &self.v_r, &self.v_i, wk, nrm, ad);
+                    let (r, o2) = node_rests(l, wk, nrm, ad);
                     rest = rest.max(r).max(prev + o2);
                     prev = r;
                 }
@@ -2961,14 +2952,14 @@ impl Kernel {
         }
         let nrm = store.at(k, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
         if self.has_coupling {
-            let r = node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false);
+            let r = node_rest(l, wk, nrm, ad, false);
             rest = rest.max(r);
             // a dense reading after s_a starts at node k: its rest and the whole gap's second Magnus term on the new
             // state there (`TAYLOR`)
             if k + 1 < nodes {
                 let h = self.node_s[k + 1] - self.node_s[k];
                 second_term(l, gaa(k), gaa(k + 1), h * h / 12.0, &wk.yr, &wk.yi, ad);
-                rest = rest.max(r + node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, true));
+                rest = rest.max(r + node_rest(l, wk, nrm, ad, true));
             }
         }
         for i in (1..=k).rev() {
@@ -2978,7 +2969,7 @@ impl Kernel {
             }
             let nrm = store.at(i - 1, wk, &mut self.node_y, &mut self.node_ln, &mut self.g_rho, &mut self.g_nrm);
             if self.has_coupling {
-                rest = rest.max(node_rest(l, &self.v_r, &self.v_i, wk, nrm, ad, false));
+                rest = rest.max(node_rest(l, wk, nrm, ad, false));
             }
         }
         self.rem_err = rest;
