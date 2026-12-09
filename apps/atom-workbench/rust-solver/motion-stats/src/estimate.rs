@@ -634,15 +634,10 @@ impl Estimate {
     /// a = √(2K_max). Inputs: w; K_max the bound set's largest kinetic energy (rad/µs) per axis; ‖x̄_P‖ the held mean's
     /// norm in the same units as a (√(rad/µs): x = √(ħ/m)·κ, so x² = (ħ/m)κ² is in k_BT/ħ's unit; `Outputs::path`).
     /// Returns the bound in µK (k_BT/ħ over `KT_PER_UK`), one axis's; the total T's is the axes' mean. A share beyond
-    /// 1 is 1; none at w = 0. Precondition: w ≥ 0. Work: 12.
+    /// 1 is 1; none at w = 0. Precondition: w ≥ 0. Work: 12. Its one implementation is
+    /// `motion_core::units::share_move`, where the drop's choice (motion-model) prices T with it too.
     pub fn moved(share: f64, kinetic_max: f64, mean_norm: f64) -> f64 {
-        if share == 0.0 {
-            return 0.0;
-        }
-        let w = share.min(1.0);
-        let a = (2.0 * kinetic_max).sqrt();
-        let far = mean_norm.max(a.min(mean_norm + 2.0 * a * w));
-        w * (a + far) * (a + far) / KT_PER_UK
+        motion_core::units::share_move(share, kinetic_max, mean_norm)
     }
 }
 
