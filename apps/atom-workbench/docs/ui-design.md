@@ -402,7 +402,7 @@ interface ReferenceLevel { id; name; anchorId:string; anchorMode:'follow'|'zero-
 - **单位用数据核认识的写法**：速度 `m/s`，位置 `um`，密度是轴单位的倒数（`m/s^-1`、`um^-1`，数据核的倒数写法）。
 - **大小**：每张图都用引擎的 2x4 预设（两行高、四列宽，826×357；2026-12-09，用户：高度 2）。预设名是“行数 x 列数”（`layout.rs` 的 `PANEL_PRESETS`）。引擎的下一档宽度是 8 列（1498 像素），1920 宽的窗口里结果区约 1294 像素，放不下，所以宽度是 4 列；要别的大小在面板 Setting 的 Panel size 里选。
 - **保存图**（2026-12-09）：面板 Setting 里的 Save figure… 打开实验台面板编辑页的那组保存行（`apps/desktop/ui/src/views/save_figure.ts`，两处同一份）：目录（起始为“文档\Atom Workbench”，可改写；这里没有文件夹对话框，没有 Browse…）、自动或手写的文件名、PNG / PDF / SVG。写出的是面板当前的图和同名的 `.npz` 图档（数据、画法、来源），由实验台的 Figure Viewer 打开（`zlc_plot::figure::read_document`）；已有同名文件先问。
-- **面板是页面放的**（2026-12-09，用户：面板不应能删掉，实验台实时数据才用的设置不要出现）：放哪些面板、各画哪个数据集由页面的视图决定，所以这里的面板卡片没有 ×，Setting 里没有 Remove、Signal（画哪个信号）和 Window（实时数据保留多少发）。这是同一块绘图板的一个开关（`board.ts` 的 `BoardHost.placesPanels`，页面建板时给出），不是另一份代码；实验台的板不变。Setting 里留下的：Panel size、各轴的去向（Semantic）、Display 的全部、Fit。
+- **面板是页面放的**（2026-12-09，用户：面板不应能删掉，实验台实时数据才用的设置不要出现）：放哪些面板、各画哪个数据集由页面的视图决定，所以这里的面板卡片没有 ×，Setting 里没有 Remove、Signal（画哪个信号）和 Window（实时数据保留多少发）。这是同一块绘图板的一个开关（`board.ts` 的 `BoardHost.placesPanels`，页面建板时给出），不是另一份代码；实验台的板不变。Setting 里留下的：Panel size、各轴的去向（Semantic）、Display 的全部、Fit。同一个开关下，卡片标题条只写面板的名字（“Scan: T”“Populations”），不写信号名和数据集的形状行（“@scan/temperature (1 × 1) × (5) × (1) …”是实验台看数据集用的）；只有一个值的轴（扫描里的 repeat、shots per point）在 Semantic 里没有“去向”一行——没有东西可分配。数据集的规则和实验台显示的都不变。
 - **每张图的坐标轴是指定的**：数据的点轴是 x，曲线是分组，不由引擎猜。
 - **不再画在图上的**：估计误差超过目标的浅橙色背景与虚线、验证范围之外的浅灰背景。它们的文字仍在图下的说明行、状态栏和详情里；说明行里的精度标记（`#plot-accuracy`）写“验证范围外”和“误差 > 目标”，与 §7 的写法一致；每张图的量是什么写在说明行里它名字的悬停提示里。
 - **p̄(T)**：不再是图右侧的一列，而是图下的一行读数（`#population-mean`）。

@@ -22,7 +22,9 @@ export const isEdit = (id: string): boolean => id.startsWith("edit-");
 
 /** Whose the board's panels are. The Task Console's are the operator's: added, bound to a Signal and its
  * Window of live shots, removed. A host that places each panel itself and gives it one result's data (the Atom
- * Workbench) keeps all of that: its cards have no × and no Remove, and their Setting no Signal and no Window. */
+ * Workbench) keeps all of that: its cards have no × and no Remove, and their Setting no Signal and no Window. What
+ * a card then says of its data is the host's too: its strip reads the panel's name alone, without the signal and
+ * the dataset's shape, and an axis with one value (a scan's repeat and shots there) has no row of where it goes. */
 export interface BoardHost { readonly placesPanels: boolean }
 const OPERATOR: BoardHost = { placesPanels: false };
 /** A run's point review (`review-<node>`): its image on its own surface, never a board card. */
@@ -796,7 +798,8 @@ export class PanelView {
     const signal = saved || (entry ? entry.name : label || source);
     // v2 opens an archive's dataset as a panel titled with its label: "figure-1 Site map".
     const title = entry?.title || (source.startsWith("@figure/") ? label : "");
-    const words = title ? ` ${title}` : signal ? `@${signal}` : "";
+    const placed = this.board.host.placesPanels;
+    const words = placed ? "" : title ? ` ${title}` : signal ? `@${signal}` : "";
     const shownId = panel.caption_id ?? this.id;
     // What the panel has pinned (v2 data_scope): each Scope row's axis and the coordinate it shows.
     const pinned = (panel.controls ?? []).flatMap(control => control.section === "semantic" && control.cycle && control.cycle.index !== null
@@ -821,7 +824,7 @@ export class PanelView {
     }
     const kind: Fragment[] = [];
     const domains = ["domain-repeat", "domain-point", "domain-cell"];
-    if (panel.structure) {
+    if (panel.structure && !placed) {
       name.push({ text: " ", elide: null });
       for (const [line, names] of [[name, false], [kind, true]] as const) {
         for (let domain = 0; domain < 3; domain++) {
@@ -841,9 +844,11 @@ export class PanelView {
       kind.push({ text: `${axis}=${coordinate}`, className: domains[domain], elide: "middle" });
     }
     // v2 _vacancy_note: why the card holds no picture, as the operator's next step.
-    if (!kind.length) kind.push({ text: `${this.board.plotKinds.find(item => item.id === panel.kind)?.label || panel.kind} · ${source ? "No data yet" : "Choose a signal in Setting"}`, className: "vacancy", elide: "right" });
+    if (!kind.length && !(placed && panel.structure)) kind.push({ text: `${this.board.plotKinds.find(item => item.id === panel.kind)?.label || panel.kind} · ${source ? "No data yet" : "Choose a signal in Setting"}`, className: "vacancy", elide: "right" });
     setFragments(this.name, name);
     setFragments(this.kind, kind);
+    // A strip with nothing on its second line is its name alone, on the strip's middle.
+    this.kind.hidden = !kind.length;
     const whole = (line: Fragment[]): string => line.map(fragment => fragment.text).join("");
     this.name.title = `${whole(name)}\n${whole(kind)}\n${panel.kind}${panel.focus == null ? "" : ` · Cell ${panel.focus + 1}`}`;
     this.kind.title = this.name.title;
@@ -924,6 +929,8 @@ export class PanelView {
     const binding = this.board.host.placesPanels ? undefined : panel.binding;
     const window: Control | null = binding && (panel.controls ?? []).some(control => control.bound)
       ? { section: "binding", name: "window", label: "Window", kind: "integer", value: binding.window, minimum: 1, required: true } : null;
+    // Where the host places the panels, an axis with one value has no row: nothing there to send anywhere.
+    const single = new Set(this.board.host.placesPanels ? (panel.structure ?? []).flat().filter(([, size]) => size === 1).map(([name]) => name) : []);
     const controls: Control[] = [
       ...(binding ? [
         { section: "binding", name: "signal", label: "Signal", kind: "choice", value: binding.signal,
@@ -932,7 +939,7 @@ export class PanelView {
             : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || binding.signal)) }) },
       ] satisfies Control[] : []),
       // v2 PanelEditorView's Panel card has no Cell kind (the Setting frame's has).
-      ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind"))).flatMap(control => {
+      ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
         if (control.bound) return window ? [window] : [];
         if (control.section !== "semantic" || control.name !== "cell_kind") return [control];
         // v2 Cell kind: "automatic (from data)" first, then the kinds by their own names.
