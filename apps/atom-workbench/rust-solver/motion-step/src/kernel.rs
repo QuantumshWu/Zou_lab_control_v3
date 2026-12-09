@@ -45,6 +45,7 @@
 //! step reports it.
 use motion_core::{larger, smaller};
 use motion_core::C64;
+use motion_core::{COMPLEX, DIVISION, ELEMENTARY};
 
 /// The Taylor terms of e^{Ω₁} on a gap: y ← Σ_{k≤3} Ω^k y/k!, in the walk (`run`), the walk after a jump (`restart`)
 /// and the dense output (`ln_norm_at`: the readings, the middle state, the jump-time search), all by `advance`.
@@ -1360,6 +1361,11 @@ fn form_column(v: &[C64], t: &[C64], mb: usize, ai: usize, out: &mut [C64]) {
     }
 }
 
+/// A sort's count on k entries: k·⌈log₂ k⌉.
+fn sorted(k: usize) -> f64 {
+    k as f64 * (k.max(1) as f64).log2().ceil()
+}
+
 /// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
 /// keys copied beside them (`keyed`, contiguous) rather than through the index: key and index packed into one integer
 /// (`total_key`, inverted for largest first, the index below it), so the sort compares integers.
@@ -1513,11 +1519,20 @@ pub(crate) struct Kernel {
     turns: [f64; 3],
     /// The new state's y at s_a, while the walk is laid on [s_a, τ] (`relay`).
     y_at: Vec<C64>,
-    /// The counted work of the last `restart` in units of n² complex multiply-adds, as `step.rs` counts the walk's: the
-    /// carry's 9 per stored node (the rule's points, the middle and the end), or the walk laid again on [s_a, τ], k + 4
-    /// per point of its rule (k the slots); with y constant (`restart_constant`) the two block mat-vecs of the new
-    /// state. Every restart sets it: the kernel is the thread's, and what it restarted last is no part of a step.
+    /// What the last `restart` chose its way by, in passes over the blocks' pairs: the carry's 9 per stored node (the
+    /// rule's points, the middle and the end), or the walk laid again on [s_a, τ], k + 4 per point of its rule, k
+    /// every slot (the walk itself goes over the slots with an entry on it alone, `walked`, and is counted so in
+    /// `spent`: the choice is the kernel's own, and changing it changes every trajectory's rounding); with y constant
+    /// (`restart_constant`) the two block mat-vecs of the new state. Every restart sets it: the kernel is the
+    /// thread's, and what it restarted last is no part of a step.
     pub restart_units: usize,
+    /// The counted work (`motion_core::Work`'s units) of what the kernel did since it was last taken (`take_spent`),
+    /// each part where it is done, on the sizes it is done on: the decomposition and the term table's products on the
+    /// blocks given (8 + 2 per slot + 9 per gradient slot, times Σ m_b³); the table's lists and their sorts (`terms`);
+    /// the allocation's bounds, its ranking and its caps (`allocate`), every time it is made; the walk's nodes, each
+    /// the slots on the walk + 4 passes over the blocks' pairs (`walk_nodes`), every time it is laid; a carry's 9
+    /// passes per stored node. Reader: `step.rs`, into the step's work.
+    spent: f64,
     /// The rule's own bound at the points it took (`rule_bound`): the largest Legendre tail of the turns the points
     /// were chosen for, at the degree those points reach -- what the floor b stood for, read at its value.
     pub rule: f64,
@@ -1671,6 +1686,7 @@ pub(crate) struct Kernel {
 impl Kernel {
     /// The blocks' eigen-decomposition (centres out) and the pairs. A failed block is recorded (`kernel_failed`) and the identity stands in its place.
     pub fn decompose(&mut self, inp: &StepIn) {
+        self.spent += 8.0 * COMPLEX * inp.blocks.iter().map(|b| b.len().pow(3)).sum::<usize>() as f64;
         let n = inp.n;
         let nn = n * n;
         self.lam.clear();
@@ -1894,6 +1910,14 @@ impl Kernel {
             }
         }
         self.force = force_scale(&inp.grads);
+        // the couplings W·G_k·V (2·m_b³ per slot), the forms and columns (9·m_b³ per gradient slot) and the ring
+        // (m_b³); the terms made; the four lists sorted (a comparison and a move per entry and halving)
+        let cubes: usize = blocks.iter().map(|b| b.len().pow(3)).sum();
+        let (nt, nk) = (self.terms.len(), self.kfreq.len());
+        self.spent += COMPLEX * ((2 * inp.gk.len() + 9 * slots + 1) * cubes) as f64
+            + (COMPLEX + DIVISION) * nt as f64
+            + 2.0 * (sorted(nt) + 2.0 * sorted(np) + sorted(nk))
+            + (nk + 3 * slots * self.lay.ns) as f64;
         if self.table.as_ref().map_or(true, |t| t.tol != inp.tol) {
             self.table = Some(RuleTable::shared(inp.tol));
         }
@@ -2249,6 +2273,18 @@ impl Kernel {
                 (self.ga_re[t.ki * npp + pi], self.ga_im[t.ki * npp + pi]) = (t.g.re, t.g.im);
             }
         }
+        // The allocation's count: the terms' and the pairs' bounds, the carried residuals where made (every pair
+        // against every kick entry), the kick entries ranked, the three lists merged, per cap its Fenwick sums and its
+        // rule, the entries laid on the walk.
+        let levels = ((nk + 1) as f64).log2().ceil();
+        self.spent += (2.0 + 2.0 * DIVISION) * nt as f64
+            + 3.0 * nk as f64
+            + if ring_all <= inp.tol { 0.0 } else { DIVISION * (np * nk) as f64 }
+            + 2.0 * sorted(nk)
+            + 2.0 * (nt + np + nk) as f64
+            + levels * (2.0 * nk as f64 + self.cands.len() as f64)
+            + 2.0 * ELEMENTARY * self.cands.len() as f64
+            + (4 * kc * npp) as f64;
         // the slots with an entry on the walk, their rows first in the same order: the walk's sums go over them alone
         self.walked.clear();
         for k in 0..kc {
@@ -2382,6 +2418,8 @@ impl Kernel {
         let slots = inp.grads.len();
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         let m = self.points;
+        // every node laid: the rule's points, the middle and the end
+        self.spent += COMPLEX * ((m + 2) * (self.walked.len() + 4) * npp) as f64;
         {
             let rule = crate::quadrature::rule(m);
             self.g_t.clear();
@@ -2722,6 +2760,11 @@ impl Kernel {
     /// allocation is widened and the same walk goes again (`allocate`, `walk_nodes`), then the carry.
     /// With y constant (`on_piece`) there is nothing to carry: the new state's y and ‖x(s_a)‖², the store from s_a
     /// on (`open`); its piece's nodes and account come when it is read (`sums_on`).
+    /// The work counted since the last take (`spent`), and the count cleared.
+    pub fn take_spent(&mut self) -> f64 {
+        std::mem::take(&mut self.spent)
+    }
+
     pub fn restart(&mut self, inp: &StepIn, sa: f64, x: &[C64]) {
         if self.on_piece {
             self.restart_constant(inp, sa, x);
@@ -2746,6 +2789,7 @@ impl Kernel {
                     self.walk_nodes(inp, 0.0, inp.tau);
                 }
                 self.carry(inp, sa, x);
+                self.spent += COMPLEX * (9 * (self.points + 2) * self.lay.npp) as f64;
                 self.restart_units = carry;
             }
             if self.settle(inp, inp.tau - sa, &mut floor) {
@@ -2799,6 +2843,7 @@ impl Kernel {
         let n = inp.n;
         // W·x and V·E∘y, two block mat-vecs: the count is this restart's own, not the thread's last one's.
         self.restart_units = 2;
+        self.spent += COMPLEX * (2 * self.lay.npp) as f64;
         self.s_from = sa;
         let (ns, npp, kc) = (self.lay.ns, self.lay.npp, inp.gk.len());
         self.wk.fit(ns, npp, kc);

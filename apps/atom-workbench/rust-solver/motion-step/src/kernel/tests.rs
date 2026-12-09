@@ -169,8 +169,12 @@ fn a_step_with_no_term_reads_each_piece_on_its_own_rule() {
         // The restart's counted work is its own, whatever this thread's kernel restarted last (another step's, or
         // another model's in a batch).
         kern.restart_units = 12345;
+        kern.take_spent();
         kern.restart(&inp, sstar, &xk);
         assert_eq!(kern.restart_units, 2);
+        // and its work is counted on the blocks' pairs, taken once
+        assert_eq!(kern.take_spent(), motion_core::COMPLEX * (2 * kern.lay.npp) as f64);
+        assert_eq!(kern.take_spent(), 0.0);
         kern.sums_on(&inp, sstar, k.tau);
         let truth = reference(&k, &x_new, sstar, k.tau);
         let err = distance(kern.kick, truth);
