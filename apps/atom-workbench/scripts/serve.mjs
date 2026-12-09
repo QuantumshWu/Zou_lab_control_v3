@@ -8,7 +8,7 @@ import {dirname,resolve,extname,sep} from 'node:path';
 import {spawn} from 'node:child_process';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {isStage,nativeCapabilities,prepareNativeBatch,prepareNativeSolve,validateAtomicResult} from './native-protocol.mjs';
+import {isStage,nativeCapabilities,prepareNativeBatch,prepareNativeSolve,prepareNativeTrap,validateAtomicResult} from './native-protocol.mjs';
 import {availableParallelism} from 'node:os';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 
@@ -126,6 +126,8 @@ class NativeLane {
       if(message.error)this.owner.finish(job,failure(message.error,422,'numerical-failure'));
       else if(!message.result||typeof message.result!=='object')this.owner.finish(job,failure('Missing native result.',502,'invalid-native-response'));
       else if(job.payload.points)this.owner.finish(job,null,{points:message.result.points});
+      // The tweezer's trap (main.rs `trap`): passed on as it came, read by the client (solver-client.ts `trap`).
+      else if(job.payload.op==='trap')this.owner.finish(job,null,message.result);
       else {
         try{
           const result=message.result;
@@ -141,7 +143,7 @@ class NativeLane {
     if(this.closed||this.active||this.worker?.retiring)return;
     this.queue=this.queue.filter(job=>!job.settled);
     if(!this.queue.length){
-      if(this.name==='trajectory'&&this.worker?.ready&&!this.idleTimer){this.idleTimer=setTimeout(()=>{this.idleTimer=null;if(!this.active&&!this.queue.length)this.retire();},this.owner.workerIdleMs);}
+      if(this.name!=='mean'&&this.worker?.ready&&!this.idleTimer){this.idleTimer=setTimeout(()=>{this.idleTimer=null;if(!this.active&&!this.queue.length)this.retire();},this.owner.workerIdleMs);}
       return;
     }
     if(!this.worker){await this.start();return;}
@@ -233,6 +235,20 @@ export async function createAtomServer(options={}){
       send(ready?200:503,{ready,accepting:!service.closed,engine:'Rust master equation',protocol:HTTP_PROTOCOL,
         nativeProtocol:negotiated?.nativeProtocol??null,capabilities:negotiated?.capabilities??[],requiredNativeProtocol:NATIVE_PROTOCOL,
         modelSchema:FULL_MODEL_SCHEMA,configuredBinary,build,workers,pending:service.current.size,meanCache:{enabled:false,size:0}});return;
+    }
+    // The tweezer's trap of a scene, before any solve (src/solver-client.ts `trap`), on the trap lane: answered once,
+    // nothing recorded.
+    if(pathname==='/api/trap'&&request.method==='POST'){
+      try{
+        if(!request.headers['content-type']?.startsWith('application/json'))throw failure('JSON required',415,'invalid-request');
+        const chunks=[];let bytes=0;for await(const part of request){bytes+=part.length;if(bytes>1024*1024)throw failure('Scene exceeds 1 MiB',413,'invalid-scene');chunks.push(part);}
+        const payload=JSON.parse(Buffer.concat(chunks).toString('utf8')),token=payload?.request;
+        if(!payload?.scene||typeof payload.scene!=='object')throw failure('Scene required',400,'invalid-scene');
+        if(!token||typeof token.clientId!=='string'||!/^[-\w]{1,96}$/.test(token.clientId)||!Number.isSafeInteger(token.sequence)||token.sequence<1)throw failure('Invalid request identity',400,'invalid-request');
+        const result=await service.submit(prepareNativeTrap(payload),{clientId:token.clientId,sequence:token.sequence}).promise;
+        send(200,{request:{clientId:token.clientId,sequence:token.sequence},trapFrequencyKHz:result.trapFrequencyKHz});
+      }catch(error){send(error.status??400,{error:error.message,code:error.code??'invalid-request'});}
+      return;
     }
     if(pathname==='/api/solve'&&request.method==='POST'){
       if(!request.headers['content-type']?.startsWith('application/json')){send(415,{error:'JSON required'});return;}

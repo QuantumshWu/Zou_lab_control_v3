@@ -26,7 +26,8 @@ import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './freq
 import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
-import {meanInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
+import {meanInputsKey,trapInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
+import {TrapFrequencies} from './trap-frequency.js';
 import {CurrentResults} from './current-results.js';
 import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,type SolveInputs,type SolveKind} from './solve-plan.js';
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
@@ -139,6 +140,8 @@ root.innerHTML=`<div class="workbench">
 </div></div><input type="file" id="file-input" accept="application/json,.json" hidden>`;
 
 const workbench=root.querySelector<HTMLElement>('.workbench')!,workspace=root.querySelector<HTMLElement>('.workspace')!;
+// The tweezer's trap frequencies under its row, live as the scene is edited (trap-frequency.ts).
+const trapFrequencies=new TrapFrequencies((next,settings)=>solver.trap(next,settings));$('tweezer-list').after(trapFrequencies.root);
 
 // The header card: the scene's identity (its name edited where it stands), its muted summary and
 // the file commands (v3 TaskConsole header).
@@ -1577,6 +1580,8 @@ function renderResults(allowSolve=true):void{
   const focusHost=focused&&(levelsChart$.contains(focused)?levelsChart$:levelsDetails.contains(focused)?levelsDetails:undefined),focusAttribute=focused&&['data-state','data-laser-id','data-transition'].find(attr=>focused.hasAttribute(attr)),focusValue=focusAttribute?focused?.getAttribute(focusAttribute):undefined;
   if(tabs.currentKey!==view)tabs.setCurrent(view);
   invalidateObsoletePopulation();
+  // The tweezer's trap of the inputs as they stand (asked for after a pause in the edits).
+  trapFrequencies.update(scene,dynamics(),trapInputsKey);
   let a:Analysis;
   try{a=cachedAnalysis();latestAnalysis=a;analysisError='';stateLabels=keepLabels(stateLabels,id=>allLevels(a).some(state=>state.id===id)||!!scene.references.some(ref=>ref.id===id));}
   catch(error){analysisError=message(error);console.error(error);showAnalysisError();setText('summary','—');refreshStatus();return;}

@@ -35,6 +35,7 @@ pub use messages::{Event, Message, Round, Stage};
 pub use pilot::Settled;
 pub use result::{LongMean, RunRecord, Solution, Totals};
 pub use scout::{Ladder, Scouted};
+pub use setup::tweezer_trap;
 
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
