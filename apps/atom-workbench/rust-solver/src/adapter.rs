@@ -50,7 +50,7 @@
 use motion_atom::{Request, MEAN_HORIZONS_US, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_core::{eigh, Mat, C64};
-use motion_solve::{self as engine, LongMean, Message, Solution, Stage, Totals};
+use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Total};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -365,13 +365,54 @@ fn stage(stage: &Stage) -> Value {
 /// `staged` as it comes (`stage`), the final solution returned.
 pub fn solve(line: &Value, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let started = Instant::now();
+    let (request, named) = mapped(line)?;
+    solve_request(&request, named, started, publish, staged)
+}
+
+/// A native line's request, and the mean the app reads as its own (`options.meanHorizonUs`): one of the standard T,
+/// 1 s when absent.
+fn mapped(line: &Value) -> Result<(Request, f64), String> {
     let request = Request::from_native(line)?;
-    // The mean the app reads as its own (`options.meanHorizonUs`): one of the standard T, 1 s when absent.
     let named = match line.get("options").and_then(|o| o.get("meanHorizonUs")).filter(|v| !v.is_null()) {
         None => MEAN_HORIZONS_US[MEAN_HORIZONS_US.len() - 1],
         Some(v) => v.as_f64().filter(|t| MEAN_HORIZONS_US.contains(t)).ok_or("长期布居的时刻 T 只能是 100 ms 或 1 s")?,
     };
-    solve_request(&request, named, started, publish, staged)
+    Ok((request, named))
+}
+
+/// A solve's final result in the protocol; its run record, once per solve, to the lane's log (stderr;
+/// `20_ownership.md` §3).
+fn finished(request: &Request, named: f64, solution: &Solution, started: Instant) -> Result<Value, String> {
+    eprintln!("run record: {:?}", solution.record);
+    let groups = groups(&request.states)?;
+    let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+    result(request, named, &initial, solution, &groups, None, started)
+}
+
+/// A batch of requests -- a scan's points, each a native line as `solve` takes one -- through the solver as one
+/// batch (`motion_solve::solve_batch`: side by side in the one pool, each point's result that of `solve` on its line
+/// alone): `ended` is told each point's final result or its refusal as soon as that point is done, in whatever
+/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline. No checkpoint is
+/// published (a scan shows a point when it has ended). A line that maps to no request ends at once, the others run.
+/// A result's `elapsedMs` counts from the batch's start.
+pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value)) {
+    let started = Instant::now();
+    let (mut places, mut requests, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for (place, line) in lines.iter().enumerate() {
+        match mapped(line) {
+            Ok((request, named)) => {
+                places.push(place);
+                requests.push(request);
+                names.push(named);
+            }
+            Err(refusal) => ended(place, Err(refusal)),
+        }
+    }
+    engine::solve_batch(&requests, &mut |point, event| match event {
+        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s)),
+        Event::Message(Message::Checkpoint(..)) => {}
+        Event::Ended(solution) => ended(places[point], solution.and_then(|solution| finished(&requests[point], names[point], &solution, started))),
+    });
 }
 
 /// The solve of a mapped request in the protocol (`solve`): the checkpoints published, the stages handed on, the final
@@ -393,9 +434,7 @@ fn solve_request(request: &Request, named: f64, started: Instant, publish: &mut 
         Message::Stage(s) => staged(&stage(&s)),
     };
     let solution = engine::solve(request, &mut observe)?;
-    // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
-    eprintln!("run record: {:?}", solution.record);
-    let mut value = result(request, named, &initial, &solution, &groups, None, started)?;
+    let mut value = finished(request, named, &solution, started)?;
     lost_checkpoints(&mut value, lost);
     Ok(value)
 }
