@@ -4,8 +4,8 @@
 // column on one line per port; under it the Control, Connection and Ports
 // cards.  A click picks an item (Shift/Ctrl adds), a click between cards
 // picks that gap; dragging a card moves it.  Every change is a command.
-import { ComboBox, Readout, Segmented, SpinBox, assign, checkBox, command, element, hidePopup, isShown, setChecked, setElided, setMiddle, setState, setText, setTitle, showPopup, statusDot, switchButton, token } from "../fluent/index.js";
-import { RepeatsBox, TextBox, ValueBox, confirmPulseDiscard, drawBadges, editCommand } from "./widgets.js";
+import { ComboBox, Readout, Segmented, SpinBox, assign, checkBox, command, drawBadges, element, hidePopup, isShown, setChecked, setElided, setMiddle, setState, setText, setTitle, showPopup, statusDot, switchButton, token } from "../fluent/index.js";
+import { RepeatsBox, TextBox, ValueBox, confirmPulseDiscard, editCommand } from "./widgets.js";
 const itemKey = (item) => `${item[0]}|${item[1]}`;
 const parseKey = (key) => { const at = key.indexOf("|"); return [key.slice(0, at), key.slice(at + 1)]; };
 const postBracket = (key) => key.slice(0, key.lastIndexOf(":"));
@@ -201,7 +201,7 @@ class BracketPost {
         if (side === "end") {
             const count = this.count = new ValueBox(send, text => this.commitCount(text), owner);
             count.tip = "Edit repeat value source";
-            count.root.classList.add("pulse-count");
+            count.root.classList.add("pulse-count", "badged");
             this.spin = new SpinBox(count.root, count.box.root, { step: () => 1, bounds: () => [this.bracket?.count_field.validator_lo ?? 1, null],
                 commit: value => this.commitCount(String(value)) });
             this.root.append(line(count.root));

@@ -6,7 +6,7 @@
 <pre id="result">pending</pre>
 <script type="module">
 // Run with tools/test_ui.ps1. The end post's Repeats box holds a source badge inside its
-// edit, before the chevrons: the ±1 chip and the digits stand before the badge, never on it;
+// edit, before the chevrons and never on them: the ±1 chip and the digits stand before the badge, never on it;
 // the chip gives its room to digits that need it.
 import {ValueBox} from '../dist/pulse/widgets.js';
 import {SpinBox} from '../dist/fluent/spin.js';
@@ -19,7 +19,7 @@ const frame = () => new Promise(resolve => setTimeout(resolve, 50));
 try {
   for (const [source, scan, text] of [['default', false, '5'], ['api', false, '12'], ['default', true, '1200'], ['api', true, '4294967295']]) {
     const card = document.createElement('section'); card.className = 'card bordered pulse-card pulse-post';
-    const box = new ValueBox(() => 0, () => {}, 'pulse'); box.root.classList.add('pulse-count');
+    const box = new ValueBox(() => 0, () => {}, 'pulse'); box.root.classList.add('pulse-count', 'badged');
     const spin = new SpinBox(box.root, box.box.root, {step: () => 1, bounds: () => [1, null], commit: () => {}});
     card.append(box.root); document.body.append(card); box.show(field(source, scan, text)); spin.refresh();
     // What a frame runs, called here: a headless page draws no frames, and whether one came was chance.
@@ -29,6 +29,12 @@ try {
     const input = box.box.root, style = getComputedStyle(input);
     const textEnd = input.getBoundingClientRect().right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
     assert(textEnd <= badge.left + 0.5, `${text}: digits end ${textEnd} past the badge at ${badge.left}`);
+    // The badge stands before the chevrons' ink, never on the up/down stepper.
+    const step = box.root.querySelector('.step.up').getBoundingClientRect();
+    const probe = document.createElement('div'); probe.style.cssText = 'position:absolute;width:calc(var(--chevron-half) + var(--chevron-stroke) / 2)';
+    box.root.append(probe); const half = probe.getBoundingClientRect().width; probe.remove();
+    const ink = (step.left + step.right) / 2 - half;
+    assert(badge.right <= ink + 0.5, `${text}: the badge ends ${badge.right} on the chevrons starting at ${ink}`);
     if (getComputedStyle(chip).display !== 'none') {
       const ink = chip.firstElementChild.getBoundingClientRect();
       assert(ink.right <= badge.left + 0.5, `${text}: the chip ends ${ink.right} past the badge at ${badge.left}`);
