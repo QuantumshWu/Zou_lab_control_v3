@@ -9,6 +9,9 @@
 //!   `motion_core::alive`); otherwise not, so that a stuck worker is caught by the UI's wait (`CHECKPOINT` twice).
 //!   What a stage sends of its own -- its results, every `CHECKPOINT` between two blocks of trajectories -- is the
 //!   physics' schedule and no sign of life: a block may run longer than the wait.
+//! - **The round**: a stage sent again says how far its trajectories are (`Message::Round`): those run of those the
+//!   stage has asked for since it last had none left to run (`Pace`, counted by `Runner`). It is told to the course of
+//!   a running solve alone (adapter.rs `stage`), kept nowhere, and no decision reads it.
 //!
 //! The worker sends through `Outbox` (a channel to the caller's thread), which drops a stage equal to the last one
 //! sent; the caller's thread sends what arrives and keeps the `Clock`. In a batch (`solve_batch`) every point has its
@@ -16,7 +19,9 @@
 
 use crate::result::Solution;
 use motion_core::units::{ALIVE, CHECKPOINT};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A pipeline stage (spec §6). A stage that runs trajectories carries its rung (an index into the ladder) and the
@@ -50,6 +55,47 @@ pub enum Message {
     /// A complete intermediate result and the estimated remaining time (ms), where the pace gives one.
     Checkpoint(Solution, Option<f64>),
     Stage(Stage),
+    /// The stage again, with how far its round is (module documentation).
+    Round(Stage, Round),
+}
+
+/// How far a stage's trajectories are: `done` run of the `asked` (module documentation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Round {
+    pub done: u64,
+    pub asked: u64,
+}
+
+/// A point's count of its round (module documentation): written by the point's pipeline and the threads that run its
+/// trajectories, read by the messages' thread. Decides no computation.
+#[derive(Debug, Default)]
+pub struct Pace {
+    done: AtomicU64,
+    asked: AtomicU64,
+}
+
+impl Pace {
+    /// `n` trajectories are asked for (by the point's pipeline, before they run): a new round where none was left
+    /// to run, else more of this one.
+    pub fn ask(&self, n: usize) {
+        if self.done.load(Ordering::Relaxed) >= self.asked.load(Ordering::Relaxed) {
+            self.clear();
+        }
+        self.asked.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    /// One of them ran.
+    pub fn ran(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The round, where trajectories were asked for.
+    pub fn round(&self) -> Option<Round> {
+        let asked = self.asked.load(Ordering::Relaxed);
+        (asked > 0).then(|| Round { done: self.done.load(Ordering::Relaxed).min(asked), asked })
+    }
+    fn clear(&self) {
+        self.done.store(0, Ordering::Relaxed);
+        self.asked.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The caller thread's clock for the messages.
@@ -110,11 +156,16 @@ pub(crate) struct Outbox {
     stage: Option<Stage>,
     /// The last checkpoint sent (or the stage's start).
     last: Instant,
+    pace: Arc<Pace>,
 }
 
 impl Outbox {
-    pub fn new(point: usize, tx: Sender<(usize, Event)>) -> Outbox {
-        Outbox { point, tx, stage: None, last: Instant::now() }
+    pub fn new(point: usize, tx: Sender<(usize, Event)>, pace: Arc<Pace>) -> Outbox {
+        Outbox { point, tx, stage: None, last: Instant::now(), pace }
+    }
+    /// The point's count of its round, for the runs to count on.
+    pub fn pace(&self) -> &Arc<Pace> {
+        &self.pace
     }
     fn send(&self, message: Message) {
         let _ = self.tx.send((self.point, Event::Message(message)));
@@ -124,6 +175,7 @@ impl Outbox {
         if self.stage != Some(stage) {
             motion_core::trace::line("stage", || format!("{stage:?}"));
             self.stage = Some(stage);
+            self.pace.clear();
             self.last = Instant::now();
             self.send(Message::Stage(stage));
         }

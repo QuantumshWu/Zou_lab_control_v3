@@ -31,7 +31,7 @@ mod threads;
 #[cfg(test)]
 mod testkit;
 
-pub use messages::{Event, Message, Stage};
+pub use messages::{Event, Message, Round, Stage};
 pub use pilot::Settled;
 pub use result::{LongMean, RunRecord, Solution, Totals};
 pub use scout::{Ladder, Scouted};
@@ -86,6 +86,8 @@ pub fn solve_batch(requests: &[Request], send: &mut dyn FnMut(usize, Event)) {
 pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut(usize, Event)) {
     let (tx, rx) = channel();
     let next = AtomicUsize::new(0);
+    let paces: Vec<std::sync::Arc<messages::Pace>> = requests.iter().map(|_| Default::default()).collect();
+    let paces = &paces;
     std::thread::scope(|scope| {
         let lanes: Vec<_> = (0..requests.len().min(threads::workers()))
             .map(|_| {
@@ -93,7 +95,7 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
                 scope.spawn(move || loop {
                     let point = next.fetch_add(1, Ordering::Relaxed);
                     let Some(request) = requests.get(point) else { break };
-                    let result = threads::pool().install(|| pipeline(request, seed, Outbox::new(point, tx.clone())));
+                    let result = threads::pool().install(|| pipeline(request, seed, Outbox::new(point, tx.clone(), paces[point].clone())));
                     let _ = tx.send((point, Event::Ended(result)));
                 })
             })
@@ -116,7 +118,7 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
                     for (point, clock) in clocks.iter_mut().enumerate() {
                         let Some(clock) = clock.as_mut().filter(|c| c.due()) else { continue };
                         if let Some(stage) = clock.resend(messages::evidence()) {
-                            let message = Message::Stage(stage);
+                            let message = paces[point].round().map_or(Message::Stage(stage), |round| Message::Round(stage, round));
                             clock.sent(&message);
                             send(point, Event::Message(message));
                         } else {
@@ -202,7 +204,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     let mut schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
     schedule.groups = row_groups(&request.states).into_iter().map(|(_, members)| members).collect();
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
-    let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
+    let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]).paced(outbox.pace().clone());
     record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));
 
     // F, the model error's 32-state model (and U, G not split, where G splits), is a function of the setup alone: built on its own thread beside the scout

@@ -114,10 +114,12 @@ export function courseView(course:Course,nowMs:number):CourseView{
   nodes.push({key:'result',label:'结果',state:'pending',detail:'',title:'达标或停止后画出'});
   // What the step in progress is at, and the checkpoints so far.
   const stages=current.stages,batch=now==='product'?stages.at(-1)?.batch:undefined,marks=course.marks,last=marks.at(-1);
+  // How far the trajectories of the step in progress are, where the engine said (a stage sent again).
+  const round=stages.at(-1)?.round,ran=round?`本轮 ${round.done}/${round.asked} 条`:'';
   const doing=batch?`第 ${batch.number} 批 · ${batch.trajectories} → ${batch.want} 条 · 步长 ${stepWords(stages.at(-1)!.stepUs!)}`
-    :now==='scout'||now==='pilot'?(rungWords(stages)?`步长 ${rungWords(stages)}`:'')
+    :now==='scout'||now==='pilot'?[rungWords(stages)?`步长 ${rungWords(stages)}`:'',ran].filter(Boolean).join(' · ')
     // The 8-state engine's product sends its step alone: the trajectories in hand are the last checkpoint's.
-    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}`:'';
+    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}${ran?` · ${ran}`:''}`:'';
   const words=[doing,...(marks.length?[`检查点 ${marks.length}`]:[])].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
   const target=POPULATION_TOLERANCE;
@@ -134,8 +136,8 @@ export function courseView(course:Course,nowMs:number):CourseView{
  * (a batch's trajectories with it) --, side by side; the gauge is the points that ended, of all. */
 export function scanCourseView(under:readonly {key:string;label:string;course:Course}[],done:number,total:number,nowMs:number):CourseView{
   const nodes=under.map(({key,label,course}):CourseNode=>{
-    const view=courseView(course,nowMs),now=currentStep(course),batch=now.step==='product'?course.stages.at(-1)?.stage.batch:undefined;
-    return {key,label,detail:`${STEPS[now.step].label}${batch?` ${batch.trajectories}/${batch.want}`:''}`,state:'current',
+    const view=courseView(course,nowMs),now=currentStep(course),stage=course.stages.at(-1)?.stage,batch=now.step==='product'?stage?.batch:undefined,round=stage?.round;
+    return {key,label,detail:`${STEPS[now.step].label}${batch?` ${batch.trajectories}/${batch.want}`:round?` ${round.done}/${round.asked}`:''}`,state:'current',
       title:[STEPS[now.step].does,`已用 ${clockWords(nowMs-course.startedAt)}`,view.words,view.gauge?.words??''].filter(Boolean).join(' · ')};
   });
   return {nodes,parallel:true,gauge:{fraction:total?done/total:0,words:`${done}/${total} 点`,title:'已算完的点 / 全部；哪个点先算完就先画出来，不按扫描的次序'},words:nodes.length?`在算 ${nodes.length} 点`:''};

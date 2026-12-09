@@ -190,23 +190,27 @@ export type SolveStep=typeof SOLVE_STEPS[number];
  * to and its looks' largest total over its target (`worst`: 1 or below at every look stops the run; absent where it is
  * no number) -- the 8-state engine sends the product's step alone, its batches' numbers coming with its checkpoints.
  * Read for the course of a running solve alone (solve-progress.ts); no part of a result. */
-export interface SolveStage {step:SolveStep;stepUs?:number;batch?:{number:number;trajectories:number;want:number;worst?:number}}
+export interface SolveStage {step:SolveStep;stepUs?:number;batch?:{number:number;trajectories:number;want:number;worst?:number};
+  /** A stage sent again while its trajectories run (adapter.rs `stage`): those run, of those asked for. */
+  round?:{done:number;asked:number}}
 /** A stage read strictly: the fields its step has, and no other; a product's batch whole or not at all. */
 export function readStage(value:unknown):SolveStage {
   const invalid=():never=>{throw new Error('Invalid solve stage');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const s=value as Record<string,unknown>,step=s.step as SolveStep;
   if(!SOLVE_STEPS.includes(step))invalid();
-  const ruled=step!=='model',batched=step==='product'&&Object.hasOwn(s,'batch');
-  const keys=['step',...(ruled?['stepUs']:[]),...(batched?['batch','trajectories','want']:[])];
+  const ruled=step!=='model',batched=step==='product'&&Object.hasOwn(s,'batch'),rounded=ruled&&Object.hasOwn(s,'asked');
+  const keys=['step',...(ruled?['stepUs']:[]),...(batched?['batch','trajectories','want']:[]),...(rounded?['done','asked']:[])];
   if(!keys.every(key=>Object.hasOwn(s,key))||!Object.keys(s).every(key=>keys.includes(key)||(batched&&key==='worst')))invalid();
   if(!ruled)return {step};
   const tau=s.stepUs;if(typeof tau!=='number'||!Number.isFinite(tau)||!(tau>0))invalid();
-  if(!batched)return {step,stepUs:tau as number};
   const count=(v:unknown,least:number):number=>Number.isSafeInteger(v)&&(v as number)>=least?v as number:invalid();
+  const round=rounded?{round:{done:count(s.done,0),asked:count(s.asked,1)}}:{};
+  if(rounded&&round.round!.done>round.round!.asked)invalid();
+  if(!batched)return {step,stepUs:tau as number,...round};
   const number=count(s.batch,1),trajectories=count(s.trajectories,1),want=count(s.want,trajectories+1),worst=s.worst;
   if(worst!==undefined&&(typeof worst!=='number'||!Number.isFinite(worst)||worst<0))invalid();
-  return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})}};
+  return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})},...round};
 }
 export interface DynamicsResult {
   states:Level[];timesUs:number[];populations:Record<string,number[]>;totalExcited:number[];

@@ -28,11 +28,31 @@ pub(crate) struct Runner<'a> {
     /// The Brownian lattice width (µs), 2τ₀.
     pub lattice: f64,
     starts: Mutex<BTreeMap<u64, Vec<Start>>>,
+    /// Where the runs are counted for the messages (`messages::Pace`); read by no run.
+    pace: Option<std::sync::Arc<crate::messages::Pace>>,
 }
 
 impl<'a> Runner<'a> {
     pub fn new(setup: &'a Setup, schedule: &'a Schedule, seed: u64, lattice: f64) -> Runner<'a> {
-        Runner { setup, schedule, seed, lattice, starts: Mutex::new(BTreeMap::new()) }
+        Runner { setup, schedule, seed, lattice, starts: Mutex::new(BTreeMap::new()), pace: None }
+    }
+
+    /// The runner with its runs counted on `pace`.
+    pub fn paced(mut self, pace: std::sync::Arc<crate::messages::Pace>) -> Runner<'a> {
+        self.pace = Some(pace);
+        self
+    }
+
+    fn asked(&self, n: usize) {
+        if let Some(pace) = &self.pace {
+            pace.ask(n);
+        }
+    }
+
+    fn ran(&self) {
+        if let Some(pace) = &self.pace {
+            pace.ran();
+        }
     }
 
     /// The groups' starts drawn where not yet drawn (in parallel, each a pure function of (seed, group)). Work: the
@@ -80,10 +100,12 @@ impl<'a> Runner<'a> {
     pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
         let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
         let (trajectories, mut work) = self.trajectories(numbers);
+        self.asked(trajectories.len());
         let runs: Vec<(Trajectory, Outcome)> = trajectories
             .into_par_iter()
             .map(|t| {
                 let o = t.run(model, tau, stops, reads);
+                self.ran();
                 (t, o)
             })
             .collect();
@@ -144,6 +166,7 @@ impl<'a> Runner<'a> {
             let slots: Vec<Vec<std::sync::OnceLock<Outcome>>> =
                 parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
             let next = AtomicUsize::new(0);
+            self.asked(jobs.len());
             let before = std::mem::take(&mut ended);
             if !before.is_empty() {
                 fold(before);
@@ -155,6 +178,7 @@ impl<'a> Runner<'a> {
                         let Some(&(l, i, _)) = jobs.get(j) else { break };
                         let t = &parts[l][k].0[i];
                         let _ = slots[l][i].set(t.run(model, levels[l].1, stops, reads));
+                        self.ran();
                     });
                 }
                 // This thread then joins the batch's queue (the scope's end).

@@ -53,7 +53,7 @@
 use motion_atom::{Request, MEAN_HORIZONS_US, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_core::{eigh, Mat, C64};
-use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
+use motion_solve::{self as engine, Event, LongMean, Message, Round, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Quantity, Total};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -359,9 +359,10 @@ fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usi
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
 /// "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
-/// at. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
+/// at; with a round (`motion_solve::Round`, a stage sent again), `done` and `asked`: its trajectories run, of those
+/// asked for. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
 /// alone: no part of the result, kept nowhere.
-fn stage(stage: &Stage) -> Value {
+fn stage(stage: &Stage, round: Option<Round>) -> Value {
     let (step, tau) = match *stage {
         Stage::Model => ("model", None),
         Stage::Scout { tau, .. } => ("scout", Some(tau)),
@@ -371,6 +372,10 @@ fn stage(stage: &Stage) -> Value {
     let mut out = json!({"step": step});
     if let Some(tau) = tau {
         out["stepUs"] = json!(tau);
+        if let Some(round) = round {
+            out["done"] = json!(round.done);
+            out["asked"] = json!(round.asked);
+        }
     }
     out
 }
@@ -427,7 +432,8 @@ pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, S
         }
     }
     engine::solve_batch(&requests, &mut |point, event| match event {
-        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s)),
+        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s, None)),
+        Event::Message(Message::Round(s, round)) => staged(places[point], &stage(&s, Some(round))),
         Event::Message(Message::Checkpoint(checkpoint, remaining)) => {
             let request = &requests[point];
             let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
@@ -455,7 +461,8 @@ fn solve_request(request: &Request, named: f64, started: Instant, publish: &mut 
                 lost.1.get_or_insert(e);
             }
         },
-        Message::Stage(s) => staged(&stage(&s)),
+        Message::Stage(s) => staged(&stage(&s, None)),
+        Message::Round(s, round) => staged(&stage(&s, Some(round))),
     };
     let solution = engine::solve(request, &mut observe)?;
     let mut value = finished(request, named, &solution, started)?;
