@@ -191,7 +191,7 @@ def _display(name: str) -> dict[str, object]:
             if str(item["name"]).casefold() == requested.casefold():
                 return item
         raise RuntimeError(
-            f"{requested!r} is not an attached 1280 x 1024 display at approximately 60 Hz"
+            f"{requested!r} is not an attached 1280 x 1024 display at approximately 60 Hz. {_displays_seen()}"
         )
     non_primary = tuple(item for item in eligible if not bool(item.get("primary")))
     candidates = non_primary or eligible
@@ -200,8 +200,18 @@ def _display(name: str) -> dict[str, object]:
     names = ", ".join(str(item["name"]) for item in candidates) or "none"
     raise RuntimeError(
         "X15213 DVI auto-selection needs exactly one eligible 1280 x 1024 "
-        f"display; found {names}. Pass --display-name explicitly."
+        f"display; found {names}. Pass --display-name explicitly. {_displays_seen()}"
     )
+
+
+def _displays_seen() -> str:
+    """What Windows reports, so a refusal says why no display was eligible."""
+    seen = [
+        f"{item['name']} {item['width']} x {item['height']} at {item['frequency']} Hz"
+        f"{'' if item['attached'] else ' (not attached to the desktop)'}{' (primary)' if item['primary'] else ''}"
+        for item in _windows_displays()
+    ]
+    return "Windows reports: " + ("; ".join(seen) if seen else "no display") + "."
 
 
 def _set_dvi_thread_dpi_awareness() -> None:
