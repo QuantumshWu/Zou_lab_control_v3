@@ -285,3 +285,42 @@ fn a_curves_limits_cover_its_error_bars_whatever_order_the_points_came_in() {
         }
     }
 }
+
+/// The words of the fit drawn on the axes, where they are shown.
+fn fit_words(renderer: &Renderer) -> Vec<String> {
+    renderer.fig.axes[renderer.primary_axes()].children.iter().filter_map(|(_, child)| match child {
+        Child::Text(text) if text.visible && text.text.contains("the fit's formula") => Some(text.text.clone()),
+        _ => None,
+    }).collect()
+}
+
+/// A curve's fit carries no group key: it is of the curves' first series (`fit_selection`). Its words are shown
+/// while that series is the one in focus -- on a plot of one curve without groups, and on one whose curves are groups
+/// (every Atom Workbench plot), where the fit was compared by its empty key and its words never shown.
+#[test]
+fn a_fit_without_a_group_key_shows_its_words_as_the_first_curves_fit() {
+    let x_ref = AxisRef::point("probe.frequency").unwrap();
+    let group_ref = AxisRef::point("probe.group").unwrap();
+    for grouped in [false, true] {
+        let spec = PlotSpec::Curve(CurvePlot::new(x_ref.clone(), grouped.then(|| group_ref.clone()), Reduction::Mean,
+            PlotLabels::default(), vec![], vec![]).unwrap());
+        let (mut renderer, state) = make_renderer(spec, Kind::Curve, 1.0);
+        let count = if grouped { 3 } else { 1 };
+        let series = (0..count).map(|index| CurveSeries { x: quantity(&[1.0, 10.0, 100.0], "MHz"),
+            y: quantity(&[100.0 + index as f64, 200.0, 100.0], "count"), valid: Array::full(true, vec![3]), sem: None, sem_dof: None, trials: None,
+            x_labels: None, group_key: if grouped { group(index) } else { vec![] }, label: format!("group {index}") }).collect();
+        let payload = Arc::new(Payload::Curve(CurveData { revision: 0, generation: "fit-words".into(), x_ref: Some(x_ref.clone()),
+            group_by: if grouped { vec![group_ref.clone()] } else { vec![] }, series, x_role: None }));
+        renderer.last_payload = Some(payload.clone());
+        renderer.last_state = Some(state.clone());
+        let axes = renderer.primary_axes();
+        renderer.update_curve(axes, &payload, &state, "curve", None, None, true);
+        let frame = RenderFrame { payload, state, effects: RenderEffect::OVERLAY, data_revision: 0,
+            fit_overlays: vec![FitOverlay { formula: "the fit's formula".into(), ..Default::default() }].into(), fit_model_id: None,
+            classifier_overlays: vec![].into(), classifier_thresholds: vec![], classifier_labels: vec![], image_overlay: None,
+            selectors: SelectorSnapshot::new(&[], None).unwrap(), facet_index: None, facet_focus_index: None,
+            view_limits: None, presentation: None };
+        FitLayer.update(&mut renderer, &frame);
+        assert_eq!(fit_words(&renderer).len(), 1, "grouped {grouped}: the fit's words are shown once");
+    }
+}
