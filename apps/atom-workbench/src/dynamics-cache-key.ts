@@ -19,7 +19,14 @@ export function meanInputsKey(scene:Scene,settings:DynamicsSettings):string {
  * and with motion on its initial temperature and each beam's
  * waist (a Gaussian beam's profile; none for a plane wave). A motion that is off is no part of it. */
 export function trajectoryInputsKey(scene:Scene,settings:DynamicsSettings):string {
-  const motion=motionRequest(settings),waists=()=>lights(scene).filter(l=>l.enabled).map(l=>l.intensityMode==='intensity'?null:laserWaistUm(l));
+  const motion=motionRequest(settings);
   return JSON.stringify({mean:meanInputsKey(scene,settings),durationUs:settings.durationUs,samples:settings.samples,
-    ...(motion?{motion,waists:waists()}:{})});
+    ...(motion?{motion,waists:waists(scene)}:{})});
 }
+/** What the tweezer's trap depends on (trap-frequency.ts): a trajectory's inputs and every beam's waist, with the motion
+ * on or off -- the trap is the tweezer's Gaussian beam either way. */
+export function trapInputsKey(scene:Scene,settings:DynamicsSettings):string {
+  return JSON.stringify({trajectory:trajectoryInputsKey(scene,settings),waists:waists(scene)});
+}
+/** Each beam's waist (a Gaussian beam's profile; none for a plane wave). */
+function waists(scene:Scene):(number|null)[]{return lights(scene).filter(l=>l.enabled).map(l=>l.intensityMode==='intensity'?null:laserWaistUm(l));}

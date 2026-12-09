@@ -17,7 +17,7 @@ type ClientOptions={baseUrl?:string;fetch?:typeof fetch;clientId?:string;onFailu
 /** The production solver is a native Rust process. QuTiP is an offline oracle only. */
 export class DynamicsClient {
   /** The solve or the batch in hand: one at a time. */
-  private sequence=0;private current:Pick<Job,'controller'|'reject'|'timer'>|null=null;private disposed=false;
+  private sequence=0;private trapSequence=0;private current:Pick<Job,'controller'|'reject'|'timer'>|null=null;private disposed=false;
   private readonly base:string;private readonly transport:typeof fetch;private readonly clientId:string;
   lastRoundTripMs=0;
   private readonly onFailure:ClientOptions['onFailure'];
@@ -55,9 +55,7 @@ export class DynamicsClient {
     const id=++this.sequence,controller=new AbortController(),jobs=points.map(point=>({scene:structuredClone(point.scene),settings:structuredClone(point.settings),done:false}));
     const run=async():Promise<void>=>{
       const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:true,request:{clientId:this.clientId,sequence:id},
-        batch:jobs.map(job=>{const motion=motionRequest(job.settings);return {scene:job.scene,options:{
-          initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
-          meanHorizonUs:job.settings.meanHorizonUs,includeMean:false,meanOnly:false,...(motion?{motion}:{})}};})})});
+        batch:jobs.map(job=>({scene:job.scene,options:trajectoryAlone(job.settings)}))})});
       if(!response.ok){const detail=await response.json().catch(()=>({error:''}));throw new Error(detail.error||`Local solver: ${response.status}`);}
       if(!response.body)throw new Error('求解流为空。');
       const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',final=false;
@@ -99,6 +97,22 @@ export class DynamicsClient {
         reject(controller.signal.aborted?new DOMException('Cancelled.','AbortError'):new Error(error instanceof TypeError?'本机 Rust 求解服务未连接。请从 http://127.0.0.1:4180 打开工作台。':error instanceof Error?error.message:String(error)));
       });
     });
+  }
+  /** The tweezer's trap of a scene, before any solve (the worker's `trap`, rust-solver/src/main.rs): the trap light
+   * alone, for the reported trap's reference state; ω/2π per lab axis x, y, z (kHz). The request its solve would be (a
+   * trajectory alone), on its own lane under its own identity: it never takes a solve's place nor waits behind one.
+   * Rejects with the engine's reason where the well holds no atom. */
+  async trap(scene:Scene,settings:DynamicsSettings):Promise<[number,number,number]>{
+    if(this.disposed)throw new DOMException('Disposed.','AbortError');
+    const request={clientId:`${this.clientId}-trap`,sequence:++this.trapSequence};
+    const response=await this.transport(this.base+'/api/trap',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,request,scene,options:trajectoryAlone(settings)})})
+      .catch(error=>{throw new Error(error instanceof TypeError?'本机 Rust 求解服务未连接。':message(error));});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(data?.error||`Local solver: ${response.status}`);
+    const f=data?.trapFrequencyKHz,axes=[f?.x,f?.y,f?.z];
+    if(data?.request?.clientId!==request.clientId||data.request.sequence!==request.sequence||!axes.every(v=>typeof v==='number'&&Number.isFinite(v)&&v>0))throw new Error('阱频结果无效。');
+    return axes as [number,number,number];
   }
   private async run(job:Job):Promise<void>{
     if(this.current!==job||job.controller.signal.aborted)return;
@@ -184,6 +198,14 @@ export class DynamicsClient {
   dispose():void{this.disposed=true;this.cancel();}
 }
 
+/** The options of a trajectory alone of these settings, with the motion where they have it: a scan's point's
+ * (`solveBatch`) and the trap's (`trap`). */
+function trajectoryAlone(settings:DynamicsSettings){
+  const motion=motionRequest(settings);
+  return {initialStateId:settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(settings)),durationUs:settings.durationUs,samples:settings.samples,
+    meanHorizonUs:settings.meanHorizonUs,includeMean:false,meanOnly:false,...(motion?{motion}:{})};
+}
+const message=(error:unknown)=>error instanceof Error?error.message:String(error);
 /** The motion a solve asks for: with motion on, a trajectory alone carries it; a mean -- the levels'
  * p̄(T) -- is the internal state's, the atom at rest at the focus, and carries none. */
 function motionOf(job:Pick<Job,'settings'|'includeMean'>):MotionRequest|undefined{return job.includeMean?undefined:motionRequest(job.settings);}

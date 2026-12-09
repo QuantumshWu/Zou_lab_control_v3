@@ -75,6 +75,8 @@ export class IpcNativeLane {
     this.active=null;
     if(message.error)this.owner.finish(job,failure(message.error,422,'numerical-failure'));
     else if(job.payload.points)this.owner.finish(job,null,{points:message.result?.points});
+    // The tweezer's trap (main.rs `trap`): passed on as it came, read by the client (src/solver-client.ts `trap`).
+    else if(job.payload.op==='trap')this.owner.finish(job,null,message.result);
     else{try{this.owner.finish(job,null,convert());}catch(error){this.owner.finish(job,failure(error.message,502,'invalid-native-response'));this.retire();}}
     this.schedule();
   }

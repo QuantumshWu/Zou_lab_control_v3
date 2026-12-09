@@ -106,6 +106,10 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .object-toggle-gap { width: var(--switch-width, 0); }
 /* The tweezer's row is never removed: the place of the remove button stays, so its switch stands in the column of the others. */
 .remove-object-gap { flex: none; width: var(--control); }
+/* The tweezer's trap frequencies under its row (trap-frequency.ts): read-only words in the column of the rows' words;
+   dimmed while the scene's edits are not yet answered. */
+.tweezer-trap { margin-top: var(--edge); padding-left: calc(var(--card-title-pad) + var(--control) * .8 + var(--row-gap)); color: var(--muted-ink); font-variant-numeric: tabular-nums; line-height: var(--font-line); overflow-wrap: anywhere; }
+.tweezer-trap.pending { opacity: .55; }
 /* A laser's reflection stands indented under it, its symbol ↩ (reflection.ts). */
 .scene-object.reflected { margin-left: calc(var(--control) * .45); }
 .object-symbol.reference { font-style: italic; }
@@ -134,7 +138,7 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The collapsed rail: each object its symbol and place (λ₁, λ₂ …), its name in the tooltip. */
 .scene-compact .scene-panel { padding-left: var(--card-inset); padding-right: var(--card-inset); }
 .scene-compact .scene-panel .heading, .scene-compact .object-count, .scene-compact .scene-panel .spacer,
-.scene-compact .object-copy, .scene-compact .object-toggle, .scene-compact .object-toggle-gap, .scene-compact .remove-object, .scene-compact .remove-object-gap, .scene-compact .state-selector { display: none; }
+.scene-compact .object-copy, .scene-compact .tweezer-trap, .scene-compact .object-toggle, .scene-compact .object-toggle-gap, .scene-compact .remove-object, .scene-compact .remove-object-gap, .scene-compact .state-selector { display: none; }
 .scene-compact .panel-heading, .scene-compact .object-heading { justify-content: center; }
 .scene-compact .scene-collapse .scene-chevron { rotate: -90deg; }
 .scene-compact .scene-object { justify-content: center; padding-left: 0; }
