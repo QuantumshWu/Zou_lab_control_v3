@@ -82,13 +82,26 @@ test('a point is the scene with the plan\'s values written, solved for its end a
  assert.throws(()=>sceneAtPoint(scene,[{port:'laser:gone:power',unit:'mW'}],[1]),/不是场景的可扫描参数/);
 });
 
-test('a scan solves its points in order; a refused or failed point is one without a result, and the scan goes on',async()=>{
+test('a scan solves its points in batches, each point taken as it ends in whatever order; a refused or failed point is one without a result, and the scan goes on',async()=>{
  const scene=exampleScene('pgc1d'),preview={rows:[],axis_facts:[],axes:[{port:POWER,values:[50,-1,150,200],unit:'μW'}],shape:[4],point_count:4,problem:'',points:[[50],[-1],[150],[200]]};
- const solved=[],ended=[];let stop=false;
- await runScan(scene,preview,async(at,settings)=>{solved.push([at.lasers.find(l=>l.id==='pgc').powerMW,settings.samples]);if(solved.length===2)throw new Error('no convergence');return {tag:solved.length};},
-  point=>{ended.push([point.row,point.result?.tag,point.problem]);if(point.row===2)stop=true;},()=>stop);
- assert.deepEqual(solved,[[.05,2],[.15,2]]);
- assert.equal(ended.length,3);assert.deepEqual(ended[0],[0,1,undefined]);assert.equal(ended[1][0],1);assert.match(ended[1][2],/λ₂ P/);assert.deepEqual(ended[2],[2,undefined,'no convergence']);
+ const power=point=>[point.scene.lasers.find(l=>l.id==='pgc').powerMW,point.settings.samples];
+ // One batch: the point its knob refuses never reaches the solver; the others end in the solver's order, one of them failing.
+ const batches=[],ended=[];
+ await runScan(scene,preview,8,async(points,tell)=>{batches.push(points.map(power));tell(2,{result:{tag:'c'}});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
+  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false);
+ assert.deepEqual(batches,[[[.05,2],[.15,2],[.2,2]]]);
+ assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ P/);
+ assert.deepEqual(ended.slice(1),[[3,'c',undefined],[0,undefined,'no convergence'],[2,'b',undefined]]);
+ // At most `most` points a batch; a batch that fails leaves its points that had not ended with its problem, and the next batch runs.
+ const sizes=[],later=[];
+ await runScan(scene,preview,2,async(points,tell)=>{sizes.push(points.length);if(sizes.length===1){tell(0,{result:{tag:'a'}});throw new Error('worker lost');}points.forEach((_,k)=>tell(k,{result:{tag:'z'}}));},
+  point=>later.push([point.row,point.result?.tag,point.problem]),()=>false);
+ assert.deepEqual(sizes,[1,2]);assert.deepEqual(later.map(p=>p[0]),[1,0,2,3]);assert.deepEqual(later[1],[0,'a',undefined]);
+ // Stopped: nothing that ends afterwards is taken, and no further batch starts.
+ let stop=false;const kept=[];
+ await runScan(scene,preview,1,async(points,tell)=>{tell(0,{result:{tag:'first'}});stop=true;},point=>kept.push(point.row),()=>stop);
+ assert.deepEqual(kept,[0]);
+ await assert.rejects(runScan(scene,preview,0,async()=>{},()=>{},()=>false),/一批的点数/);
 });
 
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{

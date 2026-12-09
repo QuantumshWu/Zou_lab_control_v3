@@ -1,7 +1,7 @@
 // 扫描, a page of its own (ui-design.md §6.25): the lab's scan plan editor (apps/desktop/ui scan_plan.ts) over the
 // scene's knobs, Start and Stop, and how far the scan is. The plan is the scene's (`scene.scan`); what it plays is
-// read by the program (plot-panels.ts `ask`); a scan's points are solved one at a time on a solver client of its
-// own and committed to the scan's Datasets as they finish (scan.ts).
+// read by the program (plot-panels.ts `ask`); a scan's points are solved in batches on a solver client of its own,
+// each committed to the scan's Datasets as it finishes, in whatever order they finish (scan.ts).
 import {command} from '../../desktop/ui/src/fluent/button.js';
 import {element} from '../../desktop/ui/src/fluent/dom.js';
 import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
@@ -104,7 +104,8 @@ export class ScanSection {
     this.state=state;this.stopped=()=>{stopped=true;};
     plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
     const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
-    void runScan(scene,preview,(at,settings)=>this.solver.solve(at,settings,{includeMean:false,controlled}),point=>{
+    // A batch has at most one point per logical processor of this machine (scan.ts runScan).
+    void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended)=>this.solver.solveBatch(points,controlled,ended),point=>{
       plots.scan({commit:scanEvents(point.row,motion,curves,point.result)});
       state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
       this.refresh();this.host.scanChanged();

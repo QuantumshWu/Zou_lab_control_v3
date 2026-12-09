@@ -102,15 +102,28 @@ export function scanPlotAxes(preview:ScanPreview,knobs:readonly ScanParameter[])
 
 /** One point as it ended: solved, or why not. */
 export interface ScanPointOutcome {row:number;values:readonly number[];result?:DynamicsResult;problem?:string}
-/** Runs a scan's points in order, one solve at a time: `solve` a point's scene for its end; `done` takes each
- * point as it ends -- a point that is refused or fails is one with its problem, and the scan goes on. Ends early,
- * between points or in one, when `stopped` says so (the solve in hand is then the caller's to cancel). */
-export async function runScan(scene:Scene,preview:ScanPreview,solve:(scene:Scene,settings:DynamicsSettings)=>Promise<DynamicsResult>,done:(point:ScanPointOutcome)=>void,stopped:()=>boolean):Promise<void>{
-  for(const [row,values] of (preview.points??[]).entries()){
+/** A point as a batch gives it to the solver: its scene and the settings it is solved with. */
+export interface ScanBatchPoint {scene:Scene;settings:DynamicsSettings}
+/** Runs a scan's points as batches (solver-client.ts solveBatch): at most `most` points a batch, in the plan's
+ * order -- the solver has at most one point under way per logical processor, so `most` is their number and a
+ * batch holds no point that could only wait --, the batches one after another. `solve` solves a batch's points for
+ * their ends and tells each as it ends, in whatever order they end; `done` takes each point as it ends -- a point
+ * that is refused or fails is one with its problem, and the scan goes on; where a batch itself fails, each of its
+ * points that had not ended is one with that problem. Ends early, between batches or in one, when `stopped` says
+ * so (the batch in hand is then the caller's to cancel). */
+export async function runScan(scene:Scene,preview:ScanPreview,most:number,solve:(points:ScanBatchPoint[],ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void)=>Promise<void>,
+  done:(point:ScanPointOutcome)=>void,stopped:()=>boolean):Promise<void>{
+  const points=preview.points??[],why=(error:unknown)=>error instanceof Error?error.message:String(error);
+  if(!(Number.isInteger(most)&&most>0))throw new Error('一批的点数应为正整数');
+  for(let first=0;first<points.length;first+=most){
     if(stopped())return;
-    let outcome:ScanPointOutcome;
-    try{const at=sceneAtPoint(scene,preview.axes,values);outcome={row,values,result:await solve(at,endOnly(at.dynamics))};}
-    catch(error){if(stopped())return;outcome={row,values,problem:error instanceof Error?error.message:String(error)};}
-    done(outcome);
+    const rows:number[]=[],batch:ScanBatchPoint[]=[];
+    for(let row=first;row<Math.min(first+most,points.length);row++){
+      try{const at=sceneAtPoint(scene,preview.axes,points[row]!);rows.push(row);batch.push({scene:at,settings:endOnly(at.dynamics)});}
+      catch(error){done({row,values:points[row]!,problem:why(error)});}
+    }
+    const open=new Set(rows);
+    try{await solve(batch,(point,outcome)=>{const row=rows[point]!;if(stopped()||!open.delete(row))return;done({row,values:points[row]!,...outcome});});}
+    catch(error){if(stopped())return;for(const row of open)done({row,values:points[row]!,problem:why(error)});}
   }
 }

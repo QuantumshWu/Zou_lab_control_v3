@@ -274,6 +274,25 @@ test('a motion solve names the quantities the solver controls only when its call
  assert.equal(Object.hasOwn(mock.calls[2].body.options,'control'),false);client.cancel();await assert.rejects(still,{name:'AbortError'});
 });
 
+test('a batch sends its points in one request and takes each as it ends, in whatever order; a point that fails is that point alone',async t=>{
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'batch'});t.after(()=>client.dispose());
+ const scene=scenario(),points=[0,1,2].map(()=>({scene,settings:scene.dynamics})),ended=[];
+ const pending=client.solveBatch(points,undefined,(point,outcome)=>ended.push([point,outcome.result?.timesUs.length,outcome.problem]));await waitCalls(mock,1);
+ const body=mock.calls[0].body,request=body.request;assert.equal(body.batch.length,3);assert.equal(body.scene,undefined);
+ assert.equal(body.batch[1].options.includeMean,false);assert.equal(body.batch[1].options.control,undefined);
+ const stream=streamReply(mock.calls[0]);
+ stream.send({type:'stage',data:{request,point:0,stage:{}}});
+ stream.send({type:'point',data:{request,point:2,result:trajectoryOnly(fixture(scene))}});
+ stream.send({type:'point',data:{request,point:0,error:'no convergence'}});
+ stream.send({type:'point',data:{request,point:1,result:fixture(scene)}});
+ stream.send({type:'result',data:{request,points:3}});stream.close();await pending;
+ assert.deepEqual(ended[0],[2,3,undefined]);assert.deepEqual(ended[1],[0,undefined,'no convergence']);
+ assert.equal(ended[2][0],1);assert.match(ended[2][2],/长期布居与本次请求不符/);
+ // Cancelled: the batch ends as cancelled, and what its stream still carries is not taken.
+ const later=[],stopped=client.solveBatch(points,['temperature'],point=>later.push(point)),refused=assert.rejects(stopped,{name:'AbortError'});await waitCalls(mock,2);
+ client.cancel();await refused;assert.equal(mock.calls[1].init.signal.aborted,true);assert.deepEqual(later,[]);
+});
+
 test('rapid edits debounce to only the last immutable scene snapshot',async t=>{
   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:20,clientId:'debounce'});t.after(()=>client.dispose());
   const scene=scenario();scene.dynamics.quality='verified';const first=client.solve(scene,scene.dynamics).catch(error=>error);
