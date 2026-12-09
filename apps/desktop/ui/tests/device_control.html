@@ -1,6 +1,8 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Device Control Live regression tests</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../dist/scale.js"></script>
 <pre id="result">pending</pre>
 <script src="visual_invariants.js"></script>
 <script type="module">
@@ -285,6 +287,11 @@ try {
    const t=setup({live:false});
    t.type('7');await wait();
    equal([t.row().querySelector('.control-status .status-text').textContent,t.row().querySelector('.field-control').classList.contains('pending')],['Not applied',true],'typed, not applied');
+ });
+ await check('every column stands on its heading: a reading, a switch, a box, Live, Apply and Status (visual_invariants.js (x))',async()=>{
+   const t=setup({live:false,fields:[{kind:'boolean',allow_none:false,current:false,desired:false,current_text:'Off',live_write:false,limits_text:''},{unit:'MHz',current:80,desired:80,current_text:'80'}]});
+   t.row().querySelector('.field-control .switch').click();t.type('85',1);await fitted();
+   const failures=window.visualInvariants.columns(t.view.root);assert(!failures.length,failures.join(' | '));
  });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
 } catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}

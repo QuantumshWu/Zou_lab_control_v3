@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The Pulse tables stand on their headings</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../dist/scale.js"></script>
+<pre id="result">pending</pre>
+<script src="visual_invariants.js"></script>
+<script type="module">
+// Run with tools/test_ui.ps1. The Config page's bindings and value file, and the Target page's digital and DAC lists, under
+// the real style sheet: every column stands on its heading's edge (visual_invariants.js (x)). No editor runs; the
+// state is written here.
+import {ConfigPage, TargetPage} from '../dist/pulse/pages.js';
+const assert = (condition, message) => { if (!condition) throw Error(message); };
+const results=[];
+const check=async(name,test)=>{await test();results.push(name)};
+const frame=()=>new Promise(resolve=>setTimeout(resolve,50));
+const host=document.createElement('div');host.style.cssText='width:1100px;height:900px;display:flex;flex-direction:column';document.body.append(host);
+const config={file_path:'C:\values\mot.json',dirty:false,entries:[['cooling_detuning','-12.5','MHz'],['repump_power','0.8','mW']],available_names:['cooling_detuning','repump_power'],
+  bindings:[['duration:3','Cooling.duration','cooling_detuning','1 ms','-12.5','Applied'],['bracket_count:b1','Loop.repeats','','3','','Default']],
+  active_path:'C:\values\mot.json',busy:false,binding_groups:[],parked:[],enabled:true,error:'',directory:null};
+const target={records:[{key:'digital_1',kind:'digital',signal:'cooling_ttl',endpoints:['endpoint:digital_1'],clock_key:null,clock_endpoint:null},
+  {key:'dac_1',kind:'dac',signal:'coil_current',endpoints:['endpoint:dac_1[0]','endpoint:dac_1[1]'],clock_key:'dac_1_clock',clock_endpoint:'endpoint:dac_1_clock'}],
+  editable:true,caption:'',reserved:[],feedback:'',feedback_word:'idle',width_rules:{digital:[1,1,1],dac:[1,2,16]}};
+try {
+ await check('the Config page: the bindings and the value file stand on their headings',async()=>{
+   const page=new ConfigPage(()=>0);host.replaceChildren(page.root);page.update({config,has_pulse:true});await frame();
+   assert(page.root.querySelectorAll('.pulse-config-binding:not(.head)').length===2,'two bindings');
+   const failures=window.visualInvariants.columns(page.root);assert(!failures.length,failures.join(' | '));
+ });
+ await check('the Target page: the digital and DAC lists stand on their headings',async()=>{
+   const page=new TargetPage(()=>0);host.replaceChildren(page.root);page.update({target,has_pulse:true});await frame();
+   assert(page.root.querySelectorAll('.pulse-target-row:not(.head)').length===2,'two rows');
+   const failures=window.visualInvariants.columns(page.root);assert(!failures.length,failures.join(' | '));
+ });
+ document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
+} catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}
+</script>

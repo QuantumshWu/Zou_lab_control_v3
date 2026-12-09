@@ -1,7 +1,7 @@
 // Visual invariants every fluent page keeps, checked headless (a classic script: a test page loads it with
 // <script src>, a CDP test evaluates its text; both then call window.visualInvariants).
 //
-//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv)-(viii) under `root` (default document)
+//   check(root?, options?) -> string[]   every failure of rules (i), (ii), (iv)-(x) under `root` (default document)
 //   textPlace(node)          -> place    where a text box's or a field's text stands: {capCentre, left, right, align}
 //   samePlace(a, b, name)    -> string[] rule (iii): one text shown, then typed into, stands in one place
 //
@@ -34,6 +34,10 @@
 //        back from a device, give that 32-bit float back (0.10000000149011612 is 0.1).  Fewer (a box rounding a long
 //        decimal to its width, "≈ 0.1") is fine.  `numberTails(root)` checks this rule alone (a page without
 //        fluent's styles).
+//  (x)   a table's column stands on its heading's edge: in every row, what the column holds starts where its heading's
+//        words start (a heading set right: ends where they end; centred: is centred under them), within half a px --
+//        a control by its frame (a box's border, a switch's track, a dot), a formula by its box, words by their letters.  Headings:
+//        COLUMN_HEADS; what a row holds in the column is everything drawn within the heading's own box across.
 //
 // A page opens each of its popups and dialogs and checks again: they are their own layer for (i), and (vi), (vii)
 // look inside them as anywhere.
@@ -56,6 +60,11 @@
     ".scene-panel", ".scene-list", ".inspector-panel", ".inspector-body", ".tab-page", ".details-card", ".monitor-tree"].join(", ");
   const SCROLL_X = [".table-view", ".lanes", ".flow-graph", ".log-text", ".dt-viewport", ".pulse-timeline", ".pulse-table-body",
     ".pulse-preview-surface", ".slm-plot-scroll", ".point-review-plot"].join(", ");
+  /** Column headings (rule (x)) and, for each, the table they head (the nearest of TABLES above it). */
+  const COLUMN_HEADS = ".column-heading, .table-row.head > .table-cell, .dt-columns .dt-head, .pulse-config-row.head > *, .pulse-config-binding.head > span, .pulse-target-row.head > span";
+  const TABLES = ".control-table, .table-view, .data-table, .pulse-config-table, .pulse-config-bindings, .pulse-target-card";
+  /** What a cell draws, measured by its frame: a control or a mark (rule (x)); words are measured by their letters. */
+  const FRAMED = "input:not([type=hidden]), select, .switch .track, .dot, .check-combo, .segmented, button:not(.switch):not(.step):not(.step-chip):not(.pulse-badge)";
   const metrics = new Map();
   const context = document.createElement("canvas").getContext("2d");
 
@@ -339,7 +348,78 @@
     return failures;
   }
 
-  /** Rules (i), (ii), (iv)-(viii) under `root`; `ignore` drops failures whose words match it (each a reason given). */
+  /** What a table draws (rule (x)): each framed control or mark by its frame, each line of words by its letters -- a
+   * cell typed into by its typed words (they stand where the shown words stood, rule (iii)), a tree's cell by where
+   * its top rows start (the disclosure's place, kept where a row folds nothing; a deeper row is indented by design). */
+  function drawn(table) {
+    const items = [];
+    for (const cell of table.querySelectorAll(".table-cell.tree")) {
+      const [indent, fold] = cell.children;
+      if (shown(cell) && fold && indent.getBoundingClientRect().width < TOLERANCE) items.push({ node: fold, box: fold.getBoundingClientRect() });
+    }
+    // A formula (KaTeX) by its own box: its glyphs stand inside the struts and spacing it lays them in.
+    for (const formula of table.querySelectorAll(".katex")) if (shown(formula)) items.push({ node: formula, box: formula.getBoundingClientRect() });
+    for (const input of table.querySelectorAll(".table-cell.editing > input")) {
+      if (!shown(input)) continue;
+      const place = fieldText(input), frame = input.getBoundingClientRect();
+      items.push({ node: input, box: { left: place.left, right: place.right, top: frame.top, bottom: frame.bottom } });
+    }
+    for (const node of table.querySelectorAll(FRAMED)) {
+      if (node.closest(".spin button, .combo button, .segmented button, .table-cell.tree, .table-cell.editing") || !shown(node)) continue;
+      const frame = node.matches("input") && node.parentElement.matches(".spin") ? node.parentElement
+        : node.matches("select") && node.parentElement.matches(".combo") ? node.parentElement : node;
+      items.push({ node, box: frame.getBoundingClientRect() });
+    }
+    const walker = document.createTreeWalker(table, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() && text.parentElement
+      && !text.parentElement.closest("script, style, option, svg, button, select, .check-combo, .switch, .table-cell.tree, .katex") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      if (!shown(text.parentElement)) continue;
+      // Where the words are laid, seen or scrolled away: a column's place does not depend on the viewport.
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      for (const rect of range.getClientRects()) if (rect.width >= TOLERANCE) items.push({ node: text, box: rect });
+    }
+    return items;
+  }
+
+  /** Rule (x): each column under its heading's edge. */
+  function columns(root) {
+    const failures = [], tables = new Map();
+    for (const head of root.querySelectorAll?.(COLUMN_HEADS) ?? []) {
+      if (!shown(head) || !head.textContent.trim()) continue;
+      const table = head.closest(TABLES) ?? head.parentElement;
+      if (!tables.has(table)) tables.set(table, drawn(table));
+      const band = head.getBoundingClientRect(), own = getComputedStyle(head);
+      const align = ["flex-end", "flow-end", "end", "right"].includes(own.justifyContent) || ["right", "end"].includes(own.textAlign) ? "right"
+        : own.justifyContent === "center" || own.textAlign === "center" ? "centre" : "left";
+      const first = document.createTreeWalker(head, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT }).nextNode();
+      if (!first) continue;
+      const range = document.createRange();
+      range.selectNodeContents(first);
+      const words = range.getBoundingClientRect();
+      const edge = align === "right" ? words.right : align === "centre" ? (words.left + words.right) / 2 : words.left;
+      // The heading's own row is no row of the column; what the column holds lies within the heading's box across.
+      const headRow = head.closest(".table-row, .pulse-config-row, .pulse-config-binding, .pulse-target-row, .dt-columns") ?? head;
+      const items = tables.get(table).filter(({ node, box }) => !headRow.contains(node) && !node.parentElement?.closest(COLUMN_HEADS)
+        && box.left >= band.left - 1 && box.right <= band.right + 1 && box.top >= band.bottom - TOLERANCE);
+      // One row: what stands on one line (its middles within half a control of each other).
+      items.sort((a, b) => (a.box.top + a.box.bottom) - (b.box.top + b.box.bottom));
+      const rows = [];
+      for (const item of items) {
+        const middle = (item.box.top + item.box.bottom) / 2, last = rows.at(-1);
+        if (last && middle - last.middle <= controlHeight() / 2) last.items.push(item); else rows.push({ middle, items: [item] });
+      }
+      for (const { items: row } of rows) {
+        const first = row.reduce((a, b) => b.box.left < a.box.left ? b : a), last = row.reduce((a, b) => b.box.right > a.box.right ? b : a);
+        const at = align === "right" ? last.box.right : align === "centre" ? (first.box.left + last.box.right) / 2 : first.box.left;
+        if (Math.abs(at - edge) > TOLERANCE)
+          failures.push(`(x) under ${describe(head)} (${align}) ${describe(align === "right" ? last.node : first.node)} ${align === "centre" ? "is centred" : align === "right" ? "ends" : "starts"} ${Math.abs(at - edge).toFixed(1)} px ${at > edge ? "right" : "left"} of its heading's words`);
+      }
+    }
+    return failures;
+  }
+
+  /** Rules (i), (ii), (iv)-(x) under `root`; `ignore` drops failures whose words match it (each a reason given). */
   /** Rule (ix): no number box shows digits past its number's spelling. */
   function numberTails(root = document) {
     const failures = [];
@@ -364,9 +444,9 @@
   }
 
   function check(root = document, options = {}) {
-    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root), ...splits(root), ...numberTails(root)];
+    const failures = [...overlaps(root), ...centred(root), ...seated(root), ...baselines(root), ...contained(root), ...scrolls(root), ...splits(root), ...numberTails(root), ...columns(root)];
     return options.ignore ? failures.filter(failure => !options.ignore.some(pattern => pattern.test(failure))) : failures;
   }
 
-  window.visualInvariants = { check, textPlace, samePlace, texts, numberTails };
+  window.visualInvariants = { check, textPlace, samePlace, texts, numberTails, columns };
 })();

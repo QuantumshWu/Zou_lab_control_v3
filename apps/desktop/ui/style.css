@@ -162,13 +162,11 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .control-table .spin { flex: 1 1 auto; width: var(--spin-hint-w); max-width: none; }
 .control-table .spin.step-hint { width: calc(var(--spin-hint-w) + var(--chip-reserve)); }
 .column-heading { display: flex; align-items: center; color: var(--muted-ink); white-space: nowrap; padding-bottom: var(--cap-lift); }
-.column-heading.right { justify-content: flex-end; }
 .column-heading.centre { justify-content: center; }
-/* A heading over fields starts where their text does (as the Pulse tables' heads). */
-.column-heading.field { padding-left: var(--field-text-inset); }
-/* ElidedLabel(align right): a reading longer than its column ends in an ellipsis; an on/off reading
- * leads with its dot, as a status does, so it reads as the device's state and never as the switch's label. */
-.control-current { display: flex; align-items: center; justify-content: flex-end; gap: var(--dot-gap); min-width: 0; font-variant-numeric: tabular-nums; }
+/* A reading on its column's start, as its heading (a table's column stands on its heading's edge); one longer than
+ * its column ends in an ellipsis; an on/off reading leads with its dot, as a status does, so it reads as the
+ * device's state and never as the switch's label. */
+.control-current { display: flex; align-items: center; gap: var(--dot-gap); min-width: 0; font-variant-numeric: tabular-nums; }
 /* A range wider than the window leaves for it ends in an ellipsis (its tooltip says it whole). */
 .control-limits { padding-bottom: var(--cap-lift); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .control-live { display: flex; justify-content: center; }
@@ -528,7 +526,7 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* v2 config_view: each column as wide as what it holds -- the field column its
  * widest label, the Config name and the two values fixed, the status the rest;
  * the rows share the columns (subgrid). Default's words stand a section gap
- * after the name boxes; the Config name header over its boxes' text. */
+ * after the name boxes; every header on its column's edge (the Config name's on its boxes' frames). */
 .pulse-config-bindings { display: grid; gap: var(--row-gap); align-items: center;
   grid-template-columns: fit-content(var(--pulse-bound-label-max)) var(--pulse-config-name-w) calc(var(--pulse-config-value-w) + var(--pulse-default-indent)) var(--pulse-config-value-w) minmax(0, 1fr); }
 .pulse-config-bindings > p { grid-column: 1 / -1; }
@@ -541,7 +539,6 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-config-binding > span { padding-bottom: var(--cap-lift); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* column_header_label: semibold MUTED_INK on its row's line. (Not `.header`, the Task Console's header row.) */
 .pulse-config-binding.head > span { font-weight: var(--heading-weight); color: var(--muted-ink); }
-.pulse-config-binding.head > :nth-child(2) { padding-left: var(--field-text-inset); }
 .pulse-config-binding.parked > :first-child, .pulse-config-binding.parked > :last-child { color: var(--muted-ink); }
 /* The value file: Name and Value as wide as they hold, the number set right; Unit closes the row. */
 .pulse-config-table { padding: 0 !important; gap: 0 !important; display: grid !important; grid-template-columns: max-content max-content minmax(0, 1fr); }
@@ -597,7 +594,7 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-target-row.dac { grid-template-columns: minmax(0, 1fr) var(--pulse-dac-width-w) minmax(0, 2fr) minmax(0, 1fr) var(--control); }
 .pulse-dac-width { display: flex; min-width: 0; }
 .pulse-dac-width > input { flex: 1; min-width: 0; }
-.pulse-target-row.head > span { color: var(--muted-ink); font-weight: var(--heading-weight); padding-left: var(--field-text-inset); padding-bottom: var(--cap-lift); }
+.pulse-target-row.head > span { color: var(--muted-ink); font-weight: var(--heading-weight); padding-bottom: var(--cap-lift); }
 .pulse-target-row.head { min-height: var(--control); }
 
 /* ---------- SLM Editor (zlc_atom devices/slm/editor.py SlmEditorControl) ---------- */
