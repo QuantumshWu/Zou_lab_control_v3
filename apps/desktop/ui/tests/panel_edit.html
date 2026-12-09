@@ -6,7 +6,7 @@
 <pre id="result">pending</pre>
 <div id="host"></div>
 <script type="module">
-// Run with tools/test_ui.ps1. The Edit page's Save figure under the real style sheet and the real dialog: a host
+// Run with tools/test_ui.ps1. The Edit page's Save figure (its rows: views/save_figure.ts, `view.saving`) under the real style sheet and the real dialog: a host
 // that finds the image or the archive already there writes nothing and answers {exists: [...]}; the page lists those
 // files and asks Overwrite (the same save again, told to overwrite) or Cancel (nothing more sent). Every request is recorded.
 import {PanelEditView} from '../dist/views/panel_edit.js';
@@ -31,12 +31,12 @@ const button=(text)=>[...dialog().querySelectorAll('button')].find(node=>node.te
 const IMAGE=`${DAY}\\scan.png`,ARCHIVE=`${DAY}\\scan.npz`;
 try {
  await check('a typed name is saved as typed, not told to overwrite',async()=>{
-   view.autoName.click();
-   view.name.value='scan';
-   view.name.dispatchEvent(new Event('input'));
-   assert(!view.saveFigure.disabled,'Save figure is disabled');
+   view.saving.autoName.click();
+   view.saving.name.value='scan';
+   view.saving.name.dispatchEvent(new Event('input'));
+   assert(!view.saving.command.disabled,'Save figure is disabled');
    answers.push([IMAGE,ARCHIVE]);
-   view.saveFigure.root.click();
+   view.saving.command.root.click();
    await settle();
    equal(requests,[{action:'save',panel:'edit-panel-1',path:IMAGE}],'the save');
    assert(!dialog(),'a dialog for files that were not there');
@@ -44,7 +44,7 @@ try {
  });
  await check('files already there are listed, and Overwrite sends the same save told to overwrite',async()=>{
    answers.push({exists:[IMAGE,ARCHIVE]},[IMAGE,ARCHIVE]);
-   view.saveFigure.root.click();
+   view.saving.command.root.click();
    await settle();
    assert(dialog()?.open,'no dialog');
    equal(dialog().querySelector('.dialog-title').textContent,'Files already exist','title');
@@ -59,7 +59,7 @@ try {
  });
  await check('Cancel sends nothing more and says nothing was saved',async()=>{
    answers.push({exists:[ARCHIVE]});
-   view.saveFigure.root.click();
+   view.saving.command.root.click();
    await settle();
    equal(dialog().querySelector('.dialog-title').textContent,'File already exists','title');
    equal(dialog().querySelector('.dialog-text').textContent,`scan.npz\nis already in ${DAY}\n\nOverwrite it?`,'the file');
@@ -71,11 +71,11 @@ try {
    equal(notes.at(-1),'nothing was saved; scan.npz kept','the note');
  });
  await check('an auto name already there is asked about too, and Overwrite saves that name, not the next one',async()=>{
-   view.autoName.click();
-   const path=view.file.text;
+   view.saving.autoName.click();
+   const path=view.saving.file.text;
    assert(/\\Camera_\d{8}_\d{6}\.png$/.test(path),`auto name ${path}`);
    answers.push({exists:[path]},[path,path.replace(/png$/,'npz')]);
-   view.saveFigure.root.click();
+   view.saving.command.root.click();
    await settle();
    equal(requests.at(-1),{action:'save',panel:'edit-panel-1',path},'the save');
    button('Overwrite').click();
@@ -96,15 +96,15 @@ try {
  document.getElementById('host').append(viewerEdit.root);
  viewerEdit.update({id:'edit-figure-1-1',kind:'image',frame:{width:12,height:8,sequence:1},controls:[],binding:{signal:'@figure/1/data'},
    edit:{panel:'figure-1-1',at_ms:0,revision:1,advanced:false,shape:[8,12],status:'frozen and ready to save'}},'data',[],DAY);
- viewerEdit.autoName.click();
- viewerEdit.name.value='viewer';
- viewerEdit.name.dispatchEvent(new Event('input'));
+ viewerEdit.saving.autoName.click();
+ viewerEdit.saving.name.value='viewer';
+ viewerEdit.saving.name.dispatchEvent(new Event('input'));
  const SHOWN=`${DAY}\\viewer.png`,HELD=`${DAY}\\viewer.npz`;
  // A transport answer comes on a later turn than the post; the dialog after it.
  const arrive=async()=>{await settle();await settle();await settle();};
  await check('Figure Viewer: a fresh name is saved and says so',async()=>{
    replies.push([SHOWN,HELD]);
-   viewerEdit.saveFigure.root.click();
+   viewerEdit.saving.command.root.click();
    await arrive();
    equal(posted.map(({id,...command})=>command),[{action:'save',panel:'edit-figure-1-1',path:SHOWN}],'the save');
    assert(!dialog(),'a dialog for files that were not there');
@@ -112,7 +112,7 @@ try {
  });
  await check('Figure Viewer: the same name asks, and Cancel sends nothing more',async()=>{
    replies.push({exists:[SHOWN,HELD]});
-   viewerEdit.saveFigure.root.click();
+   viewerEdit.saving.command.root.click();
    await arrive();
    assert(dialog()?.open,'no dialog');
    equal(dialog().querySelector('.dialog-text').textContent,`viewer.png\nviewer.npz\nare already in ${DAY}\n\nOverwrite them?`,'the files');
@@ -123,7 +123,7 @@ try {
  });
  await check('Figure Viewer: Overwrite sends the same save told to overwrite',async()=>{
    replies.push({exists:[SHOWN,HELD]},[SHOWN,HELD]);
-   viewerEdit.saveFigure.root.click();
+   viewerEdit.saving.command.root.click();
    await arrive();
    button('Overwrite').click();
    await arrive();
