@@ -530,7 +530,12 @@ impl Renderer {
             let identity = series_identity(&overlay.group_key);
             let Some(topology) = self.fit.topology(&(self.fit_facet_index(axes), identity.clone())).cloned() else { continue };
             let slots = &topology.slots;
-            let chosen = selected.iter().find(|(a, _)| *a == axes).is_some_and(|(_, id)| *id == identity);
+            // A curve's fit is of its first series and carries no group key (`fit_selection`: `curve.series.first()`,
+            // `group_key: vec![]`): where the curves are groups it is that first series' fit, shown while that series
+            // is the one in focus -- compared by its key alone it was never the chosen one, and its words never shown.
+            let first = self.curve.series_lines.get(&axes).and_then(|records| records.first()).map(|record| record.1.clone());
+            let chosen = selected.iter().find(|(a, _)| *a == axes)
+                .is_some_and(|(_, id)| *id == identity || (overlay.group_key.is_empty() && first.as_ref() == Some(id)));
             let label = group_label(&overlay);
             let colour = (!overlay.group_key.is_empty()).then(|| cycle[series_slot(&overlay.group_key, cycle.len())].to_owned());
             let data_line = self.curve.series_indices.get(&axes).and_then(|v| v.iter().find(|(id, _)| *id == identity).map(|(_, i)| *i))
