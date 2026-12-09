@@ -5,6 +5,8 @@
 // and its pictures are the experiment windows'. Nothing here draws.
 import {Transport} from '../../desktop/ui/src/transport.js';
 import {PanelBoard} from '../../desktop/ui/src/views/board.js';
+import {SaveFigure} from '../../desktop/ui/src/views/save_figure.js';
+import {Dialog} from '../../desktop/ui/src/fluent/index.js';
 import type {PlotDataset,PlotEvent,PlotSignal} from './plot-data.js';
 
 /** A panel on the board: its name (the card's), the signal it shows, its engine size preset and the unit its
@@ -34,6 +36,7 @@ export class Plots {
   constructor(){
     this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
     this.root.append(this.refusal,this.board.root);
+    this.board.onSave=panel=>void this.save(panel);
     this.transport.attach({
       state:state=>this.board.accept(state),
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
@@ -45,6 +48,16 @@ export class Plots {
   }
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
+
+  /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
+   * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
+  private async save(panel:string):Promise<void>{
+    const dialog=new Dialog('Save figure'),rows=new SaveFigure(this.transport,panel,false);
+    const folder=await this.transport.request({action:'figure_folder'}).then(answer=>String((answer as {path?:string}|null)?.path??''),()=>'');
+    rows.update(folder,panel,true);
+    dialog.content.append(rows.rows);dialog.actions.append(rows.command.root);dialog.addAction('Close','close');
+    await dialog.open();
+  }
 
   /** The program's answer to a query of the page's own (desktop-native/src/scan.rs `scan_plan`). */
   ask(command:{action:string}&Record<string,unknown>):Promise<unknown>{return this.transport.request(command);}

@@ -25,7 +25,9 @@ use crate::session::RgbaFront as Front;
 use crate::host::read::HostRead;
 
 /// The commands the document answers itself, given the panels' targets and reads.
-const DOCUMENT_ACTIONS: [&str; 10] = ["ready", "sync_panels", "configure", "pointer", "scope_step", "focus", "reset_view", "fit", "describe", "get_fit"];
+/// `save` is the document's Save figure (`document/effects.rs`): the panel as shown, its picture and its archive -- the data, the
+/// recipe and the read's provenance -- which the desktop's Figure Viewer opens (`figure::read_document`).
+const DOCUMENT_ACTIONS: [&str; 11] = ["ready", "sync_panels", "configure", "pointer", "scope_step", "focus", "reset_view", "fit", "describe", "get_fit", "save"];
 
 /// The page's words about the pixels it was sent (`Pixels::acknowledge`): the window's, never a command of the document.
 pub const PIXEL_ACKNOWLEDGEMENTS: [&str; 3] = ["map_ready", "frame_consumed", "mappings_released"];
@@ -178,7 +180,7 @@ impl Service {
     pub fn new() -> Self {
         let services = SessionServices { renderers: Arc::new(NativeRendererFactory), fit: Arc::new(EngineFitLayer::new(Arc::new(FitEngine::default()))),
             defaults: Arc::new(Defaults::default()), registry: None, interaction: InteractionDefaults::default() };
-        Self { runtime: Runtime::new(), panels: Panels::new(), document: FigureDocument::new(services, None), accepted: json!({"panels": []}),
+        Self { runtime: Runtime::new(), panels: Panels::new(), document: FigureDocument::new(services, Some(Arc::new(crate::figure::ArchiveSaver))), accepted: json!({"panels": []}),
             prepared: BTreeMap::new(), reads: BTreeMap::new(), runs: BTreeMap::new(), sequence: 0, query: None, result: None }
     }
 
@@ -280,7 +282,7 @@ impl Service {
         if sync {
             self.panels.sync_generations(&self.runtime);
             inputs = self.panels.capture(&self.runtime, &command["targets"], &self.accepted, &overlays);
-        } else if !matches!(command["action"].as_str(), Some("describe" | "close_panel" | "ready" | "get_fit")) {
+        } else if !matches!(command["action"].as_str(), Some("describe" | "close_panel" | "ready" | "get_fit" | "save")) {
             if let Some(panel) = command["panel"].as_str() {
                 inputs = self.panels.capture(&self.runtime, &command["targets"], &self.accepted, &overlays).into_iter().filter(|input| input.panel == panel).collect();
             }

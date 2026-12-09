@@ -73,6 +73,8 @@ export class PanelBoard {
   changed: () => void = () => {};
   /** Setting's Edit (v2 Panel Edit): the board's host opens the panel's Edit page. */
   onEdit: ((panel: string) => void) | null = null;
+  /** Setting's Save figure…, for a host without Edit pages: the host shows the panel's Save figure rows (save_figure.ts). */
+  onSave: ((panel: string) => void) | null = null;
 
   constructor(private transport: Transport, id = "panels", readonly host: BoardHost = OPERATOR) {
     this.root.id = id;
@@ -643,7 +645,9 @@ export class PanelView {
     // (where its Save figure group saves it); a double click returns the view (v2's gestures).
     const edit = button("Edit", () => { this.setSettingsOpen(false); this.board.onEdit?.(this.id); });
     edit.hidden = !this.board.onEdit || isEdit(this.id);
-    actions.append(edit, element("span", "spacer"), remove);
+    const save = button("Save figure…", () => { this.setSettingsOpen(false); this.board.onSave?.(this.id); });
+    save.hidden = !this.board.onSave;
+    actions.append(edit, save, element("span", "spacer"), remove);
     this.form.append(this.held, ...SECTIONS.map(([key]) => this.titles.get(key)!), actions);
     body.append(this.settingsStatus, this.form);
     this.settings.append(header, body);
