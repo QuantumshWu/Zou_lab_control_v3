@@ -1,6 +1,8 @@
 // Shared request-local scheduling for Node and native IPC transports.
 const failure=(message,status=503,code="solver-unavailable")=>Object.assign(new Error(message),{status,code});
 const cancelled=()=>failure("已取消被更新参数替代的求解。",409,"superseded");
+/** A request refused before any lane takes it: its promise rejects, and it is never dispatched (`submit`). */
+const refused=error=>({promise:Promise.reject(error),dispatched:new Promise(()=>{}),cancel:()=>{}});
 
 export function createNativeServiceClass(NativeLane){
 return class NativeService {
@@ -15,11 +17,11 @@ return class NativeService {
    * waiting behind another -- a lane has one worker -- has no deadline of its own (the job ahead has one), and
    * `dispatched` resolves at that moment, for a transport that keeps a deadline of its own (native-fetch.mjs). */
   submit(payload,token,onProgress,onStage,onPoint){
-    if(this.closed)return {promise:Promise.reject(failure('Service is shutting down.')),cancel:()=>{}};
+    if(this.closed)return refused(failure('Service is shutting down.'));
     const previousSequence=this.seen.get(token.clientId);
-    if(previousSequence!==undefined&&token.sequence<=previousSequence)return {promise:Promise.reject(cancelled()),cancel:()=>{}};
+    if(previousSequence!==undefined&&token.sequence<=previousSequence)return refused(cancelled());
     const previous=this.current.get(token.clientId);if(previous)this.cancel(previous,cancelled());
-    if(this.current.size>=8)return {promise:Promise.reject(failure('求解请求过多，请稍后重试。',429,'queue-full')),cancel:()=>{}};
+    if(this.current.size>=8)return refused(failure('求解请求过多，请稍后重试。',429,'queue-full'));
     this.seen.delete(token.clientId);this.seen.set(token.clientId,token.sequence);
     if(this.seen.size>128)for(const id of this.seen.keys())if(!this.current.has(id)){this.seen.delete(id);break;}
     // Requests are serial per lane: meanOnly means run on the mean lane,

@@ -113,6 +113,12 @@ test('Worker sends the identical complete model, finite jobs to the trajectory l
   assert.ok(!('populationTolerance' in requests.at(-1).options));assert.equal(requests.at(-1).lane,'mean');
   const mean=normalizeDynamicsResult(events.find(e=>e.channel==='mean'&&e.kind==='response').data,old);
   assert.equal(mean.timesUs.length,1);assert.equal(mean.mean.converged,true);
+  // A request no newer than one already served is refused before any lane takes it: answered as superseded, never
+  // dispatched (no deadline starts) -- not a reading of the refusal's missing `dispatched` (2026-12-09).
+  await worker.receive({kind:'solve',channel:'stale',request:{...request,request:{clientId:'worker-test',sequence:1}}});
+  for(let i=0;i<50&&!events.some(e=>e.channel==='stale'&&e.kind==='response');i++)await tick();
+  const stale=events.filter(e=>e.channel==='stale');
+  assert.deepEqual(stale.map(e=>[e.kind,e.status,e.data?.code]),[['response',409,'superseded']]);
   await worker.receive({kind:'shutdown'});assert.equal(events.at(-1).kind,'shutdown-complete');
 });
 
