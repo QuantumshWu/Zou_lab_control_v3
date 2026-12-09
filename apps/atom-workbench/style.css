@@ -261,9 +261,15 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* 扫描 (ui-design.md §6.25): the run in a line, the lab's scan plan editor, then Start or Stop and how far the scan is. */
 .scan-run { color: var(--muted-ink); }
 .scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); }
-.scan-commands { display: flex; align-items: center; gap: var(--section-gap); }
+.scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
 .scan-progress { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.scan-course { flex: 1 1 0; flex-wrap: wrap; row-gap: var(--row-gap); overflow: visible; }
+.scan-course .course { flex-wrap: wrap; gap: var(--row-gap) calc(3 * var(--row-gap)); }
+/* A scan's points under way: each with the step it is at beside it (the one-line course keeps it in the tooltip). */
+.scan-course .course-node { grid-template-columns: var(--dot) auto auto; }
+.scan-course .course-detail { display: inline; grid-row: 1; grid-column: 3; margin-left: var(--dot-gap); color: var(--muted-ink); }
+.solve-progress.parallel .course-link { display: none; }
 .scan-hint { margin: 0; color: var(--muted-ink); }
 .scan-hint[hidden] { display: none; }
 .monitor-tree { display: grid; gap: var(--row-gap); padding-bottom: var(--row-gap); }

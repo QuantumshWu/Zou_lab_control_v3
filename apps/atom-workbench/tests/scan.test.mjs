@@ -87,8 +87,12 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
  const power=point=>[point.scene.lasers.find(l=>l.id==='pgc').powerMW,point.settings.samples];
  // One batch: the point its knob refuses never reaches the solver; the others end in the solver's order, one of them failing.
  const batches=[],ended=[];
- await runScan(scene,preview,8,async(points,tell)=>{batches.push(points.map(power));tell(2,{result:{tag:'c'}});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
-  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false);
+ // What a point under way sends reaches the scan by the point's row, until the point ends.
+ const seen=[];
+ await runScan(scene,preview,8,async(points,tell,under)=>{batches.push(points.map(power));under.stage(1,{step:'pilot'});tell(2,{result:{tag:'c'}});under.stage(2,{step:'product'});under.checkpoint(0,{tag:'so far'});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
+  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false,
+  {begun:(row,values)=>seen.push(['begun',row,values[0]]),stage:(row,stage)=>seen.push(['stage',row,stage.step]),checkpoint:(row,result)=>seen.push(['checkpoint',row,result.tag])});
+ assert.deepEqual(seen,[['begun',0,50],['begun',2,150],['begun',3,200],['stage',2,'pilot'],['checkpoint',0,'so far']]);
  assert.deepEqual(batches,[[[.05,2],[.15,2],[.2,2]]]);
  assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ P/);
  assert.deepEqual(ended.slice(1),[[3,'c',undefined],[0,undefined,'no convergence'],[2,'b',undefined]]);

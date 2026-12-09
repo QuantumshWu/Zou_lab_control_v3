@@ -42,7 +42,9 @@ export type CourseState='done'|'current'|'pending';
 export interface CourseNode {key:string;label:string;detail:string;state:CourseState;title:string}
 /** The course as shown: its nodes in order; beside them the gauge -- 1 at the targets or within them -- with its words,
  * none before a checkpoint or a batch; and the words on what the step in progress is at. */
-export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:string;title:string};words:string}
+export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:string;title:string};words:string;
+  /** The nodes stand side by side (a scan's points under way), not one after another: no line joins them. */
+  parallel?:boolean}
 
 /** Each step's name and what it does. */
 const STEPS:Record<SolveStep,{label:string;does:string}>={
@@ -127,6 +129,18 @@ export function courseView(course:Course,nowMs:number):CourseView{
   return {nodes,...(gauge?{gauge}:{}),words};
 }
 
+/** A scan as it runs, in the course's own view (the user, 12-08: the scan's progress was not to be seen, and the points
+ * appear in the order they end): a node for each point under way -- its values, and the step its own course is at
+ * (a batch's trajectories with it) --, side by side; the gauge is the points that ended, of all. */
+export function scanCourseView(under:readonly {key:string;label:string;course:Course}[],done:number,total:number,nowMs:number):CourseView{
+  const nodes=under.map(({key,label,course}):CourseNode=>{
+    const view=courseView(course,nowMs),now=currentStep(course),batch=now.step==='product'?course.stages.at(-1)?.stage.batch:undefined;
+    return {key,label,detail:`${STEPS[now.step].label}${batch?` ${batch.trajectories}/${batch.want}`:''}`,state:'current',
+      title:[STEPS[now.step].does,`已用 ${clockWords(nowMs-course.startedAt)}`,view.words,view.gauge?.words??''].filter(Boolean).join(' · ')};
+  });
+  return {nodes,parallel:true,gauge:{fraction:total?done/total:0,words:`${done}/${total} 点`,title:'已算完的点 / 全部；哪个点先算完就先画出来，不按扫描的次序'},words:nodes.length?`在算 ${nodes.length} 点`:''};
+}
+
 /** One node's view: a dot, its words and the line under them. */
 class NodeView {
   readonly root=element('li','course-node');
@@ -159,6 +173,7 @@ export class CourseStrip {
   }
   show(view:CourseView|undefined):void{
     this.root.hidden=!view;if(!view)return;
+    this.root.classList.toggle('parallel',!!view.parallel);
     const nodes=this.nodes.sync(view.nodes.map(n=>n.key)),links=this.links.sync(view.nodes.slice(1).map(n=>n.key));
     view.nodes.forEach((n,i)=>nodes[i]!.show(n));
     // A link is done when the node it leads to is reached or in progress.
@@ -171,6 +186,6 @@ export class CourseStrip {
     }
     setText(this.words,view.words);
     // The whole course in the root's tooltip: on the status line it is one line, cut where the line is short.
-    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label} ${n.detail}`:n.label).join(' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
+    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label} ${n.detail}`:n.label).join(view.parallel?'；':' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
   }
 }

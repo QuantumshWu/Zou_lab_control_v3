@@ -11,6 +11,8 @@ import type {ScanPlotAxis} from './plot-data.js';
 import type {Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
+import {CourseStrip,scanCourseView,type Course,type CourseView} from './solve-progress.js';
+import {remainingWords} from './format.js';
 import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
@@ -20,7 +22,10 @@ export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string
   starting():void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
  * (those without a result with why), and whether it still runs. */
-export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];running:boolean}
+export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];running:boolean;
+  /** The points under way, by their row: each with its values in words, its course as a single solve keeps one, and
+   * its latest checkpoint's estimate of the time left (ms) with when it came. */
+  under:Map<number,{label:string;course:Course;left?:{ms:number;at:number}}>}
 
 const EMPTY='{"axes":[]}';
 const NO_PLAN:ScanPreview={rows:[],axis_facts:[],axes:[],shape:[],point_count:0,problem:''};
@@ -31,6 +36,8 @@ export class ScanSection {
   private readonly start=command('开始扫描',()=>this.run(),{role:'primary'});
   private readonly stop=command('停止',()=>this.halt());
   private readonly progress=element('span','scan-progress');
+  /** The scan's course, beside its commands: the single solve's strip (solve-progress.ts), a node a point. */
+  private readonly course=new CourseStrip();
   private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
   /** The plan text last read by the program, with its reading; the text being read now. */
   private read:{text:string;preview:ScanPreview}={text:EMPTY,preview:NO_PLAN};
@@ -44,7 +51,8 @@ export class ScanSection {
   state:ScanState|undefined;
 
   constructor(private readonly host:ScanHost){
-    const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress);
+    const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress,this.course.root);
+    this.course.root.classList.add('scan-course');
     this.root.append(this.hint,this.editor.root,commands);
   }
   private text():string{const plan=this.host.scene().scan;return plan?JSON.stringify(plan):EMPTY;}
@@ -97,14 +105,30 @@ export class ScanSection {
     this.editor.update(row,facts,running?'A scan is running':'');
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
     this.start.hidden=running||text===EMPTY;this.start.disabled=!ready;this.stop.hidden=!running;
-    const state=this.state,words=state?`${state.done}/${state.total}${state.problems.length?` · 无效 ${state.problems.length}`:''}`:'';
+    // While it runs the course says how many points ended; the count stands here once it is over.
+    const state=this.state,invalid=state?.problems.length?`无效 ${state.problems.length}`:'',words=!state?'':running?invalid:[`${state.done}/${state.total}`,...(invalid?[invalid]:[])].join(' · ');
     if(this.progress.textContent!==words)this.progress.textContent=words;
     const why=state?.problems.join('\n')??'';if(this.progress.title!==why)this.progress.title=why;
+    this.course.show(this.courseView());
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
     const none=text===EMPTY&&!facts.ports.length;this.editor.root.hidden=none;this.hint.hidden=!none;
   }
 
+  /** The running scan's course (none when no scan runs). */
+  private courseView():CourseView|undefined{
+    const state=this.state;if(!state?.running)return undefined;
+    return scanCourseView([...state.under].sort(([a],[b])=>a-b).map(([row,point])=>({key:String(row),label:point.label,course:point.course})),state.done,state.total,performance.now());
+  }
+  /** The status line's words while a scan runs: how many points ended, and the time left where every point that has
+   * not ended is under way and has said its own (the points of a batch run side by side: the longest of them). */
+  status():{words:string;changesInMs?:number}|undefined{
+    const state=this.state;if(!state?.running)return undefined;
+    const now=performance.now(),lefts=[...state.under.values()].map(point=>point.left&&point.left.ms-(now-point.left.at));
+    const all=state.under.size>0&&state.done+state.under.size===state.total&&lefts.every((ms):ms is number=>ms!==undefined);
+    const left=all?remainingWords(Math.max(1,...lefts as number[]),0):undefined;
+    return {words:['扫描中',`${state.done}/${state.total} 点`,...(left?.words?[left.words]:[])].join(' · '),changesInMs:left?.changesInMs??1000};
+  }
   /** Start: the scene and the plan as they are now, every point of the plan, each solved as a single solve is --
    * whatever the page shows. */
   private run():void{
@@ -112,22 +136,27 @@ export class ScanSection {
     if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
     this.host.starting();
     const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
-    const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
+    const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true,under:new Map()};
     let stopped=false;
     this.state=state;this.stopped=()=>{stopped=true;};
     plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
     const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
     // A batch has at most one point per logical processor of this machine (scan.ts runScan).
-    void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended)=>this.solver.solveBatch(points,ended),point=>{
+    const told=()=>{this.refresh();this.host.scanChanged();};
+    void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended,under)=>this.solver.solveBatch(points,ended,under),point=>{
       plots.scan({commit:scanEvents(state.done,point.row,motion,curves,point.result)});
-      state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
+      state.under.delete(point.row);state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
       this.refresh();this.host.scanChanged();
-    },()=>stopped).finally(()=>{
-      plots.scan({seal:true});state.running=false;if(this.state===state)this.stopped=undefined;
+    },()=>stopped,{
+      begun:(row,values)=>{state.under.set(row,{label:values.map((value,k)=>`${value}${axes[k]!.unit?` ${axes[k]!.unit}`:''}`).join(', '),course:{startedAt:performance.now(),stages:[],marks:[]}});told();},
+      stage:(row,stage)=>{const point=state.under.get(row);if(!point)return;point.course.stages.push({atMs:performance.now()-point.course.startedAt,stage});told();},
+      checkpoint:(row,result)=>{const point=state.under.get(row),ms=result.metrics.estimatedRemainingMs;if(!point)return;if(ms!==undefined)point.left={ms,at:performance.now()};told();},
+    }).finally(()=>{
+      plots.scan({seal:true});state.running=false;state.under.clear();if(this.state===state)this.stopped=undefined;
       this.refresh();this.host.scanChanged();
     });
     this.refresh();this.host.scanChanged();
   }
   /** Stop: the point in hand is dropped; the points that ended stay. */
-  private halt():void{this.stopped?.();this.solver.cancel();}
+  halt():void{this.stopped?.();this.solver.cancel();}
 }

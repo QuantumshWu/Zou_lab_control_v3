@@ -153,7 +153,7 @@ const inspectorToggle=command('参数',()=>toggleInspector(),{role:'quiet'});ins
 header.append(identity,summaryLine,inspectorToggle.root,examplesCommand.root,importCommand.root,exportCommand.root);
 
 // The status strip: the solver's state, Stop while a solve runs (v3 FluentStatusStrip).
-const strip=new StatusStrip({action:['停止',()=>stopSolve()]});strip.root.id='status';strip.text.id='status-text';
+const strip=new StatusStrip({action:['停止',()=>scanBusy?scanSection.halt():stopSolve()]});strip.root.id='status';strip.text.id='status-text';
 // Two short marks on the status line, each with its place always kept, its reasons in its tooltip and in 详情, where
 // a click on it goes: outside the model's scope (ui-design.md §6.19), and an error beyond its target (§6.16) -- nothing
 // while every error is within its target.
@@ -284,6 +284,8 @@ function solverStatus():[string,StatusWord,string?]{
   const record=currentRecord(),result=record?.result,error=currentSolverError();
   // A scene without a tweezer to hold the atom is not solved.
   const refusal=solveRefusal(scene);if(refusal)return [refusal,'error'];
+  // A scan runs (no evolution beside it): how far it is, on every page.
+  const scanning=scanBusy?scanSection.status():undefined;if(scanning)return [scanning.words,'task'];
   if(error)return [`计算失败：${labelStateIds(solverText(error))}`,'error'];
   // While a solve runs nothing new is drawn; the line says how far its checkpoints have come and the time its latest
   // estimate leaves, counted down. A motion solve's error is on its course, after the line (solve-progress.ts).
@@ -337,13 +339,13 @@ function refreshStatus():void{
   if(analysisError)[text,word,elapsed]=[`参数无效：${analysisError}`,'error',undefined];
   if(notice)[text,word,elapsed]=[notice.text,notice.word,undefined];
   const busy=currentSolverBusy(),result=currentResult();refreshEvolveStart();
-  strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy);
+  strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy||scanBusy);
   // The accuracy mark: only on a finished result with an error beyond its target, its reasons in its tooltip.
   const reasons=result&&!busy&&!analysisError&&showsResult()?beyondReasons(result):[];
   keepPlace(accuracyMark.root,reasons.length>0);accuracyMark.title=reasons.join('\n');
   const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));
   // The countdown says its next value when it changes, at least once a second; the course's clock at its next second.
-  clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
+  clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,scanBusy?scanSection.status()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
   if(changes.length)countdownTimer=window.setTimeout(refreshStatus,Math.min(1000,...changes));
 }
 // ---------------------------------------------------------------- selection
@@ -1401,7 +1403,7 @@ function curveLabels(a?:Analysis):Record<string,string>{
  * its scan while it is the one shown. */
 const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLabels(),
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
-  scanChanged:()=>{const busy=!!scanSection.state?.running;if(busy!==scanBusy){scanBusy=busy;refreshStatus();}if(view==='scan')renderScan();},
+  scanChanged:()=>{scanBusy=!!scanSection.state?.running;refreshStatus();if(view==='scan')renderScan();},
   // A scan and an evolution never run together: the evolution under way is stopped as 停止 stops it.
   starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve();}});
 $('scan-controls').append(scanSection.root);
