@@ -106,7 +106,7 @@ export class ScanSection {
     const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
     // A batch has at most one point per logical processor of this machine (scan.ts runScan).
     void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended)=>this.solver.solveBatch(points,controlled,ended),point=>{
-      plots.scan({commit:scanEvents(point.row,motion,curves,point.result)});
+      plots.scan({commit:scanEvents(state.done,point.row,motion,curves,point.result)});
       state.done++;if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
       this.refresh();this.host.scanChanged();
     },()=>stopped).finally(()=>{

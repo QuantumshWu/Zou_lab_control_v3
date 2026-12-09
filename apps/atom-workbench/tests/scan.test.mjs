@@ -115,11 +115,11 @@ test('a point\'s events are the result\'s end: the total temperature with its er
  const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
  const result={timesUs:[0,1000],populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
   lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
- const events=scanEvents(7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
- assert.ok(events.every(e=>e.ordinal===7&&e.origin[0]===0&&e.origin[1]===7));
+ const events=scanEvents(2,7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
+ assert.ok(events.every(e=>e.ordinal===2&&e.origin[0]===0&&e.origin[1]===7));
  assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
  assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
  const shown=by[SCAN_SIGNALS.populations].values;
  assert.equal(shown[curves.indexOf('F:ground:2')],1);assert.equal(shown[curves.indexOf('loss')],.01);assert.equal(shown.length,signals.at(-1).cell[0].labels.length);
- for(const event of scanEvents(3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
+ for(const event of scanEvents(0,3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
 });

@@ -57,11 +57,13 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
     signal(SCAN_SIGNALS.occupation,{name:'n̄'},'axis',[...MOTION_AXES]),signal(SCAN_SIGNALS.photons,{name:'Photons'},'line',PHOTON_LINES)]:[]),
     signal(SCAN_SIGNALS.populations,{name:'Population'},'state',curves.map(id=>labels[id]??id))];
 }
-/** A point's events at row `row`: the result's last sample; a point with no result (refused, failed) is absent in
- * every signal. */
-export function scanEvents(row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
+/** The events of the point at row `row` of the plan, the `ended`-th of the scan to end (from 0): the result's last
+ * sample; a point with no result (refused, failed) is absent in every signal. The row is the events' place in the
+ * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
+ * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. */
+export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
   const last=result?result.timesUs.length-1:0,m=result?.motion,at=<T>(series:readonly T[]|undefined):T|null=>series?.[last]??null;
-  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:row,origin:[0,row],values,...(sigma?{sigma}:{})});
+  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{})});
   const photons=m?.photonsPerAtom,d2=at(photons?.D2),d1=at(photons?.D1);
   const population=(id:string):number|null=>{
     if(!result)return null;
