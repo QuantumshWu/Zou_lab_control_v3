@@ -16,7 +16,7 @@ import {oppositeDirection} from './direction.js';
 export const PGC3D={tweezerMW:3.5,tweezerWaistUm:1,coolingDetuningGamma:-6,coolingMWcm2:3,repumpMWcm2:1};
 /** Scenes 2 and 3, the lab's: the tweezer's power (mW) for its 1.5 mK depth (the default tweezer -- 852 nm, waist
  * 1.2 μm -- makes 828 μK at 4 mW, the depth linear in the power); the probe's power (mW), waist (μm), offset from
- * the zero-field F=2 → F′=3 line (MHz, red) and, in scene 2, its tilt from +y toward the tweezer's axis (°). */
+ * the zero-field F=2 → F′=3 line (MHz, red) and, in scene 2, its tilt from +z toward the tweezer's axis +x (°). */
 export const LAB={tweezerMW:7.25,probeMW:1,probeWaistUm:1000,probeOffsetMHz:-20,probeTiltDeg:4};
 /** Scene 3: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and their common
  * axis's tilt from +z toward the tweezer's axis +x (°). */
@@ -79,13 +79,18 @@ function lab(fieldG:number):{scene:Scene;probe:Laser}{
   return {scene,probe};
 }
 
-/** Scene 2, the lab's probe at zero field: the probe π -- linear along the field's reference axis z, the
- * quantization axis at zero field (ψ = 90° in its frame) -- across the tweezer along +y, tilted LAB.probeTiltDeg
- * toward its axis (the lab's geometry), retro-reflected through the mirror's λ/4 plate at its default 45°: the
- * reflection comes back linear across z (σ+ and σ− half each), with the probe a lin⊥lin pair. */
+/** Scene 2, the lab's probe at zero field, in the lab's geometry (the user's, 2026-12-09: the field and the probe
+ * along z, the repump along y): the probe along the field's axis +z -- the quantization axis at zero field --,
+ * tilted LAB.probeTiltDeg toward the tweezer's axis +x, as scene 3's is. Its polarization: a beam along z has no
+ * π light to give (its field is across z), so the choice is among σ+, σ− and their sums; it is circular of positive
+ * handedness about its own k (χ = +45°, ψ = 0), σ+ on z but for the tilt's share -- what a probe along the field
+ * is in the lab, driving the closed |2,+2⟩ → |3′,+3⟩ line from the scene's initial state |2,+2⟩, and scene 3's
+ * probe. Retro-reflected through the mirror's λ/4 plate, which keeps the handedness about the beam's own k: the
+ * reflection is σ− on z, with the probe a σ+σ− pair (linear light whose axis turns along z, no intensity
+ * standing wave). */
 function probeAtZeroField():Scene{
   const {scene,probe}=lab(0);
-  Object.assign(probe,{direction:{reference:{kind:'axis',axis:'+y'},thetaDeg:LAB.probeTiltDeg,phiDeg:0},polarizationAngleDeg:90,ellipticityDeg:0});
+  Object.assign(probe,{direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:LAB.probeTiltDeg,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:45});
   resolveSceneFrequencies(scene);
   addReflection(scene,probe).reflection!.quarterWave=true;
   return scene;

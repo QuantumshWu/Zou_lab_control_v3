@@ -477,12 +477,15 @@ test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩
   assert.deepEqual(cooling.map(l=>vector(pgc3d,l.id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]);
   assert.deepEqual(cooling.map(l=>l.ellipticityDeg),[45,45,45,45,-45,-45]);assert.deepEqual([weights(pgc3d,'cool-x'),weights(pgc3d,'cool-x-reflection')],[[0,0,1],[1,0,0]]);
   assert.deepEqual([laser(pgc3d,'repump').frequency,laser(pgc3d,'repump').intensityMWcm2],[D2(1,2,0),PGC3D.repumpMWcm2]);
-  // 光镊 + 探测光 + 回泵光 at zero field: the probe π, 1 mW in a 1 mm waist, 20 MHz red, across the
-  // tweezer; its reflection through the λ/4 plate at 45° comes back linear across the axis (lin⊥lin); the tweezer at 1.5 mK.
+  // 光镊 + 探测光 + 回泵光 at zero field: the probe along the field's axis +z tilted 4° toward the tweezer's +x, circular
+  // about its own k (σ+ on z but for the tilt's share), 1 mW in a 1 mm waist, 20 MHz red; its reflection through the λ/4
+  // plate keeps the handedness about its own k (σ− on z); the tweezer at 1.5 mK.
   const probe=scenes.probe,p=laser(probe,'probe');assert.equal(probe.fields[0].magnitudeG,0);
   assert.deepEqual(mirrors(probe),[['tweezer',null,null],['probe',null,null],['probe-reflection','probe',true],['repump',null,null]]);
   assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
-  assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[[0,1,0],[.5,0,.5],[0,1,0],LAB.tweezerMW]);
+  const lean=LAB.probeTiltDeg*Math.PI/180,turning=[(1-Math.cos(lean))**2/4,Math.sin(lean)**2/2,(1+Math.cos(lean))**2/4].map(round);
+  assert.deepEqual([vector(probe,'probe'),vector(probe,'probe-reflection')],[[Math.sin(lean),0,Math.cos(lean)],[-Math.sin(lean),0,-Math.cos(lean)]].map(v=>v.map(round)));
+  assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[turning,[...turning].reverse(),[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
   // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
   assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
