@@ -37,7 +37,10 @@ export class Transport {
     webview = window.chrome?.webview;
     /** Served to a browser by Browser sharing (share.rs): it watches, it never commands. */
     shared = document.documentElement.dataset.share === "1";
-    connected = this.shared || Boolean(window.chrome?.webview && window.ipc);
+    /** Served to a browser by a program's windowless plot service: the page receives as a shared view does
+     * (the event stream, each picture fetched) and its commands go back to the service. */
+    served = document.documentElement.dataset.served === "1";
+    connected = this.shared || this.served || Boolean(window.chrome?.webview && window.ipc);
     /** The shared view's ticket for pictures, once the operator allowed it. */
     token = "";
     /** Per panel: the newest picture told of, and whether one is on its way. */
@@ -61,7 +64,7 @@ export class Transport {
     }
     attach(handlers) {
         this.handlers = handlers;
-        if (this.shared) {
+        if (this.shared || this.served) {
             this.watch();
             return;
         }
@@ -84,7 +87,7 @@ export class Transport {
                 this.note(READ_ONLY, "warning");
             return id;
         }
-        if (!window.ipc) {
+        if (!this.served && !window.ipc) {
             this.lastError = "The native desktop connection is unavailable.";
             this.handlers?.changed();
             return id;
@@ -95,7 +98,11 @@ export class Transport {
             this.notice = null;
             this.handlers?.changed();
         }
-        window.ipc.postMessage(JSON.stringify({ id, ...command }));
+        const text = JSON.stringify({ id, ...command });
+        if (this.served)
+            void fetch("command", { method: "POST", body: text }).catch(error => { this.lastError = `The plot service is unavailable: ${error instanceof Error ? error.message : String(error)}`; this.handlers?.changed(); });
+        else
+            window.ipc.postMessage(text);
         return id;
     }
     /** Send a command whose answer the caller needs (a query): resolves with the
@@ -224,9 +231,12 @@ export class Transport {
                 this.notice = [String(message.message), "warning"];
             else if (message.type === "hello") {
                 this.token = String(message.token);
-                // The pictures are drawn at the operator's pixel ratio; they show at its size here.
-                document.documentElement.dataset.frameScale = String(Number(message.dpr) || 1);
-                this.notice = ["Shared view of the experiment computer: watching only", "idle"];
+                // A served page's pictures are drawn at its own pixel ratio (its `ready` says it).
+                if (this.shared) {
+                    // The pictures are drawn at the operator's pixel ratio; they show at its size here.
+                    document.documentElement.dataset.frameScale = String(Number(message.dpr) || 1);
+                    this.notice = ["Shared view of the experiment computer: watching only", "idle"];
+                }
             }
             else if (message.type === "closed") {
                 stream.close();
@@ -236,6 +246,10 @@ export class Transport {
             else if (message.type === "frame") {
                 this.wanted.set(String(message.panel), message);
                 void this.fetchPicture(String(message.panel));
+            }
+            else if (this.served) {
+                this.receive(message);
+                return;
             }
             else if (message.type === "state")
                 this.handlers?.state(message);

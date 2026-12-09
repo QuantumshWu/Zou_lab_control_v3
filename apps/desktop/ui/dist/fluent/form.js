@@ -2,6 +2,7 @@ import { assign, element, labelColumnWidth, setText, setTitle, token } from "./d
 import { fontOf, measurer, setMiddle, wholeText } from "./elide.js";
 import { comboFace, hintWidest } from "./combo.js";
 import { SpinBox, approximateText, decimals, numberText } from "./spin.js";
+import { drawBadges } from "./badge.js";
 import { TreeCombo } from "./tree_combo.js";
 import { Segmented, setChecked, switchButton } from "./toggles.js";
 import { PathEdit } from "./info_pane.js";
@@ -39,7 +40,7 @@ export function normalField(spec) {
 /** Which editor a spec needs; a field whose kind changes is rebuilt. */
 export function fieldKind(raw) {
     const spec = normalField(raw);
-    return `${spec.kind}/${Boolean(spec.allow_none)}/${Boolean(spec.segmented)}/${Boolean(spec.automatic)}/${Boolean(spec.units?.length)}/${Boolean(spec.tree)}`;
+    return `${spec.kind}/${Boolean(spec.allow_none)}/${Boolean(spec.segmented)}/${Boolean(spec.automatic)}/${Boolean(spec.units?.length)}/${Boolean(spec.tree)}/${spec.scan !== undefined}`;
 }
 /** One mounted form row (FluentParameterForm row): label, then the control
  * cell (Auto switch, editor, unit picker).  Accepted projections never
@@ -59,6 +60,7 @@ export class Field {
     unitPicker = null;
     spin = null;
     path = null;
+    slot = null;
     /** Its step where the field declares none (1, or `firstStep` for a device's number). */
     firstStep = 1;
     spec;
@@ -160,6 +162,15 @@ export class Field {
                     decimal: spec.kind === "number",
                     approximate: () => this.spec.inexact ? { unit: this.spec.unit ?? "", step: this.spec.step ?? null } : null,
                 });
+                if (spec.scan !== undefined && handlers.scan) {
+                    const slot = this.slot = element("button", "pulse-badge");
+                    slot.type = "button";
+                    slot.tabIndex = -1;
+                    slot.title = "Scan";
+                    slot.addEventListener("click", () => this.handlers.scan(!this.spec.scan, this.spec));
+                    holder.classList.add("badged");
+                    holder.append(slot);
+                }
                 this.cell.append(holder);
             }
             else
@@ -271,6 +282,14 @@ export class Field {
         // _fit_label: a label wider than the column the form gives it keeps its start and its end.
         setMiddle(this.label, words, "none");
         setTitle(this.label, spec.description || spec.label);
+        if (this.slot) {
+            drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
+            const holder = this.slot.parentElement;
+            if (spec.scan)
+                holder.dataset.tone = "scan";
+            else
+                delete holder.dataset.tone;
+        }
         const reason = this.reason();
         // What the row must say: what is wrong with it, or why it alone cannot be edited (a
         // whole page held says so once, above its rows).

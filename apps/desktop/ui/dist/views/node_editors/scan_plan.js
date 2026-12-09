@@ -77,7 +77,7 @@ const SWEEP_SPREAD = 0.1, SWEEP_POINTS = 5;
  * 9.9 … 10.14 µs about 10.02); a grid coarser than that spacing sweeps one grid point a value,
  * one step below to one above (a count 1, a 20 ns clock in ns 20 ns).  A knob that says nowhere it
  * stands is one point, at its lower limit: never its whole range. */
-function firstSweep(port) {
+export function firstSweep(port) {
     const family = (symbol) => port.families[symbol] ?? symbol;
     const own = port.display_unit && port.units.some(([symbol]) => symbol === port.display_unit) ? port.display_unit : port.unit;
     const unit = defaultUnit(own, port.units.filter(([symbol]) => family(symbol) === family(own)).map(([symbol]) => {
@@ -520,8 +520,9 @@ export class ScanPlanEditor {
     ports = [];
     /** `readOnly`: Panel Edit's Direct producer (v2 `read_only_fields`) -- the
      * same axis rows and what the plan is, without Add axis, the API values or
-     * anything written back. */
-    constructor(edit, readOnly = false) {
+     * anything written back.  `manual`: whether an axis a hand moves is offered (a program
+     * whose every knob it sets itself has none). */
+    constructor(edit, readOnly = false, manual = true) {
         this.edit = edit;
         this.readOnly = readOnly;
         // An API value's name stands in the label column in the room the editor
@@ -532,6 +533,7 @@ export class ScanPlanEditor {
         if (readOnly)
             for (const node of [this.add, this.addManual, this.apiTitle, this.apiForm, this.parked, this.apiNote])
                 node.hidden = true;
+        this.addManual.hidden ||= !manual;
     }
     labelFloor() { return token("--api-label-room"); }
     /** Editor-local identity, not run identity: a Start or live read changes
