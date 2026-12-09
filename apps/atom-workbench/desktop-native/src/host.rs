@@ -36,14 +36,11 @@ fn close_lane(lanes:&mut BTreeMap<String,NativeChild>,lane:&str,proxy:&EventLoop
 }
 fn close_all(lanes:&mut BTreeMap<String,NativeChild>,proxy:&EventLoopProxy<UiEvent>){let names:Vec<_>=lanes.keys().cloned().collect();for name in names{close_lane(lanes,&name,proxy);}}
 
-struct Backend{executable:PathBuf,working:PathBuf,manifest:Value,build_hash:String,embedded:bool}
+struct Backend{executable:PathBuf,working:PathBuf,build_hash:String,embedded:bool}
 fn supervisor(backend:Backend,data:PathBuf,test_mode:bool,proxy:EventLoopProxy<UiEvent>,receiver:mpsc::Receiver<HostMessage>,sender:mpsc::Sender<HostMessage>){
     let exe=backend.executable;
-    let manifest=backend.manifest;
     let identity=hash(&exe);let startup_error=identity.as_ref().err().cloned();let binary_hash=identity.unwrap_or_default();
     let build_hash=backend.build_hash;
-    let mut defaults:BTreeMap<String,String>=manifest["solverDefaults"].as_object().into_iter().flat_map(|m|m.iter()).filter_map(|(k,v)|v.as_str().map(|v|(k.clone(),v.to_owned()))).collect();
-    for (key,value)in std::env::vars(){if key.starts_with("ATOM_"){defaults.insert(key,value);}}
     let mut lanes=BTreeMap::<String,NativeChild>::new();let mut sessions=Sessions::default();let mut process_ids=Vec::new();let mut captures=Vec::new();
     while let Ok(command)=receiver.recv(){match command{
         HostMessage::Stop=>break,
@@ -65,7 +62,7 @@ fn supervisor(backend:Backend,data:PathBuf,test_mode:bool,proxy:EventLoopProxy<U
             if session.is_empty()||session.len()>96||!session.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'){continue;}
             if op=="hello"{
                 if sessions.activate(&session){close_all(&mut lanes,&proxy);}
-                if let Some(error)=&startup_error{emit(&proxy,&session,json!({"kind":"fatal","error":error}));}else{emit(&proxy,&session,json!({"kind":"configuration","binarySha256":binary_hash,"buildSha256":build_hash,"defaults":defaults}));}continue;
+                if let Some(error)=&startup_error{emit(&proxy,&session,json!({"kind":"fatal","error":error}));}else{emit(&proxy,&session,json!({"kind":"configuration","binarySha256":binary_hash,"buildSha256":build_hash}));}continue;
             }
             if !sessions.accepts(&session){continue;}
             if op=="close-all"{close_all(&mut lanes,&proxy);continue;}
@@ -80,7 +77,7 @@ fn supervisor(backend:Backend,data:PathBuf,test_mode:bool,proxy:EventLoopProxy<U
                     let started=Instant::now();
                     if hash(&exe)?!=binary_hash{return Err("Native executable changed after configuration".into());}
                     let instance=sessions.next()?;
-                    let mut command=Command::new(&exe);command.current_dir(&backend.working).envs(&defaults).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x08000000);
+                    let mut command=Command::new(&exe);command.current_dir(&backend.working).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x08000000);
                     if backend.embedded{command.arg("--worker");}
                     let mut child=command.spawn().map_err(|e|e.to_string())?;let spawned=Instant::now();let job=match Job::contain(&child){Ok(j)=>j,Err(e)=>{let _=child.kill();let _=child.wait();return Err(e);}};
                     let stdout=child.stdout.take().unwrap();let stderr=child.stderr.take().unwrap();let tx=sender.clone();let name=lane.clone();
@@ -139,7 +136,6 @@ fn run()->Result<(),String>{
     }
     let read_resource=|name:&str|->Result<Vec<u8>,String>{if let Some(assets)=&embedded{assets.get(name).map(|bytes|bytes.to_vec()).ok_or_else(||format!("Missing memory resource: {name}"))}else{fs::read(root.as_ref().unwrap().join(name)).map_err(|e|e.to_string())}};
     let manifest_bytes=read_resource("build.json")?;let manifest:Value=serde_json::from_slice(&manifest_bytes).map_err(|e|format!("Invalid package manifest: {e}"))?;
-    if !manifest["solverDefaults"].is_object(){return Err("Application solver settings are missing.".into());}
     if manifest["webview"]=="bundled-fixed"&&!root.as_ref().is_some_and(|path|path.join("runtime/webview2/msedgewebview2.exe").is_file()){return Err("The bundled rendering runtime is missing.".into());}
     let(bundled,version)=runtime(root.as_deref())?;
     let mut init=String::new();
@@ -151,8 +147,8 @@ fn run()->Result<(),String>{
         let config=json!({"request":value,"runtimeVersion":version,"bundledWebView":bundled,"hiddenRafShim":true});
         init=format!("window.__atomSelfTest={config};localStorage.clear();const testScene=structuredClone(window.__atomSelfTest.request.scene);localStorage.setItem('rb87-workbench-demo-v4',JSON.stringify(testScene));window.requestAnimationFrame=callback=>setTimeout(()=>callback(performance.now()),16);window.cancelAnimationFrame=clearTimeout;");
     }
-    let backend=if cfg!(feature="embedded-solver"){Backend{executable:executable.clone(),working:executable.parent().unwrap().to_owned(),manifest,build_hash:format!("{:x}",Sha256::digest(&manifest_bytes)),embedded:true}}
-        else{let folder=root.as_ref().unwrap().join("solver");Backend{executable:folder.join("atom-lindblad.exe"),working:folder,manifest,build_hash:format!("{:x}",Sha256::digest(&manifest_bytes)),embedded:false}};
+    let backend=if cfg!(feature="embedded-solver"){Backend{executable:executable.clone(),working:executable.parent().unwrap().to_owned(),build_hash:format!("{:x}",Sha256::digest(&manifest_bytes)),embedded:true}}
+        else{let folder=root.as_ref().unwrap().join("solver");Backend{executable:folder.join("atom-lindblad.exe"),working:folder,build_hash:format!("{:x}",Sha256::digest(&manifest_bytes)),embedded:false}};
     let event_loop=EventLoopBuilder::<UiEvent>::with_user_event().build();let proxy=event_loop.create_proxy();let(tx,rx)=mpsc::channel();let actor_sender=tx.clone();let actor_data=data.clone();
     let mut actor=Some(std::thread::spawn(move||supervisor(backend,actor_data,test_mode,proxy,rx,actor_sender)));
     let window=WindowBuilder::new().with_title("Rb87 实验工作台 · Atom Workbench").with_window_icon(zlc_shell::chrome::icon()).with_taskbar_icon(zlc_shell::chrome::icon()).with_inner_size(LogicalSize::new(1600.,1000.)).with_visible(false).build(&event_loop).map_err(|e|e.to_string())?;
@@ -224,5 +220,55 @@ pub fn main(){if let Err(error)=run(){let args:Vec<_>=std::env::args().collect()
         assert!(!sessions.reader_matches("page-b",new,old)); // generation/PID may be reused; instance is not
         assert!(!sessions.reader_matches("page-a",old,old));
         assert!(sessions.reader_matches("page-b",new,new));assert!(!sessions.activate("page-b"));
+    }
+    /// The window's worker supervision without a window: the supervisor spawns the built EXE's `--worker` in its Job,
+    /// reads its lines, times its handshake (capabilities, the numerical startup check -- no solve), and a page reload
+    /// (a new session) closes the old page's lane with its process. tao's event loop only carries the events here (a
+    /// message-only window, nothing shown). Needs a built EXE: ATOM_WORKBENCH_WORKER=<atom_workbench.exe>, run by name
+    /// with --ignored.
+    #[test]#[ignore="needs a built atom_workbench.exe in ATOM_WORKBENCH_WORKER"]
+    fn the_supervisor_spawns_a_worker_answers_its_handshake_and_reaps_it_on_reload(){
+        use tao::platform::{run_return::EventLoopExtRunReturn,windows::EventLoopBuilderExtWindows};
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0,System::Threading::{OpenProcess,WaitForSingleObject,PROCESS_SYNCHRONIZE}};
+        let exe=PathBuf::from(std::env::var_os("ATOM_WORKBENCH_WORKER").expect("ATOM_WORKBENCH_WORKER names the built EXE"));
+        let data=std::env::temp_dir().join(format!("atom-host-test-{}",std::process::id()));fs::create_dir_all(&data).unwrap();
+        let mut event_loop=EventLoopBuilder::<UiEvent>::with_user_event().with_any_thread(true).build();
+        let(tx,rx)=mpsc::channel();let(proxy,sender)=(event_loop.create_proxy(),tx.clone());
+        let backend=Backend{working:exe.parent().unwrap().to_owned(),executable:exe,build_hash:"build".into(),embedded:true};
+        let actor=std::thread::spawn({let data=data.clone();move||supervisor(backend,data,false,proxy,rx,sender)});
+        let timeout=event_loop.create_proxy();std::thread::spawn(move||{std::thread::sleep(std::time::Duration::from_secs(60));let _=timeout.send_event(UiEvent::Title("timed out".into()));});
+        let ipc=|value:Value|tx.send(HostMessage::Ipc(value)).unwrap();
+        let write=|id:i64,op:&str|ipc(json!({"op":"write","session":"page-a","lane":"trajectory","generation":1,"message":{"id":id,"op":op}}));
+        ipc(json!({"op":"hello","session":"page-a"}));ipc(json!({"op":"open","session":"page-a","lane":"trajectory","generation":1}));
+        let(mut seen,mut pid,mut failure)=(Vec::<String>::new(),0u32,None::<String>);
+        event_loop.run_return(|event,_,flow|{*flow=ControlFlow::Wait;match event{
+            Event::UserEvent(UiEvent::Native(value))=>{
+                let kind=value["kind"].as_str().unwrap_or_default();let session=value["session"].as_str().unwrap_or_default().to_owned();
+                match kind{
+                    // Each page is told the configuration on its hello: the old one first, the reloaded one after its lanes closed.
+                    "configuration"=>assert_eq!(value["binarySha256"].as_str().map(str::len),Some(64),"{value}"),
+                    "opened"=>{pid=value["pid"].as_u64().unwrap() as u32;write(0,"capabilities");},
+                    "message"=>match value["message"]["id"].as_i64(){
+                        Some(0)=>{assert!(value["message"]["capabilities"].is_array(),"{value}");assert_eq!(value["transport"]["stage"],"capabilities");write(-1,"warmup");},
+                        // Ready: the page reloads -- a new session closes every lane of the old one.
+                        Some(-1)=>{assert_eq!(value["message"]["ready"],true,"{value}");assert_eq!(value["transport"]["stage"],"numerical-ready");ipc(json!({"op":"hello","session":"page-b"}));},
+                        _=>failure=Some(format!("unexpected message {value}")),
+                    },
+                    "closed"=>assert_eq!(value["generation"],1),
+                    _=>{failure=Some(format!("unexpected event {value}"));*flow=ControlFlow::Exit;},
+                }
+                seen.push(format!("{} {session}",match kind{"message"=>format!("message {}",value["message"]["id"]),_=>kind.to_owned()}));
+                if session=="page-b"{*flow=ControlFlow::Exit;}
+            },
+            Event::UserEvent(UiEvent::Title(text))=>{failure=Some(text);*flow=ControlFlow::Exit;},
+            _=>{}
+        }});
+        tx.send(HostMessage::Stop).unwrap();actor.join().unwrap();
+        assert_eq!(failure,None);
+        assert_eq!(seen,["configuration page-a","opened page-a","message 0 page-a","message -1 page-a","closed page-a","configuration page-b"]);
+        // The worker is gone once its lane says closed: the supervisor waited for it.
+        let handle=unsafe{OpenProcess(PROCESS_SYNCHRONIZE,0,pid)};
+        if !handle.is_null(){let ended=unsafe{WaitForSingleObject(handle,0)};unsafe{CloseHandle(handle);}assert_eq!(ended,WAIT_OBJECT_0,"worker {pid} still runs");}
+        let _=fs::remove_dir_all(&data);
     }
 }

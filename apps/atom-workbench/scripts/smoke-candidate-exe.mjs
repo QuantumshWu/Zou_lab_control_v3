@@ -7,7 +7,6 @@ import {readFile,writeFile,mkdir,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {resolve,dirname} from 'node:path';
 import {createModelWorker} from '../desktop-native/ui/model-worker.mjs';
-import {DESKTOP_SOLVER_DEFAULTS} from './desktop-solver-settings.mjs';
 import {POPULATION_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
@@ -37,10 +36,6 @@ if(option('--request')){
   scene.lasers=scene.lasers.filter(laser=>laser.id==='probe');delete scene.tweezerId;scene.dynamics.motion.enabled=false;
   const {motion:_motion,...dynamics}=scene.dynamics;settings={...dynamics,durationUs:.02,samples:3};
 }
-const baseEnv={...process.env};
-// Use the release defaults, not inherited research experiment switches.
-for(const key of Object.keys(baseEnv))if(key.toUpperCase().startsWith('ATOM_'))delete baseEnv[key];
-Object.assign(baseEnv,DESKTOP_SOLVER_DEFAULTS);
 const report={status:'starting',executable:exe,binarySha256,bytes:binary.length,windowOpened:false,
   scope:'Candidate EXE/backend-info plus normal Worker/IPC/JSONL finite and mean requests, and the 3D tweezer PGC example\'s motion; no independent physics oracle',
   requestSource:option('--request')?resolve(option('--request')):'Generated probe-only smoke fixture',
@@ -52,7 +47,7 @@ const forward=(command,event)=>Promise.resolve(worker.receive({kind:'native',eve
 function host(command){
   const key=`${command.lane}:${command.generation}`;
   if(command.op==='open'){
-    const child=spawn(exe,['--worker'],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:baseEnv});
+    const child=spawn(exe,['--worker'],{windowsHide:true,stdio:['pipe','pipe','pipe']});
     const record={lane:command.lane,generation:command.generation,pid:child.pid,args:['--worker'],stderr:'',exitCode:null};
     report.processes.push(record);children.set(key,child);let buffer='';
     child.once('spawn',()=>void forward(command,{kind:'opened',pid:child.pid,binarySha256}));
@@ -89,7 +84,7 @@ function request(kind,options,requestScene=scene){
 }
 const began=performance.now();
 try{
-  const info=await promisify(execFile)(exe,['--backend-info'],{windowsHide:true,env:baseEnv,timeout:Math.min(timeout,15000),maxBuffer:8*1024*1024});
+  const info=await promisify(execFile)(exe,['--backend-info'],{windowsHide:true,timeout:Math.min(timeout,15000),maxBuffer:8*1024*1024});
   report.backendInfo=JSON.parse(info.stdout.trim());assert.equal(report.backendInfo.staticSolver,true);
   assert.ok(report.backendInfo.numericSource&&report.backendInfo.v3IconSha256,'Embedded solver source and v3 icon provenance are required');
   worker=createModelWorker(message=>{
@@ -100,7 +95,7 @@ try{
     }
   });
   await worker.receive({kind:'native',event:{kind:'configuration',binarySha256,
-    buildSha256:sha(JSON.stringify(report.backendInfo.numericSource)),defaults:DESKTOP_SOLVER_DEFAULTS}});
+    buildSha256:sha(JSON.stringify(report.backendInfo.numericSource))}});
   const finite=await request('finite',{...settings,meanOnly:false,includeMean:true});
   const parsed=normalizeDynamicsResult(finite,scene,settings.initialStateId,settings.meanHorizonUs);
   assert.equal(parsed.populationAccuracy.requestedTolerance,POPULATION_TOLERANCE);

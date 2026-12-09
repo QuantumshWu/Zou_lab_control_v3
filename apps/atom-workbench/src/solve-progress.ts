@@ -14,13 +14,14 @@
 import type {DynamicsResult,SolveStage,SolveStep} from './solver-types.js';
 import {SOLVE_STEPS} from './solver-types.js';
 import {POPULATION_TOLERANCE} from './types.js';
-import {errorPercent} from './accuracy.js';
+import {errorPercent,largestError} from './accuracy.js';
 import {formatNumber,withUnit} from './format.js';
 import {Keyed,element,reconcileChildren,setText,setTitle} from '../../desktop/ui/src/fluent/dom.js';
 
 /** One checkpoint as the course keeps it: when it came (ms after the request), the trajectories and the time step (μs)
- * it rests on, and its largest estimated population error (absolute) over the outputs. */
-export interface CourseMark {atMs:number;trajectories:number;stepUs:number;error:number}
+ * it rests on, and its largest estimated population error (absolute) over the outputs -- none where an output's error
+ * is unread (accuracy.ts `largestError`). */
+export interface CourseMark {atMs:number;trajectories:number;stepUs:number;error?:number}
 /** A running motion solve's course: when it was requested (performance.now()), its stages and its checkpoints, each
  * when it came, in the order they came. */
 export interface Course {startedAt:number;stages:{atMs:number;stage:SolveStage}[];marks:CourseMark[]}
@@ -28,7 +29,9 @@ export interface Course {startedAt:number;stages:{atMs:number;stage:SolveStage}[
 /** A motion checkpoint's mark (none for a result with no motion or no population accuracy: a mean's). */
 export function courseMark(result:DynamicsResult,atMs:number):CourseMark|undefined{
   const motion=result.motion,accuracy=result.populationAccuracy;
-  return motion&&accuracy?{atMs,trajectories:motion.trajectories,stepUs:motion.timeStepUs,error:accuracy.estimatedMaximumError}:undefined;
+  if(!motion||!accuracy)return undefined;
+  const error=largestError(accuracy);
+  return {atMs,trajectories:motion.trajectories,stepUs:motion.timeStepUs,...(error===undefined?{}:{error})};
 }
 /** A checkpoint into the course: the engine's last result sent again, when nothing better is in (solve.rs
  * `Messages::again`), is no new checkpoint. */
@@ -42,7 +45,9 @@ export type CourseState='done'|'current'|'pending';
 export interface CourseNode {key:string;label:string;detail:string;state:CourseState;title:string}
 /** The course as shown: its nodes in order; beside them the gauge -- 1 at the targets or within them -- with its words,
  * none before a checkpoint or a batch; and the words on what the step in progress is at. */
-export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:string;title:string};words:string}
+export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:string;title:string};words:string;
+  /** The nodes stand side by side (a scan's points under way), not one after another: no line joins them. */
+  parallel?:boolean}
 
 /** Each step's name and what it does. */
 const STEPS:Record<SolveStep,{label:string;does:string}>={
@@ -112,19 +117,33 @@ export function courseView(course:Course,nowMs:number):CourseView{
   nodes.push({key:'result',label:'结果',state:'pending',detail:'',title:'达标或停止后画出'});
   // What the step in progress is at, and the checkpoints so far.
   const stages=current.stages,batch=now==='product'?stages.at(-1)?.batch:undefined,marks=course.marks,last=marks.at(-1);
+  // How far the trajectories of the step in progress are, where the engine said (a stage sent again).
+  const round=stages.at(-1)?.round,ran=round?`本轮 ${round.done}/${round.asked} 条`:'';
   const doing=batch?`第 ${batch.number} 批 · ${batch.trajectories} → ${batch.want} 条 · 步长 ${stepWords(stages.at(-1)!.stepUs!)}`
-    :now==='scout'||now==='pilot'?(rungWords(stages)?`步长 ${rungWords(stages)}`:'')
+    :now==='scout'||now==='pilot'?[rungWords(stages)?`步长 ${rungWords(stages)}`:'',ran].filter(Boolean).join(' · ')
     // The 8-state engine's product sends its step alone: the trajectories in hand are the last checkpoint's.
-    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}`:'';
+    :now==='product'&&stages.at(-1)?.stepUs!==undefined?`步长 ${stepWords(stages.at(-1)!.stepUs!)}${last?` · ${last.trajectories} 条`:''}${ran?` · ${ran}`:''}`:'';
   const words=[doing,...(marks.length?[`检查点 ${marks.length}`]:[])].filter(Boolean).join(' · ');
   // How far the run stands from its targets: a batch's looks, else the last checkpoint's populations.
   const target=POPULATION_TOLERANCE;
   const gauge=batch?.worst!==undefined?{fraction:Math.min(1,1/batch.worst),words:`误差 / 目标 ${formatNumber(batch.worst,{digits:2})}`,
       title:'各量误差与目标之比的最大值，到 1 即完成'}
-    :last?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)} / ${errorPercent(target)}`,
+    :last?.error!==undefined?{fraction:Math.min(1,target/last.error),words:`布居误差 ${errorPercent(last.error)} / ${errorPercent(target)}`,
       title:`检查点 ${marks.length} · ${clockWords(last.atMs)} · ${last.trajectories} 条 · 步长 ${stepWords(last.stepUs)}`}
     :undefined;
   return {nodes,...(gauge?{gauge}:{}),words};
+}
+
+/** A scan as it runs, in the course's own view (the user, 12-08: the scan's progress was not to be seen, and the points
+ * appear in the order they end): a node for each point under way -- its values, and the step its own course is at
+ * (a batch's trajectories with it) --, side by side; the gauge is the points that ended, of all. */
+export function scanCourseView(under:readonly {key:string;label:string;course:Course}[],done:number,total:number,nowMs:number):CourseView{
+  const nodes=under.map(({key,label,course}):CourseNode=>{
+    const view=courseView(course,nowMs),now=currentStep(course),stage=course.stages.at(-1)?.stage,batch=now.step==='product'?stage?.batch:undefined,round=stage?.round;
+    return {key,label,detail:`${STEPS[now.step].label}${batch?` ${batch.trajectories}/${batch.want}`:round?` ${round.done}/${round.asked}`:''}`,state:'current',
+      title:[STEPS[now.step].does,`已用 ${clockWords(nowMs-course.startedAt)}`,view.words,view.gauge?.words??''].filter(Boolean).join(' · ')};
+  });
+  return {nodes,parallel:true,gauge:{fraction:total?done/total:0,words:`${done}/${total} 点`,title:'已算完的点 / 全部；哪个点先算完就先画出来，不按扫描的次序'},words:nodes.length?`在算 ${nodes.length} 点`:''};
 }
 
 /** One node's view: a dot, its words and the line under them. */
@@ -159,6 +178,7 @@ export class CourseStrip {
   }
   show(view:CourseView|undefined):void{
     this.root.hidden=!view;if(!view)return;
+    this.root.classList.toggle('parallel',!!view.parallel);
     const nodes=this.nodes.sync(view.nodes.map(n=>n.key)),links=this.links.sync(view.nodes.slice(1).map(n=>n.key));
     view.nodes.forEach((n,i)=>nodes[i]!.show(n));
     // A link is done when the node it leads to is reached or in progress.
@@ -171,6 +191,6 @@ export class CourseStrip {
     }
     setText(this.words,view.words);
     // The whole course in the root's tooltip: on the status line it is one line, cut where the line is short.
-    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label} ${n.detail}`:n.label).join(' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
+    setTitle(this.root,[view.nodes.map(n=>n.detail?`${n.label} ${n.detail}`:n.label).join(view.parallel?'；':' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
   }
 }

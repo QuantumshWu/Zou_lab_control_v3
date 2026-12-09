@@ -63,6 +63,7 @@ fn a_quantity_without_an_estimate_is_unread_and_said_apart() {
     assert!(ledger.flagged.is_none());
     assert_eq!(ledger.hints.len(), 2, "{:?}", ledger.hints);
     assert!(ledger.hints[0].starts_with("输出 99：量的误差读不出（统计）"), "{:?}", ledger.hints);
-    assert!(ledger.hints[1].starts_with("输出 80–83、90：留在光阱中的原子少于两个，温度读不出"), "{:?}", ledger.hints);
+    // Said as nothing to estimate, not as unread (2026-12-09: three states, each in its own words).
+    assert!(ledger.hints[1].starts_with("输出 80–83、90：留在光阱中的原子少于两个，没有温度"), "{:?}", ledger.hints);
     assert!(ledger.tightest(3).is_empty(), "no look here has a whole account to rank");
 }

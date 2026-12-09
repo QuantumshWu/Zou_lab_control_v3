@@ -260,10 +260,38 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .monitor-controls > summary > button { font-weight: 400; }
 /* 扫描 (ui-design.md §6.25): the run in a line, the lab's scan plan editor, then Start or Stop and how far the scan is. */
 .scan-run { color: var(--muted-ink); }
-.scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); }
-.scan-commands { display: flex; align-items: center; gap: var(--section-gap); }
+.scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); container: scan / inline-size; }
+/* The lab's plan editor in this page's column. Its label column holds "By hand" or a linked group's band; with
+ * neither it is not there, and a row starts on the line the page's other rows start on. */
+.scan-section .scan-axes:not(:has(.axis-kind:not(:empty), .linked-lead)) { --label-width: 0px; margin-left: calc(-1 * var(--row-gap)); }
+/* A row's fixed parts (its values, unit, Range/Values, Link, ×) are about 820 px; the knob's chooser takes what
+ * is left. Where that would leave it too narrow to read, the chooser has the line to itself and the rest follows
+ * under it; narrower still, the values and their unit have the second line and the row's switches a third. */
+@container scan (max-width: 1040px) {
+  .scan-axes > .axis-port, .scan-axes > .axis-name, .scan-axes > .linked-param { grid-column: 2 / -1; }
+  .scan-axes > .axis-values, .scan-axes > .linked-values { grid-column: 2; }
+  .scan-axes > .linked-lead { grid-row: span 3; }
+}
+@container scan (max-width: 830px) {
+  .scan-axes > .axis-values { grid-column: 2 / 7; }
+  .scan-axes > .axis-unit { grid-column: 7; }
+  .scan-axes > .segmented { grid-column: 2 / 6; }
+  .scan-axes > button.glyph { justify-self: end; }
+}
+/* The board's first card stands a card pad in from the board's corner (panels.css: the host adds its own lead);
+ * this page's lead is its column's edge, where its other rows start. */
+.plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
+.scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
 .scan-progress { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.scan-course { flex: 1 1 0; flex-wrap: wrap; row-gap: var(--row-gap); overflow: visible; }
+.scan-course .course { flex-wrap: wrap; gap: var(--row-gap) calc(3 * var(--row-gap)); }
+/* A scan's points under way: each with the step it is at beside it (the one-line course keeps it in the tooltip). */
+.scan-course .course-node { grid-template-columns: var(--dot) auto auto; }
+.scan-course .course-detail { display: inline; grid-row: 1; grid-column: 3; margin-left: var(--dot-gap); color: var(--muted-ink); }
+.solve-progress.parallel .course-link { display: none; }
+.scan-hint { margin: 0; color: var(--muted-ink); }
+.scan-hint[hidden] { display: none; }
 .monitor-tree { display: grid; gap: var(--row-gap); padding-bottom: var(--row-gap); }
 .monitor-f-row { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--row-gap); align-items: start; padding: var(--row-gap) 0 var(--row-gap) calc(var(--info-chevron-box) + var(--row-gap)); }
 .monitor-list { row-gap: var(--row-gap); }

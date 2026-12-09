@@ -54,7 +54,14 @@ export class IpcNativeLane {
     };
     if(message.progress!==undefined){
       try{
-        if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
+        // One point's checkpoint of a batch (main.rs `batch`: with its `point`): one that cannot be read is that
+        // checkpoint lost, never the batch -- the other points run on (src/solver-client.ts `batch`).
+        if(message.progress==='checkpoint'&&job.payload.points){
+          const asked=job.payload.points[message.point];
+          if(asked&&job.onProgress)try{job.onProgress(convert(asked),message.point);}catch{/* that checkpoint alone */}
+        }
+        // A solve's checkpoint: read strictly, as its client does (the solve is the one request).
+        else if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
         // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
         else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage,message.point);
         // A batch's point as it ended (main.rs `batch`): its result, read as a solve's, or why it has none.
@@ -77,7 +84,7 @@ export class IpcNativeLane {
     // model up to a second.
     this.queue=this.queue.filter(job=>!job.settled);if(!this.queue.length)return;
     if(!this.worker){await this.start();return;}if(!this.worker.ready)return;
-    const job=this.queue.shift();if(job.settled){this.schedule();return;}this.active=job;job.startedAt=performance.now();
+    const job=this.queue.shift();if(job.settled){this.schedule();return;}this.active=job;job.startedAt=performance.now();job.begin();
     this.write(this.worker,job.payload.points?{id:job.nativeId,op:'batch',...job.payload,progress:!!job.onStage}:{id:job.nativeId,...job.payload,progress:!!job.onProgress});
   }
   cancel(job,error){this.queue=this.queue.filter(item=>item!==job);if(this.active===job){this.active=null;this.retire();}this.owner.finish(job,error);this.schedule();}

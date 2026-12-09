@@ -2,10 +2,11 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
-import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
+import {SCAN_SIGNALS,endOnly,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
+import {markRecord} from '../dist/js/atom-workbench/src/plot-data.js';
 
 const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
 const sweep=()=>({unit:'MHz',values:[],range:{start:-26.2,stop:-21.7,count:10}});
@@ -87,8 +88,12 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
  const power=point=>[point.scene.lasers.find(l=>l.id==='pgc').powerMW,point.settings.samples];
  // One batch: the point its knob refuses never reaches the solver; the others end in the solver's order, one of them failing.
  const batches=[],ended=[];
- await runScan(scene,preview,8,async(points,tell)=>{batches.push(points.map(power));tell(2,{result:{tag:'c'}});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
-  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false);
+ // What a point under way sends reaches the scan by the point's row, until the point ends.
+ const seen=[];
+ await runScan(scene,preview,8,async(points,tell,under)=>{batches.push(points.map(power));under.stage(1,{step:'pilot'});tell(2,{result:{tag:'c'}});under.stage(2,{step:'product'});under.checkpoint(0,{tag:'so far'});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
+  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false,
+  {begun:(row,values)=>seen.push(['begun',row,values[0]]),stage:(row,stage)=>seen.push(['stage',row,stage.step]),checkpoint:(row,result)=>seen.push(['checkpoint',row,result.tag])});
+ assert.deepEqual(seen,[['begun',0,50],['begun',2,150],['begun',3,200],['stage',2,'pilot'],['checkpoint',0,'so far']]);
  assert.deepEqual(batches,[[[.05,2],[.15,2],[.2,2]]]);
  assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ P/);
  assert.deepEqual(ended.slice(1),[[3,'c',undefined],[0,undefined,'no convergence'],[2,'b',undefined]]);
@@ -104,6 +109,20 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
  await assert.rejects(runScan(scene,preview,0,async()=>{},()=>{},()=>false),/一批的点数/);
 });
 
+test('a point whose result falls short says how -- beyond a target, unread -- and why, in the result\'s own words; one within its targets, or with nothing to estimate, says nothing',()=>{
+ const motion=(t,error,flagged)=>({temperatureTotalUK:[100,t],temperatureTotalErrorUK:[null,error],approximations:flagged?{flagged}:{}});
+ const ended=(accuracy,m=motion(40,4))=>({populationAccuracy:{status:accuracy.reason?'estimated-partial':'estimated-converged',...accuracy},motion:m});
+ assert.equal(pointShortfall(ended({})),undefined);
+ // No atom held at the end: no temperature to estimate, its error none with it -- no shortfall (2026-12-09).
+ assert.equal(pointShortfall(ended({},motion(null,null))),undefined);
+ // The end's population error beyond its target; the temperature's beyond (the ledger's flag); its error unread: the engine's sentence (adapter.rs `reason`).
+ const beyond='t = 10000 µs 布居误差为目标的 1.08 倍',hot='1 个时刻（最早 t = 10000 µs）温度超出目标',unread='1 个时刻（最早 t = 10000 µs）温度误差读不出';
+ assert.deepEqual(pointShortfall(ended({beyond:[1],reason:beyond})),{beyond:true,unread:false,why:beyond});
+ assert.deepEqual(pointShortfall(ended({reason:hot},motion(40,9,'输出 1：误差最大为目标的 1.80 倍'))),{beyond:true,unread:false,why:hot});
+ assert.deepEqual(pointShortfall(ended({reason:unread},motion(40,null))),{beyond:false,unread:true,why:unread});
+ assert.equal(pointShortfall(ended({unread:[1],reason:'1 个时刻（最早 t = 10000 µs）布居误差读不出'})).unread,true);
+});
+
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{
  const scene=exampleScene('pgc1d'),curves=scanCurves(scene.dynamics),knobs=scanParameters(scene);
  const axes=scanPlotAxes({axes:[{port:DETUNING,values:[-26,-25],unit:'MHz'},{port:POWER,values:[1,2],unit:'μW',coordinate_of:DETUNING}]},knobs);
@@ -115,9 +134,15 @@ test('a point\'s events are the result\'s end: the total temperature with its er
  const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
  const ends={states:Array.from({length:32},(_,i)=>.001*(i+1)),loss:.002,groups:{'F:ground:1':.011,'F:ground:2':.012}},states=buildFullMasterModel(exampleScene('pgc1d'),exampleScene('pgc1d').dynamics).states;
  const result={timesUs:[0,1000],states,populationAccuracy:{endErrors:ends},populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
-  lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
+  lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]},approximations:{}}};
  const events=scanEvents(2,7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
  assert.ok(events.every(e=>e.ordinal===2&&e.origin[0]===0&&e.origin[1]===7));
+ // A point within its targets has no record; one short of them marks its row in every event, each shortfall apart.
+ assert.ok(events.every(e=>e.record===undefined));
+ const short=scanEvents(2,7,true,curves,{...result,populationAccuracy:{endErrors:ends,beyond:[1]},motion:{...result.motion,temperatureTotalErrorUK:[null,null]}});
+ assert.ok(short.every(e=>JSON.stringify(e.record)===JSON.stringify({sample_marks:{beyond:[[7,7]],unread:[[7,7]]}})),JSON.stringify(short[0].record));
+ assert.deepEqual(markRecord([false,true,true,false,true],[false,false,false,false,false]),{sample_marks:{beyond:[[1,2],[4,4]]}});
+ assert.equal(markRecord([false],[false]),undefined);
  assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
  assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
  const shown=by[SCAN_SIGNALS.populations].values;

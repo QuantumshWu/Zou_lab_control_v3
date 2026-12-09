@@ -5,8 +5,8 @@
 // also lists every point -- and the Datasets' axes are the core's scan geometry (plot-data.ts `scan`). Nothing
 // here reads a range, a list or a link formula.
 import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
-import type {DynamicsResult} from './solver-types.js';
-import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
+import type {DynamicsResult,SolveStage} from './solver-types.js';
+import type {MarkRecord,PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
 import {solveRefusal} from './tweezer.js';
 import {resolveSceneFrequencies} from './physics.js';
@@ -14,6 +14,8 @@ import {normalizeLaserIntensity} from './laser-intensity.js';
 import {lights} from './types.js';
 import {LOSS_CURVE,POPULATION_GROUPS} from './population-selection.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
+import {solverText} from './solver-words.js';
+import {shortfalls} from './accuracy.js';
 
 /** The program's reading of a plan (zlc-workbench scan authoring `scan.compile`, and the core plan's rows): the
  * rows and facts the editor shows, the axes as they play -- a linked one names the axis it follows --, the scan's
@@ -57,10 +59,13 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
  * population curve carry their error (`sigma`) as the result gives it (`populationAccuracy.endErrors`): a state's,
  * the loss's, an F group's own -- its sum's account, not its states' added --; none where the result has none. The row is the events' place in the
  * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
- * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. */
+ * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. A point whose result falls short
+ * (`pointShortfall`) marks its row in each of its events' records: every plot of the scan shades it. */
 export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
   const last=result?result.timesUs.length-1:0,m=result?.motion,at=<T>(series:readonly T[]|undefined):T|null=>series?.[last]??null;
-  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{})});
+  const short=result&&pointShortfall(result),mark=(on:boolean,kind:'beyond'|'unread')=>on?{[kind]:[[row,row]] as [number,number][]}:{};
+  const record:MarkRecord|undefined=short?{sample_marks:{...mark(short.beyond,'beyond'),...mark(short.unread,'unread')}}:undefined;
+  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{}),...(record?{record}:{})});
   const photons=m?.photonsPerAtom,d2=at(photons?.D2),d1=at(photons?.D1);
   const population=(id:string):number|null=>{
     if(!result)return null;
@@ -107,8 +112,23 @@ export function scanPlotAxes(preview:ScanPreview,knobs:readonly ScanParameter[])
 
 /** One point as it ended: solved, or why not. */
 export interface ScanPointOutcome {row:number;values:readonly number[];result?:DynamicsResult;problem?:string}
+/** How a point's result falls short at its end (its first sample is the initial state itself), each state apart
+ * (accuracy.ts `shortfalls`): a controlled quantity's error beyond its target, and one unread; with why, in the
+ * result's own words (the reason every partial result carries, solver-types.ts readPopulationAccuracy). Undefined for
+ * a result with neither -- a temperature with nothing to estimate (no atom held at the end) is no shortfall. The scan's
+ * page counts such points (scan-section.ts) and its plots shade them (`scanEvents`, their events' record); the data
+ * itself is the result's as it is. */
+export function pointShortfall(result:DynamicsResult):{beyond:boolean;unread:boolean;why:string}|undefined{
+  const {beyond,unread}=shortfalls(result),reason=result.populationAccuracy?.reason;
+  return beyond||unread?{beyond,unread,why:reason?solverText(reason):''}:undefined;
+}
 /** A point as a batch gives it to the solver: its scene and the settings it is solved with. */
 export interface ScanBatchPoint {scene:Scene;settings:DynamicsSettings}
+/** What a batch's points under way send (solver-client.ts solveBatch `under`), by their place in the batch. */
+export interface ScanBatchWatch {stage(point:number,stage:SolveStage):void;checkpoint(point:number,result:DynamicsResult):void}
+/** A scan's points under way, by their row of the plan: a point given to the solver (`begun`), then its stages and
+ * its checkpoints as a single solve's, until it ends. For the scan's progress alone: nothing of them is drawn. */
+export interface ScanWatch {begun?(row:number,values:readonly number[]):void;stage?(row:number,stage:SolveStage):void;checkpoint?(row:number,result:DynamicsResult):void}
 /** Runs a scan's points as batches (solver-client.ts solveBatch): at most `most` points a batch, in the plan's
  * order -- the solver has at most one point under way per logical processor, so `most` is their number and a
  * batch holds no point that could only wait --, the batches one after another. `solve` solves a batch's points for
@@ -116,8 +136,8 @@ export interface ScanBatchPoint {scene:Scene;settings:DynamicsSettings}
  * that is refused or fails is one with its problem, and the scan goes on; where a batch itself fails, each of its
  * points that had not ended is one with that problem. Ends early, between batches or in one, when `stopped` says
  * so (the batch in hand is then the caller's to cancel). */
-export async function runScan(scene:Scene,preview:ScanPreview,most:number,solve:(points:ScanBatchPoint[],ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void)=>Promise<void>,
-  done:(point:ScanPointOutcome)=>void,stopped:()=>boolean):Promise<void>{
+export async function runScan(scene:Scene,preview:ScanPreview,most:number,solve:(points:ScanBatchPoint[],ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void,under:ScanBatchWatch)=>Promise<void>,
+  done:(point:ScanPointOutcome)=>void,stopped:()=>boolean,watch:ScanWatch={}):Promise<void>{
   const points=preview.points??[],why=(error:unknown)=>error instanceof Error?error.message:String(error);
   if(!(Number.isInteger(most)&&most>0))throw new Error('一批的点数应为正整数');
   for(let first=0;first<points.length;first+=most){
@@ -127,8 +147,10 @@ export async function runScan(scene:Scene,preview:ScanPreview,most:number,solve:
       try{const at=sceneAtPoint(scene,preview.axes,points[row]!);rows.push(row);batch.push({scene:at,settings:endOnly(at.dynamics)});}
       catch(error){done({row,values:points[row]!,problem:why(error)});}
     }
-    const open=new Set(rows);
-    try{await solve(batch,(point,outcome)=>{const row=rows[point]!;if(stopped()||!open.delete(row))return;done({row,values:points[row]!,...outcome});});}
+    const open=new Set(rows),live=(point:number):number|undefined=>{const row=rows[point];return row!==undefined&&!stopped()&&open.has(row)?row:undefined;};
+    for(const row of rows)watch.begun?.(row,points[row]!);
+    try{await solve(batch,(point,outcome)=>{const row=rows[point]!;if(stopped()||!open.delete(row))return;done({row,values:points[row]!,...outcome});},
+      {stage:(point,stage)=>{const row=live(point);if(row!==undefined)watch.stage?.(row,stage);},checkpoint:(point,result)=>{const row=live(point);if(row!==undefined)watch.checkpoint?.(row,result);}});}
     catch(error){if(stopped())return;for(const row of open)done({row,values:points[row]!,problem:why(error)});}
   }
 }

@@ -107,9 +107,18 @@ class NativeLane {
             validateAtomicResult(message.result,request);
             job.onPoint(message.point,{result:{...message.result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}}});continue;
           }
+          const service={protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false};
+          // One point's checkpoint of a batch (main.rs `batch`: with its `point`): one that cannot be read is that
+          // checkpoint lost, never the batch -- the other points run on (src/solver-client.ts `batch`).
+          if(message.progress==='checkpoint'&&job.payload.points){
+            const asked=job.payload.points[message.point];
+            if(asked&&job.onProgress)try{validateAtomicResult(message.result,asked);job.onProgress({...message.result,service},message.point);}catch{/* that checkpoint alone */}
+            continue;
+          }
           if(message.progress!=='checkpoint'||!job.onProgress)throw Error('Unexpected native progress message.');
-          const result=message.result;validateAtomicResult(result,job.payload);
-          job.onProgress({...result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}});
+          // A solve's checkpoint: read strictly, as its client does (the solve is the one request).
+          validateAtomicResult(message.result,job.payload);
+          job.onProgress({...message.result,service});
         }catch(error){this.failWorker(w,failure(error.message,502,'invalid-native-response'));return;}
         continue;
       }
@@ -139,7 +148,7 @@ class NativeLane {
     if(!this.worker.ready)return;
     const job=this.queue.shift();if(job.settled){this.schedule(0);return;}
     this.active=job;
-    job.startedAt=performance.now();
+    job.startedAt=performance.now();job.begin();
     // Each calculation is fresh. An explicitly independent trajectory may
     // have a separate fresh mean child owned by the same HTTP request.
     const options=job.payload.options;
@@ -245,7 +254,7 @@ export async function createAtomServer(options={}){
         if(payload.batch!==undefined){
           const batch=prepareNativeBatch(payload);streaming=true;
           for(const refusal of batch.refused)streamEvent({type:'point',data:{request:token,...refusal}});
-          task=service.submit(batch.payload,token,undefined,(stage,point)=>streamEvent({type:'stage',data:{request:token,point:batch.place(point),stage}}),
+          task=service.submit(batch.payload,token,(result,point)=>streamEvent({type:'checkpoint',data:batch.progress(point,result,token)}),(stage,point)=>streamEvent({type:'stage',data:{request:token,point:batch.place(point),stage}}),
             (point,outcome)=>streamEvent({type:'point',data:batch.ended(point,outcome,token)}));
           await task.promise;send(200,{request:token,points:payload.batch.length});return;
         }

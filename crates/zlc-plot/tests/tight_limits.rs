@@ -122,18 +122,40 @@ fn a_constant_tight_image_draws() {
 }
 
 #[test]
-fn curve_limits_follow_values_when_error_bars_change() {
-    for (mode, expected) in [("tight", (3.0, 7.0)), ("normal", (0.0, 7.0 * 1.2))] {
+fn curve_limits_cover_the_bars_drawn() {
+    // The y bounds are of what is drawn (curve.rs `prepare_curve_series`): a point's interval, not its value alone.
+    for mode in ["tight", "normal"] {
         let render = |sigma| {
             let data = shot(&[5], vec![5.0, 3.0, 5.0, 7.0, 5.0], Some(sigma));
             draw(data, "curve", json!({"relim_mode": mode, "uncertainty": true}))
         };
         let (narrow, narrow_axes) = render(0.1);
         let (wide, wide_axes) = render(20.0);
-        assert_eq!(main_axes(&narrow_axes, "main").y_limits, expected, "{mode}");
-        assert_eq!(main_axes(&wide_axes, "main").y_limits, expected, "{mode} with bars crossing zero");
+        let (narrow_limits, wide_limits) = (main_axes(&narrow_axes, "main").y_limits, main_axes(&wide_axes, "main").y_limits);
+        if mode == "tight" {
+            assert_eq!(narrow_limits, (2.9, 7.1), "tight: the bars' ends");
+            assert_eq!(wide_limits, (-17.0, 27.0), "tight with bars crossing zero");
+        } else {
+            assert_eq!(narrow_limits, (0.0, 7.1 * 1.2), "normal: from zero, with headroom over the highest bar");
+            assert!(wide_limits.0 < -17.0 && wide_limits.1 > 27.0, "normal with bars crossing zero: {wide_limits:?}");
+        }
         assert!(narrow.pixels.as_slice() != wide.pixels.as_slice(), "{mode} should draw the wider bars");
     }
+}
+
+/// The bars of a curve's end points stand inside the frame: the x limits are the data's where no point has a bar,
+/// and a bar's reach wider each side where one has (a few pixels, not a margin of the span).
+#[test]
+fn a_curve_with_bars_keeps_its_end_bars_inside_the_frame() {
+    let limits = |sigma| {
+        let (_, axes) = draw(shot(&[5], vec![5.0, 3.0, 5.0, 7.0, 5.0], sigma), "curve", json!({"uncertainty": true}));
+        main_axes(&axes, "main").x_limits
+    };
+    let (plain, barred) = (limits(None), limits(Some(0.5)));
+    let span = plain.1 - plain.0;
+    assert!(barred.0 < plain.0 && barred.1 > plain.1, "{plain:?} {barred:?}");
+    assert!(plain.0 - barred.0 < 0.03 * span && barred.1 - plain.1 < 0.03 * span, "{plain:?} {barred:?}");
+    assert!(((plain.0 - barred.0) - (barred.1 - plain.1)).abs() < 1e-12 * span, "the same reach each side");
 }
 
 #[test]

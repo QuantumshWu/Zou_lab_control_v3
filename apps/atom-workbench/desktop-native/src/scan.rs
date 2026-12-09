@@ -12,6 +12,10 @@ use zlc_workbench::scan::authoring;
 /// `points`: every point's values, a column per played axis, in the order the points are played -- the last
 /// independent axis fastest. None: not this query.
 pub fn query(command:&Value)->Option<Result<Value,String>>{
+    // Where a figure is saved until the operator says otherwise: this program's folder among the user's documents.
+    if command["action"]=="figure_folder"{
+        return Some(std::env::var("USERPROFILE").map(|home|json!({"path":format!(r"{home}\Documents\Atom Workbench")})).map_err(|_|"This account has no profile folder".into()));
+    }
     (command["action"]=="scan_plan").then(||{
         let mut preview=authoring::dispatch("scan.compile",&json!({"document":command["document"],"mode":"preview"}))?;
         if preview["problem"]==""{

@@ -40,7 +40,7 @@ import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {solveRefusal} from './tweezer.js';
 import {MOTION_AXES,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
 import {PHOTON_AVERAGE,TEMPERATURE_WINDOW,lengthText,occupationWords} from './motion-text.js';
-import {distributionData,distributionSignal,distributions,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
+import {distributionData,distributionSignal,distributions,markRecord,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
 import {Plots,type PlotPanel} from './plot-panels.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
@@ -60,7 +60,7 @@ import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
-import {UNREAD,errorPercent,exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from './accuracy.js';
+import {UNREAD,UNREAD_NOTE,errorPercent,exceedsNote,largestError,ledgerRows,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,temperatureUnread,unreadSentence} from './accuracy.js';
 import {InlineName} from './inline-name.js';
 import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
@@ -84,11 +84,13 @@ let stateLabels:StateLabels={},dirty=false,renderCount=0;
 let latestAnalysis:Analysis,analysisError='',solverError='',solverBusy=false,solverQueued=false,solverRevision=0,requestedKey='',solverTimer=0,solverWallMs=0,controlsKey='',renderedPopulationKey='';
 /** The last request's kind (its key is requestedKey), the one running and its inputs, and the request 停止 ended. */
 let requestedKind:SolveKind|undefined,running:(SolveInputs&{kind:SolveKind})|undefined,stoppedKey='';
+/** A scan runs (scan-section.ts): no evolution starts beside it. */
+let scanBusy=false;
 let notice:{text:string;word:StatusWord;until:number}|undefined;
 let failureRecords:SolverFailureRecord[]=[];
 try{const saved=JSON.parse(localStorage.getItem(`${STORAGE}-solver-failures`)??'[]');if(Array.isArray(saved))failureRecords=saved.slice(-5);}catch{}
 function rememberSolverFailure(record:SolverFailureRecord):void{failureRecords=[...failureRecords.slice(-4),record];try{localStorage.setItem(`${STORAGE}-solver-failures`,JSON.stringify(failureRecords));}catch{}}
-const solver=new DynamicsClient({debounceMs:0,onFailure:rememberSolverFailure}),analysisCache=new Map<string,Analysis>();
+const solver=new DynamicsClient({onFailure:rememberSolverFailure}),analysisCache=new Map<string,Analysis>();
 const treeOwners=new WeakMap<HTMLSelectElement,TreeCombo>();
 let initialTree:TreeCombo|undefined;
 let initialBody='';
@@ -151,13 +153,21 @@ const inspectorToggle=command('参数',()=>toggleInspector(),{role:'quiet'});ins
 header.append(identity,summaryLine,inspectorToggle.root,examplesCommand.root,importCommand.root,exportCommand.root);
 
 // The status strip: the solver's state, Stop while a solve runs (v3 FluentStatusStrip).
-const strip=new StatusStrip({action:['停止',()=>stopSolve()]});strip.root.id='status';strip.text.id='status-text';
-// Two short marks on the status line, each with its place always kept, its reasons in its tooltip and in 详情, where
-// a click on it goes: outside the model's scope (ui-design.md §6.19), and an error beyond its target (§6.16) -- nothing
-// while every error is within its target.
+const strip=new StatusStrip({action:['停止',()=>scanBusy?scanSection.halt():stopSolve()]});strip.root.id='status';strip.text.id='status-text';
+// Three short marks on the status line, each with its place always kept, its reasons in its tooltip and in 详情, where
+// a click on it goes: outside the model's scope or its validated regime (ui-design.md §6.19), an error beyond its
+// target, and an error unread (§6.16) -- each state its own mark; nothing while every error is a number within its
+// target (a quantity with nothing to estimate, as T with no atom held, is no shortfall).
 const scopeMark=command('⚠ 模型范围外',()=>openDetails(),{role:'quiet'});scopeMark.root.id='model-scope';
 const accuracyMark=command('⚠ 误差超标',()=>openDetails(),{role:'quiet'});accuracyMark.root.id='accuracy-mark';
-for(const mark of [accuracyMark,scopeMark]){mark.root.classList.add('scope-mark');keepPlace(mark.root,false);strip.trailing.prepend(mark.root);}
+const unreadMark=command(`⚠ 误差${UNREAD}`,()=>openDetails(),{role:'quiet'});unreadMark.root.id='unread-mark';
+for(const mark of [unreadMark,accuracyMark,scopeMark]){mark.root.classList.add('scope-mark');keepPlace(mark.root,false);strip.trailing.prepend(mark.root);}
+/** The lasers whose effect the model does not hold, each named with the reason (spectroscopy.ts
+ * modelScope): a warning, not a refusal -- every result is computed and shown all the same. */
+let scopeNotes:ScopeNote[]=[];
+/** The shown result's words on where it lies below the motion's validated regime (`referenceSentence`), kept for the
+ * scope mark beside `scopeNotes`; empty: none, or no result judged. */
+let scopeRegime='';
 // While a motion solve runs: its course, step by step (solve-progress.ts).
 const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
 // A running motion solve's course stands on the status line itself, one line high, after its words (cut where the
@@ -172,7 +182,7 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
-<div id="dynamics-controls" class="dynamics-controls"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
+<div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
@@ -282,11 +292,13 @@ function solverStatus():[string,StatusWord,string?]{
   const record=currentRecord(),result=record?.result,error=currentSolverError();
   // A scene without a tweezer to hold the atom is not solved.
   const refusal=solveRefusal(scene);if(refusal)return [refusal,'error'];
+  // A scan runs (no evolution beside it): how far it is, on every page.
+  const scanning=scanBusy?scanSection.status():undefined;if(scanning)return [scanning.words,'task'];
   if(error)return [`计算失败：${labelStateIds(solverText(error))}`,'error'];
   // While a solve runs nothing new is drawn; the line says how far its checkpoints have come and the time its latest
   // estimate leaves, counted down. A motion solve's error is on its course, after the line (solve-progress.ts).
   if(currentSolverBusy()){
-    const last=shownCourse()?undefined:lastCheckpoint?.record.result,reached=last?.populationAccuracy?.estimatedMaximumError??(last?.mean.converged?last.mean.estimatedError:null);
+    const last=shownCourse()?undefined:lastCheckpoint?.record.result,accuracy=last?.populationAccuracy,reached=accuracy?largestError(accuracy):last?.mean.converged?last.mean.estimatedError:null;
     return [['计算中',...(reached!=null?[`误差 ${errorPercent(reached)}`]:[]),...(remainingTime()?.words?[remainingTime()!.words]:[])].join(' · '),'task'];
   }
   if(!showsResult())return ['就绪','idle'];
@@ -295,14 +307,22 @@ function solverStatus():[string,StatusWord,string?]{
   // 停止 (or a failure) keeps the last checkpoint as the result.
   if(record?.checkpoint)return [`${record.checkpoint==='stopped'?'已停止':'未完成'} · 中间结果`,'warning',elapsed];
   if(!showsTrajectory()&&!result.mean?.converged)return ['长期布居未解析','warning'];
-  return ['完成',beyondReasons(result).length?'warning':'idle',elapsed];
+  return ['完成',beyondReasons(result).length||unreadReasons(result).length?'warning':'idle',elapsed];
 }
-/** Why the shown result wears the accuracy mark, one line each: where its trajectory misses its tolerance (ε, or a 3D
- * motion's own target), where its error is unread, where it lies outside the method's validated regime, what its
- * ledger flags, and p̄(T)'s error above ε. Empty: every error is within its target. */
+/** Why the shown result wears the mark 误差超标, one line each: where its trajectory's error is a number above its
+ * tolerance (ε, or a 3D motion's own target), what its ledger flags (any quantity above its target), and p̄(T)'s
+ * error above ε. Empty: no error is a number above its target. */
 function beyondReasons(result:DynamicsResult):string[]{
-  const trajectory=showsTrajectory()?[trajectorySentence(result),unreadWords(result),referenceSentence(result),result.motion?.approximations.flagged??'']:[];
+  const trajectory=showsTrajectory()?[trajectorySentence(result),result.motion?.approximations.flagged??'']:[];
   return [...trajectory,...(result.motion?[]:[meanSentence(result)])].filter(Boolean);
+}
+/** Why it wears the mark 误差未读出, one line each: where its populations' error is unread, where its total
+ * temperature's is (where there is a temperature: none with fewer than two atoms held is nothing to estimate, no
+ * shortfall), and p̄(T)'s. Empty: every error there is to read is read. */
+function unreadReasons(result:DynamicsResult):string[]{
+  const trajectory=showsTrajectory()?[unreadWords(result),result.timesUs.length>1?unreadSentence(result.timesUs,temperatureUnread(result.motion),dynamics().durationUnit,'温度'):'']:[];
+  const mean=result.mean,meanUnread=!result.motion&&mean.converged&&!mean.withinTolerance&&mean.estimatedError===null?`${meanSymbol(result)} 误差${UNREAD}`:'';
+  return [...trajectory,meanUnread].filter(Boolean);
 }
 /** Where the trajectory misses its tolerance, in one line (empty: nowhere, or no trajectory). */
 function trajectorySentence(result:DynamicsResult):string{
@@ -310,7 +330,7 @@ function trajectorySentence(result:DynamicsResult):string{
 }
 /** Where the trajectory's error is unread, in one line (empty: nowhere, or no trajectory). */
 function unreadWords(result:DynamicsResult):string{
-  return result.timesUs.length>1?unreadSentence(result.timesUs,sampleUnread(result),dynamics().durationUnit):'';
+  return result.timesUs.length>1?unreadSentence(result.timesUs,sampleUnread(result),dynamics().durationUnit,result.motion?'布居':''):'';
 }
 /** Where a motion result lies outside the semiclassical method's validated regime (k_B T ≥
  * SEMICLASSICAL_REGIME ħω on every axis): a reference only there (empty: nowhere). */
@@ -319,8 +339,8 @@ function referenceSentence(result:DynamicsResult):string{
   const first=reference.indexOf(true),below=`低于验证范围（k_BT < ${SEMICLASSICAL_REGIME}ħω）`;
   return reference.every(Boolean)?`全程${below}`:`t ≥ ${durationText(result.timesUs[first]!,dynamics().durationUnit)} 起${below}`;
 }
-/** A computed p̄(T) not within the tolerance: its estimated error and ε (empty when within). */
-function meanSentence(result:DynamicsResult):string{const s=result.mean;return s.converged&&!s.withinTolerance?`${meanSymbol(result)} 误差 ${errorPercent(s.estimatedError!)}，目标 ${errorPercent(POPULATION_TOLERANCE)}`:'';}
+/** A computed p̄(T) whose error is a number above the tolerance: that error and ε (empty when within, or unread). */
+function meanSentence(result:DynamicsResult):string{const s=result.mean;return s.converged&&!s.withinTolerance&&s.estimatedError!==null?`${meanSymbol(result)} 误差 ${errorPercent(s.estimatedError)}，目标 ${errorPercent(POPULATION_TOLERANCE)}`:'';}
 /** The running solve's remaining time: its latest checkpoint's estimate, counted down since it
  * arrived; none before the first estimate. */
 function remainingTime():ReturnType<typeof remainingWords>|undefined{
@@ -334,14 +354,16 @@ function refreshStatus():void{
   let [text,word,elapsed]=solverStatus();
   if(analysisError)[text,word,elapsed]=[`参数无效：${analysisError}`,'error',undefined];
   if(notice)[text,word,elapsed]=[notice.text,notice.word,undefined];
-  const busy=currentSolverBusy(),result=currentResult();
-  strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy);
-  // The accuracy mark: only on a finished result with an error beyond its target, its reasons in its tooltip.
-  const reasons=result&&!busy&&!analysisError&&showsResult()?beyondReasons(result):[];
-  keepPlace(accuracyMark.root,reasons.length>0);accuracyMark.title=reasons.join('\n');
+  const busy=currentSolverBusy(),result=currentResult();refreshEvolveStart();
+  strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy||scanBusy);
+  // The accuracy marks, only on a finished result: an error beyond its target, an error unread -- each its own, its
+  // reasons in its tooltip; and the scope mark, the model's scope with the motion's validated regime.
+  const judged=!!result&&!busy&&!analysisError&&showsResult();
+  for(const [mark,reasons] of [[accuracyMark,judged?beyondReasons(result!):[]],[unreadMark,judged?unreadReasons(result!):[]]] as const){keepPlace(mark.root,reasons.length>0);mark.title=reasons.join('\n');}
+  showScopeMark(judged&&showsTrajectory()?referenceSentence(result!):'');
   const shown=shownCourse(),now=performance.now();courseStrip.show(shown&&courseView(shown,now));
   // The countdown says its next value when it changes, at least once a second; the course's clock at its next second.
-  clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
+  clearTimeout(countdownTimer);const changes=[busy?remainingTime()?.changesInMs:undefined,scanBusy?scanSection.status()?.changesInMs:undefined,shown&&clockChangesInMs(now-shown.startedAt,currentStep(shown).sinceMs)].filter((ms):ms is number=>ms!==undefined);
   if(changes.length)countdownTimer=window.setTimeout(refreshStatus,Math.min(1000,...changes));
 }
 // ---------------------------------------------------------------- selection
@@ -1006,8 +1028,13 @@ function shownTrajectory():SolvedRecord|undefined{return trajectories.get(trajec
 function neededSolve():SolveKind|undefined{
   // A scene without a tweezer to hold the atom is not asked for (tweezer.ts solveRefusal).
   if(solveRefusal(scene))return undefined;
-  return plannedSolve(showsTrajectory(),{trajectory:!!shownTrajectory(),mean:!!cachedMean()},motionOn());
+  // A stopped or failed solve's last checkpoint is shown as the result, and is not the trajectory: 开始计算 solves it.
+  const trajectory=shownTrajectory();
+  return plannedSolve(showsTrajectory(),{trajectory:!!trajectory&&!trajectory.checkpoint,mean:!!cachedMean()},motionOn());
 }
+/** The one solve that starts by itself: the long-time mean of the levels' page (the user, 12-08: "自动跑的只有能级界面的
+ * 那个稳态求解"). A time evolution starts on 开始计算 alone. */
+function automaticSolve():SolveKind|undefined{return showsTrajectory()?undefined:neededSolve();}
 /** A request's identity: what it computes, for which inputs. */
 function requestKey(kind:SolveKind|undefined):string{
   const horizon=JSON.stringify(dynamics().meanHorizonUs);
@@ -1045,8 +1072,8 @@ function invalidateObsoletePopulation():void{
 function paintLevelPopulations(snapshot:ReturnType<typeof populationSnapshot>):void{
   const result=currentResult();
   patchLevelPopulations($('levels-chart'),{populations:snapshot.populations,mean:meanPopulationsInView(),label:snapshot.label,meanLabel:meanSymbol(),initialId:singleInitialId(),
-    note:snapshot.outside&&snapshot.tolerance!==undefined?exceedsNote(snapshot.error,snapshot.tolerance):snapshot.unread?`（误差${UNREAD}）`:'',
-    meanNote:result?.mean.converged&&!result.mean.withinTolerance?exceedsNote(result.mean.estimatedError,POPULATION_TOLERANCE):''});
+    note:snapshot.outside&&snapshot.tolerance!==undefined&&snapshot.error!=null?exceedsNote(snapshot.error,snapshot.tolerance):snapshot.unread?UNREAD_NOTE:'',
+    meanNote:result?.mean.converged&&!result.mean.withinTolerance?(result.mean.estimatedError===null?UNREAD_NOTE:exceedsNote(result.mean.estimatedError,POPULATION_TOLERANCE)):''});
 }
 function refreshPopulationOnly():void{
   if(analysisError){refreshStatus();return;}
@@ -1060,16 +1087,17 @@ function refreshPopulationOnly():void{
   renderResultDetails();
   renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());root.dataset.populationPaintCount=String(++populationPaintCount);refreshStatus();
 }
-/** Every change solves automatically what the page shows and is not here: the mean at T in the
- * levels' long-time mode, else the trajectory, with its mean unless that is cached. A cached
- * mean is shown at once, with no request; a new duration or new samples with the mean cached ask
- * for the trajectory alone. Nothing is solved twice, or after 停止 for those inputs. */
-function requestSolve():void{
-  const kind=neededSolve(),key=requestKey(kind);
+/** A solve of what the page shows and is not here. By itself (every change): the levels' long-time mean alone, never
+ * twice, never after 停止 for those inputs, and never in the way of a running evolution (it is asked for when that
+ * ends). `pressed` (开始计算): the time evolution, with its mean unless that is cached or the atom moves; not while a
+ * scan runs (the user, 12-08: a scan and an evolution never run together; the scan is stopped first). */
+function requestSolve(pressed=false):void{
+  const kind=pressed?neededSolve():automaticSolve(),key=requestKey(kind);
   // A refused scene asks for nothing and its inputs' result is gone: once the refusal is lifted, the inputs of the last
   // request are asked for again.
   if(!kind&&!running&&solveRefusal(scene)){requestedKey='';requestedKind=undefined;}
-  if(!kind||key===stoppedKey||key===requestedKey)return;
+  if(!kind||(pressed?scanBusy:!!running||key===stoppedKey||key===requestedKey))return;
+  if(pressed)stoppedKey='';
   // A running request that brings what is missing goes on: another view or another T must not
   // cancel or repeat it (a mean run returns every T).
   const inputs=currentInputs();
@@ -1079,6 +1107,8 @@ function requestSolve():void{
   const revision=++solverRevision;clearTimeout(solverTimer);solverBusy=true;solverQueued=true;solverError='';
   const submittedScene=structuredClone(scene),submittedSettings=structuredClone(dynamics()),submittedAt=performance.now();
   const stillCurrent=()=>revision===solverRevision;
+  // What waited for this solve to end: the levels' mean.
+  const ended=()=>{if(showsResult())requestSolve();};
   // A checkpoint is kept, not drawn: the page shows the final result, rendered once.
   lastCheckpoint=undefined;
   // A motion solve -- the client sends the motion with a trajectory alone (solver-client.ts motionOf) -- keeps its course.
@@ -1098,8 +1128,8 @@ function requestSolve():void{
       const begin=performance.now(),result=await solver.solve(submittedScene,submittedSettings,submittedOptions);if(!stillCurrent())return;
       solverWallMs=performance.now()-begin;lastCheckpoint=undefined;course=undefined;
       storeResult({result,wallMs:solverWallMs,horizon},submitted);
-      solverBusy=false;running=undefined;refreshPopulationOnly();
-    }catch(e){if(!stillCurrent())return;keepLastCheckpoint('failed');course=undefined;solverBusy=false;running=undefined;solverError=message(e);refreshPopulationOnly();}
+      solverBusy=false;running=undefined;refreshPopulationOnly();ended();
+    }catch(e){if(!stillCurrent())return;keepLastCheckpoint('failed');course=undefined;solverBusy=false;running=undefined;solverError=message(e);refreshPopulationOnly();ended();}
   },16);
   refreshPopulationOnly();
 }
@@ -1120,12 +1150,22 @@ function keepLastCheckpoint(cause:'stopped'|'failed'):void{
 }
 /** 停止: the running solve ends here and its last checkpoint stands as the result. What that leaves
  * missing (a full request's mean before its first checkpoint) is not asked for while these inputs
- * stand; other inputs solve again. */
-function stopSolve():void{
-  if(!currentSolverBusy())return;
-  keepLastCheckpoint('stopped');cancelObsoleteSolve();const key=requestKey(neededSolve());stoppedKey=key;requestedKey=key;
+ * stand; other inputs solve again. `whatever`: the solve running stops whatever the page shown needs (a scan's
+ * start); without it, only the solve of what the page shows. */
+function stopSolve(whatever=false):void{
+  const kind=currentSolverBusy()?neededSolve():whatever&&solverBusy&&running?running.kind:undefined;
+  if(!kind)return;
+  keepLastCheckpoint('stopped');cancelObsoleteSolve();const key=requestKey(kind);stoppedKey=key;requestedKey=key;
   if(view==='dynamics')renderDynamics(latestAnalysis);else refreshPopulationOnly();
-  refreshStatus();
+  refreshStatus();if(showsResult())requestSolve();
+}
+/** 开始计算, on the 布居演化 page: the time evolution of the scene as it is. Shown while none runs; off, with why in its
+ * hint, while a scan runs, for a scene that is not solved, and when the result shown is already this scene's. */
+const evolveStart=command('开始计算',()=>requestSolve(true),{role:'primary'});evolveStart.root.id='evolve-start';$('dynamics-run').append(evolveStart.root);
+function refreshEvolveStart():void{
+  const refusal=solveRefusal(scene),kind=neededSolve();
+  evolveStart.hidden=solverBusy&&!!running&&running.kind!=='mean';evolveStart.disabled=scanBusy||!kind;
+  const why=scanBusy?'扫描运行中：停止后再计算':refusal?refusal:kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
 }
 /** What the page shows: the mean at T alone in the levels' long-time mode, else the trajectory
  * with the mean at T (or none yet). */
@@ -1157,7 +1197,8 @@ function meanPopulationsInView(a=latestAnalysis):Record<string,number>|undefined
 function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number}{
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
-  if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};}
+  // p̄(T) not within: beyond where its error is a number, unread where it has none.
+  if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};}
   const index=populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1),timeUs=result.timesUs[index]??0;
   const tolerance=resultTolerance(result),error=sampleErrors(result)?.[index],beyond=sampleBeyond(result)[index]===true;
   const accuracy=error===undefined?{}:{error,outside:beyond,unread:error===null,tolerance};
@@ -1182,34 +1223,38 @@ function resultDetailsMarkup():string{
   const result=currentResult(),error=currentSolverError(),axis=latestAnalysis?.fieldAxis;
   const row=(label:string,value:string)=>`<span class="field-label">${esc(label)}</span><span class="readout-edit">${esc(value)}</span>`;
   const against=(error:number,target:number)=>`${errorPercent(error)} / ${errorPercent(target)}`,angle=(deg:number)=>`${formatNumber(deg,{places:2})}°`;
-  const accuracy=result?.populationAccuracy,motion=result?.motion,mean=result?.mean,temperature=motion?.approximations.totals.temperature;
+  const accuracy=result?.populationAccuracy,largest=accuracy&&largestError(accuracy),motion=result?.motion,mean=result?.mean,temperature=motion?.approximations.totals.temperature;
   const rows=[
     ...(axis?[row('量子化轴',`θ ${angle(axis.thetaDeg)} · φ ${angle(axis.phiDeg)}`)]:[]),
     ...(result?[row('耗时',formatElapsed(currentRecord()?.wallMs??solverWallMs))]:[]),
     ...(motion?[row('轨迹',`${motion.trajectories} 条`),row('时间步长',withUnit(motion.timeStepUs,'μs',{digits:3}))]:[]),
-    ...(accuracy?[row('布居误差 / 目标',against(accuracy.estimatedMaximumError,accuracy.requestedTolerance))]:[]),
+    // The largest over the outputs: no row where an output's is unread (accuracy.ts largestError) -- the next says how many are.
+    ...(accuracy&&largest!==undefined?[row('布居误差 / 目标',against(largest,accuracy.requestedTolerance))]:[]),
     ...(accuracy?.unread?.length?[row(`误差${UNREAD}`,`${accuracy.unread.length} 个时刻`)]:[]),
-    ...(temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
+    // The engine's worst among the outputs with a number; no number where an output with a temperature has its error
+    // unread (accuracy.ts temperatureUnread) -- outputs without a temperature (fewer than two atoms held) do not count.
+    ...(motion&&temperatureUnread(motion).some(Boolean)?[row('温度误差 / 目标',UNREAD)]:temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
     ...(mean?.converged&&mean.estimatedError!==null?[row(`${meanSymbol(result)} 误差 / 目标`,against(mean.estimatedError,POPULATION_TOLERANCE))]:[]),
     // p̄(T) at a T shorter than this is still relaxing.
     ...(mean?.slowestRelaxationUs!=null?[row('最慢弛豫',(()=>{const unit=timeDisplayUnit(mean.slowestRelaxationUs!);return withUnit(mean.slowestRelaxationUs!*unit.factor,unit.name,{digits:3});})())]:[]),
   ];
-  const notes=[error?solverText(error):'',...scopeNotes.map(note=>note.text),...(view==='levels'?latestAnalysis?.spectroscopy?.warnings??[]:[]),...(result?beyondReasons(result):[]),
+  const notes=[error?solverText(error):'',...scopeNotes.map(note=>note.text),...(view==='levels'?latestAnalysis?.spectroscopy?.warnings??[]:[]),...(result?[...beyondReasons(result),...unreadReasons(result),showsTrajectory()?referenceSentence(result):'']:[]),
     accuracy?.status==='estimated-partial'&&accuracy.reason?solverText(accuracy.reason):'',mean&&!(mean.converged&&mean.withinTolerance)&&mean.reason?solverText(mean.reason):'',
     ...(motion?.approximations.hints??[]).map(solverText)].filter(Boolean);
   return `<div class="form solver-readouts">${rows.join('')}</div>${notes.length?`<ul class="result-notes">${notes.map(text=>`<li>${esc(labelStateIds(text))}</li>`).join('')}</ul>`:''}`+
     `${motion?approximationLedger(motion.approximations):''}${failureRecords.length?'<button data-export-solver-failures>导出失败记录</button>':''}`;
 }
 /** The largest of a ledger's items (the first of equals; none in an empty ledger). */
-function largestItem<T extends {estimate:number}>(items:readonly T[]):T|undefined{return items.reduce<T|undefined>((a,b)=>!a||b.estimate>a.estimate?b:a,undefined);}
+function largestItem<T extends {estimate:number|null}>(items:readonly T[]):T|undefined{return items.reduce<T|undefined>((a,b)=>!a||(b.estimate??0)>(a.estimate??0)?b:a,undefined);}
 /** A motion result's approximation ledger (solver-types.ts ApproximationLedger): each approximation, its estimated
  * error -- the engine gives it as a share of the target (its flag reads the same numbers as multiples of it) -- and what the engine did about it, in the engine's order, at the column's one precision (accuracy.ts
- * `ledgerRows`). The items that read zero there close the table in one line: their number, the half unit of the last
- * place they all lie under, and the largest of them. The totals are the engine's; nothing is summed here. */
+ * `ledgerRows`). An item the engine has no number for (its part unread) says 未读出. The items that read zero there
+ * close the table in one line: their number, the half unit of the last place they all lie under, and the largest of
+ * them. The totals are the engine's; nothing is summed here. */
 function approximationLedger(ledger:ApproximationLedger):string{
   const {places,listed,rest}=ledgerRows(ledger.items),largest=largestItem(rest);
-  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
-  const closing=largest?`<p class="note wrap ledger-rest">另 ${rest.length} 项 &lt; ${formatNumber(.5*10**-places,{digits:1})}%，最大 ${errorPercent(largest.estimate)}</p>`:'';
+  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:item.estimate===null?UNREAD:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
+  const closing=largest?`<p class="note wrap ledger-rest">另 ${rest.length} 项 &lt; ${formatNumber(.5*10**-places,{digits:1})}%，最大 ${errorPercent(largest.estimate??0)}</p>`:'';
   return ledger.items.length?`<div class="ledger-slot"></div>${closing}`:'';
 }
 /** The ledger as a fluent TableView (read only), mounted in its slot once 详情's markup is in. */
@@ -1286,7 +1331,7 @@ function populationToolbar():void{
   const uncoloured=!!result&&!p&&populationMode==='time';populationNote.textContent=uncoloured?`⚠ ${snap.label}`:'';populationNote.hidden=!uncoloured;populationNote.title=uncoloured?'计算所用的基与能级图的基不同，布居不能按态着色':'';
   // Marked where the sample's error is above its tolerance, or unread (no number, never taken as within).
   const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
-  const words=!shown?'':marked?`⚠ 误差 ${snap.error==null?UNREAD:errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
+  const words=!shown?'':marked&&snap.error!=null?`⚠ 误差 ${errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
   if(populationAccuracy.textContent!==words)populationAccuracy.textContent=words;populationAccuracy.hidden=!shown;
   populationAccuracy.title=!shown?'':`${snap.label} 的误差目标 ${errorPercent(tolerance)}`;
 }
@@ -1372,7 +1417,7 @@ function renderScan():void{
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
-  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);
+  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,x:`scan.${scan.axes[0]!.identity}`}]);
 }
 /** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
 function curveLabels(a?:Analysis):Record<string,string>{
@@ -1383,7 +1428,9 @@ function curveLabels(a?:Analysis):Record<string,string>{
  * its scan while it is the one shown. */
 const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLabels(),
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
-  scanChanged:()=>{if(view==='scan')renderScan();}});
+  scanChanged:()=>{scanBusy=!!scanSection.state?.running;refreshStatus();if(view==='scan')renderScan();},
+  // A scan and an evolution never run together: the evolution under way is stopped as 停止 stops it.
+  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve(true);}});
 $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
@@ -1410,10 +1457,10 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
   if(distributionTime.max!==String(earlier-1))distributionTime.max=String(earlier-1);if(distributionTime.value!==String(motionCompare??0))distributionTime.value=String(motionCompare??0);
   distributionTimeValue.textContent=motionCompare===undefined?'':durationText(timesUs[listed!.samples[motionCompare]!]!,dynamics().durationUnit);
 }
-/** The engine's size presets the plots are placed with (crates/zlc-plot: rows x columns of its grid): a view's one
- * plot is four rows high; plots stacked in one view are two each. Four columns is the widest preset the result area
- * holds. */
-const SINGLE_PLOT='4x4',STACKED_PLOT='2x4';
+/** The engine's size preset every plot is placed with (crates/zlc-plot layout.rs PANEL_PRESETS: rows x columns of its
+ * grid): two rows high (the user, 2026-12-09), four columns wide -- the widest preset the result area holds (the
+ * next, eight columns, is 1498 px in a result area of 1294 at a 1920 window). A panel's Setting changes its own. */
+const PLOT_SIZE='2x4';
 /** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
  * panels, on the page shown) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
@@ -1426,7 +1473,7 @@ function renderDynamics(a:Analysis):void{
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
   const shown=motionOn()?motionView:'populations',refusal=solveRefusal(scene),evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
-  const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':'计算中…'}</div>`;
+  const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':currentSolverBusy()?'计算中…':'未计算 · 按「开始计算」'}</div>`;
   motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[])]);
   motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);
   const distribution:DistributionKind|undefined=shown==='momentum'||shown==='position'?shown:undefined;
@@ -1444,14 +1491,17 @@ function renderDynamics(a:Analysis):void{
   // The result's Datasets, every one of them whatever the view; a distribution's are its last listed time and,
   // when asked, one listed before it (this axis's own listing: an axis lists the samples it has atoms held at).
   const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
-  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS}),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
+  // Each plot shades its samples short of their target (zlc-plot's sample marks): the populations' beyond their
+  // tolerance or unread, the total temperature's unread.
+  const populationMarks=markRecord(sampleErrors(raw!)?sampleBeyond(raw!):[],sampleUnread(raw!));
+  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS},populationMarks),...(motion?[temperatureData(times,motion,markRecord([],temperatureUnread(motion))),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
-  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string,size:string):PlotPanel=>({id,signal,size,xUnit});
-  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature',STACKED_PLOT),...(photons?[series('Photons','atom/photons',STACKED_PLOT)]:[]),series('Occupation','atom/occupation',STACKED_PLOT)]
-    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:SINGLE_PLOT}]:[series('Populations','atom/populations',SINGLE_PLOT)];
+  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:PLOT_SIZE,xUnit});
+  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
+    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE}]:[series('Populations','atom/populations')];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
-  // regime or above its targets (the plots themselves carry no accuracy mark).
+  // regime (where it is short of its targets the plots shade, with their own key).
   const reference=motion?.classical.map(inside=>!inside),outside=reference?.some(Boolean)?`<span title="k_BT &lt; ${SEMICLASSICAL_REGIME}ħω：${esc(REFERENCE_WORDS)}">验证范围外</span>`:'';
   const note=(words:string,why=''):string=>words?`<span class="population-legend"${why?` title="${esc(why)}"`:''}>${words}</span>`:'';
   const accuracy=(...words:string[])=>`<span class="population-legend plot-accuracy" id="plot-accuracy">${words.filter(Boolean).join('；')}</span>`;
@@ -1468,9 +1518,8 @@ function renderDynamics(a:Analysis):void{
   // p̄(T) beside the populations' plot: the long-time populations of the curves drawn (the phase average at T, not an instant's).
   const mean=result!.mean.converged&&result!.mean.populations?result!.mean:undefined,symbol=meanSymbol(raw);
   const long=mean?`<div class="form solver-readouts" id="population-mean" aria-label="${esc(symbol)}" title="时刻 T 的相位平均布居，不是瞬时布居">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}${id===singleInitialId()?'<span class="initial-tag">初态</span>':''}</span><span class="readout-edit">${populationValue(mean.populations![id]??NaN)}</span>`).join('')}</div>`+
-    (mean.withinTolerance?'':note(`${esc(symbol)} 误差 ${esc(mean.estimatedError===null?UNREAD:errorPercent(mean.estimatedError))} &gt; ${esc(errorPercent(POPULATION_TOLERANCE))}`)):'';
-  const tolerance=resultTolerance(raw!),beyond=outsideRuns(sampleBeyond(raw!)).length>0&&!!sampleErrors(raw!);
-  caption(long+accuracy(outside,beyond?`误差 &gt; ${errorPercent(tolerance)}`:''));
+    (mean.withinTolerance?'':note(mean.estimatedError===null?`${esc(symbol)} 误差${UNREAD}`:`${esc(symbol)} 误差 ${esc(errorPercent(mean.estimatedError))} &gt; ${esc(errorPercent(POPULATION_TOLERANCE))}`)):'';
+  caption(long+accuracy(outside));
 }
 /** The 沿 B shortcut the selected light's direction is now wears the active face. */
 function refreshDirectionStates():void{
@@ -1492,13 +1541,15 @@ function shiftTag(a:Analysis):{tag:string;warning:string}{
   const close=background.map(id=>lights(scene).find(l=>l.id===id)).filter((l):l is Laser=>!!l&&mixingOf(l)?.tooClose===true).map(l=>l.name);
   return {tag,warning:`⚠ 光移未定义${close.length?`：${close.join('、')}`:''}`};
 }
-/** The lasers whose effect the model does not hold, each named with the reason (spectroscopy.ts
- * modelScope): a warning, not a refusal -- every result is computed and shown all the same. */
-let scopeNotes:ScopeNote[]=[];
 function renderScope(a:Analysis):void{
   try{scopeNotes=modelScope(scene,a);}catch(error){scopeNotes=[{laserIds:[],kind:'outside-resonance',text:message(error)}];}
-  keepPlace(scopeMark.root,scopeNotes.length>0);
-  scopeMark.title=scopeNotes.map(note=>note.text).join('\n');
+  showScopeMark(scopeRegime);
+}
+/** The scope mark: the lasers outside the model's scope and where the result lies below the motion's validated
+ * regime -- the model's range, not an error beyond its target. */
+function showScopeMark(regime:string):void{
+  scopeRegime=regime;const reasons=[...scopeNotes.map(note=>note.text),...(regime?[regime]:[])];
+  keepPlace(scopeMark.root,reasons.length>0);scopeMark.title=reasons.join('\n');
 }
 /** 方向与偏振's legend: |B| and each field, every beam in its colour, the selected one marked; no
  * beam's parameters (its σ⁻/π/σ⁺ are the inspector's). Each number in a slot as wide as its longest value. */

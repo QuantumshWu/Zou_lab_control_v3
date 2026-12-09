@@ -31,7 +31,7 @@ function checkpoint(scene,request,sampleErrors){const settings=scene.dynamics,ti
  return {...nativeResult({states,initialIndex:states.findIndex(s=>s.id===settings.initialStateId),timesUs,sampleErrors}),
    service:{protocol:HTTP_PROTOCOL,nativeProtocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]},progress:true,request};}
 test('a checkpoint arrives before the final result and stays available when evolution fails',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'partial-mean'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'partial-mean'});t.after(()=>client.dispose());
  const scene=scenario();let finished=false;const pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)});const rejected=assert.rejects(pending,/unstable evolution/).then(()=>finished=true);
  await waitCalls(mock,1);assert.equal(mock.calls[0].body.stream,true);const stream=streamReply(mock.calls[0]);
  stream.send({type:'checkpoint',data:checkpoint(scene,mock.calls[0].body.request,[0,.06,.003])});await pause(15);
@@ -40,7 +40,7 @@ test('a checkpoint arrives before the final result and stays available when evol
  assert.equal(progress[0].mean.converged,true);assert.equal(mock.calls.length,1);
 });
 test('a full request streams its trajectory before its mean: a checkpoint without the mean is read, the final one never',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-before-mean'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-before-mean'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  const early=checkpoint(scene,request,[0,.02,.009]);delete early.meanHorizons;stream.send({type:'checkpoint',data:early});
  const later=checkpoint(scene,request,[0,.007,.001]);later.diagnostics.estimatedRemainingMs=1200;stream.send({type:'checkpoint',data:later});
@@ -54,14 +54,14 @@ test('a full request streams its trajectory before its mean: a checkpoint withou
    ['a trajectory alone with a mean',{includeMean:false},request=>[{type:'checkpoint',data:checkpoint(scene,request,[0,.002,.001])}]],
    ['a mean request without its mean',{meanOnly:true},request=>{const d={...meanFixture(scene,request),progress:true};delete d.meanHorizons;return [{type:'checkpoint',data:d}];}],
  ]){
-   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-mean-contract'});
+   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-mean-contract'});
    const pending=client.solve(scene,scene.dynamics,{...options,onProgress:()=>{}});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]);
    for(const event of data(mock.calls[0].body.request))stream.send(event);stream.close();
    await assert.rejects(pending,/长期布居与本次请求不符/,label);client.dispose();
  }
 });
 test('two checkpoints, then the final result: each delivered in turn, the final one without a progress flag',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-success'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-success'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.02,.009])});stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});
  const final=checkpoint(scene,request,[0,.002,.001]);delete final.progress;stream.send({type:'result',data:final});stream.close();
@@ -69,7 +69,7 @@ test('two checkpoints, then the final result: each delivered in turn, the final 
  assert.equal(result.populationAccuracy.status,'estimated-converged');assert.equal(result.timesUs.length,3);assert.equal(result.timesUs.at(-1),scene.dynamics.durationUs);
 });
 test('two checkpoints, then 停止: the solve ends and the last checkpoint is what remains, marked partial',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-stop'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-stop'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)}).catch(e=>e);await waitCalls(mock,1);const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.15,.004])});stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.055,.002])});await pause(15);
  client.cancel();assert.equal((await pending).name,'AbortError');
@@ -84,7 +84,7 @@ test('two checkpoints, then 停止: the solve ends and the last checkpoint is wh
 });
 test('a motion solve\'s stages are read strictly and handed on in order beside its checkpoints; one of another request, or malformed, is refused',async t=>{
  const scene=scenario(),stages=[];
- const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stages'});t.after(()=>client.dispose());
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'stages'});t.after(()=>client.dispose());
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  // The 8-state engine's product sends its step alone (adapter.rs `stage`); a batch, where sent, is read whole.
@@ -108,7 +108,7 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
    ['a worst that is no number',{step:'product',stepUs:1,batch:1,trajectories:88,want:176,worst:null}],
    ['a field no step has',{step:'scout',stepUs:1,trajectories:8}],
  ]){
-   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stage-contract'});
+   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'stage-contract'});
    const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:()=>{}});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]);
    const request=mock.calls[0].body.request;stream.send({type:'stage',data:{request:other?{...request,sequence:request.sequence+1}:request,stage}});stream.close();
    await assert.rejects(pending,/求解进度/,label);client.dispose();
@@ -122,7 +122,7 @@ test('the stream speaks checkpoints and one final result only',async t=>{
    ['a final result flagged as progress',request=>[{type:'result',data:checkpoint(scene,request,[0,.001,.001])}]],
    ['a checkpoint on another time grid',request=>[{type:'checkpoint',data:{...meanFixture(scene,request),progress:true}}]],
  ]){
-   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-contract'});
+   const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-contract'});
    const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{}});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]);
    for(const event of events(mock.calls[0].body.request))stream.send(event);stream.close();
    await assert.rejects(pending,/未知求解进度|不匹配|进度标记/,label);client.dispose();
@@ -144,13 +144,13 @@ test('a checkpoint may carry its run\'s estimate of the time left; a final resul
  }
 });
 test('a mean request streams checkpoints of its single t = 0 row',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-mean'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-mean'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{meanOnly:true,onProgress:value=>progress.push(value)});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  stream.send({type:'checkpoint',data:{...meanFixture(scene,request),progress:true}});stream.send({type:'result',data:meanFixture(scene,request)});stream.close();
  const result=await pending;assert.equal(progress.length,1);assert.equal(progress[0].timesUs.length,1);assert.equal(result.mean.converged,true);
 });
 test('late streamed progress cannot overwrite a superseding scene',async t=>{
- const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'stream-race'});t.after(()=>client.dispose());
+ const mock=transport(),progress=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'stream-race'});t.after(()=>client.dispose());
  const scene=scenario(),old=client.solve(scene,scene.dynamics,{onProgress:value=>progress.push(value)}).catch(e=>e);await waitCalls(mock,1);const stream=streamReply(mock.calls[0]);
  const next=client.solve(scene,scene.dynamics);assert.equal((await old).name,'AbortError');await waitCalls(mock,2);
  stream.send({type:'checkpoint',data:checkpoint(scene,mock.calls[0].body.request,[0,.001,.001])});stream.send({type:'result',data:{...fixture(scene),request:mock.calls[0].body.request}});stream.close();
@@ -158,7 +158,7 @@ test('late streamed progress cannot overwrite a superseding scene',async t=>{
 });
 
 test('transient connection failure retries once with fresh identity and records the immutable scene',async t=>{
- const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'recover',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
+ const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'recover',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics);await waitCalls(mock,1);scene.fields[0].direction.thetaDeg=99;
  mock.calls[0].reject(new TypeError('Network disconnected'));await pause(230);await waitCalls(mock,2);
  assert.ok(mock.calls[1].body.request.sequence>mock.calls[0].body.request.sequence);
@@ -167,7 +167,7 @@ test('transient connection failure retries once with fresh identity and records 
 });
 
 test('temporary service failures have a bounded retry; supersession cancels the queued retry',async t=>{
- const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'bounded',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
+ const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'bounded',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics),rejected=assert.rejects(pending,/temporarily unavailable/);
  await waitCalls(mock,1);mock.calls[0].resolve(new Response(JSON.stringify({error:'temporarily unavailable',code:'solver-unavailable'}),{status:503}));
  await pause(230);await waitCalls(mock,2);mock.calls[1].resolve(new Response(JSON.stringify({error:'temporarily unavailable',code:'solver-unavailable'}),{status:503}));await rejected;
@@ -178,7 +178,7 @@ test('temporary service failures have a bounded retry; supersession cancels the 
 });
 
 test('numerical failures and unresolved means are recorded without blind retries or invented populations',async t=>{
- const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'numerical',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
+ const mock=transport(),records=[],client=new DynamicsClient({fetch:mock.fetch,clientId:'numerical',onFailure:r=>records.push(r)});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics),rejected=assert.rejects(pending,/numerical failure/);await waitCalls(mock,1);
  mock.calls[0].resolve(new Response(JSON.stringify({error:'numerical failure',code:'numerical-failure',service:{binarySha256:'test-binary'}}),{status:422}));await rejected;
  assert.equal(records[0].willRetry,false);assert.equal(records[0].response.service.binarySha256,'test-binary');
@@ -191,7 +191,7 @@ const reply=(call,data)=>call.resolve(new Response(JSON.stringify({...data,reque
 async function waitCalls(mock,count){for(let i=0;i<100&&mock.calls.length<count;i++)await pause(2);assert.equal(mock.calls.length,count);}
 
 test('no POST carries a population accuracy, whatever the settings carry: the solver has its own target',async t=>{
- const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'population-tolerance'});t.after(()=>client.dispose());
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'population-tolerance'});t.after(()=>client.dispose());
  for(const [index,stray] of [undefined,.003731,.02,'0.005'].entries()){
   const scene=scenario();if(stray!==undefined)scene.dynamics.populationTolerance=stray;
   const pending=client.solve(scene,scene.dynamics);await waitCalls(mock,index+1);
@@ -233,7 +233,7 @@ test('old atomic models and unnegotiated or missing service capabilities are rej
   for(const change of [r=>delete r.modelSchema,r=>r.modelSchema='rb87-dipole/1',r=>delete r.protocol,r=>r.protocol='atom-lindblad-jsonl/1']){
     const r=fixture(scene);change(r);assert.throws(()=>normalizeDynamicsResult(r,scene),/版本不兼容/);
   }
-  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'protocol'});t.after(()=>client.dispose());
+  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'protocol'});t.after(()=>client.dispose());
   for(const [i,change]of [r=>delete r.service,r=>r.service.nativeProtocol='atom-lindblad-jsonl/1',r=>r.service.capabilities=[],r=>r.service.protocol='atom-workbench-http/1'].entries()){
     const pending=client.solve(scene,scene.dynamics),rejected=assert.rejects(pending,/版本不兼容/);await waitCalls(mock,i+1);const r=fixture(scene);change(r);reply(mock.calls[i],r);await rejected;
   }
@@ -251,7 +251,7 @@ test('both methods each come from one contract key; no mean residual or conserve
 });
 
 test('a trajectory alone: includeMean false is sent, and its answer carries no mean',async t=>{
- const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'trajectory-alone'});t.after(()=>client.dispose());
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'trajectory-alone'});t.after(()=>client.dispose());
  const scene=scenario(),pending=client.solve(scene,scene.dynamics,{includeMean:false});await waitCalls(mock,1);
  assert.equal(mock.calls[0].body.options.includeMean,false);assert.equal(mock.calls[0].body.options.meanOnly,false);
  reply(mock.calls[0],trajectoryOnly(fixture(scene)));const result=await pending;
@@ -263,17 +263,22 @@ test('a trajectory alone: includeMean false is sent, and its answer carries no m
 });
 
 test('a batch sends its points in one request and takes each as it ends, in whatever order; a point that fails is that point alone',async t=>{
- const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'batch'});t.after(()=>client.dispose());
+ const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'batch'});t.after(()=>client.dispose());
  const scene=scenario(),points=[0,1,2].map(()=>({scene,settings:scene.dynamics})),ended=[];
- const pending=client.solveBatch(points,(point,outcome)=>ended.push([point,outcome.result?.timesUs.length,outcome.problem]));await waitCalls(mock,1);
+ const under=[],pending=client.solveBatch(points,(point,outcome)=>ended.push([point,outcome.result?.timesUs.length,outcome.problem]),
+  {stage:(point,stage)=>under.push([point,stage.step]),checkpoint:(point,result)=>under.push([point,result.timesUs.length])});await waitCalls(mock,1);
  const body=mock.calls[0].body,request=body.request;assert.equal(body.batch.length,3);assert.equal(body.scene,undefined);
  assert.equal(body.batch[1].options.includeMean,false);
  const stream=streamReply(mock.calls[0]);
- stream.send({type:'stage',data:{request,point:0,stage:{}}});
+ // A point under way: its stages and its checkpoints, each with its place; a checkpoint that cannot be read is lost alone.
+ stream.send({type:'stage',data:{request,point:0,stage:{step:'pilot',stepUs:1.2}}});
+ stream.send({type:'checkpoint',data:{request,point:1,result:{...trajectoryOnly(fixture(scene)),progress:true}}});
+ stream.send({type:'checkpoint',data:{request,point:1,result:{}}});
  stream.send({type:'point',data:{request,point:2,result:trajectoryOnly(fixture(scene))}});
  stream.send({type:'point',data:{request,point:0,error:'no convergence'}});
  stream.send({type:'point',data:{request,point:1,result:fixture(scene)}});
  stream.send({type:'result',data:{request,points:3}});stream.close();await pending;
+ assert.deepEqual(under,[[0,'pilot'],[1,3]]);
  assert.deepEqual(ended[0],[2,3,undefined]);assert.deepEqual(ended[1],[0,undefined,'no convergence']);
  assert.equal(ended[2][0],1);assert.match(ended[2][2],/长期布居与本次请求不符/);
  // Cancelled: the batch ends as cancelled, and what its stream still carries is not taken.
@@ -281,18 +286,18 @@ test('a batch sends its points in one request and takes each as it ends, in what
  client.cancel();await refused;assert.equal(mock.calls[1].init.signal.aborted,true);assert.deepEqual(later,[]);
 });
 
-test('rapid edits debounce to only the last immutable scene snapshot',async t=>{
-  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:20,clientId:'debounce'});t.after(()=>client.dispose());
+test('a solve sends the scene as it was when asked: a later edit belongs to another solve',async t=>{
+  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'snapshot'});t.after(()=>client.dispose());
   const scene=scenario();scene.dynamics.quality='verified';const first=client.solve(scene,scene.dynamics).catch(error=>error);
   scene.lasers[0].id='latest-laser';const second=client.solve(scene,scene.dynamics);
   scene.lasers[0].id='mutated-after-submit';scene.dynamics.durationUs=9;
-  assert.equal((await first).name,'AbortError');await waitCalls(mock,1);
-  const call=mock.calls[0];assert.equal(call.body.scene.lasers[0].id,'latest-laser');assert.equal(call.body.options.durationUs,.2);assert.equal(Object.hasOwn(call.body.options,'quality'),false);
+  assert.equal((await first).name,'AbortError');await waitCalls(mock,2);assert.equal(mock.calls[0].init.signal.aborted,true);
+  const call=mock.calls[1];assert.equal(call.body.scene.lasers[0].id,'latest-laser');assert.equal(call.body.options.durationUs,.2);assert.equal(Object.hasOwn(call.body.options,'quality'),false);
   reply(call,fixture(call.body.scene,call.body.options));const result=await second;assert.ok(result.activeLaserIds.includes('latest-laser'));assert.equal(result.timesUs.at(-1),.2);
 });
 
 test('in-flight stale fetch is aborted; late success or failure cannot settle the new promise',async t=>{
-  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'race'});t.after(()=>client.dispose());
+  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'race'});t.after(()=>client.dispose());
   const scene=scenario(),first=client.solve(scene,scene.dynamics).catch(error=>error);await waitCalls(mock,1);
   const second=client.solve(scene,scene.dynamics);assert.equal(mock.calls[0].init.signal.aborted,true);assert.equal((await first).name,'AbortError');await waitCalls(mock,2);
   reply(mock.calls[1],fixture(scene));const result=await second;assert.equal(result.timesUs.length,3);
@@ -303,16 +308,15 @@ test('in-flight stale fetch is aborted; late success or failure cannot settle th
   assert.equal((await third).name,'AbortError');reply(mock.calls[3],fixture(scene));assert.equal((await fourth).timesUs.length,3);
 });
 
-test('cancel and dispose clear both scheduled and active work without blocking a later solve',async t=>{
-  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:5,clientId:'cancel'});t.after(()=>client.dispose());const scene=scenario();
-  const first=client.solve(scene,scene.dynamics).catch(error=>error);client.cancel();assert.equal((await first).name,'AbortError');await pause(10);assert.equal(mock.calls.length,0);
-  const second=client.solve(scene,scene.dynamics).catch(error=>error);await waitCalls(mock,1);client.cancel();assert.equal((await second).name,'AbortError');assert.equal(mock.calls[0].init.signal.aborted,true);
+test('cancel and dispose end the work in hand without blocking a later solve',async t=>{
+  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'cancel'});t.after(()=>client.dispose());const scene=scenario();
+  const first=client.solve(scene,scene.dynamics).catch(error=>error);await waitCalls(mock,1);client.cancel();assert.equal((await first).name,'AbortError');assert.equal(mock.calls[0].init.signal.aborted,true);
   const third=client.solve(scene,scene.dynamics);await waitCalls(mock,2);reply(mock.calls[1],fixture(scene));await third;
   const last=client.solve(scene,scene.dynamics).catch(error=>error);client.dispose();assert.equal((await last).name,'AbortError');await assert.rejects(client.solve(scene,scene.dynamics),{name:'AbortError'});
 });
 
 test('mismatched transport identity and missing requested samples are rejected',async t=>{
-  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,debounceMs:0,clientId:'identity'});t.after(()=>client.dispose());const scene=scenario();
+  const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'identity'});t.after(()=>client.dispose());const scene=scenario();
   const first=client.solve(scene,scene.dynamics);const rejected=assert.rejects(first,/请求不匹配/);await waitCalls(mock,1);
   mock.calls[0].resolve(new Response(JSON.stringify({...fixture(scene),request:{clientId:'wrong',sequence:1}})));await rejected;
   const second=client.solve(scene,scene.dynamics);const missing=assert.rejects(second,/采样与请求不匹配/);await waitCalls(mock,2);

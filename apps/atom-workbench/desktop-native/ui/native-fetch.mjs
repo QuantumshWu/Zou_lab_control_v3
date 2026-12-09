@@ -10,6 +10,7 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
  const expired=()=>new DOMException('The native solve exceeded its transport deadline.','TimeoutError');
  const isCurrent=job=>!job.finished&&pending.get(job.channel)===job;
  const release=job=>{if(!isCurrent(job))return false;job.finished=true;pending.delete(job.channel);clearTimeout(job.timer);job.signal?.removeEventListener('abort',job.abort);return true;};
+ const arm=job=>{clearTimeout(job.timer);job.timer=setTimeout(()=>fail(job,expired()),timeoutMs);};
  function cancelWorker(job){if(job.dispatched&&phase!=='closed'){try{worker.postMessage({kind:'cancel',channel:job.channel});}catch{/* Direct close-all on fatal disposal remains available. */}}}
  function fail(job,error,{cancel=true,errorBody=true}={}){
   if(!release(job))return;if(cancel)cancelWorker(job);
@@ -56,12 +57,16 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     const response=new Response(JSON.stringify(value.data),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}});
     release(job);job.resolve(response);return;
    }
+   // The request's lane gave it to its worker (native-service-core.mjs `job.begin`): its deadline starts here. A
+   // request waiting behind another on its lane has none of its own: the one ahead has, and it would run out
+   // while it waited (a scan started while a long evolution ran ended so, after 120 s, before it had begun).
+   if(value.kind==='dispatched'){arm(job);return;}
    if(value.kind==='stream'){
     // A checkpoint, a motion solve's stage, a batch's point as it ended (scripts/native-service-core.mjs `submit`), the result or an error.
     const event=value.event;if(!event||!['checkpoint','stage','point','result','error'].includes(event.type))throw new Error('Unknown native Worker stream event.');
     if(value.done&&event.type!=='result'&&event.type!=='error')throw new Error('Native Worker ended a stream without a final result.');
     // A motion solve, and a batch, run as long as their checkpoints, stages and points keep coming: each one restarts the deadline.
-    if(event.type!=='result'&&event.type!=='error'&&job.motion){clearTimeout(job.timer);job.timer=setTimeout(()=>fail(job,expired()),timeoutMs);}
+    if(event.type!=='result'&&event.type!=='error'&&job.motion)arm(job);
     if(!job.responded)streamResponse(job);
     job.controller.enqueue(encoder.encode(JSON.stringify(event)+'\n'));
     if(event.type==='result'||event.type==='error'){release(job);job.controller.close();}return;
@@ -85,7 +90,6 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
    job.abort=()=>fail(job,aborted());pending.set(job.channel,job);
    if(job.signal.aborted){fail(job,aborted());return;}
    job.signal.addEventListener('abort',job.abort,{once:true});
-   job.timer=setTimeout(()=>fail(job,expired()),timeoutMs);
    void request.text().then(text=>{
     if(!isCurrent(job)||phase!=='active')return;let body;
     try{body=JSON.parse(text);}catch{

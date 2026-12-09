@@ -22,6 +22,17 @@ pub fn curve_x_limits(values: &[f64]) -> Option<(f64, f64)> {
 
 pub fn data_limits(values: &[f64]) -> Option<(f64, f64)> { finite_range(values) }
 
+/// A curve's x limits where its points carry bars: the limits cover what is drawn, as the y limits cover a bar's
+/// length. A bar draws `reach` px each side of its point (its cap and its line's half width); limits at the end
+/// points themselves put those bars under the frame and left of each only half a cap -- a point seemingly without
+/// its bar, or with a short horizontal one. `width` px is the axes' width; an axes too narrow for the reach keeps
+/// its limits.
+pub fn widened_for_bars((low, high): (f64, f64), reach: f64, width: f64) -> (f64, f64) {
+    if !(reach > 0.0 && width > 2.0 * reach && high > low) { return (low, high); }
+    let pad = (high - low) * reach / (width - 2.0 * reach);
+    (low - pad, high + pad)
+}
+
 /// `np.allclose(rtol=1e-12, atol=1e-15)` for scalars.
 pub fn scalar_close(left: f64, right: f64) -> bool { (left - right).abs() <= 1e-15 + 1e-12 * right.abs() }
 

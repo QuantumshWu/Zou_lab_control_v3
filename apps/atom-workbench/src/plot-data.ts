@@ -13,6 +13,7 @@ import type {DurationUnit} from './types.js';
 import type {Distributions,MotionResult} from './solver-types.js';
 import {MOTION_AXES} from './motion.js';
 import {durationText,timeDisplayUnit} from './duration.js';
+import {outsideRuns} from './accuracy.js';
 
 /** An axis: its numeric coordinates, or one word per coordinate. */
 export interface PlotAxis {id:string;name:string;role:string;unit?:string;values?:number[];labels?:string[]}
@@ -25,12 +26,23 @@ export interface ScanPlotAxis {port:string;identity:string;label:string;unit:str
 export interface PlotSignal {signal:string;storage:'latest'|'finite'|'snapshot';repeat:PlotAxis[];point:PlotAxis[];cell:PlotAxis[];
   value:{name:string;unit?:string;validity?:string[]};scan?:{axes:ScanPlotAxis[]}}
 /** One event of a signal: its values in Point-then-Cell order and, where they have one, each value's standard
- * error. A scan's event is one point's, at `origin` ([repeat, point row]). */
-export interface PlotEvent {signal:string;ordinal:number;origin?:[number,number];values:(number|null)[];sigma?:(number|null)[]}
+ * error. A scan's event is one point's, at `origin` ([repeat, point row]). `record`: how the event differs, only
+ * when it does (crates/zlc-core record_fields.json). */
+export interface PlotEvent {signal:string;ordinal:number;origin?:[number,number];values:(number|null)[];sigma?:(number|null)[];record?:MarkRecord}
+/** An event's marked rows of its Point axis (`sample_marks`), as [first, last] runs: those whose estimated error is
+ * beyond its target, and those whose error is unread. The plot shades them (zlc-plot `SampleMarks`). */
+export interface MarkRecord {sample_marks:{beyond?:[number,number][];unread?:[number,number][]}}
 /** A signal with the one event a single solve gives it. */
 export interface PlotDataset {declaration:PlotSignal;event:PlotEvent}
 /** A curve against the Point axis: its name and a value per coordinate. */
 export interface PlotCurve {label:string;values:readonly (number|null)[]}
+
+/** The record of the rows marked beyond their target and unread (a flag per row); none when no row is: a record
+ * holds deviations only. */
+export function markRecord(beyond:readonly boolean[],unread:readonly boolean[]):MarkRecord|undefined{
+  const [over,none]=[outsideRuns(beyond),outsideRuns(unread)];
+  return over.length||none.length?{sample_marks:{...(over.length?{beyond:over}:{}),...(none.length?{unread:none}:{})}}:undefined;
+}
 
 /** The engine's unit words for the time units shown here (it writes micro with the micro sign). */
 const ENGINE_TIME:Readonly<Record<DurationUnit,string>>={ns:'ns','μs':'µs',ms:'ms',s:'s'};
@@ -39,26 +51,27 @@ export function timeAxisUnit(timesUs:readonly number[],preferred?:DurationUnit):
 
 /** Curves against one numeric axis as a Dataset, committed whole as one event: `x` the Point axis, the curves a Cell
  * axis of their names. */
-export function single(signal:string,x:PlotAxis,curveAxis:string,value:{name:string;unit?:string},curves:readonly PlotCurve[]):PlotDataset{
+export function single(signal:string,x:PlotAxis,curveAxis:string,value:{name:string;unit?:string},curves:readonly PlotCurve[],record?:MarkRecord):PlotDataset{
   const count=x.values!.length;
   if(curves.some(curve=>curve.values.length!==count))throw new Error(`${signal}: a curve does not match its axis`);
   const values:(number|null)[]=[];
   for(let i=0;i<count;i++)for(const curve of curves)values.push(curve.values[i]??null);
   return {declaration:{signal,storage:'latest',repeat:[],point:[x],cell:[{id:'curve',name:curveAxis,role:'site',labels:curves.map(curve=>curve.label)}],value:{...value,validity:['curve']}},
-    event:{signal,ordinal:0,values}};
+    event:{signal,ordinal:0,values,...(record?{record}:{})}};
 }
 /** The time axis of a result's samples (μs). */
 export const timeAxis=(timesUs:readonly number[]):PlotAxis=>({id:'time',name:'t',role:'sample-time',unit:'us',values:[...timesUs]});
 
-/** The populations against time: a curve per chosen state or group, under the name given for it. */
-export function populationData(timesUs:readonly number[],populations:Readonly<Record<string,readonly number[]>>,ids:readonly string[],labels:Readonly<Record<string,string>>):PlotDataset{
-  return single('atom/populations',timeAxis(timesUs),'state',{name:'Population'},ids.map(id=>({label:labels[id]??id,values:populations[id]!})));
+/** The populations against time: a curve per chosen state or group, under the name given for it; `marks`, the
+ * samples whose population error is beyond its target or unread. */
+export function populationData(timesUs:readonly number[],populations:Readonly<Record<string,readonly number[]>>,ids:readonly string[],labels:Readonly<Record<string,string>>,marks?:MarkRecord):PlotDataset{
+  return single('atom/populations',timeAxis(timesUs),'state',{name:'Population'},ids.map(id=>({label:labels[id]??id,values:populations[id]!})),marks);
 }
 /** The temperature on each lab axis and the total temperature. The total's standard error is not a channel of the
- * Dataset: no plot reads it (as error bars its 1001 samples hide the curves); it is said in the accuracy words. */
-export function temperatureData(timesUs:readonly number[],motion:MotionResult):PlotDataset{
+ * Dataset: no plot reads it (as error bars its 1001 samples hide the curves); its shortfalls are `marks`. */
+export function temperatureData(timesUs:readonly number[],motion:MotionResult,marks?:MarkRecord):PlotDataset{
   return single('atom/temperature',timeAxis(timesUs),'axis',{name:'T',unit:'uK'},[...MOTION_AXES.map((axis,k)=>({label:axis,values:motion.temperatureUK[k]!})),
-    {label:'Total',values:motion.temperatureTotalUK}]);
+    {label:'Total',values:motion.temperatureTotalUK}],marks);
 }
 /** n̄ on each lab axis. */
 export function occupationData(timesUs:readonly number[],motion:MotionResult):PlotDataset{

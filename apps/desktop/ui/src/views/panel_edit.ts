@@ -6,32 +6,16 @@
 // newest data; Direct producer opens the node that makes the signal; Save
 // figure writes the held picture and its archive (v2's inline group), and
 // asks before writing over either file.
-import { assign, checked, command, confirmOverwrite, element, Field, form, note, PathEdit, Readout, row as settingRow, sectionTitle, Segmented, setChecked, shareLabelColumn, switchButton, wholeText, type Command } from "../fluent/index.js";
+import { assign, command, element, Field, form, note, Readout, sectionTitle, shareLabelColumn, wholeText, type Command } from "../fluent/index.js";
 import type { Panel } from "../protocol.js";
 import type { Transport } from "../transport.js";
 import type { LogicRow } from "../workbench.js";
 import type { PanelBoard, PanelView } from "./board.js";
+import { SaveFigure } from "./save_figure.js";
 import { NodeEditors, READ_ONLY, editorModels, editorProblem, nodeModel } from "./node_editors/index.js";
 
 /** What the host says of an Edit's held read (state panels[].edit). */
 export type EditInfo = { panel: string; at_ms: number; revision: number; advanced: boolean; shape: number[]; status: string };
-/** v2 _IMAGE_FORMATS. */
-const FORMATS = ["png", "pdf", "svg"] as const;
-
-/** The moment a file is written, as v2 stamps it (%Y%m%d_%H%M%S). */
-function stampNow(): string {
-  const at = new Date(), two = (value: number): string => String(value).padStart(2, "0");
-  return `${at.getFullYear()}${two(at.getMonth() + 1)}${two(at.getDate())}_${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}`;
-}
-
-/** v2 stamped_file_name: the operator's name (what a Windows name cannot hold as _) and the moment. */
-export function stampedFileName(stem: string, extension: string, stamp: string): string {
-  const text = [...stem.trim()].map(char => '<>:"/\\|?*'.includes(char) || char.charCodeAt(0) < 32 ? "_" : char).join("") || "untitled";
-  return `${text}_${stamp}.${extension}`;
-}
-
-const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path;
-
 export class PanelEditView {
   readonly root = element("section", "logic-editor panel-edit");
   private title = new Readout("", true, true);
@@ -56,19 +40,7 @@ export class PanelEditView {
   private labels = "";
   private adopted: PanelView | null = null;
   private words = "";
-  // Save figure (v2 PanelEditorView's group): where, called what, which format, the file it makes.
-  private directory: PathEdit;
-  private autoName: HTMLButtonElement;
-  private name = element("input");
-  private format: Segmented;
-  private extension: string = FORMATS[0];
-  private file = new Readout("");
-  private saveFigure: Command;
-  private directorySet = false;
-  private nameTyped = false;
-  private stamp = stampNow();
-  private panelName = "";
-  private canSave = false;
+  private saving: SaveFigure;
   private body: HTMLDivElement;
 
   constructor(readonly edit: string, readonly panel: string, private board: PanelBoard,
@@ -91,24 +63,11 @@ export class PanelEditView {
     producerRow.append(element("span", "spacer"), this.openProducer.root);
     this.producerError.hidden = true;
     producer.append(sectionTitle("Direct producer"), this.producerText, this.producerForm, this.producerError, this.producerDrawn, producerRow);
-    this.directory = new PathEdit(() => this.updateSave(), () => void this.chooseDirectory());
-    this.autoName = switchButton(on => { setChecked(this.autoName, on); this.updateSave(); }, "Auto-name");
-    setChecked(this.autoName, true);
-    this.name.type = "text";
-    this.name.placeholder = "File name";
-    this.name.spellcheck = false;
-    this.name.addEventListener("input", () => { this.nameTyped = true; this.updateSave(); });
-    this.format = new Segmented(value => { this.extension = String(value); this.format.setCurrent(this.extension); this.updateSave(); });
-    this.format.setChoices(FORMATS.map(extension => [extension, extension.toUpperCase()] as const));
-    this.format.setCurrent(this.extension);
-    this.saveFigure = command("Save figure", () => this.save(), { role: "primary" });
+    this.saving = new SaveFigure(transport, edit);
     const save = element("div", "card bordered panel-edit-card");
-    const rows = form();
-    rows.append(settingRow("Directory", this.directory.root), settingRow("Name", this.autoName, this.name),
-      settingRow("Format", this.format.root), settingRow("File", this.file.root));
     const saveRow = element("div", "form-actions");
-    saveRow.append(element("span", "spacer"), this.saveFigure.root);
-    save.append(sectionTitle("Save figure"), rows, saveRow);
+    saveRow.append(element("span", "spacer"), this.saving.command.root);
+    save.append(sectionTitle("Save figure"), this.saving.rows, saveRow);
     // v2: the page's heading scrolls with its cards.
     const body = element("div", "logic-editor-body");
     body.append(header, this.forms, snapshot, producer, save);
@@ -116,60 +75,6 @@ export class PanelEditView {
     this.holder.append(note("No frozen plot surface", true));
     this.held.textContent = "No frozen snapshot";
     this.root.append(body);
-    this.updateSave();
-  }
-
-  /** v2 _save_path: the directory and the auto (stamped) or typed name, in the picked format; null until both are there. */
-  private savePath(): string | null {
-    const directory = this.directory.value.trim().replace(/[\\/]+$/, "");
-    if (!directory) return null;
-    let name: string;
-    if (checked(this.autoName)) name = stampedFileName(this.panelName, this.extension, this.stamp);
-    else {
-      // A name's own dots stay ("scan_1.5us"); only a picture format's suffix is replaced by the picked one.
-      const typed = this.name.value.trim().replace(/[\\/]/g, "_").replace(/\.(png|pdf|svg)$/i, "");
-      if (!typed) return null;
-      name = `${typed}.${this.extension}`;
-    }
-    return `${directory.replace(/\//g, "\\")}\\${name}`;
-  }
-
-  private updateSave(): void {
-    this.name.disabled = checked(this.autoName);
-    const path = this.savePath();
-    this.file.text = path ?? "";
-    this.saveFigure.disabled = !(this.canSave && path);
-  }
-
-  private async chooseDirectory(): Promise<void> {
-    const chosen = await this.transport.choosePath({ title: "Choose where to save", start: this.directory.value, dir: true });
-    if (chosen) { this.directory.value = chosen; this.updateSave(); }
-  }
-
-  /** v2 _save_figure: the held picture as an image and its archive; the next auto name is stamped anew. */
-  private save(): void {
-    const path = this.savePath();
-    if (!path || this.saveFigure.disabled) return;
-    void this.write(path, this.panelName, false);
-    this.stamp = stampNow();
-    this.updateSave();
-  }
-
-  /** One save of `path`. The host writes over no file unasked: the files already there
-   * are listed and the operator chooses Overwrite (the same save, told to) or Cancel. */
-  private async write(path: string, name: string, overwrite: boolean): Promise<void> {
-    let saved: unknown;
-    try {
-      saved = await this.transport.request({ action: "save", panel: this.edit, path, ...(overwrite ? { overwrite } : {}) }, `saving ${name}`,
-        (_state, sections) => sections.saved);
-    } catch { return; }
-    const existing = (saved as { exists?: unknown } | null)?.exists;
-    if (Array.isArray(existing)) {
-      if (await confirmOverwrite(existing.map(String), this.transport)) await this.write(path, name, true);
-      return;
-    }
-    const files = Array.isArray(saved) ? saved.map(String) : [];
-    if (files.length === 2) this.transport.note(`panel saved to ${baseName(files[0]!)} and ${baseName(files[1]!)}`);
   }
 
   /** Each accepted state: the Edit's card (adopted once), what it holds, its producer. */
@@ -181,11 +86,7 @@ export class PanelEditView {
       view.inline(this.forms);
     }
     // Saved where the day's data goes, called after the panel, until the operator says otherwise.
-    if (!this.directorySet && today) { this.directorySet = true; this.directory.value = today; }
-    if (!this.nameTyped && this.name.value !== name) this.name.value = name;
-    this.panelName = name;
-    this.canSave = Boolean(row.edit && row.frame);
-    this.updateSave();
+    this.saving.update(today, name, Boolean(row.edit && row.frame));
     this.title.text = name;
     // v2: the kind, and a grid's cell kind when one is named.
     const cell = row.controls?.find(control => control.section === "semantic" && control.name === "cell_kind")?.value;

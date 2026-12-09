@@ -4,6 +4,7 @@ use std::{collections::HashSet, sync::{Arc, OnceLock, atomic::{AtomicBool, Atomi
 
 use zlc_plot::session::ImagePointOverlay;
 use zlc_plot::projection::site_geometry::SAVED_GEOMETRIES;
+use zlc_plot::projection::model::SAVED_SAMPLE_MARKS;
 use serde_json::{Map, Value, json};
 use zlc_core::{store::Snapshot,
     runtime::{Bundle, Declaration, Generation, ImportedRun, Input, Read, Runtime, Storage}};
@@ -162,6 +163,7 @@ impl MountedArchive {
                 // It cannot establish which calibration belongs to this item.
                 metadata[SAVED_GEOMETRIES] = json!({});
             }
+            let marks = mounted.saved.info["sections"][SAVED_SAMPLE_MARKS].get(&item.key).cloned();
             let mut declarations = vec![Declaration { signal:signal.clone(),
                 schema:item.plane.schema().clone(), storage:Storage::Snapshot }];
             let plane = item.plane.clone();
@@ -181,9 +183,14 @@ impl MountedArchive {
             // A saved dataset is one state, not a replay of fabricated shots.
             // Image and measured status become visible in the same atomic event;
             // the complete native snapshots also admit empty prefixes unchanged.
-            // The import is the run's record (`operation`); the event adds nothing to it.
+            // The import is the run's record (`operation`); the event adds only the rows its saved panel
+            // marked, as the saved event said them (`SAVED_SAMPLE_MARKS`), so the reopened panel draws them.
+            let metadata = match marks {
+                Some(marks) => json!({"records": {signal.as_ref(): {"sample_marks": marks}}}),
+                None => json!({}),
+            };
             let delivery = mounted.runtime.commit(&generation, &Bundle {
-                inputs, metadata:json!({}), parents:vec![],
+                inputs, metadata, parents:vec![],
             }).map_err(|error| error.to_string())?;
             let published = delivery.publications.iter().find(|publication| publication.key().signal == signal).cloned();
             if let Some(item) = mounted.items.last_mut() { item.publication = published; }

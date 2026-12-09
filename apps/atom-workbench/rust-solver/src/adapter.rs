@@ -24,7 +24,8 @@
 //!   whole account, a state's grown by its own change in the projection; null where unread or without a look (an atom
 //!   held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
 //! - `diagnostics`: `engine`, `traceError` -- |ΣP + L − 1| -- and `initialStateError` of the rows before the
-//!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond
+//!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items` (each part's largest share of
+//!   its target, `estimate` null where the part is unread: read by the app's table alone), `flagged` (what is beyond
 //!   its target, any quantity), `hints` (what the result cannot judge or holds otherwise), `note` --, and on a
 //!   checkpoint `estimatedRemainingMs`.
 //! - `motion`, of a moving atom alone, read by `readMotionResult` in src/solver-types.ts: per lab axis T and its
@@ -53,7 +54,7 @@
 use motion_atom::{Request, MEAN_HORIZONS_US, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_core::{eigh, Mat, C64};
-use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
+use motion_solve::{self as engine, Event, LongMean, Message, Round, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Quantity, Total};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -251,10 +252,11 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
     let beyond: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_some_and(|e| e > POPULATION_TARGET)).collect();
     let unread: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_none()).collect();
     // The whole run's state (FINAL §2.5, §2.8): partial too where the held atoms' quantity under a target -- the total
-    // T -- has a look beyond its target or with no number (unread, or no estimate at all);
-    // those outputs, their words in the ledger's flag and hints. The rows and the loss are the samples' above.
+    // T -- has a look beyond its target or unread; those outputs, their words in the ledger's flag and hints. An output
+    // with no T to estimate (fewer than two atoms held) falls short of nothing. The rows and the loss are the samples'
+    // above.
     let short = motion_short(&solution.approximations);
-    let converged = beyond.is_empty() && unread.is_empty() && short.is_empty();
+    let converged = beyond.is_empty() && unread.is_empty() && short.beyond.is_empty() && short.unread.is_empty();
     let mut result = json!({"states": request.states, "timesUs": times, "populations": populations,
         "diagnostics": {"engine": ENGINE, "traceError": trace, "initialStateError": initial_error, "elapsedMs": started.elapsed().as_secs_f64() * 1000.,
             "method": solution.method, "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)}});
@@ -323,45 +325,55 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
     Ok(result)
 }
 
-/// The outputs, increasing, where the held atoms' quantity under a target (the total T) has
-/// a look whose whole account is not a number within its target: beyond it, unread, or with no estimate (FINAL §2.5
-/// line 92, §2.8: none of them is within, none taken as zero).
-fn motion_short(ledger: &Ledger) -> Vec<usize> {
+/// The outputs, each increasing, where the held atoms' quantity under a target (the total T) is short of it: `beyond`,
+/// its look's whole account a number above its target; `unread`, no number (FINAL §2.5 line 92, §2.8: neither is
+/// within, none taken as zero). An output with no estimate -- fewer than two atoms held, nothing to estimate
+/// (`Look::estimated`) -- is short of nothing: the ledger's hint says so. Reporting alone: the state and the reason.
+struct MotionShort {
+    beyond: Vec<usize>,
+    unread: Vec<usize>,
+}
+fn motion_short(ledger: &Ledger) -> MotionShort {
     use motion_stats::Quantity;
-    let mut at: Vec<usize> = ledger
-        .looks()
-        .iter()
-        .filter(|l| l.quantity == Quantity::Temperature)
-        .filter(|l| !(l.account.total() <= l.account.target))
-        .map(|l| l.output)
-        .collect();
-    at.sort_unstable();
-    at.dedup();
-    at
+    let at = |short: &dyn Fn(f64, f64) -> bool| {
+        let mut at: Vec<usize> = ledger
+            .looks()
+            .iter()
+            .filter(|l| l.quantity == Quantity::Temperature && l.estimated())
+            .filter(|l| short(l.account.total(), l.account.target))
+            .map(|l| l.output)
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at
+    };
+    MotionShort { beyond: at(&|total, target| total > target), unread: at(&|total, _| !total.is_finite()) }
 }
 
-/// Why the result is partial (contract §2.3): the worst sample beyond the target, by how much and, at the trajectory
-/// cap, that no more trajectories were run; else the samples whose error is unread; then the outputs where the
-/// total temperature is beyond its target or unread (`motion_short`; the ledger's flag and
-/// hints say which and why).
-fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &[usize], trajectories: u64) -> String {
-    let rows = match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
-        Some(k) => {
-            let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
-            let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已到上限 {MOST_TRAJECTORIES}") } else { String::new() };
-            Some(format!("t = {} µs 布居误差为目标的 {ratio:.2} 倍{capped}", times[k]))
-        }
-        None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）布居误差读不出", unread.len(), times[k])),
-    };
-    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）温度超出目标或读不出", short.len(), times[k]));
-    rows.into_iter().chain(motion).collect::<Vec<_>>().join("；")
+/// Why the result is partial (contract §2.3), each shortfall in its own words: the worst sample beyond the target, by
+/// how much and, at the trajectory cap, that no more trajectories were run; the samples whose error is unread; the
+/// outputs where the total temperature is beyond its target, and those where its error is unread (`motion_short`;
+/// the ledger's flag and hints say which and why).
+fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &MotionShort, trajectories: u64) -> String {
+    let rows_beyond = beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))).map(|k| {
+        let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
+        let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已到上限 {MOST_TRAJECTORIES}") } else { String::new() };
+        format!("t = {} µs 布居误差为目标的 {ratio:.2} 倍{capped}", times[k])
+    });
+    let outputs = |at: &[usize], words: &str| at.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）{words}", at.len(), times[k]));
+    [rows_beyond, outputs(unread, "布居误差读不出"), outputs(&short.beyond, "温度超出目标"), outputs(&short.unread, "温度误差读不出")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
 /// "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
-/// at. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
+/// at; with a round (`motion_solve::Round`, a stage sent again), `done` and `asked`: its trajectories run, of those
+/// asked for. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
 /// alone: no part of the result, kept nowhere.
-fn stage(stage: &Stage) -> Value {
+fn stage(stage: &Stage, round: Option<Round>) -> Value {
     let (step, tau) = match *stage {
         Stage::Model => ("model", None),
         Stage::Scout { tau, .. } => ("scout", Some(tau)),
@@ -371,6 +383,10 @@ fn stage(stage: &Stage) -> Value {
     let mut out = json!({"step": step});
     if let Some(tau) = tau {
         out["stepUs"] = json!(tau);
+        if let Some(round) = round {
+            out["done"] = json!(round.done);
+            out["asked"] = json!(round.asked);
+        }
     }
     out
 }
@@ -408,10 +424,12 @@ fn finished(request: &Request, named: f64, solution: &Solution, started: Instant
 /// A batch of requests -- a scan's points, each a native line as `solve` takes one -- through the solver as one
 /// batch (`motion_solve::solve_batch`: side by side in the one pool, each point's result that of `solve` on its line
 /// alone): `ended` is told each point's final result or its refusal as soon as that point is done, in whatever
-/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline. No checkpoint is
-/// published (a scan shows a point when it has ended). A line that maps to no request ends at once, the others run.
+/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline; `published` each point's
+/// checkpoints as a solve's (`solve_request`) -- a point's formal run sends nothing else for as long as a group of
+/// trajectories takes, and the transports end a request that is silent (their deadline: 120 s). A checkpoint that
+/// makes no result is that checkpoint lost alone. A line that maps to no request ends at once, the others run.
 /// A result's `elapsedMs` counts from the batch's start.
-pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value)) {
+pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value), published: &mut dyn FnMut(usize, &Value)) {
     let started = Instant::now();
     let (mut places, mut requests, mut names) = (Vec::new(), Vec::new(), Vec::new());
     for (place, line) in lines.iter().enumerate() {
@@ -425,8 +443,15 @@ pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, S
         }
     }
     engine::solve_batch(&requests, &mut |point, event| match event {
-        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s)),
-        Event::Message(Message::Checkpoint(..)) => {}
+        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s, None)),
+        Event::Message(Message::Round(s, round)) => staged(places[point], &stage(&s, Some(round))),
+        Event::Message(Message::Checkpoint(checkpoint, remaining)) => {
+            let request = &requests[point];
+            let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+            if let Ok(value) = groups(&request.states).and_then(|groups| result(request, names[point], &initial, &checkpoint, &groups, Some(remaining), started)) {
+                published(places[point], &value);
+            }
+        }
         Event::Ended(solution) => ended(places[point], solution.and_then(|solution| finished(&requests[point], names[point], &solution, started))),
     });
 }
@@ -447,7 +472,8 @@ fn solve_request(request: &Request, named: f64, started: Instant, publish: &mut 
                 lost.1.get_or_insert(e);
             }
         },
-        Message::Stage(s) => staged(&stage(&s)),
+        Message::Stage(s) => staged(&stage(&s, None)),
+        Message::Round(s, round) => staged(&stage(&s, Some(round))),
     };
     let solution = engine::solve(request, &mut observe)?;
     let mut value = finished(request, named, &solution, started)?;
@@ -626,7 +652,31 @@ mod tests {
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
-        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）温度超出目标或读不出"), "{accuracy}");
+        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）温度误差读不出"), "{accuracy}");
+    }
+
+    /// The total T's shortfalls, each said as what it is (2026-12-09): beyond its target, unread -- and an output with
+    /// nothing to estimate (fewer than two atoms held: no target) is short of nothing; a result whose atoms are all lost
+    /// at its end is no partial one for that. Built from looks alone: nothing is solved.
+    #[test]
+    fn the_temperatures_shortfalls_are_said_apart_and_no_estimate_is_none_of_them() {
+        use motion_stats::{Account, Look, Read};
+        let look = |output: usize, total: f64, target: f64| Look {
+            output,
+            quantity: Quantity::Temperature,
+            account: Account { model: total, step: 0.0, statistics: 0.0, target },
+            read: Read { x: 0.0, se: 0.0, nu: 1.0 },
+        };
+        let (within, beyond, unread, nothing) = (look(1, 1.0, 2.0), look(2, 3.0, 2.0), look(3, f64::NAN, 2.0), look(4, f64::NAN, f64::NAN));
+        let short = motion_short(&Ledger::new(vec![within, beyond, unread, nothing]));
+        assert_eq!((short.beyond.as_slice(), short.unread.as_slice()), (&[2][..], &[3][..]));
+        let none = motion_short(&Ledger::new(vec![within, nothing]));
+        assert!(none.beyond.is_empty() && none.unread.is_empty(), "nothing to estimate is no shortfall");
+        let times = [0.0, 1.0, 2.0, 3.0, 4.0];
+        assert_eq!(reason(&times, &[Some(0.0); 5], &[], &[], &short, 88), "1 个时刻（最早 t = 2 µs）温度超出目标；1 个时刻（最早 t = 3 µs）温度误差读不出");
+        // The populations' shortfalls, both said: the worst beyond, and the unread ones.
+        let errors = [Some(0.0), Some(0.06), None, Some(0.01), Some(0.01)];
+        assert_eq!(reason(&times, &errors, &[1], &[2], &none, 88), "t = 1 µs 布居误差为目标的 1.20 倍；1 个时刻（最早 t = 2 µs）布居误差读不出");
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --

@@ -65,6 +65,9 @@ pub const D_LINES_UM: (f64, f64) = (0.765, 0.810);
 pub const GROUP: usize = 8;
 /// The interval of the intermediate results. Source: the contract (the app's wait for a message times out at 120 s).
 pub const CHECKPOINT: Duration = Duration::from_secs(60);
+/// The interval at which a working solve says so where it has sent nothing else (`alive.rs`). Source: the contract's
+/// 120 s wait, of which this is an eighth: a message lost or late by several intervals is still in time.
+pub const ALIVE: Duration = Duration::from_secs(15);
 /// The random streams' seed (`random::Stream`). Source: the contract -- one request is reproduced bit for bit, so the
 /// seed is fixed (a request carries no seed).
 pub const SEED: u64 = 0;

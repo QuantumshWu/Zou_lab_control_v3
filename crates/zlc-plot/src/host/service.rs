@@ -25,7 +25,9 @@ use crate::session::RgbaFront as Front;
 use crate::host::read::HostRead;
 
 /// The commands the document answers itself, given the panels' targets and reads.
-const DOCUMENT_ACTIONS: [&str; 10] = ["ready", "sync_panels", "configure", "pointer", "scope_step", "focus", "reset_view", "fit", "describe", "get_fit"];
+/// `save` is the document's Save figure (`document/effects.rs`): the panel as shown, its picture and its archive -- the data, the
+/// recipe and the read's provenance -- which the desktop's Figure Viewer opens (`figure::read_document`).
+const DOCUMENT_ACTIONS: [&str; 11] = ["ready", "sync_panels", "configure", "pointer", "scope_step", "focus", "reset_view", "fit", "describe", "get_fit", "save"];
 
 /// The page's words about the pixels it was sent (`Pixels::acknowledge`): the window's, never a command of the document.
 pub const PIXEL_ACKNOWLEDGEMENTS: [&str; 3] = ["map_ready", "frame_consumed", "mappings_released"];
@@ -178,7 +180,7 @@ impl Service {
     pub fn new() -> Self {
         let services = SessionServices { renderers: Arc::new(NativeRendererFactory), fit: Arc::new(EngineFitLayer::new(Arc::new(FitEngine::default()))),
             defaults: Arc::new(Defaults::default()), registry: None, interaction: InteractionDefaults::default() };
-        Self { runtime: Runtime::new(), panels: Panels::new(), document: FigureDocument::new(services, None), accepted: json!({"panels": []}),
+        Self { runtime: Runtime::new(), panels: Panels::new(), document: FigureDocument::new(services, Some(Arc::new(crate::figure::ArchiveSaver))), accepted: json!({"panels": []}),
             prepared: BTreeMap::new(), reads: BTreeMap::new(), runs: BTreeMap::new(), sequence: 0, query: None, result: None }
     }
 
@@ -189,7 +191,8 @@ impl Service {
 
     /// The page's `run`: any of `begin` (the run record and the signals' declarations: an owner's
     /// new run replaces its sealed last one), `commit` (events, each of one declared signal: for a
-    /// finite signal one Repeat and Point element at `origin`, else the signal's whole shape) and
+    /// finite signal one Repeat and Point element at `origin`, else the signal's whole shape; with
+    /// `record`, its event record, registered fields only: record_fields.json) and
     /// `seal` (the outcome), in that order. A scan commits once per finished point.
     fn run(&mut self, command: &Value) -> Result<(), String> {
         let owner = text(&command["owner"], "Run owner")?;
@@ -202,8 +205,11 @@ impl Service {
         if let Some(events) = command.get("commit") {
             let declared = self.runtime.signals();
             let mut inputs = Vec::new();
+            // Each event's own record (how it differs: `sample_marks`), under its signal as a producer's output.
+            let mut records = serde_json::Map::new();
             for event in list(events, "Run events")? {
                 let signal = text(&event["signal"], "Event signal")?;
+                if let Some(record) = event.get("record") { records.insert(signal.to_owned(), record.clone()); }
                 let source = declared.iter().find(|source| &*source.signal == signal && source.generation.id() == generation.id())
                     .ok_or_else(|| format!("{signal} is not a signal of {owner}'s run"))?;
                 let ordinal = event["ordinal"].as_u64().ok_or("Event ordinal must be a whole number")?;
@@ -217,7 +223,9 @@ impl Service {
                 };
                 inputs.push(Input::Event { signal: signal.into(), ordinal, data: block(&schema, event)?, origin, shot_time: None });
             }
-            self.runtime.commit(&generation, &Bundle { inputs, metadata: json!({}), parents: vec![] }).map_err(|error| error.to_string())?;
+            let metadata = if records.is_empty() { json!({}) } else { json!({"records": records}) };
+            zlc_core::record_fields::admit(&format!("plot service run of {owner}"), &metadata)?;
+            self.runtime.commit(&generation, &Bundle { inputs, metadata, parents: vec![] }).map_err(|error| error.to_string())?;
         }
         if let Some(outcome) = command.get("seal") {
             self.runtime.seal(&generation, outcome.clone()).map_err(|error| error.to_string())?;
@@ -280,7 +288,7 @@ impl Service {
         if sync {
             self.panels.sync_generations(&self.runtime);
             inputs = self.panels.capture(&self.runtime, &command["targets"], &self.accepted, &overlays);
-        } else if !matches!(command["action"].as_str(), Some("describe" | "close_panel" | "ready" | "get_fit")) {
+        } else if !matches!(command["action"].as_str(), Some("describe" | "close_panel" | "ready" | "get_fit" | "save")) {
             if let Some(panel) = command["panel"].as_str() {
                 inputs = self.panels.capture(&self.runtime, &command["targets"], &self.accepted, &overlays).into_iter().filter(|input| input.panel == panel).collect();
             }
@@ -415,6 +423,35 @@ mod tests {
             "commit": [{"signal": "end", "ordinal": 0, "origin": [0, 4], "values": [30.0, null], "sigma": [3.0, null]}]}));
         assert_eq!(answer.message["type"], "state", "{}", answer.message);
         assert!(answer.message["panels"][0]["error"].is_null(), "{}", answer.message["panels"][0]);
+    }
+
+    /// An event's `record` is its event record, registered fields alone; a curve against the signal's Point axis
+    /// reads its `sample_marks` over every event of the read, as x spans half way to the neighbouring samples.
+    #[test]
+    fn an_events_sample_marks_reach_its_curve_as_spans() {
+        use crate::projection::model::MarkedRows;
+        use crate::projection::output::SampleMarks;
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [trace("finite")]}}));
+        let marks = [None, Some(json!({"sample_marks": {"beyond": [[1, 1]]}})), Some(json!({"sample_marks": {"unread": [[2, 2]]}}))];
+        for (point, record) in marks.iter().enumerate() {
+            let mut event = json!({"signal": "populations", "ordinal": point, "origin": [0, point], "values": [0.5, 0.5]});
+            if let Some(record) = record { event["record"] = record.clone(); }
+            let answer = service.execute(json!({"id": 3 + point, "action": "run", "owner": "scan", "commit": [event]}));
+            assert_eq!(answer.message["type"], "state", "{}", answer.message);
+        }
+        let refused = service.execute(json!({"id": 9, "action": "run", "owner": "scan",
+            "commit": [{"signal": "populations", "ordinal": 3, "origin": [0, 0], "values": [0.5, 0.5], "record": {"note": "unregistered"}}]}));
+        assert_eq!(refused.message["type"], "error", "{}", refused.message);
+        let signal = &service.runtime().signals()[0];
+        let read = service.runtime().read_views(&[(signal.generation.clone(), signal.signal.clone(), None)]).remove(0).unwrap();
+        let source = crate::projection::Source::from_read(&read).unwrap();
+        assert_eq!(source.marked_rows(3), MarkedRows { beyond: vec![1], unread: vec![2] });
+        // The time axis is 0, 1, 2 µs: the middle sample's span is half way to each side, the last's ends at itself.
+        assert_eq!((SampleMarks::spans(&[0.0, 1.0, 2.0], &[1]), SampleMarks::spans(&[0.0, 1.0, 2.0], &[2])), (vec![[0.5, 1.5]], vec![[1.5, 2.0]]));
+        // Neighbours are the nearest coordinates whatever the rows' order; touching spans are one.
+        assert_eq!(SampleMarks::spans(&[3.0, 0.0, 1.0, 2.0], &[2, 3]), vec![[0.5, 2.5]]);
     }
 
     #[test]

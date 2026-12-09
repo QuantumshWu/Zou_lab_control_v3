@@ -12,8 +12,8 @@ use super::blake2s::blake2s;
 use super::core::{Kind, Renderer};
 use super::envelope::{bounded_isolated_points, pixel_columns, thinned_to_columns};
 use super::labels::{literal_text, quantity_label, state_label};
-use super::limits::{curve_x_limits, data_limits};
-use super::mpl::axes::{AxesModel, Child, ChildId, LineArtist, SegmentArtist, TextArtist, TextFrame, TickPolicy, TickSignature, OffsetPin};
+use super::limits::{curve_x_limits, data_limits, widened_for_bars};
+use super::mpl::axes::{AxesModel, Badge, Child, ChildId, LineArtist, RectangleArtist, RichTextArtist, SegmentArtist, TextArtist, TextFrame, TickPolicy, TickSignature, OffsetPin};
 use super::mpl::color;
 use crate::configuration::{DisplayState, Interaction, PlotSpec, Presentation, SeriesTarget, Value};
 use crate::projection::nd::Scalar;
@@ -231,7 +231,23 @@ pub struct CurveTables {
     /// axes -> inspector annotation text id.
     pub annotations: BTreeMap<usize, ChildId>,
     pub focus_applied: BTreeMap<usize, FocusToken>,
+    /// axes -> the sample marks' bands and key (made the first time a payload marks samples).
+    pub marks: BTreeMap<usize, MarkArtists>,
 }
+
+/// One axes' sample-mark artists: its bands and its key's two labels (beyond, unread).
+#[derive(Clone, Debug, Default)]
+pub struct MarkArtists { pub bands: Vec<ChildId>, pub key: Vec<ChildId> }
+
+/// How marked samples look (`CurveData::marks`): a light band behind the curves over each run of samples beyond
+/// their target (the evolution chart's own before zlc-plot drew it), a grey one over those unread, at least
+/// `MARK_MIN_WIDTH_PX` wide; and above the frame's left end a key, a label on each kind's colour, for the kinds drawn.
+const MARK_BEYOND_FACE: &str = "#fbe1c6";
+const MARK_UNREAD_FACE: &str = "#e4e4e4";
+const MARK_MIN_WIDTH_PX: f64 = 1.5;
+const MARK_KEY: [&str; 2] = ["error > target", "error unread"];
+/// A key label's badge past its text, in font sizes.
+const MARK_KEY_PAD: f64 = 0.3;
 
 pub type FocusToken = (Option<Focus>, Option<Focus>, Vec<(ChildId, SeriesId)>, Vec<(SeriesId, Vec<ChildId>)>);
 
@@ -241,6 +257,7 @@ pub struct CurveKind;
 impl Kind for CurveKind {
     fn render(&self, renderer: &mut Renderer, payload: &Arc<Payload>, state: &DisplayState, axes: usize, key: &str) {
         renderer.update_curve(axes, payload, state, key, None, None, true);
+        renderer.apply_sample_marks(axes, payload);
     }
     fn key(&self) -> &'static str { "curve" }
 }
@@ -276,7 +293,7 @@ impl Renderer {
                 extremes[2] = py_min(extremes[2], s.ylow);
                 extremes[3] = py_max(extremes[3], s.yhigh);
             }
-            let mut x_limits = if extremes[0].is_finite() { curve_x_limits(&extremes[..2]) } else { None };
+            let mut x_limits = if extremes[0].is_finite() { curve_x_limits(&extremes[..2]).map(|limits| self.covering_bars(axes, &series, limits)) } else { None };
             let y_range = if extremes[2].is_finite() { data_limits(&extremes[2..]) } else { None };
             let y_limits = match limits {
                 Some((x, y)) => { x_limits = Some(x); y }
@@ -294,6 +311,76 @@ impl Renderer {
         }
         self.curve.prepared = None;
         self.mutate_series_artists(axes, &series, state, key, &x_label, &y_label, limits, None, paint_labels, true);
+    }
+
+    /// The payload's sample marks (`CurveData::marks`) on `axes`: its bands, in the x's display unit, and its key.
+    /// Nothing is made for a curve that never marked a sample; one that no longer does hides what it showed.
+    pub(crate) fn apply_sample_marks(&mut self, axes: usize, payload: &Payload) {
+        let marks = match payload { Payload::Curve(curve) => curve.marks.clone(), _ => None };
+        if marks.is_none() && !self.curve.marks.contains_key(&axes) { return; }
+        let marks = marks.map(|marks| (*marks).clone()).unwrap_or_default();
+        // The spans are in the x axis's canonical unit, as each series' x is before its display.
+        let display = |x: f64| curve_series(payload).first().map_or(x, |series| {
+            let (unit, shown) = (&series.x.canonical_unit, &series.x.display_unit);
+            if unit == shown { x } else { shown.from_base(unit.to_base(x)) }
+        });
+        let (dpi, xlim) = (self.fig.dpi, self.fig.axes[axes].xlim);
+        let bbox = self.fig.axes[axes].bbox_exact(self.fig.size_inches, dpi);
+        let least = match self.axis_scale(axes, true) {
+            super::scale::AxisScale::Linear if bbox[2] > bbox[0] && xlim.1 != xlim.0 =>
+                MARK_MIN_WIDTH_PX * dpi / 96.0 * (xlim.1 - xlim.0).abs() / (bbox[2] - bbox[0]),
+            _ => 0.0,
+        };
+        let spans: Vec<(f64, f64, &str)> = [(&marks.beyond, MARK_BEYOND_FACE), (&marks.unread, MARK_UNREAD_FACE)].into_iter()
+            .flat_map(|(spans, face)| spans.iter().map(move |span| (span, face)))
+            .filter_map(|(span, face)| {
+                let (a, b) = (display(span[0]), display(span[1]));
+                let (low, high) = (a.min(b), a.max(b));
+                let widen = ((least - (high - low)) / 2.0).max(0.0);
+                (low.is_finite() && high.is_finite()).then_some((low - widen, high + widen, face))
+            }).collect();
+        let entry = self.curve.marks.entry(axes).or_default();
+        while entry.bands.len() < spans.len() {
+            let band = Child::Rectangle(RectangleArtist {
+                visible: true, zorder: 0.4, alpha: None, xy: (0.0, 0.0), width: 0.0, height: 1.0, facecolor: "none".into(),
+                edgecolor: "none".into(), linewidth: 0.0, hatch: None, x_span: true,
+            });
+            entry.bands.push(self.fig.axes[axes].add(band));
+        }
+        let size = self.style.fonts.annotation_pt;
+        let pad = MARK_KEY_PAD;
+        while entry.key.len() < MARK_KEY.len() {
+            let label = Child::RichText(RichTextArtist {
+                text: TextArtist {
+                    visible: false, zorder: 3.0, x: 0.0, y: 1.0, text: String::new(), color: self.rc.text_color.clone(), size,
+                    ha: HAlign::Left, va: VAlign::Bottom, ma: None, clip_on: false,
+                    frame: TextFrame::AxesOffset(0.0, (self.style.render.compact_axes_title_pad_pt + pad * size) / 72.0),
+                    family: if self.in_style { None } else { Some(vec!["sans-serif".to_owned()]) },
+                },
+                alpha: None, span: None, badge: None, anchor: None,
+            });
+            entry.key.push(self.fig.axes[axes].add(label));
+        }
+        let MarkArtists { bands, key } = entry.clone();
+        for (index, &id) in bands.iter().enumerate() {
+            if let Some(Child::Rectangle(band)) = self.fig.axes[axes].child_mut(id) {
+                band.visible = index < spans.len();
+                if let Some(&(low, high, face)) = spans.get(index) { band.xy = (low, 0.0); band.width = high - low; band.facecolor = face.into(); }
+            }
+        }
+        // The key from the frame's left end, each label on its colour (the badge reaches `pad` font sizes past its text).
+        let room = (bbox[2] - bbox[0]) * 72.0 / dpi;
+        let mut at = pad * size;
+        for (index, (&id, (drawn, face))) in key.iter().zip([(!marks.beyond.is_empty(), MARK_BEYOND_FACE), (!marks.unread.is_empty(), MARK_UNREAD_FACE)]).enumerate() {
+            let width = self.measure.width(MARK_KEY[index], size);
+            if let Some(Child::RichText(label)) = self.fig.axes[axes].child_mut(id) {
+                label.text.visible = drawn && room > 0.0;
+                label.text.text = MARK_KEY[index].to_owned();
+                label.text.x = if room > 0.0 { at / room } else { 0.0 };
+                label.badge = Some(Badge { circle: false, pad, facecolor: face.into() });
+            }
+            if drawn { at += width + 2.0 * pad * size + size; }
+        }
     }
 
     pub(crate) fn resolve_curve_y_limits(&mut self, key: &str, y_range: Option<(f64, f64)>, state: &DisplayState) -> (f64, f64) {
@@ -376,6 +463,17 @@ impl Renderer {
     pub(crate) fn apply_line_data(&mut self, axes: usize, line: ChildId, x: Arc<Vec<f64>>, y: Arc<Vec<f64>>, isolated_glyphs: bool) {
         self.curve.sources.insert((axes, line), LineSource { axes, x: x.clone(), y: y.clone(), isolated_glyphs });
         self.set_enveloped_line(axes, line, &x, &y, isolated_glyphs);
+    }
+
+    /// The automatic x limits of curves, covering their bars where a series has any (`widened_for_bars`): a bar's
+    /// reach is its cap's half width and its line's (`draw_segments`), and a pixel for the frame's own line. A linear
+    /// axis alone: on another scale the reach is no constant length of the data.
+    fn covering_bars(&self, axes: usize, series: &[PreparedSeries], limits: (f64, f64)) -> (f64, f64) {
+        if !series.iter().any(|item| item.band.is_some()) || !matches!(self.axis_scale(axes, true), super::scale::AxisScale::Linear) { return limits; }
+        let (policy, dpi) = (&self.style.render, self.fig.dpi);
+        let b = self.fig.axes[axes].bbox_exact(self.fig.size_inches, dpi);
+        let reach = policy.uncertainty_bar_capsize_pt.max(0.0) * dpi / 72.0 + (policy.uncertainty_bar_linewidth * dpi / 144.0).max(0.5) + 1.0;
+        widened_for_bars(limits, reach, b[2] - b[0])
     }
 
     /// `_pixel_columns(axes)`: the x window an axes shows and its envelope columns.
@@ -500,7 +598,7 @@ impl Renderer {
         match limits {
             Some((x, y)) => { self.set_xlim(axes, x); self.set_ylim(axes, y); }
             None => {
-                let xlim = x_limits.or_else(|| if extremes[0].is_finite() { curve_x_limits(&extremes[0..2]) } else { None });
+                let xlim = x_limits.or_else(|| if extremes[0].is_finite() { curve_x_limits(&extremes[0..2]).map(|limits| self.covering_bars(axes, series, limits)) } else { None });
                 let y_range = if extremes[2].is_finite() { data_limits(&extremes[2..4]) } else { None };
                 if let Some(xlim) = xlim { self.set_xlim(axes, xlim); }
                 let y_limits = self.resolve_curve_y_limits(key, y_range, state);

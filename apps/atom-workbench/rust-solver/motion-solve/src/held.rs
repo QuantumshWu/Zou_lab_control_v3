@@ -104,9 +104,9 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
             .collect();
     }
     ledger.items = vec![
-        Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "32 态；删去与折叠的界".into() },
-        Item { label: "数值误差".into(), estimate: most(&|a| a.step), action: "相邻两次读数之差，加舍入".into() },
-        Item { label: "统计误差".into(), estimate: 0.0, action: "不抽样".into() },
+        Item { label: "模型误差".into(), estimate: Some(most(&|a| a.model)), action: "32 态；删去与折叠的界".into() },
+        Item { label: "数值误差".into(), estimate: Some(most(&|a| a.step)), action: "相邻两次读数之差，加舍入".into() },
+        Item { label: "统计误差".into(), estimate: Some(0.0), action: "不抽样".into() },
     ];
     ledger.flag(&|q| match q {
         Quantity::Row(_) => "布居",

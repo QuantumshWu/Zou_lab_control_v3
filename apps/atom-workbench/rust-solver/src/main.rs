@@ -123,7 +123,12 @@ fn respond(request: Request, line: &Value) -> Value {
                     write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"stage","point":point,"stage":stage}));
                 }
             };
-            adapter::solve_batch(&points, &mut ended, &mut staged);
+            let mut published = |point: usize, result: &Value| {
+                if request.progress {
+                    write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"checkpoint","point":point,"result":stamp(result.clone())}));
+                }
+            };
+            adapter::solve_batch(&points, &mut ended, &mut staged, &mut published);
             return json!({"id":id,"protocol":NATIVE_PROTOCOL,"result":{"points":points.len()}});
         }
         Some(_) => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":"Unknown native operation"}),
@@ -385,7 +390,7 @@ mod tests {
         bad["options"]["samples"] = json!(1);
         let lines = [held(10.), bad, held(20.)];
         let mut ended: Vec<(usize, Result<Value, String>)> = Vec::new();
-        adapter::solve_batch(&lines, &mut |point, result| ended.push((point, result)), &mut |_, _| {});
+        adapter::solve_batch(&lines, &mut |point, result| ended.push((point, result)), &mut |_, _| {}, &mut |_, _| {});
         ended.sort_by_key(|e| e.0);
         assert_eq!(ended.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 2]);
         assert!(ended[1].1.as_ref().is_err_and(|e| e.contains("A trajectory has 2 to 2000 samples")), "{:?}", ended[1].1);

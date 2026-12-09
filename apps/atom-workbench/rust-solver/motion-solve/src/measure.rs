@@ -344,7 +344,7 @@ fn axes() {
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
-        let mut outbox = Outbox::new(0, tx);
+        let mut outbox = Outbox::new(0, tx, Default::default());
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
         let mut model = g;
         model.buy(&scouted.walked).unwrap();
@@ -427,7 +427,7 @@ fn fates() {
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
         let (tx, _rx) = channel();
-        let mut outbox = Outbox::new(0, tx);
+        let mut outbox = Outbox::new(0, tx, Default::default());
         let (scouted, _) = scout::scout(&runner, &g, &ladder, &mut outbox).unwrap();
         let mut model = g;
         model.buy(&scouted.walked).unwrap();

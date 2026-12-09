@@ -425,5 +425,5 @@ pub fn rolling_payload(view: &DataView, history: &RollingHistory, along: Option<
             group_key: key.clone(), label }
     }).collect();
     Ok(CurveData { revision: history.revision, generation: history.generation.clone(), x_ref: None,
-        group_by: group.into_iter().cloned().collect(), series, x_role: Some(role.into()) })
+        group_by: group.into_iter().cloned().collect(), series, x_role: Some(role.into()), marks: None })
 }

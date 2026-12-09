@@ -365,10 +365,16 @@ impl Trajectory {
         parts::mark(Part::Begin, r0);
         let mut fate = Fate::Held;
         let total = steps_to(self.end, tau);
+        // Its work marked as it goes (`motion_core::alive`): read by the messages' thread alone, never here.
+        let mut stretch = 0;
         while run.steps < total {
             if let Some(f) = run.step_on_grid(reads, stops) {
                 fate = f;
                 break;
+            }
+            if run.steps / motion_core::alive::STRETCH != stretch {
+                stretch = run.steps / motion_core::alive::STRETCH;
+                motion_core::alive::worked();
             }
         }
         // No reading after the end: the fate says where the trajectory ended (FINAL §2.5).

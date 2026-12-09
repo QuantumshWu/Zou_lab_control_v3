@@ -87,7 +87,7 @@ impl SlmHost {
         for (plot, given) in value["plots"].as_object().into_iter().flatten() {
             let dataset = lent.dataset(&given["dataset"])?;
             let source = Source { site_geometry: Default::default(), repeat_counts: None, schema: dataset.block.schema().clone(), data: SourceData::Dense(dataset.block),
-                                  block_id: dataset.block_id.into(), generation: dataset.generation.into(), revision: dataset.revision, window: None };
+                                  block_id: dataset.block_id.into(), generation: dataset.generation.into(), revision: dataset.revision, window: None, records: None };
             editor.reads.insert(plot.clone(), EditorRead { source: Arc::new(source) });
             let text = |name: &str| given[name].as_str().unwrap_or("").to_owned();
             editor.words.insert(plot.clone(), (text("title"), text("x"), text("y")));

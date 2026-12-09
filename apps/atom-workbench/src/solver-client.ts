@@ -12,21 +12,20 @@ export interface SolverFailureRecord {time:string;request:{clientId:string;seque
 class RequestFailure extends Error {constructor(message:string,readonly status:number,readonly code:string,readonly retryable:boolean){super(message);}}
 type Job={id:number;attempt:number;scene:Scene;settings:DynamicsSettings;meanOnly:boolean;includeMean:boolean;controller:AbortController;
   resolve:(value:DynamicsResult)=>void;reject:(error:Error)=>void;onProgress?:(value:DynamicsResult)=>void;onStage?:(stage:SolveStage)=>void;started:number;timer?:ReturnType<typeof setTimeout>};
-type ClientOptions={baseUrl?:string;debounceMs?:number;fetch?:typeof fetch;clientId?:string;onFailure?:(record:SolverFailureRecord)=>void};
+type ClientOptions={baseUrl?:string;fetch?:typeof fetch;clientId?:string;onFailure?:(record:SolverFailureRecord)=>void};
 
 /** The production solver is a native Rust process. QuTiP is an offline oracle only. */
 export class DynamicsClient {
   /** The solve or the batch in hand: one at a time. */
   private sequence=0;private current:Pick<Job,'controller'|'reject'|'timer'>|null=null;private disposed=false;
-  private readonly base:string;private readonly debounceMs:number;private readonly transport:typeof fetch;private readonly clientId:string;
+  private readonly base:string;private readonly transport:typeof fetch;private readonly clientId:string;
   lastRoundTripMs=0;
   private readonly onFailure:ClientOptions['onFailure'];
   constructor(options:ClientOptions={}){
     this.onFailure=options.onFailure;
     this.base=options.baseUrl??(globalThis.location?.protocol==='file:'?'http://127.0.0.1:4180':'');
-    this.debounceMs=options.debounceMs??60;this.transport=options.fetch??globalThis.fetch.bind(globalThis);
+    this.transport=options.fetch??globalThis.fetch.bind(globalThis);
     this.clientId=options.clientId??globalThis.crypto.randomUUID();
-    if(!Number.isFinite(this.debounceMs)||this.debounceMs<0)throw new Error('Invalid solver debounce interval.');
   }
   /** A solve: the trajectory with its mean (by default), the mean alone (`meanOnly`), or the
    * trajectory alone (`includeMean` false, its mean already at hand). `onProgress` takes each checkpoint, `onStage`
@@ -39,16 +38,18 @@ export class DynamicsClient {
     return new Promise((resolve,reject)=>{
       const job:Job={id,attempt:0,scene:structuredClone(scene),settings:structuredClone(settings),meanOnly:control.meanOnly??false,includeMean:control.includeMean??true,
         controller:new AbortController(),resolve,reject,onProgress:control.onProgress,onStage:control.onStage,started:performance.now()};
-      this.current=job;job.timer=setTimeout(()=>{job.timer=undefined;void this.run(job);},this.debounceMs);
+      this.current=job;void this.run(job);
     });
   }
   /** A scan's points as one batch (the worker's `batch`, main.rs): each the trajectory alone of its scene and
    * settings, with the motion where they have it.
    * `ended` takes each point as it ends -- its result, read as a solve's, or why it has none --, in whatever order
-   * the points end. Resolves when every point has ended; rejects when the batch itself fails (the points that have
+   * the points end; `under` what a point under way sends, as a solve's `onStage` and `onProgress`: each stage of its
+   * pipeline and each checkpoint (a checkpoint that cannot be read is that checkpoint lost, never the point). Resolves when every point has ended; rejects when the batch itself fails (the points that have
    * not ended have no outcome) or is cancelled. It takes the place of the solve or batch in hand, as `solve`. */
   solveBatch(points:readonly {scene:Scene;settings:DynamicsSettings}[],
-    ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void):Promise<void>{
+    ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void,
+    under:{stage?:(point:number,stage:SolveStage)=>void;checkpoint?:(point:number,result:DynamicsResult)=>void}={}):Promise<void>{
     if(this.disposed)return Promise.reject(new DOMException('Disposed.','AbortError'));
     this.abortCurrent('Superseded.');
     const id=++this.sequence,controller=new AbortController(),jobs=points.map(point=>({scene:structuredClone(point.scene),settings:structuredClone(point.settings),done:false}));
@@ -65,8 +66,15 @@ export class DynamicsClient {
         if(final)throw new Error('求解流包含多余结果。');
         if(data?.request?.clientId!==this.clientId||data.request.sequence!==id)throw new Error('求解响应与当前请求不匹配。');
         if(event.type==='result'){final=true;return;}
-        // A point's stages say the batch is alive (the transports' deadlines); a scan shows a point when it has ended.
-        if(event.type==='stage')return;
+        // A point's stages and checkpoints say the batch is alive (the transports' deadlines) and where the point stands.
+        if(event.type==='stage'||event.type==='checkpoint'){
+          const job=jobs[data.point];if(!job)throw new Error('求解进度与当前请求不匹配。');
+          if(job.done)return;
+          if(event.type==='stage'){let stage:SolveStage;try{stage=readStage(data.stage);}catch{throw new Error('求解进度无效。');}under.stage?.(data.point,stage);return;}
+          if(!under.checkpoint)return;
+          try{under.checkpoint(data.point,normalizeDynamicsResult(data.result,job.scene,resolveInitialState(job.settings),job.settings.meanHorizonUs,motionRequest(job.settings)));}catch{/* that checkpoint alone */}
+          return;
+        }
         if(event.type!=='point')throw new Error('未知求解进度。');
         const job=jobs[data.point];if(!job||job.done)throw new Error('求解响应与当前请求不匹配。');
         job.done=true;

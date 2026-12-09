@@ -97,11 +97,12 @@ export interface Distributions {grid:number[];samples:number[];probabilities:num
 export interface LedgerTotal {error:number;target:number}
 /** A motion solve's approximation ledger (`diagnostics.approximations`, adapter.rs `approximations`): the
  * totals of the populations, of T, of the mean velocity and of the push, and each part of the account in the engine's
- * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs)
- * and what the engine did about it; `flagged`, when present, says where an output's total error is above a target;
+ * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs;
+ * null where that part is unread at an output that has an estimate: no number, never zero) and what the engine did
+ * about it; `flagged`, when present, says where an output's total error is above a target;
  * `hints`, when present, what the result cannot judge or holds otherwise (an unread error, the 8-state model not
  * holding, a step short of its target, ...): no error above a target, shown apart from `flagged`. */
-export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
+export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null};items:{label:string;estimate:number|null;action:string}[];flagged?:string;hints?:string[];note?:string}
 /** The motion of a motion result (ui-design.md §6.20): a single atom in the tweezer moving in 3D,
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
  * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
@@ -167,7 +168,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const ledger=object(diagnostics.approximations,['totals','items'],['flagged','hints','note']);
   const totals=object(ledger.totals,['population','temperature']);
   const total=(v:unknown):LedgerTotal|null=>{if(v===null)return null;const t=object(v,['error','target']);return {error:size(t.error),target:size(t.target)};};
-  const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:size(i.estimate),action:text(i.action,true)};}):invalid();
+  const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:i.estimate===null?null:size(i.estimate),action:text(i.action,true)};}):invalid();
   // Hints: a list of sentences, absent when there is none.
   const hints=ledger.hints===undefined?undefined:Array.isArray(ledger.hints)&&ledger.hints.length?ledger.hints.map(h=>text(h)):invalid();
   return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),
@@ -190,23 +191,27 @@ export type SolveStep=typeof SOLVE_STEPS[number];
  * to and its looks' largest total over its target (`worst`: 1 or below at every look stops the run; absent where it is
  * no number) -- the 8-state engine sends the product's step alone, its batches' numbers coming with its checkpoints.
  * Read for the course of a running solve alone (solve-progress.ts); no part of a result. */
-export interface SolveStage {step:SolveStep;stepUs?:number;batch?:{number:number;trajectories:number;want:number;worst?:number}}
+export interface SolveStage {step:SolveStep;stepUs?:number;batch?:{number:number;trajectories:number;want:number;worst?:number};
+  /** A stage sent again while its trajectories run (adapter.rs `stage`): those run, of those asked for. */
+  round?:{done:number;asked:number}}
 /** A stage read strictly: the fields its step has, and no other; a product's batch whole or not at all. */
 export function readStage(value:unknown):SolveStage {
   const invalid=():never=>{throw new Error('Invalid solve stage');};
   if(!value||typeof value!=='object'||Array.isArray(value))invalid();
   const s=value as Record<string,unknown>,step=s.step as SolveStep;
   if(!SOLVE_STEPS.includes(step))invalid();
-  const ruled=step!=='model',batched=step==='product'&&Object.hasOwn(s,'batch');
-  const keys=['step',...(ruled?['stepUs']:[]),...(batched?['batch','trajectories','want']:[])];
+  const ruled=step!=='model',batched=step==='product'&&Object.hasOwn(s,'batch'),rounded=ruled&&Object.hasOwn(s,'asked');
+  const keys=['step',...(ruled?['stepUs']:[]),...(batched?['batch','trajectories','want']:[]),...(rounded?['done','asked']:[])];
   if(!keys.every(key=>Object.hasOwn(s,key))||!Object.keys(s).every(key=>keys.includes(key)||(batched&&key==='worst')))invalid();
   if(!ruled)return {step};
   const tau=s.stepUs;if(typeof tau!=='number'||!Number.isFinite(tau)||!(tau>0))invalid();
-  if(!batched)return {step,stepUs:tau as number};
   const count=(v:unknown,least:number):number=>Number.isSafeInteger(v)&&(v as number)>=least?v as number:invalid();
+  const round=rounded?{round:{done:count(s.done,0),asked:count(s.asked,1)}}:{};
+  if(rounded&&round.round!.done>round.round!.asked)invalid();
+  if(!batched)return {step,stepUs:tau as number,...round};
   const number=count(s.batch,1),trajectories=count(s.trajectories,1),want=count(s.want,trajectories+1),worst=s.worst;
   if(worst!==undefined&&(typeof worst!=='number'||!Number.isFinite(worst)||worst<0))invalid();
-  return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})}};
+  return {step,stepUs:tau as number,batch:{number,trajectories,want,...(worst===undefined?{}:{worst:worst as number})},...round};
 }
 export interface DynamicsResult {
   states:Level[];timesUs:number[];populations:Record<string,number[]>;totalExcited:number[];

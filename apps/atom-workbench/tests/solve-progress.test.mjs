@@ -17,9 +17,13 @@ const RUN=[[300,{step:'model'}],[5000,{step:'scout',stepUs:3.3333}],[9000,{step:
   [52000,{step:'product',stepUs:1.6667,batch:batch(1,88,176,1.85)}],[80000,{step:'product',stepUs:1.6667,batch:batch(2,176,352,1.2)}]];
 
 test('a checkpoint\'s mark: when it came, its trajectories, its step and its largest population error; none without motion; the last again is no new one',()=>{
-  const result={motion:{trajectories:264,timeStepUs:.7125},populationAccuracy:{estimatedMaximumError:.072}};
+  const result={motion:{trajectories:264,timeStepUs:.7125},populationAccuracy:{estimatedMaximumError:.072,sampleErrors:[0,.072]}};
   assert.deepEqual(courseMark(result,1234),{atMs:1234,trajectories:264,stepUs:.7125,error:.072});
   assert.equal(courseMark({populationAccuracy:{estimatedMaximumError:.01}},5),undefined,'a result without motion has no course');
+  // An output unread: the largest of the numbers there are (the exact initial sample's 0) is no error of the run.
+  const unread=courseMark({motion:{trajectories:176,timeStepUs:1.24},populationAccuracy:{estimatedMaximumError:0,sampleErrors:[0,null]}},60000);
+  assert.equal(unread.error,undefined);const piloting=course([[12000,{step:'pilot',stepUs:1.24}]]);addMark(piloting,unread);
+  assert.equal(courseView(piloting,61000).gauge,undefined,'no number, no bar');
   const c=course([]);addMark(c,mark(1,88,.1));addMark(c,mark(61,88,.1));addMark(c,mark(90,176,.08));
   assert.deepEqual(c.marks.map(m=>m.atMs),[1,90],'the engine\'s last result sent again (Messages::again) is the same checkpoint');
 });

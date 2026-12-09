@@ -17,7 +17,7 @@ import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/d
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
-import {exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
+import {UNREAD_NOTE,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,shortfalls,temperatureUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
@@ -219,7 +219,7 @@ test('the native payload carries the motion block with its trap beam, no device;
 });
 
 test('the client sends the motion with a trajectory alone, no device; no motion with a mean (the atom at rest) or without motion',async t=>{
-  const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),debounceMs:0,clientId:'motion'});t.after(()=>client.dispose());
+  const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),clientId:'motion'});t.after(()=>client.dispose());
   // The request of the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`): 11 samples over 1 ms.
   const scene=pgc();Object.assign(scene.dynamics,{samples:11,durationUs:1000});
   const pending=client.solve(scene,scene.dynamics,{includeMean:false});
@@ -257,6 +257,10 @@ test('the ledger\'s table lists its items in the engine\'s order, at the largest
   assert.deepEqual(rows([0,0]),[1,[],[0,0]]);assert.deepEqual(rows([]),[1,[],[]]);assert.deepEqual(rows([1e-200]),[100,[],[1e-200]]);
   // In the engine's order (the model, the time step, the statistics): the largest anywhere sets the place, the order stays.
   assert.deepEqual(rows([2e-4,0,5.9e-3]),[2,[2e-4,5.9e-3],[0]]);
+  // An item with no number (its part unread, null) is listed in its place, never a zero among the rest; the numbers set the precision.
+  assert.deepEqual(rows([null,2e-4,0]),[3,[null,2e-4],[0]]);assert.deepEqual(rows([null,null]),[1,[null,null],[]]);
+  // The reader takes such an item as it came: null, not a refusal and not zero.
+  assert.equal(readSample('tilt0',d=>{d.diagnostics.approximations.items[1].estimate=null;}).motion.approximations.items[1].estimate,null);
   // The fixture's ledger: both items read above zero at 0.12 %'s place.
   assert.equal(ledgerRows(MOTION_DIAGNOSTICS.approximations.items).rest.length,0);
 });
@@ -340,6 +344,13 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   const unread=readSample('tilt0',errors(at(3,null)));
   assert.deepEqual([unread.populationAccuracy.status,unread.populationAccuracy.unread,unread.populationAccuracy.beyond,unread.populationAccuracy.sampleErrors[3]],['estimated-partial',[3],undefined,null]);
   assert.deepEqual(said(unread),['','t = 300 μs 误差未读出']);
+  // A result with an output unread has no largest error: the largest of the numbers read (3 %, within the target) is
+  // not the result's; with every output after t = 0 unread (a checkpoint before the first formal reading) the field
+  // is the exact initial sample's 0 alone -- no number either, never zero. Every output read: the result's own.
+  assert.deepEqual([unread.populationAccuracy.estimatedMaximumError,largestError(unread.populationAccuracy)],[.03,undefined]);
+  const early=readSample('tilt0',errors(base.map((_,k)=>k?null:0)));
+  assert.deepEqual([early.populationAccuracy.estimatedMaximumError,early.populationAccuracy.unread.length,largestError(early.populationAccuracy)],[0,10,undefined]);
+  assert.equal(largestError(over.populationAccuracy),.062);assert.equal(largestError(within.populationAccuracy),within.populationAccuracy.estimatedMaximumError);
   // Both: the rest are the samples read.
   assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 误差最大 7%，目标 5%','t = 300 μs 误差未读出']);
   // A state the numbers do not carry is refused: a number above 5 % not listed, one listed within, a null not listed,
@@ -357,10 +368,18 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   // The state is the whole run's (FINAL §2.5, §2.8): every population sample within, a temperature unread at some
   // outputs -- partial, no sample listed, the reason naming them, the ledger's hint saying which and why. Partial with
   // neither a listed sample nor a word of the ledger stays refused (above).
-  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度超出目标或误差读不出（见计算详情）'});
-    d.diagnostics.approximations.hints=['输出 3：温度的误差读不出（时间步长一项读不出，不当作零），这些输出不判是否在目标内'];});
+  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）温度误差读不出'});
+    d.diagnostics.approximations.hints=['输出 3：总温度的误差读不出（步长）'];d.motion.temperatureTotalErrorUK[3]=null;});
   assert.deepEqual([motionShort.populationAccuracy.status,motionShort.populationAccuracy.beyond,motionShort.populationAccuracy.unread],['estimated-partial',undefined,undefined]);
-  assert.equal(exceedsNote(.062,limit),'（误差 6.2%，目标 5%）');assert.equal(exceedsNote(null,limit),'（误差 未读出，目标 5%）');
+  // Each shortfall its own state (2026-12-09): the temperature unread there -- a temperature with its error none -- is
+  // unread, not beyond; an output with no temperature at all (fewer than two atoms held) is nothing to estimate, neither.
+  assert.deepEqual(temperatureUnread(motionShort.motion).map((u,k)=>u?k:-1).filter(k=>k>=0),[3]);
+  assert.deepEqual(shortfalls(motionShort),{beyond:false,unread:true});
+  const none={...motionShort.motion,temperatureTotalUK:motionShort.motion.temperatureTotalUK.map((t,k)=>k===3?null:t)};
+  assert.deepEqual([temperatureUnread(none).some(Boolean),shortfalls({...motionShort,populationAccuracy:{},motion:none})],[false,{beyond:false,unread:false}]);
+  assert.deepEqual(shortfalls({populationAccuracy:{},motion:{...none,approximations:{flagged:'输出 3：误差最大为目标的 1.20 倍'}}}),{beyond:true,unread:false});
+  // A value beyond its target says its error and the target; one with no number says unread, never "beyond".
+  assert.equal(exceedsNote(.062,limit),'（误差 6.2%，目标 5%）');assert.equal(UNREAD_NOTE,'（误差未读出）');
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);
   // The app's own sentences (app.ts: the status line, a checkpoint's words, the levels chart's notes) take a trajectory's
@@ -477,12 +496,15 @@ test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩
   assert.deepEqual(cooling.map(l=>vector(pgc3d,l.id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]);
   assert.deepEqual(cooling.map(l=>l.ellipticityDeg),[45,45,45,45,-45,-45]);assert.deepEqual([weights(pgc3d,'cool-x'),weights(pgc3d,'cool-x-reflection')],[[0,0,1],[1,0,0]]);
   assert.deepEqual([laser(pgc3d,'repump').frequency,laser(pgc3d,'repump').intensityMWcm2],[D2(1,2,0),PGC3D.repumpMWcm2]);
-  // 光镊 + 探测光 + 回泵光 at zero field: the probe π, 1 mW in a 1 mm waist, 20 MHz red, across the
-  // tweezer; its reflection through the λ/4 plate at 45° comes back linear across the axis (lin⊥lin); the tweezer at 1.5 mK.
+  // 光镊 + 探测光 + 回泵光 at zero field: the probe along the field's axis +z tilted 4° toward the tweezer's +x, circular
+  // about its own k (σ+ on z but for the tilt's share), 1 mW in a 1 mm waist, 20 MHz red; its reflection through the λ/4
+  // plate keeps the handedness about its own k (σ− on z); the tweezer at 1.5 mK.
   const probe=scenes.probe,p=laser(probe,'probe');assert.equal(probe.fields[0].magnitudeG,0);
   assert.deepEqual(mirrors(probe),[['tweezer',null,null],['probe',null,null],['probe-reflection','probe',true],['repump',null,null]]);
   assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
-  assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[[0,1,0],[.5,0,.5],[0,1,0],LAB.tweezerMW]);
+  const lean=LAB.probeTiltDeg*Math.PI/180,turning=[(1-Math.cos(lean))**2/4,Math.sin(lean)**2/2,(1+Math.cos(lean))**2/4].map(round);
+  assert.deepEqual([vector(probe,'probe'),vector(probe,'probe-reflection')],[[Math.sin(lean),0,Math.cos(lean)],[-Math.sin(lean),0,-Math.cos(lean)]].map(v=>v.map(round)));
+  assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[turning,[...turning].reverse(),[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
   // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
   assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);

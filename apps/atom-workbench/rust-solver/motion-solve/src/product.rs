@@ -496,11 +496,16 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
 pub(crate) const STEP_SHORT: &str = "步长误差未达到目标";
 
 /// The ledger's items (the contract's `items`, shown as a table: 近似 | 估计误差 | 处理): each part of the accounts at
-/// its largest share of its target over the looks.
+/// its largest share of its target over the looks that have an estimate (`Look::estimated`); none where one of them
+/// has no number for that part -- unread: what has no number is none, never zero. A look with nothing to estimate (a
+/// held atoms' quantity with fewer than two atoms held) is no part of an item. Reader: the app's table alone (adapter.rs
+/// `approximations`); no stop and no account reads it.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
-    // Over the parts read: a part no number (unread) is in the hints, not in a largest share (a NaN here made the item
-    // no number, and the app refused the whole result).
-    let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
+    // A part unread at one look is unread: the largest of the others would be taken for the item's (before the pilot
+    // had settled, the step's share was sent as 0 and read as a true zero).
+    let most = |part: &dyn Fn(&Account) -> f64| {
+        looks.iter().filter(|l| l.estimated()).map(|l| part(&l.account) / l.account.target).try_fold(0.0_f64, |m, x| x.is_finite().then(|| larger(m, x)))
+    };
     vec![
         Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "布居实测加严格界；温度、丢失只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "τ 与 2τ 之差".into() },

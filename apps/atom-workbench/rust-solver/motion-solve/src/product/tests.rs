@@ -27,14 +27,19 @@ fn items_take_each_part_at_its_largest_share() {
     };
     let items = items(&[look(0.01, 0.0, 0.02, 0.05), look(0.0, 0.03, 0.0, 0.1)]);
     assert_eq!(items.len(), 3);
-    assert!((items[0].estimate - 0.2).abs() < 1e-15);
-    assert!((items[1].estimate - 0.3).abs() < 1e-15);
-    assert!((items[2].estimate - 0.4).abs() < 1e-15);
-    // A look with no number (no estimate: no target; or a part unread) is the hints', not an item's largest share --
-    // a NaN item made the app refuse the whole result.
+    let share = |i: usize| items[i].estimate.expect("every part read");
+    assert!((share(0) - 0.2).abs() < 1e-15);
+    assert!((share(1) - 0.3).abs() < 1e-15);
+    assert!((share(2) - 0.4).abs() < 1e-15);
+    // What has no number is none, never zero (the rule of 2026-12-09): a part unread at a look that has an estimate
+    // makes its item none -- the step's share before the pilot has settled was 0 here, and the app's table read it as
+    // a true zero. A look with nothing to estimate (no target: fewer than two atoms held) is no part of any item. The
+    // app reads a none as unread (solver-types.ts readMotionResult), no longer as a refusal of the whole result.
     let read = super::items(&[look(0.01, 0.0, 0.02, 0.05), look(f64::NAN, f64::NAN, f64::INFINITY, f64::NAN), look(0.0, f64::NAN, f64::INFINITY, 0.05)]);
-    assert!(read.iter().all(|i| i.estimate.is_finite()), "{read:?}");
-    assert!((read[0].estimate - 0.2).abs() < 1e-15 && read[1].estimate == 0.0 && (read[2].estimate - 0.4).abs() < 1e-15);
+    assert_eq!(read.iter().map(|i| i.estimate.is_some()).collect::<Vec<_>>(), [true, false, false], "{read:?}");
+    assert!((read[0].estimate.unwrap() - 0.2).abs() < 1e-15);
+    let none = super::items(&[look(0.01, 0.0, 0.02, 0.05), look(f64::NAN, f64::NAN, f64::INFINITY, f64::NAN)]);
+    assert!(none.iter().all(|i| i.estimate.is_some()), "a look with nothing to estimate leaves the items read: {none:?}");
 }
 
 /// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss and T read no
