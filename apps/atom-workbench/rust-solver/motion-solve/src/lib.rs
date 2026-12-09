@@ -260,7 +260,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     assembly.notes = notes(&assembly.record);
     assembly.notes.extend(result::account_notes(&run.ledger, &errors));
     let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
-    solution.approximations.derived = product::derived(&schedule, &product::Accounting { model: &model, errors: Some(&errors), settled: Some(&settled) }, &run.tally, &run.outputs, setup.hbar_over_mass);
+    solution.approximations.reported = product::reported(&schedule, &product::Accounting { model: &model, errors: Some(&errors), settled: Some(&settled) }, &run.tally, &run.outputs, setup.hbar_over_mass);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)
 }

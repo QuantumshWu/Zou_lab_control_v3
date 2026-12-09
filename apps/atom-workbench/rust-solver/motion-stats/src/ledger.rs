@@ -18,17 +18,20 @@
 
 use crate::decide::{Read, Verdict};
 
-/// A quantity under a target.
+/// A quantity the solve reads: under a target (the rows, the total T) or reported alone (the loss, a group's sum).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantity {
     /// The shown row of a model state.
     Row(usize),
+    /// The loss: a reported quantity -- read and booked at every output after t = 0 from the same evidence as the
+    /// rows, in no decision and in no ledger's looks (`Ledger::reported`). Its account's `target` is the rows', the
+    /// unit its step error is read in.
     Loss,
     /// The total temperature.
     Temperature,
-    /// A group of shown rows' sum (the solve's g-th group, an F manifold's population): a derived quantity -- read and
+    /// A group of shown rows' sum (the solve's g-th group, an F manifold's population): a reported quantity -- read and
     /// booked from the same evidence as the rows at the last output, with no target of its own, in no decision and in
-    /// no ledger's looks (`Ledger::derived`). Its account's `target` is the rows', the unit its step error is read in.
+    /// no ledger's looks (`Ledger::reported`). Its account's `target` is the rows', the unit its step error is read in.
     Group(usize),
 }
 
@@ -83,9 +86,9 @@ pub struct Ledger {
     pub note: Option<String>,
     /// Every look the stop and the flags are taken on.
     looks: Vec<Look>,
-    /// The derived quantities' looks (`Quantity::Group`): their accounts alone -- in no stop, flag, item or total.
-    /// Reader: the adapter's `endErrors.groups`.
-    pub derived: Vec<Look>,
+    /// The reported quantities' looks (`Quantity::Loss` at every output, `Quantity::Group` at the last): their
+    /// accounts alone -- in no stop, flag, item or total. Readers: the adapter's `endErrors.loss` and `endErrors.groups`.
+    pub reported: Vec<Look>,
 }
 
 impl Account {
@@ -117,10 +120,10 @@ impl Look {
 impl Ledger {
     /// The ledger of the looks (spec §6). Precondition: the looks are the family -- every output after t = 0 and
     /// every quantity under a target there, a held atoms' quantity with no estimate among them (`Look::estimated`) --,
-    /// each account and target in its quantity's unit (the rows and the loss absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
+    /// each account and target in its quantity's unit (the rows absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
     /// caller's approximations and setup. Work: none counted.
     pub fn new(looks: Vec<Look>) -> Ledger {
-        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks, derived: vec![] }
+        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks, reported: vec![] }
     }
     /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
     /// of its target; a hint naming the outputs with an unread look that has an estimate and which part it lacks; a

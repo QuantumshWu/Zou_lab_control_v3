@@ -21,7 +21,7 @@ fn items_take_each_part_at_its_largest_share() {
     let read = motion_stats::Read { x: 0.0, se: 0.0, nu: 1.0 };
     let look = |model: f64, step: f64, statistics: f64, target: f64| Look {
         output: 1,
-        quantity: Quantity::Loss,
+        quantity: Quantity::Row(0),
         account: Account { model, step, statistics, target },
         read,
     };
@@ -59,7 +59,7 @@ fn the_lifts_tail_is_in_the_readings_account() {
 fn a_rebooked_ledger_sets_the_rows_a_alone() {
     use motion_stats::Read;
     let look = |quantity, model: f64, step: f64| Look { output: 1, quantity, account: Account { model, step, statistics: 0.01, target: 0.05 }, read: Read { x: model.hypot(step), se: 0.002, nu: 7.0 } };
-    let rebook = Rebook { looks: vec![look(Quantity::Row(0), 0.001, 0.003), look(Quantity::Loss, 0.002, 0.004), look(Quantity::Row(1), 0.001, 0.003)], rows: vec![(0, 2.0, 0.001), (2, 2.0, 0.001)] };
+    let rebook = Rebook { looks: vec![look(Quantity::Row(0), 0.001, 0.003), look(Quantity::Temperature, 0.002, 0.004), look(Quantity::Row(1), 0.001, 0.003)], rows: vec![(0, 2.0, 0.001), (2, 2.0, 0.001)] };
     let errors = ModelAccount { times: vec![(2.0, vec![(Quantity::Row(0), 0.02, 0.03)])], flags: Vec::new(), lines: None, parts: Vec::new() };
     let got = rebook.with(&errors);
     assert_eq!(got[0].account.model, 0.02 + 0.001);

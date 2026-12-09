@@ -3,9 +3,10 @@
 //! numbers).
 //!
 //! - **Targets** (`01_principles.md` §2; `target`, the one place): the rows -- P = h·(the held ensemble's row), what is shown
-//!   (FINAL §2.6) -- and the loss `POPULATION_TARGET` absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² +
+//!   (FINAL §2.6) -- `POPULATION_TARGET` absolute; the total T δT = √((`TEMPERATURE_TARGET`·T)² +
 //!   T_sc²). Nothing else is under a target (the user, 2026-12-04: the mean velocity and the push are no controlled
-//!   output); per-axis T is shown, not judged.
+//!   output); per-axis T is shown, not judged. The loss and the groups' sums are reported (`reported`): booked as a
+//!   row is, against the rows' target as their unit, judged by nothing.
 //! - **The held share** (FINAL_8state_pipeline §2.6, §2.9; the old engine's `step_error` and `temperature_account`):
 //!   T describes the atoms still held, so its error counts at the held share 1 − L --
 //!   E·(1 − L) within ε, written once as the target ε/(1 − L). Every term of their accounts (A, c, S) and the pilot's
@@ -67,12 +68,11 @@ pub(crate) fn quantile(nu: f64, looks: usize) -> f64 {
 }
 
 /// Every quantity under a target at an output after t = 0: its estimate and its target (`target`), in one order --
-/// the rows, the loss, the total T. A held atoms' quantity the outputs have no estimate of (fewer than two atoms held, `motion_stats::estimate`)
+/// the rows, the total T. A held atoms' quantity the outputs have no estimate of (fewer than two atoms held, `motion_stats::estimate`)
 /// is among them all the same, as `UNESTIMATED` with no target (NaN): a look with neither value nor error, unread
 /// (`Look::estimated`), never left out of the ledger and never read as zero.
 pub(crate) fn quantities(o: &Outputs, scales: &Scales) -> Vec<(Quantity, Estimate, f64)> {
     let mut order: Vec<Quantity> = (0..o.rows.len()).map(Quantity::Row).collect();
-    order.push(Quantity::Loss);
     order.push(Quantity::Temperature);
     order
         .into_iter()
@@ -82,6 +82,18 @@ pub(crate) fn quantities(o: &Outputs, scales: &Scales) -> Vec<(Quantity, Estimat
             _ => None,
         })
         .collect()
+}
+
+/// The quantities reported but under no target at an output after t = 0 (spec intro), in one order: the loss, then
+/// at the `last` output each of the `groups` groups of rows' sum. Read and booked as a controlled quantity is -- the
+/// pilot's paired step reading, the strict bounds, the own interval -- in no stop, count, step choice, flag or total
+/// (`Ledger::reported`).
+pub(crate) fn reported(last: bool, groups: usize) -> Vec<Quantity> {
+    let mut order = vec![Quantity::Loss];
+    if last {
+        order.extend((0..groups).map(Quantity::Group));
+    }
+    order
 }
 
 /// The estimate of a held atoms' quantity where the outputs have none: no value, no SE, no group.

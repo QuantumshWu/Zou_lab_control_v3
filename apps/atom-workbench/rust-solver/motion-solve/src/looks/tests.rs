@@ -58,7 +58,7 @@ fn the_model_error_is_read_at_its_output_alone_and_none_where_unread() {
 /// The rows and the loss at the population target; the total T over the held share 1 − L (FINAL §2.6, §2.9); nothing
 /// else (per-axis T is shown, not judged).
 #[test]
-fn quantities_list_rows_loss_and_temperature_with_their_targets() {
+fn quantities_list_rows_and_temperature_with_their_targets_the_loss_reported() {
     let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
     let o = Outputs {
         t: 1.0,
@@ -72,8 +72,11 @@ fn quantities_list_rows_loss_and_temperature_with_their_targets() {
     };
     let scales = Scales { t_sc: 0.0 };
     let q = quantities(&o, &scales);
-    assert_eq!(q.iter().map(|x| x.0).collect::<Vec<_>>(), [Quantity::Row(0), Quantity::Row(1), Quantity::Loss, Quantity::Temperature]);
-    assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_) | Quantity::Loss)).all(|x| x.2 == POPULATION_TARGET));
+    assert_eq!(q.iter().map(|x| x.0).collect::<Vec<_>>(), [Quantity::Row(0), Quantity::Row(1), Quantity::Temperature]);
+    assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_))).all(|x| x.2 == POPULATION_TARGET));
+    // The loss at every output, the groups' sums at the last: reported, under no target.
+    assert_eq!(reported(false, 2), [Quantity::Loss]);
+    assert_eq!(reported(true, 2), [Quantity::Loss, Quantity::Group(0), Quantity::Group(1)]);
     let t = q.iter().find(|x| x.0 == Quantity::Temperature).unwrap();
     assert_eq!(t.2, temperature_target(10.0, 0.0) / 0.9);
     // Nothing held: no target for the held atoms' quantities.

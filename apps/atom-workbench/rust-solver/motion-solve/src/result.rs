@@ -41,8 +41,9 @@ pub struct Solution {
     /// The rows P_s = E[held·ρ_s] per output (32 per row): the probability of being held and in state s, summing with
     /// the loss to one; before the adapter's projection.
     pub populations: Vec<Vec<f64>>,
-    /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
-    /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
+    /// Per output the total estimated error of the populations shown: the largest whole account of their looks there
+    /// (FINAL §2.8); none where one of them is unread (`Look::unread`). The loss is reported, not judged: its account is
+    /// the ledger's `reported` look's.
     pub estimated_errors: Vec<Option<f64>>,
     /// T per lab axis (µK), none with fewer than two atoms held -- under no target, so with no account and no error;
     /// the total T, none as T, and its total error -- its look's whole account √(A² + c² + S²), none where it has no
@@ -151,7 +152,7 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
         Total { error: e / x, target: t / x }
     });
     Totals {
-        population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_) | Quantity::Loss))),
+        population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_)))),
         temperature,
     }
 }
@@ -254,7 +255,7 @@ pub(crate) fn assemble(
         s.classical.push([0, 1, 2].map(|a| t_axes[a].is_some_and(|t| t * KT_PER_UK >= CLASSICAL * omega[a])));
     }
     for look in ledger.looks() {
-        if matches!(look.quantity, Quantity::Row(_) | Quantity::Loss) && look.output < n {
+        if matches!(look.quantity, Quantity::Row(_)) && look.output < n {
             let e = &mut s.estimated_errors[look.output];
             *e = if look.unread() { None } else { e.map(|x| x.max(look.account.total())) };
         }
@@ -315,13 +316,13 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     notes
 }
 
-/// The errors of the result, said in the notes for the user: per kind of quantity (the populations, the loss, the
-/// total T) the look farthest from its target -- the whole account √(A² + c² + S²) and its parts, each over the
+/// The errors of the result, said in the notes for the user: per kind of quantity under a target (the populations,
+/// the total T) the look farthest from its target -- the whole account √(A² + c² + S²) and its parts, each over the
 /// target -- and the populations' model error in its two lines (`ModelAccount::lines`).
 pub(crate) fn account_notes(ledger: &motion_stats::Ledger, errors: &crate::looks::ModelAccount) -> Vec<String> {
     use motion_stats::Quantity;
     let mut notes = Vec::new();
-    let kinds: [(&str, fn(Quantity) -> bool); 3] = [("布居", |q| matches!(q, Quantity::Row(_))), ("丢失", |q| q == Quantity::Loss), ("总温度", |q| q == Quantity::Temperature)];
+    let kinds: [(&str, fn(Quantity) -> bool); 2] = [("布居", |q| matches!(q, Quantity::Row(_))), ("总温度", |q| q == Quantity::Temperature)];
     let mut said = Vec::new();
     for (name, of) in kinds {
         let farthest = ledger.looks().iter().filter(|l| of(l.quantity)).map(|l| (l, l.account.total() / l.account.target)).filter(|(_, w)| w.is_finite()).max_by(|a, b| a.1.total_cmp(&b.1));

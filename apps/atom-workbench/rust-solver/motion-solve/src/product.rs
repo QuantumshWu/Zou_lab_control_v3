@@ -120,14 +120,12 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
             let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * spread) } else { None };
             let e = motion_stats::Estimate { value: 0.0, se, groups };
             // `own_interval(&e)`: none (unbounded) below two groups or with no SE, zero at a zero SE.
-            let own = match se {
+            let s = match se {
                 Some(x) if groups >= 2 => {
                     if x == 0.0 { 0.0 } else { unit * x }
                 }
                 _ => f64::INFINITY,
             };
-            // The loss's interval on its events carried as the SE is (it falls no slower than N^{−1/2}).
-            let s = if l.quantity == Quantity::Loss { own.max(l.account.statistics * spread) } else { own };
             if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
                 needs.push(need);
             }
@@ -248,15 +246,14 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
         let path = o.path.map(|p| p.unwrap_or(f64::NAN));
         let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
         for (q, e, target) in quantities(o, &scales) {
-            // |dO/dt| enters the rows' and the loss's strict part alone (`Strict::parts`): read for them alone, its
+            // |dO/dt| enters the rows' strict part alone among these (`Strict::parts`): read for them alone, its
             // own error X̄·√MSE in the look's statistics with the estimate's SE (`slope::Slopes`).
             let (slope, error) = match q {
                 Quantity::Row(s) => slopes.row(s, k),
-                Quantity::Loss => slopes.loss(k),
                 _ => (f64::NAN, 0.0),
             };
             let e = match q {
-                Quantity::Row(_) | Quantity::Loss if strict.deviation > 0.0 => motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e },
+                Quantity::Row(_) if strict.deviation > 0.0 => motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e },
                 _ => e,
             };
             let step = step_of(accounting.settled, k, q);
@@ -267,33 +264,48 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     pending
 }
 
-/// The derived quantities' looks (`Quantity::Group`, `Ledger::derived`): at the last output each group of rows'
-/// (`Schedule::groups`) sum with its own account, from the evidence the rows' are booked on -- the statistics from
-/// the jackknife of the sum itself and its slope's error (`slope::group_reads`), the step error from the pilot's
-/// paired reading of the sum (`pilot::PairRead::derived`), the model error formed for the sum as for a row
-/// (`ModelAccount::group`) with the strict bounds a probability takes (`Strict`). No target of its own (the rows' is
-/// the unit), in no stop, count, flag or total. Unread parts are no number, as a row's. Reader: the adapter's
+/// The reported quantities' looks (`looks::reported`, `Ledger::reported`): at every output after t = 0 the loss, at
+/// the last each group of rows' (`Schedule::groups`) sum, each with its own account from the evidence the rows' are
+/// booked on -- the statistics from the estimate's jackknife (a group's, of the sum itself, `slope::group_reads`) and
+/// its slope's error (`slope::Slopes`), the loss's interval no narrower than Wilson's (`looks::interval`); the step
+/// error from the pilot's paired reading (`pilot::PairRead::reported`); the model error a group's formed for the sum
+/// as for a row (`ModelAccount::group`), the loss with none read (FINAL §2.9: its strict bounds alone); the strict
+/// bounds a probability takes (`Strict`). No target of its own (the rows' is the unit), in no stop, count, step
+/// choice, flag or total. Unread parts are no number, as a row's. Readers: the adapter's `endErrors.loss` and
 /// `endErrors.groups`. Work: none counted.
-pub(crate) fn derived(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Look> {
-    let Some((k, o)) = outputs.iter().enumerate().last().filter(|(_, o)| o.t > 0.0 && !schedule.groups.is_empty()) else { return Vec::new() };
+pub(crate) fn reported(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Look> {
     let runs = &tally.runs;
     let n = runs.len().max(1);
     let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
     let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
-    let path = o.path.map(|p| p.unwrap_or(f64::NAN));
-    let strict = Strict { uncounted: o.uncounted, dropped: accounting.model.structure().dropped_bound.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
-    crate::slope::group_reads(tally, outputs, &schedule.groups, k)
-        .into_iter()
-        .zip(&schedule.groups)
-        .enumerate()
-        .map(|(g, (((slope, error), e), members))| {
-            let quantity = Quantity::Group(g);
+    let dropped = &accounting.model.structure().dropped_bound;
+    let slopes = Slopes::of(tally, outputs);
+    let last = outputs.len().checked_sub(1);
+    let groups = match last {
+        Some(k) if !schedule.groups.is_empty() => crate::slope::group_reads(tally, outputs, &schedule.groups, k),
+        _ => Vec::new(),
+    };
+    let mut looks = Vec::new();
+    for (k, o) in outputs.iter().enumerate() {
+        if o.t == 0.0 {
+            continue;
+        }
+        let path = o.path.map(|p| p.unwrap_or(f64::NAN));
+        let strict = Strict { uncounted: o.uncounted, dropped: dropped.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
+        for quantity in crate::looks::reported(Some(k) == last, schedule.groups.len()) {
+            // Its slope with the slope's error, its estimate and its model error read (none of the loss).
+            let ((slope, error), e, model) = match quantity {
+                Quantity::Group(g) => (groups[g].0, groups[g].1, accounting.errors.and_then(|a| a.group(o.t, &schedule.groups[g]))),
+                _ => (slopes.loss(k), o.loss, Some(0.0)),
+            };
             let e = if strict.deviation > 0.0 { motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e } } else { e };
-            let model = accounting.errors.and_then(|a| a.group(o.t, members)).unwrap_or(f64::NAN) + strict.bound(quantity, e.value, slope, path);
+            let model = model.unwrap_or(f64::NAN) + strict.bound(quantity, e.value, slope, path);
             let step = step_of(accounting.settled, k, quantity);
-            Look { output: k, quantity, account: Account { model, step, statistics: interval(quantity, &e, n), target: motion_core::units::POPULATION_TARGET }, read: read_of(model, step, &e) }
-        })
-        .collect()
+            let target = crate::looks::target(o, quantity, &schedule.scales).unwrap_or(f64::NAN);
+            looks.push(Look { output: k, quantity, account: Account { model, step, statistics: interval(quantity, &e, n), target }, read: read_of(model, step, &e) });
+        }
+    }
+    looks
 }
 
 /// A ledger's booked looks (`ledger`'s fifth part) for any model account: built once, a model account's own made by
@@ -507,7 +519,7 @@ pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
         looks.iter().filter(|l| l.estimated()).map(|l| part(&l.account) / l.account.target).try_fold(0.0_f64, |m, x| x.is_finite().then(|| larger(m, x)))
     };
     vec![
-        Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "布居实测加严格界；温度、丢失只记严格界".into() },
+        Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "布居实测加严格界；温度只记严格界".into() },
         Item { label: "时间步长误差".into(), estimate: most(&|a| a.step), action: "τ 与 2τ 之差".into() },
         Item { label: "统计误差".into(), estimate: most(&|a| a.statistics), action: "分组刀切".into() },
     ]

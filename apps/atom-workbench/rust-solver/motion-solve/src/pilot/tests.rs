@@ -42,6 +42,13 @@ fn pair_reads_the_square_of_the_level_error_at_each_output() {
         assert!(r.x == 0.0 && r.se == 0.0, "{:?} {r:?}", l.quantity);
     }
     assert_eq!(same.verdict(), Verdict::Within);
+    // The loss is reported, no look of the step's choice: read beside at every output, booked by `step_errors_at`.
+    assert!(same.looks.iter().all(|l| l.quantity != Quantity::Loss));
+    assert_eq!(same.reported.iter().map(|(l, _)| (l.at, l.quantity)).collect::<Vec<_>>(), [(0.5, Quantity::Loss), (1.0, Quantity::Loss)]);
+    let e = Estimate { value: 0.0, se: Some(0.0), groups: 4 };
+    let at = |t: f64| Outputs { t, loss: e, rows: vec![e; 32], temperature: [None; 3], temperature_total: None, occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
+    let c = step_errors_at(&same, &[at(0.0), at(0.5), at(1.0)], &s.scales);
+    assert!(c[0].is_empty() && c[1].contains(&(Quantity::Loss, 0.0)) && c[2].contains(&(Quantity::Loss, 0.0)), "{c:?}");
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
         let read = pair(&s, &level(0.5 + delta), &level(0.5), None);
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
@@ -70,13 +77,13 @@ fn two_output_times_read_the_step_error() {
 #[test]
 fn an_unread_look_books_no_number() {
     let read = PairRead {
-        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Row(0) }],
         reads: vec![Read { x: f64::NAN, se: f64::NAN, nu: 10.0 }],
         upper: vec![None],
         ..PairRead::default()
     };
     assert!(read.far(0).is_nan() && read.step_share(0).is_nan());
-    assert!(read.share_at(1.0, Quantity::Loss).unwrap().is_nan());
+    assert!(read.share_at(1.0, Quantity::Row(0)).unwrap().is_nan());
     let ahead = decide::ahead(&read, &[None]);
     assert!(ahead.now[0].is_nan() && ahead.double[0].is_nan() && ahead.finer[0].is_nan());
 }
@@ -174,7 +181,7 @@ fn the_prices_pick_stand_double_and_finer() {
     };
     let stand = |far: &[f64], start: usize| count(far, start).map(|c| c as f64);
     let level = |x: f64, se: f64| PairRead {
-        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Row(0) }],
         reads: vec![Read { x, se, nu: 10.0 }],
         upper: vec![None],
         ..PairRead::default()
@@ -240,7 +247,7 @@ fn no_room_is_not_standable() {
     use motion_stats::{Account, Look};
     let look = |model: f64, step: f64| Look {
         output: 1,
-        quantity: Quantity::Loss,
+        quantity: Quantity::Row(0),
         account: Account { model, step, statistics: 0.02, target: 1.0 },
         read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
     };
@@ -304,12 +311,12 @@ fn the_split_moves_with_tau() {
 /// --, and none where the pair has no such look.
 #[test]
 fn a_look_is_found_where_a_search_finds_it() {
-    let q = [Quantity::Loss, Quantity::Row(0), Quantity::Row(3), Quantity::Temperature];
+    let q = [Quantity::Row(5), Quantity::Row(0), Quantity::Row(3), Quantity::Temperature];
     let mut looks: Vec<PairLook> = (1..=50).flat_map(|k| q.iter().map(move |&quantity| PairLook { at: 0.5 * k as f64, quantity })).collect();
-    looks.push(PairLook { at: 3.0, quantity: Quantity::Loss });
+    looks.push(PairLook { at: 3.0, quantity: Quantity::Row(5) });
     let read = PairRead { reads: vec![Read { x: 0.0, se: 0.0, nu: 1.0 }; looks.len()], upper: vec![None; looks.len()], looks, ..PairRead::default() };
     for t in [0.25, 0.5, 3.0, 17.5, 25.0, 25.5] {
-        for quantity in [Quantity::Loss, Quantity::Row(0), Quantity::Row(1), Quantity::Row(3), Quantity::Temperature] {
+        for quantity in [Quantity::Row(5), Quantity::Row(0), Quantity::Row(1), Quantity::Row(3), Quantity::Temperature] {
             let search = read.looks.iter().position(|l| l.quantity == quantity && l.at == t);
             assert_eq!(read.position(t, quantity), search, "{quantity:?} at {t}");
         }

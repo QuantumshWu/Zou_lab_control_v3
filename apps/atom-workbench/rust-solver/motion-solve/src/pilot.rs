@@ -15,8 +15,9 @@
 //!   companion is the scout's own level.
 //! - **Pairs**: τ and 2τ, the same trajectory, the same Brownian path, both read at the outputs alone (FINAL §2.5: a
 //!   reading is a bystander on the step's path, so an output inside a step reads the same trajectory; the pair reads
-//!   the step error of what is shown). Per output after t = 0 and per quantity (the loss, each shown row, the total T)
-//!   one look (FINAL §2.6: "每个量、每个输出时刻"): the read of the step error's square
+//!   the step error of what is shown). Per output after t = 0 and per quantity under a target (each shown row, the
+//!   total T) one look (FINAL §2.6: "每个量、每个输出时刻"); the reported quantities (`looks::reported`: the loss,
+//!   the groups' sums at the last output) read the same way beside them, for their accounts alone: the read of the step error's square
 //!   at that output (`pair`), e = `richardson`(θ_τ − θ_2τ, 2, `ORDER`) over its target, relative to `STEP_SHARE`². A
 //!   look the pair cannot read (a level without the quantity there, a value no number) has no c: the ledger shows it
 //!   unread, never as zero. Where a level 4τ is held, its pair (2τ, 4τ) is read beside, for the prediction alone.
@@ -91,10 +92,10 @@ pub(crate) struct PairRead {
     pub work: Work,
     /// Per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
     pub upper: Vec<Option<Read>>,
-    /// Per group of rows (`Schedule::groups`) the read of its sum's step error at the last output, as a look's
-    /// (relative to the rows' share's square): a derived quantity's -- in no verdict, price or count. Reader:
-    /// `step_errors_at`.
-    pub derived: Vec<Read>,
+    /// Per reported quantity at each output (`looks::reported`: the loss at every output, each group of rows' sum at
+    /// the last), in the outputs' order, its look and its read as a look's (relative to its share's square): in no
+    /// verdict, price or count. Reader: `step_errors_at`.
+    pub reported: Vec<(PairLook, Read)>,
     /// Each look's place by its (output time, quantity), made once on the first `position` (the looks are set when
     /// the read is made and never change after): a look found in a constant time, not by a search over every look --
     /// the ledgers the pilot prices find each of their looks here, and at 1001 outputs (40 000 looks) a search each
@@ -219,16 +220,18 @@ pub(crate) fn worst_looks(read: &PairRead) -> String {
     format!("{m} looks, {above} above the bound, {one} beyond at one look; worst {}", worst.join("; "))
 }
 
-/// The estimate of a quantity in the outputs.
-fn value_of(o: &Outputs, q: Quantity) -> Option<f64> {
-    estimate_of(o, q).map(|e| e.value)
+/// The estimate of a quantity in the outputs; a group's (the g-th of `groups`) its rows' sum (`looks::group_value`).
+fn value_of(o: &Outputs, q: Quantity, groups: &[Vec<usize>]) -> Option<f64> {
+    match q {
+        Quantity::Group(g) => group_value(o, groups.get(g)?),
+        _ => estimate_of(o, q).map(|e| e.value),
+    }
 }
 
-/// The quantities a pair reads the step error of, in one order (the old engine's `STEPPED`): the loss, every shown
-/// row and the total T -- the quantities under a target (`looks::quantities`).
+/// The quantities a pair reads the step error of for the step's choice, in one order (the old engine's `STEPPED`):
+/// every shown row and the total T -- the quantities under a target (`looks::quantities`).
 fn stepped(rows: usize) -> Vec<Quantity> {
-    let mut q = vec![Quantity::Loss];
-    q.extend((0..rows).map(Quantity::Row));
+    let mut q: Vec<Quantity> = (0..rows).map(Quantity::Row).collect();
     q.push(Quantity::Temperature);
     q
 }
@@ -294,19 +297,30 @@ pub(crate) fn pair_core(
     let rows = levels.first().map_or(0, |l| l.fine.0.rows.len());
     let bound = STEP_SHARE * STEP_SHARE;
     let mut read = PairRead::default();
+    // The reported quantities' reads (`looks::reported`) are not counted: they are none of the solve's own work,
+    // which is the same whoever reads them.
+    let mut uncounted = Work::default();
+    let last = stops.len().checked_sub(1);
     for (k, &t) in stops.iter().enumerate() {
         let l = &levels[k];
         debug_assert!(schedule.times.contains(&t), "a stop is an output");
-        for q in stepped(rows) {
+        let controlled = stepped(rows).into_iter().map(|q| (q, true));
+        let reported = crate::looks::reported(Some(k) == last, schedule.groups.len()).into_iter().map(|q| (q, false));
+        for (q, chosen_on) in controlled.chain(reported) {
             let Some(unit) = target(&l.fine.0, q, scales).filter(|u| *u > 0.0) else { continue };
-            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q)? - value_of(y, q)?, 2.0, ORDER as f64) / unit) };
+            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q, &schedule.groups)? - value_of(y, q, &schedule.groups)?, 2.0, ORDER as f64) / unit) };
             // The look exists where the run level reads the quantity there; a pair that cannot read its error is a
             // read of no number, never zero.
-            let own = time_read(g, &mut work, &|leave: Option<usize>| match leave {
+            let own = time_read(g, if chosen_on { &mut work } else { &mut uncounted }, &|leave: Option<usize>| match leave {
                 None => level(&l.fine.0, &l.coarse.0),
                 Some(i) => level(&l.fine.1[i], &l.coarse.1[i]),
             })
             .unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
+            let own = Read { x: own.x / bound, se: own.se / bound, nu: own.nu };
+            if !chosen_on {
+                read.reported.push((PairLook { at: t, quantity: q }, own));
+                continue;
+            }
             let upper = l.coarsest.as_ref().and_then(|third| {
                 time_read(g, &mut work, &|leave: Option<usize>| match leave {
                     None => level(&l.coarse.0, &third.0),
@@ -314,22 +328,8 @@ pub(crate) fn pair_core(
                 })
             });
             read.looks.push(PairLook { at: t, quantity: q });
-            read.reads.push(Read { x: own.x / bound, se: own.se / bound, nu: own.nu });
+            read.reads.push(own);
             read.upper.push(upper.map(|u| Read { x: u.x / bound, se: u.se / bound, nu: u.nu }));
-        }
-    }
-    // The derived quantities at the last output: each group's sum read as a row is, on the same levels and
-    // leave-outs. Their work is not counted: it is none of the solve's own, which is the same whoever reads them.
-    if let Some(l) = levels.last() {
-        let mut uncounted = Work::default();
-        for members in &schedule.groups {
-            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(group_value(x, members)? - group_value(y, members)?, 2.0, ORDER as f64) / POPULATION_TARGET) };
-            let own = time_read(g, &mut uncounted, &|leave: Option<usize>| match leave {
-                None => level(&l.fine.0, &l.coarse.0),
-                Some(i) => level(&l.fine.1[i], &l.coarse.1[i]),
-            })
-            .unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
-            read.derived.push(Read { x: own.x / bound, se: own.se / bound, nu: own.nu });
         }
     }
     read.work = work;
@@ -437,21 +437,24 @@ pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read], sized: bool)
 
 /// The step errors c of the outputs (the quantity's unit; the far end of the reading), per output: each output's
 /// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0. After
-/// them at the last output the derived quantities' (`PairRead::derived`), booked the same way.
+/// them the reported quantities read there (`PairRead::reported`), booked the same way.
 pub(crate) fn step_errors_at(read: &PairRead, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
-    let mut errors: Vec<Vec<(Quantity, f64)>> = outputs
+    let mut reported = read.reported.iter().peekable();
+    outputs
         .iter()
         .map(|o| {
             if o.t == 0.0 {
                 return Vec::new();
             }
-            quantities(o, scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect()
+            let mut errors: Vec<(Quantity, f64)> = quantities(o, scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect();
+            while let Some((look, r)) = reported.next_if(|(look, _)| look.at == o.t) {
+                if let Some(unit) = target(o, look.quantity, scales) {
+                    errors.push((look.quantity, far_of(r).sqrt() * STEP_SHARE * unit));
+                }
+            }
+            errors
         })
-        .collect();
-    if let Some(last) = errors.last_mut().filter(|_| outputs.last().is_some_and(|o| o.t > 0.0)) {
-        last.extend(read.derived.iter().enumerate().map(|(g, r)| (Quantity::Group(g), far_of(r).sqrt() * STEP_SHARE * POPULATION_TARGET)));
-    }
-    errors
+        .collect()
 }
 
 /// The trajectories no fewer than which the unseen share of a shown quantity is within its target: the least N with

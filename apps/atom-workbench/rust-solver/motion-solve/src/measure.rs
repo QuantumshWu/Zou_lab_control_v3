@@ -136,16 +136,18 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
         Quantity::Temperature => "temperature",
         Quantity::Group(_) => "groups",
     };
+    // The loss is reported (`Ledger::reported`), its looks read beside the ones under a target.
+    let looks: Vec<&motion_stats::Look> = ledger.looks().iter().chain(&ledger.reported).collect();
     for name in ["rows", "loss", "temperature"] {
-        let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;
+        let of = |i: &usize| kind(looks[*i].quantity) == name;
         // A look with no number (unread, or no estimate) is the hints' (below), not the farthest.
-        let whole = (0..ledger.looks().len())
+        let whole = (0..looks.len())
             .filter(of)
-            .map(|i| (i, ledger.looks()[i].account.total() / ledger.looks()[i].account.target))
+            .map(|i| (i, looks[i].account.total() / looks[i].account.target))
             .filter(|(_, w)| w.is_finite())
             .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, w)) = whole {
-            let l = &ledger.looks()[i];
+            let l = looks[i];
             let a = l.account;
             summary.count(
                 &format!("kind.{name}"),

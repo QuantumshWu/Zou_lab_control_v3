@@ -30,7 +30,7 @@ fn totals_take_the_worst_look_in_the_contracts_units() {
     let read = Read { x: 0.0, se: 0.0, nu: 1.0 };
     let look = |output, q, model, target| Look { output, quantity: q, account: Account { model, step: 0.0, statistics: 0.0, target }, read };
     let looks = [
-        look(1, Quantity::Loss, 0.01, 0.05),
+        look(1, Quantity::Row(0), 0.01, 0.05),
         look(1, Quantity::Row(3), 0.02, 0.05),
         look(2, Quantity::Temperature, 1.0, 2.0),
     ];
@@ -48,7 +48,7 @@ fn a_look_without_an_estimate_leaves_its_kind_without_a_total() {
     let none = |output, q| Look { output, quantity: q, account: Account { model: f64::NAN, step: f64::NAN, statistics: f64::INFINITY, target: f64::NAN }, read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
     let read = Read { x: 0.0, se: 0.0, nu: 1.0 };
     let looks = [
-        Look { output: 1, quantity: Quantity::Loss, account: Account { model: 0.01, step: 0.0, statistics: 0.0, target: 0.05 }, read },
+        Look { output: 1, quantity: Quantity::Row(0), account: Account { model: 0.01, step: 0.0, statistics: 0.0, target: 0.05 }, read },
         none(2, Quantity::Temperature),
     ];
     let t = totals(&looks, &[Some(5.0), Some(5.0), None]);

@@ -86,14 +86,14 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         .collect();
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     let mut ledger = Ledger::new(looks.clone());
-    // The derived quantities (`Quantity::Group`, `crate::row_groups`): at the last output each group's sum with the
+    // The reported quantities (`Quantity::Group`, `crate::row_groups`; no loss here): at the last output each group's sum with the
     // account a row has, formed for the sum -- the deviation on the sum's own path, the step error every member's
     // (a bound: the changes are each row's largest).
     if rows.len() > 1 {
         let last = rows.len() - 1;
         let c = averaged.changes[last] + averaged.roundings[last];
         let sum = |k: usize, members: &[usize]| members.iter().map(|&s| rows[k][s]).sum::<f64>();
-        ledger.derived = crate::row_groups(&request.states)
+        ledger.reported = crate::row_groups(&request.states)
             .iter()
             .enumerate()
             .map(|(g, (_, members))| {
