@@ -66,13 +66,14 @@ export class ScanSection {
   toggle(port:string):void{
     const scene=this.host.scene();if(!scanParameters(scene).some(item=>item.port===port)||this.state?.running)return;
     if(!this.scanned(port)){this.given.add(port);this.host.planChanged();this.refresh();return;}
-    this.given.delete(port);
     if(scannedPorts(scene.scan).includes(port))this.assign(toggledPlan(scene.scan,port,()=>{throw new Error('unreachable: the port is on the plan');}));
-    else{this.host.planChanged();this.refresh();}
+    this.given.delete(port);this.host.planChanged();this.refresh();
   }
   private write(text:string):number{this.assign((JSON.parse(text) as ScanDocument).axes.length?JSON.parse(text) as ScanDocument:undefined);return this.revision;}
   private assign(plan:ScanDocument|undefined):void{
-    const scene=this.host.scene();if(plan)scene.scan=plan;else delete scene.scan;
+    // A knob the plan steps stays offered when its axis goes (as a pulse field's Scan switch stays on): its slot takes it back.
+    const scene=this.host.scene();for(const port of scannedPorts(scene.scan))this.given.add(port);
+    if(plan)scene.scan=plan;else delete scene.scan;
     this.revision++;this.host.planChanged();this.refresh();
   }
   /** A new scene: the last scan is over and its editor's memory gone. */
