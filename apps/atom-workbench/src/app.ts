@@ -84,6 +84,8 @@ let stateLabels:StateLabels={},dirty=false,renderCount=0;
 let latestAnalysis:Analysis,analysisError='',solverError='',solverBusy=false,solverQueued=false,solverRevision=0,requestedKey='',solverTimer=0,solverWallMs=0,controlsKey='',renderedPopulationKey='';
 /** The last request's kind (its key is requestedKey), the one running and its inputs, and the request 停止 ended. */
 let requestedKind:SolveKind|undefined,running:(SolveInputs&{kind:SolveKind})|undefined,stoppedKey='';
+/** A scan runs (scan-section.ts): no evolution starts beside it. */
+let scanBusy=false;
 let notice:{text:string;word:StatusWord;until:number}|undefined;
 let failureRecords:SolverFailureRecord[]=[];
 try{const saved=JSON.parse(localStorage.getItem(`${STORAGE}-solver-failures`)??'[]');if(Array.isArray(saved))failureRecords=saved.slice(-5);}catch{}
@@ -172,7 +174,7 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
-<div id="dynamics-controls" class="dynamics-controls"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
+<div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
@@ -334,7 +336,7 @@ function refreshStatus():void{
   let [text,word,elapsed]=solverStatus();
   if(analysisError)[text,word,elapsed]=[`参数无效：${analysisError}`,'error',undefined];
   if(notice)[text,word,elapsed]=[notice.text,notice.word,undefined];
-  const busy=currentSolverBusy(),result=currentResult();
+  const busy=currentSolverBusy(),result=currentResult();refreshEvolveStart();
   strip.show(elapsed?`${text} · ${elapsed}`:text,word);strip.setActionVisible(busy);
   // The accuracy mark: only on a finished result with an error beyond its target, its reasons in its tooltip.
   const reasons=result&&!busy&&!analysisError&&showsResult()?beyondReasons(result):[];
@@ -1006,8 +1008,13 @@ function shownTrajectory():SolvedRecord|undefined{return trajectories.get(trajec
 function neededSolve():SolveKind|undefined{
   // A scene without a tweezer to hold the atom is not asked for (tweezer.ts solveRefusal).
   if(solveRefusal(scene))return undefined;
-  return plannedSolve(showsTrajectory(),{trajectory:!!shownTrajectory(),mean:!!cachedMean()},motionOn());
+  // A stopped or failed solve's last checkpoint is shown as the result, and is not the trajectory: 开始计算 solves it.
+  const trajectory=shownTrajectory();
+  return plannedSolve(showsTrajectory(),{trajectory:!!trajectory&&!trajectory.checkpoint,mean:!!cachedMean()},motionOn());
 }
+/** The one solve that starts by itself: the long-time mean of the levels' page (the user, 12-08: "自动跑的只有能级界面的
+ * 那个稳态求解"). A time evolution starts on 开始计算 alone. */
+function automaticSolve():SolveKind|undefined{return showsTrajectory()?undefined:neededSolve();}
 /** A request's identity: what it computes, for which inputs. */
 function requestKey(kind:SolveKind|undefined):string{
   const horizon=JSON.stringify(dynamics().meanHorizonUs);
@@ -1060,16 +1067,17 @@ function refreshPopulationOnly():void{
   renderResultDetails();
   renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());root.dataset.populationPaintCount=String(++populationPaintCount);refreshStatus();
 }
-/** Every change solves automatically what the page shows and is not here: the mean at T in the
- * levels' long-time mode, else the trajectory, with its mean unless that is cached. A cached
- * mean is shown at once, with no request; a new duration or new samples with the mean cached ask
- * for the trajectory alone. Nothing is solved twice, or after 停止 for those inputs. */
-function requestSolve():void{
-  const kind=neededSolve(),key=requestKey(kind);
+/** A solve of what the page shows and is not here. By itself (every change): the levels' long-time mean alone, never
+ * twice, never after 停止 for those inputs, and never in the way of a running evolution (it is asked for when that
+ * ends). `pressed` (开始计算): the time evolution, with its mean unless that is cached or the atom moves; not while a
+ * scan runs (the user, 12-08: a scan and an evolution never run together; the scan is stopped first). */
+function requestSolve(pressed=false):void{
+  const kind=pressed?neededSolve():automaticSolve(),key=requestKey(kind);
   // A refused scene asks for nothing and its inputs' result is gone: once the refusal is lifted, the inputs of the last
   // request are asked for again.
   if(!kind&&!running&&solveRefusal(scene)){requestedKey='';requestedKind=undefined;}
-  if(!kind||key===stoppedKey||key===requestedKey)return;
+  if(!kind||(pressed?scanBusy:!!running||key===stoppedKey||key===requestedKey))return;
+  if(pressed)stoppedKey='';
   // A running request that brings what is missing goes on: another view or another T must not
   // cancel or repeat it (a mean run returns every T).
   const inputs=currentInputs();
@@ -1079,6 +1087,8 @@ function requestSolve():void{
   const revision=++solverRevision;clearTimeout(solverTimer);solverBusy=true;solverQueued=true;solverError='';
   const submittedScene=structuredClone(scene),submittedSettings=structuredClone(dynamics()),submittedAt=performance.now();
   const stillCurrent=()=>revision===solverRevision;
+  // What waited for this solve to end: the levels' mean.
+  const ended=()=>{if(showsResult())requestSolve();};
   // A checkpoint is kept, not drawn: the page shows the final result, rendered once.
   lastCheckpoint=undefined;
   // A motion solve -- the client sends the motion with a trajectory alone (solver-client.ts motionOf) -- keeps its course.
@@ -1098,8 +1108,8 @@ function requestSolve():void{
       const begin=performance.now(),result=await solver.solve(submittedScene,submittedSettings,submittedOptions);if(!stillCurrent())return;
       solverWallMs=performance.now()-begin;lastCheckpoint=undefined;course=undefined;
       storeResult({result,wallMs:solverWallMs,horizon},submitted);
-      solverBusy=false;running=undefined;refreshPopulationOnly();
-    }catch(e){if(!stillCurrent())return;keepLastCheckpoint('failed');course=undefined;solverBusy=false;running=undefined;solverError=message(e);refreshPopulationOnly();}
+      solverBusy=false;running=undefined;refreshPopulationOnly();ended();
+    }catch(e){if(!stillCurrent())return;keepLastCheckpoint('failed');course=undefined;solverBusy=false;running=undefined;solverError=message(e);refreshPopulationOnly();ended();}
   },16);
   refreshPopulationOnly();
 }
@@ -1125,7 +1135,15 @@ function stopSolve():void{
   if(!currentSolverBusy())return;
   keepLastCheckpoint('stopped');cancelObsoleteSolve();const key=requestKey(neededSolve());stoppedKey=key;requestedKey=key;
   if(view==='dynamics')renderDynamics(latestAnalysis);else refreshPopulationOnly();
-  refreshStatus();
+  refreshStatus();if(showsResult())requestSolve();
+}
+/** 开始计算, on the 布居演化 page: the time evolution of the scene as it is. Shown while none runs; off, with why in its
+ * hint, while a scan runs, for a scene that is not solved, and when the result shown is already this scene's. */
+const evolveStart=command('开始计算',()=>requestSolve(true),{role:'primary'});evolveStart.root.id='evolve-start';$('dynamics-run').append(evolveStart.root);
+function refreshEvolveStart():void{
+  const refusal=solveRefusal(scene),kind=neededSolve();
+  evolveStart.hidden=solverBusy&&!!running&&running.kind!=='mean';evolveStart.disabled=scanBusy||!kind;
+  const why=scanBusy?'扫描运行中：停止后再计算':refusal?refusal:kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
 }
 /** What the page shows: the mean at T alone in the levels' long-time mode, else the trajectory
  * with the mean at T (or none yet). */
@@ -1383,7 +1401,9 @@ function curveLabels(a?:Analysis):Record<string,string>{
  * its scan while it is the one shown. */
 const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLabels(),
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
-  scanChanged:()=>{if(view==='scan')renderScan();}});
+  scanChanged:()=>{const busy=!!scanSection.state?.running;if(busy!==scanBusy){scanBusy=busy;refreshStatus();}if(view==='scan')renderScan();},
+  // A scan and an evolution never run together: the evolution under way is stopped as 停止 stops it.
+  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve();}});
 $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
@@ -1426,7 +1446,7 @@ function renderDynamics(a:Analysis):void{
   renderDynamicsControls(a);const ids=populationDisplayIds(d,motionOn()),result=raw?withPopulationGroups(raw,d.monitoredGroupIds??[]):undefined;
   const labels=Object.fromEntries([...allLevels(a).map(l=>[l.id,stateText(l)]),...POPULATION_GROUPS.map(g=>[g.id,g.label]),[LOSS_CURVE.id,LOSS_CURVE.label]]);
   const shown=motionOn()?motionView:'populations',refusal=solveRefusal(scene),evolved=!!result&&result.timesUs.length>1,motion=evolved?raw!.motion:undefined;
-  const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':'计算中…'}</div>`;
+  const stopped=stoppedHere(),waiting=`<div class="empty-state">${currentSolverError()?'计算失败':stopped?'已停止':currentSolverBusy()?'计算中…':'未计算 · 按「开始计算」'}</div>`;
   motionViewControl.setChoices([['populations','布居'],...(motionOn()?[['temperature','温度与 n̄'],['momentum','动量分布'],['position','位置分布']] as const:[])]);
   motionViewControl.root.hidden=!motionOn();motionViewControl.setCurrent(shown);
   const distribution:DistributionKind|undefined=shown==='momentum'||shown==='position'?shown:undefined;

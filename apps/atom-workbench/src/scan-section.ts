@@ -15,7 +15,9 @@ import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scann
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
  * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
-export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged():void}
+export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged():void;
+  /** A scan is about to run: what of the page's must not run beside it stops. */
+  starting():void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
  * (those without a result with why), and whether it still runs. */
 export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];running:boolean}
@@ -35,7 +37,8 @@ export class ScanSection {
   private revision=0;
   private epoch=0;
   private stopped:(()=>void)|undefined;
-  /** The scan's own solver client: the page's solves and a scan's points do not supersede each other. */
+  /** The scan's own solver client: the page's long-time mean (its own worker) may be solved beside a scan; an
+   * evolution never is (the host's `starting`, and its 开始计算 off while a scan runs). */
   private readonly solver=new DynamicsClient({debounceMs:0});
   state:ScanState|undefined;
 
@@ -97,6 +100,7 @@ export class ScanSection {
   private run():void{
     const text=this.text(),preview=this.read.preview;
     if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
+    this.host.starting();
     const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
     const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
     let stopped=false;
