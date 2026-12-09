@@ -11,7 +11,7 @@ import type {ScanPlotAxis} from './plot-data.js';
 import type {Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
-import {offeredPlan,runScan,scanControl,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
+import {offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
  * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
@@ -92,13 +92,13 @@ export class ScanSection {
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
   }
 
-  /** Start: the scene and the plan as they are now, every point in the plan's order; the solver controls what the
-   * page shows now (scan.ts scanControl). */
+  /** Start: the scene and the plan as they are now, every point of the plan; the solver controls every quantity,
+   * as in a single solve, or those the scene's scan names (`scanControl`) -- never by what the page shows. */
   private run():void{
     const text=this.text(),preview=this.read.preview;
     if(this.state?.running||this.read.text!==text||preview.problem||!preview.points?.length)return;
     const scene=structuredClone(this.host.scene()),motion=scene.dynamics.motion.enabled,curves=scanCurves(scene.dynamics),knobs=scanParameters(scene),plots=this.host.plots;
-    const controlled=scanControl(scene.display?.scan??'temperature');
+    const controlled=scene.scanControl;
     const axes=scanPlotAxes(preview,knobs),state:ScanState={axes,motion,total:preview.points.length,done:0,problems:[],running:true};
     let stopped=false;
     this.state=state;this.stopped=()=>{stopped=true;};

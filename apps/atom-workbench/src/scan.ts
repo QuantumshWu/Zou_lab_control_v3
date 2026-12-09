@@ -4,7 +4,7 @@
 // plan editor writes, read by the lab's scan authoring inside the program (desktop-native/src/scan.rs) -- which
 // also lists every point -- and the Datasets' axes are the core's scan geometry (plot-data.ts `scan`). Nothing
 // here reads a range, a list or a link formula.
-import type {ControlledQuantity,DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
+import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
 import type {DynamicsResult} from './solver-types.js';
 import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
@@ -43,11 +43,6 @@ export function scanCurves(settings:DynamicsSettings):string[]{
 /** The signals of a scan: what each point gives. With motion the total temperature with its error, the temperature
  * and n̄ on each lab axis and the photons emitted per atom; always the end populations of `curves` under `labels`. */
 export const SCAN_SIGNALS:Readonly<Record<ScanData,string>>={temperature:'scan/temperature',axes:'scan/temperature-axes',occupation:'scan/occupation',photons:'scan/photons',populations:'scan/populations'};
-/** What a scan's points have the solver control (the request's `options.control`): what the page shows when the
- * scan starts. The total temperature always -- the start, and the one account the temperature on each axis, n̄ and
- * the photons have near them (none of the three has its own) --; with the populations shown, they and the loss too:
- * every quantity, as a solve of the scene itself. The others come with their own, larger errors. */
-export function scanControl(shown:ScanData):ControlledQuantity[]{return shown==='populations'?['temperature','loss','populations']:['temperature'];}
 const PHOTON_LINES=['780 nm (D2)','795 nm (D1)','Total'];
 export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:readonly string[],labels:Readonly<Record<string,string>>):PlotSignal[]{
   // Every signal has its curves as a Cell axis, as a single solve's have (plot-data.ts `single`): one panel placing draws any of them.
@@ -81,7 +76,7 @@ export function scanEvents(ended:number,row:number,motion:boolean,curves:readonl
  * `axes` order), its frequencies and intensities resolved. Throws why the point cannot be solved: a value its knob
  * refuses, a scene no frequency resolves in, no tweezer to hold the atom. */
 export function sceneAtPoint(scene:Scene,axes:readonly {port:string;unit:string}[],values:readonly number[]):Scene{
-  const copy=structuredClone(scene);delete copy.scan;
+  const copy=structuredClone(scene);delete copy.scan;delete copy.scanControl;
   axes.forEach((axis,k)=>{
     // The knobs are read again after each write: one may change what another is (a frequency written as a wavelength).
     const knob=scanParameters(copy).find(parameter=>parameter.port===axis.port);
