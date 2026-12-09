@@ -90,7 +90,7 @@ pub struct PreparedSeries {
 fn py_min(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
 fn py_max(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
 
-/// `prepare_curve_summary`: validity, display bounds and singleton presence in one pass.
+/// `prepare_curve_summary`: validity, the values' display bounds and singleton presence in one pass.
 fn summarize(x: &[f64], y: &[f64], source_valid: &[bool]) -> (Vec<bool>, Summary) {
     let mut valid = vec![false; x.len()];
     let (mut xmin, mut xmax, mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -138,7 +138,18 @@ pub fn prepare_curve_series(source: &[CurveSeries]) -> Vec<PreparedSeries> {
         let y = item.y.display.to_f64();
         let band = series_band(item);
         let source_valid: Vec<bool> = item.valid.to_f64().iter().map(|v| *v != 0.0).collect();
-        let (valid, summary) = summarize(&x, &y, &source_valid);
+        let (valid, mut summary) = summarize(&x, &y, &source_valid);
+        // The y bounds are of what is drawn: where a point has its interval, the interval's ends (the bars
+        // `mutate_series_artists` paints), not the value alone -- a bar longer than the limits' padding was cut.
+        if let Some((low, high)) = &band {
+            for point in 0..valid.len() {
+                let (l, h) = (low[point], high[point]);
+                if valid[point] && l.is_finite() && h.is_finite() && h > l {
+                    summary.ylow = py_min(summary.ylow, l);
+                    summary.yhigh = py_max(summary.yhigh, h);
+                }
+            }
+        }
         PreparedSeries {
             x: Arc::new(x), y: Arc::new(y), valid: Arc::new(valid), label: item.label.clone(),
             identity: series_identity(&item.group_key), group_key: item.group_key.clone(),
