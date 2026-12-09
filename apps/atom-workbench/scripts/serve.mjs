@@ -141,7 +141,7 @@ class NativeLane {
     if(!this.worker.ready)return;
     const job=this.queue.shift();if(job.settled){this.schedule(0);return;}
     this.active=job;
-    job.startedAt=performance.now();
+    job.startedAt=performance.now();job.begin();
     // Each calculation is fresh. An explicitly independent trajectory may
     // have a separate fresh mean child owned by the same HTTP request.
     const options=job.payload.options;

@@ -10,7 +10,10 @@ return class NativeService {
    * A batch (`payload.points`, native-protocol.mjs prepareNativeBatch) is one job of the trajectory lane, the
    * worker's `batch` operation: `onPoint(k, {result}|{error})` takes each point as it ends, `onStage(stage, k)` its
    * stages, `onProgress(result, k)` its checkpoints; it resolves with `{points}` when every point has ended, and runs
-   * as long as any of them keeps coming. */
+   * as long as any of them keeps coming.
+   * A job's deadline starts when its lane gives it to the worker (`job.begin`), not when it was asked for: a job
+   * waiting behind another -- a lane has one worker -- has no deadline of its own (the job ahead has one), and
+   * `dispatched` resolves at that moment, for a transport that keeps a deadline of its own (native-fetch.mjs). */
   submit(payload,token,onProgress,onStage,onPoint){
     if(this.closed)return {promise:Promise.reject(failure('Service is shutting down.')),cancel:()=>{}};
     const previousSequence=this.seen.get(token.clientId);
@@ -22,15 +25,15 @@ return class NativeService {
     // Requests are serial per lane: meanOnly means run on the mean lane,
     // finite trajectories (with their inline mean) on the trajectory lane.
     const lane=this.lanes[!payload.points&&payload.options.meanOnly?'mean':'trajectory'];
-    let job;const promise=new Promise((resolve,reject)=>{
+    let job,taken;const dispatched=new Promise(resolve=>{taken=resolve;});const promise=new Promise((resolve,reject)=>{
       const expire=()=>lane.cancel(job,failure('求解超时，已终止对应 Rust 进程；可修改参数后重试。',504,'solver-timeout'));
       // A motion solve runs as long as its checkpoints and stages keep coming: each one restarts its deadline.
       const alive=report=>report&&(payload.points||payload.model?.motion)?(...values)=>{clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);report(...values);}:report;
-      job={token,nativeId:++this.sequence,payload,lane,resolve,reject,onProgress:alive(onProgress),onStage:alive(onStage),onPoint:alive(onPoint),settled:false,timer:null};this.current.set(token.clientId,job);
-      job.timer=setTimeout(expire,this.solveTimeoutMs);
+      job={token,nativeId:++this.sequence,payload,lane,resolve,reject,onProgress:alive(onProgress),onStage:alive(onStage),onPoint:alive(onPoint),settled:false,timer:null,
+        begin:()=>{if(job.settled)return;clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);taken();}};this.current.set(token.clientId,job);
       lane.enqueue(job);
     });
-    return {promise,cancel:()=>{if(!job.settled)lane.cancel(job,cancelled());}};
+    return {promise,dispatched,cancel:()=>{if(!job.settled)lane.cancel(job,cancelled());}};
   }
   cancel(job,error){
     if(job.settled)return;

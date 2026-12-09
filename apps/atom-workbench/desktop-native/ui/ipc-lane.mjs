@@ -78,7 +78,7 @@ export class IpcNativeLane {
     // model up to a second.
     this.queue=this.queue.filter(job=>!job.settled);if(!this.queue.length)return;
     if(!this.worker){await this.start();return;}if(!this.worker.ready)return;
-    const job=this.queue.shift();if(job.settled){this.schedule();return;}this.active=job;job.startedAt=performance.now();
+    const job=this.queue.shift();if(job.settled){this.schedule();return;}this.active=job;job.startedAt=performance.now();job.begin();
     this.write(this.worker,job.payload.points?{id:job.nativeId,op:'batch',...job.payload,progress:!!job.onStage}:{id:job.nativeId,...job.payload,progress:!!job.onProgress});
   }
   cancel(job,error){this.queue=this.queue.filter(item=>item!==job);if(this.active===job){this.active=null;this.retire();}this.owner.finish(job,error);this.schedule();}

@@ -17,6 +17,8 @@ export function createModelWorker(post){
   async function solve(channel,input){
     let task,streaming=false,token;
     const event=(type,data,status)=>{streaming=true;post({kind:'stream',channel,event:{type,data,...(status===undefined?{}:{status})},done:type==='result'||type==='error'});};
+    // The lane gave the request to its worker: the page's own deadline starts now (native-fetch.mjs).
+    const taken=given=>void given.dispatched.then(()=>{if(active.get(channel)===given)post({kind:'dispatched',channel});});
     try{
       if(input?.batch===undefined&&(!input?.scene||typeof input.scene!=='object'))throw Error('Scene required');
       token=input.request;
@@ -26,13 +28,13 @@ export function createModelWorker(post){
       if(input.batch!==undefined){
         const batch=prepareNativeBatch(input);
         for(const refusal of batch.refused)event('point',{request:token,...refusal});
-        task=service.submit(batch.payload,token,(result,point)=>event('checkpoint',batch.progress(point,result,token)),(stage,point)=>event('stage',{request:token,point:batch.place(point),stage}),(point,outcome)=>event('point',batch.ended(point,outcome,token)));active.set(channel,task);
+        task=service.submit(batch.payload,token,(result,point)=>event('checkpoint',batch.progress(point,result,token)),(stage,point)=>event('stage',{request:token,point:batch.place(point),stage}),(point,outcome)=>event('point',batch.ended(point,outcome,token)));active.set(channel,task);taken(task);
         await task.promise;
         if(active.get(channel)===task)event('result',{request:token,points:input.batch.length});
         return;
       }
       const native=prepareNativeSolve(input);
-      task=service.submit(native.payload,token,input.stream?result=>event('checkpoint',native.respond(result,token)):undefined,input.stream?stage=>event('stage',{request:token,stage}):undefined);active.set(channel,task);
+      task=service.submit(native.payload,token,input.stream?result=>event('checkpoint',native.respond(result,token)):undefined,input.stream?stage=>event('stage',{request:token,stage}):undefined);active.set(channel,task);taken(task);
       const result=await task.promise;
       if(active.get(channel)!==task)return;
       const data=native.respond(result,token);if(input.stream)event('result',data);else finish(channel,200,data);

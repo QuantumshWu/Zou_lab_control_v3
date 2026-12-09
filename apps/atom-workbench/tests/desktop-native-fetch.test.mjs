@@ -67,8 +67,11 @@ test('canceling the response reader cancels native work without waiting for Abor
  }finally{await f.adapter.dispose();}
 });
 
-test('timeout cancels only its channel and ignores the late terminal response',async()=>{
- const f=fixture({timeoutMs:15});try{const pending=solve(f.adapter),rejected=assert.rejects(pending,{name:'TimeoutError'}),message=await posted(f.worker);
+test('the deadline starts when the worker takes the request, not while it waits; its end cancels only its channel and a late response is ignored',async()=>{
+ const f=fixture({timeoutMs:15});try{let ended=false;const pending=solve(f.adapter),rejected=assert.rejects(pending,{name:'TimeoutError'}).then(()=>{ended=true;}),message=await posted(f.worker);
+  // Waiting behind another request on its lane, four deadlines long: it has not expired.
+  await new Promise(resolve=>setTimeout(resolve,60));assert.equal(ended,false);
+  f.worker.emit({kind:'dispatched',channel:message.channel});
   await rejected;assert.equal(f.worker.messages.filter(value=>value.kind==='cancel'&&value.channel===message.channel).length,1);
   f.worker.emit({kind:'response',channel:message.channel,status:200,data:{late:true}});
  }finally{await f.adapter.dispose();}

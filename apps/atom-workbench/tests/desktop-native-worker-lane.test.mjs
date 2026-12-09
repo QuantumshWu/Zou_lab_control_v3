@@ -14,14 +14,14 @@ const warm={id:-1,protocol:NATIVE_PROTOCOL,ready:true};
 test('IPC lane preserves handshake, cancellation and stale-generation isolation',async()=>{
   const commands=[],finished=[];const owner={binarySha256:'binary',build:{sha256:'build'},startupTimeoutMs:1000,sendNative:c=>commands.push(c),finish:(job,error,value)=>{job.settled=true;finished.push({job,error,value});}};
   const lane=new IpcNativeLane(owner,'trajectory');
-  const first={nativeId:3,payload:{},settled:false};lane.enqueue(first);await tick();
+  const first={nativeId:3,payload:{},settled:false,begin:()=>{}};lane.enqueue(first);await tick();
   assert.deepEqual(commands[0],{op:'open',lane:'trajectory',generation:1});
   lane.receive({kind:'opened',generation:1,binarySha256:'binary',pid:123});assert.equal(commands.at(-1).message.op,'capabilities');
   lane.receive({kind:'message',generation:1,message:capabilities});assert.equal(commands.at(-1).message.id,-1);
   lane.receive({kind:'message',generation:1,message:warm});await tick();assert.equal(commands.at(-1).message.id,3);
   const cancellation=Error('cancel');lane.cancel(first,cancellation);assert.equal(commands.at(-1).op,'close');assert.equal(finished[0].error,cancellation);
   lane.receive({kind:'closed',generation:1});
-  const second={nativeId:4,payload:{},settled:false};lane.enqueue(second);await tick();assert.equal(commands.at(-1).generation,2);
+  const second={nativeId:4,payload:{},settled:false,begin:()=>{}};lane.enqueue(second);await tick();assert.equal(commands.at(-1).generation,2);
   lane.receive({kind:'message',generation:1,message:{id:3,result:{}}});assert.equal(finished.length,1);
   lane.receive({kind:'opened',generation:2,binarySha256:'binary',pid:124});lane.receive({kind:'message',generation:2,message:capabilities});lane.receive({kind:'message',generation:2,message:warm});await tick();
   lane.receive({kind:'message',generation:2,message:{id:999,result:{}}});assert.equal(finished[1].error.code,'invalid-native-response');assert.equal(commands.at(-1).op,'close');
@@ -36,12 +36,12 @@ test('An idle worker stays for the next job, an hour apart: its prepared model i
   const commands=[],owner={binarySha256:'binary',build:{sha256:'build'},startupTimeoutMs:1000,sendNative:c=>commands.push(c),finish:job=>{job.settled=true;}};
   const lane=new IpcNativeLane(owner,'trajectory'),HOUR=3600000;
   const answer=id=>lane.receive({kind:'message',generation:1,message:{id,error:'answered'}});
-  lane.enqueue({nativeId:20,payload:{},settled:false});await turn();
+  lane.enqueue({nativeId:20,payload:{},settled:false,begin:()=>{}});await turn();
   lane.receive({kind:'opened',generation:1,binarySha256:'binary',pid:123});lane.receive({kind:'message',generation:1,message:capabilities});lane.receive({kind:'message',generation:1,message:warm});await turn();
   assert.equal(commands.at(-1).message.id,20);answer(20);await turn();
   for(const nativeId of [21,22]){
     t.mock.timers.tick(HOUR);
-    lane.enqueue({nativeId,payload:{options:{}},settled:false});await turn();assert.equal(commands.at(-1).message.id,nativeId);answer(nativeId);await turn();
+    lane.enqueue({nativeId,payload:{options:{}},settled:false,begin:()=>{}});await turn();assert.equal(commands.at(-1).message.id,nativeId);answer(nativeId);await turn();
   }
   t.mock.timers.tick(HOUR);
   assert.deepEqual(commands.map(c=>c.op),['open','write','write','write','write','write'],'one worker: its capabilities, its warmup, the three jobs');
@@ -51,7 +51,7 @@ test('An idle worker stays for the next job, an hour apart: its prepared model i
 test('IPC lane fails the worker on any progress but a checkpoint or a stage: the deleted 2D engine\'s running report is no message',async()=>{
   const commands=[],finished=[],stages=[];const owner={binarySha256:'binary',build:{sha256:'build'},startupTimeoutMs:1000,sendNative:c=>commands.push(c),finish:(job,error,value)=>{job.settled=true;finished.push({job,error,value});}};
   const lane=new IpcNativeLane(owner,'trajectory');
-  const job={nativeId:5,payload:{},settled:false,onProgress:()=>{},onStage:stage=>stages.push(stage)};lane.enqueue(job);await tick();
+  const job={nativeId:5,payload:{},settled:false,begin:()=>{},onProgress:()=>{},onStage:stage=>stages.push(stage)};lane.enqueue(job);await tick();
   lane.receive({kind:'opened',generation:1,binarySha256:'binary',pid:123});lane.receive({kind:'message',generation:1,message:capabilities});lane.receive({kind:'message',generation:1,message:warm});await tick();
   // A motion solve's stage passes on as it came (adapter.rs `stage`); the worker serves on.
   lane.receive({kind:'message',generation:1,message:{id:5,protocol:NATIVE_PROTOCOL,progress:'stage',stage:{step:'scout',stepUs:1.5}}});
@@ -85,7 +85,7 @@ test('Worker sends the identical complete model, finite jobs to the trajectory l
   const options={durationUs:0.1,samples:3,populationTolerance:.003731,meanOnly:false,includeMean:true};const request={scene,modelSchema:FULL_MODEL_SCHEMA,stream:true,request:{clientId:'worker-test',sequence:1},options};
   await worker.receive({kind:'solve',channel:'valid',request});
   for(let i=0;i<50&&!events.some(e=>e.channel==='valid'&&e.event?.type==='result');i++)await tick();
-  const messages=events.filter(e=>e.channel==='valid');assert.deepEqual(messages.map(e=>e.event?.type),['result']);
+  const messages=events.filter(e=>e.channel==='valid');assert.deepEqual(messages.map(e=>e.event?.type??e.kind),['dispatched','result']);
   // One native job: the finite trajectory carries its own inline mean.
   assert.equal(requests.length,1);assert.deepEqual(requests.map(r=>r.lane),['trajectory']);
   assert.equal(requests[0].options.includeMean,true);assert.equal(requests[0].progress,true);
