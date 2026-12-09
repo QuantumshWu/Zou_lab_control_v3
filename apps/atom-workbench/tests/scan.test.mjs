@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
-import {SCAN_SIGNALS,endOnly,offeredPlan,pointShort,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
+import {SCAN_SIGNALS,endOnly,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
@@ -108,11 +108,18 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
  await assert.rejects(runScan(scene,preview,0,async()=>{},()=>{},()=>false),/一批的点数/);
 });
 
-test('a point whose result is short of a target says why, in the result\'s own words; one within its targets says nothing',()=>{
- const ended=(status,reason)=>({populationAccuracy:{status,...(reason===undefined?{}:{reason})}});
- assert.equal(pointShort(ended('estimated-converged')),undefined);
- // The end's population error beyond its target, and its temperature's error unread: the engine's sentence (adapter.rs `reason`).
- for(const reason of ['t = 10000 µs 布居误差为目标的 1.08 倍','1 个时刻（最早 t = 10000 µs）温度超出目标或读不出'])assert.equal(pointShort(ended('estimated-partial',reason)),reason);
+test('a point whose result falls short says how -- beyond a target, unread -- and why, in the result\'s own words; one within its targets, or with nothing to estimate, says nothing',()=>{
+ const motion=(t,error,flagged)=>({temperatureTotalUK:[100,t],temperatureTotalErrorUK:[null,error],approximations:flagged?{flagged}:{}});
+ const ended=(accuracy,m=motion(40,4))=>({populationAccuracy:{status:accuracy.reason?'estimated-partial':'estimated-converged',...accuracy},motion:m});
+ assert.equal(pointShortfall(ended({})),undefined);
+ // No atom held at the end: no temperature to estimate, its error none with it -- no shortfall (2026-12-09).
+ assert.equal(pointShortfall(ended({},motion(null,null))),undefined);
+ // The end's population error beyond its target; the temperature's beyond (the ledger's flag); its error unread: the engine's sentence (adapter.rs `reason`).
+ const beyond='t = 10000 µs 布居误差为目标的 1.08 倍',hot='1 个时刻（最早 t = 10000 µs）温度超出目标',unread='1 个时刻（最早 t = 10000 µs）温度误差读不出';
+ assert.deepEqual(pointShortfall(ended({beyond:[1],reason:beyond})),{beyond:true,unread:false,why:beyond});
+ assert.deepEqual(pointShortfall(ended({reason:hot},motion(40,9,'输出 1：误差最大为目标的 1.80 倍'))),{beyond:true,unread:false,why:hot});
+ assert.deepEqual(pointShortfall(ended({reason:unread},motion(40,null))),{beyond:false,unread:true,why:unread});
+ assert.equal(pointShortfall(ended({unread:[1],reason:'1 个时刻（最早 t = 10000 µs）布居误差读不出'})).unread,true);
 });
 
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{

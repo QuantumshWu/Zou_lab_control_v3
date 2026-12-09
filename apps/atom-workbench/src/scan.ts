@@ -15,6 +15,7 @@ import {lights} from './types.js';
 import {LOSS_CURVE,POPULATION_GROUPS} from './population-selection.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
 import {solverText} from './solver-words.js';
+import {shortfalls} from './accuracy.js';
 
 /** The program's reading of a plan (zlc-workbench scan authoring `scan.compile`, and the core plan's rows): the
  * rows and facts the editor shows, the axes as they play -- a linked one names the axis it follows --, the scan's
@@ -108,13 +109,14 @@ export function scanPlotAxes(preview:ScanPreview,knobs:readonly ScanParameter[])
 
 /** One point as it ended: solved, or why not. */
 export interface ScanPointOutcome {row:number;values:readonly number[];result?:DynamicsResult;problem?:string}
-/** Why a point's result is short of its targets, as the result says it: the result's own state, partial -- at a
- * point's end (its first sample is the initial state itself) a controlled quantity's error beyond its target or
- * unread --, with the reason every partial result carries (solver-types.ts readPopulationAccuracy). Undefined for a
- * result within its targets. The scan's page counts such points (scan-section.ts); nothing of it goes into the data. */
-export function pointShort(result:DynamicsResult):string|undefined{
-  const accuracy=result.populationAccuracy;
-  return accuracy?.status==='estimated-partial'?solverText(accuracy.reason!):undefined;
+/** How a point's result falls short at its end (its first sample is the initial state itself), each state apart
+ * (accuracy.ts `shortfalls`): a controlled quantity's error beyond its target, and one unread; with why, in the
+ * result's own words (the reason every partial result carries, solver-types.ts readPopulationAccuracy). Undefined for
+ * a result with neither -- a temperature with nothing to estimate (no atom held at the end) is no shortfall. The scan's
+ * page counts such points (scan-section.ts); nothing of it goes into the data. */
+export function pointShortfall(result:DynamicsResult):{beyond:boolean;unread:boolean;why:string}|undefined{
+  const {beyond,unread}=shortfalls(result),reason=result.populationAccuracy?.reason;
+  return beyond||unread?{beyond,unread,why:reason?solverText(reason):''}:undefined;
 }
 /** A point as a batch gives it to the solver: its scene and the settings it is solved with. */
 export interface ScanBatchPoint {scene:Scene;settings:DynamicsSettings}

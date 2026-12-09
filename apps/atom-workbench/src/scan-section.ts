@@ -13,7 +13,8 @@ import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
 import {CourseStrip,scanCourseView,type Course,type CourseView} from './solve-progress.js';
 import {remainingWords} from './format.js';
-import {offeredPlan,pointShort,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
+import {UNREAD} from './accuracy.js';
+import {offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
  * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
@@ -21,9 +22,9 @@ export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string
   /** A scan is about to run: what of the page's must not run beside it stops. */
   starting():void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
- * (those without a result with why -- `problems` --, and those whose result is short of a target with why -- `short`,
- * scan.ts pointShort), and whether it still runs. */
-export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];short:string[];running:boolean;
+ * (those without a result with why -- `problems` --, and those whose result falls short with how and why -- `short`,
+ * scan.ts pointShortfall: an error beyond its target, one unread, or both), and whether it still runs. */
+export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done:number;problems:string[];short:{words:string;beyond:boolean;unread:boolean}[];running:boolean;
   /** The points under way, by their row: each with its values in words, its course as a single solve keeps one, and
    * its latest checkpoint's estimate of the time left (ms) with when it came. */
   under:Map<number,{label:string;course:Course;left?:{ms:number;at:number}}>}
@@ -108,11 +109,13 @@ export class ScanSection {
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
     this.start.hidden=running||text===EMPTY;this.start.disabled=!ready;this.stop.hidden=!running;
     // While it runs the course says how many points ended; the count stands here once it is over. Beside it the points
-    // with no result and those whose result is short of a target, each kind by its number; which and why in the tooltip.
-    const state=this.state,marks=state?[...(state.problems.length?[`无效 ${state.problems.length}`]:[]),...(state.short.length?[`未达标 ${state.short.length}`]:[])]:[];
+    // with no result, those with an error beyond its target and those with one unread, each kind by its number (a point
+    // with both is in both); which and why in the tooltip.
+    const state=this.state,count=(n:number,words:string)=>n?[`${words} ${n}`]:[];
+    const marks=state?[...count(state.problems.length,'无效'),...count(state.short.filter(s=>s.beyond).length,'超出目标'),...count(state.short.filter(s=>s.unread).length,UNREAD)]:[];
     const words=!state?'':[...(running?[]:[`${state.done}/${state.total}`]),...marks].join(' · ');
     if(this.progress.textContent!==words)this.progress.textContent=words;
-    const why=state?[...state.problems,...state.short].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
+    const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
     this.course.show(this.courseView());
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
@@ -149,9 +152,10 @@ export class ScanSection {
     const told=()=>{this.refresh();this.host.scanChanged();};
     void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended,under)=>this.solver.solveBatch(points,ended,under),point=>{
       plots.scan({commit:scanEvents(state.done,point.row,motion,curves,point.result)});
-      const short=point.result&&pointShort(point.result);
+      const short=point.result&&pointShortfall(point.result);
       state.under.delete(point.row);state.done++;
-      if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);else if(short!==undefined)state.short.push(`${where(point.values)}: ${short}`);
+      if(point.problem!==undefined)state.problems.push(`${where(point.values)}: ${point.problem}`);
+      else if(short!==undefined)state.short.push({words:`${where(point.values)}: ${short.why||[...(short.beyond?['超出目标']:[]),...(short.unread?[`误差${UNREAD}`]:[])].join('，')}`,beyond:short.beyond,unread:short.unread});
       this.refresh();this.host.scanChanged();
     },()=>stopped,{
       begun:(row,values)=>{state.under.set(row,{label:values.map((value,k)=>`${value}${axes[k]!.unit?` ${axes[k]!.unit}`:''}`).join(', '),course:{startedAt:performance.now(),stages:[],marks:[]}});told();},

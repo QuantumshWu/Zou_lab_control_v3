@@ -17,7 +17,7 @@ import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/d
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
-import {exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
+import {UNREAD_NOTE,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,shortfalls,temperatureUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
@@ -368,10 +368,18 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   // The state is the whole run's (FINAL §2.5, §2.8): every population sample within, a temperature unread at some
   // outputs -- partial, no sample listed, the reason naming them, the ledger's hint saying which and why. Partial with
   // neither a listed sample nor a word of the ledger stays refused (above).
-  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）的温度超出目标或误差读不出（见计算详情）'});
-    d.diagnostics.approximations.hints=['输出 3：温度的误差读不出（时间步长一项读不出，不当作零），这些输出不判是否在目标内'];});
+  const motionShort=readSample('tilt0',d=>{Object.assign(d.populationAccuracy,{status:'estimated-partial',reason:'1 个时刻（最早 t = 300 µs）温度误差读不出'});
+    d.diagnostics.approximations.hints=['输出 3：总温度的误差读不出（步长）'];d.motion.temperatureTotalErrorUK[3]=null;});
   assert.deepEqual([motionShort.populationAccuracy.status,motionShort.populationAccuracy.beyond,motionShort.populationAccuracy.unread],['estimated-partial',undefined,undefined]);
-  assert.equal(exceedsNote(.062,limit),'（误差 6.2%，目标 5%）');assert.equal(exceedsNote(null,limit),'（误差 未读出，目标 5%）');
+  // Each shortfall its own state (2026-12-09): the temperature unread there -- a temperature with its error none -- is
+  // unread, not beyond; an output with no temperature at all (fewer than two atoms held) is nothing to estimate, neither.
+  assert.deepEqual(temperatureUnread(motionShort.motion).map((u,k)=>u?k:-1).filter(k=>k>=0),[3]);
+  assert.deepEqual(shortfalls(motionShort),{beyond:false,unread:true});
+  const none={...motionShort.motion,temperatureTotalUK:motionShort.motion.temperatureTotalUK.map((t,k)=>k===3?null:t)};
+  assert.deepEqual([temperatureUnread(none).some(Boolean),shortfalls({...motionShort,populationAccuracy:{},motion:none})],[false,{beyond:false,unread:false}]);
+  assert.deepEqual(shortfalls({populationAccuracy:{},motion:{...none,approximations:{flagged:'输出 3：误差最大为目标的 1.20 倍'}}}),{beyond:true,unread:false});
+  // A value beyond its target says its error and the target; one with no number says unread, never "beyond".
+  assert.equal(exceedsNote(.062,limit),'（误差 6.2%，目标 5%）');assert.equal(UNREAD_NOTE,'（误差未读出）');
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);
   // The app's own sentences (app.ts: the status line, a checkpoint's words, the levels chart's notes) take a trajectory's
