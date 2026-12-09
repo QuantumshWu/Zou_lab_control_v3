@@ -630,6 +630,7 @@ fn account_of(summary: &Summary) -> ModelAccount {
             })
             .collect();
         account.times.push((*t, entries));
+        account.parts.push(rows.iter().map(|x| (x.0, x.4, x.1 + x.2 + x.3 + x.5 + x.6)).collect());
     }
     account
 }

@@ -23,7 +23,7 @@
 //!   statistics (`product::pending`): the estimate's SE and it in quadrature.
 
 use crate::tally::Tally;
-use motion_stats::Outputs;
+use motion_stats::{jackknife, Estimate, Outputs};
 use rayon::prelude::*;
 
 /// Per quantity (the rows in their order, then the loss) and output: the slope |dO/dt| read (1/µs) and its root mean
@@ -62,6 +62,26 @@ impl Slopes {
     pub fn loss(&self, k: usize) -> (f64, f64) {
         self.of[self.of.len() - 1][k]
     }
+}
+
+/// The sums of the rows `groups` at output k (the derived quantities, `Quantity::Group`): per group its slope and the
+/// slope's error as a row's (`read` on the sum's own series), and its estimate -- the sum on all the groups of
+/// trajectories and the jackknife of the sum itself over those left out (its rows move against each other: the
+/// sum's spread is not theirs added). Work: none counted (a derived reading's).
+pub(crate) fn group_reads(tally: &Tally, outputs: &[Outputs], groups: &[Vec<usize>], k: usize) -> Vec<((f64, f64), Estimate)> {
+    let times: Vec<f64> = outputs.iter().map(|o| o.t).collect();
+    let per_time: Vec<Vec<Vec<f64>>> = times.par_iter().map(|&t| tally.rows_and_loss_leaves(t)).collect();
+    let series = per_time.first().map_or(0, |s| s.len());
+    let reading = outputs[k].loss.groups;
+    groups
+        .iter()
+        .map(|members| {
+            let ys: Vec<Vec<f64>> = (0..series).map(|i| per_time.iter().map(|p| members.iter().map(|&s| p[i][s]).sum()).collect()).collect();
+            let leaves: Vec<f64> = ys[1..].iter().map(|y| y[k]).collect();
+            let se = (reading >= 2 && leaves.len() >= 2).then(|| jackknife(&leaves));
+            (read(&times, &ys)[k], Estimate { value: ys[0][k], se, groups: reading })
+        })
+        .collect()
 }
 
 /// Prefix sums of a series for the windows' least-squares slopes.

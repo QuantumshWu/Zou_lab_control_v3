@@ -54,9 +54,8 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
 }
 /** The events of the point at row `row` of the plan, the `ended`-th of the scan to end (from 0): the result's last
  * sample; a point with no result (refused, failed) is absent in every signal. The total temperature and every
- * population curve carry their error (`sigma`): a state's and the loss's as the result gives them
- * (`populationAccuracy.endErrors`), a group's the sum of its states' -- a bound, whatever their signs --, none where
- * one of them has none. The row is the events' place in the
+ * population curve carry their error (`sigma`) as the result gives it (`populationAccuracy.endErrors`): a state's,
+ * the loss's, an F group's own -- its sum's account, not its states' added --; none where the result has none. The row is the events' place in the
  * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
  * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. */
 export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
@@ -73,8 +72,7 @@ export function scanEvents(ended:number,row:number,motion:boolean,curves:readonl
   const error=(id:string):number|null=>{
     if(!ends)return null;
     if(id===LOSS_CURVE.id)return ends.loss;
-    const members=POPULATION_GROUPS.find(group=>group.id===id)?.members??[id];
-    return members.reduce<number|null>((sum,state)=>{const e=ends.states[place.get(state)??-1];return sum===null||e===null||e===undefined?null:sum+e;},0);
+    return (POPULATION_GROUPS.some(group=>group.id===id)?ends.groups[id]:ends.states[place.get(id)??-1])??null;
   };
   return [...(motion?[event(SCAN_SIGNALS.temperature,[at(m?.temperatureTotalUK)],[at(m?.temperatureTotalErrorUK)]),
     event(SCAN_SIGNALS.axes,MOTION_AXES.map((_,k)=>at(m?.temperatureUK[k]))),event(SCAN_SIGNALS.occupation,MOTION_AXES.map((_,k)=>at(m?.meanOccupation[k]))),

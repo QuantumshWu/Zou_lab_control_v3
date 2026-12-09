@@ -38,7 +38,7 @@
 
 use motion_core::larger;
 use motion_core::smaller;
-use crate::looks::{estimate_of, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
+use crate::looks::{estimate_of, group_value, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::model_error::Reading;
@@ -91,6 +91,10 @@ pub(crate) struct PairRead {
     pub work: Work,
     /// Per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
     pub upper: Vec<Option<Read>>,
+    /// Per group of rows (`Schedule::groups`) the read of its sum's step error at the last output, as a look's
+    /// (relative to the rows' share's square): a derived quantity's -- in no verdict, price or count. Reader:
+    /// `step_errors_at`.
+    pub derived: Vec<Read>,
     /// Each look's place by its (output time, quantity), made once on the first `position` (the looks are set when
     /// the read is made and never change after): a look found in a constant time, not by a search over every look --
     /// the ledgers the pilot prices find each of their looks here, and at 1001 outputs (40 000 looks) a search each
@@ -111,11 +115,7 @@ impl PairRead {
     /// A look's booked far end F = max(x, 0) + t(ν)·se at one look's two-sided tail, relative to the share's square; no
     /// number where x or se is none (never zero for it).
     pub fn far(&self, i: usize) -> f64 {
-        let r = &self.reads[i];
-        if r.x.is_nan() || r.se.is_nan() {
-            return f64::NAN;
-        }
-        r.x.max(0.0) + quantile(r.nu, 1) * r.se
+        far_of(&self.reads[i])
     }
     /// `share_at` with each look's far end given (`far`, relative to the share's square): what a level would book on
     /// other reads of the same looks.
@@ -139,6 +139,14 @@ impl PairRead {
         });
         index.get(&(t.to_bits(), q)).copied()
     }
+}
+
+/// `PairRead::far` of a read.
+fn far_of(r: &Read) -> f64 {
+    if r.x.is_nan() || r.se.is_nan() {
+        return f64::NAN;
+    }
+    r.x.max(0.0) + quantile(r.nu, 1) * r.se
 }
 
 /// The step's verdict on a family of reads (the old engine's, solve.rs l.1474–1476 `within`, l.1394–1397 `screen`,
@@ -310,6 +318,20 @@ pub(crate) fn pair_core(
             read.upper.push(upper.map(|u| Read { x: u.x / bound, se: u.se / bound, nu: u.nu }));
         }
     }
+    // The derived quantities at the last output: each group's sum read as a row is, on the same levels and
+    // leave-outs. Their work is not counted: it is none of the solve's own, which is the same whoever reads them.
+    if let Some(l) = levels.last() {
+        let mut uncounted = Work::default();
+        for members in &schedule.groups {
+            let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(group_value(x, members)? - group_value(y, members)?, 2.0, ORDER as f64) / POPULATION_TARGET) };
+            let own = time_read(g, &mut uncounted, &|leave: Option<usize>| match leave {
+                None => level(&l.fine.0, &l.coarse.0),
+                Some(i) => level(&l.fine.1[i], &l.coarse.1[i]),
+            })
+            .unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
+            read.derived.push(Read { x: own.x / bound, se: own.se / bound, nu: own.nu });
+        }
+    }
     read.work = work;
     read
 }
@@ -414,9 +436,10 @@ pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read], sized: bool)
 }
 
 /// The step errors c of the outputs (the quantity's unit; the far end of the reading), per output: each output's
-/// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0.
+/// quantities under a target at their share there (`PairRead::share_at`) times their target; empty at t = 0. After
+/// them at the last output the derived quantities' (`PairRead::derived`), booked the same way.
 pub(crate) fn step_errors_at(read: &PairRead, outputs: &[Outputs], scales: &Scales) -> Vec<Vec<(Quantity, f64)>> {
-    outputs
+    let mut errors: Vec<Vec<(Quantity, f64)>> = outputs
         .iter()
         .map(|o| {
             if o.t == 0.0 {
@@ -424,7 +447,11 @@ pub(crate) fn step_errors_at(read: &PairRead, outputs: &[Outputs], scales: &Scal
             }
             quantities(o, scales).into_iter().filter_map(|(q, _, target)| read.share_at(o.t, q).map(|c| (q, c * target))).collect()
         })
-        .collect()
+        .collect();
+    if let Some(last) = errors.last_mut().filter(|_| outputs.last().is_some_and(|o| o.t > 0.0)) {
+        last.extend(read.derived.iter().enumerate().map(|(g, r)| (Quantity::Group(g), far_of(r).sqrt() * STEP_SHARE * POPULATION_TARGET)));
+    }
+    errors
 }
 
 /// The trajectories no fewer than which the unseen share of a shown quantity is within its target: the least N with

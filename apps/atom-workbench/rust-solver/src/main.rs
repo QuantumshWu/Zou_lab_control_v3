@@ -361,6 +361,14 @@ mod tests {
         assert_eq!(states.len(), 32);
         assert!(states.iter().all(|e| e.as_f64().is_some_and(|e| (0.0..=total + 1e-15).contains(&e))), "{end} against {total}");
         assert!(end["loss"].is_null(), "{end}");
+        // An F manifold's sum has its own error, no larger than its states' added.
+        let groups = end["groups"].as_object().unwrap();
+        assert_eq!(groups.len(), 9);
+        let labels: Vec<String> = out["result"]["states"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        for (name, members) in motion_solve::row_groups(&labels) {
+            let (own, added) = (groups[&name].as_f64().unwrap(), members.iter().map(|&s| states[s].as_f64().unwrap()).sum::<f64>());
+            assert!(own >= 0.0 && own <= added + 1e-15, "{name}: {own} against {added}");
+        }
     }
     /// A batch answers each of its points as that point ends -- the result of the point's own solve, or its refusal
     /// while the others run --, then itself with how many points it had.

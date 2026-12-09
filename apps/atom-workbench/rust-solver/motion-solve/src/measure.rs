@@ -134,6 +134,7 @@ fn by_kind(s: &Solution, summary: &mut Summary) {
         Quantity::Row(_) => "rows",
         Quantity::Loss => "loss",
         Quantity::Temperature => "temperature",
+        Quantity::Group(_) => "groups",
     };
     for name in ["rows", "loss", "temperature"] {
         let of = |i: &usize| kind(ledger.looks()[*i].quantity) == name;

@@ -56,7 +56,6 @@ use motion_core::{eigh, Mat, C64};
 use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
 use motion_stats::{Distributions, Ledger, Quantity, Total};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 const ENGINE: &str = "rust-motion";
@@ -67,22 +66,17 @@ pub(crate) struct Group {
     pub(crate) indices: Vec<usize>,
 }
 
-/// The groups of the 32 state labels `manifold-F-m`: the 8 F manifolds and the excited states together.
+/// The groups of the 32 state labels `manifold-F-m`: the 8 F manifolds and the excited states together (the solve's,
+/// `motion_solve::row_groups`).
 pub(crate) fn groups(states: &[String]) -> Result<Vec<Group>, String> {
-    let mut grouped = BTreeMap::<String, Vec<usize>>::new();
-    let mut excited = Vec::new();
-    for (i, label) in states.iter().enumerate() {
-        let level = motion_atom::Level::parse(label)?;
-        let manifold = label.split('-').next().unwrap_or("");
-        if !level.is_ground() {
-            excited.push(i);
-        }
-        grouped.entry(format!("F:{manifold}:{}", level.f)).or_default().push(i);
+    for label in states {
+        motion_atom::Level::parse(label)?;
     }
-    if grouped.len() != 8 || excited.len() != 24 {
+    let grouped = motion_solve::row_groups(states);
+    let excited = grouped.iter().find(|(name, _)| name == "F:excited").map_or(0, |(_, members)| members.len());
+    if grouped.len() != 9 || excited != 24 {
         return Err("Rb87 的态表应有 8 个基态和 24 个激发态，分属全部 8 个 F 流形".into());
     }
-    grouped.insert("F:excited".into(), excited);
     Ok(grouped.into_iter().map(|(name, indices)| Group { name, indices }).collect())
 }
 
@@ -269,12 +263,23 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
             "sampleErrors": errors, "estimatedMaximumError": estimated,
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}});
         // The end's errors, one a state and the loss's (`endErrors`): each look's whole account at the last sample, a
-        // state's grown by its own change in the projection; null where the look is unread or there is none.
+        // state's grown by its own change in the projection; null where the look is unread or there is none. `groups`:
+        // each F manifold's sum, and the excited states', with its own account (the ledger's derived looks, `motion_solve::row_groups`' order),
+        // grown by the sum's change in the projection.
+        let derived: serde_json::Map<String, Value> = motion_solve::row_groups(&request.states)
+            .into_iter()
+            .enumerate()
+            .map(|(g, (name, members))| {
+                let look = solution.approximations.derived.iter().find(|l| l.quantity == Quantity::Group(g));
+                let moved = members.iter().map(|&s| populations[times.len() - 1][s] - rows[times.len() - 1][s]).sum::<f64>().abs();
+                (name, json!(look.map(|l| l.account.total()).filter(|e| e.is_finite()).map(|e| e + moved)))
+            })
+            .collect();
         let last = times.len() - 1;
         let of = |q: Quantity| solution.approximations.looks().iter().find(|l| l.output == last && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
         if last > 0 {
             let states: Vec<Option<f64>> = (0..STATES).map(|s| of(Quantity::Row(s)).map(|e| e + (populations[last][s] - rows[last][s]).abs())).collect();
-            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": of(Quantity::Loss)});
+            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": of(Quantity::Loss), "groups": derived});
         }
     }
     if !solution.means.is_empty() {

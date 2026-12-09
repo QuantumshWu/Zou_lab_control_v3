@@ -26,6 +26,10 @@ pub enum Quantity {
     Loss,
     /// The total temperature.
     Temperature,
+    /// A group of shown rows' sum (the solve's g-th group, an F manifold's population): a derived quantity -- read and
+    /// booked from the same evidence as the rows at the last output, with no target of its own, in no decision and in
+    /// no ledger's looks (`Ledger::derived`). Its account's `target` is the rows', the unit its step error is read in.
+    Group(usize),
 }
 
 /// One account E² = A² + c² + S² (spec §6).
@@ -79,6 +83,9 @@ pub struct Ledger {
     pub note: Option<String>,
     /// Every look the stop and the flags are taken on.
     looks: Vec<Look>,
+    /// The derived quantities' looks (`Quantity::Group`): their accounts alone -- in no stop, flag, item or total.
+    /// Reader: the adapter's `endErrors.groups`.
+    pub derived: Vec<Look>,
 }
 
 impl Account {
@@ -113,7 +120,7 @@ impl Ledger {
     /// each account and target in its quantity's unit (the rows and the loss absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
     /// caller's approximations and setup. Work: none counted.
     pub fn new(looks: Vec<Look>) -> Ledger {
-        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks }
+        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks, derived: vec![] }
     }
     /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
     /// of its target; a hint naming the outputs with an unread look that has an estimate and which part it lacks; a

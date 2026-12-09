@@ -55,7 +55,7 @@ fn a_rebooked_ledger_sets_the_rows_a_alone() {
     use motion_stats::Read;
     let look = |quantity, model: f64, step: f64| Look { output: 1, quantity, account: Account { model, step, statistics: 0.01, target: 0.05 }, read: Read { x: model.hypot(step), se: 0.002, nu: 7.0 } };
     let rebook = Rebook { looks: vec![look(Quantity::Row(0), 0.001, 0.003), look(Quantity::Loss, 0.002, 0.004), look(Quantity::Row(1), 0.001, 0.003)], rows: vec![(0, 2.0, 0.001), (2, 2.0, 0.001)] };
-    let errors = ModelAccount { times: vec![(2.0, vec![(Quantity::Row(0), 0.02, 0.03)])], flags: Vec::new(), lines: None };
+    let errors = ModelAccount { times: vec![(2.0, vec![(Quantity::Row(0), 0.02, 0.03)])], flags: Vec::new(), lines: None, parts: Vec::new() };
     let got = rebook.with(&errors);
     assert_eq!(got[0].account.model, 0.02 + 0.001);
     assert_eq!(got[0].read.x, (0.02f64 + 0.001).hypot(0.003));

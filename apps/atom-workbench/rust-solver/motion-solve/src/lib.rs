@@ -146,6 +146,22 @@ fn build_g(setup: &Setup, duration: f64) -> Result<Model, String> {
     Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground_model(), duration).map(|(m, _)| m)
 }
 
+/// The groups of a request's shown rows whose sums are read as derived quantities (`motion_stats::Quantity::Group`,
+/// in this order): the F manifolds -- per manifold and F the rows of its states --, named `F:<manifold>:<F>`, and
+/// the excited states together, `F:excited`; a label that names no level is in none. Readers: the solve (`Schedule::groups`) and the adapter's F groups.
+pub fn row_groups(states: &[String]) -> Vec<(String, Vec<usize>)> {
+    let mut grouped = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, label) in states.iter().enumerate() {
+        if let Ok(level) = motion_atom::Level::parse(label) {
+            grouped.entry(format!("F:{}:{}", label.split('-').next().unwrap_or(""), level.f)).or_default().push(i);
+            if !level.is_ground() {
+                grouped.entry("F:excited".into()).or_default().push(i);
+            }
+        }
+    }
+    grouped.into_iter().collect()
+}
+
 /// The milliseconds since an instant (the run record's stage times; decides nothing).
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
@@ -183,7 +199,8 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
         record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
         motion_core::Work(0.0)
     });
-    let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let mut schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    schedule.groups = row_groups(&request.states).into_iter().map(|(_, members)| members).collect();
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
     record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));
@@ -241,6 +258,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     assembly.notes = notes(&assembly.record);
     assembly.notes.extend(result::account_notes(&run.ledger, &errors));
     let mut solution = assemble(&setup, &schedule, &assembly, &run.tally, &run.outputs, &run.ledger, settled.tau);
+    solution.approximations.derived = product::derived(&schedule, &product::Accounting { model: &model, errors: Some(&errors), settled: Some(&settled) }, &run.tally, &run.outputs, setup.hbar_over_mass);
     solution.method = format!("{}；{} 条轨迹", solution.method, solution.trajectories);
     Ok(solution)
 }

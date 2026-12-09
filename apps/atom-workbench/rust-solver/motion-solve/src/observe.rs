@@ -34,6 +34,9 @@ pub(crate) struct Schedule {
     pub reads: Reads,
     /// The estimators' context: ħ/m and the reported trap's lab-axis frequencies.
     pub context: Context,
+    /// The groups of shown rows whose sums are read as derived quantities (`Quantity::Group`, `crate::row_groups`):
+    /// none until the solve sets them.
+    pub groups: Vec<Vec<usize>>,
 }
 
 impl Schedule {
@@ -61,6 +64,7 @@ impl Schedule {
             stops,
             reads: Reads { windows },
             context: Context { hbar_over_mass, trap_frequencies: omega },
+            groups: Vec::new(),
         }
     }
 }

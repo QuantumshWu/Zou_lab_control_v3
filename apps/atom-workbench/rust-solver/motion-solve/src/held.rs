@@ -86,6 +86,23 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         .collect();
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     let mut ledger = Ledger::new(looks.clone());
+    // The derived quantities (`Quantity::Group`, `crate::row_groups`): at the last output each group's sum with the
+    // account a row has, formed for the sum -- the deviation on the sum's own path, the step error every member's
+    // (a bound: the changes are each row's largest).
+    if rows.len() > 1 {
+        let last = rows.len() - 1;
+        let c = averaged.changes[last] + averaged.roundings[last];
+        let sum = |k: usize, members: &[usize]| members.iter().map(|&s| rows[k][s]).sum::<f64>();
+        ledger.derived = crate::row_groups(&request.states)
+            .iter()
+            .enumerate()
+            .map(|(g, (_, members))| {
+                let path: f64 = (1..=last).map(|k| (sum(k, members) - sum(k - 1, members)).abs()).sum();
+                let account = Account { model: dropped.distance(times[last]) + x_pop * path, step: members.len() as f64 * c, statistics: 0.0, target: POPULATION_TARGET };
+                Look { output: last, quantity: Quantity::Group(g), account, read: exact }
+            })
+            .collect();
+    }
     ledger.items = vec![
         Item { label: "模型误差".into(), estimate: most(&|a| a.model), action: "32 态；删去与折叠的界".into() },
         Item { label: "数值误差".into(), estimate: most(&|a| a.step), action: "相邻两次读数之差，加舍入".into() },
@@ -95,6 +112,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         Quantity::Row(_) => "布居",
         Quantity::Loss => "丢失",
         Quantity::Temperature => "总温度",
+        Quantity::Group(_) => "布居之和",
     });
     let method = format!(
         "原子固定在焦点；32 态系综平均；子空间 {} 维，{} 个拍频分量，{} 次读数{}",
