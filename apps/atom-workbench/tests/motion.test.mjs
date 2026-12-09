@@ -17,7 +17,7 @@ import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/d
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
 import {solverText} from '../dist/js/atom-workbench/src/solver-words.js';
-import {exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
+import {exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 import {typedDigits} from '../dist/js/atom-workbench/src/unit-input.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
@@ -340,6 +340,13 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   const unread=readSample('tilt0',errors(at(3,null)));
   assert.deepEqual([unread.populationAccuracy.status,unread.populationAccuracy.unread,unread.populationAccuracy.beyond,unread.populationAccuracy.sampleErrors[3]],['estimated-partial',[3],undefined,null]);
   assert.deepEqual(said(unread),['','t = 300 μs 误差未读出']);
+  // A result with an output unread has no largest error: the largest of the numbers read (3 %, within the target) is
+  // not the result's; with every output after t = 0 unread (a checkpoint before the first formal reading) the field
+  // is the exact initial sample's 0 alone -- no number either, never zero. Every output read: the result's own.
+  assert.deepEqual([unread.populationAccuracy.estimatedMaximumError,largestError(unread.populationAccuracy)],[.03,undefined]);
+  const early=readSample('tilt0',errors(base.map((_,k)=>k?null:0)));
+  assert.deepEqual([early.populationAccuracy.estimatedMaximumError,early.populationAccuracy.unread.length,largestError(early.populationAccuracy)],[0,10,undefined]);
+  assert.equal(largestError(over.populationAccuracy),.062);assert.equal(largestError(within.populationAccuracy),within.populationAccuracy.estimatedMaximumError);
   // Both: the rest are the samples read.
   assert.deepEqual(said(readSample('tilt0',errors(at(3,null,5,.062,6,.07)))),['t = 500 μs–600 μs 误差最大 7%，目标 5%','t = 300 μs 误差未读出']);
   // A state the numbers do not carry is refused: a number above 5 % not listed, one listed within, a null not listed,

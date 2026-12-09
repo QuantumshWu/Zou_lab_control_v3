@@ -14,15 +14,13 @@
 import type {DynamicsResult,SolveStage,SolveStep} from './solver-types.js';
 import {SOLVE_STEPS} from './solver-types.js';
 import {POPULATION_TOLERANCE} from './types.js';
-import {errorPercent} from './accuracy.js';
+import {errorPercent,largestError} from './accuracy.js';
 import {formatNumber,withUnit} from './format.js';
 import {Keyed,element,reconcileChildren,setText,setTitle} from '../../desktop/ui/src/fluent/dom.js';
 
 /** One checkpoint as the course keeps it: when it came (ms after the request), the trajectories and the time step (μs)
  * it rests on, and its largest estimated population error (absolute) over the outputs -- none where an output's error
- * is unread: the result's `estimatedMaximumError` is the largest of the numbers there are, which before the first
- * formal reading is the exact initial sample's 0 alone, and no error of the run (it was drawn as "0% / 5%", the bar
- * full, through the pilot). */
+ * is unread (accuracy.ts `largestError`). */
 export interface CourseMark {atMs:number;trajectories:number;stepUs:number;error?:number}
 /** A running motion solve's course: when it was requested (performance.now()), its stages and its checkpoints, each
  * when it came, in the order they came. */
@@ -32,8 +30,8 @@ export interface Course {startedAt:number;stages:{atMs:number;stage:SolveStage}[
 export function courseMark(result:DynamicsResult,atMs:number):CourseMark|undefined{
   const motion=result.motion,accuracy=result.populationAccuracy;
   if(!motion||!accuracy)return undefined;
-  const read=accuracy.sampleErrors.every(e=>e!==null);
-  return {atMs,trajectories:motion.trajectories,stepUs:motion.timeStepUs,...(read?{error:accuracy.estimatedMaximumError}:{})};
+  const error=largestError(accuracy);
+  return {atMs,trajectories:motion.trajectories,stepUs:motion.timeStepUs,...(error===undefined?{}:{error})};
 }
 /** A checkpoint into the course: the engine's last result sent again, when nothing better is in (solve.rs
  * `Messages::again`), is no new checkpoint. */

@@ -60,7 +60,7 @@ import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
-import {UNREAD,errorPercent,exceedsNote,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from './accuracy.js';
+import {UNREAD,errorPercent,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,unreadSentence} from './accuracy.js';
 import {InlineName} from './inline-name.js';
 import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
@@ -290,7 +290,7 @@ function solverStatus():[string,StatusWord,string?]{
   // While a solve runs nothing new is drawn; the line says how far its checkpoints have come and the time its latest
   // estimate leaves, counted down. A motion solve's error is on its course, after the line (solve-progress.ts).
   if(currentSolverBusy()){
-    const last=shownCourse()?undefined:lastCheckpoint?.record.result,reached=last?.populationAccuracy?.estimatedMaximumError??(last?.mean.converged?last.mean.estimatedError:null);
+    const last=shownCourse()?undefined:lastCheckpoint?.record.result,accuracy=last?.populationAccuracy,reached=accuracy?largestError(accuracy):last?.mean.converged?last.mean.estimatedError:null;
     return [['计算中',...(reached!=null?[`误差 ${errorPercent(reached)}`]:[]),...(remainingTime()?.words?[remainingTime()!.words]:[])].join(' · '),'task'];
   }
   if(!showsResult())return ['就绪','idle'];
@@ -1202,12 +1202,13 @@ function resultDetailsMarkup():string{
   const result=currentResult(),error=currentSolverError(),axis=latestAnalysis?.fieldAxis;
   const row=(label:string,value:string)=>`<span class="field-label">${esc(label)}</span><span class="readout-edit">${esc(value)}</span>`;
   const against=(error:number,target:number)=>`${errorPercent(error)} / ${errorPercent(target)}`,angle=(deg:number)=>`${formatNumber(deg,{places:2})}°`;
-  const accuracy=result?.populationAccuracy,motion=result?.motion,mean=result?.mean,temperature=motion?.approximations.totals.temperature;
+  const accuracy=result?.populationAccuracy,largest=accuracy&&largestError(accuracy),motion=result?.motion,mean=result?.mean,temperature=motion?.approximations.totals.temperature;
   const rows=[
     ...(axis?[row('量子化轴',`θ ${angle(axis.thetaDeg)} · φ ${angle(axis.phiDeg)}`)]:[]),
     ...(result?[row('耗时',formatElapsed(currentRecord()?.wallMs??solverWallMs))]:[]),
     ...(motion?[row('轨迹',`${motion.trajectories} 条`),row('时间步长',withUnit(motion.timeStepUs,'μs',{digits:3}))]:[]),
-    ...(accuracy?[row('布居误差 / 目标',against(accuracy.estimatedMaximumError,accuracy.requestedTolerance))]:[]),
+    // The largest over the outputs: no row where an output's is unread (accuracy.ts largestError) -- the next says how many are.
+    ...(accuracy&&largest!==undefined?[row('布居误差 / 目标',against(largest,accuracy.requestedTolerance))]:[]),
     ...(accuracy?.unread?.length?[row(`误差${UNREAD}`,`${accuracy.unread.length} 个时刻`)]:[]),
     ...(temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
     ...(mean?.converged&&mean.estimatedError!==null?[row(`${meanSymbol(result)} 误差 / 目标`,against(mean.estimatedError,POPULATION_TOLERANCE))]:[]),

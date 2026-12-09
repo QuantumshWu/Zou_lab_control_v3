@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
-import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
+import {SCAN_SIGNALS,endOnly,offeredPlan,pointShort,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
@@ -106,6 +106,13 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
  await runScan(scene,preview,1,async(points,tell)=>{tell(0,{result:{tag:'first'}});stop=true;},point=>kept.push(point.row),()=>stop);
  assert.deepEqual(kept,[0]);
  await assert.rejects(runScan(scene,preview,0,async()=>{},()=>{},()=>false),/一批的点数/);
+});
+
+test('a point whose result is short of a target says why, in the result\'s own words; one within its targets says nothing',()=>{
+ const ended=(status,reason)=>({populationAccuracy:{status,...(reason===undefined?{}:{reason})}});
+ assert.equal(pointShort(ended('estimated-converged')),undefined);
+ // The end's population error beyond its target, and its temperature's error unread: the engine's sentence (adapter.rs `reason`).
+ for(const reason of ['t = 10000 µs 布居误差为目标的 1.08 倍','1 个时刻（最早 t = 10000 µs）温度超出目标或读不出'])assert.equal(pointShort(ended('estimated-partial',reason)),reason);
 });
 
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{

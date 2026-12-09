@@ -43,6 +43,13 @@ export function sampleUnread(result:{timesUs:readonly number[];populationAccurac
 }
 /** The words for an error that is unread: no number, never taken as zero. */
 export const UNREAD='未读出';
+/** A trajectory's largest estimated population error over its outputs -- none where an output's error is unread: the
+ * result's `estimatedMaximumError` is the largest of the numbers there are, which before the first formal reading is
+ * the exact initial sample's 0 alone, and no error of the run (it stood as "0% / 5%" through the pilot, and in 详情
+ * after a stop there). What has no number is none, never zero: the course draws no bar, 详情 has no row. */
+export function largestError(accuracy:{estimatedMaximumError:number;sampleErrors:readonly (number|null)[]}):number|undefined{
+  return accuracy.sampleErrors.every(error=>error!==null)?accuracy.estimatedMaximumError:undefined;
+}
 
 /** The runs of consecutive marked samples (the solver judged them beyond the tolerance), as [first, last] sample indices. */
 export function outsideRuns(marked:readonly boolean[]):[number,number][]{
