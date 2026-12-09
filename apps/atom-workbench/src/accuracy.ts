@@ -22,10 +22,11 @@ const MOST_PLACES=100;
 /** A ledger's items as its table lists them (ui-design.md §6.20), in the engine's order (the model, the time step,
  * the statistics). The column has one precision, its largest entry's: the decimal place (of a percentage) of the
  * largest item's second significant digit, the digits `errorPercent` writes. `listed` are the items that read above
- * zero at that place; `rest`, those that read zero there, are not listed one by one: the table says how many they are. */
-export function ledgerRows<T extends {estimate:number}>(items:readonly T[]):{places:number;listed:T[];rest:T[]}{
-  const exponent=Number((Math.max(0,...items.map(item=>item.estimate))*100).toExponential(1).split('e')[1]);
-  const places=Math.min(MOST_PLACES,Math.max(0,1-exponent)),shown=(item:T):boolean=>Number((item.estimate*100).toFixed(places))>0;
+ * zero at that place; `rest`, those that read zero there, are not listed one by one: the table says how many they are.
+ * An item with no number (null: its part unread) is listed, as unread -- never a zero among the rest. */
+export function ledgerRows<T extends {estimate:number|null}>(items:readonly T[]):{places:number;listed:T[];rest:T[]}{
+  const exponent=Number((Math.max(0,...items.map(item=>item.estimate??0))*100).toExponential(1).split('e')[1]);
+  const places=Math.min(MOST_PLACES,Math.max(0,1-exponent)),shown=(item:T):boolean=>item.estimate===null||Number((item.estimate*100).toFixed(places))>0;
   return {places,listed:items.filter(shown),rest:items.filter(item=>!shown(item))};
 }
 

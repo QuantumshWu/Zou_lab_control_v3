@@ -97,11 +97,12 @@ export interface Distributions {grid:number[];samples:number[];probabilities:num
 export interface LedgerTotal {error:number;target:number}
 /** A motion solve's approximation ledger (`diagnostics.approximations`, adapter.rs `approximations`): the
  * totals of the populations, of T, of the mean velocity and of the push, and each part of the account in the engine's
- * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs)
- * and what the engine did about it; `flagged`, when present, says where an output's total error is above a target;
+ * order (the model, the time step, the statistics) -- what it is, its estimated error (its largest over the outputs;
+ * null where that part is unread at an output that has an estimate: no number, never zero) and what the engine did
+ * about it; `flagged`, when present, says where an output's total error is above a target;
  * `hints`, when present, what the result cannot judge or holds otherwise (an unread error, the 8-state model not
  * holding, a step short of its target, ...): no error above a target, shown apart from `flagged`. */
-export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null};items:{label:string;estimate:number;action:string}[];flagged?:string;hints?:string[];note?:string}
+export interface ApproximationLedger {totals:{population:LedgerTotal|null;temperature:LedgerTotal|null};items:{label:string;estimate:number|null;action:string}[];flagged?:string;hints?:string[];note?:string}
 /** The motion of a motion result (ui-design.md §6.20): a single atom in the tweezer moving in 3D,
  * solved semiclassically, its series per lab axis x, y, z (motion.ts MOTION_AXES). At every sample
  * per axis the temperature T = m·Var(v)/k_B (μK) -- under no target, shown with no error -- and n̄ relative to that
@@ -167,7 +168,7 @@ export function readMotionResult(value:unknown,diagnostics:Record<string,unknown
   const ledger=object(diagnostics.approximations,['totals','items'],['flagged','hints','note']);
   const totals=object(ledger.totals,['population','temperature']);
   const total=(v:unknown):LedgerTotal|null=>{if(v===null)return null;const t=object(v,['error','target']);return {error:size(t.error),target:size(t.target)};};
-  const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:size(i.estimate),action:text(i.action,true)};}):invalid();
+  const items=Array.isArray(ledger.items)?ledger.items.map(item=>{const i=object(item,['label','estimate','action']);return {label:text(i.label),estimate:i.estimate===null?null:size(i.estimate),action:text(i.action,true)};}):invalid();
   // Hints: a list of sentences, absent when there is none.
   const hints=ledger.hints===undefined?undefined:Array.isArray(ledger.hints)&&ledger.hints.length?ledger.hints.map(h=>text(h)):invalid();
   return {temperatureUK:perAxis(m.temperatureUK,v=>readings(v,x=>x>=0)),

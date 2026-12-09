@@ -1222,15 +1222,16 @@ function resultDetailsMarkup():string{
     `${motion?approximationLedger(motion.approximations):''}${failureRecords.length?'<button data-export-solver-failures>导出失败记录</button>':''}`;
 }
 /** The largest of a ledger's items (the first of equals; none in an empty ledger). */
-function largestItem<T extends {estimate:number}>(items:readonly T[]):T|undefined{return items.reduce<T|undefined>((a,b)=>!a||b.estimate>a.estimate?b:a,undefined);}
+function largestItem<T extends {estimate:number|null}>(items:readonly T[]):T|undefined{return items.reduce<T|undefined>((a,b)=>!a||(b.estimate??0)>(a.estimate??0)?b:a,undefined);}
 /** A motion result's approximation ledger (solver-types.ts ApproximationLedger): each approximation, its estimated
  * error -- the engine gives it as a share of the target (its flag reads the same numbers as multiples of it) -- and what the engine did about it, in the engine's order, at the column's one precision (accuracy.ts
- * `ledgerRows`). The items that read zero there close the table in one line: their number, the half unit of the last
- * place they all lie under, and the largest of them. The totals are the engine's; nothing is summed here. */
+ * `ledgerRows`). An item the engine has no number for (its part unread) says 未读出. The items that read zero there
+ * close the table in one line: their number, the half unit of the last place they all lie under, and the largest of
+ * them. The totals are the engine's; nothing is summed here. */
 function approximationLedger(ledger:ApproximationLedger):string{
   const {places,listed,rest}=ledgerRows(ledger.items),largest=largestItem(rest);
-  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
-  const closing=largest?`<p class="note wrap ledger-rest">另 ${rest.length} 项 &lt; ${formatNumber(.5*10**-places,{digits:1})}%，最大 ${errorPercent(largest.estimate)}</p>`:'';
+  ledgerShown=listed.map((item,at)=>({key:String(at),label:item.label,error:item.estimate===null?UNREAD:`${formatNumber(item.estimate*100,{places})}%`,action:item.action}));
+  const closing=largest?`<p class="note wrap ledger-rest">另 ${rest.length} 项 &lt; ${formatNumber(.5*10**-places,{digits:1})}%，最大 ${errorPercent(largest.estimate??0)}</p>`:'';
   return ledger.items.length?`<div class="ledger-slot"></div>${closing}`:'';
 }
 /** The ledger as a fluent TableView (read only), mounted in its slot once 详情's markup is in. */

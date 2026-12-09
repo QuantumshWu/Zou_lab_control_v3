@@ -24,7 +24,8 @@
 //!   whole account, a state's grown by its own change in the projection; null where unread or without a look (an atom
 //!   held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
 //! - `diagnostics`: `engine`, `traceError` -- |ΣP + L − 1| -- and `initialStateError` of the rows before the
-//!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond
+//!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items` (each part's largest share of
+//!   its target, `estimate` null where the part is unread: read by the app's table alone), `flagged` (what is beyond
 //!   its target, any quantity), `hints` (what the result cannot judge or holds otherwise), `note` --, and on a
 //!   checkpoint `estimatedRemainingMs`.
 //! - `motion`, of a moving atom alone, read by `readMotionResult` in src/solver-types.ts: per lab axis T and its

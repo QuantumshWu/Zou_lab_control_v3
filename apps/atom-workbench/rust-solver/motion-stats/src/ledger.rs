@@ -14,7 +14,7 @@
 //!   number (`Look::unread`: a part the run could not read, never booked as zero), and the caller's own hints. A look is
 //!   one or the other, never both.
 //! - **The ledger's shape**: the contract's `approximations` but its totals (the solve's result writes those): `items:
-//!   [{label, estimate, action}], flagged?, hints?, note?`.
+//!   [{label, estimate, action}], flagged?, hints?, note?` -- an item's `estimate` none where its part is unread.
 
 use crate::decide::{Read, Verdict};
 
@@ -60,8 +60,8 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: String,
-    /// ≥ 0.
-    pub estimate: f64,
+    /// ≥ 0; none where the part is unread: what has no number is none, never zero (a true zero is a number).
+    pub estimate: Option<f64>,
     pub action: String,
 }
 

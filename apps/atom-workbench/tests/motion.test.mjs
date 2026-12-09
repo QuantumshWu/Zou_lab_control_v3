@@ -257,6 +257,10 @@ test('the ledger\'s table lists its items in the engine\'s order, at the largest
   assert.deepEqual(rows([0,0]),[1,[],[0,0]]);assert.deepEqual(rows([]),[1,[],[]]);assert.deepEqual(rows([1e-200]),[100,[],[1e-200]]);
   // In the engine's order (the model, the time step, the statistics): the largest anywhere sets the place, the order stays.
   assert.deepEqual(rows([2e-4,0,5.9e-3]),[2,[2e-4,5.9e-3],[0]]);
+  // An item with no number (its part unread, null) is listed in its place, never a zero among the rest; the numbers set the precision.
+  assert.deepEqual(rows([null,2e-4,0]),[3,[null,2e-4],[0]]);assert.deepEqual(rows([null,null]),[1,[null,null],[]]);
+  // The reader takes such an item as it came: null, not a refusal and not zero.
+  assert.equal(readSample('tilt0',d=>{d.diagnostics.approximations.items[1].estimate=null;}).motion.approximations.items[1].estimate,null);
   // The fixture's ledger: both items read above zero at 0.12 %'s place.
   assert.equal(ledgerRows(MOTION_DIAGNOSTICS.approximations.items).rest.length,0);
 });
