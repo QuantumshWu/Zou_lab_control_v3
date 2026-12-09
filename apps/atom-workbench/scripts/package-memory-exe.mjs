@@ -7,7 +7,6 @@ import {execFileSync} from 'node:child_process';
 import {deflateRawSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {verifyUiSourceManifest} from './ui-source.mjs';
-import {DESKTOP_SOLVER_DEFAULTS} from './desktop-solver-settings.mjs';
 import {isGeneratedAtomExe} from './memory-exe-format.mjs';
 import {verifyNumericSourceManifest} from './numeric-source-manifest.mjs';
 const app=resolve(dirname(fileURLToPath(import.meta.url)),'..'),arg=name=>{const i=process.argv.indexOf(name);return i<0?undefined:process.argv[i+1];};
@@ -48,7 +47,7 @@ for(const pkg of metadata.packages)if(pkg.source?.startsWith('registry+')&&used.
 }
 files.set('licenses/Rust-dependencies.txt',Buffer.from(notices.sort().join('\n')+'\n'));
 files.set('numeric-source-manifest.json',Buffer.from(JSON.stringify(backend.numericSource,null,2)+'\n'));
-const build={name:'Atom Workbench',transport:'native-ipc',node:null,webview:'installed-runtime-required',distribution:'single-exe-memory',numericBackend:'same-executable-static',solverDefaults:DESKTOP_SOLVER_DEFAULTS,v3IconSha256:sha(icon),windowChromeSource:backend.windowChromeSource,numericSourceSha256:sha(JSON.stringify(backend.numericSource))};
+const build={name:'Atom Workbench',transport:'native-ipc',node:null,webview:'installed-runtime-required',distribution:'single-exe-memory',numericBackend:'same-executable-static',v3IconSha256:sha(icon),windowChromeSource:backend.windowChromeSource,numericSourceSha256:sha(JSON.stringify(backend.numericSource))};
 files.set('build.json',Buffer.from(JSON.stringify(build,null,2)+'\n'));
 const entries=[...files].map(([path,data])=>({path,bytes:data.length,sha256:sha(data)}));
 if(entries.some(file=>/\.(dll|exe)$/i.test(file.path)))throw Error('Program binaries must be statically linked, not resource sidecars.');
