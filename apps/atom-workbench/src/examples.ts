@@ -67,7 +67,10 @@ function pgc3d():Scene{
  * power, waist and offset; the default tweezer (along +x, linear along z) at LAB.tweezerMW; a repump added with ＋
  * (50 μW in a 1 mm waist) on F=1 → F′=2, turned to come along +y -- across the tweezer (x) and the field (z) --,
  * linear along z (ψ = 90° in its frame; a laser added with ＋ comes along +x); the default bias field (+z) at
- * `fieldG`. */
+ * `fieldG`. The repump is set on the free atom's line: at the focus the tweezer moves F=1 → F′=2 by about +46 MHz
+ * (ground −31 MHz, F′=2 +15 MHz; the levels page shows it), so in the trap it returns only about 2.5 × 10⁴ /s and the
+ * zero-field scene settles at F=1 ≈ 0.34 against the probe's pumping out of F=2 (about 1.2 × 10⁴ /s): a rate
+ * balance, no dark state -- with the atom held at the focus, F=1 empties (0.01) at a repump offset of +45 to +50 MHz. */
 function lab(fieldG:number):{scene:Scene;probe:Laser}{
   const scene=defaultScene(),probe=newLaser('probe','探测光','D2'),repump=newLaser('repump','回泵光','D2');
   scene.fields[0]!.magnitudeG=fieldG;
