@@ -54,7 +54,8 @@ export class IpcNativeLane {
     };
     if(message.progress!==undefined){
       try{
-        if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
+        // A checkpoint: a solve's, or one point's of a batch (main.rs `batch`: with its `point`).
+        if(message.progress==='checkpoint'&&job.onProgress&&(!job.payload.points||job.payload.points[message.point]))job.onProgress(job.payload.points?convert(job.payload.points[message.point]):convert(),message.point);
         // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
         else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage,message.point);
         // A batch's point as it ended (main.rs `batch`): its result, read as a solve's, or why it has none.

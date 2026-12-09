@@ -52,6 +52,7 @@ export function prepareNativeBatch(input){
     }catch(error){refused.push({point:place,error:error.message,code:error.code??'invalid-request'});}
   });
   return {payload:{modelSchema:FULL_MODEL_SCHEMA,points:points.map(point=>point.payload)},refused,place:k=>points[k].place,
+    progress:(k,result,request)=>({request,point:points[k].place,result:points[k].respond(result,request)}),
     ended:(k,outcome,request)=>({request,point:points[k].place,...(outcome.error!==undefined?{error:outcome.error}:{result:points[k].respond(outcome.result,request)})})};
 }
 

@@ -408,10 +408,12 @@ fn finished(request: &Request, named: f64, solution: &Solution, started: Instant
 /// A batch of requests -- a scan's points, each a native line as `solve` takes one -- through the solver as one
 /// batch (`motion_solve::solve_batch`: side by side in the one pool, each point's result that of `solve` on its line
 /// alone): `ended` is told each point's final result or its refusal as soon as that point is done, in whatever
-/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline. No checkpoint is
-/// published (a scan shows a point when it has ended). A line that maps to no request ends at once, the others run.
+/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline; `published` each point's
+/// checkpoints as a solve's (`solve_request`) -- a point's formal run sends nothing else for as long as a group of
+/// trajectories takes, and the transports end a request that is silent (their deadline: 120 s). A checkpoint that
+/// makes no result is that checkpoint lost alone. A line that maps to no request ends at once, the others run.
 /// A result's `elapsedMs` counts from the batch's start.
-pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value)) {
+pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value), published: &mut dyn FnMut(usize, &Value)) {
     let started = Instant::now();
     let (mut places, mut requests, mut names) = (Vec::new(), Vec::new(), Vec::new());
     for (place, line) in lines.iter().enumerate() {
@@ -426,7 +428,13 @@ pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, S
     }
     engine::solve_batch(&requests, &mut |point, event| match event {
         Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s)),
-        Event::Message(Message::Checkpoint(..)) => {}
+        Event::Message(Message::Checkpoint(checkpoint, remaining)) => {
+            let request = &requests[point];
+            let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+            if let Ok(value) = groups(&request.states).and_then(|groups| result(request, names[point], &initial, &checkpoint, &groups, Some(remaining), started)) {
+                published(places[point], &value);
+            }
+        }
         Event::Ended(solution) => ended(places[point], solution.and_then(|solution| finished(&requests[point], names[point], &solution, started))),
     });
 }

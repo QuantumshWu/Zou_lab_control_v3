@@ -26,7 +26,7 @@ export function createModelWorker(post){
       if(input.batch!==undefined){
         const batch=prepareNativeBatch(input);
         for(const refusal of batch.refused)event('point',{request:token,...refusal});
-        task=service.submit(batch.payload,token,undefined,(stage,point)=>event('stage',{request:token,point:batch.place(point),stage}),(point,outcome)=>event('point',batch.ended(point,outcome,token)));active.set(channel,task);
+        task=service.submit(batch.payload,token,(result,point)=>event('checkpoint',batch.progress(point,result,token)),(stage,point)=>event('stage',{request:token,point:batch.place(point),stage}),(point,outcome)=>event('point',batch.ended(point,outcome,token)));active.set(channel,task);
         await task.promise;
         if(active.get(channel)===task)event('result',{request:token,points:input.batch.length});
         return;

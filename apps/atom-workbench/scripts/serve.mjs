@@ -108,8 +108,10 @@ class NativeLane {
             job.onPoint(message.point,{result:{...message.result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}}});continue;
           }
           if(message.progress!=='checkpoint'||!job.onProgress)throw Error('Unexpected native progress message.');
-          const result=message.result;validateAtomicResult(result,job.payload);
-          job.onProgress({...result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}});
+          // A checkpoint: a solve's, or one point's of a batch (main.rs `batch`: with its `point`).
+          const asked=job.payload.points?job.payload.points[message.point]:job.payload;if(!asked)throw Error('Invalid native batch point.');
+          const result=message.result;validateAtomicResult(result,asked);
+          job.onProgress({...result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}},message.point);
         }catch(error){this.failWorker(w,failure(error.message,502,'invalid-native-response'));return;}
         continue;
       }
@@ -245,7 +247,7 @@ export async function createAtomServer(options={}){
         if(payload.batch!==undefined){
           const batch=prepareNativeBatch(payload);streaming=true;
           for(const refusal of batch.refused)streamEvent({type:'point',data:{request:token,...refusal}});
-          task=service.submit(batch.payload,token,undefined,(stage,point)=>streamEvent({type:'stage',data:{request:token,point:batch.place(point),stage}}),
+          task=service.submit(batch.payload,token,(result,point)=>streamEvent({type:'checkpoint',data:batch.progress(point,result,token)}),(stage,point)=>streamEvent({type:'stage',data:{request:token,point:batch.place(point),stage}}),
             (point,outcome)=>streamEvent({type:'point',data:batch.ended(point,outcome,token)}));
           await task.promise;send(200,{request:token,points:payload.batch.length});return;
         }
