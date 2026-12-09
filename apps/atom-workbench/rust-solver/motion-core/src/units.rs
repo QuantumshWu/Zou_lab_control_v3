@@ -93,12 +93,28 @@ pub fn hbar_over_mass(mass_kg: f64) -> f64 {
     HBAR / mass_kg * 1e6
 }
 
-/// A trap's zero point ħω̄/2k_B (µK), ω̄ the mean of its frequencies (rad/µs): the floor of T's target that needs no
-/// reading (`01_principles.md` §2, T_sc ≥ it). Readers: the ledger's scales (motion-solve `Scales::of`) and the drop's
-/// price of T (motion-model `TemperatureScale`), one formula.
+/// A trap's zero point ħω̄/2k_B (µK), ω̄ the mean of its frequencies (rad/µs): the quantum floor of T's target
+/// (`temperature_floor`).
 #[inline]
 pub fn zero_point(frequencies: [f64; 3]) -> f64 {
     (frequencies[0] + frequencies[1] + frequencies[2]) / 3.0 / (2.0 * KT_PER_UK)
+}
+
+/// The semiclassical floor `SUB_DOPPLER_RECOILS`·T_rec (µK), k_B·T_rec = (ħk)²/m: k the atom's D2 photon's wave number
+/// (rad/µm, motion-atom `Atom::recoil_wave_number`), ħ/m (µm²/µs). The atom's number, not a run's reading: T changes
+/// only where the light scatters, and where it scatters T is not held below it. Readers: `temperature_floor` and the
+/// drop's price of T (motion-model `TemperatureScale::floor`), which needs no trap: T_sc ≥ it whatever the trap.
+#[inline]
+pub fn sub_doppler(wave_number: f64, hbar_over_mass: f64) -> f64 {
+    SUB_DOPPLER_RECOILS * hbar_over_mass * wave_number * wave_number / KT_PER_UK
+}
+
+/// T_sc = max(`sub_doppler`, `zero_point`) (µK; `01_principles.md` §2): the floor of T's target, one number a run,
+/// the same for every look, every level and the drop's choice. Reader: the ledger's scales (motion-solve
+/// `Scales::of`).
+#[inline]
+pub fn temperature_floor(wave_number: f64, frequencies: [f64; 3], hbar_over_mass: f64) -> f64 {
+    sub_doppler(wave_number, hbar_over_mass).max(zero_point(frequencies))
 }
 
 /// The share-move bound on T (`15_stats.md` §2.3; its owner motion-stats `Estimate::moved`, whose implementation this

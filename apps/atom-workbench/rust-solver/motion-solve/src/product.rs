@@ -13,9 +13,9 @@
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Strict, MODEL_INVALID, UNMEASURED};
 use crate::messages::{Outbox, Stage};
-use crate::observe::{photon_k2, Schedule};
+use crate::observe::Schedule;
 use crate::pilot::{unseen_count, Settled};
 use crate::result::{assemble, Assembly};
 use crate::runs::{numbers_of_groups, Runner};
@@ -230,7 +230,7 @@ struct Pending {
 /// changes. Work: none counted.
 fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Pending> {
     let runs = &tally.runs;
-    let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
+    let scales = schedule.scales;
     let n = runs.len().max(1);
     // T's rate x̄_T = X̄_T/end of the whole run (`13_node.md` §4); the rows' X̄_pop(t) per time below
     // (`Tally::held_deviation`).

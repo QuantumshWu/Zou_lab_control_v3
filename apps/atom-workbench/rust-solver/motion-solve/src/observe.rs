@@ -13,12 +13,12 @@
 //! - **Counting** (`15_stats.md` §2.3): a trajectory counts at an output where it has a result there, held or lost; a
 //!   lost one before the output is lost there; unresolved and failed ones are uncounted after they ended.
 
-use std::borrow::Borrow;
 use motion_atom::Trap;
 use motion_core::larger;
 use motion_core::units::GROUP;
 use motion_stats::{shape_degree, AxisWindow, Context, Observation, Status};
 use motion_step::{Fate, Outcome, Reads, Reading, Trajectory, Window};
+use crate::looks::Scales;
 use std::f64::consts::PI;
 
 /// The output times, their windows and the run's end (spec intro).
@@ -37,12 +37,16 @@ pub(crate) struct Schedule {
     /// The groups of shown rows whose sums are read as derived quantities (`Quantity::Group`, `crate::row_groups`):
     /// none until the solve sets them.
     pub groups: Vec<Vec<usize>>,
+    /// T's floor of the run (`Scales`, `looks.rs` intro): the atom's and the reported trap's, one number for every
+    /// level and look.
+    pub scales: Scales,
 }
 
 impl Schedule {
-    /// The schedule of the output times on the reported trap (spec intro). Precondition: times from 0, ascending,
-    /// at least two; the trap's frequencies positive. Work: none counted (set-up).
-    pub fn new(times: &[f64], reported: &Trap, hbar_over_mass: f64) -> Schedule {
+    /// The schedule of the output times on the reported trap (spec intro), with T's floor from the atom's D2 photon's
+    /// wave number `recoil` (rad/µm, `Atom::recoil_wave_number`). Precondition: times from 0, ascending, at least two;
+    /// the trap's frequencies positive. Work: none counted (set-up).
+    pub fn new(times: &[f64], reported: &Trap, hbar_over_mass: f64, recoil: f64) -> Schedule {
         let omega = reported.frequencies;
         let last = *times.last().expect("at least two output times");
         let halves: Vec<[f64; 3]> = times.iter().map(|&t| omega.map(|w| (PI / w).min(t))).collect();
@@ -65,6 +69,7 @@ impl Schedule {
             reads: Reads { windows },
             context: Context { hbar_over_mass, trap_frequencies: omega },
             groups: Vec::new(),
+            scales: Scales::of(recoil, omega, hbar_over_mass),
         }
     }
 }
@@ -106,13 +111,6 @@ pub(crate) fn at_start(initial: &[f64], trajectory: &Trajectory, group: usize) -
     let kappa = trajectory.start.kappa;
     let instant = |k: f64| Some(AxisWindow { lower: 0.0, origin: 0.0, scale: 1.0, one: 1.0, kappa: k, kappa2: k * k, moments: vec![k] });
     Observation { group, status: Status::Held, rows, r: trajectory.start.r, kappa, windows: [instant(kappa[0]), instant(kappa[1]), instant(kappa[2])] }
-}
-
-/// The mean emitted photon k² over the runs' jumps (rad²/µm²), none without a jump (`01_principles.md` §2, T_sc).
-pub(crate) fn photon_k2<R: Borrow<(Trajectory, Outcome)>>(runs: &[R]) -> Option<f64> {
-    let jumps: u64 = runs.iter().map(|run| run.borrow().1.jumps).sum();
-    let sum: f64 = runs.iter().map(|run| run.borrow().1.photon_k2).sum();
-    (jumps > 0).then(|| sum / jumps as f64)
 }
 
 /// The time a trajectory ran (µs): to its end, or to where it ended.

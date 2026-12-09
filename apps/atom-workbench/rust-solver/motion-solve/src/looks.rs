@@ -13,10 +13,12 @@
 //!   ensemble's row (`motion_stats::estimate`), the held share already in it.
 //! - **The held atoms' quantity** (`held_atoms`): T has no estimate with fewer than two atoms held; its looks are
 //!   there all the same, unread (`quantities`).
-//! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B), k_B·T_rec = (ħk)²/m at the mean k² of the photons the
-//!   trajectories' jumps emitted (`Outcome::photon_k2`/`Outcome::jumps`), ω̄ the reported trap's lab-axis mean; where
-//!   the trajectories emit no photon, T_rec has no reading and T_sc = ħω̄/2k_B, the floor that needs none (FINAL §2.9:
-//!   the floor does not hang on what a batch happened to emit).
+//! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B) (`motion_core::units::temperature_floor`), k_B·T_rec =
+//!   (ħk)²/m at the atom's D2 photon (`Atom::recoil_wave_number`), ω̄ the reported trap's lab-axis mean: the atom's
+//!   number, read off no batch (FINAL §2.9: the floor does not hang on what a batch happened to emit; the user,
+//!   2026-12-09: T changes only where the light scatters, so a run that scatters nothing has no T error to floor). One
+//!   number a run (`Schedule::scales`), the drop's choice priced against its recoil part (motion-model
+//!   `TemperatureScale`).
 //! - **An account** E² = A² + c² + S² (`15_stats.md` §6): A the model error (`ModelAccount`) plus the strict
 //!   bounds -- the uncounted share u on the probabilities, booked whole (`15_stats.md` §2.3); the dropped tier's
 //!   distance D (`DropBound::distance`); T's share move (`Estimate::moved`, w = u + D/(1 − D)); the table nodes'
@@ -29,9 +31,7 @@
 //! - **The reading** of a look (`Look::read`, `read_of`): x = √(A² + c²), its SE the estimate's, ν the groups read
 //!   less one -- what the product's chased looks and the pilot's count carry to another N.
 
-use motion_core::units::{
-    CONFIDENCE, KT_PER_UK, POPULATION_TARGET, SUB_DOPPLER_RECOILS, TEMPERATURE_TARGET,
-};
+use motion_core::units::{CONFIDENCE, POPULATION_TARGET, TEMPERATURE_TARGET};
 use motion_core::{gamma_upper, Vec3};
 use motion_core::larger;
 use motion_stats::{sidak, student_t_quantile, wilson, Estimate, Outputs, Quantity, Read};
@@ -44,15 +44,10 @@ pub(crate) struct Scales {
 }
 
 impl Scales {
-    /// The scales from the mean emitted k² (none without a photon), the reported trap's lab-axis frequencies
-    /// (rad/µs) and ħ/m (µm²/µs).
-    pub fn of(photon_k2: Option<f64>, frequencies: Vec3, hbar_over_mass: f64) -> Scales {
-        let trap = motion_core::units::zero_point(frequencies);
-        let t_sc = match photon_k2 {
-            None => trap,
-            Some(k2) => (SUB_DOPPLER_RECOILS * hbar_over_mass * k2 / KT_PER_UK).max(trap),
-        };
-        Scales { t_sc }
+    /// The scales from the atom's D2 photon's wave number (rad/µm), the reported trap's lab-axis frequencies (rad/µs)
+    /// and ħ/m (µm²/µs).
+    pub fn of(wave_number: f64, frequencies: Vec3, hbar_over_mass: f64) -> Scales {
+        Scales { t_sc: motion_core::units::temperature_floor(wave_number, frequencies, hbar_over_mass) }
     }
 }
 

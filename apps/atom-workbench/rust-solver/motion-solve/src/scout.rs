@@ -172,7 +172,7 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let mut coarse = Tally::of_schedule(runner.schedule, runner.setup.initial());
     coarse.add(paired.clone());
     let companions: Vec<Outcome> = paired.iter().map(|(_, o)| o.clone()).collect();
-    let read = pair(runner.setup.hbar_over_mass, runner.schedule, &fine, &coarse, None);
+    let read = pair(runner.schedule, &fine, &coarse, None);
     work += read.work;
     motion_core::trace::line("scout", || {
         let sized = !outside(&fates_of(runs.iter().map(|r| (r.0.start.trajectory, &r.1)), paired.iter().map(|r| (r.0.start.trajectory, &r.1))));

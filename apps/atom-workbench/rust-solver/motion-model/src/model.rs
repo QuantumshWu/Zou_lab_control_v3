@@ -284,38 +284,6 @@ fn split_path(path: &mut FoldPath, scene: &Scene, kinematics: &Kinematics, state
     Ok((split, work))
 }
 
-/// The floor of T's target that needs no reading (`TemperatureScale::floor`): the least zero point ħω̄/2k_B of P's
-/// ground states' trap-light wells, each found by `Scene::trap` as the set-up's prepared wells are (motion-solve
-/// setup.rs). The reported trap's reference state is among them; the other light's smooth shift, which the reported
-/// trap adds, is left out: the floor prices the drop's choice, the ledger books T on the reported trap's own. A ground
-/// state whose well holds no atom gives none; where none holds, the search's reason refuses. Work: the searches'.
-fn zero_point_floor(scene: &Scene, tweezer: &Tweezer, p: &Retained) -> Result<(f64, Work), String> {
-    let depths = tweezer.still();
-    let mut work = Work::default();
-    let mut floor = f64::INFINITY;
-    let mut refusal: Option<String> = None;
-    for &g in p.states.iter().filter(|&&s| s < GROUND) {
-        let well = |r: &Vec3| -> (Quadratic, Work) {
-            let (q, w) = scene.trap_potential(&depths, r);
-            (q[g], w)
-        };
-        match scene.trap(&well) {
-            Ok((trap, w)) => {
-                work += w;
-                floor = floor.min(motion_core::units::zero_point(trap.frequencies));
-            }
-            Err(e) => {
-                refusal.get_or_insert(e);
-            }
-        }
-    }
-    if floor.is_finite() {
-        Ok((floor, work))
-    } else {
-        Err(refusal.unwrap_or_else(|| "P 没有基态：温度目标的下限读不出".to_string()))
-    }
-}
-
 impl Model {
     /// The model of P: structure, fold, reach, drop tier and split (`02_pipeline.md` step 5); no tables yet -- every
     /// node the point fold until `buy_tables` (`13_node.md` §2.3: the tables are bought on the run's own walked
@@ -341,10 +309,9 @@ impl Model {
         work += w;
         // The drop tier, beats and K's sideband parts alike (spec 12 §3), at the targets (target E_l, model error A_l
         // none, whether it is the temperature: `DropBound::choose`); T priced as the ledger books it
-        // (`TemperatureScale`): K_max at the escape momentum, against the floor of T's target.
+        // (`TemperatureScale`): K_max at the escape momentum, against the atom's recoil floor of T's target.
         let readings = [(POPULATION_TARGET, 0.0, false), (TEMPERATURE_TARGET, 0.0, true)];
-        let (floor, w) = zero_point_floor(&scene, &tweezer, &p)?;
-        work += w;
+        let floor = motion_core::units::sub_doppler(atom.recoil_wave_number()?, scene.hbar_over_mass());
         let scale = TemperatureScale { kinetic: 0.5 * scene.hbar_over_mass() * structure.draft().kappa_escape.powi(2), floor };
         {
             let (candidates, w) = DropBound::sup_norms(&structure, &reach);

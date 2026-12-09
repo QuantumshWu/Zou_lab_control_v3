@@ -201,7 +201,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
         record.events.push(format!("宽节点表买不成（{why}）：侦察每一步在点上直接折叠"));
         motion_core::Work(0.0)
     });
-    let mut schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+    let mut schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass, setup.atom.recoil_wave_number()?);
     schedule.groups = row_groups(&request.states).into_iter().map(|(_, members)| members).collect();
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]).paced(outbox.pace().clone());

@@ -9,7 +9,7 @@ fn trap(omega: [f64; 3]) -> Trap {
 fn schedule_windows_and_end() {
     let omega = [2.0, 1.0, 0.5];
     let times: Vec<f64> = (0..11).map(|i| i as f64).collect();
-    let s = Schedule::new(&times, &trap(omega), 1e-3);
+    let s = Schedule::new(&times, &trap(omega), 1e-3, 0.0);
     // Half a period on either side, cut at t.
     let half = |t: f64, axis: usize| {
         let w = s.reads.windows.iter().find(|w| w.at == t && w.axis == axis).unwrap();
@@ -28,13 +28,13 @@ fn schedule_windows_and_end() {
 
 #[test]
 fn observations_count_held_lost_and_uncounted() {
-    let s = Schedule::new(&[0.0, 1.0, 2.0], &trap([1.0; 3]), 1e-3);
+    let s = Schedule::new(&[0.0, 1.0, 2.0], &trap([1.0; 3]), 1e-3, 0.0);
     let initial = vec![0.25; 4];
-    let held = (trajectory(9, s.end), outcome(Fate::Lost { t: 1.5 }, vec![reading(1.0, vec![1.0], [0.0; 3])], 0.0, 0, 0.0));
+    let held = (trajectory(9, s.end), outcome(Fate::Lost { t: 1.5 }, vec![reading(1.0, vec![1.0], [0.0; 3])], 0.0, 0));
     let o = observation_at(&held, 1.0);
     assert_eq!((o.status, o.group), (Status::Held, 1));
     assert_eq!(observation_at(&held, 2.0).status, Status::Lost, "nothing read after the loss: lost there");
-    let failed = (trajectory(0, s.end), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0));
+    let failed = (trajectory(0, s.end), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0));
     assert_eq!(observation_at(&failed, 1.0).status, Status::Uncounted);
     let start = at_start(&initial, &failed.0, 0);
     assert_eq!(start.status, Status::Held);
@@ -44,13 +44,11 @@ fn observations_count_held_lost_and_uncounted() {
 }
 
 #[test]
-fn photon_k2_and_time_run() {
+fn time_run_ends_at_the_loss() {
     let runs = vec![
-        (trajectory(0, 10.0), outcome(Fate::Held, vec![], 0.0, 2, 8.0)),
-        (trajectory(1, 10.0), outcome(Fate::Lost { t: 4.0 }, vec![], 0.0, 2, 24.0)),
+        (trajectory(0, 10.0), outcome(Fate::Held, vec![], 0.0, 2)),
+        (trajectory(1, 10.0), outcome(Fate::Lost { t: 4.0 }, vec![], 0.0, 2)),
     ];
-    assert_eq!(photon_k2(&runs), Some(8.0));
-    assert_eq!(photon_k2(&runs[..0]), None);
     assert_eq!(time_run(&runs[0].0, &runs[0].1), 10.0);
     assert_eq!(time_run(&runs[1].0, &runs[1].1), 4.0);
 }

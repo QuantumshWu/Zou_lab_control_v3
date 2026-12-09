@@ -8,7 +8,7 @@ use motion_step::Fate;
 
 fn schedule() -> Schedule {
     let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
-    Schedule::new(&[0.0, 0.5, 1.0], &trap, 1e-3)
+    Schedule::new(&[0.0, 0.5, 1.0], &trap, 1e-3, 0.0)
 }
 
 /// Four groups of two trajectories, held and read at the outputs t = 0.5 and 1 with row 0
@@ -21,7 +21,7 @@ fn runs(row0: f64, end: f64) -> Vec<(Trajectory, Outcome)> {
             rows[1] = 1.0 - row0;
             let kappa = [0.1 * (n / 2) as f64, 0.2, 0.3];
             let readings = [0.5, 1.0].iter().map(|&t| reading(t, rows.clone(), kappa)).collect();
-            (trajectory(4 * n, end), outcome(Fate::Held, readings, 10.0, 0, 0.0))
+            (trajectory(4 * n, end), outcome(Fate::Held, readings, 10.0, 0))
         })
         .collect()
 }
@@ -35,7 +35,7 @@ fn pair_reads_the_square_of_the_level_error_at_each_output() {
     let s = schedule();
     let candidates = [0.5, 1.0];
     let level = |row0: f64| tally(runs(row0, s.end), &candidates);
-    let same = pair(1e-3, &s, &level(0.5), &level(0.5), None);
+    let same = pair(&s, &level(0.5), &level(0.5), None);
     assert!(!same.reads.is_empty());
     for (l, r) in same.looks.iter().zip(&same.reads) {
         assert!(l.at == 0.5 || l.at == 1.0);
@@ -43,7 +43,7 @@ fn pair_reads_the_square_of_the_level_error_at_each_output() {
     }
     assert_eq!(same.verdict(), Verdict::Within);
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
-        let read = pair(1e-3, &s, &level(0.5 + delta), &level(0.5), None);
+        let read = pair(&s, &level(0.5 + delta), &level(0.5), None);
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
         for t in candidates {
             let i = read.looks.iter().position(|l| l.quantity == Quantity::Row(0) && l.at == t).unwrap();
@@ -59,9 +59,9 @@ fn pair_reads_the_square_of_the_level_error_at_each_output() {
 #[test]
 fn two_output_times_read_the_step_error() {
     let trap = Trap { centre: [0.0; 3], hessian: [[0.0; 3]; 3], frequencies: [1.0, 1.0, 1.0] };
-    let s = Schedule::new(&[0.0, 1.0], &trap, 1e-3);
+    let s = Schedule::new(&[0.0, 1.0], &trap, 1e-3, 0.0);
     let level = |row0: f64| tally(runs(row0, s.end).into_iter().map(|(t, mut o)| { o.readings.retain(|r| r.t == 1.0); (t, o) }).collect(), &[1.0]);
-    let read = pair(1e-3, &s, &level(0.6), &level(0.5), None);
+    let read = pair(&s, &level(0.6), &level(0.5), None);
     let c = read.share_at(1.0, Quantity::Row(0)).expect("the last output is read");
     assert!((c * POPULATION_TARGET - 0.1 / 3.0).abs() < 1e-9, "{c}");
 }
@@ -342,6 +342,6 @@ fn a_pair_is_outside_the_range_where_its_loss_extrapolates_below_zero() {
     // the same losses both ways, nothing lost, one group alone: nothing shown
     assert!(!outside(&pairs(&level, &level)) && !outside(&pairs(&[], &[])) && !outside(&[(0, false, true)]));
     // the fates are matched by number, a run only one level has left out
-    let (a, b) = (outcome(Fate::Held, Vec::new(), 0.0, 0, 0.0), outcome(Fate::Lost { t: 1.0 }, Vec::new(), 0.0, 0, 0.0));
+    let (a, b) = (outcome(Fate::Held, Vec::new(), 0.0, 0), outcome(Fate::Lost { t: 1.0 }, Vec::new(), 0.0, 0));
     assert_eq!(fates_of([(0, &a), (8, &a), (16, &b)].into_iter(), [(8, &b), (0, &a)].into_iter()), vec![(0, false, false), (8, false, true)]);
 }
