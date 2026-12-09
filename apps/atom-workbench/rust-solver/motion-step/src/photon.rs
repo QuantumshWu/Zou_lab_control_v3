@@ -14,7 +14,7 @@
 //!   absorption's mean and second moment the step carries (`noise.rs`).
 //! - The photon's form is computed on the nodes once; no separate exact photon node.
 
-use motion_atom::{Atom, Manifold, GROUND, STATES};
+use motion_atom::Atom;
 use motion_core::units::{D_LINES_UM, SPEED_OF_LIGHT};
 use motion_core::{Stream, Vec3, Work, C64, COMPLEX, DIVISION, ELEMENTARY};
 use motion_model::{Class, NodeLayout, Split};
@@ -28,21 +28,11 @@ pub const LINES: usize = 2;
 /// is ω = k_c·c (`Class::wave_number`, the lab frequency the photon carries by energy conservation: the absorbed light's
 /// plus the ground states' difference); it is on a line where its wavelength lies in the band the light on D1/D2 may
 /// have (`D_LINES_UM`, the contract's), and on the line whose transitions are nearer: D1 below the middle between the
-/// D1 transitions' highest and the D2 transitions' lowest frequency (the atom's own ω_eg, `Atom::transition_frequencies`),
+/// D1 transitions' highest and the D2 transitions' lowest frequency (the atom's own ω_eg, `Atom::line_edges`),
 /// D2 above it. Outside the band -- the tweezer's light scattered, at the tweezer's wavelength -- none: neither a 780 nm
 /// nor a 795 nm photon. Work: none counted (set-up, once a run).
 pub(crate) fn lines_of(classes: &[Class], atom: &Atom) -> Vec<Option<usize>> {
-    let (mut d1, mut d2) = (f64::NEG_INFINITY, f64::INFINITY);
-    for e in GROUND..STATES {
-        for g in 0..GROUND {
-            let w = atom.transition_frequencies[(g, e)];
-            match atom.states[e].manifold {
-                Manifold::D1 => d1 = d1.max(w),
-                Manifold::D2 => d2 = d2.min(w),
-                Manifold::Ground => {}
-            }
-        }
-    }
+    let (d1, d2) = atom.line_edges();
     let middle = 0.5 * (d1 + d2);
     classes
         .iter()
@@ -64,8 +54,6 @@ pub(crate) struct Photon {
     pub absorbed: Vec3,
     /// The landing state f/‖f‖ on P.
     pub state: Vec<C64>,
-    /// k_c (rad/µm), for the run's mean k² (`Outcome::photon_k2`).
-    pub wave_number: f64,
 }
 
 /// The channels' layout of a model, made once a run (`Context::of`): its channels, one per (class, spherical axis q,
@@ -439,7 +427,7 @@ fn emit_in(layout: &ChannelLayout, jumps: (&[C64], &[[C64; 3]]), phases: &[C64],
     }
     let k = classes[class].wave_number;
     let recoil = direction.map(|d| -k * d);
-    Ok((Photon { class, part, recoil, absorbed, state, wave_number: k }, Work(work)))
+    Ok((Photon { class, part, recoil, absorbed, state }, Work(work)))
 }
 
 #[cfg(test)]

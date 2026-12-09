@@ -63,7 +63,7 @@ fn the_readings_change_no_trajectory() {
         let a = trajectory.run(&model, tau, &few, &table(&few));
         let b = trajectory.run(&model, tau, &many, &table(&many));
         assert!(a.jumps > 0, "jumps to read through");
-        assert_eq!((a.jumps, a.photon_k2, a.photons, a.deviation, &a.walked, &a.fate, a.steps), (b.jumps, b.photon_k2, b.photons, b.deviation, &b.walked, &b.fate, b.steps));
+        assert_eq!((a.jumps, a.photons, a.deviation, &a.walked, &a.fate, a.steps), (b.jumps, b.photons, b.deviation, &b.walked, &b.fate, b.steps));
         // The photons per line (`Reading::photons`): all of this D2 scene's light on 780 nm, none on 795 nm, the
         // tweezer's scattered light on neither; a reading's count never falls, and the last reading's (at the end of
         // a held run) is the run's.

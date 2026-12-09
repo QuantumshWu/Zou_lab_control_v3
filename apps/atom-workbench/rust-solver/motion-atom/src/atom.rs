@@ -204,6 +204,36 @@ impl Atom {
     pub fn lab_map(&self) -> &[[C64; 3]; 3] {
         &self.lab_map
     }
+
+    /// The lines' inner edges (rad/µs): the D1 transitions' highest ω_eg and the D2 transitions' lowest
+    /// (`transition_frequencies`); −∞ and +∞ where the line is absent. Readers: the photons' line (motion-step
+    /// `photon::lines_of`) and `recoil_wave_number`. Work: none counted (set-up).
+    pub fn line_edges(&self) -> (f64, f64) {
+        let (mut d1, mut d2) = (f64::NEG_INFINITY, f64::INFINITY);
+        for e in GROUND..STATES {
+            for g in 0..GROUND {
+                let w = self.transition_frequencies[(g, e)];
+                match self.states[e].manifold {
+                    Manifold::D1 => d1 = d1.max(w),
+                    Manifold::D2 => d2 = d2.min(w),
+                    Manifold::Ground => {}
+                }
+            }
+        }
+        (d1, d2)
+    }
+
+    /// The wave number (rad/µm) of the photon whose recoil sets T's floor (motion-core `units::sub_doppler`): the D2
+    /// line's, at its lowest transition (`line_edges`) -- the least k of the line, the least recoil. Guarantee: an atom
+    /// without the D2 line is refused with the reason. Work: none counted (set-up).
+    pub fn recoil_wave_number(&self) -> Result<f64, String> {
+        let (_, d2) = self.line_edges();
+        if d2.is_finite() && d2 > 0.0 {
+            Ok(d2 / SPEED_OF_LIGHT)
+        } else {
+            Err("原子没有 D2 线：温度目标的下限（30 倍反冲温度）读不出".to_string())
+        }
+    }
 }
 
 /// α^O at the tweezer's frequency on the emission's Cartesian axes (spec §2.1): the ground block of its outside form

@@ -58,8 +58,8 @@ fn the_first_levels_groups_are_the_unseen_counts_whole_groups() {
 #[test]
 fn work_per_us_over_the_time_run() {
     let runs = vec![
-        (trajectory(0, 10.0), outcome(Fate::Held, vec![], 100.0, 0, 0.0)),
-        (trajectory(8, 10.0), outcome(Fate::Lost { t: 5.0 }, vec![], 50.0, 0, 0.0)),
+        (trajectory(0, 10.0), outcome(Fate::Held, vec![], 100.0, 0)),
+        (trajectory(8, 10.0), outcome(Fate::Lost { t: 5.0 }, vec![], 50.0, 0)),
     ];
     assert_eq!(work_per_us(&runs), 150.0 / 15.0);
 }

@@ -44,7 +44,7 @@ use crate::messages::{Outbox, Stage};
 use crate::model_error::Reading;
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
-use crate::observe::{photon_k2, Schedule};
+use crate::observe::Schedule;
 use crate::runs::{numbers_of_groups, Runner};
 use crate::tally::Tally;
 use crate::scout::{scout_groups, work_per_us, Ladder, Scouted};
@@ -241,9 +241,9 @@ fn stepped(rows: usize) -> Vec<Quantity> {
 /// STEP_SHARE², ν the groups less one. `coarsest` the same trajectories at 4τ where run: the pair above's read of the
 /// same look, for the prediction (`decide::ahead`). The levels read through their tallies (`Tally`, the same groups).
 /// Work: the estimators'.
-pub(crate) fn pair(hbar_over_mass: f64, schedule: &Schedule, fine: &Tally, coarse: &Tally, coarsest: Option<&Tally>) -> PairRead {
+pub(crate) fn pair(schedule: &Schedule, fine: &Tally, coarse: &Tally, coarsest: Option<&Tally>) -> PairRead {
     let g = fine.groups();
-    let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, hbar_over_mass);
+    let scales = schedule.scales;
     let context = &schedule.context;
     let fl = |t: f64| fine.leaves(t, context);
     let cl = |t: f64| coarse.leaves(t, context);
@@ -610,7 +610,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // The third level where it holds the same trajectories (a level above read on as many groups): the prediction's.
         let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
-        let read = pair(setup.hbar_over_mass, schedule, fine, coarse, coarsest);
+        let read = pair(schedule, fine, coarse, coarsest);
         // Whether the read is a size: the pair in the range by its own fates (`outside`).
         let sized = !outside(&fates_of(fine.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), coarse.runs.iter().map(|r| (r.0.start.trajectory, &r.1))));
         trace::line("pilot", || {
@@ -634,7 +634,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         });
         work += read.work;
         let per_us = work_per_us(&fine.runs);
-        let scales = Scales::of(photon_k2(&fine.runs), schedule.context.trap_frequencies, setup.hbar_over_mass);
+        let scales = schedule.scales;
         let (outputs, w) = fine.outputs(schedule);
         work += w;
         // What the way taken last said this read would be, against what it is (the prediction's reader).

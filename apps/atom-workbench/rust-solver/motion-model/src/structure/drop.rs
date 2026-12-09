@@ -269,8 +269,10 @@ pub struct Account {
 /// How the drop's D moves the total T, priced as the ledger books it (motion-solve looks.rs `Strict`, T's "share
 /// move"): the share w = D/(n − D) of the held atoms moved anywhere in the bound set moves T by at most
 /// `motion_core::units::share_move(w, K_max, ‖x̄_P‖)` µK -- here at the held mean at rest, the ensemble at t = 0
-/// held whole, as the build's held share n = 1 -- against the floor of T's target that needs no reading,
-/// ħω̄/2k_B: δT = √((ε_T·T)² + T_sc²) ≥ T_sc ≥ the floor whatever T the run reaches. T's account in shares, A_T, and
+/// held whole, as the build's held share n = 1 -- against the atom's recoil floor of T's target,
+/// `SUB_DOPPLER_RECOILS`·T_rec on D2: δT = √((ε_T·T)² + T_sc²) ≥ T_sc ≥ the floor whatever T the run reaches and
+/// whatever its trap (T_sc = max(the floor, the trap's zero point), `motion_core::units::temperature_floor`; the same
+/// number the ledger floors T with, read off no batch). T's account in shares, A_T, and
 /// the drop's µK then add as A_T/ε_T + moved/floor, each against what the target is at least (ε_T·T and the floor):
 /// within 1, A_T·T + moved is within δT. Before 2026-12-09 the choice priced the share w itself as a share of T, the
 /// ledger the moved µK: one D two ways, 2K_max/T apart (about 3600 on two-level-rest).
@@ -278,8 +280,8 @@ pub struct Account {
 pub struct TemperatureScale {
     /// K_max = ½(ħ/m)κ_esc² (rad/µs): the bound set's largest kinetic energy, the ledger's (motion-solve product.rs).
     pub kinetic: f64,
-    /// The floor (µK): the least zero point ħω̄/2k_B (`motion_core::units::zero_point`) of P's ground states'
-    /// trap-light wells (`Model::build`).
+    /// The floor (µK): `SUB_DOPPLER_RECOILS`·T_rec at the atom's D2 photon (`motion_core::units::sub_doppler`,
+    /// `Atom::recoil_wave_number`; `Model::build`).
     pub floor: f64,
 }
 

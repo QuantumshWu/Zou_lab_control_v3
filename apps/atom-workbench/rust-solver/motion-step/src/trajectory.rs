@@ -113,9 +113,6 @@ pub struct Outcome {
     pub refused: u64,
     /// The jumps made (the photons emitted).
     pub jumps: u64,
-    /// Σ k_c² over the emitted photons (rad²/µm²): with `jumps`, the mean k² of T_sc's recoil temperature
-    /// (`01_principles.md` §2).
-    pub photon_k2: f64,
     /// The photons emitted per line to where the trajectory ended (`Reading::photons`): a lost atom's count from its
     /// loss on. Reader: motion-solve's tally (`Tally::photons`).
     pub photons: [u64; LINES],
@@ -203,7 +200,8 @@ struct Run<'m> {
     deviation: (f64, f64),
     walked: Walked,
     work: f64,
-    photons: (u64, f64),
+    /// The jumps made so far (the photons emitted).
+    jumps: u64,
     /// The photons emitted so far per line (`Reading::photons`).
     lines: [u64; LINES],
     steps: u64,
@@ -303,9 +301,7 @@ impl<'m> Run<'m> {
                 self.work += stepped.work.0;
                 self.deviation = (self.deviation.0 + stepped.deviation.0, self.deviation.1 + stepped.deviation.1);
                 self.walked.add(&stepped.walked);
-                for k in &stepped.photons {
-                    self.photons = (self.photons.0 + 1, self.photons.1 + k * k);
-                }
+                self.jumps += stepped.emitted;
                 if stepped.unresolved {
                     return Some(Fate::Unresolved { t: t0 });
                 }
@@ -350,7 +346,7 @@ impl Trajectory {
         }
         let state = State { t: 0.0, r: self.start.r, kappa: self.start.kappa, psi, jumps: 0, log_norm: 0.0 };
         let saved = (state.clone(), brownian.branch.clone());
-        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, photons: (0, 0.0), lines: [0; LINES], steps: 0, refused: 0, tau, next_stop: 0, saved }
+        Run { ctx, state, brownian, windows: Windows::new(reads), readings: Vec::new(), deviation: (0.0, 0.0), walked: Walked::default(), work: 0.0, jumps: 0, lines: [0; LINES], steps: 0, refused: 0, tau, next_stop: 0, saved }
     }
 
     /// The run to the end at the constant step τ, reading at `stops` (spec §9). Precondition: τ inside the stability
@@ -395,8 +391,7 @@ impl Trajectory {
             fate,
             steps: run.steps,
             refused: run.refused,
-            jumps: run.photons.0,
-            photon_k2: run.photons.1,
+            jumps: run.jumps,
             photons: run.lines,
             walked: run.walked,
         };

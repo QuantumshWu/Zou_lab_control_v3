@@ -339,7 +339,7 @@ fn axes() {
         let duration = *request.times_us.last().unwrap();
         let mut g = build_g(&setup, duration).unwrap();
         let (reported, _) = setup.reported(&g).unwrap();
-        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass, setup.atom.recoil_wave_number().expect("the atom has the D2 line"));
         let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));
@@ -422,7 +422,7 @@ fn fates() {
         let duration = *request.times_us.last().unwrap();
         let mut g = build_g(&setup, duration).unwrap();
         let (reported, _) = setup.reported(&g).unwrap();
-        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass);
+        let schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass, setup.atom.recoil_wave_number().expect("the atom has the D2 line"));
         let (ladder, _) = scout::ladder_of(&setup, &schedule).unwrap();
         let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]);
         let _ = g.buy(&motion_model::Walked::bound(g.reach().kappa_escape));

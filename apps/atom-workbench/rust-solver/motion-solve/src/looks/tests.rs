@@ -1,17 +1,22 @@
 use super::*;
 use motion_core::units::{POPULATION_TARGET, TEMPERATURE_TARGET};
 
-/// T_sc: the larger of the recoil floor and the trap's zero point; without a photon the zero point alone -- the floor
-/// does not fall to zero because a batch emitted nothing (R3-4), so no target is ever zero.
+/// T_sc: the larger of the atom's recoil floor and the trap's zero point -- the atom's and the trap's number, read off
+/// no batch; where the recoil part is the smaller (here none at k = 0), the zero point, so no target is ever zero. Rb87
+/// on D2: 30 recoil temperatures, 10.86 µK.
 #[test]
-fn scales_keep_the_zero_point_without_photons_and_the_larger_floor_with() {
-    let s = Scales::of(None, [1.0; 3], 1e-3);
+fn scales_are_the_larger_of_the_atoms_recoil_floor_and_the_zero_point() {
+    use motion_core::units::{hbar_over_mass, sub_doppler, KT_PER_UK, SUB_DOPPLER_RECOILS};
+    let s = Scales::of(0.0, [1.0; 3], 1e-3);
     assert!((s.t_sc - 1.0 / (2.0 * KT_PER_UK)).abs() <= 1e-15 * s.t_sc && s.t_sc > 0.0);
-    let (h, k2, w) = (1e-3, 64.0, [0.1, 0.2, 0.3]);
-    let s = Scales::of(Some(k2), w, h);
-    let recoil = SUB_DOPPLER_RECOILS * h * k2 / KT_PER_UK;
+    let (h, k, w) = (1e-3, 8.0, [0.1, 0.2, 0.3]);
+    let s = Scales::of(k, w, h);
+    let recoil = SUB_DOPPLER_RECOILS * h * k * k / KT_PER_UK;
     let zero_point = (0.1 + 0.2 + 0.3) / 3.0 / (2.0 * KT_PER_UK);
-    assert!((s.t_sc - recoil.max(zero_point)).abs() <= 1e-15 * s.t_sc);
+    assert!(recoil > zero_point);
+    assert!((s.t_sc - recoil).abs() <= 1e-15 * s.t_sc);
+    let rb87 = sub_doppler(std::f64::consts::TAU / 0.780241, hbar_over_mass(1.443160648e-25));
+    assert!((rb87 - 10.86).abs() < 0.01, "{rb87}");
 }
 
 #[test]

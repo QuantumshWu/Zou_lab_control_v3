@@ -18,7 +18,7 @@ fn the_tally_reads_as_the_observations_do_in_any_chunks() {
             let rows = vec![0.01 * n as f64, 1.0 - 0.01 * n as f64];
             let readings = if held { vec![reading(1.0, rows.clone(), [0.1 * n as f64, 0.2, -0.1 * n as f64])] } else { vec![] };
             let fate = if held { Fate::Held } else { Fate::Lost { t: 0.5 } };
-            (trajectory(n, 2.0), outcome(fate, readings, 0.0, 0, 0.0))
+            (trajectory(n, 2.0), outcome(fate, readings, 0.0, 0))
         })
         .collect();
     let observations: Vec<_> = runs.iter().map(|r| observation_at(r, 1.0)).collect();
@@ -41,9 +41,9 @@ fn the_tally_reads_as_the_observations_do_in_any_chunks() {
 fn held_deviation_is_the_held_atoms_mean_to_the_time() {
     let at = |t: f64, x: f64| Reading { deviation: (x, 2.0 * x), ..reading(t, vec![1.0], [0.0; 3]) };
     let runs = vec![
-        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 0.1), at(2.0, 0.3)], 0.0, 0, 0.0)),
-        (trajectory(1, 3.0), outcome(Fate::Held, vec![at(1.0, 0.2), at(2.0, 0.5)], 0.0, 0, 0.0)),
-        (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 0.6)], 0.0, 0, 0.0)),
+        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 0.1), at(2.0, 0.3)], 0.0, 0)),
+        (trajectory(1, 3.0), outcome(Fate::Held, vec![at(1.0, 0.2), at(2.0, 0.5)], 0.0, 0)),
+        (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 0.6)], 0.0, 0)),
     ];
     let t = tally(runs, &[1.0, 2.0, 2.5]);
     let close = |a: f64, b: f64| (a - b).abs() < 1e-15;
@@ -58,10 +58,10 @@ fn held_deviation_is_the_held_atoms_mean_to_the_time() {
 fn held_lift_is_over_the_counted_trajectories() {
     let at = |t: f64, lifted: f64| Reading { lifted, ..reading(t, vec![1.0], [0.0; 3]) };
     let runs = vec![
-        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 0.002), at(2.0, 0.004)], 0.0, 0, 0.0)),
-        (trajectory(1, 3.0), outcome(Fate::Held, vec![at(1.0, 0.004), at(2.0, 0.002)], 0.0, 0, 0.0)),
-        (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 0.006)], 0.0, 0, 0.0)),
-        (trajectory(3, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0)),
+        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 0.002), at(2.0, 0.004)], 0.0, 0)),
+        (trajectory(1, 3.0), outcome(Fate::Held, vec![at(1.0, 0.004), at(2.0, 0.002)], 0.0, 0)),
+        (trajectory(2, 3.0), outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 0.006)], 0.0, 0)),
+        (trajectory(3, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0)),
     ];
     let t = tally(runs, &[1.0, 2.0, 2.5]);
     assert!((t.held_lift(1.0) - 0.004).abs() < 1e-15);
@@ -76,16 +76,16 @@ fn held_lift_is_over_the_counted_trajectories() {
 #[test]
 fn photons_are_per_counted_atom_a_lost_one_with_its_count_at_the_loss() {
     let at = |t: f64, d2: u64, d1: u64| Reading { photons: [d2, d1], ..reading(t, vec![1.0], [0.0; 3]) };
-    let lost = Outcome { photons: [7, 1], ..outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 4, 1)], 0.0, 0, 0.0) };
+    let lost = Outcome { photons: [7, 1], ..outcome(Fate::Lost { t: 1.5 }, vec![at(1.0, 4, 1)], 0.0, 0) };
     let runs = vec![
-        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 2, 0), at(2.0, 6, 2)], 0.0, 0, 0.0)),
+        (trajectory(0, 3.0), outcome(Fate::Held, vec![at(1.0, 2, 0), at(2.0, 6, 2)], 0.0, 0)),
         (trajectory(1, 3.0), lost),
-        (trajectory(2, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0)),
+        (trajectory(2, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0)),
     ];
     let t = tally(runs, &[0.0, 1.0, 2.0]);
     assert_eq!(t.photons(0.0), Some([0.0, 0.0]), "every trajectory at its start");
     assert_eq!(t.photons(1.0), Some([3.0, 0.5]), "the held and the not yet lost; the failed one not counted");
     assert_eq!(t.photons(2.0), Some([6.5, 1.5]), "the lost one at its count at the loss");
-    let none = tally(vec![(trajectory(0, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0, 0.0))], &[1.0]);
+    let none = tally(vec![(trajectory(0, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0))], &[1.0]);
     assert_eq!(none.photons(1.0), None);
 }
