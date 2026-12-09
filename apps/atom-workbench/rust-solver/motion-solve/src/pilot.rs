@@ -4,6 +4,15 @@
 //! - **The first level** (plan l.418, K:230–233, K:264; AUDIT2_FINAL D8): where the scout's 11 pairs read clearly
 //!   (beyond or within, `step_verdict`), predicted τ* = τ_top·(c_allowed/ĉ_top)^{1/2} taken onto the ladder -- a read is
 //!   of c², so τ* = τ_top·ρ^{−1/4}, ρ the worst look's estimate --; where they do not, the ladder's first (`first_rung`).
+//! - **A pair outside the asymptotic range** (`outside`): a read is a size only where τ and 2τ both lie in the range
+//!   where the error goes as τ^p. Two levels show one thing about that: the pair's own extrapolate of the loss,
+//!   L_τ − (L_2τ − L_τ)/(2^p − 1), which is the loss itself in the range and so never below zero. Where it is below
+//!   zero beyond the pairs' noise the companion lost atoms the expansion cannot hold: the companion is not a level of
+//!   this run, and every read against it -- the held atoms' quantities are then read on another ensemble -- is
+//!   unknown, not a size: the level may not stand on it, more pairs against the same companion change nothing, the
+//!   next level is read (`decide::price`), and the read is not the next level's "level above". The scout's 11 pairs
+//!   are read the same way: where they show it, the pilot's first level is the rung below the scout's, whose
+//!   companion is the scout's own level.
 //! - **Pairs**: τ and 2τ, the same trajectory, the same Brownian path, both read at the outputs alone (FINAL §2.5: a
 //!   reading is a bystander on the step's path, so an output inside a step reads the same trajectory; the pair reads
 //!   the step error of what is shown). Per output after t = 0 and per quantity (the loss, each shown row, the total T)
@@ -349,10 +358,55 @@ pub(crate) fn predicted(tau: f64, reads: &[Read]) -> f64 {
     }
 }
 
+/// Whether a pair of levels is outside the asymptotic range by its own fates (module documentation): per run its
+/// number, whether the level lost it and whether the companion (2τ) did. By groups (`GROUP` numbers a group, as every
+/// read of the pilot; the scout's runs each a group of one) the extrapolate of the loss
+/// E_g = L_τ − (L_2τ − L_τ)/(2^p − 1); true where its far end, the mean plus one look's t(g − 1) standard errors
+/// (`quantile`, the reads' own), is below zero. In the range E is the loss at τ → 0, never negative, whatever the
+/// loss and however many pairs: a scene that truly loses atoms, more of them at the larger step, reads E ≥ 0 and
+/// stays a size. Fewer than two groups show nothing.
+pub(crate) fn outside(fates: &[(u64, bool, bool)]) -> bool {
+    let mut groups: Vec<(u64, f64, f64, f64)> = Vec::new();
+    let mut sorted = fates.to_vec();
+    sorted.sort_by_key(|f| f.0);
+    for (number, level, companion) in sorted {
+        let g = number / motion_core::units::GROUP as u64;
+        if groups.last().is_none_or(|l| l.0 != g) {
+            groups.push((g, 0.0, 0.0, 0.0));
+        }
+        let last = groups.last_mut().expect("pushed");
+        last.1 += 1.0;
+        last.2 += f64::from(u8::from(level));
+        last.3 += f64::from(u8::from(companion));
+    }
+    let g = groups.len() as f64;
+    if groups.len() < 2 {
+        return false;
+    }
+    let carry = 2_f64.powi(ORDER) - 1.0;
+    let values: Vec<f64> = groups.iter().map(|(_, n, level, companion)| (level - (companion - level) / carry) / n).collect();
+    let mean = values.iter().sum::<f64>() / g;
+    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (g - 1.0);
+    mean + quantile(g - 1.0, 1) * (variance / g).sqrt() < 0.0
+}
+
+/// The fates `outside` reads, of a level's runs and its companion's (the same numbers; a number only one has is left out).
+pub(crate) fn fates_of<'a>(level: impl Iterator<Item = (u64, &'a Outcome)>, companion: impl Iterator<Item = (u64, &'a Outcome)>) -> Vec<(u64, bool, bool)> {
+    let lost = |o: &Outcome| matches!(o.fate, motion_step::Fate::Lost { .. });
+    let other: HashMap<u64, bool> = companion.map(|(n, o)| (n, lost(o))).collect();
+    level.filter_map(|(n, o)| other.get(&n).map(|c| (n, lost(o), *c))).collect()
+}
+
 /// The pilot's first rung from the scout's reads at τ (plan l.418 with K:232, K:264, AUDIT2_FINAL D8): where they
 /// read clearly -- beyond or within (`step_verdict`) -- the rung τ* lands on (`predicted`); where they do not, the
-/// ladder's first, from which the pilot reads its way down as the old engine does (solve.rs l.1299–1309).
-pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read]) -> usize {
+/// ladder's first, from which the pilot reads its way down as the old engine does (solve.rs l.1299–1309). `sized`
+/// whether the scout's pairs are in the range by their fates (`outside`): where they are not, their reads are no
+/// sizes and the first level is the rung below the scout's (its companion the scout's own level), the scout's where
+/// the ladder has none below.
+pub(crate) fn first_rung(ladder: &Ladder, tau: f64, reads: &[Read], sized: bool) -> usize {
+    if !sized {
+        return ladder.onto(tau).and_then(|r| ladder.below(r)).unwrap_or(ladder.first);
+    }
     match step_verdict(reads) {
         Verdict::Unclear => ladder.first,
         _ => ladder.onto(predicted(tau, reads)).unwrap_or(ladder.first),
@@ -491,7 +545,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         }
     };
 
-    let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads);
+    let scout_sized = !outside(&fates_of(scouted.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), scouted.runs.iter().zip(&scouted.companions).map(|(r, o)| (r.0.start.trajectory, o))));
+    let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads, scout_sized);
+    // The levels whose read against their companion was no size (`outside`), by τ.
+    let mut unsized_at: Vec<u64> = Vec::new();
     let mut groups = SCOUT_GROUPS;
     // The level that may stand with the least price (N − n)⁺·w so far, the first of equals: the only one the pilot can
     // still stand on (a price never changes once read). Its tally the level's own in `levels` until that level is run
@@ -530,16 +587,19 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let read = pair(setup.hbar_over_mass, schedule, fine, coarse, coarsest);
+        // Whether the read is a size: the pair in the range by its own fates (`outside`).
+        let sized = !outside(&fates_of(fine.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), coarse.runs.iter().map(|r| (r.0.start.trajectory, &r.1))));
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
             format!(
-                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, of them the chunks' folds {fold_s:.2} s; the read {:.2} s)",
+                "rung {rung} τ {tau} µs, {} pairs ({} groups), steps τ {} + 2τ {}{}{}: {:?}; {}; {}; {:.2} s (the runs {:.2} s, of them the chunks' folds {fold_s:.2} s; the read {:.2} s)",
                 fine.runs.len(),
                 groups,
                 steps(&fine.runs),
                 steps(&coarse.runs),
                 if coarsest.is_some() { ", 4τ held" } else { "" },
+                if sized { "" } else { ", the companion outside the range: the read no size" },
                 read.verdict(),
                 fates(&fine.runs),
                 worst_looks(&read),
@@ -610,10 +670,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             }
             all
         };
-        // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order).
+        // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order); none
+        // where that read was no size.
+        let above_sized = !unsized_at.contains(&(2.0 * tau).to_bits());
         let above: Vec<Option<Read>> = (0..read.reads.len())
             .into_par_iter()
-            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))))
+            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))).filter(|_| above_sized))
             .collect();
         let ahead = decide::ahead(&read, &above);
         let w_t = per_us * schedule.end;
@@ -653,7 +715,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         };
         outbox.beat();
         let decides: Vec<bool> = read.looks.iter().map(|l| controlled(control, l.quantity)).collect();
-        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, doubled, next.is_some(), &decides, &count, &stand);
+        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, sized, doubled, next.is_some(), &decides, &count, &stand);
         outbox.beat();
         let point = point.into_inner().expect("the point's lock");
         let priced_s = pricing.map_or(0.0, |c| c.elapsed().as_secs_f64());
@@ -717,9 +779,17 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             if settled.as_ref().is_none_or(|(least, _)| here.total_cmp(least).is_lt()) {
                 settled = Some((here, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }));
             }
-        } else if settled.is_none() && least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt()) {
-            let step_errors = step_errors_at(&read, &outputs, &scales);
-            least_step = Some((largest, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: true }));
+        } else if settled.is_none() {
+            // A read that is no size has no largest step error: it is the fallback only until a level is read whose
+            // read is one, or a finer level's is no size either.
+            let largest = if sized { largest } else { f64::INFINITY };
+            if least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt() || !sized && *l == f64::INFINITY) {
+                let step_errors = step_errors_at(&read, &outputs, &scales);
+                least_step = Some((largest, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: true }));
+            }
+        }
+        if !sized {
+            unsized_at.push(tau.to_bits());
         }
         last = Some(((tau, groups), outputs, pendings));
         match priced.way {

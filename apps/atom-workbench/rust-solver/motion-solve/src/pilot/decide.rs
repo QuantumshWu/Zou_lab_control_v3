@@ -15,6 +15,9 @@
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
 //!   over the reads' own distribution (§11; `product::expected_count`); R_D = n(w_τ + w_2τ) + (N_D − 2n)⁺·w_τ;
 //!   R_F = n·w_τ/2 + (N_F − n)⁺·w_τ/2, w_τ/2 = w_τ²/w_2τ; a count of none (no room, over the cap) is infinite.
+//! - **A read that is no size** (`sized` false; the pair outside the asymptotic range, `pilot::outside`): this level
+//!   has no count to stand on and no doubling -- more pairs against the same companion read the same unknown --; the
+//!   next level where there is one, else the end.
 //! - **Every price infinite** (no way reaches a standable level in one move): of the ways that exist, the one whose
 //!   largest far end after it, over the controlled quantities' looks, is the least -- the move that brings the binding look nearest its room; on a tie the next
 //!   level --, else the end. Doubling halves a far end the noise holds, the next level one the step error holds: S2
@@ -130,7 +133,8 @@ pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
 
 /// The prices and counts of the three ways (spec item 5). `n` the pairs read; `w` per trajectory [w_τ, w_2τ, w_τ/2];
 /// `stood` the least (N − n)⁺·w over the standable levels read before; `count(far, start)` the product's count on the
-/// far ends per look from `start` trajectories (none: not standable or over the cap); `stand(far, n)` the count
+/// far ends per look from `start` trajectories (none: not standable or over the cap); `sized` whether this level's
+/// read is a size (module documentation: where not, it neither stands nor doubles); `stand(far, n)` the count
 /// standing here costs in expectation (§11: E[min(N, cap)] over the reads' own distribution -- after
 /// standing no decision is left, so not the count on the read itself); `double`, `finer` whether the ways exist;
 /// `decides` per look whether it takes part (a controlled quantity's, `looks::controlled`: the counts are on those
@@ -147,6 +151,7 @@ pub(crate) fn price(
     n: usize,
     w: [f64; 3],
     stood: f64,
+    sized: bool,
     double: bool,
     finer: bool,
     decides: &[bool],
@@ -154,9 +159,10 @@ pub(crate) fn price(
     stand: &(dyn Fn(&[f64], usize) -> Option<f64> + Sync),
 ) -> Priced {
     let nf = n as f64;
+    let double = double && sized;
     // The three counts, each a pure function of its far ends, on the pool at once.
     let (n_s, (n_d, n_f)) = rayon::join(
-        || stand(&ahead.now, n),
+        || if sized { stand(&ahead.now, n) } else { None },
         || {
             rayon::join(
                 || if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None },

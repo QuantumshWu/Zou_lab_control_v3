@@ -12,7 +12,8 @@
 //! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
 //!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
 //!   【R2 §2.3】. Both read at the outputs (FINAL §2.5). The pair reads the step error per look (the pilot's same
-//!   function, `pilot::pair`), from which the pilot takes its first level (`pilot::first_rung`).
+//!   function, `pilot::pair`), from which the pilot takes its first level (`pilot::first_rung`): the rung below
+//!   the scout's where the pairs' own fates put 2τ₀ outside the asymptotic range (`pilot::outside`).
 //! - **`Scouted`**: the trajectories, the companions, the τ/2τ readings and the walked nodes the tables are bought on.
 
 use motion_core::larger;
@@ -21,7 +22,7 @@ use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
 use crate::observe::{time_run, Schedule};
-use crate::pilot::{first_rung, pair};
+use crate::pilot::{fates_of, first_rung, outside, pair};
 use crate::runs::Runner;
 use crate::tally::Tally;
 use crate::setup::Setup;
@@ -170,15 +171,16 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     work += read.work;
     let step_reads: Vec<Read> = read.looks.iter().zip(&read.reads).filter(|(l, _)| crate::looks::controlled(control, l.quantity)).map(|(_, r)| *r).collect();
     motion_core::trace::line("scout", || {
-        let tau_star = ladder.rungs[first_rung(ladder, tau, &step_reads)];
+        let sized = !outside(&fates_of(runs.iter().map(|r| (r.0.start.trajectory, &r.1)), paired.iter().map(|r| (r.0.start.trajectory, &r.1))));
+        let tau_star = ladder.rungs[first_rung(ladder, tau, &step_reads, sized)];
         let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
         format!(
-            "τ {tau} µs, {} pairs, steps τ {} + 2τ {}, jumps {}; the pairs' verdict {:?} ({} controlled looks): the pilot's first level τ {tau_star} µs; work {:.3e}",
+            "τ {tau} µs, {} pairs, steps τ {} + 2τ {}, jumps {}; the pairs' verdict {} ({} controlled looks): the pilot's first level τ {tau_star} µs; work {:.3e}",
             runs.len(),
             steps(&runs),
             steps(&paired),
             runs.iter().map(|(_, o)| o.jumps).sum::<u64>(),
-            crate::pilot::step_verdict(&step_reads),
+            if sized { format!("{:?}", crate::pilot::step_verdict(&step_reads)) } else { "no size (2τ outside the range)".to_string() },
             step_reads.len(),
             work.0
         )
