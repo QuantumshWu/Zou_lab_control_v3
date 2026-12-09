@@ -29,6 +29,7 @@ use crate::configuration::resolve::{resolve_configuration, ConfigurationUpdates,
 use crate::configuration::value::{parse_python_float, py_strip, repr_str, Value, ValueMap};
 use crate::document::{DocumentRead, FigureSaver, FigureWrite, SaveRequest};
 use crate::projection::{Source, SourceData};
+use crate::projection::model::SAVED_SAMPLE_MARKS;
 use zlc_core::schema::DomainRole;
 use crate::projection::site_geometry::{SiteGeometries, SAVED_GEOMETRIES};
 use crate::session::{real_values, ImagePointOverlay, OverlayArray, PointStatus};
@@ -327,6 +328,8 @@ pub struct PreparedFigure {
     data: ArchiveDataset,
     site_geometry: SiteGeometries,
     site_axes: Vec<String>,
+    /// The read's marked Point rows as an event record's `sample_marks`, none where no row is marked.
+    marks: Option<Json>,
     overlay_arrays: Vec<(String, Entry)>,
     overlay: Json,
     lineage: Json,
@@ -371,14 +374,16 @@ impl PreparedFigure {
         let site_axes = [DomainRole::Repeat, DomainRole::Point, DomainRole::Cell].into_iter()
             .flat_map(|domain| data.schema.domain(domain).axes()).filter(|axis| axis.role() == "site")
             .map(|axis| axis.id().to_owned()).collect();
+        let marked = data.marked_rows(data.schema.domain(DomainRole::Point).size());
+        let marks = (!marked.is_empty()).then(|| Json::from_serde(&marked.record()));
         Ok(PreparedFigure { image_path, archive_path, data: archive_dataset(data), site_geometry: data.site_geometry.clone(),
-            site_axes, overlay_arrays, overlay, lineage, source })
+            site_axes, marks, overlay_arrays, overlay, lineage, source })
     }
 
     /// The archive of `recipe`, then the image `image(format)` renders (none
     /// without it): the written image and archive.
     fn finish(self, recipe: ValueMap, image: Option<&mut dyn FnMut(&str) -> Result<Vec<u8>>>) -> Result<(Option<PathBuf>, PathBuf)> {
-        let PreparedFigure { image_path, archive_path, data, site_geometry, site_axes, overlay_arrays, overlay, lineage, source } = self;
+        let PreparedFigure { image_path, archive_path, data, site_geometry, site_axes, marks, overlay_arrays, overlay, lineage, source } = self;
         let mut recipe = json_of(&Value::Map(recipe));
         recipe.insert("overlay", overlay);
         let mut source = source;
@@ -397,6 +402,7 @@ impl PreparedFigure {
         }
         let mut sections = Json::object([("plot", Json::object([("data", recipe)])), ("lineage", lineage), ("source", source)]);
         if !geometries.is_empty() { sections.insert(SAVED_GEOMETRIES, Json::object([("data", Json::Object(geometries))])); }
+        if let Some(marks) = marks { sections.insert(SAVED_SAMPLE_MARKS, Json::object([("data", marks)])); }
         let image_name = image_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let mut arrays = vec![("data".to_owned(), Entry::Dataset(data))];
         arrays.extend(overlay_arrays);

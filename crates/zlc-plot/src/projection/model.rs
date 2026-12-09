@@ -488,7 +488,8 @@ pub struct Source {
     /// `(start, latest)` absolute source ordinals of a history window.
     pub window: Option<(i128, i128)>,
     /// The read whose event records say which Point rows are marked (`sample_marks`): read only when a curve
-    /// against a Point axis is drawn from it. None for a saved Figure's dataset.
+    /// against a Point axis is drawn from it. None for a dataset read straight from a saved Figure's file
+    /// (`of_archived`); a Figure reopened in the viewer is read from its mounted run (`SAVED_SAMPLE_MARKS`).
     pub records: Option<ReadKind>,
 }
 
@@ -498,8 +499,33 @@ pub struct Source {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MarkedRows { pub beyond: Vec<usize>, pub unread: Vec<usize> }
 
+/// A saved Figure's section of its datasets' marked rows, by dataset key, each as an event record's
+/// `sample_marks`: written by the save where the read marks a row, put back on the reopened dataset's event
+/// (zlc-desktop `MountedArchive::mount`), so the reopened panel draws what the saved image shows. The saved
+/// lineage is never read to draw.
+pub const SAVED_SAMPLE_MARKS: &str = "sample_marks";
+
 impl MarkedRows {
     pub fn is_empty(&self) -> bool { self.beyond.is_empty() && self.unread.is_empty() }
+
+    /// As an event record's `sample_marks`: each kind's rows as `[first, last]` runs, a kind without a row left out.
+    pub fn record(&self) -> serde_json::Value {
+        fn runs(rows: &[usize]) -> Vec<[usize; 2]> {
+            let mut runs: Vec<[usize; 2]> = Vec::new();
+            for &row in rows {
+                match runs.last_mut() {
+                    Some(run) if run[1] + 1 == row => run[1] = row,
+                    _ => runs.push([row, row]),
+                }
+            }
+            runs
+        }
+        let mut record = serde_json::Map::new();
+        for (field, rows) in [("beyond", &self.beyond), ("unread", &self.unread)] {
+            if !rows.is_empty() { record.insert(field.into(), serde_json::json!(runs(rows))); }
+        }
+        serde_json::Value::Object(record)
+    }
 }
 
 impl Source {
