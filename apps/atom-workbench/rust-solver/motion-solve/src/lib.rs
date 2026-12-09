@@ -39,7 +39,7 @@ pub use scout::{Ladder, Scouted};
 use messages::{Clock, Outbox};
 use motion_atom::{Request, GROUND};
 use motion_core::units::SEED;
-use motion_model::{nodes_made, Model, Retained, Walked};
+use motion_model::{Model, Retained, Walked};
 use motion_step::{Fate, Outcome, Trajectory};
 use observe::Schedule;
 use result::{assemble, notes, Assembly};
@@ -102,10 +102,10 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
         // Each point's clock, from its first message on.
         let mut clocks: Vec<Option<Clock>> = vec![None; requests.len()];
         loop {
-            let left = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::CHECKPOINT);
+            let left = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::ALIVE);
             match rx.recv_timeout(left) {
                 Ok((point, Event::Message(message))) => {
-                    clocks[point].get_or_insert_with(|| Clock::new(nodes_made())).sent(&message);
+                    clocks[point].get_or_insert_with(|| Clock::new(messages::evidence())).sent(&message);
                     send(point, Event::Message(message));
                 }
                 Ok((point, ended)) => {
@@ -115,7 +115,7 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
                 Err(RecvTimeoutError::Timeout) => {
                     for (point, clock) in clocks.iter_mut().enumerate() {
                         let Some(clock) = clock.as_mut().filter(|c| c.due()) else { continue };
-                        if let Some(stage) = clock.resend(nodes_made()) {
+                        if let Some(stage) = clock.resend(messages::evidence()) {
                             let message = Message::Stage(stage);
                             clock.sent(&message);
                             send(point, Event::Message(message));
