@@ -41,8 +41,18 @@ fn the_first_rung_is_never_past_the_edge_nor_above_half_the_run() {
 #[test]
 fn the_scout_takes_each_groups_first_trajectory() {
     let scout = scout_numbers();
-    assert_eq!(scout.len(), SCOUT_GROUPS);
+    assert_eq!(scout.len(), scout_groups());
     assert!(scout.iter().enumerate().all(|(g, &n)| n == (g * GROUP) as u64));
+}
+
+/// The first level's groups are the product's batch floor in whole groups: no fewer trajectories than the unseen share
+/// asks, one group fewer would be fewer (76 → 10 groups, 80).
+#[test]
+fn the_first_levels_groups_are_the_unseen_counts_whole_groups() {
+    let n = unseen_count();
+    let g = scout_groups();
+    assert!((g * GROUP) as f64 >= n && (((g - 1) * GROUP) as f64) < n, "{g} groups for {n}");
+    assert_eq!((n, g), (76.0, 10));
 }
 
 #[test]

@@ -9,8 +9,8 @@
 //!   the initial ensemble's thermal speed, k the light pattern's largest wave number left in the trajectory model's
 //!   Doppler frame -- takes `STEP_SHARE` of T's allowance (`setup.rs`). The ladder's bottom the last rung of at most
 //!   `MOST_STEPS` steps; still unstable there, the request is refused with its message.
-//! - **What runs**: the first trajectory of each of the first `SCOUT_GROUPS` = 11 groups, in pairs at τ₀ and 2τ₀ -- the
-//!   same trajectory, the same jumps' draws, the same Brownian path; 11 groups match the pilot's 88 trajectories
+//! - **What runs**: the first trajectory of each of the first `scout_groups()` = 10 groups, in pairs at τ₀ and 2τ₀ --
+//!   the same trajectory, the same jumps' draws, the same Brownian path; the groups the pilot's first level runs
 //!   【R2 §2.3】. Both read at the outputs (FINAL §2.5). The pair reads the step error per look (the pilot's same
 //!   function, `pilot::pair`), from which the pilot takes its first level (`pilot::first_rung`): the rung below
 //!   the scout's where the pairs' own fates put 2τ₀ outside the asymptotic range (`pilot::outside`).
@@ -22,7 +22,7 @@ use crate::messages::{Outbox, Stage};
 use crate::product::{interim, Accounting};
 use crate::result::Assembly;
 use crate::observe::{time_run, Schedule};
-use crate::pilot::{fates_of, first_rung, outside, pair};
+use crate::pilot::{fates_of, first_rung, outside, pair, unseen_count};
 use crate::runs::Runner;
 use crate::tally::Tally;
 use crate::setup::Setup;
@@ -32,9 +32,16 @@ use motion_model::{Model, Walked};
 use motion_stats::Read;
 use motion_step::{stable, Outcome, Stability, Trajectory};
 
-/// The scout's groups: 11 of `GROUP`, the pilot's first 88 trajectories. Source: the spec (FINAL_8state_pipeline §2.2, §2.6;
-/// 【R2 §2.3】); its pairs read only the first level's choice, which the pilot's own reads then correct.
-pub(crate) const SCOUT_GROUPS: usize = 11;
+/// The scout's groups, and the pilot's first level's (FINAL_8state_pipeline §2.2, §2.6; 【R2 §2.3】): the fewest whole
+/// groups of `GROUP` with no fewer trajectories than the unseen share asks of a shown quantity (`pilot::unseen_count`:
+/// one that none of N trajectories shows is within its target from N = 76 on) -- the product's own floor on a batch,
+/// so one number: 10 groups, 80 trajectories. Before 2026-12-09 a constant 11 (88), the old engine's count, which
+/// left `STEP_SHARE` of the target to the step error and 4.47 % to the statistics; the stop leaves the statistics the
+/// whole target where nothing is seen. Its pairs read only the first level's choice, which the pilot's own reads then
+/// correct.
+pub(crate) fn scout_groups() -> usize {
+    (unseen_count() / GROUP as f64).ceil() as usize
+}
 
 /// The scout's result (spec §2).
 #[derive(Clone, Debug)]
@@ -118,9 +125,9 @@ pub(crate) fn ladder_by(length: f64, prior: f64, inside: &dyn Fn(f64) -> bool, o
     Ok(Ladder { length, rungs, stable: flags, first: 0 })
 }
 
-/// The scout's trajectory numbers: the first trajectory of each of the first `SCOUT_GROUPS` groups.
+/// The scout's trajectory numbers: the first trajectory of each of the first `scout_groups()` groups.
 pub(crate) fn scout_numbers() -> Vec<u64> {
-    (0..SCOUT_GROUPS).map(|g| (g * GROUP) as u64).collect()
+    (0..scout_groups()).map(|g| (g * GROUP) as u64).collect()
 }
 
 /// The work per µs of runs (spec §2): their counted work over the time they ran.
