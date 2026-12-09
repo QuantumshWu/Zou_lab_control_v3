@@ -1150,10 +1150,12 @@ function keepLastCheckpoint(cause:'stopped'|'failed'):void{
 }
 /** 停止: the running solve ends here and its last checkpoint stands as the result. What that leaves
  * missing (a full request's mean before its first checkpoint) is not asked for while these inputs
- * stand; other inputs solve again. */
-function stopSolve():void{
-  if(!currentSolverBusy())return;
-  keepLastCheckpoint('stopped');cancelObsoleteSolve();const key=requestKey(neededSolve());stoppedKey=key;requestedKey=key;
+ * stand; other inputs solve again. `whatever`: the solve running stops whatever the page shown needs (a scan's
+ * start); without it, only the solve of what the page shows. */
+function stopSolve(whatever=false):void{
+  const kind=currentSolverBusy()?neededSolve():whatever&&solverBusy&&running?running.kind:undefined;
+  if(!kind)return;
+  keepLastCheckpoint('stopped');cancelObsoleteSolve();const key=requestKey(kind);stoppedKey=key;requestedKey=key;
   if(view==='dynamics')renderDynamics(latestAnalysis);else refreshPopulationOnly();
   refreshStatus();if(showsResult())requestSolve();
 }
@@ -1428,7 +1430,7 @@ const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLa
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
   scanChanged:()=>{scanBusy=!!scanSection.state?.running;refreshStatus();if(view==='scan')renderScan();},
   // A scan and an evolution never run together: the evolution under way is stopped as 停止 stops it.
-  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve();}});
+  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve(true);}});
 $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
