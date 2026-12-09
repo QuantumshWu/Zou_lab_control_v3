@@ -53,6 +53,13 @@
         "crates/zlc-plot/src/projection/site_geometry.rs"
       ]
     },
+    "sample_marks": {
+      "owner": "Atom Workbench page through the plot service's run (apps/atom-workbench/src/plot-data.ts, scan.ts; crates/zlc-plot host/service.rs)",
+      "purpose": "the Point rows of this event whose estimated error is beyond its target (beyond) or has no number (unread), as [first, last] runs, written only when there is one",
+      "readers": [
+        "crates/zlc-plot/src/projection/model.rs"
+      ]
+    },
     "rearrangement": {
       "owner": "rearrangement_measurement (rearrangement_measurement/measurement.py)",
       "purpose": "one cycle's rearrangement: source and target sites, frames planned and played, timings, whether its quality gates accepted it and which maps missed them, the worst intensity ratios",

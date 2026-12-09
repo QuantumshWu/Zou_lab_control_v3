@@ -114,6 +114,39 @@ pub struct CurveData {
     pub group_by: Vec<AxisRef>,
     pub series: Vec<CurveSeries>,
     pub x_role: Option<Arc<str>>,
+    /// Where along x the source's events mark their samples (`Source::marked_rows`); none when nothing is marked.
+    pub marks: Option<Arc<SampleMarks>>,
+}
+
+/// The x spans of marked samples, in the x axis's canonical unit: each sample's span reaches half way to the
+/// nearest coordinate on either side (to the sample itself at an end), touching spans joined. `beyond`: samples whose
+/// estimated error is above its target; `unread`: samples whose error has no number.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SampleMarks { pub beyond: Vec<[f64; 2]>, pub unread: Vec<[f64; 2]> }
+
+impl SampleMarks {
+    /// The spans of `rows` of a Point axis whose coordinates are `coordinates` (a row without a finite coordinate
+    /// has no span).
+    pub fn spans(coordinates: &[f64], rows: &[usize]) -> Vec<[f64; 2]> {
+        let mut sorted: Vec<f64> = coordinates.iter().copied().filter(|x| x.is_finite()).collect();
+        sorted.sort_by(f64::total_cmp);
+        sorted.dedup();
+        let mut spans: Vec<[f64; 2]> = rows.iter().filter_map(|&row| coordinates.get(row).copied().filter(|x| x.is_finite())).map(|x| {
+            let at = sorted.partition_point(|&c| c < x);
+            let low = if at > 0 { (sorted[at - 1] + x) / 2.0 } else { x };
+            let high = sorted.get(at + 1).map_or(x, |&next| (x + next) / 2.0);
+            [low, high]
+        }).collect();
+        spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut joined: Vec<[f64; 2]> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match joined.last_mut() {
+                Some(last) if span[0] <= last[1] => last[1] = last[1].max(span[1]),
+                _ => joined.push(span),
+            }
+        }
+        joined
+    }
 }
 
 #[derive(Clone, Debug)]

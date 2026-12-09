@@ -40,7 +40,7 @@ import {SEMICLASSICAL_REGIME} from './solver-types.js';
 import {solveRefusal} from './tweezer.js';
 import {MOTION_AXES,motionRequest,motionTemperatureReading,setMotionTemperature} from './motion.js';
 import {PHOTON_AVERAGE,TEMPERATURE_WINDOW,lengthText,occupationWords} from './motion-text.js';
-import {distributionData,distributionSignal,distributions,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
+import {distributionData,distributionSignal,distributions,markRecord,occupationData,photonData,populationData,rootMeanSquare,temperatureData,timeAxisUnit,type DistributionKind,type PhotonMode,type PlotDataset} from './plot-data.js';
 import {Plots,type PlotPanel} from './plot-panels.js';
 import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
@@ -60,7 +60,7 @@ import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
-import {UNREAD,UNREAD_NOTE,errorPercent,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,temperatureUnread,unreadSentence} from './accuracy.js';
+import {UNREAD,UNREAD_NOTE,errorPercent,exceedsNote,largestError,ledgerRows,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,temperatureUnread,unreadSentence} from './accuracy.js';
 import {InlineName} from './inline-name.js';
 import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
@@ -1491,20 +1491,23 @@ function renderDynamics(a:Analysis):void{
   // The result's Datasets, every one of them whatever the view; a distribution's are its last listed time and,
   // when asked, one listed before it (this axis's own listing: an axis lists the samples it has atoms held at).
   const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
-  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS}),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
+  // Each plot shades its samples short of their target (zlc-plot's sample marks): the populations' beyond their
+  // tolerance or unread, the total temperature's unread.
+  const populationMarks=markRecord(sampleErrors(raw!)?sampleBeyond(raw!):[],sampleUnread(raw!));
+  const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS},populationMarks),...(motion?[temperatureData(times,motion,markRecord([],temperatureUnread(motion))),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
   const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:PLOT_SIZE,xUnit});
   const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
     :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE}]:[series('Populations','atom/populations')];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
-  // regime or above its targets (the plots themselves carry no accuracy mark).
+  // regime (where it is short of its targets the plots shade, with their own key).
   const reference=motion?.classical.map(inside=>!inside),outside=reference?.some(Boolean)?`<span title="k_BT &lt; ${SEMICLASSICAL_REGIME}ħω：${esc(REFERENCE_WORDS)}">验证范围外</span>`:'';
   const note=(words:string,why=''):string=>words?`<span class="population-legend"${why?` title="${esc(why)}"`:''}>${words}</span>`:'';
   const accuracy=(...words:string[])=>`<span class="population-legend plot-accuracy" id="plot-accuracy">${words.filter(Boolean).join('；')}</span>`;
   if(shown==='temperature'){
     // What each plot's quantity is, in its name's tooltip (ui-design.md §7: no standing sentence).
-    caption(note('T',`T = m·Var(v)/k_B（${TEMPERATURE_WINDOW}）`)+(photons?note('光子数',PHOTON_AVERAGE):'')+note('n̄',occupationWords(motion!))+accuracy(outside,temperatureUnread(motion).some(Boolean)?`T 误差${UNREAD}`:''));return;
+    caption(note('T',`T = m·Var(v)/k_B（${TEMPERATURE_WINDOW}）`)+(photons?note('光子数',PHOTON_AVERAGE):'')+note('n̄',occupationWords(motion!))+accuracy(outside));return;
   }
   if(distribution){
     const listing=distributions(motion!,distribution,distributionAxis),listed=listedOf(distribution,distributionAxis);
@@ -1516,8 +1519,7 @@ function renderDynamics(a:Analysis):void{
   const mean=result!.mean.converged&&result!.mean.populations?result!.mean:undefined,symbol=meanSymbol(raw);
   const long=mean?`<div class="form solver-readouts" id="population-mean" aria-label="${esc(symbol)}" title="时刻 T 的相位平均布居，不是瞬时布居">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}${id===singleInitialId()?'<span class="initial-tag">初态</span>':''}</span><span class="readout-edit">${populationValue(mean.populations![id]??NaN)}</span>`).join('')}</div>`+
     (mean.withinTolerance?'':note(mean.estimatedError===null?`${esc(symbol)} 误差${UNREAD}`:`${esc(symbol)} 误差 ${esc(errorPercent(mean.estimatedError))} &gt; ${esc(errorPercent(POPULATION_TOLERANCE))}`)):'';
-  const tolerance=resultTolerance(raw!),beyond=outsideRuns(sampleBeyond(raw!)).length>0&&!!sampleErrors(raw!),unread=sampleUnread(raw!).some(Boolean);
-  caption(long+accuracy(outside,beyond?`误差 &gt; ${errorPercent(tolerance)}`:'',unread?`误差${UNREAD}`:''));
+  caption(long+accuracy(outside));
 }
 /** The 沿 B shortcut the selected light's direction is now wears the active face. */
 function refreshDirectionStates():void{

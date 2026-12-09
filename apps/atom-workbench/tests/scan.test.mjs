@@ -6,6 +6,7 @@ import {SCAN_SIGNALS,endOnly,offeredPlan,pointShortfall,runScan,scanCurves,scanE
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
+import {markRecord} from '../dist/js/atom-workbench/src/plot-data.js';
 
 const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
 const sweep=()=>({unit:'MHz',values:[],range:{start:-26.2,stop:-21.7,count:10}});
@@ -133,9 +134,15 @@ test('a point\'s events are the result\'s end: the total temperature with its er
  const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
  const ends={states:Array.from({length:32},(_,i)=>.001*(i+1)),loss:.002,groups:{'F:ground:1':.011,'F:ground:2':.012}},states=buildFullMasterModel(exampleScene('pgc1d'),exampleScene('pgc1d').dynamics).states;
  const result={timesUs:[0,1000],states,populationAccuracy:{endErrors:ends},populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
-  lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
+  lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]},approximations:{}}};
  const events=scanEvents(2,7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
  assert.ok(events.every(e=>e.ordinal===2&&e.origin[0]===0&&e.origin[1]===7));
+ // A point within its targets has no record; one short of them marks its row in every event, each shortfall apart.
+ assert.ok(events.every(e=>e.record===undefined));
+ const short=scanEvents(2,7,true,curves,{...result,populationAccuracy:{endErrors:ends,beyond:[1]},motion:{...result.motion,temperatureTotalErrorUK:[null,null]}});
+ assert.ok(short.every(e=>JSON.stringify(e.record)===JSON.stringify({sample_marks:{beyond:[[7,7]],unread:[[7,7]]}})),JSON.stringify(short[0].record));
+ assert.deepEqual(markRecord([false,true,true,false,true],[false,false,false,false,false]),{sample_marks:{beyond:[[1,2],[4,4]]}});
+ assert.equal(markRecord([false],[false]),undefined);
  assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
  assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
  const shown=by[SCAN_SIGNALS.populations].values;
