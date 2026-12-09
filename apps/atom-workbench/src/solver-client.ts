@@ -12,21 +12,20 @@ export interface SolverFailureRecord {time:string;request:{clientId:string;seque
 class RequestFailure extends Error {constructor(message:string,readonly status:number,readonly code:string,readonly retryable:boolean){super(message);}}
 type Job={id:number;attempt:number;scene:Scene;settings:DynamicsSettings;meanOnly:boolean;includeMean:boolean;controller:AbortController;
   resolve:(value:DynamicsResult)=>void;reject:(error:Error)=>void;onProgress?:(value:DynamicsResult)=>void;onStage?:(stage:SolveStage)=>void;started:number;timer?:ReturnType<typeof setTimeout>};
-type ClientOptions={baseUrl?:string;debounceMs?:number;fetch?:typeof fetch;clientId?:string;onFailure?:(record:SolverFailureRecord)=>void};
+type ClientOptions={baseUrl?:string;fetch?:typeof fetch;clientId?:string;onFailure?:(record:SolverFailureRecord)=>void};
 
 /** The production solver is a native Rust process. QuTiP is an offline oracle only. */
 export class DynamicsClient {
   /** The solve or the batch in hand: one at a time. */
   private sequence=0;private current:Pick<Job,'controller'|'reject'|'timer'>|null=null;private disposed=false;
-  private readonly base:string;private readonly debounceMs:number;private readonly transport:typeof fetch;private readonly clientId:string;
+  private readonly base:string;private readonly transport:typeof fetch;private readonly clientId:string;
   lastRoundTripMs=0;
   private readonly onFailure:ClientOptions['onFailure'];
   constructor(options:ClientOptions={}){
     this.onFailure=options.onFailure;
     this.base=options.baseUrl??(globalThis.location?.protocol==='file:'?'http://127.0.0.1:4180':'');
-    this.debounceMs=options.debounceMs??60;this.transport=options.fetch??globalThis.fetch.bind(globalThis);
+    this.transport=options.fetch??globalThis.fetch.bind(globalThis);
     this.clientId=options.clientId??globalThis.crypto.randomUUID();
-    if(!Number.isFinite(this.debounceMs)||this.debounceMs<0)throw new Error('Invalid solver debounce interval.');
   }
   /** A solve: the trajectory with its mean (by default), the mean alone (`meanOnly`), or the
    * trajectory alone (`includeMean` false, its mean already at hand). `onProgress` takes each checkpoint, `onStage`
@@ -39,7 +38,7 @@ export class DynamicsClient {
     return new Promise((resolve,reject)=>{
       const job:Job={id,attempt:0,scene:structuredClone(scene),settings:structuredClone(settings),meanOnly:control.meanOnly??false,includeMean:control.includeMean??true,
         controller:new AbortController(),resolve,reject,onProgress:control.onProgress,onStage:control.onStage,started:performance.now()};
-      this.current=job;job.timer=setTimeout(()=>{job.timer=undefined;void this.run(job);},this.debounceMs);
+      this.current=job;void this.run(job);
     });
   }
   /** A scan's points as one batch (the worker's `batch`, main.rs): each the trajectory alone of its scene and

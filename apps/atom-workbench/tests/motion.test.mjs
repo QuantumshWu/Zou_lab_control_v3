@@ -219,7 +219,7 @@ test('the native payload carries the motion block with its trap beam, no device;
 });
 
 test('the client sends the motion with a trajectory alone, no device; no motion with a mean (the atom at rest) or without motion',async t=>{
-  const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),debounceMs:0,clientId:'motion'});t.after(()=>client.dispose());
+  const calls=[],client=new DynamicsClient({fetch:async(url,init)=>new Promise(resolve=>calls.push({resolve,body:JSON.parse(init.body)})),clientId:'motion'});t.after(()=>client.dispose());
   // The request of the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`): 11 samples over 1 ms.
   const scene=pgc();Object.assign(scene.dynamics,{samples:11,durationUs:1000});
   const pending=client.solve(scene,scene.dynamics,{includeMean:false});

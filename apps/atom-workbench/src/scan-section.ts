@@ -40,7 +40,7 @@ export class ScanSection {
   private stopped:(()=>void)|undefined;
   /** The scan's own solver client: the page's long-time mean (its own worker) may be solved beside a scan; an
    * evolution never is (the host's `starting`, and its 开始计算 off while a scan runs). */
-  private readonly solver=new DynamicsClient({debounceMs:0});
+  private readonly solver=new DynamicsClient();
   state:ScanState|undefined;
 
   constructor(private readonly host:ScanHost){

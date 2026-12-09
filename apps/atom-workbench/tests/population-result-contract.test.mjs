@@ -83,7 +83,7 @@ test('mean trace, positivity and complex-density gates hold in mean and finite r
 test('transport binds population accuracy to the fixed requested accuracy and the initial state',async t=>{
   const f=fixture();
   let reply=structuredClone(f.data),calls=0;reply.populationAccuracy.requestedTolerance=.001;reply.populationAccuracy.estimatedMaximumError=.0006;
-  const client=new DynamicsClient({clientId:'population-contract',debounceMs:0,fetch:async(_url,init)=>{
+  const client=new DynamicsClient({clientId:'population-contract',fetch:async(_url,init)=>{
     calls++;const body=JSON.parse(init.body);
     return new Response(JSON.stringify({...reply,request:body.request}),{headers:{'Content-Type':'application/json'}});
   }});t.after(()=>client.dispose());

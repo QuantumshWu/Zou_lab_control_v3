@@ -90,7 +90,7 @@ let notice:{text:string;word:StatusWord;until:number}|undefined;
 let failureRecords:SolverFailureRecord[]=[];
 try{const saved=JSON.parse(localStorage.getItem(`${STORAGE}-solver-failures`)??'[]');if(Array.isArray(saved))failureRecords=saved.slice(-5);}catch{}
 function rememberSolverFailure(record:SolverFailureRecord):void{failureRecords=[...failureRecords.slice(-4),record];try{localStorage.setItem(`${STORAGE}-solver-failures`,JSON.stringify(failureRecords));}catch{}}
-const solver=new DynamicsClient({debounceMs:0,onFailure:rememberSolverFailure}),analysisCache=new Map<string,Analysis>();
+const solver=new DynamicsClient({onFailure:rememberSolverFailure}),analysisCache=new Map<string,Analysis>();
 const treeOwners=new WeakMap<HTMLSelectElement,TreeCombo>();
 let initialTree:TreeCombo|undefined;
 let initialBody='';
