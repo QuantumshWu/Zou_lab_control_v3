@@ -19,16 +19,15 @@ const SCAN_OWNER='atom-scan';
 
 export class Plots {
   private readonly transport=new Transport(1);
-  private readonly board=new PanelBoard(this.transport,'plot-panels');
+  // The page places the panels and gives each its result: none is removed, none has a Signal or a Window to choose.
+  private readonly board=new PanelBoard(this.transport,'plot-panels',{placesPanels:true});
   /** What the plots could not do, in the engine's words: above the board, gone with the next command that is done. */
   private readonly refusal=document.createElement('p');
   /** The plots' node: the host puts it where the plots stand. */
   readonly root=document.createElement('div');
-  /** The panels the page's view asked for: what each was placed with -- its signal and its time unit -- by which
-   * command, and whether the operator has closed its card since. The document owns which panels stand: a closed
-   * one is not placed again while the view goes on asking for it; it is asked anew when the view asks again
-   * after having dropped it. */
-  private placed=new Map<string,{signal:string;xUnit?:string;request:number;closed:boolean}>();
+  /** The panels the page's view asked for: what each was placed with -- its signal and its time unit. Which panels
+   * stand is the page's alone (the board's host places them: a card has no × and no Remove). */
+  private placed=new Map<string,{signal:string;xUnit?:string}>();
   /** The Datasets last committed, as sent. */
   private committed='';
 
@@ -36,12 +35,7 @@ export class Plots {
     this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
     this.root.append(this.refusal,this.board.root);
     this.transport.attach({
-      state:state=>{
-        // A card the operator closed: commands are answered in order, so a state that answers a panel's
-        // placing or anything after it, and has no row for it, is one after its closing.
-        if(state.panels&&state.request!==undefined)for(const [id,panel] of this.placed)if(state.request>=panel.request&&!state.panels.some(row=>row.id===id))panel.closed=true;
-        this.board.accept(state);
-      },
+      state:state=>this.board.accept(state),
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
       shared:event=>this.board.shared(event),releaseMappings:mapping=>this.board.releaseMappings(mapping),
       changed:()=>{const words=this.transport.lastError;if(this.refusal.textContent!==words)this.refusal.textContent=words;this.refusal.hidden=!words;},
@@ -62,9 +56,9 @@ export class Plots {
   /** A result's Datasets and the panels now on the board. Datasets that differ from the last committed are
    * committed: one run, begun with every signal's declaration, one event each, sealed; none (`undefined`: the
    * panels show a scan's signals) leaves the last result's as they are. Panels no longer shown leave, new ones are
-   * placed, a panel shown another signal or time unit is told; one the operator closed stays closed. */
+   * placed, a panel shown another signal or time unit is told. */
   show(datasets:readonly PlotDataset[]|undefined,panels:readonly PlotPanel[]):void{
-    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){if(!old.closed)this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
+    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
     if(datasets){
       const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
       const text=JSON.stringify(run);
@@ -72,17 +66,16 @@ export class Plots {
     }
     for(const panel of panels){
       const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
-      let request=old?.request??0;
       // What each axis is in the picture is said, not left to the engine's choice: the Point axis is x and
       // the curves are groups, whatever the Point axis's role and however many curves there are.
       const point=panel.x??datasets?.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
       const semantic={kind:'curve',...(point===undefined?{}:{[`fate:point:${point}`]:'x'}),'fate:cell_data:curve':'group'};
-      if(!old)request=this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
-      else if(!old.closed){
+      if(!old)this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
+      else{
         if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
         if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});
       }
-      this.placed.set(panel.id,{signal:panel.signal,request,closed:old?.closed??false,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
+      this.placed.set(panel.id,{signal:panel.signal,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
     }
   }
 }

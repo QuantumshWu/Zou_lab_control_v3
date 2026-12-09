@@ -19,6 +19,12 @@ type DragFrame = { board: Map<string, GeomProxy>; ids: string[]; boardW: number;
 type Point = { x: number; y: number };
 /** A panel's Edit (`edit-<panel>`): drawn on its Edit page, never a card on the board. */
 export const isEdit = (id: string): boolean => id.startsWith("edit-");
+
+/** Whose the board's panels are. The Task Console's are the operator's: added, bound to a Signal and its
+ * Window of live shots, removed. A host that places each panel itself and gives it one result's data (the Atom
+ * Workbench) keeps all of that: its cards have no × and no Remove, and their Setting no Signal and no Window. */
+export interface BoardHost { readonly placesPanels: boolean }
+const OPERATOR: BoardHost = { placesPanels: false };
 /** A run's point review (`review-<node>`): its image on its own surface, never a board card. */
 export const isReview = (id: string): boolean => id.startsWith("review-");
 /** An SLM Editor's pictures (`slm-<device>-<plot>`): drawn in its window, never board cards. */
@@ -68,7 +74,7 @@ export class PanelBoard {
   /** Setting's Edit (v2 Panel Edit): the board's host opens the panel's Edit page. */
   onEdit: ((panel: string) => void) | null = null;
 
-  constructor(private transport: Transport, id = "panels") {
+  constructor(private transport: Transport, id = "panels", readonly host: BoardHost = OPERATOR) {
     this.root.id = id;
     this.root.classList.add("panel-board");
     this.root.setAttribute("aria-label", "Figure panels");
@@ -560,6 +566,7 @@ export class PanelView {
     const close = armable(button("×", () => {}, "destructive glyph square close"), "remove this panel",
       () => this.board.send({ action: "close_panel", panel: id }, "Closing panel…"));
     close.setAttribute("aria-label", `Close ${id}`);
+    close.hidden = board.host.placesPanels;
     const commands = element("div", "panel-commands");
     this.closeButton = close;
     commands.append(this.settingButton, close);
@@ -631,6 +638,7 @@ export class PanelView {
       this.board.send({ action: "close_panel", panel: this.id }, "Closing panel…");
     });
     this.removeButton = remove;
+    remove.hidden = this.board.host.placesPanels;
     // v2's Setting row: Edit holds the panel still on its current data, in a page of its own
     // (where its Save figure group saves it); a double click returns the view (v2's gestures).
     const edit = button("Edit", () => { this.setSettingsOpen(false); this.board.onEdit?.(this.id); });
@@ -909,14 +917,15 @@ export class PanelView {
     // stands where the plot's own spec declares one (its `bound` display row: a curve, a
     // histogram, a rolling, and a grid of curve or histogram cells), and only there: which
     // kinds have one is the plotting owner's to say, never a list kept here.
-    const window: Control | null = panel.binding && (panel.controls ?? []).some(control => control.bound)
-      ? { section: "binding", name: "window", label: "Window", kind: "integer", value: panel.binding.window, minimum: 1, required: true } : null;
+    const binding = this.board.host.placesPanels ? undefined : panel.binding;
+    const window: Control | null = binding && (panel.controls ?? []).some(control => control.bound)
+      ? { section: "binding", name: "window", label: "Window", kind: "integer", value: binding.window, minimum: 1, required: true } : null;
     const controls: Control[] = [
-      ...(panel.binding ? [
-        { section: "binding", name: "signal", label: "Signal", kind: "choice", value: panel.binding.signal,
+      ...(binding ? [
+        { section: "binding", name: "signal", label: "Signal", kind: "choice", value: binding.signal,
           // The live board's picker is v2's tree (its producers' signals); a viewer's lists its data.
           ...(this.board.boardPanel(this.subject)?.signal_tree ? { tree: this.board.boardPanel(this.subject)!.signal_tree }
-            : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || panel.binding.signal)) }) },
+            : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || binding.signal)) }) },
       ] satisfies Control[] : []),
       // v2 PanelEditorView's Panel card has no Cell kind (the Setting frame's has).
       ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind"))).flatMap(control => {
