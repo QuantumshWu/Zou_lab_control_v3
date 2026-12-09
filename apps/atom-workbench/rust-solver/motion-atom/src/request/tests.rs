@@ -143,6 +143,20 @@ fn a_native_line_maps_onto_its_request_and_its_faults_are_refused() {
     unread["model"]["motion"]["beams"][1]["intensityMWcm2"] = json!(-1);
     unread["model"]["motion"]["beams"][1]["outsideShift"] = json!({"real": [], "imag": []});
     assert_eq!(Request::from_native(&unread), Ok(r.clone()));
+    // The quantities the solver controls: every one where none is named; else those named, each once.
+    let controls = |names: Value| {
+        let mut line = native(&r);
+        line["options"]["control"] = names;
+        Request::from_native(&line)
+    };
+    assert_eq!(r.control, crate::Control::ALL);
+    assert_eq!(controls(json!(["populations", "temperature", "loss"])), Ok(r.clone()));
+    assert_eq!(controls(json!(["temperature"])).unwrap().control, crate::Control { temperature: true, loss: false, populations: false });
+    assert_eq!(controls(json!([])).unwrap().control, crate::Control { temperature: false, loss: false, populations: false });
+    for names in [json!(["temperature", "temperature"]), json!(["photons"]), json!("temperature"), json!([1])] {
+        let e = controls(names).expect_err("not a list of the names");
+        assert!(e.contains("options.control"), "{e}");
+    }
     let refused = |change: &dyn Fn(&mut Value), says: &str| {
         let mut line = native(&sample());
         change(&mut line);

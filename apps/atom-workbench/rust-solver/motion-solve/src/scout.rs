@@ -44,7 +44,8 @@ pub struct Scouted {
     pub companions: Vec<Outcome>,
     /// τ₀ (µs).
     pub tau: f64,
-    /// The τ/2τ step-error readings per look (`pilot::pair`).
+    /// The τ/2τ step-error readings (`pilot::pair`) of the controlled quantities' looks (`looks::controlled`): the
+    /// pilot's first level is theirs.
     pub step_reads: Vec<Read>,
     /// Every trajectory's `Outcome::walked` reduced in trajectory order (`13_node.md` §2.4): the tables' purchase.
     pub walked: Walked,
@@ -141,7 +142,8 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let tau = ladder.rungs[rung];
     let numbers = scout_numbers();
     let assembly = Assembly { method: "侦察中".into(), ..Assembly::default() };
-    let accounting = Accounting { model, errors: None, settled: None };
+    let control = runner.setup.request.control;
+    let accounting = Accounting { control, model, errors: None, settled: None };
     let mut progress = Progress::default();
     let mut runs = Vec::new();
     let mut fine = Tally::of_schedule(runner.schedule, runner.setup.initial());
@@ -166,24 +168,25 @@ pub(crate) fn scout(runner: &Runner, model: &Model, ladder: &Ladder, outbox: &mu
     let companions: Vec<Outcome> = paired.iter().map(|(_, o)| o.clone()).collect();
     let read = pair(runner.setup.hbar_over_mass, runner.schedule, &fine, &coarse, None);
     work += read.work;
+    let step_reads: Vec<Read> = read.looks.iter().zip(&read.reads).filter(|(l, _)| crate::looks::controlled(control, l.quantity)).map(|(_, r)| *r).collect();
     motion_core::trace::line("scout", || {
-        let tau_star = ladder.rungs[first_rung(ladder, tau, &read.reads)];
+        let tau_star = ladder.rungs[first_rung(ladder, tau, &step_reads)];
         let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
         format!(
-            "τ {tau} µs, {} pairs, steps τ {} + 2τ {}, jumps {}; the pairs' verdict {:?} ({} looks): the pilot's first level τ {tau_star} µs; work {:.3e}",
+            "τ {tau} µs, {} pairs, steps τ {} + 2τ {}, jumps {}; the pairs' verdict {:?} ({} controlled looks): the pilot's first level τ {tau_star} µs; work {:.3e}",
             runs.len(),
             steps(&runs),
             steps(&paired),
             runs.iter().map(|(_, o)| o.jumps).sum::<u64>(),
-            crate::pilot::step_verdict(&read.reads),
-            read.reads.len(),
+            crate::pilot::step_verdict(&step_reads),
+            step_reads.len(),
             work.0
         )
     });
     // The walked nodes of the scout's trajectories, reduced in their numbers' order (`18_solve.md` §2): the tables'
     // samples and low end.
     let walked = Walked::reduce(runs.iter().map(|(_, o)| &o.walked));
-    Ok((Scouted { runs, companions, tau, step_reads: read.reads, walked }, work))
+    Ok((Scouted { runs, companions, tau, step_reads, walked }, work))
 }
 
 /// The schedule's length is the ladder's: a convenience for the stages.

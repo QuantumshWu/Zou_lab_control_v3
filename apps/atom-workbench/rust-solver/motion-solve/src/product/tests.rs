@@ -63,3 +63,27 @@ fn a_rebooked_ledger_sets_the_rows_a_alone() {
     assert_eq!(got[1], rebook.looks[1], "not a row: as built");
     assert!(got[2].account.model.is_nan() && got[2].read.x.is_nan(), "a row not read: no number");
 }
+
+/// The rebooked looks -- what the pilot's count and the model error's pricing read -- are the controlled quantities'
+/// alone (`looks::controlled`), in the ledger's order.
+#[test]
+fn only_the_controlled_quantities_looks_are_rebooked() {
+    use motion_atom::Control;
+    let estimate = motion_stats::Estimate { value: 0.1, se: Some(0.01), groups: 11 };
+    let pending: Vec<Pending> = [Quantity::Row(0), Quantity::Row(1), Quantity::Loss, Quantity::Temperature]
+        .into_iter()
+        .map(|quantity| Pending { output: 1, t: 2.0, quantity, estimate, target: 0.05, strict: 0.001, parts: [("", 0.0); 4], step: 0.002 })
+        .collect();
+    let tally = Tally::default();
+    let of = |control| Rebook::of(pending.clone(), &tally, control);
+    let all = of(Control::ALL);
+    assert_eq!(all.looks.iter().map(|l| l.quantity).collect::<Vec<_>>(), pending.iter().map(|p| p.quantity).collect::<Vec<_>>());
+    assert_eq!(all.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1]);
+    let t = of(Control { temperature: true, loss: false, populations: false });
+    assert_eq!(t.looks, [all.looks[3]]);
+    assert!(t.rows.is_empty());
+    let rows = of(Control { temperature: false, loss: false, populations: true });
+    assert_eq!(rows.looks, all.looks[..2]);
+    assert_eq!(rows.rows, all.rows);
+    assert!(of(Control { temperature: false, loss: false, populations: false }).looks.is_empty());
+}
