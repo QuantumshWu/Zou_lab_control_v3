@@ -12,7 +12,7 @@ use super::blake2s::blake2s;
 use super::core::{Kind, Renderer};
 use super::envelope::{bounded_isolated_points, pixel_columns, thinned_to_columns};
 use super::labels::{literal_text, quantity_label, state_label};
-use super::limits::{curve_x_limits, data_limits};
+use super::limits::{curve_x_limits, data_limits, widened_for_bars};
 use super::mpl::axes::{AxesModel, Child, ChildId, LineArtist, SegmentArtist, TextArtist, TextFrame, TickPolicy, TickSignature, OffsetPin};
 use super::mpl::color;
 use crate::configuration::{DisplayState, Interaction, PlotSpec, Presentation, SeriesTarget, Value};
@@ -276,7 +276,7 @@ impl Renderer {
                 extremes[2] = py_min(extremes[2], s.ylow);
                 extremes[3] = py_max(extremes[3], s.yhigh);
             }
-            let mut x_limits = if extremes[0].is_finite() { curve_x_limits(&extremes[..2]) } else { None };
+            let mut x_limits = if extremes[0].is_finite() { curve_x_limits(&extremes[..2]).map(|limits| self.covering_bars(axes, &series, limits)) } else { None };
             let y_range = if extremes[2].is_finite() { data_limits(&extremes[2..]) } else { None };
             let y_limits = match limits {
                 Some((x, y)) => { x_limits = Some(x); y }
@@ -376,6 +376,17 @@ impl Renderer {
     pub(crate) fn apply_line_data(&mut self, axes: usize, line: ChildId, x: Arc<Vec<f64>>, y: Arc<Vec<f64>>, isolated_glyphs: bool) {
         self.curve.sources.insert((axes, line), LineSource { axes, x: x.clone(), y: y.clone(), isolated_glyphs });
         self.set_enveloped_line(axes, line, &x, &y, isolated_glyphs);
+    }
+
+    /// The automatic x limits of curves, covering their bars where a series has any (`widened_for_bars`): a bar's
+    /// reach is its cap's half width and its line's (`draw_segments`), and a pixel for the frame's own line. A linear
+    /// axis alone: on another scale the reach is no constant length of the data.
+    fn covering_bars(&self, axes: usize, series: &[PreparedSeries], limits: (f64, f64)) -> (f64, f64) {
+        if !series.iter().any(|item| item.band.is_some()) || !matches!(self.axis_scale(axes, true), super::scale::AxisScale::Linear) { return limits; }
+        let (policy, dpi) = (&self.style.render, self.fig.dpi);
+        let b = self.fig.axes[axes].bbox_exact(self.fig.size_inches, dpi);
+        let reach = policy.uncertainty_bar_capsize_pt.max(0.0) * dpi / 72.0 + (policy.uncertainty_bar_linewidth * dpi / 144.0).max(0.5) + 1.0;
+        widened_for_bars(limits, reach, b[2] - b[0])
     }
 
     /// `_pixel_columns(axes)`: the x window an axes shows and its envelope columns.
@@ -500,7 +511,7 @@ impl Renderer {
         match limits {
             Some((x, y)) => { self.set_xlim(axes, x); self.set_ylim(axes, y); }
             None => {
-                let xlim = x_limits.or_else(|| if extremes[0].is_finite() { curve_x_limits(&extremes[0..2]) } else { None });
+                let xlim = x_limits.or_else(|| if extremes[0].is_finite() { curve_x_limits(&extremes[0..2]).map(|limits| self.covering_bars(axes, series, limits)) } else { None });
                 let y_range = if extremes[2].is_finite() { data_limits(&extremes[2..4]) } else { None };
                 if let Some(xlim) = xlim { self.set_xlim(axes, xlim); }
                 let y_limits = self.resolve_curve_y_limits(key, y_range, state);
