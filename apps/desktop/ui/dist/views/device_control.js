@@ -165,8 +165,13 @@ export class DeviceControlView {
             row.field.update(this.desiredSpec(row), request, failed);
             if (row.outside && row.field.input instanceof HTMLInputElement)
                 row.field.input.classList.add("invalid");
-            // A reading shown rounded ("≈ -23.98 dBm") says every digit in its tooltip.
-            setElided(row.current, spec.current_text, spec.current_exact ?? spec.current_text);
+            // A reading shown rounded ("≈ -23.98 dBm") says every digit in its tooltip; an on/off one has its dot.
+            setElided(row.currentWords, spec.current_text, spec.current_exact ?? spec.current_text);
+            const flag = typeof spec.current === "boolean";
+            if (row.currentDot.hidden === flag)
+                row.currentDot.hidden = !flag;
+            if (flag)
+                setState(row.currentDot, spec.current ? "running" : "idle");
             // The range gives way before the window scrolls (ends in an ellipsis): its tooltip says it whole, every digit.
             setElided(row.limits, spec.limits_text, spec.limits_text ? `${spec.limits_exact ?? spec.limits_text}\n${LIMITS_TIP}` : LIMITS_TIP);
             // Absent, not disabled: a field with no live write leaves its cell empty.
@@ -181,8 +186,9 @@ export class DeviceControlView {
                     : waiting ? ["Queued latest", "task"]
                         : row.outside ? ["Outside its bounds", "error"]
                             : row.error ? [row.error, "error"]
-                                : row.applied && spec.editable ? [row.applied, "idle"]
-                                    : [spec.status, spec.severity];
+                                : this.pending(row) ? ["Not applied", "warning"]
+                                    : row.applied && spec.editable ? [row.applied, "idle"]
+                                        : [spec.status, spec.severity];
             setState(row.dot, word);
             setState(row.status, word);
             row.status.textContent = words;
@@ -251,7 +257,11 @@ export class DeviceControlView {
         const reason = row.unitRequest !== null ? "Reading the new unit" : spec.editable ? "" : spec.reason || "Read only";
         // A reason the page says once (above the table) holds the row; one of its own is said under it.
         return { ...spec, value: row.draft !== undefined ? row.draft : spec.desired, ...(this.sharedReasons.has(reason) ? { held: reason } : { unavailable_reason: reason }),
-            spin: true, inexact: true };
+            spin: true, inexact: true, pending: this.pending(row) };
+    }
+    /** Desired written and not yet the device's: differs from its reading, and no Apply has taken it since the edit. */
+    pending(row) {
+        return row.spec.editable && row.draft !== undefined && row.draft !== row.spec.current && !row.applied;
     }
     makeRow(spec) {
         const row = {};
@@ -305,6 +315,9 @@ export class DeviceControlView {
             },
         });
         row.current = element("span", "control-current");
+        row.currentDot = statusDot();
+        row.currentWords = element("span", "status-text");
+        row.current.append(row.currentDot, row.currentWords);
         row.limits = element("span", "note control-limits");
         row.liveCell = element("span", "control-live");
         row.live = switchButton(on => { row.liveOn = on; if (!on)

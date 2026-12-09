@@ -104,7 +104,9 @@ try {
    t.project(inDbm(),read.id);await fitted();
    equal(t.input().value,'≈ -23.98','rounded reading in Desired');
    const current=t.row().querySelector('.control-current'),limits=t.row().querySelector('.control-limits');
-   equal([current.textContent,current.title],['≈ -23.98 dBm','-23.97940008672037 dBm'],'readback and its tooltip');
+   const words=current.querySelector('.status-text');
+   equal([words.textContent,words.title],['≈ -23.98 dBm','-23.97940008672037 dBm'],'readback and its tooltip');
+   assert(current.querySelector('.dot').hidden,'a number reading has no dot');
    assert(limits.title.startsWith('-40 dBm to 13.010299956639813 dBm\n'),'limits tooltip lacks every digit');
    assert(t.apply().disabled,'Apply enabled on the reading');
    t.input().focus();equal(t.input().value,'-23.97940008672037','focus did not put the whole value back');
@@ -266,6 +268,24 @@ try {
    t.view.update({...device,state:'closed',commands:[]});equal(buttons().length,0,'a closed device keeps its buttons');
  });
  await check('ordinary forms still commit only on Enter/change',async()=>{const calls=[];const field=new Field('normal',{name:'x',kind:'number',label:'x',value:1},{commit:v=>{calls.push(v);return 1}});document.body.append(field.root);field.input.value='2';field.input.dispatchEvent(new Event('input'));await wait();equal(calls,[],'ordinary form live mutation');field.input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));equal(calls,[2],'ordinary Enter')});
+ await check("an on/off written and not applied says so, apart from the device's reading, until Apply takes it",async()=>{
+   const t=setup({live:false,fields:[{kind:'boolean',allow_none:false,current:false,desired:false,current_text:'Off',live_write:false,limits_text:''}]});
+   const cell=()=>t.row().querySelector('.field-control'),status=()=>t.row().querySelector('.control-status .status-text').textContent;
+   const dot=t.row().querySelector('.control-current .dot');
+   equal([dot.hidden,dot.dataset.state,status(),cell().classList.contains('pending')],[false,'idle','Ready',false],'the reading Off, nothing waiting');
+   cell().querySelector('.switch').click();await wait();
+   equal([status(),cell().classList.contains('pending'),t.writes().length],['Not applied',true,0],'flipped on, not applied');
+   equal(t.row().querySelector('.control-current .status-text').textContent,'Off','the reading still Off');
+   t.apply().click();await wait();
+   equal([status(),cell().classList.contains('pending')],['Applying',true],'on its way');
+   t.ack(t.writes()[0].id,true);t.project({frequency:{current_text:'On'}});await wait();
+   equal([status(),cell().classList.contains('pending'),dot.dataset.state],['Applied',false,'running'],'applied: the reading On');
+ });
+ await check('a number written and not applied says so too',async()=>{
+   const t=setup({live:false});
+   t.type('7');await wait();
+   equal([t.row().querySelector('.control-status .status-text').textContent,t.row().querySelector('.field-control').classList.contains('pending')],['Not applied',true],'typed, not applied');
+ });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
 } catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}
 </script>

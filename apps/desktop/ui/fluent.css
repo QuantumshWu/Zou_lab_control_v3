@@ -422,6 +422,10 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
   --spin-trailing: max(0px, calc(var(--pulse-badge-right) + var(--pulse-badge) - 2 * var(--edge) - var(--combo-width))); }
 .spin.badged > .pulse-badge { right: var(--pulse-badge-right); }
 .spin.badged[data-tone="scan"] > input { border-color: var(--orange); color: var(--orange-dark); }
+/* A value written and not yet applied (FieldSpec.pending): its box framed, its switch's track rimmed inside its
+ * own edge, in the warning dot's colour, as the row's "Not applied" says beside it. */
+.field-control.pending input, .field-control.pending select { border-color: var(--orange); }
+.field-control.pending .switch .track { box-shadow: inset 0 0 0 var(--pending-ring) var(--orange); }
 /* _StepChip: the step one notch moves by, left of the stepper -- a quiet
  * ghost in the chip's smaller font; under the pointer an ACCENT_TINT pill in
  * TEXT ink, SELECTED held down; disabled with its box.  The digits end the

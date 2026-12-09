@@ -166,9 +166,9 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .column-heading.centre { justify-content: center; }
 /* A heading over fields starts where their text does (as the Pulse tables' heads). */
 .column-heading.field { padding-left: var(--field-text-inset); }
-/* ElidedLabel(align right): a reading longer than its column ends in an ellipsis. */
-.control-current { height: var(--control); align-content: center; padding-bottom: var(--cap-lift); text-align: right;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* ElidedLabel(align right): a reading longer than its column ends in an ellipsis; an on/off reading
+ * leads with its dot, as a status does, so it reads as the device's state and never as the switch's label. */
+.control-current { display: flex; align-items: center; justify-content: flex-end; gap: var(--dot-gap); min-width: 0; font-variant-numeric: tabular-nums; }
 /* A range wider than the window leaves for it ends in an ellipsis (its tooltip says it whole). */
 .control-limits { padding-bottom: var(--cap-lift); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .control-live { display: flex; justify-content: center; }

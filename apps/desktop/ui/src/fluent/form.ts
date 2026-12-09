@@ -80,6 +80,9 @@ export type FieldSpec = {
   inexact?: boolean;
   /** A number a scan can sweep: its box carries the scan slot's badge (badge.ts), on while a scan axis sweeps it. */
   scan?: boolean;
+  /** A value written here and not yet applied to what it stands for (a device's Desired before its Apply): the
+   * control wears the warning ink until it is. */
+  pending?: boolean;
 };
 
 /** Units set in fixed notches, by spelling: the notch. */
@@ -340,6 +343,7 @@ export class Field {
     // _fit_label: a label wider than the column the form gives it keeps its start and its end.
     setMiddle(this.label, words, "none");
     setTitle(this.label, spec.description || spec.label);
+    this.cell.classList.toggle("pending", Boolean(spec.pending));
     if (this.slot) {
       drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
       const holder = this.slot.parentElement!;

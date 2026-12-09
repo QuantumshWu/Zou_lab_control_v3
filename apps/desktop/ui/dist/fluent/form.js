@@ -282,6 +282,7 @@ export class Field {
         // _fit_label: a label wider than the column the form gives it keeps its start and its end.
         setMiddle(this.label, words, "none");
         setTitle(this.label, spec.description || spec.label);
+        this.cell.classList.toggle("pending", Boolean(spec.pending));
         if (this.slot) {
             drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
             const holder = this.slot.parentElement;
