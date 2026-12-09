@@ -20,6 +20,9 @@
 //!   `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
 //!   output where the total T is beyond its target or unread makes it partial as well, its `reason` saying so --
 //!   `motion_short`.
+//!   `endErrors`: the last sample's error of each state (`states`, 32) and of the loss (`loss`) -- that look's
+//!   whole account, a state's grown by its own change in the projection; null where unread or without a look (an atom
+//!   held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
 //! - `diagnostics`: `engine`, `traceError` -- |ΣP + L − 1| -- and `initialStateError` of the rows before the
 //!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond
 //!   its target, any quantity), `hints` (what the result cannot judge or holds otherwise), `note` --, and on a
@@ -51,7 +54,7 @@ use motion_atom::{Request, MEAN_HORIZONS_US, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_core::{eigh, Mat, C64};
 use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
-use motion_stats::{Distributions, Ledger, Total};
+use motion_stats::{Distributions, Ledger, Quantity, Total};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -265,6 +268,14 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
         result["populationAccuracy"] = json!({"status": if converged {"estimated-converged"} else {"estimated-partial"}, "requestedTolerance": POPULATION_TARGET,
             "sampleErrors": errors, "estimatedMaximumError": estimated,
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}});
+        // The end's errors, one a state and the loss's (`endErrors`): each look's whole account at the last sample, a
+        // state's grown by its own change in the projection; null where the look is unread or there is none.
+        let last = times.len() - 1;
+        let of = |q: Quantity| solution.approximations.looks().iter().find(|l| l.output == last && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
+        if last > 0 {
+            let states: Vec<Option<f64>> = (0..STATES).map(|s| of(Quantity::Row(s)).map(|e| e + (populations[last][s] - rows[last][s]).abs())).collect();
+            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": of(Quantity::Loss)});
+        }
     }
     if !solution.means.is_empty() {
         let (entries, diagnostics) = mean_fields(&solution.means, named_mean, &indices, &solution.method)?;

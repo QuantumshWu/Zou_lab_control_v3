@@ -53,7 +53,10 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
     signal(SCAN_SIGNALS.populations,{name:'Population'},'state',curves.map(id=>labels[id]??id))];
 }
 /** The events of the point at row `row` of the plan, the `ended`-th of the scan to end (from 0): the result's last
- * sample; a point with no result (refused, failed) is absent in every signal. The row is the events' place in the
+ * sample; a point with no result (refused, failed) is absent in every signal. The total temperature and every
+ * population curve carry their error (`sigma`): a state's and the loss's as the result gives them
+ * (`populationAccuracy.endErrors`), a group's the sum of its states' -- a bound, whatever their signs --, none where
+ * one of them has none. The row is the events' place in the
  * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
  * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. */
 export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
@@ -66,10 +69,17 @@ export function scanEvents(ended:number,row:number,motion:boolean,curves:readonl
     const members=POPULATION_GROUPS.find(group=>group.id===id)?.members??[id];
     return members.reduce((sum,state)=>sum+(result.populations[state]?.[last]??0),0);
   };
+  const ends=result?.populationAccuracy?.endErrors,place=new Map(result?.states.map((state,i)=>[state.id,i]));
+  const error=(id:string):number|null=>{
+    if(!ends)return null;
+    if(id===LOSS_CURVE.id)return ends.loss;
+    const members=POPULATION_GROUPS.find(group=>group.id===id)?.members??[id];
+    return members.reduce<number|null>((sum,state)=>{const e=ends.states[place.get(state)??-1];return sum===null||e===null||e===undefined?null:sum+e;},0);
+  };
   return [...(motion?[event(SCAN_SIGNALS.temperature,[at(m?.temperatureTotalUK)],[at(m?.temperatureTotalErrorUK)]),
     event(SCAN_SIGNALS.axes,MOTION_AXES.map((_,k)=>at(m?.temperatureUK[k]))),event(SCAN_SIGNALS.occupation,MOTION_AXES.map((_,k)=>at(m?.meanOccupation[k]))),
     event(SCAN_SIGNALS.photons,[d2,d1,d2===null||d1===null?null:d2+d1])]:[]),
-    event(SCAN_SIGNALS.populations,curves.map(population))];
+    event(SCAN_SIGNALS.populations,curves.map(population),curves.map(error))];
 }
 
 /** The scene at one point of a scan: a copy with each axis's value written to its knob (`values` in the plan's

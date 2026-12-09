@@ -346,6 +346,22 @@ mod tests {
         let hints = &result["diagnostics"]["approximations"]["hints"];
         assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("原子全部丢失")))), "{hints}");
     }
+    /// A result carries its end's errors: one a state -- none above the end sample's error, the largest of them grown
+    /// by the projection's metric -- and the loss's, which an atom held at the focus has none of.
+    #[test]
+    fn a_result_carries_the_error_of_each_state_at_its_end() {
+        let mut line = scene("R1_TWEEZER", 10., 5);
+        let motion = line["model"]["motion"].as_object_mut().unwrap();
+        motion.remove("axis");
+        motion.remove("temperatureUK");
+        let out = request(line);
+        let accuracy = &out["result"]["populationAccuracy"];
+        let (end, total) = (&accuracy["endErrors"], accuracy["sampleErrors"][4].as_f64().unwrap());
+        let states = end["states"].as_array().unwrap();
+        assert_eq!(states.len(), 32);
+        assert!(states.iter().all(|e| e.as_f64().is_some_and(|e| (0.0..=total + 1e-15).contains(&e))), "{end} against {total}");
+        assert!(end["loss"].is_null(), "{end}");
+    }
     /// A batch answers each of its points as that point ends -- the result of the point's own solve, or its refusal
     /// while the others run --, then itself with how many points it had.
     #[test]

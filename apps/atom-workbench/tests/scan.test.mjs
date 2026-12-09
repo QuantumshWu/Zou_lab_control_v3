@@ -4,6 +4,7 @@ import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
 import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
+import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 
 const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
@@ -116,13 +117,21 @@ test('a point\'s events are the result\'s end: the total temperature with its er
  assert.ok(signals.every(s=>s.storage==='finite'&&s.scan.axes===signals[0].scan.axes||s.scan.axes.length===2));
  assert.deepEqual(scanSignals(axes,false,curves,{}).map(s=>s.signal),[SCAN_SIGNALS.populations]);
  const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
- const result={timesUs:[0,1000],populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
+ const ends={states:Array.from({length:32},(_,i)=>.001*(i+1)),loss:.002},states=buildFullMasterModel(exampleScene('pgc1d'),exampleScene('pgc1d').dynamics).states;
+ const result={timesUs:[0,1000],states,populationAccuracy:{endErrors:ends},populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
   lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
  const events=scanEvents(2,7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
  assert.ok(events.every(e=>e.ordinal===2&&e.origin[0]===0&&e.origin[1]===7));
  assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
  assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
  const shown=by[SCAN_SIGNALS.populations].values;
+ // Each curve's error: a state's its own, the loss's its own, a group's the sum of its states'; none where one is unread.
+ const sigma=by[SCAN_SIGNALS.populations].sigma,at=id=>ends.states[states.findIndex(s=>s.id===id)];
+ assert.equal(sigma[curves.indexOf('loss')],.002);
+ assert.ok(Math.abs(sigma[curves.indexOf('F:ground:2')]-[-2,-1,0,1,2].reduce((sum,m)=>sum+at(`ground-2-${m}`),0))<1e-15);
+ const unread=scanEvents(0,0,true,curves,{...result,populationAccuracy:{endErrors:{...ends,states:ends.states.map((e,i)=>states[i].id==='ground-2-0'?null:e)}}}).at(-1).sigma;
+ assert.equal(unread[curves.indexOf('F:ground:2')],null);assert.ok(unread[curves.indexOf('F:ground:1')]>0);
+ assert.ok(scanEvents(0,0,true,curves,{...result,populationAccuracy:undefined}).at(-1).sigma.every(e=>e===null));
  assert.equal(shown[curves.indexOf('F:ground:2')],1);assert.equal(shown[curves.indexOf('loss')],.01);assert.equal(shown.length,signals.at(-1).cell[0].labels.length);
  for(const event of scanEvents(0,3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
 });
