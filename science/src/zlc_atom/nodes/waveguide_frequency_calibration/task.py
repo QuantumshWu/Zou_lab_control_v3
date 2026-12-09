@@ -527,10 +527,11 @@ class WaveguideFrequencyCalibration:
             others = [other for other in range(len(lines)) if other != site]
             # Light in another waveguide counts against this one's in the proportion of their own peaks: equalized,
             # every waveguide's own light is the same; else each plays at the test amplitude, as the coarse sweep did.
-            weights = tuple(1. if self.settings.equalize else
-                            float(heights[site] / heights[other]) if heights[other] > 0 else 0. for other in others)
+            # The coarse sweep played every site at the test amplitude: its light is weighed by the peaks either way.
+            peaks = [float(heights[site] / heights[other]) if heights[other] > 0 else 0. for other in others]
+            weights = tuple(1. if self.settings.equalize else weight for weight in peaks)
             key = lambda hz: (hz, amplitudes[site])
-            return Neighbours(tuple(lines[other] for other in others), weights,
+            return Neighbours(coarse[:, others] * np.asarray(peaks), weights,
                               lambda hz, count: np.asarray(measured[key(hz)][:count])[:, others])
 
         revision = 1  # the declaration's

@@ -163,78 +163,272 @@ def _loss(distance, narrowest):
 class Neighbours:
     """The other waveguides as minimal cross-talk weighs them.
 
-    ``lines``: each one's line (centre, width) from the coarse sweep; ``weights``: what its light counts for
-    against this site's; ``light(hz, count)``: their light in this site's first ``count`` exposures at ``hz``,
-    an array (count, len(lines)) -- every exposure measures every site."""
-    lines: tuple[tuple[float, float], ...]
+    ``coarse``: their light in the coarse sweep, one column each in its order and each already weighted against
+    this site's as the coarse sweep played them all at one amplitude; ``weights``: what each one's light in this
+    site's exposures counts for against this site's; ``light(hz, count)``: their light in this site's first
+    ``count`` exposures at ``hz``, an array (count, len(weights)) -- every exposure measures every site."""
+    coarse: np.ndarray
     weights: tuple[float, ...]
     light: Callable[[int, int], np.ndarray]
 
 
-#: Parameter draws that carry the fits' uncertainty into the cross-talk at each setting.
+#: Draws that carry the readings' noise into the cross-talk at each setting.
 DRAWS = 400
+#: The fine settings about the least cross-talk, in the design's spacing: four either side.
+SPAN = tuple(range(-4, 5))
+#: How far below its top (its height above its floor) the coarse sweep's least cross-talk may lie on a site's
+#: line: the span of the line's own design, two widths either side of its centre.
+LEAST_OWN = float(np.exp(-2.))
+SHAPE_CROSSTALK = ("The other waveguides' light over this one's is not a smooth curve even on the settings closest about "
+                   "the least cross-talk: more exposures cannot meet the tolerance")
 
 
-def _gauss(x, centre, width):
-    return np.exp(-.5 * ((np.asarray(x, dtype=float) - centre) / width) ** 2)
+def _running_mean(columns):
+    """Each column's mean over three neighbouring settings (the ends over two): one coarse reading's noise
+    thirded, the line, which spans many settings, unchanged."""
+    columns = np.asarray(columns, dtype=float)
+    if len(columns) < 3:
+        return columns
+    padded = np.concatenate([columns[:1], columns, columns[-1:]])
+    return (padded[:-2] + padded[1:-1] + padded[2:]) / 3
 
 
-def _drawn_line(x, y, repeats, shape_x, shape_grid, rng):
-    """``y`` as ``a * shape + b`` (least squares, each setting weighted by its repeats): the line on the grid,
-    DRAWS lines drawn from the fit's uncertainty (Student t over the settings' scatter), and the line's
-    uncertainty at each grid point (one standard error, by the same t)."""
-    design = np.column_stack([shape_x, np.ones_like(shape_x)])
-    weights = np.asarray(repeats, dtype=float)
-    normal = design.T @ (design * weights[:, None])
-    coefficients = np.linalg.pinv(normal) @ (design.T @ (weights * y))
-    residual = y - design @ coefficients
-    freedom = max(len(y) - 2, 1)
-    covariance = float(weights @ residual ** 2) / freedom * np.linalg.pinv(normal)
-    widen = t.isf(.05 / LOOKS, freedom) / norm.isf(.05 / LOOKS)
-    drawn = rng.multivariate_normal(coefficients, covariance * widen ** 2, size=DRAWS, check_valid="ignore", method="eigh")
-    at = np.column_stack([shape_grid, np.ones_like(shape_grid)])
-    error = widen * np.sqrt(np.maximum(np.einsum("gi,ij,gj->g", at, covariance, at), 0.))
-    return coefficients[0] * shape_grid + coefficients[1], drawn[:, :1] * shape_grid + drawn[:, 1:], error
+def _coarse_least(coarse_hz, coarse_curve, others):
+    """Where the coarse sweep's readings put the least cross-talk -- the largest other light over this site's,
+    on the settings where this site has at least ``LEAST_OWN`` of its height -- and the coarse step (Hz).
 
-
-def _least_crosstalk(readings, dropped, values, neighbours, quantum):
-    """The setting of least cross-talk among the measured ones' span, a bound (percent) on how far its
-    cross-talk stands above the least, and the setting to measure toward when the least lies at the span's edge.
-
-    Cross-talk at a setting is the largest other waveguide's light there, by its weight, over this site's:
-    what a setting costs the others for each unit of this site's light, whatever amplitude plays it.  This
-    site's light is its fitted line (centre and width held); each other's is its coarse line's shape plus a
-    constant, fitted to its light in this site's exposures, and counted as at least that fit's error there:
-    light the exposures cannot tell from none is not traded for this site's own.  The bound is the upper 5 % (split over the looks)
-    of the excess in lines drawn from those fits' uncertainty."""
-    used = sorted(hz for hz in readings if hz not in dropped)
-    x = np.asarray(used, dtype=float)
-    repeats = [len(readings[hz]) for hz in used]
-    own = np.array([np.mean(readings[hz]) for hz in used])
-    others = np.array([np.mean(neighbours.light(hz, len(readings[hz])), axis=0) for hz in used]).reshape(len(used), -1)
-    low, high = int(np.ceil(x[0] / quantum)), int(np.floor(x[-1] / quantum))
-    grid = np.unique(np.linspace(low, high, min(high - low + 1, 201)).round().astype(np.int64)) * quantum
-    rng = np.random.default_rng(0)
-    centre, width = float(values["center"]), abs(float(values["sigma"]))
-    own_line, own_drawn, _error = _drawn_line(x, own, repeats, _gauss(x, centre, width), _gauss(grid, centre, width), rng)
-    leak, leak_drawn = np.zeros(len(grid)), np.zeros((DRAWS, len(grid)))
-    for index, ((other, spread), weight) in enumerate(zip(neighbours.lines, neighbours.weights, strict=True)):
-        line, drawn, error = _drawn_line(x, others[:, index], repeats, _gauss(x, other, spread), _gauss(grid, other, spread), rng)
-        leak = np.maximum(leak, weight * np.maximum(line, error))
-        leak_drawn = np.maximum(leak_drawn, weight * np.maximum(drawn, error))
+    Read off the readings themselves: every coarse exposure measured every site, and no line shape is assumed
+    for any (a waveguide's line has a long tail on one side the Gaussian does not have, 2026-12-09). Light the
+    sweep cannot tell from none counts as one reading's noise, so a site no other one lights is set where it is
+    brightest."""
+    order = np.argsort(np.asarray(coarse_hz, dtype=float))
+    hz = np.asarray(coarse_hz, dtype=float)[order]
+    own = _running_mean(np.asarray(coarse_curve, dtype=float)[order])
+    step = float(np.median(np.diff(hz))) if len(hz) > 1 else 1.
+    peak = int(np.argmax(own))
+    if not len(others) or not np.asarray(others).size:
+        return int(hz[peak]), step
+    others = np.asarray(others, dtype=float).reshape(len(order), -1)[order]
+    noise = np.array([median_abs_deviation(np.diff(column), scale="normal") / np.sqrt(2) if len(column) > 2 else 0.
+                      for column in others.T])
+    leak = np.max(np.maximum(_running_mean(others), noise / np.sqrt(3)), axis=1)
+    floor = float(np.median(own))
+    level = floor + LEAST_OWN * (own[peak] - floor)
+    left = peak
+    while left > 0 and own[left - 1] >= level:
+        left -= 1
+    right = peak
+    while right < len(own) - 1 and own[right + 1] >= level:
+        right += 1
+    span = np.arange(left, right + 1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.where(own_line > 0, leak / own_line, np.inf)
-        ratio_drawn = np.where(own_drawn > 0, leak_drawn / own_drawn, np.inf)
-        # Where no other waveguide's light is measurable the brighter setting is the better.
-        best = min(range(len(grid)), key=lambda k: (ratio[k], -own_line[k]))
-        least = ratio_drawn.min(axis=1)
-        excess = np.where(ratio_drawn[:, best] == least, 1., ratio_drawn[:, best] / least)
-    # None: the least is not told from none at all, so no excess over it is bounded.
+        ratio = np.where(own[span] > 0, leak[span] / own[span], np.inf)
+    return int(hz[span[int(np.argmin(ratio))]]), step
+
+
+#: Points across the settings at which the least is sought.
+GRID = 1001
+
+
+def _parabola(x, y, error, at, rng, repeats):
+    """``y`` (each with its ``error``, read off ``repeats`` degrees of freedom) as a parabola in ``x``, weighted
+    least squares: its values at ``at``, DRAWS drawn from its uncertainty (Student t, the 5 % split over the
+    looks), and the misfit -- how many times their errors the values stand off it, squared, per degree of
+    freedom. A misfit beyond the errors widens the uncertainty, its Student t then on the fit's freedom."""
+    centre, scale = float(np.mean(x)), float(max(np.ptp(x), 1.)) / 2
+    design = np.vander((np.asarray(x, dtype=float) - centre) / scale, 3, increasing=True)
+    grid = np.vander((np.asarray(at, dtype=float) - centre) / scale, 3, increasing=True)
+    w = 1 / np.maximum(np.asarray(error, dtype=float), 1e-12) ** 2
+    inverse = np.linalg.pinv(design.T @ (design * w[:, None]))
+    coefficients = inverse @ (design.T @ (w * y))
+    freedom = max(len(x) - 3, 1)
+    misfit = float(w @ (y - design @ coefficients) ** 2) / freedom
+    widen = t.isf(.05 / LOOKS, freedom if misfit > 1 else max(repeats, 1)) / norm.isf(.05 / LOOKS)
+    draws = rng.multivariate_normal(coefficients, inverse * max(misfit, 1.) * widen ** 2, size=DRAWS,
+                                    check_valid="ignore", method="eigh")
+    return grid @ coefficients, draws @ grid.T, misfit
+
+
+def _fitted_least(readings, window, neighbours, rng, quantum):
+    """The setting of least cross-talk about ``window``, a bound (percent) on how far its cross-talk stands above
+    the least, whether the curves' shapes rather than noise keep that bound up, whether the least lies at an end
+    of the settings, and -- when the other waveguides' light there is below what the readings measure -- the
+    most it may be there over this site's (else None).
+
+    At a setting the cross-talk is the largest other light, by its weight, over this site's. Each other
+    waveguide's light over this one's is a smooth curve whose logarithm is, near enough, a parabola -- exactly
+    one for Gaussian lines -- so each is fitted as one to its readings' means on the window's settings where its
+    light is measured (weighted by their errors), and this site's own light likewise: no line shape is assumed,
+    and the settings' noise is averaged. Only the largest of the curves has kinks -- where two other waveguides
+    light alike, which is where the least most often lies -- and it is taken after the fits, never smoothed
+    over. A fit that misses its means by more than ``REDUCIBLE_SCATTER`` times their errors is not the curve:
+    its shape, which repeats do not take away.
+
+    Light the readings cannot tell from none counts as the most it may be: its upper bound (Student t, the 5 %
+    split over the looks) on one reading's noise pooled over the settings -- the camera's, the same at every
+    setting -- so a site no other one lights is set where it is brightest. The bound is the upper 5 % (split
+    over the looks) of the excess in curves drawn from the fits' uncertainty."""
+    # A setting read once has no error of its own: the fits take the settings read at least twice.
+    settings = [hz for hz in sorted(readings) if window[0] <= hz <= window[-1] and len(readings[hz]) > 1]
+    if len(settings) < 3:
+        best = max(settings or readings, key=lambda hz: np.mean(readings[hz]))
+        return int(best), None, False, False, None
+    x = np.asarray(settings, dtype=float)
+    weights = np.asarray(neighbours.weights, dtype=float)
+    own, own_spread, leak, leak_error, ratio, ratio_spread, variance = [], [], [], [], [], [], []
+    for hz in settings:
+        mine = np.asarray(readings[hz], dtype=float)
+        count = len(mine)
+        light = np.asarray(neighbours.light(hz, count), dtype=float).reshape(count, -1) * weights
+        own.append(mine.mean())
+        own_spread.append(mine.std(ddof=1) / abs(mine.mean()) if mine.mean() else np.inf)
+        leak.append(light.mean(axis=0))
+        leak_error.append(light.std(axis=0, ddof=1) / np.sqrt(count))
+        variance.append(light.var(axis=0, ddof=1) * (count - 1))
+        # Each exposure's other light over its own: what reaches all of them at once (the light's power) cancels.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            each = light / mine[:, None]
+            ratio.append(each.mean(axis=0))
+            ratio_spread.append(np.abs(each.std(axis=0, ddof=1) / each.mean(axis=0)))
+    own, own_spread = np.asarray(own), np.asarray(own_spread)
+    leak = np.asarray(leak).reshape(len(x), -1)
+    leak_error = np.asarray(leak_error).reshape(len(x), -1)
+    ratio = np.asarray(ratio).reshape(len(x), -1)
+    ratio_spread = np.asarray(ratio_spread).reshape(len(x), -1)
+    counts = np.array([len(readings[hz]) for hz in settings], dtype=float)
+    freedom = int(np.sum(counts - 1))
+    if not (own > 0).all():
+        best = int(np.argmax(own))
+        return int(x[best]), None, False, False, None
+    # One reading's noise in each other waveguide, and the most its light may be when it is not measured, as
+    # the settings' repeats read it (the fewest's, for the grid between them).
+    noise = np.sqrt(np.sum(variance, axis=0) / freedom) if leak.size else np.zeros(0)
+    critical = t.isf(.05 / LOOKS, freedom)
+    floor = critical * noise[None, :] / np.sqrt(counts)[:, None]
+    measured = leak > floor
+    light = np.maximum(leak, floor)
+    grid = np.unique(np.rint(np.linspace(x[0], x[-1], GRID) / quantum).astype(np.int64) * quantum).astype(float)
+    # A setting's spread is read off a few repeats: none is taken as less than the settings' typical one.
+    error = lambda spread, m: np.maximum(spread[m], np.median(spread[m])) / np.sqrt(counts[m])
+    everywhere = np.ones(len(x), dtype=bool)
+    own_curve, own_drawn, own_misfit = _parabola(x, np.log(own), error(own_spread, everywhere), grid, rng, freedom)
+    shaped = own_misfit > REDUCIBLE_SCATTER ** 2
+    least_floor = critical * noise / np.sqrt(counts.min())
+    # The other waveguides that are the largest at a setting, or may be: the rest never set the cross-talk.
+    largest = light.max(axis=1, keepdims=True) if light.size else np.zeros((len(x), 1))
+    keep = np.any(light + 3 * leak_error >= largest, axis=0) if light.size else np.zeros(0, dtype=bool)
+    curves, drawn, floors = [], [], []
+    for j in range(leak.shape[1]):
+        # The most this waveguide's unmeasured light may be, over this site's: the floor every curve stands on.
+        floors.append((np.log(least_floor[j]) if least_floor[j] > 0 else -np.inf) - own_curve)
+        m = measured[:, j]
+        if not keep[j] or np.count_nonzero(m) < 3:
+            continue
+        curve, draws, misfit = _parabola(x[m], np.log(ratio[m, j]), error(ratio_spread[:, j], m), grid, rng,
+                                         int(np.sum(counts[m] - 1)))
+        shaped |= misfit > REDUCIBLE_SCATTER ** 2
+        # Past its measured settings this waveguide's light is below what the readings measure: the floor's.
+        outside = (grid < x[m][0]) | (grid > x[m][-1])
+        curve[outside] = -np.inf
+        draws[:, outside] = -np.inf
+        curves.append(curve)
+        drawn.append(draws)
+    floor_curve = np.max(floors, axis=0) if floors else np.full(len(grid), -np.inf)
+    floor_drawn = (np.max([np.log(f) for f in least_floor if f > 0], initial=-np.inf) - own_drawn)
+    light_curve = np.max(curves, axis=0) if curves else np.full(len(grid), -np.inf)
+    light_drawn = np.max(drawn, axis=0) if drawn else np.full((DRAWS, len(grid)), -np.inf)
+    curve = np.exp(np.maximum(light_curve, floor_curve))
+    drawn = np.exp(np.maximum(light_drawn, floor_drawn))
+    # Of equal cross-talk the setting nearest this site's brightest measured one.
+    brightest = x[int(np.argmax(own))]
+    best = min(range(len(grid)), key=lambda k: (curve[k], abs(grid[k] - brightest)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        excess = drawn[:, best] / drawn.min(axis=1)
     bound = float(100 * (np.quantile(excess, 1 - .05 / LOOKS, method="higher") - 1))
-    bound = bound if np.isfinite(bound) else None
-    edge = best in (0, len(grid) - 1) and len(grid) > 1 and ratio[best] > 0 \
-        and ratio[best] < ratio[1 if best == 0 else len(grid) - 2]
-    return int(grid[best]), bound, int(grid[best]) if edge else None
+    edge = best in (0, len(grid) - 1) and len(grid) > 1
+    below = float(curve[best]) if floor_curve[best] >= light_curve[best] else None
+    return int(grid[best]), bound if np.isfinite(bound) else None, shaped, edge, below
+
+
+def _take(readings, targets, repeats, sample):
+    """``repeats`` readings at each target, interleaved so they do not all sample one instant of a drift, within
+    the exposure limit: the last look takes what the limit leaves. False when nothing more can be taken."""
+    spent = sum(map(len, readings.values()))
+    needed = lambda count: sum(max(0, count - len(readings.get(hz, ()))) for hz in targets)
+    if spent + needed(repeats) > MAX_EXPOSURES:
+        repeats = 0
+        while repeats < MAX_EXPOSURES and spent + needed(repeats + 1) <= MAX_EXPOSURES:
+            repeats += 1
+        if not needed(repeats):
+            return False
+    for n in range(repeats):
+        for hz in (targets if n % 2 == 0 else reversed(targets)):
+            samples = readings.setdefault(hz, [])
+            if len(samples) == n:
+                value = float(sample(hz))
+                if not np.isfinite(value):
+                    raise ValueError(f"Non-finite waveguide signal at {hz} Hz")
+                samples.append(value)
+    return True
+
+
+def _refine_crosstalk(coarse_hz, coarse_curve, sample, tolerance, quantum, neighbours, watch):
+    """``refine_peak`` for minimal cross-talk: the setting where the other waveguides' light is least for this
+    one's, by the readings alone.
+
+    The coarse sweep places nine settings about its least; repeats are taken until the bound (``_fitted_least``)
+    meets the tolerance. When the least lies at an edge of the settings, settings about it are measured; when the
+    curves' shapes, not noise, keep the bound up, the settings halve their span about the least (``NARROWINGS``
+    times at most) -- close enough about it, any smooth curve is a parabola."""
+    least, step = _coarse_least(coarse_hz, coarse_curve, neighbours.coarse)
+    peak, _note = measured_peak(coarse_hz, coarse_curve)
+    warm = _coarse_line(coarse_hz, coarse_curve, peak)
+    spacing = max(step / 2, quantum)
+    rng = np.random.default_rng(0)
+    readings = {}
+    centre, repeats = least, FIRST_REPEATS
+    looks = shifted = narrowed = 0
+    chosen = bound = below = None
+    reason, review = LIMIT, []
+    while looks < LOOKS:
+        window = sorted(hz for hz in {int(round((centre + k * spacing) / quantum)) * quantum for k in SPAN} if hz >= 0)
+        if not _take(readings, window, repeats, sample):
+            break
+        chosen, bound, shaped, edge, below = _fitted_least(readings, window, neighbours, rng, quantum)
+        if watch is not None:
+            fitted, _errors, _why = _fit(*_points(readings, sorted(readings)), warm) if len(readings) > 4 else (None, None, "")
+            watch(readings, None if fitted is None else lambda hz, v=fitted: _line(hz, v))
+        if edge and shifted < RECENTRES:
+            # The least lies at the measured settings' edge: measure about it.
+            shifted += 1
+            centre = chosen
+            continue
+        looks += 1
+        if bound is not None and bound <= tolerance:
+            reason = ""
+            break
+        if shaped:
+            if narrowed < NARROWINGS and spacing / 2 >= quantum:
+                # The curves' shapes, not noise: close about the least they are parabolas.
+                narrowed += 1
+                looks -= 1
+                spacing /= 2
+                centre, repeats = chosen, FIRST_REPEATS
+                continue
+            reason = SHAPE_CROSSTALK
+            break
+        repeats = 2 * max(len(readings[hz]) for hz in window)
+    if reason:
+        review.append(reason)
+    if below is not None:
+        review.append(f"The other waveguides' light at this setting is below what its readings measure: at most {100 * below:.2g}% "
+                      "of this site's; the bound counts it as that much")
+    settings = sorted(readings)
+    return {"frequencies_hz": settings, "samples": [readings[hz] for hz in settings],
+            "measured_peak_hz": chosen, "converged": not reason, "review": review,
+            "crosstalk_excess_bound_percent": bound, "exposures": sum(map(len, readings.values())),
+            # This site's light at the chosen setting, as its nearest measured setting read it.
+            "marked_counts": None if chosen is None else float(np.mean(readings[min(readings, key=lambda hz: abs(hz - chosen))]))}
 
 
 def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=1, crosstalk=None, watch=None):
@@ -242,9 +436,8 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
     bound on what setting the card to that centre costs: in Hz (``frequency``) or in peak intensity
     (``intensity``, percent of the line's height above its offset).
 
-    ``crosstalk`` (``Neighbours``) chooses instead the setting of least cross-talk (``_least_crosstalk``),
-    ``tolerance`` then bounding in percent how far its cross-talk may stand above the least.  When the least
-    lies at the edge of the measured settings, settings about it are measured too.
+    ``crosstalk`` (``Neighbours``) chooses instead the setting of least cross-talk by the readings alone
+    (``_refine_crosstalk``), ``tolerance`` then bounding in percent how far its cross-talk may stand above the least.
 
     ``watch``, if given, is told after every fit: the readings so far (setting: its readings) and the fitted
     line as a function of frequency (None when the fit failed).
@@ -263,42 +456,24 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
     if quantum_hz < 1 or int(quantum_hz) != quantum_hz:
         raise ValueError("Frequency command increment must be a positive integer in Hz")
     quantum = int(quantum_hz)
+    if mode == "crosstalk":
+        return _refine_crosstalk(coarse_hz, coarse_curve, sample, tolerance, quantum, crosstalk, watch)
     peak, _note = measured_peak(coarse_hz, coarse_curve)  # the map row states the coarse sweep's note
     warm = _coarse_line(coarse_hz, coarse_curve, peak)
-    bound_key = {"frequency": "frequency_error_bound_hz", "intensity": "loss_bound_percent",
-                 "crosstalk": "crosstalk_excess_bound_percent"}[mode]
+    bound_key = {"frequency": "frequency_error_bound_hz", "intensity": "loss_bound_percent"}[mode]
     readings, dropped = {}, []
     window = _design(warm[3], warm[2], quantum)
     chosen = bound = values = None
     reason = LIMIT
     design_sigma = warm[2]
-    looks = recentred = shifted = 0
-    #: Settings measured besides the design, toward the least cross-talk.
-    extra = set()
+    looks = recentred = 0
     #: The design's width over the line's: below one once the fit keeps to the settings about the top.
     narrow = 1.
     repeats = FIRST_REPEATS
     while looks < LOOKS:
         window = [hz for hz in window if hz not in dropped]
-        targets = sorted((set(window) | extra) - set(dropped))
-        spent = sum(map(len, readings.values()))
-        needed = lambda count: sum(max(0, count - len(readings.get(hz, ()))) for hz in targets)
-        if spent + needed(repeats) > MAX_EXPOSURES:
-            # The last look takes what the limit leaves, if that is more than the settings already hold.
-            repeats = max((len(readings.get(hz, ())) for hz in targets), default=0)
-            while spent + needed(repeats + 1) <= MAX_EXPOSURES:
-                repeats += 1
-            if not needed(repeats):
-                break
-        # Interleave settings so repeats do not all sample the same instant of a drift.
-        for n in range(repeats):
-            for hz in (targets if n % 2 == 0 else reversed(targets)):
-                samples = readings.setdefault(hz, [])
-                if len(samples) == n:
-                    value = float(sample(hz))
-                    if not np.isfinite(value):
-                        raise ValueError(f"Non-finite waveguide signal at {hz} Hz")
-                    samples.append(value)
+        if not _take(readings, window, repeats, sample):
+            break
         # Once narrowed, the fit takes the settings about the top alone.
         inside = lambda hz: hz not in dropped and (narrow == 1 or window[0] <= hz <= window[-1])
         while True:
@@ -371,19 +546,6 @@ def refine_peak(coarse_hz, coarse_curve, sample, *, mode, tolerance, quantum_hz=
             window = _design(center, design_sigma * narrow, quantum)
             continue
         looks += 1
-        if mode == "crosstalk":
-            chosen, bound, toward = _least_crosstalk(readings, dropped, values, crosstalk, quantum)
-            if toward is not None and shifted < RECENTRES:
-                # The least cross-talk lies past the measured settings: measure about it too.
-                shifted += 1
-                looks -= 1
-                extra |= set(_design(toward, design_sigma, quantum))
-                continue
-            if bound is not None and bound <= tolerance:
-                reason = ""
-                break
-            repeats = 2 * max(len(readings[hz]) for hz in targets)
-            continue
         distance = critical * errors["center"] + abs(chosen - center)
         narrowest = sigma - critical * errors["sigma"]
         if narrow < 1:

@@ -119,7 +119,8 @@ class AdaptiveRefinement(unittest.TestCase):
         def expose(f):
             others.setdefault(f, []).append([line(f + CENTER - centre) + rng.normal(0, 4) for centre in centres])
             return line(f) + rng.normal(0, 4)
-        neighbours = Neighbours(tuple((centre, WIDTH) for centre in centres), (1.,) * len(centres),
+        neighbours = Neighbours(np.column_stack([line(frequencies + CENTER - centre) + rng.normal(0, 4, len(frequencies))
+                                                 for centre in centres]), (1.,) * len(centres),
                                 lambda hz, count: np.asarray(others[hz][:count]))
         return refine_peak(frequencies, line(frequencies), expose, mode="crosstalk", tolerance=tolerance,
                            crosstalk=neighbours)
@@ -135,6 +136,35 @@ class AdaptiveRefinement(unittest.TestCase):
         excess = 100 * (crosstalk(result["measured_peak_hz"]) / least - 1)
         self.assertLessEqual(excess, result["crosstalk_excess_bound_percent"])
         self.assertLessEqual(result["crosstalk_excess_bound_percent"], 10)
+
+    def test_asymmetric_lines_meet_minimal_crosstalk_by_their_readings_within_few_exposures(self):
+        # This site's line and its neighbours' have a steep side and a long tail: a Gaussian line for each put the
+        # least short of where it is and never met the bound (a real run took the limit, 240, on most of 49 sites
+        # and set them ~100 kHz short of their least, 2026-12-09). In kHz, so that the 1 Hz command increment
+        # is as fine against the lines as a real card's.
+        def skewed(f, centre=CENTER):
+            f = np.asarray(f, dtype=float) / 1000
+            return 1000*np.exp(-.5*((f-centre)/np.where(f < centre, 4., 10.))**2)
+        frequencies = np.arange(100, 191, 1) * 1000
+        for centres in ((115., 155.), (120., 150.), (125., 145.)):
+            crosstalk = lambda f: max(float(skewed(f, centre)) for centre in centres) / float(skewed(f))
+            least = min(crosstalk(f) for f in np.arange(125000., 150000., 1.))
+            for seed in range(2):
+                rng = np.random.default_rng(seed)
+                others = {}
+
+                def expose(f):
+                    others.setdefault(f, []).append([float(skewed(f, centre)) + rng.normal(0, 2) for centre in centres])
+                    return float(skewed(f)) + rng.normal(0, 2)
+                coarse = np.column_stack([skewed(frequencies, centre) + rng.normal(0, 2, len(frequencies)) for centre in centres])
+                neighbours = Neighbours(coarse, (1.,) * len(centres), lambda hz, count: np.asarray(others[hz][:count]))
+                result = refine_peak(frequencies, skewed(frequencies) + rng.normal(0, 2, len(frequencies)), expose,
+                                     mode="crosstalk", tolerance=10., crosstalk=neighbours)
+                self.assertTrue(result["converged"], (centres, seed, result["review"]))
+                self.assertLessEqual(result["exposures"], MAX_EXPOSURES // 2, (centres, seed))
+                excess = 100 * (crosstalk(result["measured_peak_hz"]) / least - 1)
+                self.assertLessEqual(excess, result["crosstalk_excess_bound_percent"], (centres, seed))
+                self.assertLessEqual(result["crosstalk_excess_bound_percent"], 10)
 
     def test_with_no_measurable_crosstalk_the_setting_is_the_brightest(self):
         result = self.crosstalk_peak((30., 300.))
