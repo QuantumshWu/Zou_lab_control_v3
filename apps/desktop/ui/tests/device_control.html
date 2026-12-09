@@ -67,8 +67,8 @@ try {
    equal(t.input().value,'180','focused wheel text');await Promise.resolve();
    assert(!t.apply().disabled,'accepted wheel draft enables Apply');t.apply().click();
    equal(t.writes().map(c=>[c.value,c.unit]),[[180,'MHz']],'selected-unit wire value');
-   // A true instrument readback must remain whole, even near a clean grid point.
-   t.ack(t.writes()[0].id,179.9999999997);equal(t.input().value,'179.9999999997','quantized readback was rounded away');
+   // A readback within the ≈ rule's rounding of the value asked is that value (d3b634988): the box keeps 180 and steps from it.
+   t.ack(t.writes()[0].id,179.9999999997);equal(t.input().value,'180','the value asked, read back in its rounding');
  });
  await check('a genuine off-grid readback reaches the next grid point without overshooting',async()=>{
    const t=setup({live:false,fields:[{unit:'MHz',current:179.9999999997,desired:179.9999999997,step:.1}]});
