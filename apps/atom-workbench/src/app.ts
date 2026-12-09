@@ -1392,7 +1392,7 @@ function renderScan():void{
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
-  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:SINGLE_PLOT,x:`scan.${scan.axes[0]!.identity}`}]);
+  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,x:`scan.${scan.axes[0]!.identity}`}]);
 }
 /** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
 function curveLabels(a?:Analysis):Record<string,string>{
@@ -1432,10 +1432,10 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
   if(distributionTime.max!==String(earlier-1))distributionTime.max=String(earlier-1);if(distributionTime.value!==String(motionCompare??0))distributionTime.value=String(motionCompare??0);
   distributionTimeValue.textContent=motionCompare===undefined?'':durationText(timesUs[listed!.samples[motionCompare]!]!,dynamics().durationUnit);
 }
-/** The engine's size presets the plots are placed with (crates/zlc-plot: rows x columns of its grid): a view's one
- * plot is four rows high; plots stacked in one view are two each. Four columns is the widest preset the result area
- * holds. */
-const SINGLE_PLOT='4x4',STACKED_PLOT='2x4';
+/** The engine's size preset every plot is placed with (crates/zlc-plot layout.rs PANEL_PRESETS: rows x columns of its
+ * grid): two rows high (the user, 2026-12-09), four columns wide -- the widest preset the result area holds (the
+ * next, eight columns, is 1498 px in a result area of 1294 at a 1920 window). A panel's Setting changes its own. */
+const PLOT_SIZE='2x4';
 /** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
  * panels, on the page shown) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
@@ -1468,9 +1468,9 @@ function renderDynamics(a:Analysis):void{
   const listedOf=(kind:DistributionKind,axis:number):number[]=>{const last=distributions(motion!,kind,axis).samples.length-1;return [last,...(motionCompare===undefined||last<1?[]:[Math.min(motionCompare,last-1)])];};
   const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS}),...(motion?[temperatureData(times,motion),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
-  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string,size:string):PlotPanel=>({id,signal,size,xUnit});
-  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature',STACKED_PLOT),...(photons?[series('Photons','atom/photons',STACKED_PLOT)]:[]),series('Occupation','atom/occupation',STACKED_PLOT)]
-    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:SINGLE_PLOT}]:[series('Populations','atom/populations',SINGLE_PLOT)];
+  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:PLOT_SIZE,xUnit});
+  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
+    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE}]:[series('Populations','atom/populations')];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
   // regime or above its targets (the plots themselves carry no accuracy mark).

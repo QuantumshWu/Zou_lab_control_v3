@@ -399,7 +399,7 @@ interface ReferenceLevel { id; name; anchorId:string; anchorMode:'follow'|'zero-
 - **画法是引擎的标准画法**：颜色、线宽、刻度、悬停与锁定读数、面板自己的 Setting（标题、轴名、范围、显示单位、网格）都是引擎的；界面不再给曲线指定颜色，不画图例（曲线由悬停读数辨认）。曲线图没有对数纵轴的设置，“线性 / 对数”开关已去掉。
 - **图里的文字是英文和符号**（用户，2026-12-08：“图里面那些东西都写英文，不用中文”）：轴名、量名（Population、T、Photons per interval、n̄、Probability density）、曲线名（x、y、z、Total、Lost、Excited；态名如 5S₁/₂ · F=2 照原样）、面板名（Populations、Temperature、Photons、Occupation、Velocity、Position）和单位。图外的页面文字仍是中文。引擎不带中文字体；下标数字由引擎随带的 DejaVu Sans 补上。
 - **单位用数据核认识的写法**：速度 `m/s`，位置 `um`，密度是轴单位的倒数（`m/s^-1`、`um^-1`，数据核的倒数写法）。
-- **大小**：一个视图只有一张图时（布居、分布）用引擎的 4x4 预设（826×609），温度视图的三张图各用 2x4（826×357）。引擎的下一档宽度是 8 列（1498 像素），1920 宽的窗口里结果区约 1294 像素，放不下，所以宽度是 4 列。
+- **大小**：每张图都用引擎的 2x4 预设（两行高、四列宽，826×357；2026-12-09，用户：高度 2）。预设名是“行数 x 列数”（`layout.rs` 的 `PANEL_PRESETS`）。引擎的下一档宽度是 8 列（1498 像素），1920 宽的窗口里结果区约 1294 像素，放不下，所以宽度是 4 列；要别的大小在面板 Setting 的 Panel size 里选。
 - **保存图**（2026-12-09）：面板 Setting 里的 Save figure… 打开实验台面板编辑页的那组保存行（`apps/desktop/ui/src/views/save_figure.ts`，两处同一份）：目录（起始为“文档Atom Workbench”，可改写；这里没有文件夹对话框，没有 Browse…）、自动或手写的文件名、PNG / PDF / SVG。写出的是面板当前的图和同名的 `.npz` 图档（数据、画法、来源），由实验台的 Figure Viewer 打开（`zlc_plot::figure::read_document`）；已有同名文件先问。
 - **面板是页面放的**（2026-12-09，用户：面板不应能删掉，实验台实时数据才用的设置不要出现）：放哪些面板、各画哪个数据集由页面的视图决定，所以这里的面板卡片没有 ×，Setting 里没有 Remove、Signal（画哪个信号）和 Window（实时数据保留多少发）。这是同一块绘图板的一个开关（`board.ts` 的 `BoardHost.placesPanels`，页面建板时给出），不是另一份代码；实验台的板不变。Setting 里留下的：Panel size、各轴的去向（Semantic）、Display 的全部、Fit。
 - **每张图的坐标轴是指定的**：数据的点轴是 x，曲线是分组，不由引擎猜。
