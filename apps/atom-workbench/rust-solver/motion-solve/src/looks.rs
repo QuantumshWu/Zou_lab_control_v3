@@ -57,6 +57,11 @@ impl Scales {
 }
 
 /// The two-sided normal tail at the confidence z, P(|N| > z) = Q(1/2, z²/2).
+/// A group's value in the outputs: its rows' sum.
+pub(crate) fn group_value(o: &Outputs, members: &[usize]) -> Option<f64> {
+    members.iter().map(|&s| o.rows.get(s).map(|e| e.value)).sum()
+}
+
 pub(crate) fn two_sided_tail() -> f64 {
     gamma_upper(0.5, 0.5 * CONFIDENCE * CONFIDENCE).0
 }
@@ -99,6 +104,8 @@ pub(crate) fn estimate_of(o: &Outputs, q: Quantity) -> Option<Estimate> {
         Quantity::Row(s) => o.rows.get(s).copied(),
         Quantity::Loss => Some(o.loss),
         Quantity::Temperature => o.temperature_total,
+        // Not the outputs' own: its value is `group_value`, its statistics `slope::group_reads`'.
+        Quantity::Group(_) => None,
     }
 }
 
@@ -109,7 +116,7 @@ pub(crate) fn target(o: &Outputs, q: Quantity, scales: &Scales) -> Option<f64> {
     let held = |x: f64| held_target(x, 1.0 - o.loss.value);
     match q {
         Quantity::Row(s) => o.rows.get(s).map(|_| POPULATION_TARGET),
-        Quantity::Loss => Some(POPULATION_TARGET),
+        Quantity::Loss | Quantity::Group(_) => Some(POPULATION_TARGET),
         Quantity::Temperature => o.temperature_total.and_then(|t| held(temperature_target(t.value, scales.t_sc))),
     }
 }
@@ -162,6 +169,10 @@ pub(crate) struct ModelAccount {
     /// order at every time: the booked one prices the pilot and the product's chase (the room the step error and the
     /// statistics keep), the read one is the shown error's and the flags' (FINAL §2.7: the true A is reported).
     pub times: Vec<(f64, Vec<(Quantity, f64, f64)>)>,
+    /// Per time of `times`, per row in the rows' order: the structure's reading and the fold's, each with its sign,
+    /// and the rest of the row's A (the intervals' half widths, the next order's change, the thinning's errors).
+    /// Reader: `group`.
+    pub parts: Vec<Vec<(f64, f64, f64)>>,
     /// What the reading says besides its numbers (`MODEL_INVALID`, `MODEL_READ_FAILED`): the ledger
     /// flags each (reader: `product::ledger`, then the result's notes).
     pub flags: Vec<String>,
@@ -180,6 +191,21 @@ impl ModelAccount {
     /// A quantity's A as read (uncapped) at output time t, as `error` reads it. Work: none counted.
     pub fn reported(&self, t: f64, quantity: Quantity) -> Option<f64> {
         self.at(t, quantity, |(_, _, read)| read)
+    }
+    /// The true A of the sum of the rows `members` at output time t, formed as a row's: the readings are linear in
+    /// the rows, so the sum's reading is the readings' sum with their signs (the structure's and the fold's each),
+    /// its size taken after; the rest of each row's A -- half widths and changes, each a size already -- is added
+    /// whole, a bound. None where the rows are not read there. Work: none counted.
+    pub fn group(&self, t: f64, members: &[usize]) -> Option<f64> {
+        let parts = self.parts.get(self.times.binary_search_by(|e| e.0.total_cmp(&t)).ok()?)?;
+        let (mut structure, mut fold, mut rest) = (0.0, 0.0, 0.0);
+        for &s in members {
+            let p = parts.get(s)?;
+            structure += p.0;
+            fold += p.1;
+            rest += p.2;
+        }
+        Some(structure.abs() + fold.abs() + rest)
     }
     fn at(&self, t: f64, quantity: Quantity, pick: fn((Quantity, f64, f64)) -> f64) -> Option<f64> {
         // The times ascend: found by halving, not by a search over every output (each ledger asks once per row look).
@@ -204,6 +230,7 @@ pub(crate) fn kind(q: Quantity) -> &'static str {
         Quantity::Row(_) => "布居",
         Quantity::Loss => "丢失",
         Quantity::Temperature => "温度",
+        Quantity::Group(_) => "布居之和",
     }
 }
 
@@ -234,7 +261,8 @@ impl Strict {
     pub fn parts(&self, quantity: Quantity, estimate: f64, slope: f64, path: [f64; 3]) -> [(&'static str, f64); 4] {
         const NONE: (&str, f64) = ("", 0.0);
         match quantity {
-            Quantity::Row(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation * slope), ("lift", self.lifted)],
+            // A group's sum is a probability as a row is: the same bounds, each whole.
+            Quantity::Row(_) | Quantity::Group(_) => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation * slope), ("lift", self.lifted)],
             Quantity::Loss => [("uncounted", self.uncounted), ("dropped", self.dropped), ("X̄·|dO/dt|", self.deviation * slope), NONE],
             Quantity::Temperature => {
                 let w = self.uncounted + self.dropped / (1.0 - self.dropped).max(f64::MIN_POSITIVE);

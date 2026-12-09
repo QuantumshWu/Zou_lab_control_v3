@@ -20,6 +20,9 @@
 //!   `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
 //!   output where the total T is beyond its target or unread makes it partial as well, its `reason` saying so --
 //!   `motion_short`.
+//!   `endErrors`: the last sample's error of each state (`states`, 32) and of the loss (`loss`) -- that look's
+//!   whole account, a state's grown by its own change in the projection; null where unread or without a look (an atom
+//!   held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
 //! - `diagnostics`: `engine`, `traceError` -- |ΣP + L − 1| -- and `initialStateError` of the rows before the
 //!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items`, `flagged` (what is beyond
 //!   its target, any quantity), `hints` (what the result cannot judge or holds otherwise), `note` --, and on a
@@ -50,10 +53,9 @@
 use motion_atom::{Request, MEAN_HORIZONS_US, STATES};
 use motion_core::units::{MOST_TRAJECTORIES, POPULATION_TARGET};
 use motion_core::{eigh, Mat, C64};
-use motion_solve::{self as engine, LongMean, Message, Solution, Stage, Totals};
-use motion_stats::{Distributions, Ledger, Total};
+use motion_solve::{self as engine, Event, LongMean, Message, Solution, Stage, Totals};
+use motion_stats::{Distributions, Ledger, Quantity, Total};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 const ENGINE: &str = "rust-motion";
@@ -64,22 +66,17 @@ pub(crate) struct Group {
     pub(crate) indices: Vec<usize>,
 }
 
-/// The groups of the 32 state labels `manifold-F-m`: the 8 F manifolds and the excited states together.
+/// The groups of the 32 state labels `manifold-F-m`: the 8 F manifolds and the excited states together (the solve's,
+/// `motion_solve::row_groups`).
 pub(crate) fn groups(states: &[String]) -> Result<Vec<Group>, String> {
-    let mut grouped = BTreeMap::<String, Vec<usize>>::new();
-    let mut excited = Vec::new();
-    for (i, label) in states.iter().enumerate() {
-        let level = motion_atom::Level::parse(label)?;
-        let manifold = label.split('-').next().unwrap_or("");
-        if !level.is_ground() {
-            excited.push(i);
-        }
-        grouped.entry(format!("F:{manifold}:{}", level.f)).or_default().push(i);
+    for label in states {
+        motion_atom::Level::parse(label)?;
     }
-    if grouped.len() != 8 || excited.len() != 24 {
+    let grouped = motion_solve::row_groups(states);
+    let excited = grouped.iter().find(|(name, _)| name == "F:excited").map_or(0, |(_, members)| members.len());
+    if grouped.len() != 9 || excited != 24 {
         return Err("Rb87 的态表应有 8 个基态和 24 个激发态，分属全部 8 个 F 流形".into());
     }
-    grouped.insert("F:excited".into(), excited);
     Ok(grouped.into_iter().map(|(name, indices)| Group { name, indices }).collect())
 }
 
@@ -265,6 +262,25 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
         result["populationAccuracy"] = json!({"status": if converged {"estimated-converged"} else {"estimated-partial"}, "requestedTolerance": POPULATION_TARGET,
             "sampleErrors": errors, "estimatedMaximumError": estimated,
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}});
+        // The end's errors, one a state and the loss's (`endErrors`): each look's whole account at the last sample, a
+        // state's grown by its own change in the projection; null where the look is unread or there is none. `groups`:
+        // each F manifold's sum, and the excited states', with its own account (the ledger's derived looks, `motion_solve::row_groups`' order),
+        // grown by the sum's change in the projection.
+        let derived: serde_json::Map<String, Value> = motion_solve::row_groups(&request.states)
+            .into_iter()
+            .enumerate()
+            .map(|(g, (name, members))| {
+                let look = solution.approximations.derived.iter().find(|l| l.quantity == Quantity::Group(g));
+                let moved = members.iter().map(|&s| populations[times.len() - 1][s] - rows[times.len() - 1][s]).sum::<f64>().abs();
+                (name, json!(look.map(|l| l.account.total()).filter(|e| e.is_finite()).map(|e| e + moved)))
+            })
+            .collect();
+        let last = times.len() - 1;
+        let of = |q: Quantity| solution.approximations.looks().iter().find(|l| l.output == last && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
+        if last > 0 {
+            let states: Vec<Option<f64>> = (0..STATES).map(|s| of(Quantity::Row(s)).map(|e| e + (populations[last][s] - rows[last][s]).abs())).collect();
+            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": of(Quantity::Loss), "groups": derived});
+        }
     }
     if !solution.means.is_empty() {
         let (entries, diagnostics) = mean_fields(&solution.means, named_mean, &indices, &solution.method)?;
@@ -365,13 +381,54 @@ fn stage(stage: &Stage) -> Value {
 /// `staged` as it comes (`stage`), the final solution returned.
 pub fn solve(line: &Value, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnMut(&Value)) -> Result<Value, String> {
     let started = Instant::now();
+    let (request, named) = mapped(line)?;
+    solve_request(&request, named, started, publish, staged)
+}
+
+/// A native line's request, and the mean the app reads as its own (`options.meanHorizonUs`): one of the standard T,
+/// 1 s when absent.
+fn mapped(line: &Value) -> Result<(Request, f64), String> {
     let request = Request::from_native(line)?;
-    // The mean the app reads as its own (`options.meanHorizonUs`): one of the standard T, 1 s when absent.
     let named = match line.get("options").and_then(|o| o.get("meanHorizonUs")).filter(|v| !v.is_null()) {
         None => MEAN_HORIZONS_US[MEAN_HORIZONS_US.len() - 1],
         Some(v) => v.as_f64().filter(|t| MEAN_HORIZONS_US.contains(t)).ok_or("长期布居的时刻 T 只能是 100 ms 或 1 s")?,
     };
-    solve_request(&request, named, started, publish, staged)
+    Ok((request, named))
+}
+
+/// A solve's final result in the protocol; its run record, once per solve, to the lane's log (stderr;
+/// `20_ownership.md` §3).
+fn finished(request: &Request, named: f64, solution: &Solution, started: Instant) -> Result<Value, String> {
+    eprintln!("run record: {:?}", solution.record);
+    let groups = groups(&request.states)?;
+    let initial: Vec<f64> = (0..STATES).map(|i| request.initial_density[(i, i)].re).collect();
+    result(request, named, &initial, solution, &groups, None, started)
+}
+
+/// A batch of requests -- a scan's points, each a native line as `solve` takes one -- through the solver as one
+/// batch (`motion_solve::solve_batch`: side by side in the one pool, each point's result that of `solve` on its line
+/// alone): `ended` is told each point's final result or its refusal as soon as that point is done, in whatever
+/// order they end, with its place in `lines`; `staged` each stage of each point's pipeline. No checkpoint is
+/// published (a scan shows a point when it has ended). A line that maps to no request ends at once, the others run.
+/// A result's `elapsedMs` counts from the batch's start.
+pub fn solve_batch(lines: &[Value], ended: &mut dyn FnMut(usize, Result<Value, String>), staged: &mut dyn FnMut(usize, &Value)) {
+    let started = Instant::now();
+    let (mut places, mut requests, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for (place, line) in lines.iter().enumerate() {
+        match mapped(line) {
+            Ok((request, named)) => {
+                places.push(place);
+                requests.push(request);
+                names.push(named);
+            }
+            Err(refusal) => ended(place, Err(refusal)),
+        }
+    }
+    engine::solve_batch(&requests, &mut |point, event| match event {
+        Event::Message(Message::Stage(s)) => staged(places[point], &stage(&s)),
+        Event::Message(Message::Checkpoint(..)) => {}
+        Event::Ended(solution) => ended(places[point], solution.and_then(|solution| finished(&requests[point], names[point], &solution, started))),
+    });
 }
 
 /// The solve of a mapped request in the protocol (`solve`): the checkpoints published, the stages handed on, the final
@@ -393,9 +450,7 @@ fn solve_request(request: &Request, named: f64, started: Instant, publish: &mut 
         Message::Stage(s) => staged(&stage(&s)),
     };
     let solution = engine::solve(request, &mut observe)?;
-    // The run record, once per solve, to the lane's log (stderr; `20_ownership.md` §3).
-    eprintln!("run record: {:?}", solution.record);
-    let mut value = result(request, named, &initial, &solution, &groups, None, started)?;
+    let mut value = finished(request, named, &solution, started)?;
     lost_checkpoints(&mut value, lost);
     Ok(value)
 }

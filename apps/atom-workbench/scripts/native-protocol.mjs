@@ -38,6 +38,23 @@ export function prepareNativeSolve(input){
   return {payload,respond};
 }
 
+/** A batch (a scan's points, each a solve's `{scene, options}`) mapped to the worker's `batch` operation: `payload`
+ * its points' native payloads (prepareNativeSolve, each point's own); `refused` the points that map to none, with
+ * why -- they end at once, the others run; `ended(k, outcome, request)` the stream's `point` event of the payload's
+ * k-th point when the worker has ended it (`{result}` or `{error}`), and `place(k)` its place in the batch. */
+export function prepareNativeBatch(input){
+  if(!Array.isArray(input.batch))throw requestError('A batch lists its points','invalid-request');
+  const points=[],refused=[];
+  input.batch.forEach((point,place)=>{
+    try{
+      if(!point?.scene||typeof point.scene!=='object')throw requestError('Scene required','invalid-scene');
+      points.push({place,...prepareNativeSolve({modelSchema:input.modelSchema,scene:point.scene,options:point.options})});
+    }catch(error){refused.push({point:place,error:error.message,code:error.code??'invalid-request'});}
+  });
+  return {payload:{modelSchema:FULL_MODEL_SCHEMA,points:points.map(point=>point.payload)},refused,place:k=>points[k].place,
+    ended:(k,outcome,request)=>({request,point:points[k].place,...(outcome.error!==undefined?{error:outcome.error}:{result:points[k].respond(outcome.result,request)})})};
+}
+
 export function validateAtomicResult(result,request){
   if(request.modelSchema!==FULL_MODEL_SCHEMA||request.model?.dimension!==32||!Array.isArray(request.model?.motion?.beams))throw new Error('Atomic request is missing required physical model metadata.');
   if(result?.modelSchema!==request.modelSchema||result.protocol!==NATIVE_PROTOCOL)throw new Error('Native atomic response has missing or incompatible model identity.');

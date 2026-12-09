@@ -153,7 +153,12 @@ const contextFor=(analysis:Analysis):BasisContext=>{let value=analysisContexts.g
 // equation and are not part of it, so nothing is counted twice.
 const zero=(n:number):Matrix=>({real:Array(n*n).fill(0),imag:Array(n*n).fill(0)});
 const entry=(m:Matrix,k:number):Z=>({re:m.real[k]!,im:m.imag[k]!});
-const amplitude=(d:number[],field:Z[]):Z=>({re:accurateSum(d.map((v,q)=>v*field[q]!.re))/(2*H*1e6),im:accurateSum(d.map((v,q)=>v*field[q]!.im))/(2*H*1e6)});
+/** A state's coupling to the field: its three dipole components (`dipoles` from `at`) on the field's, summed exactly. */
+const termsRe=[0,0,0],termsIm=[0,0,0];
+function amplitude(dipoles:ArrayLike<number>,at:number,field:Z[]):Z{
+  for(let q=0;q<3;q++){const d=dipoles[at+q]!,f=field[q]!;termsRe[q]=d*f.re;termsIm[q]=d*f.im;}
+  return {re:accurateSum(termsRe)/(2*H*1e6),im:accurateSum(termsIm)/(2*H*1e6)};
+}
 const centroid=(manifold:Level['manifold']):number=>manifold==='ground'?0:RB87[manifold].frequencyHz/1e6;
 /** Adds one virtual state's symmetric second-order term; returns its mixing ratio sqrt(Σ |V/Δ|²)
  * and its smallest detuning (MHz) over the couplings it has. Every represented amplitude is kept.
@@ -194,6 +199,9 @@ const modelCorrectionCache=new Map<string,ModelCorrection>();
 function modelCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
   const key=JSON.stringify([analysis.fieldMagnitudeG,beams.map(g=>[laserCarrierOffsetMHz(g.beams[0]!,'D1'),laserCarrierOffsetMHz(g.beams[0]!,'D2'),g.field])]);
   const cached=modelCorrectionCache.get(key);if(cached)return cached;
+  const result=computedCorrection(analysis,beams);modelCorrectionCache.set(key,result);if(modelCorrectionCache.size>12)modelCorrectionCache.delete(modelCorrectionCache.keys().next().value!);return result;
+}
+function computedCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
   const states=cachedAtom(analysis.fieldMagnitudeG).states,outside=outsideStates(states,analysis.fieldMagnitudeG),matrix=zero(N);let maximumMixingRatio=0;
   const carriers:OutsideReach[]=[],mixing=new Map<string,{matrix:Matrix;shift:Matrix}>();
   for(const group of beams){
@@ -201,7 +209,7 @@ function modelCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
     const reach:OutsideReach={laserIds:group.beams.map(b=>b.id),names,ratio:0,ratioState:'',gapMHz:Infinity,gapState:''};
     for(const {name:manifold,start,size} of MANIFOLDS){const indices=Array.from({length:size},(_,k)=>start+k);
       for(const state of outside[manifold])for(const counter of [false,true]){
-        const values=indices.map((_,k)=>amplitude([state.dipoles[k*3]!,state.dipoles[k*3+1]!,state.dipoles[k*3+2]!],counter?reverse:group.field));
+        const values=indices.map((_,k)=>amplitude(state.dipoles,k*3,counter?reverse:group.field));
         const delta=indices.map(i=>centroid(states[i]!.manifold)+states[i]!.energyMHz-state.energyMHz+(counter?-frequency:frequency));
         const {ratio,gap}=addVirtual(matrix,indices,values,delta,`${state.name} 高态 / ${names}`);
         const transition=`${MANIFOLD_LEVEL[manifold]}→${state.name}`,own=mixing.get(transition)??{matrix:zero(N),shift:zero(N)};mixing.set(transition,own);
@@ -217,7 +225,7 @@ function modelCorrection(analysis:Analysis,beams:Group[]):ModelCorrection{
     const squared=accurateSum(group.field.flatMap(q=>[q.re*q.re,q.im*q.im]));
     states.forEach((state,i)=>{matrix.real[i*N+i]!+=-CORE_POLARIZABILITY_AU[state.manifold]*POLARIZABILITY_AU*squared/(4*H*1e6);});
   }
-  const result={matrix,maximumMixingRatio,carriers,mixing:[...mixing].map(([name,own])=>({name,...own}))};modelCorrectionCache.set(key,result);if(modelCorrectionCache.size>12)modelCorrectionCache.delete(modelCorrectionCache.keys().next().value!);return result;
+  return {matrix,maximumMixingRatio,carriers,mixing:[...mixing].map(([name,own])=>({name,...own}))};
 }
 /** Cyclic complex-Hermitian Jacobi. No amplitude pruning; a rotation is skipped only when
  * its off-diagonal entry is exactly zero. The residual is checked against the input. */
@@ -268,9 +276,23 @@ export function laserModelCorrection(scene:Scene,laser:Laser):Matrix{
  * And per transition to a level outside the model its mixing and its own shift as forms in the same
  * coordinates (1/(V/m)² and MHz/(V/m)², `OutsideMixing`: Hermitian and quadratic in E alike): the
  * second-order term's error, (coupling/detuning)² of that term, which the motion engine books (motion,
- * full-master-model.ts). */
-export function outsideFieldForm(analysis:Analysis,laser:Laser):{matrices:Matrix[];transitions:{name:string;matrices:Matrix[];shift:Matrix[]}[]}{
-  const at=(field:Z[])=>modelCorrection(analysis,[{beams:[laser],field}]),unit=(q:number,z:Z={re:1,im:0}):Z[]=>[0,1,2].map(k=>k===q?z:{re:0,im:0});
+ * full-master-model.ts).
+ *
+ * A form depends on the magnetic field's magnitude and the laser's frequency alone -- not on its power, its
+ * polarization or any other light -- so it is kept by those: the forms a master model asked for, and those of the
+ * model before it (`nextModelForms`, one model's forms being the next one's but for what changed between them: a
+ * scan's points, a parameter edited). Its nine corrections are its own and are not kept singly. */
+export type OutsideFieldForm={matrices:Matrix[];transitions:{name:string;matrices:Matrix[];shift:Matrix[]}[]};
+let formsNow=new Map<string,OutsideFieldForm>(),formsBefore=new Map<string,OutsideFieldForm>();
+/** A master model begins: the forms kept are the last model's, until this one asks for its own. */
+export function nextModelForms():void{formsBefore=formsNow;formsNow=new Map();}
+export function outsideFieldForm(analysis:Analysis,laser:Laser):OutsideFieldForm{
+  const key=JSON.stringify([analysis.fieldMagnitudeG,laserCarrierOffsetMHz(laser,'D1'),laserCarrierOffsetMHz(laser,'D2')]);
+  let form=formsNow.get(key);if(!form){form=formsBefore.get(key)??computedForm(analysis,laser);formsNow.set(key,form);}
+  return form;
+}
+function computedForm(analysis:Analysis,laser:Laser):OutsideFieldForm{
+  const at=(field:Z[])=>computedCorrection(analysis,[{beams:[laser],field}]),unit=(q:number,z:Z={re:1,im:0}):Z[]=>[0,1,2].map(k=>k===q?z:{re:0,im:0});
   const diagonal=[0,1,2].map(q=>at(unit(q))),pairs:ModelCorrection[]=[];
   for(let p=0;p<3;p++)for(let q=p+1;q<3;q++)for(const z of [{re:1,im:0},{re:0,im:1}])pairs.push(at(unit(p).map((x,k)=>k===q?z:x)));
   const less=(both:Matrix,a:Matrix,b:Matrix):Matrix=>({real:both.real.map((x,k)=>x-a.real[k]!-b.real[k]!),imag:both.imag.map((x,k)=>x-a.imag[k]!-b.imag[k]!)});

@@ -37,6 +37,9 @@ struct Request {
     model_schema: Option<String>,
     #[serde(default)]
     progress: bool,
+    /// A batch's points (`op` "batch"): each a solve's `options` and `model`, read by `adapter::solve_batch`.
+    #[serde(default)]
+    points: Option<Vec<Value>>,
 }
 
 /// The first panic since a request began, as the panic hook recorded it: where it was raised and its message (# Defects).
@@ -78,12 +81,21 @@ fn write_line(message: &Value) -> bool {
 }
 
 /// One protocol response to a request and its line. `capabilities` and `warmup` (the
-/// worker start-up numerical self-check, `warmup`) are operations; anything else is an rb87-full/2 solve,
+/// worker start-up numerical self-check, `warmup`) are operations, and so is `batch`: the rb87-full/2 solves of its
+/// `points` as one batch (`adapter::solve_batch`), each point answered as soon as it has ended by a `point` progress
+/// line -- its place `point` in the batch with its `result` or its `error`, in whatever order the points end --,
+/// with `progress` each point's stages as `stage` progress with its `point`, and the batch by `{points: n}` when
+/// every point has ended. Anything else is an rb87-full/2 solve,
 /// which with `progress` first streams every checkpoint's result as `checkpoint`
 /// progress (the same contract, marked `progress`), and a motion solve's stages as
 /// `stage` progress (adapter.rs `stage`).
 fn respond(request: Request, line: &Value) -> Value {
     let id = request.id;
+    let stamp = |mut result: Value| {
+        result["protocol"] = json!(NATIVE_PROTOCOL);
+        result["modelSchema"] = json!(FULL_MODEL_SCHEMA);
+        result
+    };
     match request.op.as_deref() {
         Some("capabilities") => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"capabilities":[FULL_MODEL_SCHEMA]}),
         Some("warmup") => {
@@ -92,14 +104,31 @@ fn respond(request: Request, line: &Value) -> Value {
                 Err(error) => json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":error}),
             }
         }
+        Some("batch") => {
+            let points = match (request.model_schema.as_deref(), request.points) {
+                (Some(FULL_MODEL_SCHEMA), Some(points)) => points,
+                (Some(FULL_MODEL_SCHEMA), None) => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":"A batch requires its points"}),
+                _ => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":format!("Unsupported native model schema; this worker serves {FULL_MODEL_SCHEMA}")}),
+            };
+            let mut ended = |point: usize, result: Result<Value, String>| {
+                let mut line = json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"point","point":point});
+                match result {
+                    Ok(result) => line["result"] = stamp(result),
+                    Err(error) => line["error"] = json!(error),
+                }
+                write_line(&line);
+            };
+            let mut staged = |point: usize, stage: &Value| {
+                if request.progress {
+                    write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"stage","point":point,"stage":stage}));
+                }
+            };
+            adapter::solve_batch(&points, &mut ended, &mut staged);
+            return json!({"id":id,"protocol":NATIVE_PROTOCOL,"result":{"points":points.len()}});
+        }
         Some(_) => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":"Unknown native operation"}),
         None => {}
     }
-    let stamp = |mut result: Value| {
-        result["protocol"] = json!(NATIVE_PROTOCOL);
-        result["modelSchema"] = json!(FULL_MODEL_SCHEMA);
-        result
-    };
     let mut publish = |checkpoint: &Value| {
         if request.progress {
             write_line(&json!({"id":id,"protocol":NATIVE_PROTOCOL,"progress":"checkpoint","result":stamp(checkpoint.clone())}));
@@ -316,6 +345,60 @@ mod tests {
         // No atom held is no output beyond its target: a hint, apart from the flag (the ledger's `hints`).
         let hints = &result["diagnostics"]["approximations"]["hints"];
         assert!(hints.as_array().is_some_and(|h| h.iter().any(|x| x.as_str().is_some_and(|s| s.contains("原子全部丢失")))), "{hints}");
+    }
+    /// A result carries its end's errors: one a state -- none above the end sample's error, the largest of them grown
+    /// by the projection's metric -- and the loss's, which an atom held at the focus has none of.
+    #[test]
+    fn a_result_carries_the_error_of_each_state_at_its_end() {
+        let mut line = scene("R1_TWEEZER", 10., 5);
+        let motion = line["model"]["motion"].as_object_mut().unwrap();
+        motion.remove("axis");
+        motion.remove("temperatureUK");
+        let out = request(line);
+        let accuracy = &out["result"]["populationAccuracy"];
+        let (end, total) = (&accuracy["endErrors"], accuracy["sampleErrors"][4].as_f64().unwrap());
+        let states = end["states"].as_array().unwrap();
+        assert_eq!(states.len(), 32);
+        assert!(states.iter().all(|e| e.as_f64().is_some_and(|e| (0.0..=total + 1e-15).contains(&e))), "{end} against {total}");
+        assert!(end["loss"].is_null(), "{end}");
+        // An F manifold's sum has its own error, no larger than its states' added.
+        let groups = end["groups"].as_object().unwrap();
+        assert_eq!(groups.len(), 9);
+        let labels: Vec<String> = out["result"]["states"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        for (name, members) in motion_solve::row_groups(&labels) {
+            let (own, added) = (groups[&name].as_f64().unwrap(), members.iter().map(|&s| states[s].as_f64().unwrap()).sum::<f64>());
+            assert!(own >= 0.0 && own <= added + 1e-15, "{name}: {own} against {added}");
+        }
+    }
+    /// A batch answers each of its points as that point ends -- the result of the point's own solve, or its refusal
+    /// while the others run --, then itself with how many points it had.
+    #[test]
+    fn a_batch_answers_each_point_as_its_own_solve() {
+        let held = |duration: f64| {
+            let mut line = scene("R1_TWEEZER", duration, 5);
+            let motion = line["model"]["motion"].as_object_mut().unwrap();
+            motion.remove("axis");
+            motion.remove("temperatureUK");
+            line
+        };
+        let mut bad = held(10.);
+        bad["options"]["samples"] = json!(1);
+        let lines = [held(10.), bad, held(20.)];
+        let mut ended: Vec<(usize, Result<Value, String>)> = Vec::new();
+        adapter::solve_batch(&lines, &mut |point, result| ended.push((point, result)), &mut |_, _| {});
+        ended.sort_by_key(|e| e.0);
+        assert_eq!(ended.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(ended[1].1.as_ref().is_err_and(|e| e.contains("A trajectory has 2 to 2000 samples")), "{:?}", ended[1].1);
+        for k in [0, 2] {
+            let alone = request(lines[k].clone());
+            let point = ended[k].1.as_ref().unwrap();
+            for key in ["timesUs", "populations", "populationAccuracy"] {
+                assert_eq!(point[key], alone["result"][key], "point {k}: {key}");
+            }
+        }
+        let out = request(json!({"id":21,"op":"batch","modelSchema":FULL_MODEL_SCHEMA,"points":[]}));
+        assert_eq!(out["result"], json!({"points":0}), "{out}");
+        assert!(request(json!({"id":22,"op":"batch","modelSchema":FULL_MODEL_SCHEMA}))["error"].as_str().unwrap().contains("requires its points"));
     }
     /// The same scene without the motion's axis and temperature is the atom held at the focus: solved by the same
     /// solver, the one contract without a motion block, the rows summing to one; with the long-time means asked,

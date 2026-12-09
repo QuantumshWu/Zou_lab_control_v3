@@ -16,7 +16,8 @@ type ClientOptions={baseUrl?:string;debounceMs?:number;fetch?:typeof fetch;clien
 
 /** The production solver is a native Rust process. QuTiP is an offline oracle only. */
 export class DynamicsClient {
-  private sequence=0;private current:Job|null=null;private disposed=false;
+  /** The solve or the batch in hand: one at a time. */
+  private sequence=0;private current:Pick<Job,'controller'|'reject'|'timer'>|null=null;private disposed=false;
   private readonly base:string;private readonly debounceMs:number;private readonly transport:typeof fetch;private readonly clientId:string;
   lastRoundTripMs=0;
   private readonly onFailure:ClientOptions['onFailure'];
@@ -39,6 +40,56 @@ export class DynamicsClient {
       const job:Job={id,attempt:0,scene:structuredClone(scene),settings:structuredClone(settings),meanOnly:control.meanOnly??false,includeMean:control.includeMean??true,
         controller:new AbortController(),resolve,reject,onProgress:control.onProgress,onStage:control.onStage,started:performance.now()};
       this.current=job;job.timer=setTimeout(()=>{job.timer=undefined;void this.run(job);},this.debounceMs);
+    });
+  }
+  /** A scan's points as one batch (the worker's `batch`, main.rs): each the trajectory alone of its scene and
+   * settings, with the motion where they have it.
+   * `ended` takes each point as it ends -- its result, read as a solve's, or why it has none --, in whatever order
+   * the points end. Resolves when every point has ended; rejects when the batch itself fails (the points that have
+   * not ended have no outcome) or is cancelled. It takes the place of the solve or batch in hand, as `solve`. */
+  solveBatch(points:readonly {scene:Scene;settings:DynamicsSettings}[],
+    ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void):Promise<void>{
+    if(this.disposed)return Promise.reject(new DOMException('Disposed.','AbortError'));
+    this.abortCurrent('Superseded.');
+    const id=++this.sequence,controller=new AbortController(),jobs=points.map(point=>({scene:structuredClone(point.scene),settings:structuredClone(point.settings),done:false}));
+    const run=async():Promise<void>=>{
+      const response=await this.transport(this.base+'/api/solve',{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({modelSchema:FULL_MODEL_SCHEMA,stream:true,request:{clientId:this.clientId,sequence:id},
+        batch:jobs.map(job=>{const motion=motionRequest(job.settings);return {scene:job.scene,options:{
+          initialStateId:job.settings.initialStateId,initialState:canonicalInitialState(resolveInitialState(job.settings)),durationUs:job.settings.durationUs,samples:job.settings.samples,
+          meanHorizonUs:job.settings.meanHorizonUs,includeMean:false,meanOnly:false,...(motion?{motion}:{})}};})})});
+      if(!response.ok){const detail=await response.json().catch(()=>({error:''}));throw new Error(detail.error||`Local solver: ${response.status}`);}
+      if(!response.body)throw new Error('求解流为空。');
+      const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',final=false;
+      const consume=(line:string)=>{if(!line.trim())return;const event=JSON.parse(line),data=event.data;
+        if(event.type==='error')throw new Error(data?.error??'时间演化失败。');
+        if(final)throw new Error('求解流包含多余结果。');
+        if(data?.request?.clientId!==this.clientId||data.request.sequence!==id)throw new Error('求解响应与当前请求不匹配。');
+        if(event.type==='result'){final=true;return;}
+        // A point's stages say the batch is alive (the transports' deadlines); a scan shows a point when it has ended.
+        if(event.type==='stage')return;
+        if(event.type!=='point')throw new Error('未知求解进度。');
+        const job=jobs[data.point];if(!job||job.done)throw new Error('求解响应与当前请求不匹配。');
+        job.done=true;
+        if(data.error!==undefined){ended(data.point,{problem:String(data.error)});return;}
+        let result:DynamicsResult;
+        try{
+          const value=data.result;
+          if(value?.progress!==undefined||value?.service?.protocol!==HTTP_PROTOCOL||value.service?.nativeProtocol!==NATIVE_PROTOCOL||!value.service?.capabilities?.includes(FULL_MODEL_SCHEMA))throw new Error('本机求解服务版本不兼容：需要 rb87-full/2 模型，旧模型结果未显示。');
+          result=normalizeDynamicsResult(value,job.scene,resolveInitialState(job.settings),job.settings.meanHorizonUs,motionRequest(job.settings));
+          const trajectory={settings:job.settings,meanOnly:false,includeMean:false};this.checkMean(result,trajectory);this.checkSamples(result,trajectory);
+        }catch(error){ended(data.point,{problem:error instanceof Error?error.message:String(error)});return;}
+        ended(data.point,{result});
+      };
+      try{while(true){const {done,value}=await reader.read();buffer+=decoder.decode(value,{stream:!done});let end;while((end=buffer.indexOf('\n'))>=0){consume(buffer.slice(0,end));buffer=buffer.slice(end+1);}if(done)break;}if(buffer.trim())consume(buffer);}
+      finally{reader.releaseLock();}
+      if(!final)throw new Error('求解响应提前结束。');
+    };
+    return new Promise<void>((resolve,reject)=>{
+      const job={controller,reject};this.current=job;
+      run().then(()=>{if(this.current===job){this.current=null;resolve();}},error=>{
+        if(this.current!==job)return;this.current=null;
+        reject(controller.signal.aborted?new DOMException('Cancelled.','AbortError'):new Error(error instanceof TypeError?'本机 Rust 求解服务未连接。请从 http://127.0.0.1:4180 打开工作台。':error instanceof Error?error.message:String(error)));
+      });
     });
   }
   private async run(job:Job):Promise<void>{
@@ -108,13 +159,13 @@ export class DynamicsClient {
     try{this.onFailure?.({time:new Date().toISOString(),request:{clientId:this.clientId,sequence:job.id},scene:structuredClone(job.scene),options:{...job.settings,meanOnly:job.meanOnly,includeMean:job.includeMean},attempt:job.attempt,willRetry,error:error instanceof Error?error.message:String(error),...(error instanceof RequestFailure?{status:error.status,code:error.code}:{}),response,page:globalThis.location?.href});}catch{/* Diagnostics cannot block or replace a physics result. */}
   }
   /** The requested time grid: one sample for a mean, else the requested samples up to the duration. */
-  private checkSamples(result:DynamicsResult,job:Job):void{
+  private checkSamples(result:DynamicsResult,job:Pick<Job,'settings'|'meanOnly'>):void{
     const expected=job.meanOnly?1:job.settings.samples;
     if(result.timesUs.length!==expected||(!job.meanOnly&&Math.abs(result.timesUs.at(-1)!-job.settings.durationUs)>1e-10*Math.max(1,job.settings.durationUs)))throw new Error('求解响应的采样与请求不匹配。');
   }
   /** The mean asked for (both standard T); none for a trajectory alone. A full request's
    * checkpoint has none until its mean has made its first checkpoint. */
-  private checkMean(result:DynamicsResult,job:Job,checkpoint=false):void{
+  private checkMean(result:DynamicsResult,job:Pick<Job,'includeMean'|'meanOnly'>,checkpoint=false):void{
     const carried=result.mean.status!=='not-requested',pending=checkpoint&&!carried&&job.includeMean&&!job.meanOnly;
     if(carried!==job.includeMean&&!pending)throw new Error('求解响应的长期布居与本次请求不符。');
   }

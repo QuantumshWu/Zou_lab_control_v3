@@ -59,7 +59,7 @@ pub(crate) fn before_d12() -> Option<(crate::node::Node, [[f64; 2]; 3])> {
 }
 /// D2–D12 alone into a started node (tests' timing).
 #[cfg(test)]
-pub(crate) fn node_into_for_tests(side: &ModelSide, tables: &read::Tables, point: &crate::fold::FoldPoint, making: crate::node::Making, model: u64, node: &mut crate::node::Node) {
+pub(crate) fn node_into_for_tests(side: &ModelSide, tables: &read::Tables, point: &crate::fold::FoldPoint, making: crate::node::Making, model: &crate::node::flat::ModelId, node: &mut crate::node::Node) {
     let (truncation, member_spread) = glue::inputs_at(side, point);
     let inputs = read::NodeInputs { truncation, member_spread };
     crate::node::flat::with_buffers(model, |b| {

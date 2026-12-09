@@ -1,11 +1,11 @@
 // The one scene schema (types.ts Scene, version SCENE_VERSION). A file is validated strictly
 // against it: every required field present and in range, no other field. A version 3 file -- its
 // tweezer one of its lasers, named by `tweezerId` -- is read as the scene it was (fromVersion3), and so is a
-// version 4 file, which is the current schema without a scan plan; a file of any other version
+// version 4 or 5 file, which is the current schema without a scan plan (4) and without what the 扫描 page shows; a file of any other version
 // is refused with the reason.
 import type {AxisName,Direction,DynamicsSettings,FrequencyDisplayUnit,FrequencyExpr,InitialStateSpec,Laser,LaserFrequencyAnchor,LaserIntensityAnchor,
-  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
-import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCENE_VERSION,defaultTweezer,lights} from './types.js';
+  LaserReflection,MagneticField,MotionSettings,ReferenceAxis,ReferenceFrequency,ReferenceLevel,ScanAxisDocument,ScanData,ScanDocument,ScanLinkDocument,Scene,Tweezer} from './types.js';
+import {DEFAULT_MONITORED_GROUP_IDS,DEFAULT_PLATE_ANGLE_DEG,MAXIMUM_DURATION_US,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_HORIZONS_US,SCAN_DATA,SCENE_VERSION,defaultTweezer,lights} from './types.js';
 import {STARTUP_EXAMPLE,exampleScene} from './examples.js';
 import {DERIVED_CURVE_IDS} from './population-selection.js';
 import {DURATION_UNITS} from './duration.js';
@@ -202,11 +202,13 @@ export function validateScene(input:unknown):Scene {
   try{return readScene(input);}catch(error){throw new Error(`场景文件不符合当前格式（version ${SCENE_VERSION}）：${error instanceof Error?error.message:String(error)}`);}
 }
 function readScene(input:unknown):Scene {
-  // A version 3 or 4 file is read as the scene it was; a file of another version is said to be one, before anything it lacks or has more.
+  // A version 3, 4 or 5 file is read as the scene it was; a file of another version is said to be one, before anything it lacks or has more.
   const version=input&&typeof input==='object'&&!Array.isArray(input)?(input as Obj).version:SCENE_VERSION,migrated=version===3;
-  if(version===3||version===4){
-    // Neither had a scan plan; a version 4 file is otherwise the current schema.
-    if(Object.hasOwn(input as Obj,'scan'))fail('scan',`version ${version} 的文件没有扫描计划`);
+  if(version===3||version===4||version===5){
+    // 3 and 4 had no scan plan, none of them what the 扫描 page shows; a version 4 or 5 file is otherwise the current schema.
+    if(version!==5&&Object.hasOwn(input as Obj,'scan'))fail('scan',`version ${version} 的文件没有扫描计划`);
+    const display=(input as Obj).display;
+    if(display&&typeof display==='object'&&Object.hasOwn(display,'scan'))fail('display.scan',`version ${version} 的文件没有扫描页显示的量`);
     input=migrated?fromVersion3(input as Obj):{...(input as Obj),version:SCENE_VERSION};
   }
   else if(version!==SCENE_VERSION)fail('version',`为 ${JSON.stringify(version)}，应为 ${SCENE_VERSION}`);
@@ -241,11 +243,13 @@ function readScene(input:unknown):Scene {
       durationUs:d.number('durationUs',Number.MIN_VALUE,MAXIMUM_DURATION_US),durationUnit:d.choice('durationUnit',DURATION_UNITS),samples:d.integer('samples',2,MAXIMUM_SAMPLES),
       meanHorizonUs:d.choice('meanHorizonUs',MEAN_HORIZONS_US),motion:motion(d.o.motion)}};
   if(s.has('display')){
-    const display=Reader.of(s.o.display,'display',['readouts']),readouts=display.o.readouts;
+    const display=Reader.of(s.o.display,'display',['readouts'],['scan']),readouts=display.o.readouts;
     if(!readouts||typeof readouts!=='object'||Array.isArray(readouts)||Object.keys(readouts).length>16)fail('display.readouts','应为至多 16 项的对象');
     scene.display={readouts:Object.fromEntries(Object.entries(readouts as Obj).map(([key,v])=>{
       if(key.length>64)fail('display.readouts','键过长');const pref=Reader.of(v,`display.readouts.${key}`,[],['unit','base']);
-      return [key,{...(pref.has('unit')?{unit:pref.choice('unit',READOUT_UNITS)}:{}),...(pref.has('base')?{base:pref.text('base',128)}:{})}];}))};
+      return [key,{...(pref.has('unit')?{unit:pref.choice('unit',READOUT_UNITS)}:{}),...(pref.has('base')?{base:pref.text('base',128)}:{})}];})),
+      // The total temperature is what the page shows when the file says nothing: never written.
+      ...(display.has('scan')?{scan:display.choice('scan',SCAN_DATA.filter((data):data is Exclude<ScanData,'temperature'>=>data!=='temperature'))}:{})};
   }
   // Every base exists, no frequency follows itself, every frequency is positive; then each intensity.
   resolveSceneFrequencies(scene);

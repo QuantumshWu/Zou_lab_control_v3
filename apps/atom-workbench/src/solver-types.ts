@@ -24,6 +24,9 @@ export interface PopulationAccuracy {
   /** Why the solver stopped short of the tolerance (partial only). */
   reason?:string;
   scope:{states:32;samples:number;groups:string[]};
+  /** The last sample's error of each state (the result's `states` order) and of the loss: that quantity's whole
+   * account, null where it is unread or has none. Absent from a single-sample result. Reader: scan.ts scanEvents. */
+  endErrors?:{states:(number|null)[];loss:number|null;groups:Record<string,number|null>};
 }
 /** Explicit population-output qualification; never a density/PSD claim. `tolerance` is the
  * target the solve was run to (POPULATION_TOLERANCE), against which it reports its total estimated error per sample.
@@ -53,7 +56,12 @@ export function readPopulationAccuracy(value:unknown,samples:number,tolerance=PO
   if(!a.scope||typeof a.scope!=='object'||Array.isArray(a.scope))invalid();
   const scope=a.scope as Record<string,unknown>,groups=scope.groups;
   if(scope.states!==32||scope.samples!==samples||!Number.isSafeInteger(samples)||samples<1||!Array.isArray(groups)||groups.length!==POPULATION_GROUPS.length||new Set(groups).size!==groups.length||groups.some(id=>typeof id!=='string'||!POPULATION_GROUPS.some(group=>group.id===id)))invalid();
+  const ends=a.endErrors as {states?:unknown;loss?:unknown;groups?:unknown}|undefined,bound=(e:unknown):e is number|null=>e===null||finite(e);
+  if(ends!==undefined&&(!ends||typeof ends!=='object'||!Array.isArray(ends.states)||ends.states.length!==32||!ends.states.every(bound)||!bound(ends.loss)
+    ||!ends.groups||typeof ends.groups!=='object'||Array.isArray(ends.groups)||!POPULATION_GROUPS.every(group=>bound((ends.groups as Record<string,unknown>)[group.id]))))invalid();
   return {status:partial?'estimated-partial':'estimated-converged',requestedTolerance:tolerance,estimatedMaximumError:error as number,
+    ...(ends?{endErrors:{states:[...(ends.states as (number|null)[])],loss:ends.loss as number|null,
+      groups:Object.fromEntries(POPULATION_GROUPS.map(group=>[group.id,(ends.groups as Record<string,number|null>)[group.id]!]))}}:{}),
     sampleErrors:[...(errors as (number|null)[])],...(beyond.length?{beyond}:{}),...(unread.length?{unread}:{}),...(partial?{reason:a.reason as string}:{}),
     scope:{states:32,samples,groups:[...(groups as string[])]}};
 }

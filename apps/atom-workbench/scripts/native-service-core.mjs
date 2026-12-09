@@ -6,8 +6,11 @@ export function createNativeServiceClass(NativeLane){
 return class NativeService {
   constructor(options){Object.assign(this,options);this.sequence=0;this.closed=false;this.verified=false;this.current=new Map();this.seen=new Map();this.lanes={mean:new NativeLane(this,'mean'),trajectory:new NativeLane(this,'trajectory')};}
   /** A solve: `onProgress` takes each checkpoint's result, `onStage` each stage of a motion solve's pipeline (the
-   * worker's `stage` progress, adapter.rs `stage`; read by the app's course, src/solve-progress.ts). */
-  submit(payload,token,onProgress,onStage){
+   * worker's `stage` progress, adapter.rs `stage`; read by the app's course, src/solve-progress.ts).
+   * A batch (`payload.points`, native-protocol.mjs prepareNativeBatch) is one job of the trajectory lane, the
+   * worker's `batch` operation: `onPoint(k, {result}|{error})` takes each point as it ends, `onStage(stage, k)` its
+   * stages; it resolves with `{points}` when every point has ended, and runs as long as either keeps coming. */
+  submit(payload,token,onProgress,onStage,onPoint){
     if(this.closed)return {promise:Promise.reject(failure('Service is shutting down.')),cancel:()=>{}};
     const previousSequence=this.seen.get(token.clientId);
     if(previousSequence!==undefined&&token.sequence<=previousSequence)return {promise:Promise.reject(cancelled()),cancel:()=>{}};
@@ -17,12 +20,12 @@ return class NativeService {
     if(this.seen.size>128)for(const id of this.seen.keys())if(!this.current.has(id)){this.seen.delete(id);break;}
     // Requests are serial per lane: meanOnly means run on the mean lane,
     // finite trajectories (with their inline mean) on the trajectory lane.
-    const lane=this.lanes[payload.options.meanOnly?'mean':'trajectory'];
+    const lane=this.lanes[!payload.points&&payload.options.meanOnly?'mean':'trajectory'];
     let job;const promise=new Promise((resolve,reject)=>{
       const expire=()=>lane.cancel(job,failure('求解超时，已终止对应 Rust 进程；可修改参数后重试。',504,'solver-timeout'));
       // A motion solve runs as long as its checkpoints and stages keep coming: each one restarts its deadline.
-      const alive=report=>report&&payload.model?.motion?value=>{clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);report(value);}:report;
-      job={token,nativeId:++this.sequence,payload,lane,resolve,reject,onProgress:alive(onProgress),onStage:alive(onStage),settled:false,timer:null};this.current.set(token.clientId,job);
+      const alive=report=>report&&(payload.points||payload.model?.motion)?(...values)=>{clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);report(...values);}:report;
+      job={token,nativeId:++this.sequence,payload,lane,resolve,reject,onProgress:alive(onProgress),onStage:alive(onStage),onPoint:alive(onPoint),settled:false,timer:null};this.current.set(token.clientId,job);
       job.timer=setTimeout(expire,this.solveTimeoutMs);
       lane.enqueue(job);
     });

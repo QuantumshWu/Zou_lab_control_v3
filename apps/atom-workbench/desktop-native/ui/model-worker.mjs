@@ -1,4 +1,4 @@
-import {prepareNativeSolve} from '../../scripts/native-protocol.mjs';
+import {prepareNativeBatch,prepareNativeSolve} from '../../scripts/native-protocol.mjs';
 import {createNativeServiceClass} from '../../scripts/native-service-core.mjs';
 import {IpcNativeLane} from './ipc-lane.mjs';
 const NativeService=createNativeServiceClass(IpcNativeLane);
@@ -18,10 +18,19 @@ export function createModelWorker(post){
     let task,streaming=false,token;
     const event=(type,data,status)=>{streaming=true;post({kind:'stream',channel,event:{type,data,...(status===undefined?{}:{status})},done:type==='result'||type==='error'});};
     try{
-      if(!input?.scene||typeof input.scene!=='object')throw Error('Scene required');
+      if(input?.batch===undefined&&(!input?.scene||typeof input.scene!=='object'))throw Error('Scene required');
       token=input.request;
       if(!token||typeof token.clientId!=='string'||!/^[-\w]{1,96}$/.test(token.clientId)||!Number.isSafeInteger(token.sequence)||token.sequence<1)throw Error('Invalid request identity');
       if(input.stream!==undefined&&typeof input.stream!=='boolean')throw Error('Invalid stream option');
+      // A batch (a scan's points): each point streamed as it ends, in whatever order; then how many there were.
+      if(input.batch!==undefined){
+        const batch=prepareNativeBatch(input);
+        for(const refusal of batch.refused)event('point',{request:token,...refusal});
+        task=service.submit(batch.payload,token,undefined,(stage,point)=>event('stage',{request:token,point:batch.place(point),stage}),(point,outcome)=>event('point',batch.ended(point,outcome,token)));active.set(channel,task);
+        await task.promise;
+        if(active.get(channel)===task)event('result',{request:token,points:input.batch.length});
+        return;
+      }
       const native=prepareNativeSolve(input);
       task=service.submit(native.payload,token,input.stream?result=>event('checkpoint',native.respond(result,token)):undefined,input.stream?stage=>event('stage',{request:token,stage}):undefined);active.set(channel,task);
       const result=await task.promise;

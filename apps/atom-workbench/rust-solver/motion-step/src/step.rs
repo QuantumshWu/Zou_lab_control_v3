@@ -469,20 +469,19 @@ impl Step {
         let mut whole_in = StepIn { n, blocks: if partial { &occupied[..taken] } else { &ctx.blocks }, g0: &g0, gk, grads, tau, x0: &x_start, tol };
         // the set-up ends where the kernel begins: its decomposition and walk are their own parts, not the set-up's
         tp = parts::mark(Part::SetUp, tp);
-        let points = KERNELS.with(|kk| {
+        KERNELS.with(|kk| {
             let kern = &mut *kk.borrow_mut();
+            // the kernel is the thread's: what it counted before this step is no part of it
+            kern.take_spent();
             kern.decompose(&whole_in);
             kern.terms(&whole_in);
             tp = parts::mark(Part::Decomposition, tp);
             kern.walk(&whole_in);
             tp = parts::mark(Part::CoupledKernel, tp);
-            kern.points
+            // the decomposition, the term table, the allocation and the walk's nodes, as the kernel counted them on
+            // the blocks and the slots it did them on (`Kernel::spent`)
+            work += kern.take_spent();
         });
-        let cubes: usize = ctx.blocks.iter().map(|b| b.len().pow(3)).sum();
-        // the decomposition, the couplings W·G_k·V (2·m_b³ per slot) and the forms and columns (9·m_b³ per slot); the
-        // walk's nodes
-        work += 8.0 * (n * n * n) as f64 * COMPLEX + ((2 * active.len() + 9 * whole_in.grads.len()) * cubes) as f64 * COMPLEX;
-        work += (points.max(1) * (whole_in.gk.len() + 4) * n * n) as f64 * COMPLEX;
         let mut stream = Stream::new(ctx.seed, Purpose::Jump(state.jumps), ctx.trajectory);
         let mut log_threshold = stream.uniform().ln();
         let (mut s_a, mut x_a, mut law_a) = (0.0f64, x0, state.log_norm);
@@ -520,15 +519,17 @@ impl Step {
                     let xk: Vec<C64> = x_a.iter().enumerate().map(|(p, c)| *c * C64::cis(kern.centre[p] * s_a)).collect();
                     kern.restart(&whole_in, s_a, &xk);
                     q = parts::mark(Part::Remainder, q);
-                    // per stored node a gap's advance with its Ω₂ -- seven block mat-vecs -- and the node's state and ρ̂:
-                    // nine n² complex multiply-adds; or the walk laid again on [s_a, τ] (`Kernel::restart`)
-                    work += (kern.restart_units * n * n) as f64 * COMPLEX;
                 }
                 let target = log_threshold - law_a;
                 let jump = kern.jump_time(&whole_in, target, JUMP_TIME * tau);
                 q = parts::mark(Part::JumpSearch, q);
                 let end = jump.unwrap_or(tau);
                 kern.sums_on(&whole_in, s_a, end);
+                // The restart -- per stored node a gap's advance with its Ω₂, seven block mat-vecs, and the node's
+                // state and ρ̂: nine passes over the blocks' pairs; or the walk laid again on [s_a, τ]
+                // (`Kernel::restart`) --, the walk laid on every block again where the jump left the occupied ones,
+                // and a piece's own nodes where y is constant: as the kernel counted them (`Kernel::spent`).
+                work += kern.take_spent();
                 q = parts::mark(Part::Kick, q);
                 let centre = kern.centre[..n].to_vec();
                 // the readings (their shown rows) and the middle inside [s_a, end]

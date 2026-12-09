@@ -4,6 +4,7 @@ import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
 import {scanParameters} from '../dist/js/atom-workbench/src/scan-parameters.js';
 import {SCAN_SIGNALS,endOnly,offeredPlan,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,sceneAtPoint,toggledPlan} from '../dist/js/atom-workbench/src/scan.js';
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
+import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 
 const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
@@ -50,8 +51,23 @@ test('the plan is saved in the scene file, strictly; it is no input of the scene
  assert.throws(()=>validateScene(bad(s=>{s.axes=[];})),/scan\.axes/);
  assert.throws(()=>validateScene(bad(s=>{s.axes[0].extra=1;})),/未知字段 extra/);
  // A version 4 file is the same scene without a plan; it never had one.
- const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,5);assert.equal(validateScene(old).scan,undefined);
+ const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,6);assert.equal(validateScene(old).scan,undefined);
  assert.throws(()=>validateScene({...file,version:4}),/version 4 的文件没有扫描计划/);
+});
+
+test('what the scan page shows is kept in the scene file, the total temperature never written; a scan has no quantities to choose for the solver',()=>{
+ const scene=exampleScene('pgc1d'),key=trajectoryInputsKey(scene,scene.dynamics);scene.scan=toggledPlan(undefined,DETUNING,sweep);
+ scene.display={readouts:{},scan:'populations'};
+ assert.equal(trajectoryInputsKey(scene,scene.dynamics),key);
+ const file=JSON.parse(JSON.stringify(scene));assert.equal(validateScene(file).display.scan,'populations');
+ assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'temperature'}}),/display.scan/);
+ assert.throws(()=>validateScene({...file,display:{readouts:{},scan:'loss'}}),/display.scan/);
+ // A file an unreleased build wrote with the quantities a scan controls is refused: the field is none of the schema's.
+ assert.throws(()=>validateScene({...file,scanControl:['temperature']}),/scanControl/);
+ // A version 5 file is the same scene, its plan with it; it never said what the page shows.
+ const five={...file,version:5,display:{readouts:{}}},read=validateScene(five);
+ assert.equal(read.version,6);assert.deepEqual(read.scan,scene.scan);assert.equal(read.display.scan,undefined);
+ assert.throws(()=>validateScene({...file,version:5}),/version 5 的文件没有扫描页显示的量/);
 });
 
 test('a point is the scene with the plan\'s values written, solved for its end alone',()=>{
@@ -66,13 +82,26 @@ test('a point is the scene with the plan\'s values written, solved for its end a
  assert.throws(()=>sceneAtPoint(scene,[{port:'laser:gone:power',unit:'mW'}],[1]),/不是场景的可扫描参数/);
 });
 
-test('a scan solves its points in order; a refused or failed point is one without a result, and the scan goes on',async()=>{
+test('a scan solves its points in batches, each point taken as it ends in whatever order; a refused or failed point is one without a result, and the scan goes on',async()=>{
  const scene=exampleScene('pgc1d'),preview={rows:[],axis_facts:[],axes:[{port:POWER,values:[50,-1,150,200],unit:'μW'}],shape:[4],point_count:4,problem:'',points:[[50],[-1],[150],[200]]};
- const solved=[],ended=[];let stop=false;
- await runScan(scene,preview,async(at,settings)=>{solved.push([at.lasers.find(l=>l.id==='pgc').powerMW,settings.samples]);if(solved.length===2)throw new Error('no convergence');return {tag:solved.length};},
-  point=>{ended.push([point.row,point.result?.tag,point.problem]);if(point.row===2)stop=true;},()=>stop);
- assert.deepEqual(solved,[[.05,2],[.15,2]]);
- assert.equal(ended.length,3);assert.deepEqual(ended[0],[0,1,undefined]);assert.equal(ended[1][0],1);assert.match(ended[1][2],/λ₂ P/);assert.deepEqual(ended[2],[2,undefined,'no convergence']);
+ const power=point=>[point.scene.lasers.find(l=>l.id==='pgc').powerMW,point.settings.samples];
+ // One batch: the point its knob refuses never reaches the solver; the others end in the solver's order, one of them failing.
+ const batches=[],ended=[];
+ await runScan(scene,preview,8,async(points,tell)=>{batches.push(points.map(power));tell(2,{result:{tag:'c'}});tell(0,{problem:'no convergence'});tell(1,{result:{tag:'b'}});},
+  point=>ended.push([point.row,point.result?.tag,point.problem]),()=>false);
+ assert.deepEqual(batches,[[[.05,2],[.15,2],[.2,2]]]);
+ assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ P/);
+ assert.deepEqual(ended.slice(1),[[3,'c',undefined],[0,undefined,'no convergence'],[2,'b',undefined]]);
+ // At most `most` points a batch; a batch that fails leaves its points that had not ended with its problem, and the next batch runs.
+ const sizes=[],later=[];
+ await runScan(scene,preview,2,async(points,tell)=>{sizes.push(points.length);if(sizes.length===1){tell(0,{result:{tag:'a'}});throw new Error('worker lost');}points.forEach((_,k)=>tell(k,{result:{tag:'z'}}));},
+  point=>later.push([point.row,point.result?.tag,point.problem]),()=>false);
+ assert.deepEqual(sizes,[1,2]);assert.deepEqual(later.map(p=>p[0]),[1,0,2,3]);assert.deepEqual(later[1],[0,'a',undefined]);
+ // Stopped: nothing that ends afterwards is taken, and no further batch starts.
+ let stop=false;const kept=[];
+ await runScan(scene,preview,1,async(points,tell)=>{tell(0,{result:{tag:'first'}});stop=true;},point=>kept.push(point.row),()=>stop);
+ assert.deepEqual(kept,[0]);
+ await assert.rejects(runScan(scene,preview,0,async()=>{},()=>{},()=>false),/一批的点数/);
 });
 
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{
@@ -84,13 +113,21 @@ test('a point\'s events are the result\'s end: the total temperature with its er
  assert.ok(signals.every(s=>s.storage==='finite'&&s.scan.axes===signals[0].scan.axes||s.scan.axes.length===2));
  assert.deepEqual(scanSignals(axes,false,curves,{}).map(s=>s.signal),[SCAN_SIGNALS.populations]);
  const populations=Object.fromEntries(['ground-2-2','ground-2-1'].map((id,k)=>[id,[1-k,.25+.5*k]]));
- const result={timesUs:[0,1000],populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
+ const ends={states:Array.from({length:32},(_,i)=>.001*(i+1)),loss:.002,groups:{'F:ground:1':.011,'F:ground:2':.012}},states=buildFullMasterModel(exampleScene('pgc1d'),exampleScene('pgc1d').dynamics).states;
+ const result={timesUs:[0,1000],states,populationAccuracy:{endErrors:ends},populations,motion:{temperatureUK:[[100,60],[100,70],[100,80]],temperatureTotalUK:[100,70],temperatureTotalErrorUK:[null,4],meanOccupation:[[5,3],[5,3.5],[1,.5]],
   lossProbability:[0,.01],photonsPerAtom:{D2:[0,12],D1:[0,3]}}};
- const events=scanEvents(7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
- assert.ok(events.every(e=>e.ordinal===7&&e.origin[0]===0&&e.origin[1]===7));
+ const events=scanEvents(2,7,true,curves,result),by=Object.fromEntries(events.map(e=>[e.signal,e]));
+ assert.ok(events.every(e=>e.ordinal===2&&e.origin[0]===0&&e.origin[1]===7));
  assert.deepEqual([by[SCAN_SIGNALS.temperature].values,by[SCAN_SIGNALS.temperature].sigma],[[70],[4]]);
  assert.deepEqual(by[SCAN_SIGNALS.axes].values,[60,70,80]);assert.deepEqual(by[SCAN_SIGNALS.occupation].values,[3,3.5,.5]);assert.deepEqual(by[SCAN_SIGNALS.photons].values,[12,3,15]);
  const shown=by[SCAN_SIGNALS.populations].values;
+ // Each curve's error as the result gives it: a state's, the loss's, a group's own (not its states' added); none where unread.
+ const sigma=by[SCAN_SIGNALS.populations].sigma,at=id=>ends.states[states.findIndex(s=>s.id===id)];
+ assert.equal(sigma[curves.indexOf('loss')],.002);
+ assert.equal(sigma[curves.indexOf('F:ground:2')],.012);assert.ok(.012<[-2,-1,0,1,2].reduce((sum,m)=>sum+at(`ground-2-${m}`),0));
+ const unread=scanEvents(0,0,true,curves,{...result,populationAccuracy:{endErrors:{...ends,groups:{...ends.groups,'F:ground:2':null}}}}).at(-1).sigma;
+ assert.equal(unread[curves.indexOf('F:ground:2')],null);assert.equal(unread[curves.indexOf('F:ground:1')],.011);
+ assert.ok(scanEvents(0,0,true,curves,{...result,populationAccuracy:undefined}).at(-1).sigma.every(e=>e===null));
  assert.equal(shown[curves.indexOf('F:ground:2')],1);assert.equal(shown[curves.indexOf('loss')],.01);assert.equal(shown.length,signals.at(-1).cell[0].labels.length);
- for(const event of scanEvents(3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
+ for(const event of scanEvents(0,3,true,curves,undefined))assert.ok(event.values.every(v=>v===null));
 });

@@ -478,7 +478,7 @@ impl Model {
     /// `split_into_flat`, the decay made after the dressing). Work: `Node::work()`.
     pub fn point_node(&self, r: Vec3, kappa: Vec3, t: f64, making: Making) -> Result<NodeRef, String> {
         let mut node = take_node(&self.id, &self.layout);
-        with_buffers(self.id.id, |b| {
+        with_buffers(&self.id, |b| {
             let any = b.fold.get_or_insert_with(|| Box::new(FoldScratch::default()));
             let scratch = any.downcast_mut::<FoldScratch>().expect("the fold's scratch");
             point_into(&self.fold, Some(&self.spectra), &self.scene, r, kappa, t, making, Some(&self.split), scratch, &mut node)

@@ -25,9 +25,23 @@ fn two_sided_tail_at_two_sigma() {
     assert!((two_sided_tail() - 0.045_500_263_896_358_42).abs() < 1e-14);
 }
 
+/// A group's model error is formed for the sum: the rows' readings added with their signs, each line's size taken
+/// after, the rest of each row's A added whole -- below the rows' A added where their readings cancel.
+#[test]
+fn a_groups_model_error_is_its_sums_own() {
+    let parts = vec![vec![(0.03, -0.01, 0.002), (-0.025, 0.004, 0.001), (0.01, 0.0, 0.0)]];
+    let e = ModelAccount { times: vec![(2.0, Vec::new())], parts, ..ModelAccount::default() };
+    let a = e.group(2.0, &[0, 1]).expect("read");
+    assert!((a - (0.005 + 0.006 + 0.003)).abs() < 1e-15, "{a}");
+    assert!(a < (0.03 + 0.01 + 0.002) + (0.025 + 0.004 + 0.001));
+    assert_eq!(e.group(2.0, &[2]), Some(0.01), "one row alone: its own A");
+    assert_eq!(e.group(1.0, &[0]), None, "an output not read");
+    assert_eq!(e.group(2.0, &[0, 3]), None, "a row not read");
+}
+
 #[test]
 fn the_model_error_is_read_at_its_output_alone_and_none_where_unread() {
-    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01, 0.04)]), (3.0, vec![(Quantity::Loss, 0.03, 0.06)])], flags: Vec::new(), lines: None };
+    let e = ModelAccount { times: vec![(1.0, vec![(Quantity::Loss, 0.01, 0.04)]), (3.0, vec![(Quantity::Loss, 0.03, 0.06)])], flags: Vec::new(), lines: None, parts: Vec::new() };
     assert_eq!(e.error(1.0, Quantity::Loss), Some(0.01));
     assert_eq!(e.reported(3.0, Quantity::Loss), Some(0.06), "the read A, uncapped");
     assert_eq!(e.error(2.0, Quantity::Loss), None, "an output not read borrows no neighbour's value");

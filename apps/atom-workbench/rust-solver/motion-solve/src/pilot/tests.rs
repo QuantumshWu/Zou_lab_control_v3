@@ -97,9 +97,12 @@ fn the_step_verdict_is_within_by_the_estimates_and_beyond_by_the_family() {
 fn the_first_rung_is_predicted_only_from_a_clear_read() {
     let ladder = Ladder { length: 8.0, rungs: vec![1.0, 0.5, 0.25, 0.125], stable: vec![true; 4], first: 0 };
     let r = |x: f64, se: f64| Read { x, se, nu: 10.0 };
-    assert_eq!(first_rung(&ladder, 1.0, &[r(16.0, 0.1)]), 1, "beyond: τ* = 0.5");
-    assert_eq!(first_rung(&ladder, 1.0, &[r(0.5, 0.1)]), 0, "within: the first");
-    assert_eq!(first_rung(&ladder, 1.0, &[r(256.0, 1000.0)]), 0, "unclear: the first, not the prediction 0.25");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(16.0, 0.1)], true), 1, "beyond: τ* = 0.5");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(0.5, 0.1)], true), 0, "within: the first");
+    assert_eq!(first_rung(&ladder, 1.0, &[r(256.0, 1000.0)], true), 0, "unclear: the first, not the prediction 0.25");
+    // the scout's pairs outside the range: the rung below the scout's, whatever the reads say
+    assert_eq!(first_rung(&ladder, 1.0, &[r(0.5, 0.1)], false), 1);
+    assert_eq!(first_rung(&ladder, 1.0, &[r(4096.0, 0.1)], false), 1, "a read that is no size predicts no step");
 }
 
 #[test]
@@ -179,7 +182,7 @@ fn the_prices_pick_stand_double_and_finer() {
     let way = |x: f64, se: f64| {
         let read = level(x, se);
         let ahead = decide::ahead(&read, &[None]);
-        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand)
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand)
     };
     let s = way(0.2, 0.1);
     assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
@@ -194,28 +197,35 @@ fn the_prices_pick_stand_double_and_finer() {
     let read = level(7.418, 5.36);
     let above = Read { x: -0.442, se: 1.884, nu: 10.0 };
     let ahead = decide::ahead(&read, &[Some(above)]);
-    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, &count, &stand);
+    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand);
     assert!(p.prices.iter().all(|x| x.is_infinite()), "{:?}", p.prices);
     assert!(ahead.double[0] < ahead.finer[0], "{:?}", ahead);
     assert_eq!(p.way, Some(decide::Way::Double));
     // Nothing priced and no way below: more pairs where room is left; else the end.
     let read = level(1e4, 1.0);
     let ahead = decide::ahead(&read, &[None]);
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, &count, &stand).way, Some(decide::Way::Double));
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, false, &count, &stand).way, None);
-    // The level above, in the signal: μ̂ follows it, so a noisy high read is priced on the signal -- the near end of
-    // the mean on the mean's own SE, not the read's (S2 5 ms rung 1 took its loss for noise so and doubled to 2816).
-    let up = Read { x: 16.0, se: 0.5, nu: 10.0 };
-    let own = Read { x: 3.0, se: 2.0, nu: 10.0 };
-    let (w1, w2) = (1.0 / 4.0, 1.0 / (0.5_f64 / 16.0).powi(2));
-    let mean = (w1 * 3.0 + w2 * 1.0) / (w1 + w2);
-    let near = mean - quantile(10.0, 1) / (w1 + w2).sqrt();
-    assert!(near > 0.9 && (decide::signal(&own, Some(&up)) - near).abs() < 1e-12, "{near}");
-    // No level above: a noise excursion is no signal (APP_pgc3d rung 0's worst look), a clear one is its near end
-    // (PGC3D 1 ms rung 0).
-    assert_eq!(decide::signal(&Read { x: 3.115, se: 2.576, nu: 10.0 }, None), 0.0);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count, &stand).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count, &stand).way, None);
+    // A read that is no size (the pair outside the range): whatever it says, no standing and no doubling -- the next
+    // level, or the end where there is none.
+    for (x, se) in [(0.2, 0.1), (1.0, 1.5), (30.0, 2.0)] {
+        let ahead = decide::ahead(&level(x, se), &[None]);
+        let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, true, &count, &stand);
+        assert_eq!((p.way, p.counts[0], p.counts[1]), (Some(decide::Way::Finer), None, None), "x {x}");
+        assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, false, &count, &stand).way, None, "x {x}");
+    }
+    // The signal is the read's own near end, whatever the level above read: a noise excursion is no signal (APP_pgc3d
+    // rung 0's worst look; pgc1d −26.2 MHz rung 1's Row(7), where the level above carried down said 1.68 ± 0.21 and
+    // 704 pairs read 0.11), a clear one is its near end (PGC3D 1 ms rung 0).
+    assert_eq!(decide::signal(&Read { x: 3.115, se: 2.576, nu: 10.0 }), 0.0);
+    assert_eq!(decide::signal(&Read { x: 1.393, se: 0.855, nu: 10.0 }), 0.0);
     let clear = Read { x: 11.346, se: 4.086, nu: 10.0 };
-    assert!((decide::signal(&clear, None) - (11.346 - quantile(10.0, 1) * 4.086)).abs() < 1e-12 && decide::signal(&clear, None) > 1.0);
+    assert!((decide::signal(&clear) - (11.346 - quantile(10.0, 1) * 4.086)).abs() < 1e-12 && decide::signal(&clear) > 1.0);
+    // pgc1d −26.2 MHz rung 1: with the level above's read (26.911 ± 3.328) held, the next level is still said to
+    // gain nothing on the noise and doubling to lower the far end.
+    let held = level(1.393, 0.855);
+    let ahead = decide::ahead(&held, &[Some(Read { x: 26.911, se: 3.328, nu: 10.0 })]);
+    assert!(ahead.double[0] < ahead.finer[0] && ahead.finer[0] <= ahead.now[0] * (1.0 + 1e-9), "{ahead:?}");
     // So at rung 0 on noise the next level is said to gain nothing and doubling to lower the far end.
     let noisy = level(3.115, 2.576);
     let ahead = decide::ahead(&noisy, &[None]);
@@ -304,4 +314,34 @@ fn a_look_is_found_where_a_search_finds_it() {
             assert_eq!(read.position(t, quantity), search, "{quantity:?} at {t}");
         }
     }
+}
+
+/// A pair is outside the asymptotic range where its own extrapolate of the loss is below zero beyond the pairs' noise
+/// (`outside`), and only there.
+#[test]
+fn a_pair_is_outside_the_range_where_its_loss_extrapolates_below_zero() {
+    // (number, the level lost it, the companion lost it); the scout's runs: the first of each group
+    let scout = |companion_lost: usize| -> Vec<(u64, bool, bool)> { (0..11).map(|g| (g as u64 * 8, false, g < companion_lost)).collect() };
+    // pgc1d's scan: the level holds all 11, the companion at 4.96 µs loses 3 to 9 of them. From 4 on the extrapolate
+    // −k/33 is below zero by more than t(10) of its error; 3 of 11 may still be noise.
+    assert!(!outside(&scout(0)) && !outside(&scout(3)));
+    assert!((4..=11).all(|k| outside(&scout(k))));
+    // A level's 88 pairs, 11 groups of 8: `level` and `companion` the numbers lost.
+    let pairs = |level: &[u64], companion: &[u64]| -> Vec<(u64, bool, bool)> { (0..88).map(|n| (n, level.contains(&n), companion.contains(&n))).collect() };
+    // the same scene on 88 pairs: none lost at 2.48 µs, 38 at 4.96 µs
+    let many: Vec<u64> = (0..88).filter(|n| n % 7 < 3).collect();
+    assert!(outside(&pairs(&[], &many)));
+    // A scene that truly loses atoms, more at the larger step (the app's probe example: 6 of 88 against 11): the
+    // extrapolate 6/88 − 5/264 is a loss, the read a size -- and stays one on any number of pairs.
+    let level = [3, 17, 30, 44, 58, 71];
+    let companion = [3, 9, 17, 25, 30, 44, 52, 58, 66, 71, 80];
+    assert!(!outside(&pairs(&level, &companion)));
+    let more = |v: &[u64], k: u64| -> Vec<u64> { (0..k).flat_map(|i| v.iter().map(move |n| n + 88 * i)).collect() };
+    let fates: Vec<(u64, bool, bool)> = (0..88 * 64).map(|n| (n, more(&level, 64).contains(&n), more(&companion, 64).contains(&n))).collect();
+    assert!(!outside(&fates));
+    // the same losses both ways, nothing lost, one group alone: nothing shown
+    assert!(!outside(&pairs(&level, &level)) && !outside(&pairs(&[], &[])) && !outside(&[(0, false, true)]));
+    // the fates are matched by number, a run only one level has left out
+    let (a, b) = (outcome(Fate::Held, Vec::new(), 0.0, 0, 0.0), outcome(Fate::Lost { t: 1.0 }, Vec::new(), 0.0, 0, 0.0));
+    assert_eq!(fates_of([(0, &a), (8, &a), (16, &b)].into_iter(), [(8, &b), (0, &a)].into_iter()), vec![(0, false, false), (8, false, true)]);
 }

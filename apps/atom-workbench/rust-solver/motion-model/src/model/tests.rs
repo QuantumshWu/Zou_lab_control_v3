@@ -252,7 +252,7 @@ fn model_time_pgc3d_nodes() {
         time("node_into alone", &mut || {
             let mut node = crate::node::flat::take_node(&model.id, model.layout());
             node.start(r, kappa, 0.0, making);
-            model.with_side(|side| crate::tables::node_into_for_tests(side, &model.plans[0], &point, making, model.id.id, &mut node));
+            model.with_side(|side| crate::tables::node_into_for_tests(side, &model.plans[0], &point, making, &model.id, &mut node));
         });
         time("table_node (D2-D12)", &mut || {
             model.with_side(|side| drop(crate::tables::table_node(&model.id, side, &model.plans[0], 0, &point, making).unwrap()));

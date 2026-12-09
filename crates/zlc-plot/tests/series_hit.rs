@@ -261,3 +261,27 @@ fn a_readout_label_is_restored_only_for_the_complete_target() {
     renderer.restore_series_interaction(&selected, Some(&same));
     assert_eq!(renderer.series_presentation().series_readout.unwrap().label.as_ref(), "current series label");
 }
+
+/// A curve's y limits cover every point's error bar, whatever order its points came in: a scan whose points end out
+/// of order shows the low ones first, and the limits' history then pads less than a bar is long.
+#[test]
+fn a_curves_limits_cover_its_error_bars_whatever_order_the_points_came_in() {
+    let x_ref = AxisRef::point("probe.frequency").unwrap();
+    let (y, sem) = ([121.0, 120.0, 126.5, 107.0, 71.0, 109.0], [10.0, 15.0, 16.0, 15.0, 8.0, 14.0]);
+    for order in [[0usize, 1, 2, 3, 4, 5], [4, 3, 5, 1, 0, 2]] {
+        let spec = PlotSpec::Curve(CurvePlot::new(x_ref.clone(), None, Reduction::Mean, PlotLabels::default(), vec![], vec![]).unwrap());
+        let (mut renderer, state) = make_renderer(spec, Kind::Curve, 1.0);
+        let axes = renderer.primary_axes();
+        for seen in 1..=order.len() {
+            let shown = |values: &[f64]| -> Vec<f64> { (0..6).map(|k| if order[..seen].contains(&k) { values[k] } else { f64::NAN }).collect() };
+            let series = vec![CurveSeries { x: quantity(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "MHz"), y: quantity(&shown(&y), "count"), valid: Array::full(true, vec![6]),
+                sem: Some(Array::from_vec(shown(&sem), vec![6])), sem_dof: None, trials: None, x_labels: None, group_key: vec![], label: String::new() }];
+            let payload = Arc::new(Payload::Curve(CurveData { revision: seen as u64, generation: "scan".into(), x_ref: Some(x_ref.clone()), group_by: vec![], series, x_role: None }));
+            renderer.update_curve(axes, &payload, &state, "curve", None, None, true);
+            let (low, high) = renderer.fig.axes[axes].ylim;
+            for &k in &order[..seen] {
+                assert!(low <= y[k] - sem[k] && y[k] + sem[k] <= high, "order {order:?}, {seen} points: [{low}, {high}] cuts {} ± {}", y[k], sem[k]);
+            }
+        }
+    }
+}

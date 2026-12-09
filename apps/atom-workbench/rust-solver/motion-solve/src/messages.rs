@@ -12,7 +12,8 @@
 //!   (`Outbox::beat`, between groups), so the UI, which waits `CHECKPOINT` twice for a message, sees it alive.
 //!
 //! The worker sends through `Outbox` (a channel to the caller's thread), which drops a stage equal to the last one
-//! sent; the caller's thread sends what arrives and keeps the `Clock`.
+//! sent; the caller's thread sends what arrives and keeps the `Clock`. In a batch (`solve_batch`) every point has its
+//! own `Outbox` and its own `Clock`; the one channel carries each message with its point's place in the batch.
 
 use crate::result::Solution;
 use motion_core::units::CHECKPOINT;
@@ -34,6 +35,14 @@ impl Stage {
     pub fn runs_trajectories(&self) -> bool {
         matches!(self, Stage::Scout { .. } | Stage::Pilot { .. } | Stage::Product { .. })
     }
+}
+
+/// What a batch's caller is told of one of its points (`solve_batch`): the point's messages as it runs, then its end.
+#[derive(Clone, Debug)]
+pub enum Event {
+    Message(Message),
+    /// The point's result or its refusal; the last event of the point.
+    Ended(Result<Solution, String>),
 }
 
 /// A message to the caller (spec §1).
@@ -89,10 +98,11 @@ impl Clock {
     }
 }
 
-/// The worker's side of the messages: the channel to the caller's thread, the last stage sent and the worker's own
-/// clock for the checkpoints of the stages that run trajectories.
+/// The worker's side of the messages: the point's place in its batch, the channel to the caller's thread, the last
+/// stage sent and the worker's own clock for the checkpoints of the stages that run trajectories.
 pub(crate) struct Outbox {
-    tx: Sender<Message>,
+    point: usize,
+    tx: Sender<(usize, Event)>,
     stage: Option<Stage>,
     /// The last checkpoint sent (or the stage's start); a cell so a beat needs no exclusive borrow (the pilot's
     /// pricing beats from inside its pricing closures).
@@ -100,8 +110,11 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    pub fn new(tx: Sender<Message>) -> Outbox {
-        Outbox { tx, stage: None, last: std::cell::Cell::new(Instant::now()) }
+    pub fn new(point: usize, tx: Sender<(usize, Event)>) -> Outbox {
+        Outbox { point, tx, stage: None, last: std::cell::Cell::new(Instant::now()) }
+    }
+    fn send(&self, message: Message) {
+        let _ = self.tx.send((self.point, Event::Message(message)));
     }
     /// Sends the stage when it differs from the last one sent (spec §6).
     pub fn stage(&mut self, stage: Stage) {
@@ -109,7 +122,7 @@ impl Outbox {
             motion_core::trace::line("stage", || format!("{stage:?}"));
             self.stage = Some(stage);
             self.last.set(Instant::now());
-            let _ = self.tx.send(Message::Stage(stage));
+            self.send(Message::Stage(stage));
         }
     }
     /// The current stage sent again where a `CHECKPOINT` passed with no message (module documentation). Decides no
@@ -117,7 +130,7 @@ impl Outbox {
     pub fn beat(&self) {
         if let (true, Some(stage)) = (self.due(), self.stage) {
             self.last.set(Instant::now());
-            let _ = self.tx.send(Message::Stage(stage));
+            self.send(Message::Stage(stage));
         }
     }
     /// Whether a checkpoint falls due (spec §6). Decides no computation.
@@ -127,7 +140,7 @@ impl Outbox {
     /// Sends a checkpoint.
     pub fn checkpoint(&mut self, solution: Solution, remaining_ms: Option<f64>) {
         self.last.set(Instant::now());
-        let _ = self.tx.send(Message::Checkpoint(solution, remaining_ms));
+        self.send(Message::Checkpoint(solution, remaining_ms));
     }
 }
 

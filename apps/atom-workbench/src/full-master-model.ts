@@ -1,6 +1,6 @@
 import type {ComplexAmplitude,Scene,DynamicsSettings,Laser,Level,InitialStateSpec,Vec3} from './types.js';
 import {resolveInitialState} from './types.js';
-import {laserModelCorrection,outsideFieldForm,staticModelBackground} from './spectroscopy.js';
+import {laserModelCorrection,nextModelForms,outsideFieldForm,staticModelBackground} from './spectroscopy.js';
 import {atomicSystem,composeMagneticField,drivingLasers,laserIntensityMWcm2,laserCarrierOffsetMHz,laserFrequencyMHz,captureLaserFrequencyAnchor,RB87,sinCosDegrees,accurateSum} from './physics.js';
 import {directionVector,invert,rotate,type Frame} from './direction.js';
 import {MOTION_FRAME,type MotionRequest} from './motion.js';
@@ -140,8 +140,14 @@ function transformOperator(a:MasterMatrix,u:MasterMatrix):MasterMatrix {
  for(let i=0;i<N;i++)for(let k=0;k<N;k++){const ar=a.real[i*N+k]!,ai=a.imag[i*N+k]!;if(ar===0&&ai===0)continue;for(let j=0;j<N;j++){const br=u.real[k*N+j]!,bi=u.imag[k*N+j]!;tmp.real[i*N+j]+=ar*br-ai*bi;tmp.imag[i*N+j]+=ar*bi+ai*br;}}
  for(let i=0;i<N;i++)for(let k=0;k<N;k++){const ar=u.real[k*N+i]!,ai=-u.imag[k*N+i]!;if(ar===0&&ai===0)continue;for(let j=0;j<N;j++){const br=tmp.real[k*N+j]!,bi=tmp.imag[k*N+j]!;out.real[i*N+j]+=ar*br-ai*bi;out.imag[i*N+j]+=ar*bi+ai*br;}}return out;
 }
-/** The diagonal of U† A U times `factor` (a Hermitian A: real). */
-const diagonalIn=(a:MasterMatrix,u:MasterMatrix,factor:number):number[]=>{const x=transformOperator(a,u);return Array.from({length:N},(_,k)=>factor*x.real[k*N+k]!);};
+/** The diagonal of U† A U times `factor` (a Hermitian A: real): `transformOperator`'s own sums for those entries, in
+ * its order, the others not made. */
+function diagonalIn(a:MasterMatrix,u:MasterMatrix,factor:number):number[] {
+ const real=new Float64Array(N*N),imag=new Float64Array(N*N),out=new Float64Array(N);
+ for(let i=0;i<N;i++)for(let k=0;k<N;k++){const ar=a.real[i*N+k]!,ai=a.imag[i*N+k]!;if(ar===0&&ai===0)continue;for(let j=0;j<N;j++){const br=u.real[k*N+j]!,bi=u.imag[k*N+j]!;real[i*N+j]+=ar*br-ai*bi;imag[i*N+j]+=ar*bi+ai*br;}}
+ for(let i=0;i<N;i++)for(let k=0;k<N;k++){const ar=u.real[k*N+i]!,ai=-u.imag[k*N+i]!;if(ar===0&&ai===0)continue;out[i]+=ar*real[k*N+i]!-ai*imag[k*N+i]!;}
+ return Array.from(out,x=>factor*x);
+}
 const fieldAmplitude=(l:Laser)=>Math.sqrt(2*laserIntensityMWcm2(l)*10/(EPS*C));
 /** Largest Rabi/(|detuning| + linewidth) over a laser's allowed D-line
  * couplings. The optical reference is the laser with the largest value of
@@ -189,6 +195,7 @@ function cartesianEmission(n:Vec3,frame:Frame,spherical:readonly MasterMatrix[])
  * here, saying why (tweezer.ts tweezerRefusal). */
 export function buildFullMasterModel(scene:Scene,settings?:Partial<DynamicsSettings>,motion?:MotionRequest){
  const refusal=tweezerRefusal(scene);if(refusal)throw new Error(refusal);
+ nextModelForms();
  // One basis for H0, C, the initial density and the returned populations:
  // eigenstates of the static H0 (B field + second-order shifts from states
  // outside the model and the Rb+ core). No D-line dressing: those couplings

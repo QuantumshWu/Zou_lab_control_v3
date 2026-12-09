@@ -8,7 +8,8 @@ import {dirname,resolve,extname,sep} from 'node:path';
 import {spawn} from 'node:child_process';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {isStage,nativeCapabilities,prepareNativeSolve,validateAtomicResult} from './native-protocol.mjs';
+import {isStage,nativeCapabilities,prepareNativeBatch,prepareNativeSolve,validateAtomicResult} from './native-protocol.mjs';
+import {availableParallelism} from 'node:os';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 
 const app=resolve(dirname(fileURLToPath(import.meta.url)),'..'),root=resolve(app,'dist');
@@ -98,7 +99,14 @@ class NativeLane {
       if(message.progress!==undefined){
         try{
           // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
-          if(message.progress==='stage'&&job.onStage){if(!isStage(message.stage))throw Error('Invalid native stage message.');job.onStage(message.stage);continue;}
+          if(message.progress==='stage'&&job.onStage){if(!isStage(message.stage))throw Error('Invalid native stage message.');job.onStage(message.stage,message.point);continue;}
+          // A batch's point as it ended (main.rs `batch`): its result, read as a solve's, or why it has none.
+          if(message.progress==='point'&&job.onPoint){
+            const request=job.payload.points[message.point];if(!request)throw Error('Invalid native batch point.');
+            if(message.error!==undefined){job.onPoint(message.point,{error:String(message.error)});continue;}
+            validateAtomicResult(message.result,request);
+            job.onPoint(message.point,{result:{...message.result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}}});continue;
+          }
           if(message.progress!=='checkpoint'||!job.onProgress)throw Error('Unexpected native progress message.');
           const result=message.result;validateAtomicResult(result,job.payload);
           job.onProgress({...result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:w.identity.sha256,buildSha256:this.owner.build.sha256,meanCacheHit:false}});
@@ -108,6 +116,7 @@ class NativeLane {
       this.active=null;
       if(message.error)this.owner.finish(job,failure(message.error,422,'numerical-failure'));
       else if(!message.result||typeof message.result!=='object')this.owner.finish(job,failure('Missing native result.',502,'invalid-native-response'));
+      else if(job.payload.points)this.owner.finish(job,null,{points:message.result.points});
       else {
         try{
           const result=message.result;
@@ -134,7 +143,7 @@ class NativeLane {
     // Each calculation is fresh. An explicitly independent trajectory may
     // have a separate fresh mean child owned by the same HTTP request.
     const options=job.payload.options;
-    this.worker.child.stdin.write(JSON.stringify({id:job.nativeId,...job.payload,options,progress:!!job.onProgress})+'\n');
+    this.worker.child.stdin.write(JSON.stringify(job.payload.points?{id:job.nativeId,op:'batch',...job.payload,progress:!!job.onStage}:{id:job.nativeId,...job.payload,options,progress:!!job.onProgress})+'\n');
   }
   cancel(job,error){
     this.queue=this.queue.filter(item=>item!==job);
@@ -220,15 +229,26 @@ export async function createAtomServer(options={}){
       if(!request.headers['content-type']?.startsWith('application/json')){send(415,{error:'JSON required'});return;}
       let task,submitted;const disconnected=()=>{if(!response.writableEnded)task?.cancel();};response.once('close',disconnected);
       try{
-        const chunks=[];let bytes=0;for await(const part of request){bytes+=part.length;if(bytes>1024*1024)throw failure('Scene exceeds 1 MiB',413,'invalid-scene');chunks.push(part);}
+        // A scene is at most 1 MiB; a batch has at most one point per logical processor of this machine (solver-client.ts solveBatch).
+        const chunks=[];let bytes=0;for await(const part of request){bytes+=part.length;if(bytes>1024*1024*availableParallelism())throw failure('Scene exceeds 1 MiB',413,'invalid-scene');chunks.push(part);}
         if(response.destroyed)return;
-        const payload=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!payload.scene)throw failure('Scene required',400,'invalid-scene');
+        const payload=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if(bytes>1024*1024*(Array.isArray(payload.batch)?payload.batch.length:1))throw failure('Scene exceeds 1 MiB',413,'invalid-scene');
+        if(payload.batch===undefined&&!payload.scene)throw failure('Scene required',400,'invalid-scene');
         submitted=payload;
         if(payload.stream!==undefined&&typeof payload.stream!=='boolean')throw failure('Invalid stream option',400,'invalid-options');
         streaming=payload.stream===true;
         let token=payload.request;
         if(token!==undefined&&(!token||typeof token.clientId!=='string'||!/^[-\w]{1,96}$/.test(token.clientId)||!Number.isSafeInteger(token.sequence)||token.sequence<1))throw failure('Invalid request identity',400,'invalid-request');
         token=token?{clientId:token.clientId,sequence:token.sequence}:{clientId:`legacy-${++legacySequence}`,sequence:1};
+        // A batch (a scan's points): each point streamed as it ends, in whatever order; then how many there were.
+        if(payload.batch!==undefined){
+          const batch=prepareNativeBatch(payload);streaming=true;
+          for(const refusal of batch.refused)streamEvent({type:'point',data:{request:token,...refusal}});
+          task=service.submit(batch.payload,token,undefined,(stage,point)=>streamEvent({type:'stage',data:{request:token,point:batch.place(point),stage}}),
+            (point,outcome)=>streamEvent({type:'point',data:batch.ended(point,outcome,token)}));
+          await task.promise;send(200,{request:token,points:payload.batch.length});return;
+        }
         const native=prepareNativeSolve(payload),options=native.payload.options;
         task=service.submit(native.payload,token,streaming?result=>streamEvent({type:'checkpoint',data:native.respond(result,token)}):undefined,
           streaming?stage=>streamEvent({type:'stage',data:{request:token,stage}}):undefined);

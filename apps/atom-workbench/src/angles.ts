@@ -28,8 +28,17 @@ export function direction(thetaDeg:number,phiDeg:number):Vec3{
 /** Error-free partial sums retain a small real value between cancelling large
  * inputs. This is numerical summation, never a near-zero cutoff. */
 export function exactSumParts(values:readonly number[]):number[]{
+  // The same operations in the same order whatever the inputs; no array is made per term (the master model's
+  // static correction sums some 10^5 triples a build, spectroscopy.ts `amplitude`).
   const partials:number[]=[];
-  for(let value of values){let count=0;for(let other of partials){if(Math.abs(value)<Math.abs(other))[value,other]=[other,value];const sum=value+other,error=other-(sum-value);if(error!==0)partials[count++]=error;value=sum;}partials.length=count;partials.push(value);}
+  for(let n=0;n<values.length;n++){
+    let value=values[n]!,count=0;
+    for(let k=0;k<partials.length;k++){
+      let other=partials[k]!;if(Math.abs(value)<Math.abs(other)){const swapped=value;value=other;other=swapped;}
+      const sum=value+other,error=other-(sum-value);if(error!==0)partials[count++]=error;value=sum;
+    }
+    partials.length=count;partials.push(value);
+  }
   return partials;
 }
 /** Accumulate represented finite terms without losing a small residual between

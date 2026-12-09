@@ -267,6 +267,35 @@ fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs:
     pending
 }
 
+/// The derived quantities' looks (`Quantity::Group`, `Ledger::derived`): at the last output each group of rows'
+/// (`Schedule::groups`) sum with its own account, from the evidence the rows' are booked on -- the statistics from
+/// the jackknife of the sum itself and its slope's error (`slope::group_reads`), the step error from the pilot's
+/// paired reading of the sum (`pilot::PairRead::derived`), the model error formed for the sum as for a row
+/// (`ModelAccount::group`) with the strict bounds a probability takes (`Strict`). No target of its own (the rows' is
+/// the unit), in no stop, count, flag or total. Unread parts are no number, as a row's. Reader: the adapter's
+/// `endErrors.groups`. Work: none counted.
+pub(crate) fn derived(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Look> {
+    let Some((k, o)) = outputs.iter().enumerate().last().filter(|(_, o)| o.t > 0.0 && !schedule.groups.is_empty()) else { return Vec::new() };
+    let runs = &tally.runs;
+    let n = runs.len().max(1);
+    let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
+    let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
+    let path = o.path.map(|p| p.unwrap_or(f64::NAN));
+    let strict = Strict { uncounted: o.uncounted, dropped: accounting.model.structure().dropped_bound.distance(o.t), deviation: tally.held_deviation(o.t), rate, lifted: tally.held_lift(o.t), kinetic };
+    crate::slope::group_reads(tally, outputs, &schedule.groups, k)
+        .into_iter()
+        .zip(&schedule.groups)
+        .enumerate()
+        .map(|(g, (((slope, error), e), members))| {
+            let quantity = Quantity::Group(g);
+            let e = if strict.deviation > 0.0 { motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e } } else { e };
+            let model = accounting.errors.and_then(|a| a.group(o.t, members)).unwrap_or(f64::NAN) + strict.bound(quantity, e.value, slope, path);
+            let step = step_of(accounting.settled, k, quantity);
+            Look { output: k, quantity, account: Account { model, step, statistics: interval(quantity, &e, n), target: motion_core::units::POPULATION_TARGET }, read: read_of(model, step, &e) }
+        })
+        .collect()
+}
+
 /// A ledger's booked looks (`ledger`'s fifth part) for any model account: built once, a model account's own made by
 /// setting the rows' A alone (`with`) -- the rest of a look (its estimate, step error, strict bound, interval, target)
 /// is none of the model account's. Reader: the model error's pricing (`pilot`), which asks the count of many accounts

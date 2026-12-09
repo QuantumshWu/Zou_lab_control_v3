@@ -15,10 +15,8 @@ use crate::node::Class;
 use crate::structure::Beat;
 use motion_core::{Vec3, Work, C64, COMPLEX, MOVED};
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What a node is made with (spec §1): the lift only on a reading step; the probes (`Probes`) only where a reader
@@ -756,36 +754,28 @@ pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump:
 // ---------------------------------------------------------------------------------------------------------------------
 // The pool and the buffers (spec §9).
 
-/// A model's number for the per-thread buffers (`NodeBuffers`).
-static MODELS: AtomicU64 = AtomicU64::new(1);
-
-/// A fresh model number (the model takes one when it is built).
-pub(crate) fn next_model() -> u64 {
-    MODELS.fetch_add(1, Ordering::Relaxed)
-}
-
-/// A model's number and its node pool (spec §9), one for every thread: a node is taken from it and given back to it
+/// A model's node pool and its threads' buffers (spec §9). The pool is one for every thread: a node is taken from it and given back to it
 /// wherever its handle drops, so the pool holds at most the nodes in use at once at their peak (each thread's own
 /// pool kept the nodes handed back on it, which the threads that took them never took again: in the removed selection
 /// on PGC3D, nodes made on one set of threads and dropped on another left 2.59 GB in 160 000 nodes; any node made on
 /// one thread and dropped on another, as a pool's jobs may, does the same under per-thread pools). One lock
-/// a take and one a give-back. The model's last clone's drop forgets the dropping thread's buffers of it.
-#[derive(Debug)]
+/// a take and one a give-back.
+///
+/// The buffers are the model's own, one set a thread that made a node of it, and end with the model: every thread's,
+/// whichever thread drops the model's last clone. (They were each thread's own, keyed by the model's number, and the
+/// model's drop could reach the dropping thread's alone: a process that solves one scene after another kept every
+/// other pool thread's buffers of every model it had solved -- about 50 MB a solve of the app's 1D PGC scene on 16
+/// threads, measured.)
+#[derive(Debug, Default)]
 pub(crate) struct ModelId {
-    pub(crate) id: u64,
     pool: std::sync::Mutex<Vec<Box<Node>>>,
+    buffers: std::sync::RwLock<HashMap<std::thread::ThreadId, Box<std::sync::Mutex<NodeBuffers>>>>,
 }
 
 impl ModelId {
-    /// A fresh model's number and an empty pool.
+    /// A fresh model: an empty pool, no buffers.
     pub(crate) fn new() -> ModelId {
-        ModelId { id: next_model(), pool: std::sync::Mutex::new(Vec::new()) }
-    }
-}
-
-impl Drop for ModelId {
-    fn drop(&mut self) {
-        forget_buffers(self.id);
+        ModelId::default()
     }
 }
 
@@ -794,23 +784,32 @@ impl Drop for ModelId {
 #[derive(Default)]
 pub struct NodeBuffers {
     /// The table node's scratch (`tables`), made on first use.
-    pub(crate) table: Option<Box<dyn Any>>,
+    pub(crate) table: Option<Box<dyn Any + Send>>,
     /// The point fold's `FoldScratch` (`fold`), made on first use.
-    pub(crate) fold: Option<Box<dyn Any>>,
+    pub(crate) fold: Option<Box<dyn Any + Send>>,
 }
 
-thread_local! {
-    static BUFFERS: RefCell<HashMap<u64, NodeBuffers>> = RefCell::new(HashMap::new());
+impl std::fmt::Debug for NodeBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeBuffers")
+    }
 }
 
-/// Runs `f` on this thread's buffers of model `model`. Precondition: `f` makes no nested call for the same thread.
-pub(crate) fn with_buffers<R>(model: u64, f: impl FnOnce(&mut NodeBuffers) -> R) -> R {
-    BUFFERS.with(|b| f(b.borrow_mut().entry(model).or_default()))
-}
-
-/// Clears this thread's buffers of model `model` (the model's drop).
-pub(crate) fn forget_buffers(model: u64) {
-    let _ = BUFFERS.try_with(|b| b.borrow_mut().remove(&model));
+/// Runs `f` on this thread's buffers of `model`, made empty at the thread's first node of it. Precondition: `f`
+/// makes no nested call for the same thread and model (it panics). A thread's set is locked by that thread alone; the
+/// map is written once a thread and model, read otherwise.
+pub(crate) fn with_buffers<R>(model: &ModelId, f: impl FnOnce(&mut NodeBuffers) -> R) -> R {
+    let me = std::thread::current().id();
+    if !model.buffers.read().unwrap_or_else(|e| e.into_inner()).contains_key(&me) {
+        model.buffers.write().unwrap_or_else(|e| e.into_inner()).entry(me).or_default();
+    }
+    let all = model.buffers.read().unwrap_or_else(|e| e.into_inner());
+    let mut mine = match all[&me].try_lock() {
+        Ok(mine) => mine,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => panic!("a nested use of a thread's node buffers"),
+    };
+    f(&mut mine)
 }
 
 /// A node from the pool of `model` (or the template cloned where the pool is empty).
@@ -866,6 +865,34 @@ mod tests {
     }
 
     /// The flat layout's accessors read their ranges; the lift only with `Making { lift: true, probes: crate::node::Probing::NONE, ..Default::default() }`.
+    /// A model's buffers end with the model, every thread's, whichever thread drops it.
+    #[test]
+    fn a_models_buffers_of_every_thread_end_with_the_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (model, ended) = (Arc::new(ModelId::new()), Arc::new(AtomicUsize::new(0)));
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let (model, ended) = (model.clone(), ended.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..2 {
+                        with_buffers(&model, |b| {
+                            b.fold.get_or_insert_with(|| Box::new(Counted(ended.clone())));
+                        });
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(ended.load(Ordering::SeqCst), 0, "kept while the model lives, the threads gone or not");
+        drop(model);
+        assert_eq!(ended.load(Ordering::SeqCst), 3, "one set a thread, all ended with the model");
+    }
     #[test]
     fn flat_node_layout_accessors() {
         let l = layout();

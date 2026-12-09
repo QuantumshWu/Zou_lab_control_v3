@@ -57,11 +57,11 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     release(job);job.resolve(response);return;
    }
    if(value.kind==='stream'){
-    // A checkpoint, a motion solve's stage (scripts/native-service-core.mjs `submit`), the result or an error.
-    const event=value.event;if(!event||!['checkpoint','stage','result','error'].includes(event.type))throw new Error('Unknown native Worker stream event.');
-    if(value.done&&(event.type==='checkpoint'||event.type==='stage'))throw new Error('Native Worker ended a stream without a final result.');
-    // A motion solve runs as long as its checkpoints and stages keep coming: each one restarts its deadline.
-    if((event.type==='checkpoint'||event.type==='stage')&&job.motion){clearTimeout(job.timer);job.timer=setTimeout(()=>fail(job,expired()),timeoutMs);}
+    // A checkpoint, a motion solve's stage, a batch's point as it ended (scripts/native-service-core.mjs `submit`), the result or an error.
+    const event=value.event;if(!event||!['checkpoint','stage','point','result','error'].includes(event.type))throw new Error('Unknown native Worker stream event.');
+    if(value.done&&event.type!=='result'&&event.type!=='error')throw new Error('Native Worker ended a stream without a final result.');
+    // A motion solve, and a batch, run as long as their checkpoints, stages and points keep coming: each one restarts the deadline.
+    if(event.type!=='result'&&event.type!=='error'&&job.motion){clearTimeout(job.timer);job.timer=setTimeout(()=>fail(job,expired()),timeoutMs);}
     if(!job.responded)streamResponse(job);
     job.controller.enqueue(encoder.encode(JSON.stringify(event)+'\n'));
     if(event.type==='result'||event.type==='error'){release(job);job.controller.close();}return;
@@ -91,7 +91,7 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     try{body=JSON.parse(text);}catch{
      release(job);resolve(new Response(JSON.stringify({error:'Invalid JSON solve request.',code:'invalid-request'}),{status:400,headers:{'Content-Type':'application/json'}}));return;
     }
-    job.dispatched=true;job.motion=!!body?.options?.motion;worker.postMessage({kind:'solve',channel:job.channel,request:body});
+    job.dispatched=true;job.motion=!!body?.options?.motion||Array.isArray(body?.batch);worker.postMessage({kind:'solve',channel:job.channel,request:body});
    }).catch(error=>fail(job,error instanceof Error?error:new Error(String(error))));
   });
  }

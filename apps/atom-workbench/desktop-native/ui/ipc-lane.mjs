@@ -47,21 +47,27 @@ export class IpcNativeLane {
       clearTimeout(w.startTimer);w.ready=true;this.error='';this.owner.verified=true;this.schedule();return;
     }
     const job=this.active;if(!job||message.id!==job.nativeId){this.failWorker(w,failure('Native response identity mismatch.',502,'invalid-native-response'));return;}
-    const convert=()=>{
+    const convert=(request=job.payload)=>{
       const result=message.result;
-      validateAtomicResult(result,job.payload);
+      validateAtomicResult(result,request);
       return {...result,service:{protocol:HTTP_PROTOCOL,nativeProtocol:w.capabilities.protocol,capabilities:w.capabilities.capabilities,lane:this.name,generation:w.generation,binarySha256:this.owner.binarySha256,buildSha256:this.owner.build.sha256,meanCacheHit:false,startup:{...w.startup}}};
     };
     if(message.progress!==undefined){
       try{
         if(message.progress==='checkpoint'&&job.onProgress)job.onProgress(convert());
         // A motion solve's stage (adapter.rs `stage`): passed on as it came, read by the client.
-        else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage);
+        else if(message.progress==='stage'&&job.onStage&&isStage(message.stage))job.onStage(message.stage,message.point);
+        // A batch's point as it ended (main.rs `batch`): its result, read as a solve's, or why it has none.
+        else if(message.progress==='point'&&job.onPoint&&job.payload.points?.[message.point]){
+          if(message.error!==undefined)job.onPoint(message.point,{error:String(message.error)});
+          else job.onPoint(message.point,{result:convert(job.payload.points[message.point])});
+        }
         else throw Error('Unexpected native progress message.');
       }catch(error){this.failWorker(w,failure(error.message,502,'invalid-native-response'));}return;
     }
     this.active=null;
     if(message.error)this.owner.finish(job,failure(message.error,422,'numerical-failure'));
+    else if(job.payload.points)this.owner.finish(job,null,{points:message.result?.points});
     else{try{this.owner.finish(job,null,convert());}catch(error){this.owner.finish(job,failure(error.message,502,'invalid-native-response'));this.retire();}}
     this.schedule();
   }
@@ -72,7 +78,7 @@ export class IpcNativeLane {
     this.queue=this.queue.filter(job=>!job.settled);if(!this.queue.length)return;
     if(!this.worker){await this.start();return;}if(!this.worker.ready)return;
     const job=this.queue.shift();if(job.settled){this.schedule();return;}this.active=job;job.startedAt=performance.now();
-    this.write(this.worker,{id:job.nativeId,...job.payload,progress:!!job.onProgress});
+    this.write(this.worker,job.payload.points?{id:job.nativeId,op:'batch',...job.payload,progress:!!job.onStage}:{id:job.nativeId,...job.payload,progress:!!job.onProgress});
   }
   cancel(job,error){this.queue=this.queue.filter(item=>item!==job);if(this.active===job){this.active=null;this.retire();}this.owner.finish(job,error);this.schedule();}
   rejectQueue(error){for(const job of this.queue.splice(0))this.owner.finish(job,error);}

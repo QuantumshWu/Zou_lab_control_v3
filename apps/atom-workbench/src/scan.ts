@@ -4,7 +4,7 @@
 // plan editor writes, read by the lab's scan authoring inside the program (desktop-native/src/scan.rs) -- which
 // also lists every point -- and the Datasets' axes are the core's scan geometry (plot-data.ts `scan`). Nothing
 // here reads a range, a list or a link formula.
-import type {DynamicsSettings,ScanAxisDocument,ScanDocument,Scene} from './types.js';
+import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
 import type {DynamicsResult} from './solver-types.js';
 import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
@@ -42,7 +42,7 @@ export function scanCurves(settings:DynamicsSettings):string[]{
 }
 /** The signals of a scan: what each point gives. With motion the total temperature with its error, the temperature
  * and n̄ on each lab axis and the photons emitted per atom; always the end populations of `curves` under `labels`. */
-export const SCAN_SIGNALS={temperature:'scan/temperature',axes:'scan/temperature-axes',occupation:'scan/occupation',photons:'scan/photons',populations:'scan/populations'} as const;
+export const SCAN_SIGNALS:Readonly<Record<ScanData,string>>={temperature:'scan/temperature',axes:'scan/temperature-axes',occupation:'scan/occupation',photons:'scan/photons',populations:'scan/populations'};
 const PHOTON_LINES=['780 nm (D2)','795 nm (D1)','Total'];
 export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:readonly string[],labels:Readonly<Record<string,string>>):PlotSignal[]{
   // Every signal has its curves as a Cell axis, as a single solve's have (plot-data.ts `single`): one panel placing draws any of them.
@@ -52,11 +52,15 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
     signal(SCAN_SIGNALS.occupation,{name:'n̄'},'axis',[...MOTION_AXES]),signal(SCAN_SIGNALS.photons,{name:'Photons'},'line',PHOTON_LINES)]:[]),
     signal(SCAN_SIGNALS.populations,{name:'Population'},'state',curves.map(id=>labels[id]??id))];
 }
-/** A point's events at row `row`: the result's last sample; a point with no result (refused, failed) is absent in
- * every signal. */
-export function scanEvents(row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
+/** The events of the point at row `row` of the plan, the `ended`-th of the scan to end (from 0): the result's last
+ * sample; a point with no result (refused, failed) is absent in every signal. The total temperature and every
+ * population curve carry their error (`sigma`) as the result gives it (`populationAccuracy.endErrors`): a state's,
+ * the loss's, an F group's own -- its sum's account, not its states' added --; none where the result has none. The row is the events' place in the
+ * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
+ * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. */
+export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
   const last=result?result.timesUs.length-1:0,m=result?.motion,at=<T>(series:readonly T[]|undefined):T|null=>series?.[last]??null;
-  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:row,origin:[0,row],values,...(sigma?{sigma}:{})});
+  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{})});
   const photons=m?.photonsPerAtom,d2=at(photons?.D2),d1=at(photons?.D1);
   const population=(id:string):number|null=>{
     if(!result)return null;
@@ -64,10 +68,16 @@ export function scanEvents(row:number,motion:boolean,curves:readonly string[],re
     const members=POPULATION_GROUPS.find(group=>group.id===id)?.members??[id];
     return members.reduce((sum,state)=>sum+(result.populations[state]?.[last]??0),0);
   };
+  const ends=result?.populationAccuracy?.endErrors,place=new Map(result?.states.map((state,i)=>[state.id,i]));
+  const error=(id:string):number|null=>{
+    if(!ends)return null;
+    if(id===LOSS_CURVE.id)return ends.loss;
+    return (POPULATION_GROUPS.some(group=>group.id===id)?ends.groups[id]:ends.states[place.get(id)??-1])??null;
+  };
   return [...(motion?[event(SCAN_SIGNALS.temperature,[at(m?.temperatureTotalUK)],[at(m?.temperatureTotalErrorUK)]),
     event(SCAN_SIGNALS.axes,MOTION_AXES.map((_,k)=>at(m?.temperatureUK[k]))),event(SCAN_SIGNALS.occupation,MOTION_AXES.map((_,k)=>at(m?.meanOccupation[k]))),
     event(SCAN_SIGNALS.photons,[d2,d1,d2===null||d1===null?null:d2+d1])]:[]),
-    event(SCAN_SIGNALS.populations,curves.map(population))];
+    event(SCAN_SIGNALS.populations,curves.map(population),curves.map(error))];
 }
 
 /** The scene at one point of a scan: a copy with each axis's value written to its knob (`values` in the plan's
@@ -97,15 +107,28 @@ export function scanPlotAxes(preview:ScanPreview,knobs:readonly ScanParameter[])
 
 /** One point as it ended: solved, or why not. */
 export interface ScanPointOutcome {row:number;values:readonly number[];result?:DynamicsResult;problem?:string}
-/** Runs a scan's points in order, one solve at a time: `solve` a point's scene for its end; `done` takes each
- * point as it ends -- a point that is refused or fails is one with its problem, and the scan goes on. Ends early,
- * between points or in one, when `stopped` says so (the solve in hand is then the caller's to cancel). */
-export async function runScan(scene:Scene,preview:ScanPreview,solve:(scene:Scene,settings:DynamicsSettings)=>Promise<DynamicsResult>,done:(point:ScanPointOutcome)=>void,stopped:()=>boolean):Promise<void>{
-  for(const [row,values] of (preview.points??[]).entries()){
+/** A point as a batch gives it to the solver: its scene and the settings it is solved with. */
+export interface ScanBatchPoint {scene:Scene;settings:DynamicsSettings}
+/** Runs a scan's points as batches (solver-client.ts solveBatch): at most `most` points a batch, in the plan's
+ * order -- the solver has at most one point under way per logical processor, so `most` is their number and a
+ * batch holds no point that could only wait --, the batches one after another. `solve` solves a batch's points for
+ * their ends and tells each as it ends, in whatever order they end; `done` takes each point as it ends -- a point
+ * that is refused or fails is one with its problem, and the scan goes on; where a batch itself fails, each of its
+ * points that had not ended is one with that problem. Ends early, between batches or in one, when `stopped` says
+ * so (the batch in hand is then the caller's to cancel). */
+export async function runScan(scene:Scene,preview:ScanPreview,most:number,solve:(points:ScanBatchPoint[],ended:(point:number,outcome:{result:DynamicsResult}|{problem:string})=>void)=>Promise<void>,
+  done:(point:ScanPointOutcome)=>void,stopped:()=>boolean):Promise<void>{
+  const points=preview.points??[],why=(error:unknown)=>error instanceof Error?error.message:String(error);
+  if(!(Number.isInteger(most)&&most>0))throw new Error('一批的点数应为正整数');
+  for(let first=0;first<points.length;first+=most){
     if(stopped())return;
-    let outcome:ScanPointOutcome;
-    try{const at=sceneAtPoint(scene,preview.axes,values);outcome={row,values,result:await solve(at,endOnly(at.dynamics))};}
-    catch(error){if(stopped())return;outcome={row,values,problem:error instanceof Error?error.message:String(error)};}
-    done(outcome);
+    const rows:number[]=[],batch:ScanBatchPoint[]=[];
+    for(let row=first;row<Math.min(first+most,points.length);row++){
+      try{const at=sceneAtPoint(scene,preview.axes,points[row]!);rows.push(row);batch.push({scene:at,settings:endOnly(at.dynamics)});}
+      catch(error){done({row,values:points[row]!,problem:why(error)});}
+    }
+    const open=new Set(rows);
+    try{await solve(batch,(point,outcome)=>{const row=rows[point]!;if(stopped()||!open.delete(row))return;done({row,values:points[row]!,...outcome});});}
+    catch(error){if(stopped())return;for(const row of open)done({row,values:points[row]!,problem:why(error)});}
   }
 }
