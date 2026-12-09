@@ -252,10 +252,11 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
     let beyond: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_some_and(|e| e > POPULATION_TARGET)).collect();
     let unread: Vec<usize> = (0..errors.len()).filter(|&k| errors[k].is_none()).collect();
     // The whole run's state (FINAL §2.5, §2.8): partial too where the held atoms' quantity under a target -- the total
-    // T -- has a look beyond its target or with no number (unread, or no estimate at all);
-    // those outputs, their words in the ledger's flag and hints. The rows and the loss are the samples' above.
+    // T -- has a look beyond its target or unread; those outputs, their words in the ledger's flag and hints. An output
+    // with no T to estimate (fewer than two atoms held) falls short of nothing. The rows and the loss are the samples'
+    // above.
     let short = motion_short(&solution.approximations);
-    let converged = beyond.is_empty() && unread.is_empty() && short.is_empty();
+    let converged = beyond.is_empty() && unread.is_empty() && short.beyond.is_empty() && short.unread.is_empty();
     let mut result = json!({"states": request.states, "timesUs": times, "populations": populations,
         "diagnostics": {"engine": ENGINE, "traceError": trace, "initialStateError": initial_error, "elapsedMs": started.elapsed().as_secs_f64() * 1000.,
             "method": solution.method, "approximations": approximations(&solution.approximations, &solution.totals, &solution.notes)}});
@@ -324,38 +325,47 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
     Ok(result)
 }
 
-/// The outputs, increasing, where the held atoms' quantity under a target (the total T) has
-/// a look whose whole account is not a number within its target: beyond it, unread, or with no estimate (FINAL §2.5
-/// line 92, §2.8: none of them is within, none taken as zero).
-fn motion_short(ledger: &Ledger) -> Vec<usize> {
+/// The outputs, each increasing, where the held atoms' quantity under a target (the total T) is short of it: `beyond`,
+/// its look's whole account a number above its target; `unread`, no number (FINAL §2.5 line 92, §2.8: neither is
+/// within, none taken as zero). An output with no estimate -- fewer than two atoms held, nothing to estimate
+/// (`Look::estimated`) -- is short of nothing: the ledger's hint says so. Reporting alone: the state and the reason.
+struct MotionShort {
+    beyond: Vec<usize>,
+    unread: Vec<usize>,
+}
+fn motion_short(ledger: &Ledger) -> MotionShort {
     use motion_stats::Quantity;
-    let mut at: Vec<usize> = ledger
-        .looks()
-        .iter()
-        .filter(|l| l.quantity == Quantity::Temperature)
-        .filter(|l| !(l.account.total() <= l.account.target))
-        .map(|l| l.output)
-        .collect();
-    at.sort_unstable();
-    at.dedup();
-    at
+    let at = |short: &dyn Fn(f64, f64) -> bool| {
+        let mut at: Vec<usize> = ledger
+            .looks()
+            .iter()
+            .filter(|l| l.quantity == Quantity::Temperature && l.estimated())
+            .filter(|l| short(l.account.total(), l.account.target))
+            .map(|l| l.output)
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at
+    };
+    MotionShort { beyond: at(&|total, target| total > target), unread: at(&|total, _| !total.is_finite()) }
 }
 
-/// Why the result is partial (contract §2.3): the worst sample beyond the target, by how much and, at the trajectory
-/// cap, that no more trajectories were run; else the samples whose error is unread; then the outputs where the
-/// total temperature is beyond its target or unread (`motion_short`; the ledger's flag and
-/// hints say which and why).
-fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &[usize], trajectories: u64) -> String {
-    let rows = match beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))) {
-        Some(k) => {
-            let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
-            let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已到上限 {MOST_TRAJECTORIES}") } else { String::new() };
-            Some(format!("t = {} µs 布居误差为目标的 {ratio:.2} 倍{capped}", times[k]))
-        }
-        None => unread.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）布居误差读不出", unread.len(), times[k])),
-    };
-    let motion = short.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）温度超出目标或读不出", short.len(), times[k]));
-    rows.into_iter().chain(motion).collect::<Vec<_>>().join("；")
+/// Why the result is partial (contract §2.3), each shortfall in its own words: the worst sample beyond the target, by
+/// how much and, at the trajectory cap, that no more trajectories were run; the samples whose error is unread; the
+/// outputs where the total temperature is beyond its target, and those where its error is unread (`motion_short`;
+/// the ledger's flag and hints say which and why).
+fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usize], short: &MotionShort, trajectories: u64) -> String {
+    let rows_beyond = beyond.iter().copied().max_by(|&a, &b| errors[a].unwrap_or(0.0).total_cmp(&errors[b].unwrap_or(0.0))).map(|k| {
+        let ratio = errors[k].unwrap_or(f64::NAN) / POPULATION_TARGET;
+        let capped = if trajectories >= MOST_TRAJECTORIES { format!("；轨迹数已到上限 {MOST_TRAJECTORIES}") } else { String::new() };
+        format!("t = {} µs 布居误差为目标的 {ratio:.2} 倍{capped}", times[k])
+    });
+    let outputs = |at: &[usize], words: &str| at.first().map(|&k| format!("{} 个时刻（最早 t = {} µs）{words}", at.len(), times[k]));
+    [rows_beyond, outputs(unread, "布居误差读不出"), outputs(&short.beyond, "温度超出目标"), outputs(&short.unread, "温度误差读不出")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
@@ -642,7 +652,31 @@ mod tests {
         let accuracy = &out["populationAccuracy"];
         assert_eq!(accuracy["status"], json!("estimated-partial"));
         assert!(accuracy.get("beyond").is_none() && accuracy.get("unread").is_none(), "{accuracy}");
-        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）温度超出目标或读不出"), "{accuracy}");
+        assert!(accuracy["reason"].as_str().unwrap().contains("1 个时刻（最早 t = 2 µs）温度误差读不出"), "{accuracy}");
+    }
+
+    /// The total T's shortfalls, each said as what it is (2026-12-09): beyond its target, unread -- and an output with
+    /// nothing to estimate (fewer than two atoms held: no target) is short of nothing; a result whose atoms are all lost
+    /// at its end is no partial one for that. Built from looks alone: nothing is solved.
+    #[test]
+    fn the_temperatures_shortfalls_are_said_apart_and_no_estimate_is_none_of_them() {
+        use motion_stats::{Account, Look, Read};
+        let look = |output: usize, total: f64, target: f64| Look {
+            output,
+            quantity: Quantity::Temperature,
+            account: Account { model: total, step: 0.0, statistics: 0.0, target },
+            read: Read { x: 0.0, se: 0.0, nu: 1.0 },
+        };
+        let (within, beyond, unread, nothing) = (look(1, 1.0, 2.0), look(2, 3.0, 2.0), look(3, f64::NAN, 2.0), look(4, f64::NAN, f64::NAN));
+        let short = motion_short(&Ledger::new(vec![within, beyond, unread, nothing]));
+        assert_eq!((short.beyond.as_slice(), short.unread.as_slice()), (&[2][..], &[3][..]));
+        let none = motion_short(&Ledger::new(vec![within, nothing]));
+        assert!(none.beyond.is_empty() && none.unread.is_empty(), "nothing to estimate is no shortfall");
+        let times = [0.0, 1.0, 2.0, 3.0, 4.0];
+        assert_eq!(reason(&times, &[Some(0.0); 5], &[], &[], &short, 88), "1 个时刻（最早 t = 2 µs）温度超出目标；1 个时刻（最早 t = 3 µs）温度误差读不出");
+        // The populations' shortfalls, both said: the worst beyond, and the unread ones.
+        let errors = [Some(0.0), Some(0.06), None, Some(0.01), Some(0.01)];
+        assert_eq!(reason(&times, &errors, &[1], &[2], &none, 88), "t = 1 µs 布居误差为目标的 1.20 倍；1 个时刻（最早 t = 2 µs）布居误差读不出");
     }
 
     /// A held atoms' quantity with no estimate (fewer than two atoms held) is null in the result with its error --

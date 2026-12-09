@@ -168,10 +168,12 @@ impl Ledger {
                 parts.join("、")
             ));
         }
+        // Nothing to estimate is said as that, not as unread (no number for something there is) -- a third state, no
+        // shortfall.
         let none: Vec<&Look> = self.looks.iter().filter(|l| !l.estimated()).collect();
         if !none.is_empty() {
             self.hints.push(format!(
-                "输出 {}：留在光阱中的原子少于两个，{}读不出",
+                "输出 {}：留在光阱中的原子少于两个，没有{}",
                 in_words(&outputs_of(&none)),
                 kinds_of(&none).join("、")
             ));
