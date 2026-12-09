@@ -91,7 +91,7 @@ impl Setup {
         let temperature_uk = request.temperature_uk.ok_or_else(|| "运动的准备需要初始温度：不动的原子不走这一步".to_string())?;
         let depths = tweezer.still();
         let weights = components(request);
-        let chief = weights.iter().copied().fold((weights[0].0, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a }).0;
+        let chief = chief_of(&weights);
 
         // c_g at the focus, where the tweezer's intensity is its peak.
         let beam = &request.beams[request.trap_beam];
@@ -108,11 +108,7 @@ impl Setup {
 
         let mut wells = Vec::with_capacity(weights.len());
         for &(g, _) in &weights {
-            let v = |r: &Vec3| -> (Quadratic, Work) {
-                let (q, w) = scene.trap_potential(&depths, r);
-                (q[g], w)
-            };
-            let (trap, w) = scene.trap(&v)?;
+            let (trap, w) = prepared_trap(&scene, &depths, g)?;
             work += w;
             let (axes, curvatures) = principal(&trap.hessian)?;
             let h = hbar_over_mass(request.mass_kg);
@@ -209,6 +205,32 @@ impl Setup {
         }
         found
     }
+}
+
+/// The prepared well's trap of the ground state `g` (spec intro): the trap light's potential of `g` alone, its bottom by
+/// `Scene::trap`. Guarantee: the owner's refusal where it holds no atom. Work: the search's.
+fn prepared_trap(scene: &Scene, depths: &Depths, g: usize) -> Result<(Trap, Work), String> {
+    scene.trap(&|r: &Vec3| {
+        let (q, w) = scene.trap_potential(depths, r);
+        (q[g], w)
+    })
+}
+
+/// The tweezer's trap of a request, before any solve (the page's live trap frequencies, ui-design.md §6.21): the
+/// prepared well of its reference state -- the chief initial component, the reported trap's -- as `Setup::of` prepares
+/// it, the trap light alone. The reported trap adds the other light's smooth shift on G, whose build takes 0.1–0.5 s
+/// (the app's examples, measured 2026-12-09); this needs the scene alone, 15–70 ms. Guarantee: refused with the
+/// owner's reason where the request is not built or the well holds no atom. Work: the scene's and the search's.
+pub fn tweezer_trap(request: &Request) -> Result<(Trap, Work), String> {
+    let (_, scene, tweezer, mut work) = light(request)?;
+    let (trap, w) = prepared_trap(&scene, &tweezer.still(), chief_of(&components(request)))?;
+    work += w;
+    Ok((trap, work))
+}
+
+/// The reference state of the reported trap: the ground state of the largest initial population (spec intro).
+fn chief_of(weights: &[(usize, f64)]) -> usize {
+    weights.iter().copied().fold((weights[0].0, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a }).0
 }
 
 /// The atom in the request's light, whether it moves or is held (spec intro): the request validated, its atom, its
