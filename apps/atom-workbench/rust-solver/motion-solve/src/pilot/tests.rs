@@ -182,7 +182,7 @@ fn the_prices_pick_stand_double_and_finer() {
     let way = |x: f64, se: f64| {
         let read = level(x, se);
         let ahead = decide::ahead(&read, &[None]);
-        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &[true], &count, &stand)
+        decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand)
     };
     let s = way(0.2, 0.1);
     assert_eq!(s.way, Some(decide::Way::Stand), "{:?}", s.prices);
@@ -197,22 +197,22 @@ fn the_prices_pick_stand_double_and_finer() {
     let read = level(7.418, 5.36);
     let above = Read { x: -0.442, se: 1.884, nu: 10.0 };
     let ahead = decide::ahead(&read, &[Some(above)]);
-    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &[true], &count, &stand);
+    let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, true, &count, &stand);
     assert!(p.prices.iter().all(|x| x.is_infinite()), "{:?}", p.prices);
     assert!(ahead.double[0] < ahead.finer[0], "{:?}", ahead);
     assert_eq!(p.way, Some(decide::Way::Double));
     // Nothing priced and no way below: more pairs where room is left; else the end.
     let read = level(1e4, 1.0);
     let ahead = decide::ahead(&read, &[None]);
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &[true], &count, &stand).way, Some(decide::Way::Double));
-    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &[true], &count, &stand).way, None);
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, true, false, &count, &stand).way, Some(decide::Way::Double));
+    assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, true, false, false, &count, &stand).way, None);
     // A read that is no size (the pair outside the range): whatever it says, no standing and no doubling -- the next
     // level, or the end where there is none.
     for (x, se) in [(0.2, 0.1), (1.0, 1.5), (30.0, 2.0)] {
         let ahead = decide::ahead(&level(x, se), &[None]);
-        let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, true, &[true], &count, &stand);
+        let p = decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, true, &count, &stand);
         assert_eq!((p.way, p.counts[0], p.counts[1]), (Some(decide::Way::Finer), None, None), "x {x}");
-        assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, false, &[true], &count, &stand).way, None, "x {x}");
+        assert_eq!(decide::price(&ahead, 88, [1.0, 0.56, 1.8], f64::INFINITY, false, true, false, &count, &stand).way, None, "x {x}");
     }
     // The signal is the read's own near end, whatever the level above read: a noise excursion is no signal (APP_pgc3d
     // rung 0's worst look; pgc1d −26.2 MHz rung 1's Row(7), where the level above carried down said 1.68 ± 0.21 and

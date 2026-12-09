@@ -137,48 +137,7 @@ pub struct Request {
     /// The times T (µs) of the long-time means p̄(T) asked, ascending; none of a trajectory alone. Of a held atom
     /// only.
     pub mean_horizons_us: Vec<f64>,
-    /// The quantities the solver controls (`Control`).
-    pub control: Control,
 }
-
-/// The quantities of a moving atom a request has the solver control (`options.control`, `18_solve.md` §4): bring
-/// within their targets by the step level and the number of trajectories. A quantity not controlled is estimated all
-/// the same and comes with its whole account -- model, step, statistics, read on the runs the controlled ones paid
-/// for --, larger where those runs do not hold it. Three names, the kinds of quantity under a target: the populations
-/// are the 32 rows together -- no reader asks for some rows (a scan shows every F group, which is every row).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Control {
-    /// The total temperature.
-    pub temperature: bool,
-    /// The loss.
-    pub loss: bool,
-    /// The 32 states' populations.
-    pub populations: bool,
-}
-
-impl Control {
-    /// Every quantity under a target: a request that names none (`options.control` absent).
-    pub const ALL: Control = Control { temperature: true, loss: true, populations: true };
-    /// `options.control` read: a list of `"temperature"`, `"loss"`, `"populations"`, each at most once (none: nothing is
-    /// controlled, the run is the least the solver makes).
-    fn parse(v: &Value) -> Result<Control, String> {
-        let mut control = Control { temperature: false, loss: false, populations: false };
-        for name in array(v, "options.control")? {
-            let named = match name.as_str() {
-                Some("temperature") => &mut control.temperature,
-                Some("loss") => &mut control.loss,
-                Some("populations") => &mut control.populations,
-                _ => return Err(invalid(CONTROL_NAMES)),
-            };
-            if std::mem::replace(named, true) {
-                return Err(invalid(CONTROL_NAMES));
-            }
-        }
-        Ok(control)
-    }
-}
-
-const CONTROL_NAMES: &str = "options.control lists \"temperature\", \"loss\" and \"populations\", each at most once";
 
 impl Level {
     /// The label `manifold-F-m` read (manifold ground, D1 or D2), or why it is not one. Work: none counted (parsing).
@@ -287,8 +246,7 @@ impl Request {
     /// protocol reads it); of a held atom the trajectory, with the long-time means at `MEAN_HORIZONS_US` where
     /// `includeMean`, or those means alone where `meanOnly` (no output times); `durationUs` in
     /// (0, `LONGEST_TIME_US`], `samples` in [2, `MOST_SAMPLES`]; a request from before 2026-12-04 may name a `device`,
-    /// "gpu" or "cpu", read and dropped (every solve runs on the CPU); `control` the quantities the solver controls
-    /// (`Control`), absent every one. The times are linspace(0, durationUs, samples),
+    /// "gpu" or "cpu", read and dropped (every solve runs on the CPU). The times are linspace(0, durationUs, samples),
     /// t_i = durationUs·i/(samples − 1). Every other field of the motion block is required, those the solver does not read
     /// (the magnetic field, a beam's intensity and its own outside shift: H0, the couplings and the outside forms hold
     /// them) for their presence alone. Precondition: none. Guarantee: every layer of the motion block refuses unknown
@@ -311,7 +269,6 @@ impl Request {
                 return Err(invalid("options.device must be \"gpu\" or \"cpu\""));
             }
         }
-        let control = options.get("control").map_or(Ok(Control::ALL), Control::parse)?;
         let duration = number(get(options, "durationUs", "options")?, "options.durationUs")?;
         if !(duration.is_finite() && duration > 0.0) {
             return Err("The trajectory duration must be a positive finite time".into());
@@ -380,7 +337,6 @@ impl Request {
             initial_density,
             times_us: if mean_only { vec![] } else { (0..samples).map(|i| duration * i as f64 / (samples - 1) as f64).collect() },
             mean_horizons_us: if mean_only || with_mean { MEAN_HORIZONS_US.to_vec() } else { vec![] },
-            control,
         };
         request.validate()?;
         Ok(request)

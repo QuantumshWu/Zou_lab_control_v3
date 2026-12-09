@@ -333,6 +333,5 @@ pub fn scene(name: &str) -> Request {
         initial_density,
         times_us: (0..11).map(|i| i as f64).collect(),
         mean_horizons_us: vec![],
-        control: crate::Control::ALL,
     }
 }

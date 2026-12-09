@@ -61,17 +61,6 @@ pub(crate) fn two_sided_tail() -> f64 {
     gamma_upper(0.5, 0.5 * CONFIDENCE * CONFIDENCE).0
 }
 
-/// Whether the request has the solver control the quantity (`motion_atom::Control`, spec §4): only a controlled
-/// quantity takes part in a decision -- the pilot's level and pairs, the product's batches and stop. Every quantity
-/// is looked at and booked all the same (`quantities`).
-pub(crate) fn controlled(control: motion_atom::Control, q: Quantity) -> bool {
-    match q {
-        Quantity::Row(_) => control.populations,
-        Quantity::Loss => control.loss,
-        Quantity::Temperature => control.temperature,
-    }
-}
-
 /// The t quantile of one look among m at ν degrees of freedom: Student t at the upper half of the Šidák tail.
 pub(crate) fn quantile(nu: f64, looks: usize) -> f64 {
     student_t_quantile(nu, 0.5 * sidak(two_sided_tail(), looks.max(1)))

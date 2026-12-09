@@ -19,7 +19,7 @@
 //!   has no count to stand on and no doubling -- more pairs against the same companion read the same unknown --; the
 //!   next level where there is one, else the end.
 //! - **Every price infinite** (no way reaches a standable level in one move): of the ways that exist, the one whose
-//!   largest far end after it, over the controlled quantities' looks, is the least -- the move that brings the binding look nearest its room; on a tie the next
+//!   largest far end after it is the least -- the move that brings the binding look nearest its room; on a tie the next
 //!   level --, else the end. Doubling halves a far end the noise holds, the next level one the step error holds: S2
 //!   5 ms reads its loss on decorrelated pairs with F 19.7 now, 9.2 after doubling and 19.7 at the next level, where
 //!   "the next level first" went down the ladder at twice the time a level and never stood (FINAL §2.6 had it so).
@@ -136,9 +136,7 @@ pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
 /// far ends per look from `start` trajectories (none: not standable or over the cap); `sized` whether this level's
 /// read is a size (module documentation: where not, it neither stands nor doubles); `stand(far, n)` the count
 /// standing here costs in expectation (§11: E[min(N, cap)] over the reads' own distribution -- after
-/// standing no decision is left, so not the count on the read itself); `double`, `finer` whether the ways exist;
-/// `decides` per look whether it takes part (a controlled quantity's, `looks::controlled`: the counts are on those
-/// alone already).
+/// standing no decision is left, so not the count on the read itself); `double`, `finer` whether the ways exist.
 pub(crate) struct Priced {
     pub prices: [f64; 3],
     pub counts: [Option<f64>; 3],
@@ -154,7 +152,6 @@ pub(crate) fn price(
     sized: bool,
     double: bool,
     finer: bool,
-    decides: &[bool],
     count: &(dyn Fn(&[f64], usize) -> Option<usize> + Sync),
     stand: &(dyn Fn(&[f64], usize) -> Option<f64> + Sync),
 ) -> Priced {
@@ -182,8 +179,8 @@ pub(crate) fn price(
     } else if r_f.is_finite() {
         Some(Way::Finer)
     } else {
-        // The largest far end of the deciding looks read (an unread look moves no way).
-        let largest = |far: &[f64]| far.iter().zip(decides).filter(|(x, decides)| **decides && !x.is_nan()).map(|(x, _)| *x).fold(0.0, larger);
+        // The largest far end of the looks read (an unread look moves no way).
+        let largest = |far: &[f64]| far.iter().copied().filter(|x| !x.is_nan()).fold(0.0, larger);
         match (double, finer) {
             (true, true) if largest(&ahead.double) < largest(&ahead.finer) => Some(Way::Double),
             (_, true) => Some(Way::Finer),

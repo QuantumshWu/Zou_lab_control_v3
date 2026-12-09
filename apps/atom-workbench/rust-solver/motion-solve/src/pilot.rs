@@ -38,7 +38,7 @@
 
 use motion_core::larger;
 use motion_core::smaller;
-use crate::looks::{controlled, estimate_of, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
+use crate::looks::{estimate_of, quantile, quantities, target, two_sided_tail, ModelAccount, Scales};
 use crate::checkpoint::Progress;
 use crate::messages::{Outbox, Stage};
 use crate::model_error::Reading;
@@ -448,9 +448,6 @@ pub(crate) fn unseen_count() -> f64 {
 pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &Scouted, f: crate::model_error::Compared, outbox: &mut Outbox) -> Result<(Settled, ModelAccount, crate::product::Looked, Work), String> {
     let setup = runner.setup;
     let schedule = runner.schedule;
-    // The quantities that decide (`looks::controlled`): the level, the pairs and the model error's groups are priced
-    // on their looks alone. Every quantity is read by the pairs and booked all the same.
-    let control = setup.request.control;
     let mut work = Work::default();
     // The rows' model error, read on each level after its runs (FINAL §2.6, §2.7; `model_error::Reading`); unmeasured
     // before the first. F and the early signal on the first group's starts, before any level runs.
@@ -533,7 +530,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let account = errors.borrow();
             for l in levels_in {
                 let tally = levels.get(&taus[l].to_bits()).expect("made above");
-                interim(runner, &Accounting { control, model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox);
+                interim(runner, &Accounting { model, errors: Some(&account), settled: None }, &assembly, tally, taus[l], &mut progress, outbox);
             }
             if let Some(c) = clock {
                 folded.set(folded.get() + c.elapsed().as_secs_f64());
@@ -650,11 +647,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let pendings = crate::product::Pendings::new(schedule, model, fine, &outputs, setup.hbar_over_mass);
         let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
             let held = held_on(far);
-            let accounting = Accounting { control, model, errors: Some(errors), settled: Some(&held) };
+            let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
             pendings.ledger(&accounting, fine, &outputs).4
         };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
-        // follows it, in the booked looks' order (the outputs after t = 0, the controlled quantities).
+        // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
             use crate::product::{Aim, Drift};
             let aim = |q: Quantity| match q {
@@ -666,7 +663,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 if o.t == 0.0 {
                     continue;
                 }
-                all.extend(quantities(o, &scales).into_iter().filter(|(q, ..)| controlled(control, *q)).map(|(q, e, _)| Drift { value: e.value, aim: aim(q), held: 1.0 - o.loss.value }));
+                all.extend(quantities(o, &scales).into_iter().map(|(q, e, _)| Drift { value: e.value, aim: aim(q), held: 1.0 - o.loss.value }));
             }
             all
         };
@@ -690,7 +687,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let r = &mut reading;
             // One ledger for every account priced (`Rebook`): only the rows' A differs between them.
             let held = held_on(&ahead.now);
-            let rebook = pendings.rebook(&Accounting { control, model, errors: None, settled: Some(&held) }, fine);
+            let rebook = pendings.rebook(&Accounting { model, errors: None, settled: Some(&held) }, fine);
             let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), n, n);
             work += r.more(model, &price, w_t, &mut || outbox.beat());
             let account = r.account();
@@ -714,15 +711,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             e.map(|x| x.0)
         };
         outbox.beat();
-        let decides: Vec<bool> = read.looks.iter().map(|l| controlled(control, l.quantity)).collect();
-        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, sized, doubled, next.is_some(), &decides, &count, &stand);
+        let priced = decide::price(&ahead, n, [w_t, w_2t, w_h], stood, sized, doubled, next.is_some(), &count, &stand);
         outbox.beat();
         let point = point.into_inner().expect("the point's lock");
         let priced_s = pricing.map_or(0.0, |c| c.elapsed().as_secs_f64());
         trace::line("pilot", || {
-            // Over the deciding looks read: an unread look (no number) is never the worst, the largest or the room-less
-            // one -- standing, the count and the fallback skip it alike (`product::stop_count`, `decide::price`).
-            let worst = (0..ahead.now.len()).filter(|&i| decides[i] && !ahead.now[i].is_nan()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
+            // Over the looks read: an unread look (no number) is never the worst, the largest or the room-less one --
+            // standing, the count and the fallback skip it alike (`product::stop_count`, `decide::price`).
+            let worst = (0..ahead.now.len()).filter(|&i| !ahead.now[i].is_nan()).max_by(|&a, &b| ahead.now[a].total_cmp(&ahead.now[b]));
             let look = worst.map_or("none".to_string(), |i| {
                 let (l, r) = (&read.looks[i], &read.reads[i]);
                 let up = above[i].map_or("none".to_string(), |u| format!("{:.3} se {:.3}", u.x, u.se));
@@ -769,9 +765,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 priced.way.map_or("the end".to_string(), |w| format!("{w:?}"))
             ) + &blocked
         });
-        // The level's largest step error read as a share of its target, over the deciding looks: what the fallback
-        // takes the least of.
-        let largest = (0..read.reads.len()).filter(|&i| decides[i]).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger);
+        // The level's largest step error read as a share of its target: what the fallback takes the least of.
+        let largest = (0..read.reads.len()).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger);
         if let Some(c) = priced.counts[0] {
             let here = (c - n as f64).max(0.0) * w_t;
             let step_errors = step_errors_at(&read, &outputs, &scales);
@@ -824,7 +819,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let clock = std::time::Instant::now();
         work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
         let stood = chosen.tally.runs.len();
-        let accounting = Accounting { control, model, errors: None, settled: Some(&chosen) };
+        let accounting = Accounting { model, errors: None, settled: Some(&chosen) };
         // The stood level's outputs and looks: the last level's made already where it is that one (its tally the same
         // runs); handed to the product's first ledger.
         let looked = match last.take() {

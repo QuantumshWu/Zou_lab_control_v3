@@ -5,15 +5,15 @@
 //! - After each batch: read at the outputs (the runs reduced as they end, `Tally::add`); the stop by `15_stats.md` §6
 //!   (`Ledger::stop`).
 //! - **A batch's size**: the trajectories each look needs, n·(S/√(ε² − A² − c²))², at most doubling the total a batch;
-//!   where the loss or the populations are controlled no fewer than the unseen share gives (`unseen_need`). Where the
-//!   needs are met and the stop not yet reached (a need read at N, the look read again at more), one group.
+//!   on the shown quantities no fewer than the unseen share gives (`pilot::unseen_count`). Where the needs are met and
+//!   the stop not yet reached (a need read at N, the look read again at more), one group.
 //! - **Stop** (FINAL §2.8): every chased look's whole account √(A² + c² + S²) within its target -- the error the
 //!   result shows; or `MOST_TRAJECTORIES`. A look with A² + c² ≥ ε², which no
 //!   trajectory count lowers, is not chased; nor is an unread one (fewer than two groups read it: a held atoms'
 //!   quantity where almost none is held); the ledger flags both.
 
 use motion_core::larger;
-use crate::looks::{controlled, held_atoms, held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
+use crate::looks::{held_target, read_of, interval, kind, need_on, own_interval, quantities, temperature_target, ModelAccount, Scales, Strict, MODEL_INVALID, UNMEASURED};
 use crate::messages::{Outbox, Stage};
 use crate::observe::{photon_k2, Schedule};
 use crate::pilot::{unseen_count, Settled};
@@ -23,7 +23,6 @@ use crate::checkpoint::Progress;
 use crate::slope::Slopes;
 use crate::tally::Tally;
 use motion_core::units::{GROUP, MOST_TRAJECTORIES};
-use motion_atom::Control;
 use motion_core::Work;
 use motion_model::Model;
 use motion_stats::{Account, Item, Ledger, Look, Outputs, Quantity, Verdict};
@@ -48,16 +47,6 @@ pub(crate) fn batch_size(current: usize, needs: &[f64]) -> usize {
     let whole = want.div_ceil(GROUP) * GROUP;
     let capped = whole.min(current.max(GROUP)).min(room);
     capped / GROUP * GROUP
-}
-
-/// The need the unseen share gives (`pilot::unseen_count`), among the controlled quantities given: the share of an
-/// event no trajectory showed bounds a probability -- the loss, a population --, so it is a need where one of those
-/// is controlled and none where only the held atoms' quantities are (an uncontrolled quantity takes part in no
-/// decision, `looks::controlled`; its account books the share at the trajectories the run ended with all the same,
-/// `looks::interval`). T has no such term: what its trajectories did not show is in its groups' spread at their t
-/// quantile.
-fn unseen_need(mut controlled: impl Iterator<Item = Quantity>) -> Vec<f64> {
-    if controlled.any(|q| !held_atoms(q)) { vec![unseen_count()] } else { Vec::new() }
 }
 
 /// The trajectories the product stops at (`LIMIT_P_pilot_spread.md` §4.2 item 2) on these
@@ -107,7 +96,7 @@ fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usiz
         // The one-look quantile at these groups, taken once: a look's own interval is it times its SE
         // (`own_interval`, the same product), not a quantile solved per look.
         let unit = own_interval(&motion_stats::Estimate { value: 0.0, se: Some(1.0), groups });
-        let mut needs = unseen_need(looks.iter().map(|l| l.quantity));
+        let mut needs = vec![unseen_count()];
         let mut scaled = Vec::with_capacity(chased.len());
         for &(i, l) in &chased {
             let (spread, target) = match draw {
@@ -203,10 +192,8 @@ pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, s
     Some((mean, point))
 }
 
-/// What the accounts read besides the outputs: the model for its strict bounds, the model error A, the pilot's c;
-/// and the quantities the request has the solver control -- the chase's (`looks::controlled`).
+/// What the accounts read besides the outputs: the model for its strict bounds, the model error A, the pilot's c.
 pub(crate) struct Accounting<'a> {
-    pub control: Control,
     pub model: &'a Model,
     pub errors: Option<&'a ModelAccount>,
     pub settled: Option<&'a Settled>,
@@ -241,15 +228,15 @@ struct Pending {
 
 /// Every look of a ledger before its model error, in the ledger's order (`ledger`, `Rebook`): what no model account
 /// changes. Work: none counted.
-fn pending(schedule: &Schedule, model: &Model, settled: Option<&Settled>, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Pending> {
+fn pending(schedule: &Schedule, accounting: &Accounting, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Vec<Pending> {
     let runs = &tally.runs;
     let scales = Scales::of(photon_k2(runs), schedule.context.trap_frequencies, hbar_over_mass);
     let n = runs.len().max(1);
     // T's rate x̄_T = X̄_T/end of the whole run (`13_node.md` §4); the rows' X̄_pop(t) per time below
     // (`Tally::held_deviation`).
     let rate = runs.iter().map(|(_, o)| o.deviation.1).sum::<f64>() / n as f64 / schedule.end;
-    let kinetic = 0.5 * hbar_over_mass * model.reach().kappa_escape.powi(2);
-    let dropped = &model.structure().dropped_bound;
+    let kinetic = 0.5 * hbar_over_mass * accounting.model.reach().kappa_escape.powi(2);
+    let dropped = &accounting.model.structure().dropped_bound;
     let slopes = Slopes::of(tally, outputs);
     let mut pending = Vec::new();
     for (k, o) in outputs.iter().enumerate() {
@@ -272,7 +259,7 @@ fn pending(schedule: &Schedule, model: &Model, settled: Option<&Settled>, tally:
                 Quantity::Row(_) | Quantity::Loss if strict.deviation > 0.0 => motion_stats::Estimate { se: e.se.map(|se| se.hypot(strict.deviation * error)), ..e },
                 _ => e,
             };
-            let step = step_of(settled, k, q);
+            let step = step_of(accounting.settled, k, q);
             let parts = strict.parts(q, e.value, slope, path);
             pending.push(Pending { output: k, t: o.t, quantity: q, estimate: e, target, strict: strict.bound(q, e.value, slope, path), parts, step });
         }
@@ -282,7 +269,7 @@ fn pending(schedule: &Schedule, model: &Model, settled: Option<&Settled>, tally:
 
 /// A ledger's booked looks (`ledger`'s fifth part) for any model account: built once, a model account's own made by
 /// setting the rows' A alone (`with`) -- the rest of a look (its estimate, step error, strict bound, interval, target)
-/// is none of the model account's. The controlled quantities' looks alone, as `ledger`'s fifth part. Reader: the model error's pricing (`pilot`), which asks the count of many accounts
+/// is none of the model account's. Reader: the model error's pricing (`pilot`), which asks the count of many accounts
 /// of one level: one ledger built, not one per account. Guarantee: `with(errors)` is `ledger(…, errors, …).4` bit for
 /// bit (the same operations on the same numbers).
 pub(crate) struct Rebook {
@@ -294,11 +281,11 @@ pub(crate) struct Rebook {
 impl Rebook {
     /// The looks of `ledger(schedule, accounting, tally, outputs, hbar_over_mass)` but the rows' A (`accounting.errors`
     /// not read), on its looks made (`pending`, `Pendings::rebook`). Work: none counted.
-    fn of(pending: Vec<Pending>, tally: &Tally, control: Control) -> Rebook {
+    fn of(pending: Vec<Pending>, tally: &Tally) -> Rebook {
         let n = tally.runs.len().max(1);
         let mut looks = Vec::new();
         let mut rows = Vec::new();
-        for p in pending.into_iter().filter(|p| controlled(control, p.quantity)) {
+        for p in pending {
             if matches!(p.quantity, Quantity::Row(_)) {
                 rows.push((looks.len(), p.t, p.strict));
             }
@@ -323,10 +310,8 @@ impl Rebook {
 }
 
 /// The ledger of the outputs and every look's need of trajectories (spec §4, `15_stats.md` §6), the stop's verdict
-/// over the controlled looks a trajectory count can bring within (room > 0), and the controlled looks as booked -- the
-/// rows' model error at its cap, as the chase reads them: the counts the pilot and the model error's reading price
-/// (`stop_count`). A quantity the request does not have controlled (`looks::controlled`) is in the ledger with its
-/// whole account and its flags, and in none of the needs, the stop and the booked looks.
+/// over the looks a trajectory count can bring within (room > 0), and the looks as booked -- the rows' model error at
+/// its cap, as the chase reads them: the counts the pilot and the model error's reading price (`stop_count`).
 /// The ledger shows the true A (FINAL §2.7) and flags what is beyond its target (`Ledger::flag`). Hints: a population
 /// whose model error is not measured (`UNMEASURED`, never booked as zero; T and the loss book
 /// the strict bounds alone, FINAL §2.9), the model error's reading's own, a pilot that took its level short of the
@@ -341,7 +326,7 @@ pub(crate) fn ledger(
     outputs: &[Outputs],
     hbar_over_mass: f64,
 ) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
-    ledger_of(accounting, tally, outputs, pending(schedule, accounting.model, accounting.settled, tally, outputs, hbar_over_mass))
+    ledger_of(accounting, tally, outputs, pending(schedule, accounting, tally, outputs, hbar_over_mass))
 }
 
 /// A level's looks before their step error and model error (`pending`), made once: every ledger of the level on any
@@ -361,7 +346,7 @@ pub(crate) struct Looked {
 impl Pendings {
     /// The level's looks (`pending` on `tally` and `outputs`; the step errors and the model account not read).
     pub(crate) fn new(schedule: &Schedule, model: &Model, tally: &Tally, outputs: &[Outputs], hbar_over_mass: f64) -> Pendings {
-        Pendings(pending(schedule, model, None, tally, outputs, hbar_over_mass))
+        Pendings(pending(schedule, &Accounting { model, errors: None, settled: None }, tally, outputs, hbar_over_mass))
     }
 
     /// `ledger(…, accounting, tally, outputs, …)` on these looks, each its step error from `accounting.settled`.
@@ -374,7 +359,7 @@ impl Pendings {
     /// `accounting.settled`.
     /// Precondition: as `ledger`'s.
     pub(crate) fn rebook(&self, accounting: &Accounting, tally: &Tally) -> Rebook {
-        Rebook::of(self.stepped(accounting.settled), tally, accounting.control)
+        Rebook::of(self.stepped(accounting.settled), tally)
     }
 
     /// The looks, each its step error as `pending` sets it on `settled`.
@@ -394,7 +379,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     let mut looks = Vec::with_capacity(pending.len());
     let mut booked = Vec::with_capacity(pending.len());
     let mut chased = Vec::with_capacity(pending.len());
-    let mut needs = unseen_need(pending.iter().map(|p| p.quantity).filter(|q| controlled(accounting.control, *q)));
+    let mut needs = vec![unseen_count()];
     let mut unmeasured: Vec<&'static str> = Vec::new();
     // The stage log's parts of the chased looks (only while it is on): (t, the model error measured, the strict terms, the need).
     let mut detail: Vec<(f64, Option<f64>, [(&'static str, f64); 4], Option<f64>)> = Vec::new();
@@ -416,8 +401,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
         let shown_step = if accounting.settled.is_none() { f64::NAN } else { p.step };
         let s = interval(p.quantity, &p.estimate, n);
         let room = p.target * p.target - a * a - p.step * p.step;
-        let controlled = controlled(accounting.control, p.quantity);
-        if let Some(need) = need_on(n, s, room).filter(|x| controlled && x.is_finite()) {
+        if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
             needs.push(need);
         }
         let look = Look {
@@ -429,19 +413,17 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
         // Chased: room left, and read (two groups at least: an SE to carry). An unread look -- a held atoms' quantity
         // where fewer than two groups still hold one -- is not brought within by a count anyone can price; it stays in
         // the full ledger, flagged as no number.
-        if controlled && room > 0.0 && look.read.se.is_finite() {
+        if room > 0.0 && look.read.se.is_finite() {
             chased.push(look);
             if motion_core::trace::on() {
                 detail.push((p.t, measured, p.parts, need_on(n, s, room)));
             }
         }
-        if controlled {
-            booked.push(look);
-        }
+        booked.push(look);
         looks.push(Look { account: Account { model: shown, step: shown_step, ..look.account }, ..look });
     }
-    // The stop's family: the controlled looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not
-    // chased, the full ledger flags it.
+    // The stop's family: the looks trajectories can bring within (spec §4); one with A² + c² ≥ ε² is not chased, the
+    // full ledger flags it.
     let family = Ledger::new(chased);
     let stop = family.stop();
     let tight = motion_core::trace::on().then(|| trace_family(&family, &detail, looks.len(), stop));
@@ -539,7 +521,7 @@ pub(crate) fn product(
     let settled: &Settled = settled;
     outbox.stage(Stage::Product { rung: settled.rung, tau: settled.tau });
     let tau = settled.tau;
-    let accounting = Accounting { control: setup.request.control, model, errors: Some(errors), settled: Some(settled) };
+    let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
     let mut work = Work::default();
     let mut next_group = settled.groups;
     let mut progress = Progress::default();
