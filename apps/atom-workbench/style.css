@@ -264,6 +264,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .scan-commands { display: flex; align-items: center; gap: var(--section-gap); }
 .scan-commands[hidden] { display: none; }
 .scan-progress { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.scan-hint { margin: 0; color: var(--muted-ink); }
+.scan-hint[hidden] { display: none; }
 .monitor-tree { display: grid; gap: var(--row-gap); padding-bottom: var(--row-gap); }
 .monitor-f-row { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--row-gap); align-items: start; padding: var(--row-gap) 0 var(--row-gap) calc(var(--info-chevron-box) + var(--row-gap)); }
 .monitor-list { row-gap: var(--row-gap); }

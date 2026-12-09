@@ -31,6 +31,7 @@ export class ScanSection {
   private readonly start=command('开始扫描',()=>this.run(),{role:'primary'});
   private readonly stop=command('停止',()=>this.halt());
   private readonly progress=element('span','scan-progress');
+  private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
   /** The plan text last read by the program, with its reading; the text being read now. */
   private read:{text:string;preview:ScanPreview}={text:EMPTY,preview:NO_PLAN};
   private asked='';
@@ -44,15 +45,22 @@ export class ScanSection {
 
   constructor(private readonly host:ScanHost){
     const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress);
-    this.root.append(this.editor.root,commands);
+    this.root.append(this.hint,this.editor.root,commands);
   }
   private text():string{const plan=this.host.scene().scan;return plan?JSON.stringify(plan):EMPTY;}
-  /** Whether a scan steps `port`. */
-  scanned(port:string):boolean{return scannedPorts(this.host.scene().scan).includes(port);}
-  /** The badge of a field: its knob goes on a new axis, starting as the lab's editor starts one, or comes off. */
+  /** The knobs given to the scan besides the plan's own: the fields whose scan slot was clicked (the page's, not the
+   * scene file's: a scene read from a file offers what its plan steps). */
+  private readonly given=new Set<string>();
+  /** Whether `port` is offered to the plan: its field's scan slot is on. As a pulse field's Scan switch offers it to
+   * the lab's plan editor, the plan chooses among the offered knobs alone. */
+  scanned(port:string):boolean{return this.given.has(port)||scannedPorts(this.host.scene().scan).includes(port);}
+  /** The scan slot of a field: its knob is offered to the plan, or taken back -- off the plan too where it steps it. */
   toggle(port:string):void{
-    const scene=this.host.scene(),knobs=scanParameters(scene),knob=knobs.find(item=>item.port===port);if(!knob||this.state?.running)return;
-    this.assign(toggledPlan(scene.scan,port,()=>firstSweep(this.port(knob))));
+    const scene=this.host.scene();if(!scanParameters(scene).some(item=>item.port===port)||this.state?.running)return;
+    if(!this.scanned(port)){this.given.add(port);this.host.planChanged();this.refresh();return;}
+    this.given.delete(port);
+    if(scannedPorts(scene.scan).includes(port))this.assign(toggledPlan(scene.scan,port,()=>{throw new Error('unreachable: the port is on the plan');}));
+    else{this.host.planChanged();this.refresh();}
   }
   private write(text:string):number{this.assign((JSON.parse(text) as ScanDocument).axes.length?JSON.parse(text) as ScanDocument:undefined);return this.revision;}
   private assign(plan:ScanDocument|undefined):void{
@@ -60,7 +68,7 @@ export class ScanSection {
     this.revision++;this.host.planChanged();this.refresh();
   }
   /** A new scene: the last scan is over and its editor's memory gone. */
-  reset():void{this.halt();this.state=undefined;this.epoch++;this.revision=0;this.read={text:EMPTY,preview:NO_PLAN};this.asked='';this.refresh();}
+  reset():void{this.halt();this.given.clear();this.state=undefined;this.epoch++;this.revision=0;this.read={text:EMPTY,preview:NO_PLAN};this.asked='';this.refresh();}
 
   private port(knob:ScanParameter):Port{
     let current:number|null=null;try{const value=knob.read();if(Number.isFinite(value))current=value;}catch{/* a knob whose scene does not resolve stands nowhere */}
@@ -81,7 +89,7 @@ export class ScanSection {
         .then(read=>{if(this.asked!==read.text)return;this.asked='';this.read=read;this.refresh();this.host.scanChanged();});
     }
     const current=this.read.text===text,preview=this.read.preview,running=!!this.state?.running;
-    const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.map(knob=>this.port(knob)),
+    const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.filter(knob=>this.scanned(knob.port)).map(knob=>this.port(knob)),
       withheld:{},unoffered:{},summary:current&&preview.point_count?`${preview.shape.length>1?`${preview.shape.join(' × ')} = `:''}${preview.point_count} points`:'',
       rows:preview.rows as Facts['rows'],axis_facts:preview.axis_facts as Facts['axis_facts'],plan_source:this.read.text,problem:current?preview.problem:'',api:null};
     const row={node_id:`atom-scan-${this.epoch}`,name:'Scan',type_id:'atom-scan',node_kind:'task',draft_revision:this.revision,values:{plan:text},controls:[],source_signal:null,source_label:null,
@@ -93,6 +101,8 @@ export class ScanSection {
     if(this.progress.textContent!==words)this.progress.textContent=words;
     const why=state?.problems.join('\n')??'';if(this.progress.title!==why)this.progress.title=why;
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
+    // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
+    const none=text===EMPTY&&!facts.ports.length;this.editor.root.hidden=none;this.hint.hidden=!none;
   }
 
   /** Start: the scene and the plan as they are now, every point of the plan, each solved as a single solve is --
