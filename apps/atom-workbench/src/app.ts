@@ -1229,7 +1229,9 @@ function resultDetailsMarkup():string{
     // The largest over the outputs: no row where an output's is unread (accuracy.ts largestError) -- the next says how many are.
     ...(accuracy&&largest!==undefined?[row('布居误差 / 目标',against(largest,accuracy.requestedTolerance))]:[]),
     ...(accuracy?.unread?.length?[row(`误差${UNREAD}`,`${accuracy.unread.length} 个时刻`)]:[]),
-    ...(temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
+    // The engine's worst among the outputs with a number; no number where an output with a temperature has its error
+    // unread (accuracy.ts temperatureUnread) -- outputs without a temperature (fewer than two atoms held) do not count.
+    ...(motion&&temperatureUnread(motion).some(Boolean)?[row('温度误差 / 目标',UNREAD)]:temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
     ...(mean?.converged&&mean.estimatedError!==null?[row(`${meanSymbol(result)} 误差 / 目标`,against(mean.estimatedError,POPULATION_TOLERANCE))]:[]),
     // p̄(T) at a T shorter than this is still relaxing.
     ...(mean?.slowestRelaxationUs!=null?[row('最慢弛豫',(()=>{const unit=timeDisplayUnit(mean.slowestRelaxationUs!);return withUnit(mean.slowestRelaxationUs!*unit.factor,unit.name,{digits:3});})())]:[]),
