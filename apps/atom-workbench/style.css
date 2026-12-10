@@ -287,13 +287,20 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
 .scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
-.scan-progress { margin-left: auto; color: var(--muted-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* The count at the row's end, in a room of its own width: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing
+ * beside it (what does not fit is in its tooltip, as which and why are). */
+.scan-progress { flex: none; width: 20em; margin-left: auto; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* A scan's course: one row of one height from the scan's start to its end, whatever the points under way and their
  * words -- it never wraps, never grows and never moves what stands beside or below it. Its gauge and words first,
  * each its width kept; then the points, each a card of three lines (its values; its step and trajectories; in the
  * product its stop's number) of one width, in its own place while it runs (solve-progress.ts `CourseStrip`); more
  * points than the row holds scroll sideways, the bar inside the row's height. */
 .scan-course { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; align-items: center; overflow: hidden; }
+/* No scan running: the course keeps its room, unseen -- the row stands at the course's height before a scan, while it
+ * runs and after it, and nothing below it moves when a scan starts or ends (over fluent's `[hidden] { display: none
+ * !important }` and the strip's own). */
+.scan-commands > .scan-course[hidden] { display: flex !important; visibility: hidden; }
 .scan-course > .course-gauge { order: -3; }
 .scan-course > .course-gauge-words { order: -2; width: calc(8ch + 1em); overflow: hidden; text-overflow: ellipsis; }
 .scan-course > .course-words { order: -1; width: calc(3ch + 3em); overflow: hidden; text-overflow: ellipsis; }
