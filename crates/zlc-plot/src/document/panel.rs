@@ -38,8 +38,6 @@ pub(crate) struct Panel<R> {
     pub read_overlay: Option<Option<Arc<ImagePointOverlay>>>,
     pub fit_output: bool,
     pub manual_fits: Vec<Effect<R>>,
-    /// The panel's picture and what it was drawn from went (`clear`): the document forgets them too.
-    pub cleared: bool,
 }
 
 /// What resolving a panel's edits on a read gives: the candidate, whether
@@ -74,13 +72,12 @@ impl<R: DocumentRead> FigureDocument<R> {
         Panel {
             session: self.sessions.get(&key).cloned(), input: self.inputs.get(&key).cloned(), status: self.panel_status.get(&key).cloned(),
             source: self.panel_sources.get(&key).cloned(), configured: self.configurations.get(&key).cloned(), staged: self.staged.get(&key).cloned(),
-            initial_overlay: self.initial_overlays.get(&key).cloned(), read_overlay: None, fit_output: false, manual_fits: Vec::new(), cleared: false, key,
+            initial_overlay: self.initial_overlays.get(&key).cloned(), read_overlay: None, fit_output: false, manual_fits: Vec::new(), key,
         }
     }
 
     /// Write back what preparing the panel set.
     pub(crate) fn store_prepared(&mut self, panel: &mut Panel<R>) {
-        if panel.cleared { self.configurations.remove(&panel.key); self.staged.remove(&panel.key); }
         if let Some(configured) = panel.configured.clone() { self.configurations.insert(panel.key.clone(), configured); }
         if let Some(staged) = panel.staged.clone() { self.staged.insert(panel.key.clone(), staged); }
         if panel.fit_output { self.fit_outputs.insert(panel.key.clone()); }
@@ -90,7 +87,6 @@ impl<R: DocumentRead> FigureDocument<R> {
     /// Write back what presenting the panel set (a session that clamped its
     /// grid also changed the configuration).
     pub(crate) fn store_presented(&mut self, panel: Panel<R>) {
-        if panel.cleared { self.configurations.remove(&panel.key); self.sessions.remove(&panel.key); self.inputs.remove(&panel.key); }
         if let Some(configured) = panel.configured { self.configurations.insert(panel.key.clone(), configured); }
         if let Some(session) = panel.session { self.sessions.insert(panel.key.clone(), session); }
         if let Some(input) = panel.input { self.inputs.insert(panel.key.clone(), input); }
@@ -101,11 +97,6 @@ impl<R: DocumentRead> FigureDocument<R> {
 
 impl<R: DocumentRead> Panel<R> {
     pub(crate) fn status_mut(&mut self) -> &mut PanelStatus { self.status.get_or_insert_with(PanelStatus::default) }
-
-    /// Forget the picture and the configuration it was drawn with; the panel's status and source stay.
-    pub(crate) fn clear(&mut self) {
-        (self.session, self.configured, self.input, self.staged, self.cleared) = (None, None, None, None, true);
-    }
 
     /// `_defer`: queue `edit` until the panel has a read to resolve it on.
     pub(crate) fn defer(&mut self, binding: &Binding, target: Option<&Json>, edit: Option<Edit>) -> Result<()> {

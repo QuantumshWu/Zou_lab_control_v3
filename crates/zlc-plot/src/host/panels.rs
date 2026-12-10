@@ -87,8 +87,6 @@ pub struct PanelInput {
     pub layer: Option<Arc<ImagePointOverlay>>,
     pub reason: Option<String>,
     pub waiting: bool,
-    /// Bound to a finite run that has no event yet: the panel shows that run, empty -- not an earlier run's picture.
-    pub fresh: bool,
 }
 
 /// A Figure Viewer's panels are their own set: `figure-<viewer>-<k>`, never a board's `panel-<k>`.
@@ -337,7 +335,7 @@ impl Panels {
             if let Some(frozen) = &binding.frozen {
                 inputs.push(PanelInput { panel: panel.clone(), kind: kind.into(), window: binding.window, signal: binding.signal.clone(),
                     epoch: binding.epoch, read: Some(frozen.read.clone()), overlay: frozen.overlay.clone(),
-                    layer: frozen.review.as_ref().map(|review| review.layer.clone()), reason: None, waiting: false, fresh: false });
+                    layer: frozen.review.as_ref().map(|review| review.layer.clone()), reason: None, waiting: false });
                 continue;
             }
             // A blank panel (v2: added before its signal is chosen) waits, saying what to do next.
@@ -369,21 +367,11 @@ impl Panels {
                 }
             }
             inputs.push(PanelInput { panel: panel.clone(), kind: kind.into(), window: binding.window, signal: binding.signal.clone(),
-                epoch: binding.epoch, read: None, overlay: None, layer: binding.layer.clone(), reason, waiting: blank, fresh: false });
+                epoch: binding.epoch, read: None, overlay: None, layer: binding.layer.clone(), reason, waiting: blank });
         }
         // One Runtime lock captures all panels, including different windows on one source.
         let answers = runtime.read_coherent_views(&requests, &mut self.front.lock().unwrap_or_else(|error| error.into_inner()));
-        for (((index, overlay), answer), (generation, signal, _)) in positions.into_iter().zip(answers).zip(&requests) {
-            // A finite signal is its run's events: a run with none yet has nothing to show, and what the front still
-            // holds is an earlier run's. A latest value, a window of recent shots or a snapshot stays as last shown
-            // until the new run's first: until then that is the latest there is.
-            if !overlay && sources.iter().any(|source| source.signal == *signal && source.generation.id() == generation.id()
-                && source.finite && !source.published) {
-                inputs[index].reason = Some("Waiting for data".into());
-                inputs[index].waiting = true;
-                inputs[index].fresh = true;
-                continue;
-            }
+        for ((index, overlay), answer) in positions.into_iter().zip(answers) {
             match answer {
                 Ok(read) if overlay => inputs[index].overlay = Some(read),
                 Ok(read) => inputs[index].read = Some(read),

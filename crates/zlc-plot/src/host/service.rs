@@ -299,7 +299,7 @@ impl Service {
             let mut wire = Vec::with_capacity(inputs.len());
             for input in &inputs {
                 wire.push(json!({"panel": input.panel, "kind": input.kind, "window": input.window, "signal": input.signal.as_ref(),
-                    "epoch": input.epoch, "reason": input.reason, "waiting": input.waiting, "fresh": input.fresh}));
+                    "epoch": input.epoch, "reason": input.reason, "waiting": input.waiting}));
                 let Some(source) = &input.read else { continue };
                 let key = (input.signal.clone(), match source.kind() { ReadKind::Window(window) => window.width, _ => 0 });
                 if !self.reads.get(&key).is_some_and(|cached| cached.read.same_read(source)) {
@@ -334,8 +334,6 @@ impl Service {
             let Some(id) = panel["id"].as_str().map(str::to_owned) else { continue };
             if let Some(front) = fronts.get(&id) {
                 panel["frame"] = json!({"width": front.width, "height": front.height, "sequence": self.sequence});
-            } else if !panel["display_size"].is_null() {
-                // Described by its size alone (a new finite run with nothing yet): no picture, not the last one.
             } else if let Some(old) = self.accepted["panels"].as_array().and_then(|panels| panels.iter().find(|old| old["id"] == id.as_str())) {
                 panel["frame"] = old["frame"].clone();
             }
@@ -408,43 +406,6 @@ mod tests {
         }
         let sealed = service.execute(json!({"id": 9, "action": "run", "owner": "scan", "seal": {}}));
         assert_eq!(sealed.message["signals"][0]["sealed"], true, "{}", sealed.message["signals"]);
-    }
-
-    /// The same owner's next finite run is new data: until its first event the panel is described by its size alone --
-    /// no picture, not the last run's --, as before the first run's first point; what was authored on it stays. Its
-    /// points are drawn as they come, never an empty picture first.
-    #[test]
-    fn a_new_finite_run_is_shown_empty_until_its_first_event() {
-        let mut service = Service::new();
-        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
-        service.execute(json!({"id": 2, "action": "add_panel", "panel": "scan", "signal": "populations", "kind": "curve",
-            "target": {"semantic": {"kind": "curve"}, "parameters": {}, "size": "2x4"}}));
-        let first = service.execute(json!({"id": 3, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [trace("finite")]}}));
-        let row = first.message["panels"][0].clone();
-        assert!(first.fronts.is_empty() && row["frame"].is_null() && row["display_size"].is_object(), "{row}");
-        for point in 0..3 {
-            let answer = service.execute(json!({"id": 4 + point, "action": "run", "owner": "scan",
-                "commit": [{"signal": "populations", "ordinal": point, "origin": [0, point], "values": [0.5, 0.5]}]}));
-            assert!(answer.fronts.contains_key("scan"), "point {point} is drawn as it arrives");
-            assert!(answer.message["panels"][0]["display_size"].is_null(), "{}", answer.message["panels"][0]);
-        }
-        let drawn = service.execute(json!({"id": 9, "action": "run", "owner": "scan", "seal": {}}));
-        let shown = drawn.message["panels"][0]["frame"].clone();
-        assert!(shown.is_object(), "{}", drawn.message["panels"][0]);
-        assert_eq!((&row["display_size"]["width"], &row["display_size"]["height"]), (&shown["width"], &shown["height"]),
-            "the size it is described by is the size it is drawn at");
-        let again = service.execute(json!({"id": 10, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [trace("finite")]}}));
-        let fresh = &again.message["panels"][0];
-        assert!(again.fronts.is_empty(), "nothing is drawn for a run with no event");
-        assert!(fresh["frame"].is_null(), "not the last run's picture: {fresh}");
-        assert_eq!(fresh["display_size"], row["display_size"], "its size alone, as before the first run's first point");
-        assert_eq!(fresh["target"]["size"], "2x4", "what was authored stays: {fresh}");
-        assert!(fresh["error"].is_null(), "{fresh}");
-        let point = service.execute(json!({"id": 11, "action": "run", "owner": "scan",
-            "commit": [{"signal": "populations", "ordinal": 0, "origin": [0, 0], "values": [0.5, 0.5]}]}));
-        let front = point.fronts.get("scan").expect("the new run's first point is drawn");
-        assert_eq!((json!(front.width), json!(front.height)), (shown["width"].clone(), shown["height"].clone()), "at the same size");
-        assert_eq!(point.message["panels"][0]["target"]["size"], "2x4");
     }
 
     #[test]

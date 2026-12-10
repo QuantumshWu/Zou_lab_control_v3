@@ -84,8 +84,6 @@ impl Binding {
     pub fn kind(&self) -> Option<&str> { self.raw.get("kind").and_then(Json::as_str) }
     pub fn reason(&self) -> Option<&str> { self.raw.get("reason").and_then(Json::as_str).filter(|reason| !reason.is_empty()) }
     pub fn waiting(&self) -> bool { self.raw.get("waiting") == Some(&Json::Bool(true)) }
-    /// The signal is a finite run with no event yet (`PanelInput::fresh`): new data, of which there is none to show.
-    pub fn fresh(&self) -> bool { self.raw.get("fresh") == Some(&Json::Bool(true)) }
 }
 
 /// A panel's status (`panel_status[key]`): absent keys read as `None`.

@@ -205,7 +205,7 @@ impl MountedArchive {
         self.items.iter().zip(self.runtime.read_views(&requests)).map(|(item, read)| {
             let (read, reason) = match read { Ok(read) => (Some(read), None), Err(error) => (None, Some(error.to_string())) };
             PanelInput { panel:item.panel.clone(), kind:item.kind.clone(), window:item.window, signal:item.signal.clone(), layer:None,
-                epoch:1, read, overlay:None, reason, waiting:false, fresh:false }
+                epoch:1, read, overlay:None, reason, waiting:false }
         }).collect()
     }
 

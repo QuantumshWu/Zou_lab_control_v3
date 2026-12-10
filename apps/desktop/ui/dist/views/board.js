@@ -626,8 +626,6 @@ export class PanelView {
     caption = element("span", "row-label drag-handle");
     pointer;
     drawnSequence = -1;
-    /** The card's picture went (`update`, described by its size alone): it stands unpainted until its next picture. */
-    blank = false;
     constructor(board, id) {
         this.board = board;
         this.id = id;
@@ -834,24 +832,13 @@ export class PanelView {
         return Math.ceil(width * devicePixelRatio - 1e-3) / devicePixelRatio;
     }
     update(panel, request, failed = false) {
-        // Described by its size alone: a card with no picture yet, or one whose picture went with its run (a new finite
-        // run with no event yet). It is that size, left unpainted, as a new card is; a picture of before on its way is
-        // not drawn. A card the engine gives no frame and no size keeps what it shows.
-        const bare = !panel.frame && Boolean(panel.display_size);
-        if (bare) {
-            const before = this.board.staged.get(this.id)?.panel.frame?.sequence;
-            if (before !== undefined) {
-                this.drawnSequence = Math.max(this.drawnSequence, before);
-                this.board.staged.delete(this.id);
-            }
-            if (this.drawnSequence >= 0)
-                this.blank = true;
+        if (this.drawnSequence < 0 && !panel.frame && panel.display_size) {
             const scale = Number(document.documentElement.dataset.frameScale) || devicePixelRatio;
             this.fit({ width: Math.round(panel.display_size.width * scale), height: Math.round(panel.display_size.height * scale) });
             this.canvas.style.visibility = "hidden";
         }
         this.state = { ...panel, controls: panel.controls ?? this.state?.controls, fit: panel.fit ?? this.state?.fit,
-            axes: panel.axes ?? this.state?.axes, structure: bare ? undefined : panel.structure ?? this.state?.structure,
+            axes: panel.axes ?? this.state?.axes, structure: panel.structure ?? this.state?.structure,
             source_signal: panel.source_signal ?? this.state?.source_signal };
         this.updateHeader(this.state);
         // The card body reserves no status row: the dot rides the title strip and
@@ -960,16 +947,12 @@ export class PanelView {
         const next = this.board.staged.get(this.id);
         if (frame.sequence < this.drawnSequence || (next?.panel.frame && frame.sequence < next.panel.frame.sequence))
             return false;
-        // A picture of the run before the card was left blank is not drawn on it.
-        if (this.blank && frame.sequence <= this.drawnSequence)
-            return false;
         if (frame.sequence > this.drawnSequence && next?.panel.frame?.sequence !== frame.sequence)
             throw new Error("A frame arrived without its matching accepted panel state.");
         this.fit(frame);
         this.context.putImageData(image, 0, 0);
         this.canvas.style.visibility = "";
         this.drawnSequence = frame.sequence;
-        this.blank = false;
         if (next?.panel.frame?.sequence === frame.sequence) {
             this.board.staged.delete(this.id);
             this.update(next.panel, next.request, next.failed);
