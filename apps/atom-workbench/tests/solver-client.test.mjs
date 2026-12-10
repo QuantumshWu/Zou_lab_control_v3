@@ -88,12 +88,13 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
  const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:stage=>stages.push(stage)});await waitCalls(mock,1);
  const stream=streamReply(mock.calls[0]),request=mock.calls[0].body.request;
  // The 8-state engine's product sends its step alone (adapter.rs `stage`); a batch, where sent, is read whole.
- const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
+ const sent=[{step:'model'},{step:'scout',stepUs:3.3},{step:'scout',stepUs:3.3,ran:112},{step:'pilot',stepUs:1.65},{step:'product',stepUs:1.65},{step:'product',stepUs:1.65,ran:1234,overTarget:1.8},{step:'product',stepUs:1.65,batch:1,trajectories:88,want:176,worst:1.85},{step:'product',stepUs:1.65,batch:2,trajectories:176,want:192}];
  for(const stage of sent)stream.send({type:'stage',data:{request,stage}});
  stream.send({type:'checkpoint',data:checkpoint(scene,request,[0,.007,.001])});
  const final=checkpoint(scene,request,[0,.002,.001]);delete final.progress;stream.send({type:'result',data:final});stream.close();
  // A batch is read as one: its number, trajectories, want and worst together.
- const read=sent.map(({batch,trajectories,want,worst,...rest})=>batch?{...rest,batch:{number:batch,trajectories,want,...(worst===undefined?{}:{worst})}}:rest);
+ const read=sent.map(({batch,trajectories,want,worst,ran,overTarget,...rest})=>({...rest,...(batch?{batch:{number:batch,trajectories,want,...(worst===undefined?{}:{worst})}}:{}),
+   ...(ran===undefined?{}:{ran:{trajectories:ran,...(overTarget===undefined?{}:{overTarget})}})}));
  await pending;assert.deepEqual(stages,read);
  for(const [label,stage,other] of [
    ['a stage of another request',{step:'model'},true],
@@ -107,6 +108,8 @@ test('a motion solve\'s stages are read strictly and handed on in order beside i
    ['a worst without its batch',{step:'product',stepUs:1,worst:1.2}],['a product without its rung',{step:'product'}],
    ['a worst that is no number',{step:'product',stepUs:1,batch:1,trajectories:88,want:176,worst:null}],
    ['a field no step has',{step:'scout',stepUs:1,trajectories:8}],
+   ["a stop's number outside the product",{step:'pilot',stepUs:1,ran:8,overTarget:1.2}],["a stop's number without its count",{step:'product',stepUs:1,overTarget:1.2}],
+   ['a count that is no count',{step:'scout',stepUs:1,ran:-1}],
  ]){
    const mock=transport(),client=new DynamicsClient({fetch:mock.fetch,clientId:'stage-contract'});
    const pending=client.solve(scene,scene.dynamics,{onProgress:()=>{},onStage:()=>{}});await waitCalls(mock,1);const stream=streamReply(mock.calls[0]);

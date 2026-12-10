@@ -348,15 +348,16 @@ fn read_paths(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over
 /// memory is the readings', 512 B a point). Work: the points made, summed in the paths' order.
 fn read_points(g_model: &Model, f_model: &Model, whole: Option<&Model>, hbar_over_mass: f64, paths: &[Path], at: &[Vec<usize>]) -> Made {
     let jobs: Vec<(usize, usize)> = at.iter().enumerate().flat_map(|(i, js)| js.iter().map(move |&j| (i, j))).collect();
-    let made: Vec<Result<(Value, Work), String>> = jobs
-        .par_iter()
-        .map(|&(i, j)| {
-            point(g_model, f_model, whole, hbar_over_mass, paths[i].points[j]).map(|(p, w)| {
-                let (z, w2) = p.frozen();
-                (z, w + w2)
+    let made: Vec<Result<(Value, Work), String>> = crate::threads::par(|| {
+        jobs.par_iter()
+            .map(|&(i, j)| {
+                point(g_model, f_model, whole, hbar_over_mass, paths[i].points[j]).map(|(p, w)| {
+                    let (z, w2) = p.frozen();
+                    (z, w + w2)
+                })
             })
-        })
-        .collect();
+            .collect()
+    });
     let mut out = Made { read: paths.iter().map(|_| Ok(Vec::new())).collect(), points: 0, point_work: Work::default() };
     for (&(i, j), m) in jobs.iter().zip(made) {
         match m {
@@ -929,7 +930,7 @@ impl Reading {
         let rungs = self.finest..=top;
         // Per rung its count stopping now and with every group left read (each a pure function of the rung): priced
         // on the pool, read below in the rungs' order.
-        let ends: Vec<(f64, f64)> = rungs.clone().into_par_iter().map(|rung| (count(rung, 0), if most > 0 { count(rung, left) } else { f64::NAN })).collect();
+        let ends: Vec<(f64, f64)> = crate::threads::par(|| rungs.clone().into_par_iter().map(|rung| (count(rung, 0), if most > 0 { count(rung, left) } else { f64::NAN })).collect());
         // The least total priced per rung (`lowest`, from finest up), for the refinement's test.
         let mut lowest = vec![f64::INFINITY; top + 1 - self.finest];
         // Stopping: the rung of the least count, the finer where two tie.
@@ -957,7 +958,7 @@ impl Reading {
                 (1..=most).take_while(move |&m| least + self.cost(rung, m) < best).map(move |m| (rung, m))
             })
             .collect();
-        let counted: Vec<f64> = candidates.par_iter().map(|&(rung, m)| count(rung, (m * GROUP).min(left))).collect();
+        let counted: Vec<f64> = crate::threads::par(|| candidates.par_iter().map(|&(rung, m)| count(rung, (m * GROUP).min(left))).collect());
         let counted_at = |rung: usize, m: usize| counted[candidates.binary_search(&(rung, m)).expect("every (rung, m) the walk prices is a candidate")];
         for rung in rungs {
             // The count never grows as more is read (A(n) falls with n), so it is at least the count with every group

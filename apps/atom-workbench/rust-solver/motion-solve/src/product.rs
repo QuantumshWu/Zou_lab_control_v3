@@ -200,7 +200,7 @@ pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, s
         .collect();
     let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>();
     let cap = MOST_TRAJECTORIES as f64;
-    let counts: Vec<f64> = zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
+    let counts: Vec<f64> = crate::threads::par(|| zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect());
     let mean = zs.iter().zip(&counts).map(|(x, c)| x.1 * c).sum::<f64>() / norm;
     Some((mean, point))
 }
@@ -383,7 +383,7 @@ pub(crate) fn ledger(
     tally: &Tally,
     outputs: &[Outputs],
     hbar_over_mass: f64,
-) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>, Option<f64>) {
     ledger_of(accounting, tally, outputs, pending(schedule, accounting, tally, outputs, hbar_over_mass))
 }
 
@@ -409,7 +409,7 @@ impl Pendings {
 
     /// `ledger(…, accounting, tally, outputs, …)` on these looks, each its step error from `accounting.settled`.
     /// Precondition: `tally`, `outputs` and `accounting.model` the ones the looks were made of.
-    pub(crate) fn ledger(&self, accounting: &Accounting, tally: &Tally, outputs: &[Outputs]) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+    pub(crate) fn ledger(&self, accounting: &Accounting, tally: &Tally, outputs: &[Outputs]) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>, Option<f64>) {
         ledger_of(accounting, tally, outputs, self.stepped(accounting.settled))
     }
 
@@ -431,7 +431,7 @@ impl Pendings {
 }
 
 /// `ledger` on its looks made (`pending`).
-fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pending: Vec<Pending>) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>) {
+fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pending: Vec<Pending>) -> (Ledger, Vec<f64>, Verdict, Option<String>, Vec<Look>, Option<f64>) {
     let runs = &tally.runs;
     let n = runs.len().max(1);
     let mut looks = Vec::with_capacity(pending.len());
@@ -485,6 +485,9 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     // full ledger flags it.
     let family = Ledger::new(chased);
     let stop = family.stop();
+    // The stop's own number, for the course of a running solve alone (`Pace`): the chased looks' largest total over
+    // target; none where none has one.
+    let over = family.tightest(1).first().map(|&(_, ratio)| ratio);
     let tight = motion_core::trace::on().then(|| trace_family(&family, &detail, looks.len(), stop));
     let mut ledger = Ledger::new(looks);
     ledger.items = items(ledger.looks());
@@ -519,7 +522,7 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
     if let Some(o) = outputs.iter().find(|o| o.t > 0.0 && o.loss.value >= 1.0) {
         flag(format!("t = {} µs 起原子全部丢失", o.t));
     }
-    (ledger, needs, stop, tight, booked)
+    (ledger, needs, stop, tight, booked, over)
 }
 
 /// The words of the flag of a pilot that took its level short of the targets (`Settled::short`).
@@ -561,7 +564,8 @@ pub(crate) fn interim(
         return;
     }
     let (outs, _) = tally.outputs(runner.schedule);
-    let (ledger, _, _, _, _) = ledger(runner.schedule, accounting, tally, &outs, runner.setup.hbar_over_mass);
+    let (ledger, _, _, _, _, over) = ledger(runner.schedule, accounting, tally, &outs, runner.setup.hbar_over_mass);
+    outbox.read(over);
     let solution = assemble(runner.setup, runner.schedule, assembly, tally, &outs, &ledger, tau);
     if let Some(s) = progress.next(solution, tally.groups()) {
         outbox.checkpoint(s, None);
@@ -593,13 +597,14 @@ pub(crate) fn product(
     let mut progress = Progress::default();
     let started = Instant::now();
     let pilot_n = tally.runs.len();
+    outbox.pace().start_at(pilot_n);
     // The first ledger on the stood level's outputs and looks as the pilot made them (the same runs): its outputs' work
     // counted once, in the pilot.
     let mut first = Some(looked);
     loop {
         let groups = tally.groups();
         let n = tally.runs.len();
-        let (outs, (ledger, needs, stop, tight, _)) = match first.take() {
+        let (outs, (ledger, needs, stop, tight, _, over)) = match first.take() {
             Some(Looked { outputs, pendings }) => {
                 let booked = pendings.ledger(&accounting, &tally, &outputs);
                 (outputs, booked)
@@ -611,6 +616,7 @@ pub(crate) fn product(
                 (outs, booked)
             }
         };
+        outbox.read(over);
         let stopped = stop == Verdict::Within || n as u64 >= MOST_TRAJECTORIES;
         let size = if stopped { 0 } else { batch_size(n, &needs) };
         motion_core::trace::line("product", || {

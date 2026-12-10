@@ -53,7 +53,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
 
     let t1 = Instant::now();
     let mut average = Average::of(&node, model.state_lab_frames())?;
-    let averaged = average.run(&request.initial_density.data, times, horizons)?;
+    let averaged = crate::threads::par(|| average.run(&request.initial_density.data, times, horizons))?;
     record.stage_times_ms.push(("系综平均".into(), t1.elapsed().as_secs_f64() * 1e3));
 
     // The accounts (module documentation).

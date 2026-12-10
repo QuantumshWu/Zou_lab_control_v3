@@ -374,8 +374,8 @@ fn reason(times: &[f64], errors: &[Option<f64>], beyond: &[usize], unread: &[usi
 
 /// A stage of the solve's pipeline (`motion_solve::Stage`, `18_solve.md` §6) in the contract's shape: `step` --
 /// "model", "scout", "pilot", "product" -- and `stepUs` the rung τ the scout, the pilot or the product runs
-/// at; with a round (`motion_solve::Round`, a stage sent again), `done` and `asked`: its trajectories run, of those
-/// asked for. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
+/// at; with a round (`motion_solve::Round`, a stage sent again), `ran`: the step's trajectories so far, and in the
+/// product `overTarget`: the stop's number, absent where the ledger has none. Read by `readStage` in src/solver-client.ts for the app's course of a running solve (src/solve-progress.ts)
 /// alone: no part of the result, kept nowhere.
 fn stage(stage: &Stage, round: Option<Round>) -> Value {
     let (step, tau) = match *stage {
@@ -388,8 +388,10 @@ fn stage(stage: &Stage, round: Option<Round>) -> Value {
     if let Some(tau) = tau {
         out["stepUs"] = json!(tau);
         if let Some(round) = round {
-            out["done"] = json!(round.done);
-            out["asked"] = json!(round.asked);
+            out["ran"] = json!(round.ran);
+            if let Some(over) = round.over_target {
+                out["overTarget"] = json!(over);
+            }
         }
     }
     out

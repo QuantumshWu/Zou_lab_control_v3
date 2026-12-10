@@ -51,10 +51,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Instant;
 
 /// The solve of a request (spec §1): the pipeline of the module documentation at the run's seed `SEED`. The pipeline
-/// runs on a worker thread in the solve's pool (`threads`, FINAL §2.11) and its messages reach the caller's thread
-/// through a channel, which sends them (§6); a panic of the pipeline is raised again on the caller's thread. Refusals
-/// before any trajectory runs carry their reason (§5). Guarantee: bit-for-bit the same result for the same request,
-/// whatever the threads; partial results are never withheld. Work: the stages' counted work.
+/// runs on a thread of its own, entering the solve's pools where it works in parallel (`threads`, FINAL §2.11), and
+/// its messages reach the caller's thread through a channel, which sends them (§6); a panic of the pipeline is
+/// raised again on the caller's thread. Refusals before any trajectory runs carry their reason (§5). Guarantee:
+/// bit-for-bit the same result for the same request, whatever the threads; partial results are never withheld. Work: the stages' counted work.
 pub fn solve(request: &Request, send: &mut dyn FnMut(Message)) -> Result<Solution, String> {
     solve_seeded(request, SEED, send)
 }
@@ -72,40 +72,46 @@ pub(crate) fn solve_seeded(request: &Request, seed: u64, send: &mut dyn FnMut(Me
 
 /// The solves of a batch of requests (spec §9), each `solve`'s own: `send` is told each point's messages with its
 /// place in `requests`, then its end (`Event::Ended`, the point's last event) as soon as that point is done. The
-/// points run side by side in the solve's one pool, their trajectories taken by its threads from one queue, so the
-/// stretches of one point that few threads can work on (its models, its tables, its readings) are filled by the
-/// others' trajectories. Guarantee: every point's result bit for bit that of `solve` on its request alone, whatever
-/// the batch, its order and the threads; a panic of a point's pipeline is raised again on the caller's thread once
-/// the others have ended. Work: the points' own.
+/// points run side by side, the earlier first (`threads`): a point's trajectories take the cores the points before
+/// it leave -- the stretches that few threads can work on (their models, tables, readings) and the tails of their
+/// runs --, so the points end one after another in their order. Guarantee: every point's result bit for bit that of
+/// `solve` on its request alone, whatever the batch, its order and the threads; a panic of a point's pipeline is
+/// raised again on the caller's thread once the others have ended. Work: the points' own.
 pub fn solve_batch(requests: &[Request], send: &mut dyn FnMut(usize, Event)) {
     batch_seeded(requests, SEED, send)
 }
 
-/// `solve_batch` at the seed `seed`. At most as many points are under way at once as the pool has threads -- a point
+/// `solve_batch` at the seed `seed`. At most as many points are under way at once as there are workers -- a point
 /// more could not be worked on, and would only hold its models and trajectories in memory --, taken in the
-/// requests' order; which points share the pool changes none of their results.
+/// requests' order; which points share the cores changes none of their results.
 pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut(usize, Event)) {
     let (tx, rx) = channel();
     let next = AtomicUsize::new(0);
     let paces: Vec<std::sync::Arc<messages::Pace>> = requests.iter().map(|_| Default::default()).collect();
     let paces = &paces;
+    let board = std::sync::Arc::new(threads::Board::new(requests.len()));
     std::thread::scope(|scope| {
         let lanes: Vec<_> = (0..requests.len().min(threads::workers()))
             .map(|_| {
-                let (tx, next) = (tx.clone(), &next);
+                let (tx, next, board) = (tx.clone(), &next, &board);
                 scope.spawn(move || loop {
                     let point = next.fetch_add(1, Ordering::Relaxed);
                     let Some(request) = requests.get(point) else { break };
-                    let result = threads::pool().install(|| pipeline(request, seed, Outbox::new(point, tx.clone(), paces[point].clone())));
+                    // The pipeline on this lane, outside the pool, entering it where it works in parallel (`threads`).
+                    let seat = threads::Seat::new(board.clone(), point);
+                    let outbox = Outbox::new(point, tx.clone(), paces[point].clone());
+                    let result = seat.seated(|| pipeline(request, seed, outbox));
                     let _ = tx.send((point, Event::Ended(result)));
                 })
             })
             .collect();
         drop(tx);
-        // Each point's clock, from its first message on.
+        // Each point's clock, from its first message on. The points under way are looked at once a `ROUND` at least,
+        // and after every message: each one's round sent where it changed (`messages`, the round).
         let mut clocks: Vec<Option<Clock>> = vec![None; requests.len()];
         loop {
-            let left = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::ALIVE);
+            let alive = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::ALIVE);
+            let left = alive.min(messages::ROUND);
             match rx.recv_timeout(left) {
                 Ok((point, Event::Message(message))) => {
                     clocks[point].get_or_insert_with(|| Clock::new(messages::evidence())).sent(&message);
@@ -129,6 +135,15 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let now = Instant::now();
+            for (point, clock) in clocks.iter_mut().enumerate() {
+                let Some(clock) = clock.as_mut() else { continue };
+                if let Some((stage, round)) = clock.round_due(paces[point].round(), now) {
+                    let message = Message::Round(stage, round);
+                    clock.sent(&message);
+                    send(point, Event::Message(message));
+                }
             }
         }
         for lane in lanes {
@@ -170,7 +185,7 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
 }
 
-/// The pipeline on the worker thread (module documentation).
+/// The pipeline on its lane thread (module documentation).
 fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution, String> {
     if request.temperature_uk.is_none() {
         return held::pipeline(request, outbox);
@@ -189,13 +204,15 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     // be bought the scout runs on the point fold, and the run says so (a journal event: the result's notes). The purchase
     // reads the model alone, and so does the reported trap (the RS point's, not the tables'): the two run side by side,
     // the tables attached after.
-    let (wide, reported) = rayon::join(
-        || {
-            let t1 = Instant::now();
-            (g.purchase(&Walked::bound(g.reach().kappa_escape)), t1.elapsed())
-        },
-        || setup.reported(&g),
-    );
+    let (wide, reported) = threads::par(|| {
+        rayon::join(
+            || {
+                let t1 = Instant::now();
+                (g.purchase(&Walked::bound(g.reach().kappa_escape)), t1.elapsed())
+            },
+            || setup.reported(&g),
+        )
+    });
     let (reported, _) = reported?;
     let (wide, bought) = wide;
     let wide = wide.map(|p| g.attach(p)).unwrap_or_else(|why| {
@@ -229,7 +246,7 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
         // stage's time and work are both purchases'.
         let t1 = Instant::now();
         let mut model = g;
-        let w = model.buy(&scouted.walked).unwrap_or_else(|why| {
+        let w = threads::par(|| model.buy(&scouted.walked)).unwrap_or_else(|why| {
             record.events.push(format!("节点表买不成（{why}）：表外的节点在点上直接折叠（同一个式子，不查表）"));
             motion_core::Work(0.0)
         });

@@ -9,9 +9,15 @@
 //!   `motion_core::alive`); otherwise not, so that a stuck worker is caught by the UI's wait (`CHECKPOINT` twice).
 //!   What a stage sends of its own -- its results, every `CHECKPOINT` between two blocks of trajectories -- is the
 //!   physics' schedule and no sign of life: a block may run longer than the wait.
-//! - **The round**: a stage sent again says how far its trajectories are (`Message::Round`): those run of those the
-//!   stage has asked for since it last had none left to run (`Pace`, counted by `Runner`). It is told to the course of
-//!   a running solve alone (adapter.rs `stage`), kept nowhere, and no decision reads it.
+//! - **The round**: a stage sent again says how far its step is (`Message::Round`, `Pace`): its trajectories so far
+//!   -- the scout's and the pilot's run in the step (counted by `Runner`, a change of rung included), the product's
+//!   those its result rests on, from the pilot's level on --, only growing within a step; and in the product the
+//!   stop's own number, its chased looks' largest total over target (`Ledger::tightest`) as the newest ledger read it
+//!   (a batch's, or a checkpoint's between). The caller's thread sends it whenever it differs from the point's last
+//!   one sent, at most once a `ROUND` (`Clock::round_due`), looking at every point under way at least once a `ROUND`
+//!   and after every message it passes on; the liveness resend carries it too. A stuck worker's round does not change,
+//!   so it sends none, and the UI's wait still catches it. It is told to the course of a running solve alone
+//!   (adapter.rs `stage`), kept nowhere, and no decision reads it.
 //!
 //! The worker sends through `Outbox` (a channel to the caller's thread), which drops a stage equal to the last one
 //! sent; the caller's thread sends what arrives and keeps the `Clock`. In a batch (`solve_batch`) every point has its
@@ -59,44 +65,58 @@ pub enum Message {
     Round(Stage, Round),
 }
 
-/// How far a stage's trajectories are: `done` run of the `asked` (module documentation).
+/// How far a step is (module documentation): its trajectories so far, and in the product the stop's number where
+/// the ledger read one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Round {
-    pub done: u64,
-    pub asked: u64,
+    pub ran: u64,
+    pub over_target: Option<f64>,
 }
 
-/// A point's count of its round (module documentation): written by the point's pipeline and the threads that run its
+/// A point's count of its step (module documentation): written by the point's pipeline and the threads that run its
 /// trajectories, read by the messages' thread. Decides no computation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Pace {
-    done: AtomicU64,
-    asked: AtomicU64,
+    ran: AtomicU64,
+    /// The stop's number's bits; NaN's where none was read.
+    over: AtomicU64,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace { ran: AtomicU64::new(0), over: AtomicU64::new(f64::NAN.to_bits()) }
+    }
 }
 
 impl Pace {
-    /// `n` trajectories are asked for (by the point's pipeline, before they run): a new round where none was left
-    /// to run, else more of this one.
-    pub fn ask(&self, n: usize) {
-        if self.done.load(Ordering::Relaxed) >= self.asked.load(Ordering::Relaxed) {
-            self.clear();
-        }
-        self.asked.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    /// One of them ran.
+    /// One more trajectory ran.
     pub fn ran(&self) {
-        self.done.fetch_add(1, Ordering::Relaxed);
+        self.ran.fetch_add(1, Ordering::Relaxed);
     }
-    /// The round, where trajectories were asked for.
+    /// The step's count starts at `n` (the product: the pilot's level its result rests on).
+    pub fn start_at(&self, n: usize) {
+        self.ran.store(n as u64, Ordering::Relaxed);
+    }
+    /// The stop's number as a ledger read it (none: no chased look has one).
+    pub fn read(&self, over_target: Option<f64>) {
+        self.over.store(over_target.unwrap_or(f64::NAN).to_bits(), Ordering::Relaxed);
+    }
+    /// The step's round, where it has run a trajectory or read the stop's number.
     pub fn round(&self) -> Option<Round> {
-        let asked = self.asked.load(Ordering::Relaxed);
-        (asked > 0).then(|| Round { done: self.done.load(Ordering::Relaxed).min(asked), asked })
+        let ran = self.ran.load(Ordering::Relaxed);
+        let over = f64::from_bits(self.over.load(Ordering::Relaxed));
+        let over_target = over.is_finite().then_some(over);
+        (ran > 0 || over_target.is_some()).then_some(Round { ran, over_target })
     }
     fn clear(&self) {
-        self.done.store(0, Ordering::Relaxed);
-        self.asked.store(0, Ordering::Relaxed);
+        self.ran.store(0, Ordering::Relaxed);
+        self.read(None);
     }
 }
+
+/// The shortest interval between two rounds of a point (module documentation): the course's count turns at most
+/// once a second. Decides no computation.
+pub(crate) const ROUND: Duration = Duration::from_secs(1);
 
 /// The caller thread's clock for the messages.
 #[derive(Clone, Debug)]
@@ -105,12 +125,24 @@ pub(crate) struct Clock {
     pub stage: Option<Stage>,
     /// The evidence of work (`evidence`) at the last resend.
     pub nodes: u64,
+    /// The last round sent and when.
+    told: Option<(Round, Instant)>,
 }
 
 impl Clock {
     /// A clock started now at the evidence `nodes`.
     pub fn new(nodes: u64) -> Clock {
-        Clock { last: Instant::now(), stage: None, nodes }
+        Clock { last: Instant::now(), stage: None, nodes, told: None }
+    }
+    /// The round to send at `now` (module documentation): `round`, the point's round now, with the current stage,
+    /// where there is a stage, the round differs from the last one sent and a `ROUND` has passed since it. Decides no
+    /// computation.
+    pub fn round_due(&self, round: Option<Round>, now: Instant) -> Option<(Stage, Round)> {
+        let (stage, round) = (self.stage?, round?);
+        match self.told {
+            Some((told, at)) if told == round || now.duration_since(at) < ROUND => None,
+            _ => Some((stage, round)),
+        }
     }
     /// Whether `ALIVE` has passed since the last message (spec §6). Decides no computation.
     pub fn due(&self) -> bool {
@@ -124,11 +156,13 @@ impl Clock {
     pub fn left(&self) -> Duration {
         ALIVE.saturating_sub(self.last.elapsed())
     }
-    /// A message was sent now: the clock restarts and a stage becomes the current one.
+    /// A message was sent now: the clock restarts, a stage becomes the current one, a round the last one told.
     pub fn sent(&mut self, message: &Message) {
         self.last = Instant::now();
-        if let Message::Stage(stage) = message {
-            self.stage = Some(*stage);
+        match message {
+            Message::Stage(stage) => self.stage = Some(*stage),
+            Message::Round(_, round) => self.told = Some((*round, self.last)),
+            Message::Checkpoint(..) => {}
         }
     }
     /// The stage to resend when due: the current stage, only when the evidence of work grew since the last resend
@@ -170,12 +204,15 @@ impl Outbox {
     fn send(&self, message: Message) {
         let _ = self.tx.send((self.point, Event::Message(message)));
     }
-    /// Sends the stage when it differs from the last one sent (spec §6).
+    /// Sends the stage when it differs from the last one sent (spec §6); a new step starts its count (`Pace`), a new
+    /// rung of the same step does not.
     pub fn stage(&mut self, stage: Stage) {
         if self.stage != Some(stage) {
             motion_core::trace::line("stage", || format!("{stage:?}"));
+            if self.stage.is_none_or(|s| std::mem::discriminant(&s) != std::mem::discriminant(&stage)) {
+                self.pace.clear();
+            }
             self.stage = Some(stage);
-            self.pace.clear();
             self.last = Instant::now();
             self.send(Message::Stage(stage));
         }
@@ -184,6 +221,12 @@ impl Outbox {
     /// evidence for the messages' thread (module documentation). Sends nothing and decides no computation.
     pub fn beat(&self) {
         motion_core::alive::worked();
+    }
+    /// The stop's number as a ledger of the product read it (module documentation); in another step, nothing.
+    pub fn read(&self, over_target: Option<f64>) {
+        if matches!(self.stage, Some(Stage::Product { .. })) {
+            self.pace.read(over_target);
+        }
     }
     /// Whether a checkpoint falls due (spec §6). Decides no computation.
     pub fn due(&self) -> bool {

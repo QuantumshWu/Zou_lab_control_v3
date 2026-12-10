@@ -479,7 +479,8 @@ fn fates() {
 
 /// A batch's measurement (a tool, tests only): the requests named in `ZLC_REQUESTS` (paths, `;` between) solved as one
 /// batch (`solve_batch`), or one after another where `ZLC_SERIAL=1` (`solve`, the same process and pool). Per point
-/// its trajectories, step, digest and the seconds from the start to its end; then the whole wall and process CPU.
+/// its trajectories, step, digest, the seconds from the start to its end, its stages' seconds and counted work; then
+/// the whole wall and process CPU.
 /// `ZLC_TRACE=1` the stage log to standard error (the points' lines interleaved).
 #[test]
 #[ignore = "a measurement"]
@@ -514,7 +515,11 @@ fn batch() {
     for (path, end) in paths.iter().zip(&ended) {
         let name = std::path::Path::new(path).file_stem().unwrap().to_string_lossy();
         match end.as_ref().expect("every point ends") {
-            (Ok(s), at) => println!("point {name} trajectories {} tau_us {} digest {} ended_s {at:.2}", s.trajectories, s.time_step_us, digest(s)),
+            (Ok(s), at) => {
+                let stages: Vec<String> = s.record.stage_times_ms.iter().map(|(k, ms)| format!("{k}={:.2}", ms * 1e-3)).collect();
+                let work: Vec<String> = s.record.stage_work.iter().map(|(k, w)| format!("{k}={w:e}")).collect();
+                println!("point {name} trajectories {} tau_us {} digest {} ended_s {at:.2} stages_s {} work {}", s.trajectories, s.time_step_us, digest(s), stages.join(","), work.join(","))
+            }
             (Err(e), at) => println!("point {name} refused {} ended_s {at:.2}", e.replace(' ', "_")),
         }
     }

@@ -85,6 +85,11 @@ impl Tally {
     /// numbers past the last added; each run read at the tally's times after t = 0. Work: none counted (the
     /// estimators' sums count theirs).
     pub fn add(&mut self, runs: Vec<(Trajectory, Outcome)>) {
+        crate::threads::par(|| self.add_on_pool(runs))
+    }
+
+    /// `add`, on the pool.
+    fn add_on_pool(&mut self, runs: Vec<(Trajectory, Outcome)>) {
         if runs.is_empty() {
             return;
         }
@@ -182,7 +187,7 @@ impl Tally {
     /// Every output time's outputs, in the schedule's order (each time by itself on the pool, their work summed in
     /// order). Work: the estimators'.
     pub fn outputs(&self, schedule: &Schedule) -> (Vec<Outputs>, Work) {
-        let per: Vec<(Outputs, Work)> = schedule.times.par_iter().map(|&t| self.estimate(t, &schedule.context)).collect();
+        let per: Vec<(Outputs, Work)> = crate::threads::par(|| schedule.times.par_iter().map(|&t| self.estimate(t, &schedule.context)).collect());
         let mut work = Work::default();
         let mut all = Vec::with_capacity(per.len());
         for (o, w) in per {

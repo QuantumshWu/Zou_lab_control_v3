@@ -37,6 +37,11 @@ impl Slopes {
     /// The slopes of the tally's rows and loss at its outputs (`outputs` the tally's own: their times and rows).
     /// Work: none counted (the ledger's).
     pub fn of(tally: &Tally, outputs: &[Outputs]) -> Slopes {
+        crate::threads::par(|| Slopes::of_on_pool(tally, outputs))
+    }
+
+    /// `of`, on the pool.
+    fn of_on_pool(tally: &Tally, outputs: &[Outputs]) -> Slopes {
         let times: Vec<f64> = outputs.iter().map(|o| o.t).collect();
         let rows = outputs.first().map_or(0, |o| o.rows.len());
         // per time, per series (all, then each group left out), the quantities' values (`Tally::rows_and_loss_leaves`:
@@ -70,7 +75,7 @@ impl Slopes {
 /// sum's spread is not theirs added). Work: none counted (a derived reading's).
 pub(crate) fn group_reads(tally: &Tally, outputs: &[Outputs], groups: &[Vec<usize>], k: usize) -> Vec<((f64, f64), Estimate)> {
     let times: Vec<f64> = outputs.iter().map(|o| o.t).collect();
-    let per_time: Vec<Vec<Vec<f64>>> = times.par_iter().map(|&t| tally.rows_and_loss_leaves(t)).collect();
+    let per_time: Vec<Vec<Vec<f64>>> = crate::threads::par(|| times.par_iter().map(|&t| tally.rows_and_loss_leaves(t)).collect());
     let series = per_time.first().map_or(0, |s| s.len());
     let reading = outputs[k].loss.groups;
     groups
