@@ -38,10 +38,14 @@ export class Plots {
   /** The Datasets last committed, as sent. */
   private committed='';
   /** The panels whose card holds its picture's room: the engine told its picture or the size it will be drawn at.
-   * Until every panel placed does, the plots stand unseen and take no height: a card that waits for its first
-   * picture is its title strip alone, and it would come at that height and then grow. (A panel just placed on a
-   * scan's signals is first told "no source read" -- an error -- and its size a moment later: an error is no room.) */
+   * Until every panel placed does, the plots stand unseen: a card that waits for its first picture is its title
+   * strip alone, and it would come at that height and then grow. (A panel just placed on a scan's signals is first
+   * told "no source read" -- an error -- and its size a moment later: an error is no room.) */
   private readonly roomy=new Set<string>();
+  /** The plots' height where they were last seen, by the place they stand in (the dynamics page's, the scan page's):
+   * waiting there again (another view's panels placed), they keep it, unseen, until the new panels hold their room;
+   * never seen there, they wait at no height and come whole. */
+  private readonly seenHeight=new WeakMap<Element,number>();
   /** Told each region drawn, moved or removed on a panel (the scan page narrows its plan by one). */
   selected:(selections:readonly PlotSelection[])=>void=()=>{};
 
@@ -49,6 +53,8 @@ export class Plots {
     this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
     this.root.append(this.refusal,this.board.root);
     this.board.onSave=panel=>void this.save(panel);
+    new ResizeObserver(()=>{const host=this.root.parentElement,height=this.root.getBoundingClientRect().height;
+      if(host&&!this.root.classList.contains('waiting')&&height>0)this.seenHeight.set(host,height);}).observe(this.root);
     this.transport.attach({
       state:state=>{this.board.accept(state);this.measured(state.panels);const selections=(state as {selections?:PlotSelection[]}).selections;if(selections)this.selected(selections);},
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
@@ -61,11 +67,20 @@ export class Plots {
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
   /** The panels' state as the engine told it: which cards hold their room now; the plots are seen once all placed do
-   * (or the engine's refusal is to be read). */
+   * (or the engine's refusal is to be read), and until then they keep the height they were last seen at there. */
   private measured(panels?:readonly Panel[]):void{
     for(const panel of panels??[])if(panel.frame||panel.display_size)this.roomy.add(panel.id);
-    this.root.classList.toggle('waiting',this.refusal.hidden&&[...this.placed.keys()].some(id=>!this.roomy.has(id)));
+    const waiting=this.refusal.hidden&&[...this.placed.keys()].some(id=>!this.roomy.has(id));
+    const held=waiting&&this.root.parentElement?this.seenHeight.get(this.root.parentElement):undefined;
+    this.root.classList.toggle('waiting',waiting);this.root.classList.toggle('held',held!==undefined);
+    if(held!==undefined){cancelAnimationFrame(this.release);this.release=0;const min=`${held}px`;if(this.root.style.minHeight!==min)this.root.style.minHeight=min;}
+    // The height kept goes once the board has laid the new cards out (its layout is a frame's: board.ts `schedule`);
+    // before, its extent may still be the last cards' or none.
+    else if(this.root.style.minHeight&&!this.release)this.release=requestAnimationFrame(()=>{this.release=requestAnimationFrame(()=>{this.release=0;
+      if(!this.root.classList.contains('waiting'))this.root.style.minHeight='';});});
   }
+  /** The frame the kept height goes at (0: none asked). */
+  private release=0;
 
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
