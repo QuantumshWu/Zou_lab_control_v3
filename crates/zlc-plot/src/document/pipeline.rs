@@ -89,6 +89,14 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
             if let Some(fresh) = publisher.read(&binding.signal, binding.window as usize, records).map_err(PlotError::runtime)? { job.read = Some(fresh); }
         }
         let Some(read) = job.read.clone() else {
+            if binding.fresh() && (job.panel.configured.is_some() || job.panel.session.is_some()) {
+                // A new finite run is new data: the last run's picture goes, and the panel is described by its size
+                // alone until the run's first event; what was authored on it stays (its target) and starts it again.
+                job.panel.clear();
+                if let Some(queue) = job.panel.status_mut().queue.as_mut().filter(|queue| queue.start.is_none()) {
+                    queue.start = Some(Edit::start(&binding.panel, binding, job.target.as_ref())?);
+                }
+            }
             let own = command.get("panel").and_then(Json::as_str) == Some(binding.panel.as_str());
             let edit = if own { Some(Edit::of(&binding.panel, binding, command, None, Vec::new())?) } else { None };
             job.panel.defer(binding, job.target.as_ref(), edit)?;
