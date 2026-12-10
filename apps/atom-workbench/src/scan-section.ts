@@ -4,7 +4,6 @@
 // each committed to the scan's Datasets as it finishes, in whatever order they finish (scan.ts).
 import {command} from '../../desktop/ui/src/fluent/button.js';
 import {element} from '../../desktop/ui/src/fluent/dom.js';
-import {setChecked,switchButton} from '../../desktop/ui/src/fluent/toggles.js';
 import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
 import type {LogicRow} from '../../desktop/ui/src/workbench.js';
 import type {ScanDocument,Scene} from './types.js';
@@ -22,8 +21,6 @@ import {SCAN_SIGNALS,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,sc
 export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged():void;
   /** A scan is about to run: what of the page's must not run beside it stops. */
   starting():void;
-  /** The Selectors were switched: whether a region can be drawn on the scan's plots follows (`selecting`). */
-  selectorsChanged():void;
   /** What a region drawn on a scan's plot could not do, in the program's words (a warning of the status line). */
   report(words:string):void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
@@ -51,10 +48,6 @@ export class ScanSection {
   /** The scan's course, beside its commands: the single solve's strip (solve-progress.ts), a node a point. */
   private readonly course=new CourseStrip();
   private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
-  /** Selectors (the Task Console's): whether a region can be drawn on the scan's plots -- one drawn there narrows the
-   * plan, as on the lab's Seamless Scan. On at the start. */
-  readonly selectors=switchButton(on=>{this.selecting=on;setChecked(this.selectors,on);this.host.selectorsChanged();},'Selectors');
-  selecting=true;
   /** Each scan panel's region as it was last told (its selection document as sent): one told again unchanged -- a new
    * scan's data under the same region -- narrows nothing again (zlc-workbench logic.rs `routed_selections`). */
   private readonly routed=new Map<string,string>();
@@ -79,8 +72,6 @@ export class ScanSection {
     const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.course.root,this.progress);
     this.course.root.classList.add('scan-course');
     this.root.append(this.hint,this.editor.root,commands);
-    setChecked(this.selectors,true);this.selectors.classList.add('scan-selectors');
-    this.selectors.title='在扫描图上画一个 x 范围或方框：计划里那根轴收窄到它；去掉它，计划复原';
     host.plots.selected=selections=>{for(const item of selections)this.region(item);};
   }
   private text():string{const plan=this.host.scene().scan;return plan?JSON.stringify(plan):EMPTY;}

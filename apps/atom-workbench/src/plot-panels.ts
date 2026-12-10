@@ -54,9 +54,6 @@ export class Plots {
   }
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
-  /** Whether a region can be drawn on the plots: the Selectors of the page they stand on (the Task Console's switch). */
-  get interactive():boolean{return this.board.interactive;}
-  set interactive(on:boolean){this.board.interactive=on;}
 
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
