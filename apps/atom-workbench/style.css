@@ -288,8 +288,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
 /* The count at the row's end, in a room of its own width: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing
- * beside it (what does not fit is in its tooltip, as which and why are). */
-.scan-progress { flex: none; width: 20em; margin-left: auto; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
+ * beside it, and empty it keeps its line's height (what does not fit is in its tooltip, as which and why are). */
+.scan-progress { flex: none; width: 20em; height: var(--font-line); line-height: var(--font-line); margin-left: auto; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* A scan's course: one row of one height from the scan's start to its end, whatever the points under way and their
  * words -- it never wraps, never grows and never moves what stands beside or below it. Its gauge and words first,
