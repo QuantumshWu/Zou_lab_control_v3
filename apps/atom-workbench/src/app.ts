@@ -1572,7 +1572,7 @@ function renderDynamics(a:Analysis):void{
     :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE}]:[series('Populations','atom/populations')];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
-  // regime (where it is short of its targets the plots shade, with their own key).
+  // regime (where it is short of its targets the plots shade; no words on the plots name the shading).
   const reference=motion?.classical.map(inside=>!inside),outside=reference?.some(Boolean)?`<span title="k_BT &lt; ${SEMICLASSICAL_REGIME}ħω：${esc(REFERENCE_WORDS)}">验证范围外</span>`:'';
   const note=(words:string,why=''):string=>words?`<span class="population-legend"${why?` title="${esc(why)}"`:''}>${words}</span>`:'';
   const accuracy=(...words:string[])=>`<span class="population-legend plot-accuracy" id="plot-accuracy">${words.filter(Boolean).join('；')}</span>`;
