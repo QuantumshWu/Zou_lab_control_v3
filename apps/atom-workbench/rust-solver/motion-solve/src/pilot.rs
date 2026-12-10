@@ -283,21 +283,23 @@ pub(crate) fn pair_core(
     let stops = &schedule.stops;
     // Each output by itself (its runs' observations, its levels' estimates and leave-outs), on the pool; gathered in
     // the outputs' order and their work summed in it, as one thread would.
-    let per: Vec<(Levels, Work)> = stops
-        .par_iter()
-        .map(|&t| {
-            let (f, fl, w1) = fine_leaves(t);
-            let (c, cl, w2) = coarse_leaves(t);
-            let (cc, w3) = match coarsest {
-                Some(leaves) => {
-                    let (o, l, w) = leaves(t);
-                    (Some((o, l)), w)
-                }
-                None => (None, Work::default()),
-            };
-            (Levels { fine: (f, fl), coarse: (c, cl), coarsest: cc }, w1 + w2 + w3)
-        })
-        .collect();
+    let per: Vec<(Levels, Work)> = crate::threads::par(|| {
+        stops
+            .par_iter()
+            .map(|&t| {
+                let (f, fl, w1) = fine_leaves(t);
+                let (c, cl, w2) = coarse_leaves(t);
+                let (cc, w3) = match coarsest {
+                    Some(leaves) => {
+                        let (o, l, w) = leaves(t);
+                        (Some((o, l)), w)
+                    }
+                    None => (None, Work::default()),
+                };
+                (Levels { fine: (f, fl), coarse: (c, cl), coarsest: cc }, w1 + w2 + w3)
+            })
+            .collect()
+    });
     let mut work = Work::default();
     let mut levels: Vec<Levels> = Vec::with_capacity(stops.len());
     for (l, w) in per {
@@ -590,7 +592,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let mut tallies: Vec<(usize, &mut Tally)> = levels.iter_mut().filter_map(|(key, t)| levels_in.iter().position(|&l| taus[l].to_bits() == *key).map(|i| (i, t))).collect();
             tallies.sort_by_key(|(i, _)| *i);
             assert_eq!(tallies.len(), added.len(), "a tally a level");
-            tallies.into_par_iter().zip(added.into_par_iter()).for_each(|((_, tally), (_, runs))| tally.add(runs));
+            crate::threads::par(|| tallies.into_par_iter().zip(added.into_par_iter()).for_each(|((_, tally), (_, runs))| tally.add(runs)));
             // then each level's interim result, in the levels' order
             let account = errors.borrow();
             for l in levels_in {
@@ -740,10 +742,12 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order); none
         // where that read was no size.
         let above_sized = !unsized_at.contains(&(2.0 * tau).to_bits());
-        let above: Vec<Option<Read>> = (0..read.reads.len())
-            .into_par_iter()
-            .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))).filter(|_| above_sized))
-            .collect();
+        let above: Vec<Option<Read>> = crate::threads::par(|| {
+            (0..read.reads.len())
+                .into_par_iter()
+                .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))).filter(|_| above_sized))
+                .collect()
+        });
         let ahead = decide::ahead(&read, &above);
         let w_t = per_us * schedule.end;
         let w_2t = work_per_us(&coarse.runs) * schedule.end;

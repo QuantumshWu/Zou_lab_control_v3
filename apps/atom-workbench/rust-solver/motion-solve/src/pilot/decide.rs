@@ -114,16 +114,18 @@ pub(crate) fn ahead(read: &PairRead, above: &[Option<Read>]) -> Ahead {
     use rayon::prelude::*;
     let lower = 2_f64.powi(-2 * ORDER);
     // Each look by itself on the pool, gathered in the looks' order.
-    let per: Vec<(f64, f64, f64)> = read
-        .reads
-        .par_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let up = above.get(i).copied().flatten();
-            let g = r.nu + 1.0;
-            (read.far(i), far_after(r, up.as_ref(), 2.0 * g, 1.0), far_after(r, up.as_ref(), g, lower))
-        })
-        .collect();
+    let per: Vec<(f64, f64, f64)> = crate::threads::par(|| {
+        read
+            .reads
+            .par_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let up = above.get(i).copied().flatten();
+                let g = r.nu + 1.0;
+                (read.far(i), far_after(r, up.as_ref(), 2.0 * g, 1.0), far_after(r, up.as_ref(), g, lower))
+            })
+            .collect()
+    });
     let mut a = Ahead::default();
     for (now, double, finer) in per {
         a.now.push(now);
@@ -160,15 +162,17 @@ pub(crate) fn price(
     let nf = n as f64;
     let double = double && sized;
     // The three counts, each a pure function of its far ends, on the pool at once.
-    let (n_s, (n_d, n_f)) = rayon::join(
-        || if sized { stand(&ahead.now, n) } else { None },
-        || {
-            rayon::join(
-                || if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None },
-                || if finer { count(&ahead.finer, n).map(|c| c as f64) } else { None },
-            )
-        },
-    );
+    let (n_s, (n_d, n_f)) = crate::threads::par(|| {
+        rayon::join(
+            || if sized { stand(&ahead.now, n) } else { None },
+            || {
+                rayon::join(
+                    || if double { count(&ahead.double, 2 * n).map(|c| c as f64) } else { None },
+                    || if finer { count(&ahead.finer, n).map(|c| c as f64) } else { None },
+                )
+            },
+        )
+    });
     let here = n_s.map_or(f64::INFINITY, |c| (c - nf).max(0.0) * w[0]);
     let r_s = stood.min(here);
     let r_d = n_d.map_or(f64::INFINITY, |c| nf * (w[0] + w[1]) + (c - 2.0 * nf).max(0.0) * w[0]);

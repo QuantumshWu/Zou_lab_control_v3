@@ -200,7 +200,7 @@ pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, s
         .collect();
     let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>();
     let cap = MOST_TRAJECTORIES as f64;
-    let counts: Vec<f64> = zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect();
+    let counts: Vec<f64> = crate::threads::par(|| zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect());
     let mean = zs.iter().zip(&counts).map(|(x, c)| x.1 * c).sum::<f64>() / norm;
     Some((mean, point))
 }
