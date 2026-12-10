@@ -1,5 +1,5 @@
 // 示例…: ready-made scenes. Loading one replaces the whole scene; the caller asks first when the
-// current scene holds edits. Three scenes of one Rb87 atom moving in 3D in an 852 nm tweezer on the
+// current scene holds edits. Four scenes of one Rb87 atom moving in 3D in an 852 nm tweezer on the
 // D2 line, each starting in |F=2, m=2⟩ with its motion thermal at EXAMPLE_TEMPERATURE_UK along every
 // axis, solved over EXAMPLE_DURATION_US. The app starts with STARTUP_EXAMPLE (scene-file.ts startupScene).
 // A retro-reflected beam is the app's reflection of its source (reflection.ts), never a laser of its own.
@@ -10,15 +10,15 @@ import {normalizeLaserIntensity} from './laser-intensity.js';
 import {addReflection} from './reflection.js';
 import {oppositeDirection} from './direction.js';
 
-/** Scene 1: the tweezer's power (mW) and waist (μm); the cooling beams' detuning from F=2 → F′=3 (in units of
+/** Scene 1, the MOT: the tweezer's power (mW) and waist (μm); the cooling beams' detuning from F=2 → F′=3 (in units of
  * the D2 Γ, as in free space) and each source beam's intensity (mW/cm², its reflection the same); the repump's
  * intensity (mW/cm²), on resonance with F=1 → F′=2. */
-export const PGC3D={tweezerMW:3.5,tweezerWaistUm:1,coolingDetuningGamma:-6,coolingMWcm2:3,repumpMWcm2:1};
-/** Scenes 2 and 3, the lab's: the tweezer's power (mW) for its 1.5 mK depth (the default tweezer -- 852 nm, waist
+export const MOT={tweezerMW:3.5,tweezerWaistUm:1,coolingDetuningGamma:-6,coolingMWcm2:3,repumpMWcm2:1};
+/** Scenes 2 to 4, the lab's: the tweezer's power (mW) for its 1.5 mK depth (the default tweezer -- 852 nm, waist
  * 1.2 μm -- makes 828 μK at 4 mW, the depth linear in the power); the probe's power (mW), waist (μm), offset from
  * the zero-field F=2 → F′=3 line (MHz, red) and, in scene 2, its tilt from +z toward the tweezer's axis +x (°). */
 export const LAB={tweezerMW:7.25,probeMW:1,probeWaistUm:1000,probeOffsetMHz:-20,probeTiltDeg:4};
-/** Scene 3: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and their common
+/** Scenes 3 and 4: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and their common
  * axis's tilt from +z toward the tweezer's axis +x (°). */
 export const PGC1D={fieldG:3,powerMW:.1,tiltDeg:5};
 /** The ground F=2 Larmor frequency per gauss, MHz/G per Δm = 1: g_F μ_B/h with g_F = (g_J + 3 g_I)/4 ≈ 1/2
@@ -26,12 +26,13 @@ export const PGC1D={fieldG:3,powerMW:.1,tiltDeg:5};
 export const F2_LARMOR_MHZ_PER_G=RB87.muBOverH*(RB87.groundGJ+3*RB87.gI)/4;
 
 export const EXAMPLES:readonly {key:string;label:string}[]=[
-  {key:'pgc3d',label:'光镊 · 3D PGC'},
+  {key:'mot',label:'光镊 · MOT'},
   {key:'probe',label:'光镊 + 探测光 + 回泵光 · 零场'},
   {key:'pgc1d',label:`光镊 + 探测光 + 1D PGC · ${PGC1D.fieldG} G`},
+  {key:'pgc3d',label:`光镊 + 探测光 + 3D PGC · ${PGC1D.fieldG} G`},
 ];
-/** The scene the app starts with: the 3D PGC, the first example (its startup solve the lightest of the three). */
-export const STARTUP_EXAMPLE='pgc3d';
+/** The scene the app starts with: the MOT, the first example (its startup solve the lightest of the four). */
+export const STARTUP_EXAMPLE='mot';
 /** Every example's initial motion temperature (μK), duration (μs, written in ms) and samples. */
 export const EXAMPLE_TEMPERATURE_UK=100,EXAMPLE_DURATION_US=1e3,EXAMPLE_SAMPLES=1001;
 
@@ -39,7 +40,8 @@ const axis=(name:AxisName):Direction=>({reference:{kind:'axis',axis:name},thetaD
 /** An offset from the zero-field D2 transition F → F′. */
 const detuned=(offsetMHz:number,Fg:1|2,Fe:number):FrequencyExpr=>({base:{kind:'transition',line:'D2',Fg,Fe},offsetMHz});
 
-/** Scene 1, 3D PGC. Free space would do for the molasses, but motion holds the atom in the scene's tweezer
+/** Scene 1, the MOT's beams (called the 3D PGC until 2026-12-10), without its gradient. Free space would do for the
+ * molasses, but motion holds the atom in the scene's tweezer
  * (tweezer.ts tweezerRefusal), so the atom sits in an 852 nm tweezer along z, polarized along x (π to
  * the quantization axis: no field, its reference axis along x). Three σ+σ− D2 cooling pairs below F=2 → F′=3: a
  * circular beam along each of +x, +y and +z, retro-reflected by a mirror through a λ/4 plate passed twice, which
@@ -48,16 +50,16 @@ const detuned=(offsetMHz:number,Fg:1|2,Fe:number):FrequencyExpr=>({base:{kind:'t
  * pair at constant intensity, so the pairs need no choice of linear axes. One repump beam along +x on F=1 → F′=2.
  * Every beam's phase at the focus is its source's plus its mirror's (zero): the six beams' fixed interference
  * there, a frozen snapshot of an experiment's drifting phases, sets how well each axis cools. */
-function pgc3d():Scene{
+function mot():Scene{
   const scene=defaultScene(),plane=scene.lasers[0]!;
   Object.assign(scene.fields[0]!,{magnitudeG:0,direction:axis('+x')});
   const gamma=RB87.D2.gammaHz/(2*Math.PI*1e6);
   const beam=(id:string,name:string,frequency:FrequencyExpr,intensityMWcm2:number,along:AxisName,ellipticityDeg:number):Laser=>
     ({...structuredClone(plane),id,name,frequency,intensityMWcm2,direction:axis(along),polarizationAngleDeg:0,ellipticityDeg,phaseDeg:0});
-  const cooling=(name:'x'|'y'|'z',helicity:1|-1)=>beam(`cool-${name}`,`冷却光 +${name}`,detuned(PGC3D.coolingDetuningGamma*gamma,2,3),PGC3D.coolingMWcm2,`+${name}`,45*helicity);
+  const cooling=(name:'x'|'y'|'z',helicity:1|-1)=>beam(`cool-${name}`,`冷却光 +${name}`,detuned(MOT.coolingDetuningGamma*gamma,2,3),MOT.coolingMWcm2,`+${name}`,45*helicity);
   const sources=[cooling('x',1),cooling('y',1),cooling('z',-1)];
-  Object.assign(scene.tweezer.beam,{direction:axis('+z'),powerMW:PGC3D.tweezerMW,waistUm:PGC3D.tweezerWaistUm});
-  scene.lasers=[...sources,beam('repump','回泵光 +x',detuned(0,1,2),PGC3D.repumpMWcm2,'+x',0)];
+  Object.assign(scene.tweezer.beam,{direction:axis('+z'),powerMW:MOT.tweezerMW,waistUm:MOT.tweezerWaistUm});
+  scene.lasers=[...sources,beam('repump','回泵光 +x',detuned(0,1,2),MOT.repumpMWcm2,'+x',0)];
   resolveSceneFrequencies(scene);
   for(const source of sources)addReflection(scene,source).reflection!.quarterWave=true;
   return scene;
@@ -128,7 +130,31 @@ function pgc1dInField():Scene{
   return scene;
 }
 
-const SCENES:Record<string,()=>Scene>={pgc3d,probe:probeAtZeroField,pgc1d:pgc1dInField};
+/** Scene 4, a 3D PGC in the field (the user's, 2026-12-10): scene 3 -- its field, tweezer, repump, probe and PGC beam
+ * as they are -- with cooling light along the other two axes too: a beam along +x and one along +y, each retro-reflected
+ * by a mirror through a λ/4 plate passed twice (a σ+σ− pair, the MOT's retro-reflection), circular of positive
+ * handedness about its own k, of the probe's power and waist. The two are one frequency, as in the lab: the +y beam's
+ * is the +x beam's (its base, offset 0), so a scan of the +x beam's frequency moves both.
+ * Why their frequency matters: across B a circular beam is π for half its power and σ+ and σ− for a quarter each
+ * (σ± (1 ± cos θ)²/4, π sin²θ/2 at θ = 90°). A photon taken from the σ+ probe and given to these beams takes the atom
+ * from |2,m⟩ to |2,m+Δm⟩, Δm = 0, 1, 2 for their σ+, π, σ−: resonant at rest when their frequency is the probe's less
+ * Δm ω_L. One taken from them and given to the σ− PGC beam, Δm = 2, 1, 0 for their σ+, π, σ−: when it is the PGC
+ * beam's plus Δm ω_L. So at the probe's frequency, at the PGC beam's (2ω_L, 4.2 MHz, red of it) and at their mean they
+ * make a Raman resonance with the 1D pair, each where the lab sees the atoms cooled. They start at the mean,
+ * −22.1 MHz from the zero-field F=2 → F′=3 line. */
+function pgc3dInField():Scene{
+  const scene=pgc1dInField(),probe=scene.lasers.find(laser=>laser.id==='probe')!;
+  const beam=(id:string,name:string,along:AxisName,frequency:FrequencyExpr):Laser=>
+    ({...structuredClone(probe),id,name,direction:axis(along),ellipticityDeg:45,polarizationAngleDeg:0,frequency});
+  const x=beam('cool-x','冷却光 +x','+x',detuned(LAB.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG,2,3));
+  const y=beam('cool-y','冷却光 +y','+y',{base:{kind:'laser',id:x.id},offsetMHz:0});
+  scene.lasers.push(x,y);
+  resolveSceneFrequencies(scene);
+  for(const source of [x,y])addReflection(scene,source).reflection!.quarterWave=true;
+  return scene;
+}
+
+const SCENES:Record<string,()=>Scene>={mot,probe:probeAtZeroField,pgc1d:pgc1dInField,pgc3d:pgc3dInField};
 /** The example `key` (EXAMPLES): every one on D2, opened on the dynamics page. */
 export function exampleScene(key:string):Scene{
   const build=SCENES[key],label=EXAMPLES.find(example=>example.key===key)?.label;

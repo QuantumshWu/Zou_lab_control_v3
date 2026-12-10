@@ -135,7 +135,7 @@ test('a checkpoint may carry its run\'s estimate of the time left; a final resul
  // One reader for both: a population checkpoint and a motion checkpoint.
  const scene=scenario(),request={clientId:'eta',sequence:1},population=()=>checkpoint(scene,request,[0,.02,.01]);
  // The motion checkpoint: the real v4 sample (native-result.mjs `V4_SAMPLES.tilt0`) marked as progress.
- const pgc=exampleScene('pgc3d');Object.assign(pgc.dynamics,{samples:11,durationUs:1000});const motion=motionRequest(pgc.dynamics);
+ const pgc=exampleScene('mot');Object.assign(pgc.dynamics,{samples:11,durationUs:1000});const motion=motionRequest(pgc.dynamics);
  const moving=()=>({...v4Result('tilt0',buildFullMasterModel(pgc,pgc.dynamics).states),progress:true});
  const left=(data,ms)=>{data.diagnostics.estimatedRemainingMs=ms;return data;};
  for(const [what,make,read] of [['population',population,data=>normalizeDynamicsResult(data,scene)],['motion',moving,data=>normalizeDynamicsResult(data,pgc,undefined,undefined,motion)]]){

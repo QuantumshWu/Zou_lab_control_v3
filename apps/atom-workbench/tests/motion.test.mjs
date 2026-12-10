@@ -12,7 +12,7 @@ import {MOTION_FRAME,motionRequest,motionTemperatureReading,readMotionRequest,se
 import {solveRefusal,tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
-import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,PGC1D,PGC3D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
+import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,MOT,PGC1D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
@@ -34,7 +34,7 @@ const N=32,C=299792458;
 const axis=name=>({reference:{kind:'axis',axis:name},thetaDeg:0,phiDeg:0});
 /** The 3D PGC example: the 852 nm tweezer along z, σ+σ− cooling pairs along x, y and z (a beam and its λ/4 reflection each), a
  * repump, B = 0, motion on at EXAMPLE_TEMPERATURE_UK. */
-const pgc=()=>exampleScene('pgc3d');
+const pgc=()=>exampleScene('mot');
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
 /** The motion request of a scene's settings. */
 const request=scene=>motionRequest(scene.dynamics);
@@ -472,8 +472,8 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,1,2]};}),/运动结果/);
 });
 
-test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
-  assert.deepEqual(EXAMPLES.map(e=>e.key),['pgc3d','probe','pgc1d']);assert.equal(STARTUP_EXAMPLE,'pgc3d');
+test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
+  assert.deepEqual(EXAMPLES.map(e=>e.key),['mot','probe','pgc1d','pgc3d']);assert.equal(STARTUP_EXAMPLE,'mot');
   assert.throws(()=>exampleScene('three'),/没有示例/);
   const scenes=Object.fromEntries(EXAMPLES.map(e=>[e.key,roundtrip(exampleScene(e.key))]));
   for(const {key,label} of EXAMPLES){
@@ -485,17 +485,17 @@ test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩
   const laser=(s,id)=>lights(s).find(l=>l.id===id),round=x=>Math.round(x*1e9)/1e9+0;
   const weights=(s,id)=>{const p=polarization(laser(s,id),s.fields);return [p.minus,p.pi,p.plus].map(round);},vector=(s,id)=>directionVector(s.fields,laser(s,id).direction).map(round);
   const mirrors=s=>lights(s).map(l=>[l.id,l.reflection?.of??null,l.reflection?.quarterWave??null]),D2=(Fg,Fe,offsetMHz)=>({base:{kind:'transition',line:'D2',Fg,Fe},offsetMHz});
-  // 3D PGC (the startup scene): B = 0 (its axis along x); the tweezer along z, π; σ+σ− cooling pairs along x, y and z, each a beam and its
-  // reflection through the λ/4 plate (the handedness about its own k kept: σ+ and σ− about the pair's axis), the z pair
-  // of the other helicity; a repump. The tweezer and seven lasers.
-  const pgc3d=scenes.pgc3d,gamma=RB87.D2.gammaHz/(2*Math.PI*1e6),trap=pgc3d.tweezer.beam;assert.equal(pgc3d.lasers.length,7);assert.equal(pgc3d.fields[0].magnitudeG,0);
-  assert.deepEqual([trap.id,trap.frequency,trap.intensityMode,trap.powerMW,trap.waistUm,vector(pgc3d,'tweezer'),weights(pgc3d,'tweezer')],['tweezer',{wavelengthNm:852},'power',PGC3D.tweezerMW,PGC3D.tweezerWaistUm,[0,0,1],[0,1,0]]);
-  assert.deepEqual(mirrors(pgc3d),[['tweezer',null,null],['cool-x',null,null],['cool-x-reflection','cool-x',true],['cool-y',null,null],['cool-y-reflection','cool-y',true],['cool-z',null,null],['cool-z-reflection','cool-z',true],['repump',null,null]]);
-  const cooling=pgc3d.lasers.filter(l=>l.id.startsWith('cool-')),free=D2(2,3,PGC3D.coolingDetuningGamma*gamma);
-  for(const l of cooling)assert.deepEqual([l.reflection?laser(pgc3d,l.reflection.of).frequency:l.frequency,laserFrequencyMHz(l),laserIntensityMWcm2(l)],[free,laserFrequencyMHz(laser(pgc3d,'cool-x')),PGC3D.coolingMWcm2],l.id);
-  assert.deepEqual(cooling.map(l=>vector(pgc3d,l.id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]);
-  assert.deepEqual(cooling.map(l=>l.ellipticityDeg),[45,45,45,45,-45,-45]);assert.deepEqual([weights(pgc3d,'cool-x'),weights(pgc3d,'cool-x-reflection')],[[0,0,1],[1,0,0]]);
-  assert.deepEqual([laser(pgc3d,'repump').frequency,laser(pgc3d,'repump').intensityMWcm2],[D2(1,2,0),PGC3D.repumpMWcm2]);
+  // The MOT (the startup scene; called the 3D PGC until 2026-12-10): B = 0 (its axis along x); the tweezer along z, π;
+  // σ+σ− cooling pairs along x, y and z, each a beam and its reflection through the λ/4 plate (the handedness about its
+  // own k kept: σ+ and σ− about the pair's axis), the z pair of the other helicity; a repump. The tweezer and seven lasers.
+  const mot=scenes.mot,gamma=RB87.D2.gammaHz/(2*Math.PI*1e6),trap=mot.tweezer.beam;assert.equal(mot.lasers.length,7);assert.equal(mot.fields[0].magnitudeG,0);
+  assert.deepEqual([trap.id,trap.frequency,trap.intensityMode,trap.powerMW,trap.waistUm,vector(mot,'tweezer'),weights(mot,'tweezer')],['tweezer',{wavelengthNm:852},'power',MOT.tweezerMW,MOT.tweezerWaistUm,[0,0,1],[0,1,0]]);
+  assert.deepEqual(mirrors(mot),[['tweezer',null,null],['cool-x',null,null],['cool-x-reflection','cool-x',true],['cool-y',null,null],['cool-y-reflection','cool-y',true],['cool-z',null,null],['cool-z-reflection','cool-z',true],['repump',null,null]]);
+  const cooling=mot.lasers.filter(l=>l.id.startsWith('cool-')),free=D2(2,3,MOT.coolingDetuningGamma*gamma);
+  for(const l of cooling)assert.deepEqual([l.reflection?laser(mot,l.reflection.of).frequency:l.frequency,laserFrequencyMHz(l),laserIntensityMWcm2(l)],[free,laserFrequencyMHz(laser(mot,'cool-x')),MOT.coolingMWcm2],l.id);
+  assert.deepEqual(cooling.map(l=>vector(mot,l.id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]);
+  assert.deepEqual(cooling.map(l=>l.ellipticityDeg),[45,45,45,45,-45,-45]);assert.deepEqual([weights(mot,'cool-x'),weights(mot,'cool-x-reflection')],[[0,0,1],[1,0,0]]);
+  assert.deepEqual([laser(mot,'repump').frequency,laser(mot,'repump').intensityMWcm2],[D2(1,2,0),MOT.repumpMWcm2]);
   // 光镊 + 探测光 + 回泵光 at zero field: the probe along the field's axis +z tilted 4° toward the tweezer's +x, circular
   // about its own k (σ+ on z but for the tilt's share), 1 mW in a 1 mm waist, 20 MHz red; its reflection through the λ/4
   // plate keeps the handedness about its own k (σ− on z); the tweezer at 1.5 mK.
@@ -529,6 +529,18 @@ test('the examples: three scenes of the atom moving in its tweezer from |2,+2⟩
   const E=Object.fromEntries(analyze(field).ground.map(l=>[l.id,l.energyMHz])),raman=laserFrequencyMHz(f)-laserFrequencyMHz(g);
   for(const m of [-2,-1,0])assert.ok(Math.abs(raman-(E[`ground-2-${m+2}`]-E[`ground-2-${m}`]))<5e-3,`${raman} MHz against |2,${m}⟩ → |2,${m+2}⟩`);
   assert.ok(Math.abs(F2_LARMOR_MHZ_PER_G-.6996)<1e-4,`${F2_LARMOR_MHZ_PER_G} MHz/G`);
+  // 3D PGC in the field: the 1D PGC scene as it is, and a σ+σ− pair along +x and one along +y -- each a beam of the probe's
+  // power and waist, circular of positive handedness about its own k, and its reflection through the λ/4 plate --, of one
+  // frequency: the +y beam's is the +x beam's, which starts at the mean of the probe's and the PGC beam's. Across B each
+  // is π for half its power, σ+ and σ− for a quarter each.
+  const cube=scenes.pgc3d,[cx,cy]=['cool-x','cool-y'].map(id=>laser(cube,id)),side=['cool-x','cool-x-reflection','cool-y','cool-y-reflection'];
+  assert.deepEqual(mirrors(cube),[['tweezer',null,null],['probe',null,null],['pgc',null,null],['repump',null,null],...side.map(id=>[id,id.endsWith('-reflection')?id.slice(0,6):null,id.endsWith('-reflection')?true:null])]);
+  assert.deepEqual(cube.fields,field.fields);for(const id of ['tweezer','probe','pgc','repump'])assert.deepEqual(laser(cube,id),laser(field,id),id);
+  assert.deepEqual([cx.frequency,cy.frequency],[D2(2,3,LAB.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),{base:{kind:'laser',id:'cool-x'},offsetMHz:0}]);
+  const mean=(laserFrequencyMHz(f)+laserFrequencyMHz(g))/2;for(const l of [cx,cy])assert.ok(Math.abs(laserFrequencyMHz(l)-mean)<1e-6,`${l.id}: ${laserFrequencyMHz(l)} MHz against ${mean}`);
+  assert.deepEqual(side.map(id=>vector(cube,id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0]]);
+  for(const l of [cx,cy])assert.deepEqual([l.ellipticityDeg,l.powerMW,l.powerUnit,l.waistUm],[45,PGC1D.powerMW,'μW',LAB.probeWaistUm],l.id);
+  for(const id of side)assert.deepEqual(weights(cube,id),[.25,.5,.25],id);
 });
 
 test('the motion engine\'s sentences are shown in Chinese',()=>{
