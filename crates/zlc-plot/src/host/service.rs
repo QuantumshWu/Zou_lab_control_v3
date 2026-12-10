@@ -462,6 +462,42 @@ mod tests {
         assert_eq!(gone.message["selections"], json!([{"panel": "end", "signal": "end", "selection": null}]), "{}", gone.message);
     }
 
+    /// A box dragged on a scan's curve with the pointer, as the page sends it, is told as the x range it spans, on the
+    /// scan's axis; a drag along x alone draws a box of no height, which is nothing.
+    #[test]
+    fn a_box_dragged_on_a_scan_curve_is_told_as_its_x_range() {
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let scan = json!({"axes": [{"port": "a", "identity": "a", "label": "a Δ", "unit": "MHz", "values": [1.0, 2.0, 3.0, 4.0]}]});
+        let signal = json!({"signal": "end", "storage": "finite", "repeat": [], "point": [], "scan": scan,
+            "cell": [{"id": "axis", "name": "axis", "role": "site", "labels": ["Total"]}], "value": {"name": "T", "unit": "uK"}});
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [signal]}}));
+        for row in 0..4 { service.execute(json!({"id": 2, "action": "run", "owner": "scan", "commit": [{"signal": "end", "ordinal": row, "origin": [0, row], "values": [1.0]}]})); }
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "seal": {}}));
+        let placed = service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "curve",
+            "target": {"semantic": {"kind": "curve", "fate:point:scan.a": "x", "fate:cell_data:axis": "group"}, "parameters": {}, "size": "2x4"}}));
+        let axes = placed.message["panels"][0]["axes"][0].clone();
+        let mut id = 10;
+        let mut drag = |service: &mut Service, y1: f64| -> Value {
+            let mut told = Value::Null;
+            for (event, x, y) in [("press", 0.35, 0.3), ("move", 0.45, 0.4), ("move", 0.55, 0.5), ("move", 0.65, y1), ("release", 0.65, y1)] {
+                id += 1;
+                let answer = service.execute(json!({"id": id, "action": "pointer", "panel": "end", "event": event, "x": x, "y": y, "axes": axes.clone(),
+                    "button": "left", "buttons": if event == "release" { json!([]) } else { json!(["left"]) }, "modifiers": [], "time": id as f64}));
+                assert_eq!(answer.message["type"], "state", "{}", answer.message);
+                if let Some(selections) = answer.message.get("selections") { told = selections.clone(); }
+            }
+            told
+        };
+        assert_eq!(drag(&mut service, 0.3), Value::Null, "a box of no height is nothing");
+        let told = drag(&mut service, 0.7);
+        assert_eq!((&told[0]["panel"], &told[0]["selection"]["plot_kind"], &told[0]["selection"]["selector_kind"]), (&json!("end"), &json!("curve"), &json!("x_range")), "{told}");
+        let range = &told[0]["selection"]["ranges"][0];
+        assert_eq!(range["axis"], "scan.a");
+        let (lower, upper) = (range["lower"].as_f64().unwrap(), range["upper"].as_f64().unwrap());
+        assert!(1.0 < lower && lower < upper && upper < 4.0, "{range}");
+    }
+
     /// An event's `record` is its event record, registered fields alone; a curve against the signal's Point axis
     /// reads its `sample_marks` over every event of the read, as x spans half way to the neighbouring samples.
     #[test]
