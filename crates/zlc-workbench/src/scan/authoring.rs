@@ -558,10 +558,128 @@ fn authored_rows(document: &Value) -> Option<Vec<Value>> {
     Some(document.get("axes")?.as_array()?.iter().filter_map(authored_row).collect())
 }
 
+/// A region's walls on one axis, from the unit the region was drawn in (`source`: the drawn
+/// dataset's axis unit) into the row's, low first.
+fn bounds_in_row_unit(axis: &str, row: &Value, bounds: (f64, f64), source: &str) -> Result<(f64, f64)> {
+    let row_unit = row["unit"].as_str().unwrap();
+    let unit = if row_unit.is_empty() { source } else { row_unit };
+    if source == unit { return Ok(bounds); }
+    let spelled = |unit: &str| if unit.is_empty() { "1".to_owned() } else { unit.to_owned() };
+    let (source_spelled, unit_spelled) = (spelled(source), spelled(unit));
+    // A device's knob converts through the device: an amplitude in Vpp is a power only into the
+    // channel's own load and waveform. Read here at the registry's 50-ohm sine, a region drawn in
+    // mVpp over a row since switched to dBm filled another load's power. A prefix move, or a power
+    // read in mW or dBm, is the same number into any load; a move through an amplitude is refused
+    // by name.
+    let family = |unit: &str| DEFAULT_UNITS.resolve(unit).and_then(|unit| DEFAULT_UNITS.family_of(&unit)).map_err(|error| error.to_string());
+    let families = (family(&source_spelled)?, family(&unit_spelled)?);
+    let through_load = |family: &Unit| matches!(family.conversion, zlc_core::units::Conversion::VoltageIntoLoad { .. });
+    if row["port"].as_str().unwrap().starts_with("device:") && families.0 != families.1 && (through_load(&families.0) || through_load(&families.1)) {
+        return Err(format!("selected scan axis '{axis}' row is in {unit}, region drawn in {source}: that conversion is the device's; \
+            set the row to {source} to draw it"));
+    }
+    let convert = |value: f64| DEFAULT_UNITS.convert(value, &source_spelled, &unit_spelled).map_err(|error| error.to_string());
+    let converted = [convert(bounds.0)?, convert(bounds.1)?];
+    // A wall the row's unit has no value for -- below 0 mW or 0 Vpp, for a row now in dBm -- is
+    // refused by name. Written as NaN it made the draft no plan at all, and the editor reading it
+    // back retired every row the operator had authored.
+    for (name, bound, value) in [("low", bounds.0, converted[0]), ("high", bounds.1, converted[1])] {
+        if !value.is_finite() {
+            return Err(format!("selected scan axis '{axis}' {name} {} {source} has no value in {unit}: draw the region where it has one",
+                zlc_core::pyfmt::format_g(bound, 6)));
+        }
+    }
+    Ok((converted[0].min(converted[1]), converted[0].max(converted[1])))
+}
+
+/// `scan.select`: the plan a region was drawn over, narrowed to it -- the one reading of a box
+/// or an x range drawn on a scan's own plot, for every program that scans (the Seamless Scan's
+/// `selection_patch`, the Atom Workbench's scan page).
+///
+/// `document`: the plan as the region was drawn over it. `axes`: the scanned axes of the dataset
+/// the region was drawn on, each `{id, port, values, unit}` -- its id in the dataset, the port
+/// it swept, the values it played and the unit the region is drawn in (null: none recorded).
+/// `ranges`: the region's `{axis, lower, upper}` (its selection document's ranges).
+///
+/// A box or an x range on a scan's own plot names SCANNED axes -- that is what the dataset's
+/// axes are -- so it says "sweep this part next". The region lands on the plan's row for the
+/// port that axis swept. An axis the region does not name is untouched, and so is one it spans
+/// whole -- a box the full height of an image narrows its columns only -- or one of a single
+/// point. A region that names no scanned axis -- a camera ROI drawn on the frames a scan
+/// captured -- sets nothing: the frames belong to the camera. Nor does a facet cell or a Scope
+/// pin the axis it shows one coordinate of: that is where the operator looked, not what was
+/// drawn.
+///
+/// A Range row keeps its point COUNT and its direction, because that is what the plan's form
+/// offers (from, to, points): the same effort spent over the drawn range, walked the way it
+/// was authored. Each end is read by itself. A wall within half a step of the scan's outermost
+/// point -- the half pixel an image draws beyond its last column, a curve's margin -- is that
+/// point's own cell: the row keeps the end it has. A wall past that, inside the data or beyond
+/// it, is the new end as drawn, so a region reaching past what was scanned sweeps there next;
+/// the plan's own check against the knob's limits says so when that is too far. A Values row
+/// is an exact statement and stays one: the listed values the region holds, in their order and
+/// spelling. A region holding none of an axis's listed values is refused by name.
+///
+/// The answer: whether the region names an axis of the plan (`named`; false: it sets nothing),
+/// whether it narrows any (`changed`; false: the plan as it was drawn over is the answer), and
+/// the plan's rows as they now stand (`document`).
+fn select(args: &Value) -> Result<Value> {
+    let mut rows = normalize(&args["document"])?;
+    let scanned = args["axes"].as_array().ok_or("the region was drawn on data that names no scanned axes")?;
+    let (mut named, mut changed) = (false, false);
+    for chosen in args["ranges"].as_array().into_iter().flatten() {
+        let axis = chosen["axis"].as_str().unwrap_or("");
+        let Some(recorded) = scanned.iter().find(|recorded| recorded["id"] == axis) else { continue };
+        let port = text(&recorded["port"], "scanned axis port")?;
+        // The plan's row for that port (a port stands on one row).
+        let Some(row) = rows.iter_mut().rev().find(|row| row["port"] == port) else { continue };
+        named = true;
+        let listed = row["mode"] == "values";
+        let items: Vec<String> = if listed { row["value_text"].as_str().unwrap().split(',').map(|item| item.trim().to_owned()).collect() } else { Vec::new() };
+        let authored = bank(row)?;
+        if authored.len() < 2 { continue; }
+        let mut played = numbers(&recorded["values"], "scanned axis values")?;
+        played.sort_by(f64::total_cmp);
+        played.dedup();
+        if played.len() < 2 { continue; }
+        let (first, last) = (played[0], played[played.len() - 1]);
+        let wall = |key: &str| chosen[key].as_f64().filter(|value| value.is_finite()).ok_or_else(|| format!("selected scan axis '{axis}': the region's {key} wall is not a number"));
+        let (lower, upper) = (wall("lower")?, wall("upper")?);
+        // The outermost points' own cells: half a step either side of each.
+        let keeps_low = if listed { lower <= first } else { (lower - first).abs() <= (played[1] - first) / 2.0 };
+        let keeps_high = if listed { upper >= last } else { (upper - last).abs() <= (last - played[played.len() - 2]) / 2.0 };
+        if keeps_low && keeps_high { continue; }
+        let source = recorded["unit"].as_str().ok_or_else(|| format!("selected scan axis '{axis}' has no recorded unit"))?;
+        if !(lower < upper) { return Err(format!("selected scan axis '{axis}': the region has no width")); }
+        let (mut low, mut high) = bounds_in_row_unit(axis, row, (lower, upper), source)?;
+        if listed {
+            let kept: Vec<&str> = items.iter().zip(&authored).filter(|(_, value)| low <= **value && **value <= high).map(|(item, _)| item.as_str()).collect();
+            if kept.is_empty() { return Err(format!("selected scan axis '{axis}': the region holds none of its listed values")); }
+            row["value_text"] = json!(kept.join(", "));
+        } else {
+            // An end the region leaves in its outermost cell stays as the row has it.
+            let (a, b) = (authored[0], authored[authored.len() - 1]);
+            if keeps_low { low = a.min(b); }
+            if keeps_high { high = a.max(b); }
+            if !(low < high) { return Err(format!("selected scan axis '{axis}': the region lies wholly past the end the row keeps")); }
+            let (start, stop) = if a <= b { (low, high) } else { (high, low) };
+            if row.get("range").is_some() {
+                row["range"] = json!({"start": start, "stop": stop, "count": authored.len()});
+                row["values"] = json!([]);
+            } else {
+                row["values"] = json!(range_values(start, stop, authored.len())?);
+            }
+        }
+        changed = true;
+    }
+    Ok(json!({"named": named, "changed": changed, "document": {"axes": rows}}))
+}
+
 /// Global read-only native operation used by draft validation, editor preview
 /// and execution admission. The offline helper dispatches this same function.
 pub fn dispatch(operation: &str, args: &Value) -> Result<Value> {
     match operation {
+        "scan.select" => return select(args),
         "scan.order" => return order_view(args),
         "scan.bind" => return bind_view(args),
         "scan.values" => return Ok(json!({"values":parse_values(text(&args["text"], "Values")?)?})),

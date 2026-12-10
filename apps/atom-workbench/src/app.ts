@@ -189,7 +189,7 @@ const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span clas
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
-const scanPage=page('scan',`<div class="title-row page-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
+const scanPage=page('scan',`<div class="title-row page-title" id="scan-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
 <div id="scan-controls" class="dynamics-controls"></div><div class="population-toolbar" id="scan-toolbar" hidden></div><div class="chart-surface" id="scan-chart"></div>`);
 tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dynamics','布居演化',dynamicsPage);tabs.addPermanent('space','方向与偏振',spacePage);tabs.addPermanent('scan','扫描',scanPage);
 // TabWidget sizes a label by a canvas measure of its words; for CJK the canvas falls back to a
@@ -1433,8 +1433,12 @@ const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLa
   planChanged:()=>{refreshFields(inspectorFields);refreshFields(dynamicsFields);},
   scanChanged:()=>{scanBusy=!!scanSection.state?.running;refreshStatus();if(view==='scan')renderScan();},
   // A scan and an evolution never run together: the evolution under way is stopped as 停止 stops it.
-  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve(true);}});
+  starting:()=>{if(solverBusy&&running&&running.kind!=='mean')stopSolve(true);},
+  selectorsChanged:()=>{if(plots.root.parentElement===$('scan-chart'))plots.interactive=scanSection.selecting;},
+  report:words=>note(words,'warning')});
 $('scan-controls').append(scanSection.root);
+// The scan's Selectors at the end of the page's title line, where nothing else the page shows moves them.
+$('scan-title').append(scanSection.selectors);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
 const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
@@ -1467,7 +1471,8 @@ const PLOT_SIZE='2x4';
 /** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
  * panels, on the page shown) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
-  if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);}
+  // A region is drawn on the scan's plots as its Selectors say; the dynamics page's take one as they always did.
+  if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);plots.interactive=host.id!=='scan-chart'||scanSection.selecting;}
   else{if(plots.root.parentElement===host)plots.root.remove();if(host.innerHTML!==markup)host.innerHTML=markup;}
 }
 function renderDynamics(a:Analysis):void{

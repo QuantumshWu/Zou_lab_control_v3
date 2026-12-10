@@ -14,7 +14,7 @@ use zlc_core::scan::{AxisSpec, Plan, PlanSpec};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
 use zlc_core::{DType, OwnedBuffer};
 use crate::configuration::resolve::Defaults;
-use crate::document::{error_text, FigureDocument};
+use crate::document::{error_text, Effect, FigureDocument};
 use crate::fit::FitEngine;
 use crate::interaction::gesture::InteractionDefaults;
 use crate::render::panel::NativeRendererFactory;
@@ -319,6 +319,13 @@ impl Service {
             Err(error) => { self.document.finish_presentation(&BTreeSet::new(), &BTreeSet::new()); return failed(error_text(&error)); }
         };
         let (mut state, fronts) = (execution.state, execution.fronts);
+        // A panel's region that changed with this command, on the signal it was drawn on (null: it went). What it
+        // means to the program that produced the signal is that program's (the desktop asks the producer's
+        // `selection_patch`; the Atom Workbench narrows its scan plan).
+        let selections: Vec<Value> = execution.effects.into_iter().filter_map(|effect| match effect {
+            Effect::Selection { panel, source, selection } => Some(json!({"panel": panel, "signal": source.read.key().signal.as_ref(), "selection": selection})),
+            _ => None,
+        }).collect();
         self.panels.decorate(&mut state, &self.runtime, |_| true);
         let mut shown: BTreeSet<String> = BTreeSet::new();
         self.sequence += 1;
@@ -342,6 +349,7 @@ impl Service {
         message.insert("request".into(), request);
         if let Value::Object(sections) = state { message.extend(sections); }
         if let Some(result) = self.result.take() { message.insert("result".into(), result); }
+        if !selections.is_empty() { message.insert("selections".into(), json!(selections)); }
         Answer { message: Value::Object(message), fronts, sequence: self.sequence }
     }
 }
@@ -423,6 +431,71 @@ mod tests {
             "commit": [{"signal": "end", "ordinal": 0, "origin": [0, 4], "values": [30.0, null], "sigma": [3.0, null]}]}));
         assert_eq!(answer.message["type"], "state", "{}", answer.message);
         assert!(answer.message["panels"][0]["error"].is_null(), "{}", answer.message["panels"][0]);
+    }
+
+    /// A region drawn on a panel is told with the state of the command that drew it -- the panel, the signal it shows
+    /// and the region in the runtime's words (`selection_document`) --, once; its removal as null; nothing otherwise.
+    #[test]
+    fn a_panels_region_is_told_with_the_state_of_the_command_that_drew_it() {
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let scan = json!({"axes": [{"port": "a", "identity": "a", "label": "a Δ", "unit": "MHz", "values": [1.0, 2.0, 3.0, 4.0]}]});
+        let signal = json!({"signal": "end", "storage": "finite", "repeat": [], "point": [], "scan": scan,
+            "cell": [{"id": "axis", "name": "axis", "role": "site", "labels": ["Total"]}], "value": {"name": "T", "unit": "uK"}});
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [signal]}}));
+        for row in 0..4 {
+            let point = service.execute(json!({"id": 2, "action": "run", "owner": "scan", "commit": [{"signal": "end", "ordinal": row, "origin": [0, row], "values": [row as f64]}]}));
+            assert_eq!(point.message["type"], "state", "{}", point.message);
+        }
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "seal": {}}));
+        let placed = service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "curve",
+            "target": {"semantic": {"kind": "curve", "fate:point:scan.a": "x", "fate:cell_data:axis": "group"}, "parameters": {}, "size": "2x4"}}));
+        assert!(placed.message.get("selections").is_none(), "{}", placed.message);
+        let region = |selectors: Value| json!({"id": 4, "action": "configure", "panel": "end", "selectors": selectors});
+        let drawn = service.execute(region(json!([{"kind": "x_range", "value": [1.5, 3.5], "facet_index": null, "revision": 1}])));
+        let told = &drawn.message["selections"];
+        assert_eq!((&told[0]["panel"], &told[0]["signal"], &told[0]["selection"]["selector_kind"]), (&json!("end"), &json!("end"), &json!("x_range")), "{}", drawn.message);
+        assert_eq!(told[0]["selection"]["ranges"][0]["axis"], "scan.a");
+        assert_eq!((told[0]["selection"]["ranges"][0]["lower"].as_f64(), told[0]["selection"]["ranges"][0]["upper"].as_f64()), (Some(1.5), Some(3.5)));
+        assert!(service.execute(json!({"id": 5, "action": "sync_panels"})).message.get("selections").is_none(), "an unchanged region is not told again");
+        let gone = service.execute(region(json!([])));
+        assert_eq!(gone.message["selections"], json!([{"panel": "end", "signal": "end", "selection": null}]), "{}", gone.message);
+    }
+
+    /// A box dragged on a scan's curve with the pointer, as the page sends it, is told as the x range it spans, on the
+    /// scan's axis; a drag along x alone draws a box of no height, which is nothing.
+    #[test]
+    fn a_box_dragged_on_a_scan_curve_is_told_as_its_x_range() {
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let scan = json!({"axes": [{"port": "a", "identity": "a", "label": "a Δ", "unit": "MHz", "values": [1.0, 2.0, 3.0, 4.0]}]});
+        let signal = json!({"signal": "end", "storage": "finite", "repeat": [], "point": [], "scan": scan,
+            "cell": [{"id": "axis", "name": "axis", "role": "site", "labels": ["Total"]}], "value": {"name": "T", "unit": "uK"}});
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [signal]}}));
+        for row in 0..4 { service.execute(json!({"id": 2, "action": "run", "owner": "scan", "commit": [{"signal": "end", "ordinal": row, "origin": [0, row], "values": [1.0]}]})); }
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "seal": {}}));
+        let placed = service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "curve",
+            "target": {"semantic": {"kind": "curve", "fate:point:scan.a": "x", "fate:cell_data:axis": "group"}, "parameters": {}, "size": "2x4"}}));
+        let axes = placed.message["panels"][0]["axes"][0].clone();
+        let mut id = 10;
+        let mut drag = |service: &mut Service, y1: f64| -> Value {
+            let mut told = Value::Null;
+            for (event, x, y) in [("press", 0.35, 0.3), ("move", 0.45, 0.4), ("move", 0.55, 0.5), ("move", 0.65, y1), ("release", 0.65, y1)] {
+                id += 1;
+                let answer = service.execute(json!({"id": id, "action": "pointer", "panel": "end", "event": event, "x": x, "y": y, "axes": axes.clone(),
+                    "button": "left", "buttons": if event == "release" { json!([]) } else { json!(["left"]) }, "modifiers": [], "time": id as f64}));
+                assert_eq!(answer.message["type"], "state", "{}", answer.message);
+                if let Some(selections) = answer.message.get("selections") { told = selections.clone(); }
+            }
+            told
+        };
+        assert_eq!(drag(&mut service, 0.3), Value::Null, "a box of no height is nothing");
+        let told = drag(&mut service, 0.7);
+        assert_eq!((&told[0]["panel"], &told[0]["selection"]["plot_kind"], &told[0]["selection"]["selector_kind"]), (&json!("end"), &json!("curve"), &json!("x_range")), "{told}");
+        let range = &told[0]["selection"]["ranges"][0];
+        assert_eq!(range["axis"], "scan.a");
+        let (lower, upper) = (range["lower"].as_f64().unwrap(), range["upper"].as_f64().unwrap());
+        assert!(1.0 < lower && lower < upper && upper < 4.0, "{range}");
     }
 
     /// An event's `record` is its event record, registered fields alone; a curve against the signal's Point axis
