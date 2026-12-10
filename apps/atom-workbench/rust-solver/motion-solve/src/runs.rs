@@ -45,12 +45,6 @@ impl<'a> Runner<'a> {
         self
     }
 
-    fn asked(&self, n: usize) {
-        if let Some(pace) = &self.pace {
-            pace.ask(n);
-        }
-    }
-
     fn ran(&self) {
         if let Some(pace) = &self.pace {
             pace.ran();
@@ -104,7 +98,6 @@ impl<'a> Runner<'a> {
     pub fn run(&self, model: &Model, numbers: &[u64], tau: f64) -> (Vec<(Trajectory, Outcome)>, Work) {
         let (stops, reads) = (&self.schedule.stops, &self.schedule.reads);
         let (trajectories, mut work) = self.trajectories(numbers);
-        self.asked(trajectories.len());
         let slots: Vec<std::sync::OnceLock<Outcome>> = trajectories.iter().map(|_| std::sync::OnceLock::new()).collect();
         threads::queue(trajectories.len(), &|i| {
             let _ = slots[i].set(trajectories[i].run(model, tau, stops, reads));
@@ -166,7 +159,6 @@ impl<'a> Runner<'a> {
             jobs.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
             let slots: Vec<Vec<std::sync::OnceLock<Outcome>>> =
                 parts.iter().map(|p| p.get(k).map_or(Vec::new(), |(t, _)| (0..t.len()).map(|_| std::sync::OnceLock::new()).collect())).collect();
-            self.asked(jobs.len());
             let before = std::mem::take(&mut ended);
             if !before.is_empty() {
                 fold(before);

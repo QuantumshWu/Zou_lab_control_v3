@@ -4,7 +4,7 @@
 // targets.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {addMark,clockChangesInMs,clockWords,courseMark,courseView,currentStep} from '../dist/js/atom-workbench/src/solve-progress.js';
+import {addMark,clockChangesInMs,clockWords,courseMark,courseView,currentStep,scanCourseView} from '../dist/js/atom-workbench/src/solve-progress.js';
 import {SOLVE_STEPS} from '../dist/js/atom-workbench/src/solver-types.js';
 import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 
@@ -46,14 +46,14 @@ test('a run: the model, the scout, the pilot and the product, each once; the gau
   const scout=courseView(course(RUN.slice(0,3)),10500);
   assert.deepEqual(shown(scout),['建模型|5 s|done','侦察|5 s|current','先导||pending','正式批次||pending','结果||pending']);
   assert.equal(scout.nodes[0].title,'模型与初始系综 · 用时 5 s');
-  assert.equal(scout.words,'步长 3.33 → 1.67 μs');
+  assert.equal(scout.words,'步长 3.33 → 1.67 μs · — 条',"its trajectories' place kept before their count is in");
   assert.deepEqual(currentStep(course(RUN.slice(0,3))),{step:'scout',sinceMs:5000});
   assert.equal(clockChangesInMs(10500,currentStep(course(RUN.slice(0,3))).sinceMs),500,'the step in progress\'s clock turns at its own second');
   // The pilot: the gauge is the last checkpoint's populations.
   const pilot=courseView(course(RUN.slice(0,4),[mark(30000,88,.072)]),32000);
   assert.deepEqual(shown(pilot).slice(1),['侦察|7 s|done','先导|20 s|current','正式批次||pending','结果||pending']);
   assert.equal(pilot.gauge.fraction,POPULATION_TOLERANCE/.072);assert.equal(pilot.gauge.words,'布居误差 7.2% / 5%');
-  assert.equal(pilot.words,'步长 1.67 μs · 检查点 1');
+  assert.equal(pilot.words,'步长 1.67 μs · — 条 · 检查点 1');
   // The product: the batch's own gauge, its largest total over target.
   const product=courseView(course(RUN,[mark(30000,88,.072),mark(80000,176,.061)]),110500);
   assert.deepEqual(shown(product),['建模型|5 s|done','侦察|7 s|done','先导|40 s|done','正式批次|58 s|current','结果||pending']);
@@ -70,6 +70,26 @@ test('a run: the model, the scout, the pilot and the product, each once; the gau
   // The 8-state engine's product: its step alone, the trajectories in hand the last checkpoint's.
   const stepOnly=courseView(course([...RUN.slice(0,4),[52000,{step:'product',stepUs:1.6667}]],[mark(52000,176,.061)]),57000);
   assert.equal(stepOnly.words,'步长 1.67 μs · 176 条 · 检查点 1');assert.equal(stepOnly.gauge.words,'布居误差 6.1% / 5%');
+});
+
+// The 8-state engine's stage sent again: the step's trajectories so far (a rung's change keeps them) and, in the
+// product, the stop's number -- a dash where none is in, never a fraction of a chunk.
+const ROUNDS=[[300,{step:'model'}],[5000,{step:'scout',stepUs:3.3333}],[6000,{step:'scout',stepUs:3.3333,ran:{trajectories:112}}],
+  [9000,{step:'scout',stepUs:1.6667}],[12000,{step:'pilot',stepUs:1.6667}],[20000,{step:'pilot',stepUs:1.6667,ran:{trajectories:336}}],
+  [52000,{step:'product',stepUs:1.6667}],[60000,{step:'product',stepUs:1.6667,ran:{trajectories:1234,overTarget:1.8}}]];
+test("a step's trajectories so far and the product's stop number, on one course and on a scan's points",()=>{
+  const at=(n,ms)=>courseView(course(ROUNDS.slice(0,n)),ms);
+  assert.equal(at(2,5500).words,'步长 3.33 μs · — 条','no count yet: a dash, its place kept');
+  assert.equal(at(3,6500).words,'步长 3.33 μs · 112 条');
+  assert.equal(at(4,9500).words,'步长 3.33 → 1.67 μs · 112 条',"a new rung keeps the step's count");
+  assert.equal(at(5,12500).words,'步长 1.67 μs · — 条','a new step starts its own');
+  assert.equal(at(7,53000).gauge.words,'误差 / 目标 —',"the product's gauge before its number: a dash");
+  const product=at(8,61000);
+  assert.equal(product.words,'步长 1.67 μs · 1234 条');assert.equal(product.gauge.words,'误差 / 目标 1.8');assert.equal(product.gauge.fraction,1/1.8);
+  const points=n=>scanCourseView([{key:'0',label:'40 μK',course:course(ROUNDS.slice(0,n))}],0,10,61000).nodes[0];
+  assert.deepEqual([1,3,6,8].map(n=>[points(n).detail,points(n).note]),
+    [['建模',''],['侦察 · 112 条',''],['先导 · 336 条',''],['正式 · 1234 条','误差/目标 1.8']]);
+  assert.deepEqual([points(7).detail,points(7).note],['正式 · — 条','误差/目标 —']);
 });
 
 test('the course\'s clock: whole seconds, then minutes and seconds, then hours and minutes; it changes at the next whole second of the step in progress',()=>{

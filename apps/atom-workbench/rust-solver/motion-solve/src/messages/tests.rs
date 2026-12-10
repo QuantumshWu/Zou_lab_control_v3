@@ -39,22 +39,28 @@ fn outbox_sends_a_stage_only_when_it_changed() {
     assert_eq!(stages, vec![Stage::Model, Stage::Scout { rung: 0, tau: 1.0 }, Stage::Scout { rung: 1, tau: 0.5 }]);
 }
 
-/// A round is the trajectories run of those asked for; a new one starts where none was left to run, and at a new
-/// stage.
+/// A step's round is its trajectories so far, kept across its rungs and started again at a new step; the product's
+/// starts at the pilot's level and carries the stop's number, which no other step reads.
 #[test]
-fn a_round_counts_the_trajectories_run_of_those_asked_for() {
+fn a_round_counts_the_steps_trajectories_so_far() {
     let (tx, _rx) = channel();
     let mut out = Outbox::new(0, tx, Default::default());
     let pace = out.pace().clone();
-    assert_eq!(pace.round(), None, "nothing asked for");
-    pace.ask(16);
+    out.stage(Stage::Scout { rung: 0, tau: 1.0 });
+    assert_eq!(pace.round(), None, "nothing run yet");
     (0..5).for_each(|_| pace.ran());
-    assert_eq!(pace.round(), Some(Round { done: 5, asked: 16 }));
-    pace.ask(8);
-    assert_eq!(pace.round(), Some(Round { done: 5, asked: 24 }), "more of the same round");
-    (0..19).for_each(|_| pace.ran());
-    pace.ask(4);
-    assert_eq!(pace.round(), Some(Round { done: 0, asked: 4 }), "none was left: a new round");
-    out.stage(Stage::Pilot { rung: 0, tau: 1.0 });
-    assert_eq!(pace.round(), None, "a new stage has asked for nothing yet");
+    out.read(Some(2.0));
+    assert_eq!(pace.round(), Some(Round { ran: 5, over_target: None }), "the scout reads no stop's number");
+    out.stage(Stage::Scout { rung: 1, tau: 0.5 });
+    (0..3).for_each(|_| pace.ran());
+    assert_eq!(pace.round(), Some(Round { ran: 8, over_target: None }), "a new rung of the same step");
+    out.stage(Stage::Pilot { rung: 1, tau: 0.5 });
+    assert_eq!(pace.round(), None, "a new step");
+    out.stage(Stage::Product { rung: 1, tau: 0.5 });
+    pace.start_at(320);
+    out.read(Some(1.8));
+    (0..2).for_each(|_| pace.ran());
+    assert_eq!(pace.round(), Some(Round { ran: 322, over_target: Some(1.8) }));
+    out.read(None);
+    assert_eq!(pace.round(), Some(Round { ran: 322, over_target: None }), "no number: none");
 }
