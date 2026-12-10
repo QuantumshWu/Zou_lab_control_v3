@@ -370,3 +370,61 @@ fn a_linked_whole_number_plays_the_decimal_its_formula_writes() {
     let compiled = on_ports(document("device:counter:steps", "Hz"), "compile", ports).unwrap();
     assert_eq!(bits(values(&compiled, 1)), whole(5), "a device's int field");
 }
+
+/// `scan.select` on a row of the detuning a scan played 100, 105, 110, 115, 120 MHz (a step of 5: its outermost
+/// cells reach 97.5 and 122.5), the region drawn in `unit`: the row as it now stands, and whether it changed.
+fn selected(lower: f64, upper: f64, row: Value, unit: &str) -> Result<(Value, bool), String> {
+    let answer = dispatch("scan.select", &json!({"document":{"axes":[row]},"ranges":[{"axis":"scan.detuning","lower":lower,"upper":upper}],
+        "axes":[{"id":"scan.detuning","port":"pulse:param:detuning","values":[100.0,105.0,110.0,115.0,120.0],"unit":unit}]}))?;
+    assert_eq!(answer["named"], true);
+    Ok((answer["document"]["axes"][0].clone(), answer["changed"] == true))
+}
+fn ranged(start: f64, stop: f64) -> Value {
+    json!({"port":"pulse:param:detuning","unit":"MHz","mode":"range","value_text":"","values":[],"range":{"start":start,"stop":stop,"count":5}})
+}
+fn ends(lower: f64, upper: f64, row: Value) -> (f64, f64, u64) {
+    let (row, _) = selected(lower, upper, row, "MHz").unwrap();
+    (row["range"]["start"].as_f64().unwrap(), row["range"]["stop"].as_f64().unwrap(), row["range"]["count"].as_u64().unwrap())
+}
+
+#[test]
+fn a_region_drawn_on_a_scan_narrows_its_row_each_wall_by_itself() {
+    // Inside the data: the range narrowed, its points kept.
+    assert_eq!(ends(106.0, 114.0, ranged(100.0, 120.0)), (106.0, 114.0, 5));
+    // A wall past the data widens it.
+    assert_eq!(ends(80.0, 114.0, ranged(100.0, 120.0)), (80.0, 114.0, 5));
+    assert_eq!(ends(106.0, 150.0, ranged(100.0, 120.0)), (106.0, 150.0, 5));
+    assert_eq!(ends(130.0, 150.0, ranged(100.0, 120.0)), (130.0, 150.0, 5), "wholly beyond what was scanned");
+    // A wall in the outermost point's own cell keeps the row's end; the whole picture keeps the plan as written.
+    assert_eq!(ends(97.5, 114.0, ranged(100.0, 120.0)), (100.0, 114.0, 5));
+    assert_eq!(ends(102.0, 114.0, ranged(100.0, 120.0)), (100.0, 114.0, 5));
+    assert_eq!(ends(106.0, 122.5, ranged(100.0, 120.0)), (106.0, 120.0, 5));
+    assert!(!selected(98.0, 121.0, ranged(100.0, 120.0), "MHz").unwrap().1);
+    // A descending range keeps its direction.
+    assert_eq!(ends(80.0, 114.0, ranged(120.0, 100.0)), (114.0, 80.0, 5));
+    // A Values row keeps the listed values the region holds, as written; none is refused by name.
+    let listed = json!({"port":"pulse:param:detuning","unit":"MHz","mode":"values","value_text":"100, 105, 110,115 , 120","values":[]});
+    assert_eq!(selected(80.0, 111.0, listed.clone(), "MHz").unwrap().0["value_text"], "100, 105, 110");
+    assert!(selected(130.0, 150.0, listed, "MHz").unwrap_err().contains("holds none of its listed values"));
+    // Explicit values (no range): the narrowed range's values.
+    let explicit = json!({"port":"pulse:param:detuning","unit":"MHz","mode":"range","value_text":"","values":[100.0,105.0,110.0,115.0,120.0]});
+    assert_eq!(selected(106.0, 114.0, explicit, "MHz").unwrap().0["values"], json!([106.0, 108.0, 110.0, 112.0, 114.0]));
+    // Drawn in kHz over a row in MHz: the walls in the row's unit.
+    assert_eq!(selected(106_000.0, 114_000.0, ranged(100.0, 120.0), "kHz").unwrap().0["range"], json!({"start":106.0,"stop":114.0,"count":5}));
+    assert!(selected(106.0, 114.0, ranged(100.0, 120.0), "s").is_err(), "a unit of another dimension is refused");
+}
+
+#[test]
+fn a_region_naming_no_row_of_the_plan_sets_nothing() {
+    let answer = dispatch("scan.select", &json!({"document":{"axes":[ranged(100.0, 120.0)]},"ranges":[{"axis":"camera.x","lower":1.0,"upper":2.0}],
+        "axes":[{"id":"scan.detuning","port":"pulse:param:detuning","values":[100.0,120.0],"unit":"MHz"}]})).unwrap();
+    assert_eq!((answer["named"].clone(), answer["changed"].clone()), (json!(false), json!(false)));
+    // A row of one point, or a scan of one, is not narrowed.
+    let one = dispatch("scan.select", &json!({"document":{"axes":[ranged(100.0, 120.0)]},"ranges":[{"axis":"scan.detuning","lower":106.0,"upper":114.0}],
+        "axes":[{"id":"scan.detuning","port":"pulse:param:detuning","values":[100.0],"unit":"MHz"}]})).unwrap();
+    assert_eq!((one["named"].clone(), one["changed"].clone()), (json!(true), json!(false)));
+    // No recorded unit is refused by name.
+    let unknown = dispatch("scan.select", &json!({"document":{"axes":[ranged(100.0, 120.0)]},"ranges":[{"axis":"scan.detuning","lower":106.0,"upper":114.0}],
+        "axes":[{"id":"scan.detuning","port":"pulse:param:detuning","values":[100.0,110.0,120.0],"unit":null}]}));
+    assert!(unknown.unwrap_err().contains("has no recorded unit"));
+}

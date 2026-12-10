@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from numbers import Real
 
 
-from zlc_data.units import DEFAULT_UNITS, VoltageIntoLoad, format_quantity
+from zlc_data.units import DEFAULT_UNITS, format_quantity
 from zlc_durable import strict_json_loads
 from zlc_plugin.services import call as native
 from zlc_plugin.tunable import convert_step
@@ -768,11 +768,6 @@ def parse_scan_values(text: str) -> tuple[float, ...]:
     return tuple(native("scan.values", text=text)["values"])
 
 
-def _range_values(row: Mapping[str, object]) -> tuple[float, ...]:
-    descriptor = row.get("range")
-    return tuple(native("scan.range", **descriptor)["values"] if descriptor is not None else row["values"])
-
-
 def plan_from_authored(payload: object, ports: Sequence[ScanPort] = ()) -> ScanPlan:
     """Compile the active bank (or a plan's axes) to the existing immutable
     execution plan, each axis playing on its port's domain among ``ports`` --
@@ -797,138 +792,37 @@ def _scanned_axes(context: Mapping[str, object]) -> dict[str, Mapping[str, objec
     return dict(zip(scan_axis_ids([port_label(axis["port"]) for axis in axes]), axes, strict=True))
 
 
-def _bounds_in_row_unit(
-    axis_id: str, row: Mapping[str, object], bounds: tuple[float, float], source_unit: str,
-) -> tuple[float, float]:
-    """A region's walls on one axis, from the drawn dataset's unit into the
-    row's, low first."""
-
-    unit = row["unit"] or source_unit
-    if source_unit == unit:
-        return bounds
-    # A device's knob converts through the device: an amplitude in Vpp is a
-    # power only into the channel's own load and waveform.  Read here at the
-    # registry's 50-ohm sine, a region drawn in mVpp over a row since
-    # switched to dBm filled another load's power.  A prefix move, or a power
-    # read in mW or dBm, is the same number into any load; a move through an
-    # amplitude is refused by name.
-    families = (DEFAULT_UNITS.family_of(source_unit or "1"), DEFAULT_UNITS.family_of(unit or "1"))
-    if (
-        row["port"].startswith(DEVICE_PARAM_FAMILY)
-        and families[0] != families[1]
-        and any(isinstance(family.conversion, VoltageIntoLoad) for family in families)
-    ):
-        raise ValueError(
-            f"selected scan axis {axis_id!r} row is in {unit}, region drawn in "
-            f"{source_unit}: that conversion is the device's; set the row to "
-            f"{source_unit} to draw it"
-        )
-    converted = DEFAULT_UNITS.convert(bounds, source_unit or "1", unit or "1")
-    # A wall the row's unit has no value for -- below 0 mW or 0 Vpp, for a
-    # row now in dBm -- is refused by name.  Written as NaN it made the draft
-    # no plan at all, and the editor reading it back retired every row the
-    # operator had authored.
-    for name, bound, value in zip(("low", "high"), bounds, converted):
-        if not math.isfinite(float(value)):
-            raise ValueError(
-                f"selected scan axis {axis_id!r} {name} {bound:g} {source_unit} "
-                f"has no value in {unit}: draw the region where it has one"
-            )
-    low, high = sorted(float(value) for value in converted)
-    return low, high
-
-
 def _selected_plan(
     selection: object,
     draft: Mapping[str, object],
     context: Mapping[str, object],
 ) -> dict[str, object] | None:
-    """The plan the region was drawn over, narrowed to it.
+    """The plan the region was drawn over, narrowed to it: the scan authoring's
+    ``scan.select`` (crates/zlc-workbench scan/authoring.rs, which says how a
+    region reads), the one reading every program that scans shares.
 
-    A box or an x range on a scan's own plot names SCANNED axes -- that is
-    what the dataset's axes are -- so it says "sweep this part next".  The
-    run that wrote the dataset says which port each axis swept and what it
-    played (its run record, :func:`_scanned_axes`); the region lands on the
-    draft's row for THAT port.  An axis the region does not name is
-    untouched, and so is one it spans whole -- a box the full height of an
-    image narrows its columns only -- or one of a single point.  A region
-    that names no scanned axis -- a camera ROI drawn on the frames a scan
-    captured -- sets nothing: the frames belong to the camera.  Nor does a
-    facet cell or a Scope pin the axis it shows one coordinate of: that is
-    where the operator looked, not what was drawn.
-
-    A Range row keeps its point COUNT and its direction, because that is
-    what the plan's form offers (from, to, points): the same effort spent
-    over the drawn range, walked the way it was authored.  Each end is read
-    by itself.  A wall within half a step of the scan's outermost point --
-    the half pixel an image draws beyond its last column, a curve's margin
-    -- is that point's own cell: the row keeps the end it has.  A wall past
-    that, inside the data or beyond it, is the new end as drawn, so a
-    region reaching past what was scanned sweeps there next; the plan's own
-    check against the knob's limits says so when that is too far.  A Values
-    row is an exact statement and stays one: the listed values the region
-    holds, in their order and spelling.  A region holding none of an axis's
-    listed values is refused by name.
+    The run that wrote the dataset says which port each axis swept and what it
+    played (its run record, :func:`_scanned_axes`), the dataset which unit the
+    region is drawn in (``axis_units``).  None: the region names no axis of
+    the plan and sets nothing.
     """
 
-    rows = plan_input_rows(draft.get("plan"))
-    scanned = _scanned_axes(context)
-    by_port = {row["port"]: row for row in rows}
-    named = changed = False
-    for chosen in getattr(selection, "ranges", ()):
-        axis_id = str(getattr(chosen, "axis", ""))
-        recorded = scanned.get(axis_id)
-        row = None if recorded is None else by_port.get(str(recorded["port"]))
-        if row is None:
-            continue
-        named = True
-        listed = row["mode"] == "values"
-        items = [item.strip() for item in row["value_text"].split(",")] if listed else []
-        authored = parse_scan_values(row["value_text"]) if listed else _range_values(row)
-        if len(authored) < 2:
-            continue
-        played = sorted({float(value) for value in recorded["values"]})
-        if len(played) < 2:
-            continue
-        first, last = played[0], played[-1]
-        lower, upper = float(chosen.lower), float(chosen.upper)
-        # The outermost points' own cells: half a step either side of each.
-        keeps_low = abs(lower - first) <= (played[1] - first) / 2 if not listed else lower <= first
-        keeps_high = abs(upper - last) <= (last - played[-2]) / 2 if not listed else upper >= last
-        if keeps_low and keeps_high:
-            continue
-        source_unit = context.get("axis_units", {}).get(axis_id)
-        if source_unit is None:
-            raise ValueError(f"selected scan axis {axis_id!r} has no recorded unit")
-        if not lower < upper:
-            raise ValueError(f"selected scan axis {axis_id!r}: the region has no width")
-        low, high = _bounds_in_row_unit(axis_id, row, (lower, upper), source_unit)
-        if listed:
-            kept = [item for item, value in zip(items, authored, strict=True) if low <= value <= high]
-            if not kept:
-                raise ValueError(
-                    f"selected scan axis {axis_id!r}: the region holds none of its listed values"
-                )
-            row["value_text"] = ", ".join(kept)
-        else:
-            # An end the region leaves in its outermost cell stays as the row has it.
-            low = min(authored[0], authored[-1]) if keeps_low else low
-            high = max(authored[0], authored[-1]) if keeps_high else high
-            if not low < high:
-                raise ValueError(f"selected scan axis {axis_id!r}: the region lies wholly past the end the row keeps")
-            start, stop = (low, high) if authored[0] <= authored[-1] else (high, low)
-            if "range" in row:
-                row["range"] = {"start": start, "stop": stop, "count": len(authored)}
-                row["values"] = []
-            else:
-                row["values"] = native("scan.range", start=start, stop=stop, count=len(authored))["values"]
-        changed = True
-    if not named:
+    units = context.get("axis_units", {})
+    scanned = [
+        {"id": axis_id, "port": str(recorded["port"]), "values": recorded["values"], "unit": units.get(axis_id)}
+        for axis_id, recorded in _scanned_axes(context).items()
+    ]
+    ranges = [
+        {"axis": str(getattr(chosen, "axis", "")), "lower": getattr(chosen, "lower", None), "upper": getattr(chosen, "upper", None)}
+        for chosen in getattr(selection, "ranges", ())
+    ]
+    selected = native("scan.select", document=draft.get("plan"), axes=scanned, ranges=ranges)
+    if not selected["named"]:
         return None
     # The draft asked about is the one the region was drawn over (the core's
     # panel_selection), so a region that now narrows nothing it names gives
     # that plan back as it was written.
-    return {"plan": json.dumps({"axes": rows}) if changed else draft.get("plan")}
+    return {"plan": json.dumps(selected["document"]) if selected["changed"] else draft.get("plan")}
 
 
 #: What a region drawn on a scan's plot does to that scan's plan.  A cell of a
