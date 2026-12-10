@@ -32,8 +32,8 @@ import {chinese,english,filled,rustLiterals,rustModules} from './rust-sentences.
 
 const N=32,C=299792458;
 const axis=name=>({reference:{kind:'axis',axis:name},thetaDeg:0,phiDeg:0});
-/** The 3D PGC example: the 852 nm tweezer along z, σ+σ− cooling pairs along x, y and z (a beam and its λ/4 reflection each), a
- * repump, B = 0, motion on at EXAMPLE_TEMPERATURE_UK. */
+/** The MOT example (called the 3D PGC until 2026-12-10): the 852 nm tweezer along z, σ+σ− cooling pairs along x, y and z (a
+ * beam and its λ/4 reflection each), a repump, B = 0, motion on at EXAMPLE_TEMPERATURE_UK. */
 const pgc=()=>exampleScene('mot');
 const roundtrip=scene=>validateScene(JSON.parse(JSON.stringify(scene)));
 /** The motion request of a scene's settings. */
@@ -529,13 +529,17 @@ test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ 
   const E=Object.fromEntries(analyze(field).ground.map(l=>[l.id,l.energyMHz])),raman=laserFrequencyMHz(f)-laserFrequencyMHz(g);
   for(const m of [-2,-1,0])assert.ok(Math.abs(raman-(E[`ground-2-${m+2}`]-E[`ground-2-${m}`]))<5e-3,`${raman} MHz against |2,${m}⟩ → |2,${m+2}⟩`);
   assert.ok(Math.abs(F2_LARMOR_MHZ_PER_G-.6996)<1e-4,`${F2_LARMOR_MHZ_PER_G} MHz/G`);
-  // 3D PGC in the field: the 1D PGC scene as it is, and a σ+σ− pair along +x and one along +y -- each a beam of the probe's
-  // power and waist, circular of positive handedness about its own k, and its reflection through the λ/4 plate --, of one
-  // frequency: the +y beam's is the +x beam's, which starts at the mean of the probe's and the PGC beam's. Across B each
-  // is π for half its power, σ+ and σ− for a quarter each.
+  // 3D PGC in the field: the 1D PGC scene as it is but for the probe's and the PGC beam's tilt -- exactly along ±z, B's
+  // axis: pure σ+ and σ− on B (the user's, 2026-12-10) --, and a σ+σ− pair along +x and one along +y -- each a beam of the
+  // probe's power and waist, circular of positive handedness about its own k, and its reflection through the λ/4 plate --,
+  // of one frequency: the +y beam's is the +x beam's, which starts at the mean of the probe's and the PGC beam's. Across B
+  // each is π for half its power, σ+ and σ− for a quarter each.
   const cube=scenes.pgc3d,[cx,cy]=['cool-x','cool-y'].map(id=>laser(cube,id)),side=['cool-x','cool-x-reflection','cool-y','cool-y-reflection'];
   assert.deepEqual(mirrors(cube),[['tweezer',null,null],['probe',null,null],['pgc',null,null],['repump',null,null],...side.map(id=>[id,id.endsWith('-reflection')?id.slice(0,6):null,id.endsWith('-reflection')?true:null])]);
-  assert.deepEqual(cube.fields,field.fields);for(const id of ['tweezer','probe','pgc','repump'])assert.deepEqual(laser(cube,id),laser(field,id),id);
+  assert.deepEqual(cube.fields,field.fields);for(const id of ['tweezer','repump'])assert.deepEqual(laser(cube,id),laser(field,id),id);
+  for(const id of ['probe','pgc'])assert.deepEqual({...laser(cube,id),direction:null},{...laser(field,id),direction:null},id);
+  assert.deepEqual([laser(cube,'probe').direction,laser(cube,'pgc').direction],[{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0},{reference:{kind:'axis',axis:'+z'},thetaDeg:180,phiDeg:180}]);
+  assert.deepEqual([vector(cube,'probe'),vector(cube,'pgc'),weights(cube,'probe'),weights(cube,'pgc')],[[0,0,1],[0,0,-1],[0,0,1],[1,0,0]]);
   assert.deepEqual([cx.frequency,cy.frequency],[D2(2,3,LAB.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),{base:{kind:'laser',id:'cool-x'},offsetMHz:0}]);
   const mean=(laserFrequencyMHz(f)+laserFrequencyMHz(g))/2;for(const l of [cx,cy])assert.ok(Math.abs(laserFrequencyMHz(l)-mean)<1e-6,`${l.id}: ${laserFrequencyMHz(l)} MHz against ${mean}`);
   assert.deepEqual(side.map(id=>vector(cube,id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0]]);

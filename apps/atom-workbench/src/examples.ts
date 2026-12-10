@@ -18,8 +18,8 @@ export const MOT={tweezerMW:3.5,tweezerWaistUm:1,coolingDetuningGamma:-6,cooling
  * 1.2 μm -- makes 828 μK at 4 mW, the depth linear in the power); the probe's power (mW), waist (μm), offset from
  * the zero-field F=2 → F′=3 line (MHz, red) and, in scene 2, its tilt from +z toward the tweezer's axis +x (°). */
 export const LAB={tweezerMW:7.25,probeMW:1,probeWaistUm:1000,probeOffsetMHz:-20,probeTiltDeg:4};
-/** Scenes 3 and 4: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and their common
- * axis's tilt from +z toward the tweezer's axis +x (°). */
+/** Scenes 3 and 4: the field (G) along +z; the probe's and the PGC beam's power (mW, the lab's 100 μW) and, in scene 3,
+ * their common axis's tilt from +z toward the tweezer's axis +x (°; scene 4's pair is along ±z exactly). */
 export const PGC1D={fieldG:3,powerMW:.1,tiltDeg:5};
 /** The ground F=2 Larmor frequency per gauss, MHz/G per Δm = 1: g_F μ_B/h with g_F = (g_J + 3 g_I)/4 ≈ 1/2
  * (F=2, I=3/2, J=1/2), the slope of the app's own ground Zeeman Hamiltonian (physics.ts) at low field. */
@@ -130,8 +130,9 @@ function pgc1dInField():Scene{
   return scene;
 }
 
-/** Scene 4, a 3D PGC in the field (the user's, 2026-12-10): scene 3 -- its field, tweezer, repump, probe and PGC beam
- * as they are -- with cooling light along the other two axes too: a beam along +x and one along +y, each retro-reflected
+/** Scene 4, a 3D PGC in the field (the user's, 2026-12-10): scene 3 -- its field, tweezer and repump as they are, its
+ * probe and PGC beam but exactly along ±z, B's axis, without scene 3's tilt (the user's, 2026-12-10): pure σ+ and σ− on
+ * B -- with cooling light along the other two axes too: a beam along +x and one along +y, each retro-reflected
  * by a mirror through a λ/4 plate passed twice (a σ+σ− pair, the MOT's retro-reflection), circular of positive
  * handedness about its own k, of the probe's power and waist. The two are one frequency, as in the lab: the +y beam's
  * is the +x beam's (its base, offset 0), so a scan of the +x beam's frequency moves both.
@@ -143,7 +144,10 @@ function pgc1dInField():Scene{
  * make a Raman resonance with the 1D pair, each where the lab sees the atoms cooled. They start at the mean,
  * −22.1 MHz from the zero-field F=2 → F′=3 line. */
 function pgc3dInField():Scene{
-  const scene=pgc1dInField(),probe=scene.lasers.find(laser=>laser.id==='probe')!;
+  const scene=pgc1dInField(),[probe,pgc]=['probe','pgc'].map(id=>scene.lasers.find(laser=>laser.id===id)!) as [Laser,Laser];
+  // Along +z and against it (θ′ = 0 and 180°): the opposite direction keeps the probe's frame x (direction.ts), so
+  // χ = +45° about the PGC beam's own k is σ− on B, as in scene 3.
+  probe.direction=axis('+z');pgc.direction=oppositeDirection(probe.direction);
   const beam=(id:string,name:string,along:AxisName,frequency:FrequencyExpr):Laser=>
     ({...structuredClone(probe),id,name,direction:axis(along),ellipticityDeg:45,polarizationAngleDeg:0,frequency});
   const x=beam('cool-x','冷却光 +x','+x',detuned(LAB.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG,2,3));
