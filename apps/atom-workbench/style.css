@@ -195,6 +195,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* Words where a result was shown fill the room it had (app.ts plotPlace). */
 .chart-surface.held > .empty-state { box-sizing: border-box; min-height: inherit; }
 .chart-caption.held:empty { display: flex; }
+/* Plots coming where none stood: the words under them come with them (app.ts plotPlace). */
+.chart-surface:has(> .plot-panels.waiting) + .chart-caption.deferred { display: none; }
 .empty-state .solver-readouts { margin: var(--row-gap) 0; text-align: left; }
 
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
