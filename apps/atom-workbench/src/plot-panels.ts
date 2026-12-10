@@ -10,10 +10,11 @@ import {Dialog} from '../../desktop/ui/src/fluent/index.js';
 import type {PlotDataset,PlotEvent,PlotSignal} from './plot-data.js';
 import type {Panel} from '../../desktop/ui/src/protocol.js';
 
-/** A panel on the board: its name (the card's), the signal it shows, its engine size preset and the unit its
- * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it).
- * `x`: the Point axis drawn along x, for a signal that is not among the result's Datasets (a scan's). */
-export interface PlotPanel {id:string;signal:string;size:string;xUnit?:string;x?:string}
+/** A panel on the board: its name (the card's), the signal it shows, its engine size preset, its title (in the picture)
+ * and the unit its time axis is shown in (the title and the unit are the Display settings' start; the operator's own
+ * change in Setting stands after it). `x`: the Point axis drawn along x, for a signal that is not among the result's
+ * Datasets (a scan's). */
+export interface PlotPanel {id:string;signal:string;size:string;title?:string;xUnit?:string;x?:string}
 /** A panel's region as it changed (zlc-plot service.rs `selections`): the panel, the signal it was drawn on and the
  * region in the plot's words (its selection document: `plot_kind`, `selector_kind`, `ranges` of `{axis, lower,
  * upper}`), null when it went. */
@@ -32,9 +33,9 @@ export class Plots {
   private readonly refusal=document.createElement('p');
   /** The plots' node: the host puts it where the plots stand. */
   readonly root=document.createElement('div');
-  /** The panels the page's view asked for: what each was placed with -- its signal and its time unit. Which panels
-   * stand is the page's alone (the board's host places them: a card has no × and no Remove). */
-  private placed=new Map<string,{signal:string;xUnit?:string}>();
+  /** The panels the page's view asked for: what each was placed with -- its signal, its title and its time unit. Which
+   * panels stand is the page's alone (the board's host places them: a card has no × and no Remove). */
+  private placed=new Map<string,{signal:string;title?:string;xUnit?:string}>();
   /** The Datasets last committed, as sent. */
   private committed='';
   /** The panels whose card holds its picture's room: the engine told its picture or the size it will be drawn at.
@@ -112,7 +113,8 @@ export class Plots {
       if(text!==this.committed){this.committed=text;this.transport.send({action:'run',...run});}
     }
     for(const panel of panels){
-      const old=this.placed.get(panel.id),parameters=panel.xUnit===undefined?{}:{x_display_unit:panel.xUnit};
+      const old=this.placed.get(panel.id),told=(title:boolean,unit:boolean)=>({...(title&&panel.title!==undefined?{title:panel.title}:{}),...(unit&&panel.xUnit!==undefined?{x_display_unit:panel.xUnit}:{})});
+      const parameters=told(true,true);
       // What each axis is in the picture is said, not left to the engine's choice: the Point axis is x and
       // the curves are groups, whatever the Point axis's role and however many curves there are.
       const point=panel.x??datasets?.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
@@ -120,9 +122,10 @@ export class Plots {
       if(!old){this.roomy.delete(panel.id);this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});}
       else{
         if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
-        if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});
+        const changed=told(old.title!==panel.title,old.xUnit!==panel.xUnit);
+        if(Object.keys(changed).length)this.transport.send({action:'configure',panel:panel.id,parameters:changed});
       }
-      this.placed.set(panel.id,{signal:panel.signal,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
+      this.placed.set(panel.id,{signal:panel.signal,...(panel.title===undefined?{}:{title:panel.title}),...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
     }
     this.measured();
   }

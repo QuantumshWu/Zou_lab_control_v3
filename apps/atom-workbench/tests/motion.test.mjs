@@ -24,7 +24,7 @@ import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-w
 import {prepareNativeSolve} from '../scripts/native-protocol.mjs';
 import {LOSS_CURVE,PLOT_LABELS,withPopulationGroups} from '../dist/js/atom-workbench/src/population-selection.js';
 import {TEMPERATURE_WINDOW,occupationWords} from '../dist/js/atom-workbench/src/motion-text.js';
-import {occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
+import {distributionData,occupationData,photonData,populationData,temperatureData} from '../dist/js/atom-workbench/src/plot-data.js';
 import {MOTION_DIAGNOSTICS,motionBlock,motionResult,v4Result} from './native-result.mjs';
 import {placeForPure,spherical} from './directions.mjs';
 import {existsSync,readFileSync} from 'node:fs';
@@ -452,6 +452,11 @@ test('温度与 n̄: a curve per axis and the total temperature; a plot\'s words
   // Dataset (no plot reads it): it is said in the accuracy words.
   assert.deepEqual([temperature.event.values[4],temperature.event.values[7]],[30,31]);assert.deepEqual(Object.keys(temperature.event).sort(),['ordinal','signal','values']);
   assert.equal(occupation.event.values[5],4.5);
+  // The names a plot typesets (mathtext: desktop-native plots.rs): n̄ and v_x; a density's unit per µm, or per m/s
+  // written s·m⁻¹ (m/s^-1 would read m/s⁻¹).
+  const [velocity,position]=[['momentum',0],['position',2]].map(([kind,axis])=>distributionData(result.timesUs,result.motion,kind,axis,[0]).declaration);
+  assert.deepEqual([occupation.declaration.value.name,velocity.point[0].name,velocity.point[0].unit,velocity.value.unit,position.point[0].name,position.point[0].unit,position.value.unit],
+    ['$\\bar{n}$','$v_x$','m/s','s*m^-1','z','um','um^-1']);
   // n̄ under half a quantum is a value like any other.
   const below=readMotion(d=>{for(const a of ['x','y','z'])d.motion.meanOccupation[a]=[-.2,.5,1.5];});assert.deepEqual(occupationData(below.timesUs,below.motion).event.values.slice(0,3),[-.2,-.2,-.2]);
 });

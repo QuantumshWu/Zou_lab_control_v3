@@ -2,6 +2,8 @@
 // lab's data model (crates/zlc-core: Repeat, Point and Cell domains of named axes, float64 values) with its one
 // event, as the plot service takes them (crates/zlc-plot host/service.rs `run`). What a plot draws -- axis and
 // value names, curve names, units -- is English and symbols, as in the lab's own panels; the page around it is not.
+// A name may be mathtext ($\bar{n}$, $v_x$): this program's plots typeset their labels as matplotlib reads text, a
+// unit's powers raised (desktop-native plots.rs; zlc-plot labels.rs `read_labels_as_mathtext`).
 // The page reads the solver's result once, strictly (solver-types.ts); these are that reading, reshaped, never a
 // second one. A time series has the result's actual samples as its Point axis and its curves as a Cell axis; a value
 // the result does not have (null) is absent in the Dataset, never a number.
@@ -73,9 +75,11 @@ export function temperatureData(timesUs:readonly number[],motion:MotionResult,ma
   return single('atom/temperature',timeAxis(timesUs),'axis',{name:'T',unit:'uK'},[...MOTION_AXES.map((axis,k)=>({label:axis,values:motion.temperatureUK[k]!})),
     {label:'Total',values:motion.temperatureTotalUK}],marks);
 }
+/** The name a plot shows for n̄ (mathtext). */
+export const OCCUPATION_NAME='$\\bar{n}$';
 /** n̄ on each lab axis. */
 export function occupationData(timesUs:readonly number[],motion:MotionResult):PlotDataset{
-  return single('atom/occupation',timeAxis(timesUs),'axis',{name:'n̄'},MOTION_AXES.map((axis,k)=>({label:axis,values:motion.meanOccupation[k]!})));
+  return single('atom/occupation',timeAxis(timesUs),'axis',{name:OCCUPATION_NAME},MOTION_AXES.map((axis,k)=>({label:axis,values:motion.meanOccupation[k]!})));
 }
 /** How the photons read: those emitted between each sample and the one before it, or all emitted since t = 0. */
 export type PhotonMode='interval'|'cumulative';
@@ -105,9 +109,9 @@ export const distributionSignal=(kind:DistributionKind,axis:number):string=>`ato
  * the axis's grid, a curve per time named by it. */
 export function distributionData(timesUs:readonly number[],motion:MotionResult,kind:DistributionKind,axis:number,listed:readonly number[],timeUnit?:DurationUnit):PlotDataset{
   const d=distributions(motion,kind,axis),name=MOTION_AXES[axis]!,velocity=kind==='momentum';
-  const x:PlotAxis={id:velocity?'velocity':'position',name:velocity?`v_${name}`:name,role:'coordinate',unit:velocity?'m/s':'um',values:[...d.grid]};
-  // A density per unit of the axis: the reciprocal of the axis's unit, as the data core spells a reciprocal
-  // (zlc-core units.rs `inverse_symbol`: the unit to the power -1).
-  return single(distributionSignal(kind,axis),x,'time',{name:'Probability density',unit:`${x.unit}^-1`},
+  const x:PlotAxis={id:velocity?'velocity':'position',name:velocity?`$v_${name}$`:name,role:'coordinate',unit:velocity?'m/s':'um',values:[...d.grid]};
+  // A density per unit of the grid: per µm, µm⁻¹, or per m/s, written s·m⁻¹ (the reciprocal of m/s spelled m/s^-1
+  // would read m/s⁻¹).
+  return single(distributionSignal(kind,axis),x,'time',{name:'Probability density',unit:velocity?'s*m^-1':'um^-1'},
     listed.map(i=>({label:`t = ${durationText(timesUs[d.samples[i]!]!,timeUnit)}`,values:density(d,i)})));
 }

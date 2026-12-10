@@ -6,6 +6,7 @@
 // here reads a range, a list or a link formula.
 import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
 import type {DynamicsResult,SolveStage} from './solver-types.js';
+import {OCCUPATION_NAME} from './plot-data.js';
 import type {MarkRecord,PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
 import {solveRefusal} from './tweezer.js';
@@ -51,7 +52,7 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
   const scan={axes:[...axes]},signal=(name:string,value:{name:string;unit?:string},curveAxis:string,curveLabels:string[]):PlotSignal=>({signal:name,storage:'finite',repeat:[],point:[],
     cell:[{id:'curve',name:curveAxis,role:'site',labels:curveLabels}],value:{...value,validity:['curve']},scan});
   return [...(motion?[signal(SCAN_SIGNALS.temperature,{name:'T',unit:'uK'},'axis',['Total']),signal(SCAN_SIGNALS.axes,{name:'T',unit:'uK'},'axis',[...MOTION_AXES]),
-    signal(SCAN_SIGNALS.occupation,{name:'n̄'},'axis',[...MOTION_AXES]),signal(SCAN_SIGNALS.photons,{name:'Photons'},'line',PHOTON_LINES)]:[]),
+    signal(SCAN_SIGNALS.occupation,{name:OCCUPATION_NAME},'axis',[...MOTION_AXES]),signal(SCAN_SIGNALS.photons,{name:'Photons'},'line',PHOTON_LINES)]:[]),
     signal(SCAN_SIGNALS.populations,{name:'Population'},'state',curves.map(id=>labels[id]??id))];
 }
 /** The events of the point at row `row` of the plan, the `ended`-th of the scan to end (from 0): the result's last

@@ -1439,7 +1439,7 @@ function renderScan():void{
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
-  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,x:`scan.${scan.axes[0]!.identity}`}]);
+  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,title:SCAN_TITLES[data],x:`scan.${scan.axes[0]!.identity}`}]);
 }
 /** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
 function curveLabels(a?:Analysis):Record<string,string>{
@@ -1458,6 +1458,12 @@ $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
  * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
 const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
+/** Each plot's title, in the picture above its axes: what it computes, in the plots' words (English, mathtext; the
+ * user's, 2026-12-10: "要有图的title显示计算的东西是什么"). A scan's values are each point's at the end of its run. */
+const SCAN_TITLES:Readonly<Record<ScanData,string>>={temperature:'Total temperature T at the end of the run',axes:'Temperature T per axis at the end of the run',
+  occupation:'Mean vibrational quantum number $\\bar{n}$ per axis at the end of the run',photons:'Scattered photons per atom over the run',populations:'Populations at the end of the run'};
+const PANEL_TITLES={populations:'Populations over time',temperature:'Temperature T per axis and total',photons:'Scattered photons per atom',
+  occupation:'Mean vibrational quantum number $\\bar{n}$ per axis',momentum:'Velocity distribution',position:'Position distribution about the focus'} as const;
 /** The choice is the scene's (`display.scan`, written only when it is not the total temperature); it may change
  * before a scan or after one: a scan solves each point whole, as a single solve, whatever is shown. */
 const scanDataControl=new Segmented(value=>{
@@ -1567,9 +1573,9 @@ function renderDynamics(a:Analysis):void{
   const populationMarks=markRecord(sampleErrors(raw!)?sampleBeyond(raw!):[],sampleUnread(raw!));
   const datasets:PlotDataset[]=[populationData(times,result!.populations,ids,{...labels,...PLOT_LABELS},populationMarks),...(motion?[temperatureData(times,motion,markRecord([],temperatureUnread(motion))),...(photons?[photons]:[]),occupationData(times,motion),
     ...(['momentum','position'] as const).flatMap(kind=>MOTION_AXES.map((_,axis)=>distributionData(times,motion,kind,axis,listedOf(kind,axis),d.durationUnit)))]:[])];
-  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string):PlotPanel=>({id,signal,size:PLOT_SIZE,xUnit});
-  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature'),...(photons?[series('Photons','atom/photons')]:[]),series('Occupation','atom/occupation')]
-    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE}]:[series('Populations','atom/populations')];
+  const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string,title:string):PlotPanel=>({id,signal,size:PLOT_SIZE,title,xUnit});
+  const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature',PANEL_TITLES.temperature),...(photons?[series('Photons','atom/photons',PANEL_TITLES.photons)]:[]),series('Occupation','atom/occupation',PANEL_TITLES.occupation)]
+    :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE,title:PANEL_TITLES[distribution]}]:[series('Populations','atom/populations',PANEL_TITLES.populations)];
   plotPlace();plots.show(datasets,panels);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
   // regime (where it is short of its targets the plots shade; no words on the plots name the shading).

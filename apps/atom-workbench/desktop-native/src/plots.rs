@@ -22,8 +22,11 @@ pub fn page_error(command:&Value)->bool{
     if command["action"]!="frontend_error"{return false;}
     eprintln!("Plot page: {}",command["error"].as_str().unwrap_or_default());true
 }
-/// The plot service of this program: with the plots, it answers the parameter scan's plan (scan.rs).
-fn service()->Service{Service::new().answering(Box::new(crate::scan::query))}
+/// The plot service of this program: with the plots, it answers the parameter scan's plan (scan.rs). Its labels are
+/// mathtext: the page's names write `$\bar{n}$` and `$v_x$` (plot-data.ts), and a unit's powers are raised (µm⁻¹).
+/// No text the operator typed reaches them: a scan's knob is named by its symbols (scan-parameters.ts), and a
+/// curve's own label is shown literally, in its readout.
+fn service()->Service{zlc_plot::render::labels::read_labels_as_mathtext();Service::new().answering(Box::new(crate::scan::query))}
 /// The plots' own thread: each command to its end, in turn, its answer given to `deliver`.
 pub fn spawn(deliver:impl Fn(Answer)+Send+'static)->mpsc::Sender<Value>{
     let(sender,receiver)=mpsc::channel::<Value>();
