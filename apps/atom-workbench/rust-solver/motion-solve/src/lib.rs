@@ -106,10 +106,12 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
             })
             .collect();
         drop(tx);
-        // Each point's clock, from its first message on.
+        // Each point's clock, from its first message on. The points under way are looked at once a `ROUND` at least,
+        // and after every message: each one's round sent where it changed (`messages`, the round).
         let mut clocks: Vec<Option<Clock>> = vec![None; requests.len()];
         loop {
-            let left = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::ALIVE);
+            let alive = clocks.iter().flatten().map(Clock::left).min().unwrap_or(motion_core::units::ALIVE);
+            let left = alive.min(messages::ROUND);
             match rx.recv_timeout(left) {
                 Ok((point, Event::Message(message))) => {
                     clocks[point].get_or_insert_with(|| Clock::new(messages::evidence())).sent(&message);
@@ -133,6 +135,15 @@ pub(crate) fn batch_seeded(requests: &[Request], seed: u64, send: &mut dyn FnMut
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let now = Instant::now();
+            for (point, clock) in clocks.iter_mut().enumerate() {
+                let Some(clock) = clock.as_mut() else { continue };
+                if let Some((stage, round)) = clock.round_due(paces[point].round(), now) {
+                    let message = Message::Round(stage, round);
+                    clock.sent(&message);
+                    send(point, Event::Message(message));
+                }
             }
         }
         for lane in lanes {

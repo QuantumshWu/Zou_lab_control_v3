@@ -64,3 +64,25 @@ fn a_round_counts_the_steps_trajectories_so_far() {
     out.read(None);
     assert_eq!(pace.round(), Some(Round { ran: 322, over_target: None }), "no number: none");
 }
+
+/// A round goes out where it changed since the last one sent, a `ROUND` after it at least, and only under a stage; one
+/// that has not changed (a stuck worker's) never does.
+#[test]
+fn a_round_goes_out_when_it_changed_at_most_once_a_second() {
+    let mut clock = Clock::new(0);
+    let (start, round) = (clock.last, |ran| Some(Round { ran, over_target: None }));
+    assert_eq!(clock.round_due(round(8), start), None, "no stage yet");
+    clock.sent(&Message::Stage(Stage::Scout { rung: 0, tau: 1.0 }));
+    assert_eq!(clock.round_due(None, start), None, "nothing counted yet");
+    let first = clock.round_due(round(8), start).expect("the first round");
+    clock.sent(&Message::Round(first.0, first.1));
+    let at = clock.last;
+    assert_eq!(clock.round_due(round(16), at + ROUND / 2), None, "changed, but within a second of the last");
+    let next = Some((Stage::Scout { rung: 0, tau: 1.0 }, Round { ran: 16, over_target: None }));
+    assert_eq!(clock.round_due(round(16), at + ROUND), next);
+    assert_eq!(clock.round_due(round(8), at + ROUND * 30), None, "unchanged: never, however long");
+    let product = Stage::Product { rung: 0, tau: 1.0 };
+    clock.sent(&Message::Stage(product));
+    let over = Some(Round { ran: 8, over_target: Some(1.5) });
+    assert_eq!(clock.round_due(over, at + ROUND * 2), Some((product, over.unwrap())), "the stop's number alone changed");
+}

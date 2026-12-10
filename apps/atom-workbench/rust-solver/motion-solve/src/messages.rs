@@ -13,8 +13,11 @@
 //!   -- the scout's and the pilot's run in the step (counted by `Runner`, a change of rung included), the product's
 //!   those its result rests on, from the pilot's level on --, only growing within a step; and in the product the
 //!   stop's own number, its chased looks' largest total over target (`Ledger::tightest`) as the newest ledger read it
-//!   (a batch's, or a checkpoint's between). It is told to the course of a running solve alone (adapter.rs `stage`),
-//!   kept nowhere, and no decision reads it.
+//!   (a batch's, or a checkpoint's between). The caller's thread sends it whenever it differs from the point's last
+//!   one sent, at most once a `ROUND` (`Clock::round_due`), looking at every point under way at least once a `ROUND`
+//!   and after every message it passes on; the liveness resend carries it too. A stuck worker's round does not change,
+//!   so it sends none, and the UI's wait still catches it. It is told to the course of a running solve alone
+//!   (adapter.rs `stage`), kept nowhere, and no decision reads it.
 //!
 //! The worker sends through `Outbox` (a channel to the caller's thread), which drops a stage equal to the last one
 //! sent; the caller's thread sends what arrives and keeps the `Clock`. In a batch (`solve_batch`) every point has its
@@ -111,6 +114,10 @@ impl Pace {
     }
 }
 
+/// The shortest interval between two rounds of a point (module documentation): the course's count turns at most
+/// once a second. Decides no computation.
+pub(crate) const ROUND: Duration = Duration::from_secs(1);
+
 /// The caller thread's clock for the messages.
 #[derive(Clone, Debug)]
 pub(crate) struct Clock {
@@ -118,12 +125,24 @@ pub(crate) struct Clock {
     pub stage: Option<Stage>,
     /// The evidence of work (`evidence`) at the last resend.
     pub nodes: u64,
+    /// The last round sent and when.
+    told: Option<(Round, Instant)>,
 }
 
 impl Clock {
     /// A clock started now at the evidence `nodes`.
     pub fn new(nodes: u64) -> Clock {
-        Clock { last: Instant::now(), stage: None, nodes }
+        Clock { last: Instant::now(), stage: None, nodes, told: None }
+    }
+    /// The round to send at `now` (module documentation): `round`, the point's round now, with the current stage,
+    /// where there is a stage, the round differs from the last one sent and a `ROUND` has passed since it. Decides no
+    /// computation.
+    pub fn round_due(&self, round: Option<Round>, now: Instant) -> Option<(Stage, Round)> {
+        let (stage, round) = (self.stage?, round?);
+        match self.told {
+            Some((told, at)) if told == round || now.duration_since(at) < ROUND => None,
+            _ => Some((stage, round)),
+        }
     }
     /// Whether `ALIVE` has passed since the last message (spec §6). Decides no computation.
     pub fn due(&self) -> bool {
@@ -137,11 +156,13 @@ impl Clock {
     pub fn left(&self) -> Duration {
         ALIVE.saturating_sub(self.last.elapsed())
     }
-    /// A message was sent now: the clock restarts and a stage becomes the current one.
+    /// A message was sent now: the clock restarts, a stage becomes the current one, a round the last one told.
     pub fn sent(&mut self, message: &Message) {
         self.last = Instant::now();
-        if let Message::Stage(stage) = message {
-            self.stage = Some(*stage);
+        match message {
+            Message::Stage(stage) => self.stage = Some(*stage),
+            Message::Round(_, round) => self.told = Some((*round, self.last)),
+            Message::Checkpoint(..) => {}
         }
     }
     /// The stage to resend when due: the current stage, only when the evidence of work grew since the last resend
