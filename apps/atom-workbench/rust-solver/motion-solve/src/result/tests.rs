@@ -38,10 +38,22 @@ fn totals_take_the_worst_look_in_the_contracts_units() {
     assert_eq!(t.population, Some(Total { error: 0.02, target: 0.05 }));
     assert_eq!(t.temperature, Some(Total { error: 0.1, target: 0.2 }), "relative to T at its output");
     assert_eq!(totals(&[], &[]), Totals { population: None, temperature: None }, "none looked at: no stand-in");
-    // A look its range settles takes no part: its error is the range's bound (the ledger's hint names it).
+    // A look its range settles takes no part, as in the items.
     let settled = Look { account: Account { model: 30.0, step: f64::NAN, statistics: 0.0, target: 40.0, range: 35.0 }, ..looks[2] };
     assert_eq!(totals(&[looks[2], settled], &[Some(0.0), Some(5.0), Some(10.0)]).temperature, Some(Total { error: 0.1, target: 0.2 }));
     assert_eq!(totals(&[settled], &[Some(0.0), Some(5.0), Some(10.0)]).temperature, None);
+}
+
+/// T is withheld where its look is given by its range alone (`Look::range_only`: a part unread, or the parts no
+/// smaller than the range) -- not where the range settles a look whose parts are the smaller, not where there is no
+/// range, never for a row, never past the outputs.
+#[test]
+fn t_its_range_alone_gives_is_withheld() {
+    use motion_stats::{Account, Look, Read};
+    let read = Read { x: 0.0, se: 0.0, nu: 1.0 };
+    let t = |output, step, range| Look { output, quantity: Quantity::Temperature, account: Account { model: 1.0, step, statistics: 2.0, target: 50.0, range }, read };
+    let looks = [t(1, f64::NAN, 40.0), t(2, 2.0, 40.0), t(3, f64::NAN, f64::INFINITY), t(4, 100.0, 40.0), Look { quantity: Quantity::Row(0), ..t(5, f64::NAN, 40.0) }, t(9, f64::NAN, 40.0)];
+    assert_eq!(withheld(&looks, 6), [false, true, false, false, true, false]);
 }
 
 /// A look without an estimate (no target, no a-priori part: fewer than two atoms held) takes no part in the totals;

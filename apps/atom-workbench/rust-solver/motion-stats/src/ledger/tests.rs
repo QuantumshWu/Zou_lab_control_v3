@@ -13,6 +13,7 @@ fn an_account_totals_in_quadrature() {
 
 /// A look its range settles (`Account::range`): its whole error the smaller of its parts and R, R where a part is
 /// unread -- within its target, neither beyond nor unread; with no range the parts alone, an unread part unread still.
+/// Where R is the whole error the range alone gives it (`Look::range_only`), and the hint names those outputs alone.
 #[test]
 fn a_range_bounds_the_whole_account() {
     let settled = |step: f64| Account { model: 1.0, step, statistics: 2.0, target: 50.0, range: 40.0 };
@@ -21,13 +22,19 @@ fn a_range_bounds_the_whole_account() {
     assert_eq!(settled(100.0).total(), 40.0, "the range the smaller");
     let look = Look { output: 3, quantity: Quantity::Temperature, account: settled(f64::NAN), read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
     assert!(!look.unread() && !look.beyond() && look.estimated() && look.settled());
-    let mut ledger = Ledger::new(vec![look, Look { output: 4, ..look }, Look { output: 5, ..look }]);
+    // Given by the range alone where it is the whole error: a part unread, or the parts no smaller.
+    assert!(look.range_only());
+    assert!(Look { account: settled(100.0), ..look }.range_only(), "the range the smaller");
+    let read = Look { output: 6, account: settled(2.0), ..look };
+    assert!(read.settled() && !read.range_only(), "the parts the smaller: a reading like any other");
+    let mut ledger = Ledger::new(vec![look, Look { output: 4, ..look }, Look { output: 5, ..look }, read]);
     ledger.flag(&|_| "温度");
     assert_eq!(ledger.stop(), Verdict::Within);
     assert!(ledger.flagged.is_none());
-    assert_eq!(ledger.hints, ["输出 3–5：留在光阱中的原子很少，温度的误差以阱深为界"]);
+    assert_eq!(ledger.hints, ["输出 3–5：留在光阱中的原子太少，不给温度（只知道它不超过阱深的 2/3）"]);
     let open = Account { range: f64::INFINITY, ..settled(f64::NAN) };
     assert!(open.total().is_nan(), "no range: unread stays unread");
+    assert!(!Look { account: open, ..look }.range_only(), "no range: not the range's");
 }
 
 /// The stop (FINAL §2.8): within when every look's whole account √(A² + c² + S²) is within its target, beyond when one

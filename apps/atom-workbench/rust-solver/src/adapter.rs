@@ -39,7 +39,9 @@
 //!   `Tally::photons`; null where no trajectory is counted; under no target, no error; read by the app's photon
 //!   panel, motion-chart.ts `photonSeries`); the trajectories and the run's step. A held atoms' value with no
 //!   estimate -- T and T_total with fewer than two atoms held, n̄ with none -- is null with its error, never zero or
-//!   the value before (the ledger's hints name those outputs). No mean velocity or push is given (the user,
+//!   the value before (the ledger's hints name those outputs); so are T, T_total, its error and n̄ where T's range
+//!   alone gives it (motion-solve `result::withheld`: so few atoms held that T is known only to lie below two thirds of
+//!   the trap's depth), no shortfall either (`motion_short`: its look is within its target). No mean velocity or push is given (the user,
 //!   2026-12-04: neither is a controlled output). Every output but the loss and the rows describes the atom still
 //!   held.
 //! - `meanHorizons`, of an atom held at the focus whose request asks the long-time means: one entry per standard T

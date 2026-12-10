@@ -529,7 +529,8 @@ pub(crate) const STEP_SHORT: &str = "步长误差未达到目标";
 /// its largest share of its target over the looks that have an estimate (`Look::estimated`); none where one of them
 /// has no number for that part -- unread: what has no number is none, never zero. A look with nothing to estimate (a
 /// held atoms' quantity with fewer than two atoms held) is no part of an item, nor is one its range settles
-/// (`Look::settled`: its error the range's bound, none of these parts; the ledger's hint says it). Reader: the app's
+/// (`Look::settled`: within its target whatever its parts, in no decision; where its range alone gives it, no value is
+/// given at all, result.rs `withheld`, and the ledger's hint says it). Reader: the app's
 /// table alone (adapter.rs `approximations`); no stop and no account reads it.
 pub(crate) fn items(looks: &[Look]) -> Vec<Item> {
     // A part unread at one look is unread: the largest of the others would be taken for the item's (before the pilot

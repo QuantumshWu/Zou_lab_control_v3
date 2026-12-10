@@ -7,7 +7,9 @@
 //!   - c: the step error the pilot read at the output;
 //!   - S: the output's own statistical interval.
 //!   - R, where the quantity's range settles the look: the most its whole error can be, the quantity lying in a known
-//!     range -- E is then the smaller of √(A² + c² + S²) and R, a part unread included (`Account::range`).
+//!     range -- E is then the smaller of √(A² + c² + S²) and R, a part unread included (`Account::range`). Where R is
+//!     the whole error (`Look::range_only`) the estimate says nothing its range does not: the result gives no value
+//!     there (motion-solve `result::withheld`).
 //! - **Stop** (FINAL_8state_pipeline §2.8): every look -- every quantity under a target at every output after t = 0 --
 //!   has its whole account within its target, √(A² + c² + S²) ≤ ε, S the look's own interval: the error the result
 //!   shows. No look passes on a lower end of its SE.
@@ -98,10 +100,14 @@ pub struct Ledger {
 }
 
 impl Account {
+    /// √(A² + c² + S²), the parts' whole: no number where a part is unread. Work: 5 + `DIVISION`.
+    pub fn parts(&self) -> f64 {
+        (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt()
+    }
     /// E = √(A² + c² + S²), no more than R where the range settles the look (`range`): R where a part is unread, the
     /// smaller where both are numbers. Work: 7 + `DIVISION`.
     pub fn total(&self) -> f64 {
-        let parts = (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt();
+        let parts = self.parts();
         if self.range.is_finite() {
             parts.min(self.range)
         } else {
@@ -132,6 +138,13 @@ impl Look {
     pub fn settled(&self) -> bool {
         self.account.range.is_finite()
     }
+    /// Given by its range alone: settled, and R its whole error -- a part unread, or the parts no smaller than R. The
+    /// estimate then says nothing the range does not (for T: that it lies between zero and two thirds of the trap's
+    /// depth, motion-solve `looks::settled`), so the result gives no value there (motion-solve `result::withheld`) and
+    /// `flag`'s hint names the output. A settled look whose parts are the smaller is a reading like any other.
+    pub fn range_only(&self) -> bool {
+        self.settled() && !(self.account.parts() < self.account.range)
+    }
 }
 
 impl Ledger {
@@ -145,8 +158,9 @@ impl Ledger {
     /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
     /// of its target; a hint naming the outputs with an unread look that has an estimate and which part it lacks; a
     /// hint naming the outputs whose held atoms' quantities have no estimate at all (fewer than two atoms held there:
-    /// neither value nor error); a hint naming the outputs whose looks their range settles (`Look::settled`: the error
-    /// shown is the range's bound, not a reading). `name` a quantity in words. Work: a few per look.
+    /// neither value nor error); a hint naming the outputs whose looks their range alone gives (`Look::range_only`: no
+    /// value given there, the estimate saying nothing the range does not). `name` a quantity in words. Work: a few per
+    /// look.
     pub fn flag(&mut self, name: &dyn Fn(Quantity) -> &'static str) {
         let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         if let Some(worst) = beyond.iter().max_by(|x, y| (x.account.total() / x.account.target).total_cmp(&(y.account.total() / y.account.target))) {
@@ -199,13 +213,13 @@ impl Ledger {
                 kinds_of(&none).join("、")
             ));
         }
-        // An error its range bounds is said as that: a wide error bar there is the range's, not a shortfall.
-        let settled: Vec<&Look> = self.looks.iter().filter(|l| l.settled()).collect();
-        if !settled.is_empty() {
+        // A value its range alone gives is not given, and said as that: no shortfall, as nothing to estimate is none.
+        let ranged: Vec<&Look> = self.looks.iter().filter(|l| l.range_only()).collect();
+        if !ranged.is_empty() {
             self.hints.push(format!(
-                "输出 {}：留在光阱中的原子很少，{}的误差以阱深为界",
-                in_words(&outputs_of(&settled)),
-                kinds_of(&settled).join("、")
+                "输出 {}：留在光阱中的原子太少，不给{}（只知道它不超过阱深的 2/3）",
+                in_words(&outputs_of(&ranged)),
+                kinds_of(&ranged).join("、")
             ));
         }
     }
