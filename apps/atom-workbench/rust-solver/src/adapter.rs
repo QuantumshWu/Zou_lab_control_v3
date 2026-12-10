@@ -20,9 +20,10 @@
 //!   `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
 //!   output where the total T is beyond its target or unread makes it partial as well, its `reason` saying so --
 //!   `motion_short`.
-//!   `endErrors`: the last sample's error of each state (`states`, 32) and of the loss (`loss`) -- that look's
-//!   whole account, a state's grown by its own change in the projection; null where unread or without a look (an atom
-//!   held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
+//!   The loss is reported, under no target: no sample's error, no state, no `beyond` reads it.
+//!   `endErrors`: the last sample's error of each state (`states`, 32) and of the loss (`loss`, the ledger's reported
+//!   look) -- that look's whole account, a state's grown by its own change in the projection; null where unread or
+//!   without a look (an atom held at the focus has no loss). Reader: the scan's error bars (src/scan.ts `scanEvents`).
 //! - `diagnostics`: `engine`, `traceError` -- |ΣP + L − 1| -- and `initialStateError` of the rows before the
 //!   projection, `elapsedMs`, `method`, `approximations`: the ledger -- `totals`, `items` (each part's largest share of
 //!   its target, `estimate` null where the part is unread: read by the app's table alone), `flagged` (what is beyond
@@ -38,7 +39,9 @@
 //!   `Tally::photons`; null where no trajectory is counted; under no target, no error; read by the app's photon
 //!   panel, motion-chart.ts `photonSeries`); the trajectories and the run's step. A held atoms' value with no
 //!   estimate -- T and T_total with fewer than two atoms held, n̄ with none -- is null with its error, never zero or
-//!   the value before (the ledger's hints name those outputs). No mean velocity or push is given (the user,
+//!   the value before (the ledger's hints name those outputs); so are T, T_total, its error and n̄ where T's range
+//!   alone gives it (motion-solve `result::withheld`: so few atoms held that T is known only to lie below two thirds of
+//!   the trap's depth), no shortfall either (`motion_short`: its look is within its target). No mean velocity or push is given (the user,
 //!   2026-12-04: neither is a controlled output). Every output but the loss and the rows describes the atom still
 //!   held.
 //! - `meanHorizons`, of an atom held at the focus whose request asks the long-time means: one entry per standard T
@@ -266,22 +269,23 @@ fn result(request: &Request, named_mean: f64, initial: &[f64], solution: &Soluti
             "scope": {"states": STATES, "samples": times.len(), "groups": groups.iter().map(|g| &g.name).collect::<Vec<_>>()}});
         // The end's errors, one a state and the loss's (`endErrors`): each look's whole account at the last sample, a
         // state's grown by its own change in the projection; null where the look is unread or there is none. `groups`:
-        // each F manifold's sum, and the excited states', with its own account (the ledger's derived looks, `motion_solve::row_groups`' order),
-        // grown by the sum's change in the projection.
+        // each F manifold's sum, and the excited states', with its own account (the ledger's reported looks, `motion_solve::row_groups`' order),
+        // grown by the sum's change in the projection; the loss's its reported look's.
+        let last = times.len() - 1;
+        let total = |looks: &[motion_stats::Look], q: Quantity| looks.iter().find(|l| l.output == last && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
+        let reported = |q: Quantity| total(&solution.approximations.reported, q);
         let derived: serde_json::Map<String, Value> = motion_solve::row_groups(&request.states)
             .into_iter()
             .enumerate()
             .map(|(g, (name, members))| {
-                let look = solution.approximations.derived.iter().find(|l| l.quantity == Quantity::Group(g));
-                let moved = members.iter().map(|&s| populations[times.len() - 1][s] - rows[times.len() - 1][s]).sum::<f64>().abs();
-                (name, json!(look.map(|l| l.account.total()).filter(|e| e.is_finite()).map(|e| e + moved)))
+                let moved = members.iter().map(|&s| populations[last][s] - rows[last][s]).sum::<f64>().abs();
+                (name, json!(reported(Quantity::Group(g)).map(|e| e + moved)))
             })
             .collect();
-        let last = times.len() - 1;
-        let of = |q: Quantity| solution.approximations.looks().iter().find(|l| l.output == last && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
+        let of = |q: Quantity| total(solution.approximations.looks(), q);
         if last > 0 {
             let states: Vec<Option<f64>> = (0..STATES).map(|s| of(Quantity::Row(s)).map(|e| e + (populations[last][s] - rows[last][s]).abs())).collect();
-            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": of(Quantity::Loss), "groups": derived});
+            result["populationAccuracy"]["endErrors"] = json!({"states": states, "loss": reported(Quantity::Loss), "groups": derived});
         }
     }
     if !solution.means.is_empty() {
@@ -654,6 +658,9 @@ mod tests {
         let mut solution = engine::solve(&request, &mut |_| {}).unwrap();
         let within = result(&request, MEAN_HORIZONS_US[1], &initial, &solution, &groups, None, Instant::now()).unwrap();
         assert_eq!(within["populationAccuracy"]["status"], json!("estimated-converged"), "{}", within["populationAccuracy"]);
+        // The loss is reported, under no target: no look of the family, its error bar its reported look's.
+        assert!(solution.approximations.looks().iter().all(|l| l.quantity != Quantity::Loss));
+        assert!(within["populationAccuracy"]["endErrors"]["loss"].is_number(), "{}", within["populationAccuracy"]["endErrors"]);
         let mut looks: Vec<Look> = solution.approximations.looks().to_vec();
         let k = looks.iter().position(|l| l.quantity == Quantity::Temperature && l.output == 2).expect("a total T look at output 2");
         looks[k].account.step = f64::NAN;
@@ -674,7 +681,7 @@ mod tests {
         let look = |output: usize, total: f64, target: f64| Look {
             output,
             quantity: Quantity::Temperature,
-            account: Account { model: total, step: 0.0, statistics: 0.0, target },
+            account: Account { model: total, step: 0.0, statistics: 0.0, target, range: f64::INFINITY },
             read: Read { x: 0.0, se: 0.0, nu: 1.0 },
         };
         let (within, beyond, unread, nothing) = (look(1, 1.0, 2.0), look(2, 3.0, 2.0), look(3, f64::NAN, 2.0), look(4, f64::NAN, f64::NAN));

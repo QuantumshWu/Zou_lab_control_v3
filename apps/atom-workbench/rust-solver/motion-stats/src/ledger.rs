@@ -6,6 +6,10 @@
 //!     table deviation;
 //!   - c: the step error the pilot read at the output;
 //!   - S: the output's own statistical interval.
+//!   - R, where the quantity's range settles the look: the most its whole error can be, the quantity lying in a known
+//!     range -- E is then the smaller of √(A² + c² + S²) and R, a part unread included (`Account::range`). Where R is
+//!     the whole error (`Look::range_only`) the estimate says nothing its range does not: the result gives no value
+//!     there (motion-solve `result::withheld`).
 //! - **Stop** (FINAL_8state_pipeline §2.8): every look -- every quantity under a target at every output after t = 0 --
 //!   has its whole account within its target, √(A² + c² + S²) ≤ ε, S the look's own interval: the error the result
 //!   shows. No look passes on a lower end of its SE.
@@ -18,17 +22,20 @@
 
 use crate::decide::{Read, Verdict};
 
-/// A quantity under a target.
+/// A quantity the solve reads: under a target (the rows, the total T) or reported alone (the loss, a group's sum).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantity {
     /// The shown row of a model state.
     Row(usize),
+    /// The loss: a reported quantity -- read and booked at every output after t = 0 from the same evidence as the
+    /// rows, in no decision and in no ledger's looks (`Ledger::reported`). Its account's `target` is the rows', the
+    /// unit its step error is read in.
     Loss,
     /// The total temperature.
     Temperature,
-    /// A group of shown rows' sum (the solve's g-th group, an F manifold's population): a derived quantity -- read and
+    /// A group of shown rows' sum (the solve's g-th group, an F manifold's population): a reported quantity -- read and
     /// booked from the same evidence as the rows at the last output, with no target of its own, in no decision and in
-    /// no ledger's looks (`Ledger::derived`). Its account's `target` is the rows', the unit its step error is read in.
+    /// no ledger's looks (`Ledger::reported`). Its account's `target` is the rows', the unit its step error is read in.
     Group(usize),
 }
 
@@ -43,6 +50,10 @@ pub struct Account {
     pub statistics: f64,
     /// The target ε.
     pub target: f64,
+    /// R, the range's bound on the whole error where it settles the look (within the target: the quantity's range
+    /// alone holds it there, whatever the step and the count); infinite elsewhere -- a range beyond the target says
+    /// nothing the parts do not, and the look is booked on its parts alone. Writer: motion-solve `looks::settled`.
+    pub range: f64,
 }
 
 /// One look: a quantity at an output with its account and its reading (spec §6).
@@ -83,15 +94,25 @@ pub struct Ledger {
     pub note: Option<String>,
     /// Every look the stop and the flags are taken on.
     looks: Vec<Look>,
-    /// The derived quantities' looks (`Quantity::Group`): their accounts alone -- in no stop, flag, item or total.
-    /// Reader: the adapter's `endErrors.groups`.
-    pub derived: Vec<Look>,
+    /// The reported quantities' looks (`Quantity::Loss` at every output, `Quantity::Group` at the last): their
+    /// accounts alone -- in no stop, flag, item or total. Readers: the adapter's `endErrors.loss` and `endErrors.groups`.
+    pub reported: Vec<Look>,
 }
 
 impl Account {
-    /// E = √(A² + c² + S²). Work: 6 + `DIVISION`.
-    pub fn total(&self) -> f64 {
+    /// √(A² + c² + S²), the parts' whole: no number where a part is unread. Work: 5 + `DIVISION`.
+    pub fn parts(&self) -> f64 {
         (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt()
+    }
+    /// E = √(A² + c² + S²), no more than R where the range settles the look (`range`): R where a part is unread, the
+    /// smaller where both are numbers. Work: 7 + `DIVISION`.
+    pub fn total(&self) -> f64 {
+        let parts = self.parts();
+        if self.range.is_finite() {
+            parts.min(self.range)
+        } else {
+            parts
+        }
     }
 }
 
@@ -112,20 +133,34 @@ impl Look {
     pub fn estimated(&self) -> bool {
         !self.account.target.is_nan()
     }
+    /// Settled by its range (`Account::range`): within its target whatever its step and its count, so in no decision
+    /// of either -- no trajectory count chases it, no step is chosen on it.
+    pub fn settled(&self) -> bool {
+        self.account.range.is_finite()
+    }
+    /// Given by its range alone: settled, and R its whole error -- a part unread, or the parts no smaller than R. The
+    /// estimate then says nothing the range does not (for T: that it lies between zero and two thirds of the trap's
+    /// depth, motion-solve `looks::settled`), so the result gives no value there (motion-solve `result::withheld`) and
+    /// `flag`'s hint names the output. A settled look whose parts are the smaller is a reading like any other.
+    pub fn range_only(&self) -> bool {
+        self.settled() && !(self.account.parts() < self.account.range)
+    }
 }
 
 impl Ledger {
     /// The ledger of the looks (spec §6). Precondition: the looks are the family -- every output after t = 0 and
     /// every quantity under a target there, a held atoms' quantity with no estimate among them (`Look::estimated`) --,
-    /// each account and target in its quantity's unit (the rows and the loss absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
+    /// each account and target in its quantity's unit (the rows absolute, the total T in µK). Guarantee: no flags (`flag` writes them); `items` empty and `note` none, for the
     /// caller's approximations and setup. Work: none counted.
     pub fn new(looks: Vec<Look>) -> Ledger {
-        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks, derived: vec![] }
+        Ledger { items: vec![], flagged: None, hints: vec![], note: None, looks, reported: vec![] }
     }
     /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
     /// of its target; a hint naming the outputs with an unread look that has an estimate and which part it lacks; a
     /// hint naming the outputs whose held atoms' quantities have no estimate at all (fewer than two atoms held there:
-    /// neither value nor error). `name` a quantity in words. Work: a few per look.
+    /// neither value nor error); a hint naming the outputs whose looks their range alone gives (`Look::range_only`: no
+    /// value given there, the estimate saying nothing the range does not). `name` a quantity in words. Work: a few per
+    /// look.
     pub fn flag(&mut self, name: &dyn Fn(Quantity) -> &'static str) {
         let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         if let Some(worst) = beyond.iter().max_by(|x, y| (x.account.total() / x.account.target).total_cmp(&(y.account.total() / y.account.target))) {
@@ -176,6 +211,15 @@ impl Ledger {
                 "输出 {}：留在光阱中的原子少于两个，没有{}",
                 in_words(&outputs_of(&none)),
                 kinds_of(&none).join("、")
+            ));
+        }
+        // A value its range alone gives is not given, and said as that: no shortfall, as nothing to estimate is none.
+        let ranged: Vec<&Look> = self.looks.iter().filter(|l| l.range_only()).collect();
+        if !ranged.is_empty() {
+            self.hints.push(format!(
+                "输出 {}：留在光阱中的原子太少，不给{}（只知道它不超过阱深的 2/3）",
+                in_words(&outputs_of(&ranged)),
+                kinds_of(&ranged).join("、")
             ));
         }
     }

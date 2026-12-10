@@ -134,6 +134,18 @@ pub fn share_move(share: f64, kinetic_max: f64, mean_norm: f64) -> f64 {
     w * (a + far) * (a + far) / KT_PER_UK
 }
 
+/// The held atoms' ceiling of the total T (µK): (2/3)·K_max/k_B, K_max the bound set's largest kinetic energy (rad/µs,
+/// motion-model `TemperatureScale::kinetic`, the deepest ground state's depth at the focus). An atom is lost where its
+/// energy (ħ/m)κ²/2 + V(r) passes the escape value (motion-atom `Scene::loss_energy`, a first passage at every step's
+/// end and jump), V(r) no lower than the focus's, so a held atom's kinetic energy is at most K_max, and a window cut at
+/// the loss keeps only the part it was held in; the total T, the axes' mean of (ħ/m)·(⟨κ_a²⟩ less the path), is then at
+/// most (1/3)·(ħ/m)⟨κ²⟩ ≤ (2/3)·K_max. The exact T lies in [0, ceiling]. Infinite where K_max is. Reader: motion-solve
+/// `Scales` (T's range, `looks::settled`). Work: 2.
+#[inline]
+pub fn held_ceiling(kinetic_max: f64) -> f64 {
+    2.0 * kinetic_max / (3.0 * KT_PER_UK)
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The floating-point format.
 

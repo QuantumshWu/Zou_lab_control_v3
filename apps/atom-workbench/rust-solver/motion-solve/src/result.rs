@@ -9,6 +9,10 @@
 //!   output where they have no estimate, their errors none with them; the ledger says those outputs in a hint of its
 //!   own (`Ledger::flag`) and `classical` reads false there. The ledger's totals are none for a kind no look of which
 //!   has a number.
+//! - **What its range alone gives is not given** (the user, 2026-12-09: "快丢光的时候没必要给温度"): where T's look is
+//!   given by its range alone (`motion_stats::Look::range_only`: so few atoms held that T is known only to lie between
+//!   zero and two thirds of the trap's depth), T, its error, each axis's T and n̄ are none there as well (`withheld`),
+//!   the ledger's hint naming those outputs; `classical` reads false there.
 //! - **The result's notes** (`notes`): the model's range of validity (`01_principles.md` §1 item 4) and the run
 //!   record's items for the user (`20_ownership.md` §3). The range of validity, PLAN §4.2's table, belongs to the
 //!   notes' documentation and is not read, computed or reported at run time: the notes say it in one sentence.
@@ -41,16 +45,17 @@ pub struct Solution {
     /// The rows P_s = E[held·ρ_s] per output (32 per row): the probability of being held and in state s, summing with
     /// the loss to one; before the adapter's projection.
     pub populations: Vec<Vec<f64>>,
-    /// Per output the total estimated error of the populations and the loss shown: the largest whole account of their
-    /// looks there (FINAL §2.8); none where one of them is unread (`Look::unread`).
+    /// Per output the total estimated error of the populations shown: the largest whole account of their looks there
+    /// (FINAL §2.8); none where one of them is unread (`Look::unread`). The loss is reported, not judged: its account is
+    /// the ledger's `reported` look's.
     pub estimated_errors: Vec<Option<f64>>,
     /// T per lab axis (µK), none with fewer than two atoms held -- under no target, so with no account and no error;
     /// the total T, none as T, and its total error -- its look's whole account √(A² + c² + S²), none where it has no
-    /// look or the look is unread.
+    /// look or the look is unread. All three none where T's range alone gives it (`withheld`).
     pub temperature_uk: Vec<[Option<f64>; 3]>,
     pub temperature_total_uk: Vec<Option<f64>>,
     pub temperature_total_errors_uk: Vec<Option<f64>>,
-    /// n̄ per lab axis, none where no atom is held.
+    /// n̄ per lab axis, none where no atom is held or T's range alone gives T (`withheld`).
     pub mean_occupation: Vec<[Option<f64>; 3]>,
     /// The reported trap's ω/2π (kHz) per lab axis.
     pub trap_frequency_khz: [f64; 3],
@@ -125,9 +130,10 @@ pub struct RunRecord {
 
 /// The ledger's totals in the contract's meaning (contract §2.2 `approximations.totals`, the old engine's units, which
 /// the app reads): per kind the look whose a-priori part √(A² + c²) takes the most of its target, with that target --
-/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T). None for a kind no
-/// look of which has a number
-/// (none looked at, or every one without an estimate): no stand-in error or target.
+/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T). A look its range
+/// settles (`motion_stats::Look::settled`) takes no part, as in the items: it is within its target whatever its parts
+/// (and where its range alone gives it, no T is given at all, `withheld`). None for a kind no look of which has a
+/// number (none looked at, or every one without an estimate): no stand-in error or target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals {
     pub population: Option<Total>,
@@ -139,7 +145,7 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
     let worst = |of: &dyn Fn(&motion_stats::Look) -> bool| {
         looks
             .iter()
-            .filter(|l| of(l))
+            .filter(|l| of(l) && !l.settled())
             .map(|l| (l.output, l.account.model.hypot(l.account.step), l.account.target))
             .filter(|(_, e, t)| (e / t).is_finite())
             .max_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
@@ -151,9 +157,19 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
         Total { error: e / x, target: t / x }
     });
     Totals {
-        population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_) | Quantity::Loss))),
+        population: absolute(worst(&|l| matches!(l.quantity, Quantity::Row(_)))),
         temperature,
     }
+}
+
+/// Per output of `n`, whether its T is withheld (spec intro): its look is given by its range alone
+/// (`motion_stats::Look::range_only`), the estimate saying nothing the trap's depth does not. Work: one per look.
+pub(crate) fn withheld(looks: &[motion_stats::Look], n: usize) -> Vec<bool> {
+    let mut out = vec![false; n];
+    for l in looks.iter().filter(|l| l.quantity == Quantity::Temperature && l.range_only() && l.output < n) {
+        out[l.output] = true;
+    }
+    out
 }
 
 /// What the assembly takes beside the estimates.
@@ -241,20 +257,22 @@ pub(crate) fn assemble(
     // A look's whole account at an output, none where it has no look or the look is unread (the result's error bars:
     // the one number the stop and the flags take, FINAL §2.8).
     let total_of = |k: usize, q: Quantity| ledger.looks().iter().find(|l| l.output == k && l.quantity == q).map(|l| l.account.total()).filter(|e| e.is_finite());
+    let withheld_at = withheld(ledger.looks(), n);
     let mut loss = 0.0_f64;
     for (k, o) in outputs.iter().enumerate() {
         s.populations.push(if k == 0 { initial.clone() } else { o.rows.iter().map(|e| e.value).collect() });
-        let t_axes = o.temperature.map(|e| e.map(|e| e.value));
+        let given = !withheld_at[k];
+        let t_axes = o.temperature.map(|e| e.map(|e| e.value).filter(|_| given));
         s.temperature_uk.push(t_axes);
-        s.temperature_total_uk.push(o.temperature_total.map(|e| e.value));
-        s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature));
-        s.mean_occupation.push(o.occupation);
+        s.temperature_total_uk.push(o.temperature_total.map(|e| e.value).filter(|_| given));
+        s.temperature_total_errors_uk.push(total_of(k, Quantity::Temperature).filter(|_| given));
+        s.mean_occupation.push(o.occupation.map(|x| x.filter(|_| given)));
         loss = loss.max(o.loss.value);
         s.loss_probability.push(loss);
         s.classical.push([0, 1, 2].map(|a| t_axes[a].is_some_and(|t| t * KT_PER_UK >= CLASSICAL * omega[a])));
     }
     for look in ledger.looks() {
-        if matches!(look.quantity, Quantity::Row(_) | Quantity::Loss) && look.output < n {
+        if matches!(look.quantity, Quantity::Row(_)) && look.output < n {
             let e = &mut s.estimated_errors[look.output];
             *e = if look.unread() { None } else { e.map(|x| x.max(look.account.total())) };
         }
@@ -315,13 +333,13 @@ pub(crate) fn notes(record: &RunRecord) -> Vec<String> {
     notes
 }
 
-/// The errors of the result, said in the notes for the user: per kind of quantity (the populations, the loss, the
-/// total T) the look farthest from its target -- the whole account √(A² + c² + S²) and its parts, each over the
+/// The errors of the result, said in the notes for the user: per kind of quantity under a target (the populations,
+/// the total T) the look farthest from its target -- the whole account √(A² + c² + S²) and its parts, each over the
 /// target -- and the populations' model error in its two lines (`ModelAccount::lines`).
 pub(crate) fn account_notes(ledger: &motion_stats::Ledger, errors: &crate::looks::ModelAccount) -> Vec<String> {
     use motion_stats::Quantity;
     let mut notes = Vec::new();
-    let kinds: [(&str, fn(Quantity) -> bool); 3] = [("布居", |q| matches!(q, Quantity::Row(_))), ("丢失", |q| q == Quantity::Loss), ("总温度", |q| q == Quantity::Temperature)];
+    let kinds: [(&str, fn(Quantity) -> bool); 2] = [("布居", |q| matches!(q, Quantity::Row(_))), ("总温度", |q| q == Quantity::Temperature)];
     let mut said = Vec::new();
     for (name, of) in kinds {
         let farthest = ledger.looks().iter().filter(|l| of(l.quantity)).map(|l| (l, l.account.total() / l.account.target)).filter(|(_, w)| w.is_finite()).max_by(|a, b| a.1.total_cmp(&b.1));

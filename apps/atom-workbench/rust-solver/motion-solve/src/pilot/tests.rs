@@ -42,6 +42,13 @@ fn pair_reads_the_square_of_the_level_error_at_each_output() {
         assert!(r.x == 0.0 && r.se == 0.0, "{:?} {r:?}", l.quantity);
     }
     assert_eq!(same.verdict(), Verdict::Within);
+    // The loss is reported, no look of the step's choice: read beside at every output, booked by `step_errors_at`.
+    assert!(same.looks.iter().all(|l| l.quantity != Quantity::Loss));
+    assert_eq!(same.reported.iter().map(|(l, _)| (l.at, l.quantity)).collect::<Vec<_>>(), [(0.5, Quantity::Loss), (1.0, Quantity::Loss)]);
+    let e = Estimate { value: 0.0, se: Some(0.0), groups: 4 };
+    let at = |t: f64| Outputs { t, loss: e, rows: vec![e; 32], temperature: [None; 3], temperature_total: None, occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
+    let c = step_errors_at(&same, &[at(0.0), at(0.5), at(1.0)], &s.scales);
+    assert!(c[0].is_empty() && c[1].contains(&(Quantity::Loss, 0.0)) && c[2].contains(&(Quantity::Loss, 0.0)), "{c:?}");
     for (delta, verdict) in [(0.03, Verdict::Within), (0.3, Verdict::Beyond)] {
         let read = pair(&s, &level(0.5 + delta), &level(0.5), None);
         let expected = (delta / 3.0 / POPULATION_TARGET).powi(2) / (STEP_SHARE * STEP_SHARE);
@@ -70,15 +77,57 @@ fn two_output_times_read_the_step_error() {
 #[test]
 fn an_unread_look_books_no_number() {
     let read = PairRead {
-        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Row(0) }],
         reads: vec![Read { x: f64::NAN, se: f64::NAN, nu: 10.0 }],
         upper: vec![None],
         ..PairRead::default()
     };
     assert!(read.far(0).is_nan() && read.step_share(0).is_nan());
-    assert!(read.share_at(1.0, Quantity::Loss).unwrap().is_nan());
+    assert!(read.share_at(1.0, Quantity::Row(0)).unwrap().is_nan());
     let ahead = decide::ahead(&read, &[None]);
     assert!(ahead.now[0].is_nan() && ahead.double[0].is_nan() && ahead.finer[0].is_nan());
+}
+
+/// A look the companion lacks (`companion_lacks`): T the level reads on all its groups and without each, the
+/// companion none, having lost the level's atoms beyond the noise -- counted at each output, the read no size. Not
+/// where the level itself cannot read T without a group, nor where the companion is short of atoms by chance (its
+/// loss the level's within the noise), nor where the companion reads T.
+#[test]
+fn a_look_the_companion_lacks_makes_the_read_no_size() {
+    let s = schedule();
+    let at = |t: f64, loss: f64, temperature: bool| {
+        let e = |value: f64| Estimate { value, se: Some(0.01), groups: 4 };
+        Outputs { t, loss: e(loss), rows: vec![e(0.5); 2], temperature: [None; 3], temperature_total: temperature.then(|| e(50.0)), occupation: [None; 3], path: [None; 3], uncounted: 0.0 }
+    };
+    // Four groups of equal size by their loss shares: the whole and each leave-one-out set the mean of its groups'.
+    let leaves = |losses: [f64; 4], whole: bool, without: [bool; 4]| {
+        move |t: f64| {
+            let mean = |skip: Option<usize>| {
+                let kept: Vec<f64> = (0..4).filter(|&i| Some(i) != skip).map(|i| losses[i]).collect();
+                kept.iter().sum::<f64>() / kept.len() as f64
+            };
+            (at(t, mean(None), whole), (0..4).map(|i| at(t, mean(Some(i)), without[i])).collect::<Vec<_>>(), Work::default())
+        }
+    };
+    let held = leaves([0.6, 0.7, 0.65, 0.7], true, [true; 4]);
+    let emptied = leaves([1.0; 4], false, [false; 4]);
+    let read = pair_core(&s, 4, &s.scales, &held, &emptied, None);
+    assert_eq!(read.lacking, 2, "T at both outputs");
+    let thin = leaves([0.6, 0.7, 0.65, 0.7], true, [true, true, false, true]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &thin, &emptied, None).lacking, 0, "the level cannot read T without a group");
+    let nearly = leaves([0.95, 1.0, 0.9, 1.0], true, [true; 4]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &nearly, &emptied, None).lacking, 0, "short by chance: the gap within the noise");
+    assert_eq!(pair_core(&s, 4, &s.scales, &held, &held, None).lacking, 0, "the companion reads T");
+    // Nearly every atom lost (3.75 % held) at T 50 µK: the companion's lack without a ceiling; under a ceiling of
+    // 100 µK the range settles T (R = 50 µK within δT/h ≈ 168 µK, `looks::settled`) -- read as a reported look, for
+    // its account alone, never a lack.
+    let few = leaves([0.95, 0.97, 0.96, 0.97], true, [true; 4]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &few, &emptied, None).lacking, 2);
+    let capped = Scales { ceiling: 100.0, ..s.scales };
+    let read = pair_core(&s, 4, &capped, &few, &emptied, None);
+    assert_eq!(read.lacking, 0);
+    assert!(read.looks.iter().all(|l| l.quantity != Quantity::Temperature), "in no verdict, price or count");
+    assert_eq!(read.reported.iter().filter(|(l, _)| l.quantity == Quantity::Temperature).map(|(l, _)| l.at).collect::<Vec<_>>(), [0.5, 1.0]);
 }
 
 /// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
@@ -174,7 +223,7 @@ fn the_prices_pick_stand_double_and_finer() {
     };
     let stand = |far: &[f64], start: usize| count(far, start).map(|c| c as f64);
     let level = |x: f64, se: f64| PairRead {
-        looks: vec![PairLook { at: 1.0, quantity: Quantity::Loss }],
+        looks: vec![PairLook { at: 1.0, quantity: Quantity::Row(0) }],
         reads: vec![Read { x, se, nu: 10.0 }],
         upper: vec![None],
         ..PairRead::default()
@@ -240,8 +289,8 @@ fn no_room_is_not_standable() {
     use motion_stats::{Account, Look};
     let look = |model: f64, step: f64| Look {
         output: 1,
-        quantity: Quantity::Loss,
-        account: Account { model, step, statistics: 0.02, target: 1.0 },
+        quantity: Quantity::Row(0),
+        account: Account { model, step, statistics: 0.02, target: 1.0, range: f64::INFINITY },
         read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
     };
     assert!(need_on(88, own_interval(&Estimate { value: 0.0, se: Some(0.01), groups: 11 }), 1.0 - 0.25 - 0.81).is_none(), "need_on drops it");
@@ -265,7 +314,7 @@ fn standing_counts_in_expectation() {
     let look = |step: f64| Look {
         output: 1,
         quantity: Quantity::Temperature,
-        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps },
+        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps, range: f64::INFINITY },
         read: Read { x: step, se, nu: 10.0 },
     };
     let drift = [Drift { value: t, aim: Aim::Temperature(t_sc), held: 1.0 }];
@@ -304,12 +353,12 @@ fn the_split_moves_with_tau() {
 /// --, and none where the pair has no such look.
 #[test]
 fn a_look_is_found_where_a_search_finds_it() {
-    let q = [Quantity::Loss, Quantity::Row(0), Quantity::Row(3), Quantity::Temperature];
+    let q = [Quantity::Row(5), Quantity::Row(0), Quantity::Row(3), Quantity::Temperature];
     let mut looks: Vec<PairLook> = (1..=50).flat_map(|k| q.iter().map(move |&quantity| PairLook { at: 0.5 * k as f64, quantity })).collect();
-    looks.push(PairLook { at: 3.0, quantity: Quantity::Loss });
+    looks.push(PairLook { at: 3.0, quantity: Quantity::Row(5) });
     let read = PairRead { reads: vec![Read { x: 0.0, se: 0.0, nu: 1.0 }; looks.len()], upper: vec![None; looks.len()], looks, ..PairRead::default() };
     for t in [0.25, 0.5, 3.0, 17.5, 25.0, 25.5] {
-        for quantity in [Quantity::Loss, Quantity::Row(0), Quantity::Row(1), Quantity::Row(3), Quantity::Temperature] {
+        for quantity in [Quantity::Row(5), Quantity::Row(0), Quantity::Row(1), Quantity::Row(3), Quantity::Temperature] {
             let search = read.looks.iter().position(|l| l.quantity == quantity && l.at == t);
             assert_eq!(read.position(t, quantity), search, "{quantity:?} at {t}");
         }

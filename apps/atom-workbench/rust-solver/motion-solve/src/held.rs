@@ -70,7 +70,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         let c = averaged.changes[k] + averaged.roundings[k];
         for s in 0..STATES {
             path[s] += (rows[k][s] - rows[k - 1][s]).abs();
-            let account = Account { model: dropped.distance(times[k]) + x_pop * path[s], step: c, statistics: 0.0, target: POPULATION_TARGET };
+            let account = Account { model: dropped.distance(times[k]) + x_pop * path[s], step: c, statistics: 0.0, target: POPULATION_TARGET, range: f64::INFINITY };
             looks.push(Look { output: k, quantity: Quantity::Row(s), account, read: exact });
         }
     }
@@ -86,19 +86,19 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         .collect();
     let most = |part: &dyn Fn(&Account) -> f64| looks.iter().map(|l| part(&l.account) / l.account.target).filter(|x| x.is_finite()).fold(0.0_f64, larger);
     let mut ledger = Ledger::new(looks.clone());
-    // The derived quantities (`Quantity::Group`, `crate::row_groups`): at the last output each group's sum with the
+    // The reported quantities (`Quantity::Group`, `crate::row_groups`; no loss here): at the last output each group's sum with the
     // account a row has, formed for the sum -- the deviation on the sum's own path, the step error every member's
     // (a bound: the changes are each row's largest).
     if rows.len() > 1 {
         let last = rows.len() - 1;
         let c = averaged.changes[last] + averaged.roundings[last];
         let sum = |k: usize, members: &[usize]| members.iter().map(|&s| rows[k][s]).sum::<f64>();
-        ledger.derived = crate::row_groups(&request.states)
+        ledger.reported = crate::row_groups(&request.states)
             .iter()
             .enumerate()
             .map(|(g, (_, members))| {
                 let path: f64 = (1..=last).map(|k| (sum(k, members) - sum(k - 1, members)).abs()).sum();
-                let account = Account { model: dropped.distance(times[last]) + x_pop * path, step: members.len() as f64 * c, statistics: 0.0, target: POPULATION_TARGET };
+                let account = Account { model: dropped.distance(times[last]) + x_pop * path, step: members.len() as f64 * c, statistics: 0.0, target: POPULATION_TARGET, range: f64::INFINITY };
                 Look { output: last, quantity: Quantity::Group(g), account, read: exact }
             })
             .collect();
