@@ -88,6 +88,38 @@ fn an_unread_look_books_no_number() {
     assert!(ahead.now[0].is_nan() && ahead.double[0].is_nan() && ahead.finer[0].is_nan());
 }
 
+/// A look the companion lacks (`companion_lacks`): T the level reads on all its groups and without each, the
+/// companion none, having lost the level's atoms beyond the noise -- counted at each output, the read no size. Not
+/// where the level itself cannot read T without a group, nor where the companion is short of atoms by chance (its
+/// loss the level's within the noise), nor where the companion reads T.
+#[test]
+fn a_look_the_companion_lacks_makes_the_read_no_size() {
+    let s = schedule();
+    let at = |t: f64, loss: f64, temperature: bool| {
+        let e = |value: f64| Estimate { value, se: Some(0.01), groups: 4 };
+        Outputs { t, loss: e(loss), rows: vec![e(0.5); 2], temperature: [None; 3], temperature_total: temperature.then(|| e(50.0)), occupation: [None; 3], path: [None; 3], uncounted: 0.0 }
+    };
+    // Four groups of equal size by their loss shares: the whole and each leave-one-out set the mean of its groups'.
+    let leaves = |losses: [f64; 4], whole: bool, without: [bool; 4]| {
+        move |t: f64| {
+            let mean = |skip: Option<usize>| {
+                let kept: Vec<f64> = (0..4).filter(|&i| Some(i) != skip).map(|i| losses[i]).collect();
+                kept.iter().sum::<f64>() / kept.len() as f64
+            };
+            (at(t, mean(None), whole), (0..4).map(|i| at(t, mean(Some(i)), without[i])).collect::<Vec<_>>(), Work::default())
+        }
+    };
+    let held = leaves([0.6, 0.7, 0.65, 0.7], true, [true; 4]);
+    let emptied = leaves([1.0; 4], false, [false; 4]);
+    let read = pair_core(&s, 4, &s.scales, &held, &emptied, None);
+    assert_eq!(read.lacking, 2, "T at both outputs");
+    let thin = leaves([0.6, 0.7, 0.65, 0.7], true, [true, true, false, true]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &thin, &emptied, None).lacking, 0, "the level cannot read T without a group");
+    let nearly = leaves([0.95, 1.0, 0.9, 1.0], true, [true; 4]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &nearly, &emptied, None).lacking, 0, "short by chance: the gap within the noise");
+    assert_eq!(pair_core(&s, 4, &s.scales, &held, &held, None).lacking, 0, "the companion reads T");
+}
+
 /// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
 /// one near end above its bound at the family's tail; else unclear; nothing read is unclear.
 #[test]

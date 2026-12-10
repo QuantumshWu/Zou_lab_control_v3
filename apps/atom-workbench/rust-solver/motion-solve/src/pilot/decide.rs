@@ -7,7 +7,8 @@
 //!   Standing, pricing and booking read it alike (`PairRead::far`).
 //! - **The count** (item 2): the product's own stop on the accounts the level would book (`product::stop_count`).
 //! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε² (a look whose c the pair cannot read is not
-//!   chased: the ledger shows it unread).
+//!   chased: the ledger shows it unread -- unless the companion lacks it, `pilot::PairRead::lacking`, and then the
+//!   read is no size, below).
 //! - **After a way** (item 4): per look μ̂ the near end of this read on its own SE, never below zero (`signal`; the
 //!   level above's read is not carried into it), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
 //!   read's own U-statistic variance), split by the level above into the share moving as τ^{2p} and the rest (§12),
@@ -15,7 +16,8 @@
 //! - **The prices** (item 5): R_S the least over the standable levels read of (N − n)⁺·w, N there the expected count
 //!   over the reads' own distribution (§11; `product::expected_count`); R_D = n(w_τ + w_2τ) + (N_D − 2n)⁺·w_τ;
 //!   R_F = n·w_τ/2 + (N_F − n)⁺·w_τ/2, w_τ/2 = w_τ²/w_2τ; a count of none (no room, over the cap) is infinite.
-//! - **A read that is no size** (`sized` false; the pair outside the asymptotic range, `pilot::outside`): this level
+//! - **A read that is no size** (`sized` false; the pair outside the asymptotic range, `pilot::outside`, or a look
+//!   the companion lacks, `pilot::PairRead::lacking`): this level
 //!   has no count to stand on and no doubling -- more pairs against the same companion read the same unknown --; the
 //!   next level where there is one, else the end.
 //! - **Every price infinite** (no way reaches a standable level in one move): of the ways that exist, the one whose

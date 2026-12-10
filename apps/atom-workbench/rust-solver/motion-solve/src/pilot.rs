@@ -12,7 +12,11 @@
 //!   unknown, not a size: the level may not stand on it, more pairs against the same companion change nothing, the
 //!   next level is read (`decide::price`), and the read is not the next level's "level above". The scout's 11 pairs
 //!   are read the same way: where they show it, the pilot's first level is the rung below the scout's, whose
-//!   companion is the scout's own level.
+//!   companion is the scout's own level. Where the loss is large the extrapolate cannot fall below zero (L_2τ > 4·L_τ
+//!   is past every loss above a quarter), and a level's looks show it instead: a quantity under a target the level
+//!   reads and the companion has no value of, the companion holding fewer atoms beyond the noise
+//!   (`companion_lacks`; the 10 ms detuning scan at −22.7 MHz: the 2τ twins lost their atoms in about a millisecond
+//!   and T stood unread at 2.49 µs) -- the same, no size. The pilot's levels only: the scout stands on nothing.
 //! - **Pairs**: τ and 2τ, the same trajectory, the same Brownian path, both read at the outputs alone (FINAL §2.5: a
 //!   reading is a bystander on the step's path, so an output inside a step reads the same trajectory; the pair reads
 //!   the step error of what is shown). Per output after t = 0 and per quantity under a target (each shown row, the
@@ -96,6 +100,9 @@ pub(crate) struct PairRead {
     /// the last), in the outputs' order, its look and its read as a look's (relative to its share's square): in no
     /// verdict, price or count. Reader: `step_errors_at`.
     pub reported: Vec<(PairLook, Read)>,
+    /// The looks under a target the companion lacks (`companion_lacks`): the run level reads them, the companion lost
+    /// the atoms they stand on. Any makes the read no size (`sized`).
+    pub lacking: usize,
     /// Each look's place by its (output time, quantity), made once on the first `position` (the looks are set when
     /// the read is made and never change after): a look found in a constant time, not by a search over every look --
     /// the ledgers the pilot prices find each of their looks here, and at 1001 outputs (40 000 looks) a search each
@@ -314,8 +321,11 @@ pub(crate) fn pair_core(
             let own = time_read(g, if chosen_on { &mut work } else { &mut uncounted }, &|leave: Option<usize>| match leave {
                 None => level(&l.fine.0, &l.coarse.0),
                 Some(i) => level(&l.fine.1[i], &l.coarse.1[i]),
-            })
-            .unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
+            });
+            if own.is_none() && chosen_on && companion_lacks(g, l, q, &schedule.groups) {
+                read.lacking += 1;
+            }
+            let own = own.unwrap_or(Read { x: f64::NAN, se: f64::NAN, nu: (g.max(1) - 1) as f64 });
             let own = Read { x: own.x / bound, se: own.se / bound, nu: own.nu };
             if !chosen_on {
                 read.reported.push((PairLook { at: t, quantity: q }, own));
@@ -334,6 +344,25 @@ pub(crate) fn pair_core(
     }
     read.work = work;
     read
+}
+
+/// Whether the companion lacks a quantity under a target at one output (module documentation, "A pair outside the
+/// asymptotic range"): the run level reads it on all its groups and without each, the pair cannot, and the companion
+/// holds fewer atoms than the level beyond the pairs' noise -- the groups' own values of L_2τ − L_τ
+/// (x_g = g·v − (g − 1)·v_(−g), as `time_read`'s), their mean less one look's t(g − 1) standard errors above zero, as
+/// `outside` reads its extrapolate. Not where the level cannot read the quantity itself (a finer level would not
+/// either), nor where the companion is short of it by chance (the last few atoms of a run that loses nearly all).
+fn companion_lacks(g: usize, l: &Levels, q: Quantity, groups: &[Vec<usize>]) -> bool {
+    if g < 2 || value_of(&l.fine.0, q, groups).is_none() || (0..g).any(|i| value_of(&l.fine.1[i], q, groups).is_none()) {
+        return false;
+    }
+    let gf = g as f64;
+    let gap = |companion: &Outputs, level: &Outputs| companion.loss.value - level.loss.value;
+    let full = gap(&l.coarse.0, &l.fine.0);
+    let own: Vec<f64> = (0..g).map(|i| gf * full - (gf - 1.0) * gap(&l.coarse.1[i], &l.fine.1[i])).collect();
+    let mean = own.iter().sum::<f64>() / gf;
+    let variance = own.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (gf - 1.0);
+    mean - quantile(gf - 1.0, 1) * (variance / gf).sqrt() > 0.0
 }
 
 /// A read of the square of a per-group value at one output (the old engine's `mean_squares`, estimate.rs
@@ -614,8 +643,9 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let read = pair(schedule, fine, coarse, coarsest);
-        // Whether the read is a size: the pair in the range by its own fates (`outside`).
-        let sized = !outside(&fates_of(fine.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), coarse.runs.iter().map(|r| (r.0.start.trajectory, &r.1))));
+        // Whether the read is a size: the pair in the range by its own fates (`outside`) and by its looks -- none the
+        // companion lacks (`PairRead::lacking`).
+        let sized = read.lacking == 0 && !outside(&fates_of(fine.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), coarse.runs.iter().map(|r| (r.0.start.trajectory, &r.1))));
         trace::line("pilot", || {
             let since = |x: Option<f64>| clock.map_or(0.0, |c| c.elapsed().as_secs_f64()) - x.unwrap_or(0.0);
             let steps = |runs: &[(Trajectory, Outcome)]| runs.iter().map(|(_, o)| o.steps).sum::<u64>();
@@ -626,7 +656,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 steps(&fine.runs),
                 steps(&coarse.runs),
                 if coarsest.is_some() { ", 4τ held" } else { "" },
-                if sized { "" } else { ", the companion outside the range: the read no size" },
+                match (sized, read.lacking) {
+                    (true, _) => String::new(),
+                    (false, 0) => ", the companion outside the range: the read no size".to_string(),
+                    (false, k) => format!(", the companion lacks {k} looks the level reads: the read no size"),
+                },
                 read.verdict(),
                 fates(&fine.runs),
                 worst_looks(&read),
