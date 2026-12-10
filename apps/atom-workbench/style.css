@@ -196,7 +196,9 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .chart-surface.held > .empty-state { box-sizing: border-box; min-height: inherit; }
 .chart-caption.held:empty { display: flex; }
 /* Plots coming where none stood: the words under them come with them (app.ts plotPlace). */
-.chart-surface:has(> .plot-panels.waiting) + .chart-caption.deferred { display: none; }
+.chart-caption.deferred { display: none; }
+/* Plots waiting where a result stood: the words under them unseen in the last ones' room until they stand ready. */
+.chart-caption.pending, .chart-caption.pending:empty { display: flex; visibility: hidden; overflow: hidden; }
 .empty-state .solver-readouts { margin: var(--row-gap) 0; text-align: left; }
 
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
@@ -295,11 +297,10 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The board's first card stands a card pad in from the board's corner (panels.css: the host adds its own lead);
  * this page's lead is its column's edge, where its other rows start. */
 .plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
-/* A card placed and waiting for its first picture's size: the plots unseen, their width kept for the board's layout --
- * where they were seen before at the height they were seen at (`held`: their min-height), else at no height; they
- * come at their full height (plot-panels.ts `measured`). */
-.plot-panels.waiting { overflow: hidden; visibility: hidden; }
-.plot-panels.waiting:not(.held) { height: 0; }
+/* A card placed and waiting for its first picture's size: the plots unseen at no height, their width kept for the
+ * board's layout; their place keeps its room meanwhile (app.ts plotPlace). They come at their full height
+ * (plot-panels.ts `measured`). */
+.plot-panels.waiting { overflow: hidden; visibility: hidden; height: 0; }
 /* Start and Stop, then one room the rest of the row wide: the scan's course while a scan runs, the count once none
  * does -- the two take turns in it, each over the other, and neither moves anything. */
 .scan-commands { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: var(--row-gap) var(--section-gap); }

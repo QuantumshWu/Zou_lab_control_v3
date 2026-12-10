@@ -42,10 +42,12 @@ export class Plots {
    * strip alone, and it would come at that height and then grow. (A panel just placed on a scan's signals is first
    * told "no source read" -- an error -- and its size a moment later: an error is no room.) */
   private readonly roomy=new Set<string>();
-  /** The plots' height where they were last seen, by the place they stand in (the dynamics page's, the scan page's):
-   * waiting there again (another view's panels placed), they keep it, unseen, until the new panels hold their room;
-   * never seen there, they wait at no height and come whole. */
-  private readonly seenHeight=new WeakMap<Element,number>();
+  /** Whether the plots stand as they will be seen: every panel placed holds its room and the board has laid the
+   * cards out, or the engine's refusal is to be read. Until then they stand unseen at no height; what their place
+   * keeps meanwhile is its host's (app.ts `plotPlace`). */
+  ready=true;
+  /** Told each time `ready` changes. */
+  readyChanged:()=>void=()=>{};
   /** Told each region drawn, moved or removed on a panel (the scan page narrows its plan by one). */
   selected:(selections:readonly PlotSelection[])=>void=()=>{};
 
@@ -53,8 +55,8 @@ export class Plots {
     this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
     this.root.append(this.refusal,this.board.root);
     this.board.onSave=panel=>void this.save(panel);
-    new ResizeObserver(()=>{const host=this.root.parentElement,height=this.root.getBoundingClientRect().height;
-      if(host&&!this.root.classList.contains('waiting')&&height>0)this.seenHeight.set(host,height);}).observe(this.root);
+    // Moved to a page shown (or that page shown again), the board can lay the cards out there.
+    new ResizeObserver(()=>this.measured()).observe(this.root);
     this.transport.attach({
       state:state=>{this.board.accept(state);this.measured(state.panels);const selections=(state as {selections?:PlotSelection[]}).selections;if(selections)this.selected(selections);},
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
@@ -66,21 +68,20 @@ export class Plots {
   }
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
-  /** The panels' state as the engine told it: which cards hold their room now; the plots are seen once all placed do
-   * (or the engine's refusal is to be read), and until then they keep the height they were last seen at there. */
+  /** The panels' state as the engine told it: which cards hold their room now. The plots are ready once all placed
+   * do and the board has laid them out -- now, by its own layout (board.ts `layout`), not at its next frame
+   * (`schedule`), so they are seen at their height at once; a board that cannot lay out yet (its page not shown)
+   * is laid out when it can (the root's size changes). Once ready they stay so until a panel placed waits again:
+   * a card carried, which the board does not lay out meanwhile, is no waiting. */
   private measured(panels?:readonly Panel[]):void{
-    for(const panel of panels??[])if(panel.frame||panel.display_size)this.roomy.add(panel.id);
+    // A state may still list a panel this page has closed (the engine's answer to an earlier command): it is not the
+    // panel placed again later, which holds its room only once the engine says so of it.
+    for(const panel of panels??[])if(this.placed.has(panel.id)&&(panel.frame||panel.display_size))this.roomy.add(panel.id);
     const waiting=this.refusal.hidden&&[...this.placed.keys()].some(id=>!this.roomy.has(id));
-    const held=waiting&&this.root.parentElement?this.seenHeight.get(this.root.parentElement):undefined;
-    this.root.classList.toggle('waiting',waiting);this.root.classList.toggle('held',held!==undefined);
-    if(held!==undefined){cancelAnimationFrame(this.release);this.release=0;const min=`${held}px`;if(this.root.style.minHeight!==min)this.root.style.minHeight=min;}
-    // The height kept goes once the board has laid the new cards out (its layout is a frame's: board.ts `schedule`);
-    // before, its extent may still be the last cards' or none.
-    else if(this.root.style.minHeight&&!this.release)this.release=requestAnimationFrame(()=>{this.release=requestAnimationFrame(()=>{this.release=0;
-      if(!this.root.classList.contains('waiting'))this.root.style.minHeight='';});});
+    const ready=!waiting&&(this.ready||!this.refusal.hidden||this.board.layout()!==null);
+    this.root.classList.toggle('waiting',!ready);
+    if(ready!==this.ready){this.ready=ready;this.readyChanged();}
   }
-  /** The frame the kept height goes at (0: none asked). */
-  private release=0;
 
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
@@ -116,7 +117,7 @@ export class Plots {
       // the curves are groups, whatever the Point axis's role and however many curves there are.
       const point=panel.x??datasets?.find(data=>data.declaration.signal===panel.signal)?.declaration.point[0]?.id;
       const semantic={kind:'curve',...(point===undefined?{}:{[`fate:point:${point}`]:'x'}),'fate:cell_data:curve':'group'};
-      if(!old)this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});
+      if(!old){this.roomy.delete(panel.id);this.transport.send({action:'add_panel',panel:panel.id,signal:panel.signal,kind:'curve',target:{semantic,parameters,size:panel.size}});}
       else{
         if(old.signal!==panel.signal)this.transport.send({action:'configure',panel:panel.id,binding:{signal:panel.signal}});
         if(old.xUnit!==panel.xUnit&&panel.xUnit!==undefined)this.transport.send({action:'configure',panel:panel.id,parameters});

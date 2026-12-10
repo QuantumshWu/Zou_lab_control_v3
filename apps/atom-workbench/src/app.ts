@@ -1466,58 +1466,59 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
  * next, eight columns, is 1498 px in a result area of 1294 at a 1920 window). A panel's Setting changes its own. */
 const PLOT_SIZE='2x4';
 /** The words under a result place's plots (the dynamics page's caption), if it has any. */
-const captionOf=(host:Element):Element|undefined=>host.nextElementSibling?.classList.contains('chart-caption')?host.nextElementSibling:undefined;
-/** Each result place's room while its plots were last seen there: its own height, and that of the words under them
- * (shown: their line, even an empty one, stands under the plots). */
+const captionOf=(host:Element):HTMLElement|undefined=>host.nextElementSibling?.classList.contains('chart-caption')?host.nextElementSibling as HTMLElement:undefined;
+/** Each result place's room while its plots were last seen there ready: its own height, and that of the words under
+ * them (shown: their line, even an empty one, stands under the plots). */
 const resultRoom=new WeakMap<Element,{chart:number;caption?:number}>();
+function measureRoom(host:Element):void{
+  if(plots.root.parentElement!==host||!plots.ready)return;
+  const chart=host.getBoundingClientRect().height,caption=captionOf(host);
+  if(chart>0)resultRoom.set(host,{chart,caption:caption?.getClientRects().length?caption.getBoundingClientRect().height:undefined});
+}
 const resultRoomWatch=new ResizeObserver(entries=>{
-  for(const host of new Set(entries.map(entry=>entry.target.classList.contains('chart-caption')?entry.target.previousElementSibling!:entry.target))){
-    if(plots.root.parentElement!==host||plots.root.classList.contains('waiting'))continue;
-    const chart=host.getBoundingClientRect().height,caption=captionOf(host);
-    if(chart>0)resultRoom.set(host,{chart,caption:caption?.getClientRects().length?caption.getBoundingClientRect().height:undefined});
-  }
+  for(const host of new Set(entries.map(entry=>entry.target.classList.contains('chart-caption')?entry.target.previousElementSibling!:entry.target)))measureRoom(host);
 });
-/** The frames to the release of the height kept for plots coming in (`settleArrival`). */
-let arrival=0;
+/** A place's room, one rule: until a result stands there ready -- words in its stead (not computed, computing,
+ * refused, failed), or plots waiting for their size -- the place keeps the height it showed: the last result's room
+ * there (its plots and the line of words under them), else the height it stood at when it began to wait (the
+ * first result's words, or nothing). A result that stands ready takes its own height, whatever it is: the answer.
+ * Nothing to stand there (no scan: `markup` empty) keeps none. `before`: the height shown before this change;
+ * `placing`: the page is still placing the panels it shows (they are not ready whatever the last ones were). */
+function keepRoom(host:HTMLElement,markup:string|undefined,before:number,placing=false):void{
+  const caption=captionOf(host),room=resultRoom.get(host),plotted=markup===undefined&&plots.root.parentElement===host;
+  const waiting=host.classList.contains('held'),ready=plotted&&plots.ready&&!placing;
+  let chart:number|undefined,line:number|undefined,defer=false,veil:number|undefined;
+  if(ready||markup===''){}
+  // Plots waiting where a result stood: the words under them wait too, unseen in the room the last ones had.
+  else if(room){chart=room.chart;line=room.caption;if(plotted)veil=room.caption;}
+  else if(plotted){
+    // No result shown here yet: the height it stood at, and its words come with the plots, not before.
+    chart=waiting?parseFloat(host.style.minHeight)||0:before;
+    defer=!!caption&&(caption.classList.contains('deferred')||!caption.getClientRects().length);
+  }
+  const keep=(node:HTMLElement,height:number|undefined)=>{const min=height===undefined?'':`${height}px`;
+    node.classList.toggle('held',height!==undefined);if(node.style.minHeight!==min)node.style.minHeight=min;};
+  keep(host,chart);
+  if(caption){keep(caption,line);caption.classList.toggle('deferred',defer||plotted&&!ready&&!!room&&veil===undefined);
+    caption.classList.toggle('pending',veil!==undefined);const height=veil===undefined?'':`${veil}px`;if(caption.style.height!==height)caption.style.height=height;}
+  // Ready now: its room is what it shows (read at once; later changes of its size by the watch).
+  if(ready)measureRoom(host);
+}
 /** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
  * panels, on the page shown) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
-  const caption=captionOf(host) as HTMLElement|undefined;resultRoomWatch.observe(host);if(caption)resultRoomWatch.observe(caption);
-  // Words standing where a result was shown (it went: a value changed, a solve runs, it was refused or failed) keep
-  // the room the result had -- its plots and the words under them -- until a result comes: nothing below moves. A
-  // place where none was shown yet, or with nothing to stand there (no scan), keeps none.
-  // Plots coming in keep the height shown there now (words, or nothing) until they hold their room: one change, to
-  // their own height, never through none.
-  const arriving=markup!==undefined?undefined:plots.root.parentElement!==host?host.getBoundingClientRect().height
-    :host.classList.contains('arriving')?parseFloat(host.style.minHeight)||0:undefined;
-  // The words under them, not shown there now, come with the plots, not before.
-  if(caption)caption.classList.toggle('deferred',arriving!==undefined&&(caption.classList.contains('deferred')||!caption.getClientRects().length));
-  const held=markup?resultRoom.get(host):undefined;
-  const keep=(node:HTMLElement,height:number|undefined)=>{const min=height===undefined?'':`${height}px`;
-    node.classList.toggle('held',height!==undefined);if(node.style.minHeight!==min)node.style.minHeight=min;};
-  keep(host,held?.chart);if(caption)keep(caption,held?.caption);
-  host.classList.toggle('arriving',arriving!==undefined);
-  if(arriving!==undefined)host.style.minHeight=`${arriving}px`;
-  if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);queueMicrotask(settleArrival);}
+  const caption=captionOf(host);resultRoomWatch.observe(host);if(caption)resultRoomWatch.observe(caption);
+  const before=host.getBoundingClientRect().height;
+  if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);}
   else{if(plots.root.parentElement===host)plots.root.remove();if(host.innerHTML!==markup)host.innerHTML=markup;}
+  // Kept now; the page's render goes on to place the panels it shows (plots.show) and fill the words under them,
+  // all before the next paint: the room is decided again once it has (a microtask, before that paint).
+  keepRoom(host,markup,before,markup===undefined);
+  if(markup===undefined)queueMicrotask(()=>{if(plots.root.parentElement===host)keepRoom(host,undefined,before);});
 }
-/** The height a place kept for plots coming in goes once they stand seen, after the board has laid their cards out
- * (a frame's work: board.ts `schedule`), as the plots' own kept height does (plot-panels.ts `measured`). */
-function settleArrival():void{
-  const host=plots.root.parentElement;
-  if(!host?.classList.contains('arriving')||plots.root.classList.contains('waiting'))return;
-  // The words under them come now, before the board's layout gives the plots their height: the height kept gives up
-  // their room, so nothing below moves until the plots stand at theirs.
-  const caption=captionOf(host);
-  if(caption?.classList.contains('deferred')){caption.classList.remove('deferred');
-    if(caption.getClientRects().length){const room=caption.getBoundingClientRect().bottom-host.getBoundingClientRect().bottom;
-      host.style.minHeight=`${Math.max(0,(parseFloat(host.style.minHeight)||0)-room)}px`;}}
-  cancelAnimationFrame(arrival);
-  arrival=requestAnimationFrame(()=>{arrival=requestAnimationFrame(()=>{arrival=0;
-    if(plots.root.parentElement!==host||plots.root.classList.contains('waiting')||!host.classList.contains('arriving'))return;
-    host.classList.remove('arriving');host.style.minHeight='';});});
-}
-new MutationObserver(settleArrival).observe(plots.root,{attributes:true,attributeFilter:['class']});
+// The plots ready or waiting again (new panels placed: another view, another page's): their place keeps its room
+// until they stand ready, then takes their height.
+plots.readyChanged=()=>{const host=plots.root.parentElement as HTMLElement|null;if(host)keepRoom(host,undefined,host.getBoundingClientRect().height);};
 function renderDynamics(a:Analysis):void{
   const d=dynamics(),raw=currentResult();
   // The curves the operator chose in 观察曲线 (by default 丢失, F=1 and F=2: types.ts DEFAULT_MONITORED_GROUP_IDS).
