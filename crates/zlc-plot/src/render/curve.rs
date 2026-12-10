@@ -13,7 +13,7 @@ use super::core::{Kind, Renderer};
 use super::envelope::{bounded_isolated_points, pixel_columns, thinned_to_columns};
 use super::labels::{literal_text, quantity_label, state_label};
 use super::limits::{curve_x_limits, data_limits, widened_for_bars};
-use super::mpl::axes::{AxesModel, Child, ChildId, LineArtist, RectangleArtist, SegmentArtist, TextArtist, TextFrame, TickPolicy, TickSignature, OffsetPin};
+use super::mpl::axes::{AxesModel, Child, ChildId, LineArtist, SegmentArtist, TextArtist, TextFrame, TickPolicy, TickSignature, OffsetPin};
 use super::mpl::color;
 use crate::configuration::{DisplayState, Interaction, PlotSpec, Presentation, SeriesTarget, Value};
 use crate::projection::nd::Scalar;
@@ -231,17 +231,7 @@ pub struct CurveTables {
     /// axes -> inspector annotation text id.
     pub annotations: BTreeMap<usize, ChildId>,
     pub focus_applied: BTreeMap<usize, FocusToken>,
-    /// axes -> the sample marks' bands (made the first time a payload marks samples).
-    pub marks: BTreeMap<usize, Vec<ChildId>>,
 }
-
-/// How marked samples look (`CurveData::marks`): a light band behind the curves over each run of samples beyond
-/// their target (the evolution chart's own before zlc-plot drew it), a grey one over those unread, at least
-/// `MARK_MIN_WIDTH_PX` wide. No words on the plot say what they are (user 2026-12-10: the key "error > target",
-/// "error unread" was never asked for and does not belong in the plot).
-const MARK_BEYOND_FACE: &str = "#fbe1c6";
-const MARK_UNREAD_FACE: &str = "#e4e4e4";
-const MARK_MIN_WIDTH_PX: f64 = 1.5;
 
 pub type FocusToken = (Option<Focus>, Option<Focus>, Vec<(ChildId, SeriesId)>, Vec<(SeriesId, Vec<ChildId>)>);
 
@@ -251,7 +241,6 @@ pub struct CurveKind;
 impl Kind for CurveKind {
     fn render(&self, renderer: &mut Renderer, payload: &Arc<Payload>, state: &DisplayState, axes: usize, key: &str) {
         renderer.update_curve(axes, payload, state, key, None, None, true);
-        renderer.apply_sample_marks(axes, payload);
     }
     fn key(&self) -> &'static str { "curve" }
 }
@@ -305,48 +294,6 @@ impl Renderer {
         }
         self.curve.prepared = None;
         self.mutate_series_artists(axes, &series, state, key, &x_label, &y_label, limits, None, paint_labels, true);
-    }
-
-    /// The payload's sample marks (`CurveData::marks`) on `axes`: its bands, in the x's display unit. Nothing is made
-    /// for a curve that never marked a sample; one that no longer does hides what it showed.
-    pub(crate) fn apply_sample_marks(&mut self, axes: usize, payload: &Payload) {
-        let marks = match payload { Payload::Curve(curve) => curve.marks.clone(), _ => None };
-        if marks.is_none() && !self.curve.marks.contains_key(&axes) { return; }
-        let marks = marks.map(|marks| (*marks).clone()).unwrap_or_default();
-        // The spans are in the x axis's canonical unit, as each series' x is before its display.
-        let display = |x: f64| curve_series(payload).first().map_or(x, |series| {
-            let (unit, shown) = (&series.x.canonical_unit, &series.x.display_unit);
-            if unit == shown { x } else { shown.from_base(unit.to_base(x)) }
-        });
-        let (dpi, xlim) = (self.fig.dpi, self.fig.axes[axes].xlim);
-        let bbox = self.fig.axes[axes].bbox_exact(self.fig.size_inches, dpi);
-        let least = match self.axis_scale(axes, true) {
-            super::scale::AxisScale::Linear if bbox[2] > bbox[0] && xlim.1 != xlim.0 =>
-                MARK_MIN_WIDTH_PX * dpi / 96.0 * (xlim.1 - xlim.0).abs() / (bbox[2] - bbox[0]),
-            _ => 0.0,
-        };
-        let spans: Vec<(f64, f64, &str)> = [(&marks.beyond, MARK_BEYOND_FACE), (&marks.unread, MARK_UNREAD_FACE)].into_iter()
-            .flat_map(|(spans, face)| spans.iter().map(move |span| (span, face)))
-            .filter_map(|(span, face)| {
-                let (a, b) = (display(span[0]), display(span[1]));
-                let (low, high) = (a.min(b), a.max(b));
-                let widen = ((least - (high - low)) / 2.0).max(0.0);
-                (low.is_finite() && high.is_finite()).then_some((low - widen, high + widen, face))
-            }).collect();
-        let bands = self.curve.marks.entry(axes).or_default();
-        while bands.len() < spans.len() {
-            let band = Child::Rectangle(RectangleArtist {
-                visible: true, zorder: 0.4, alpha: None, xy: (0.0, 0.0), width: 0.0, height: 1.0, facecolor: "none".into(),
-                edgecolor: "none".into(), linewidth: 0.0, hatch: None, x_span: true,
-            });
-            bands.push(self.fig.axes[axes].add(band));
-        }
-        for (index, id) in bands.clone().into_iter().enumerate() {
-            if let Some(Child::Rectangle(band)) = self.fig.axes[axes].child_mut(id) {
-                band.visible = index < spans.len();
-                if let Some(&(low, high, face)) = spans.get(index) { band.xy = (low, 0.0); band.width = high - low; band.facecolor = face.into(); }
-            }
-        }
     }
 
     pub(crate) fn resolve_curve_y_limits(&mut self, key: &str, y_range: Option<(f64, f64)>, state: &DisplayState) -> (f64, f64) {

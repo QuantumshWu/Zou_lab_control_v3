@@ -123,7 +123,7 @@ impl Renderer {
     fn rectangle(&self) -> Child {
         Child::Rectangle(RectangleArtist {
             visible: true, zorder: 1.0, alpha: None, xy: (0.0, 0.0), width: 0.0, height: 0.0, facecolor: "none".into(),
-            edgecolor: "none".into(), linewidth: self.rc.patch_linewidth, hatch: None, x_span: false,
+            edgecolor: "none".into(), linewidth: self.rc.patch_linewidth, hatch: None,
         })
     }
 

@@ -317,7 +317,7 @@ fn save_figure(params: &Value, lent: &Lent, directory: Option<std::path::PathBuf
     let source = |dataset: &Value| -> Result<Source, String> {
         let dataset = lent.dataset(dataset)?;
         Ok(Source { site_geometry: Default::default(), repeat_counts: None, schema: dataset.block.schema().clone(), data: SourceData::Dense(dataset.block), block_id: dataset.block_id.into(),
-                    generation: dataset.generation.into(), revision: dataset.revision, window: None, records: None })
+                    generation: dataset.generation.into(), revision: dataset.revision, window: None })
     };
     let array = |reference: &Value| -> Result<Option<OverlayArray>, String> {
         if reference.is_null() { return Ok(None); }

@@ -487,87 +487,6 @@ pub struct Source {
     pub revision: u64,
     /// `(start, latest)` absolute source ordinals of a history window.
     pub window: Option<(i128, i128)>,
-    /// The read whose event records say which Point rows are marked (`sample_marks`): read only when a curve
-    /// against a Point axis is drawn from it. None for a dataset read straight from a saved Figure's file
-    /// (`of_archived`); a Figure reopened in the viewer is read from its mounted run (`SAVED_SAMPLE_MARKS`).
-    pub records: Option<ReadKind>,
-}
-
-/// The Point rows of a source's events marked in their event records' `sample_marks` (record_fields.json):
-/// `beyond`, rows whose estimated error is above its target; `unread`, rows whose error has no number. Each
-/// increasing, no row twice.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MarkedRows { pub beyond: Vec<usize>, pub unread: Vec<usize> }
-
-/// A saved Figure's section of its datasets' marked rows, by dataset key, each as an event record's
-/// `sample_marks`: written by the save where the read marks a row, put back on the reopened dataset's event
-/// (zlc-desktop `MountedArchive::mount`), so the reopened panel draws what the saved image shows. The saved
-/// lineage is never read to draw.
-pub const SAVED_SAMPLE_MARKS: &str = "sample_marks";
-
-impl MarkedRows {
-    pub fn is_empty(&self) -> bool { self.beyond.is_empty() && self.unread.is_empty() }
-
-    /// As an event record's `sample_marks`: each kind's rows as `[first, last]` runs, a kind without a row left out.
-    pub fn record(&self) -> serde_json::Value {
-        fn runs(rows: &[usize]) -> Vec<[usize; 2]> {
-            let mut runs: Vec<[usize; 2]> = Vec::new();
-            for &row in rows {
-                match runs.last_mut() {
-                    Some(run) if run[1] + 1 == row => run[1] = row,
-                    _ => runs.push([row, row]),
-                }
-            }
-            runs
-        }
-        let mut record = serde_json::Map::new();
-        for (field, rows) in [("beyond", &self.beyond), ("unread", &self.unread)] {
-            if !rows.is_empty() { record.insert(field.into(), serde_json::json!(runs(rows))); }
-        }
-        serde_json::Value::Object(record)
-    }
-}
-
-impl Source {
-    /// The rows the read's events mark, of a Point domain of `rows` rows (rows past it are no row of it):
-    /// each event's record for its own signal, `{"records": {signal: {"sample_marks": {"beyond": [[first,
-    /// last], ...], "unread": [...]}}}}`, over every event the read holds.
-    pub fn marked_rows(&self, rows: usize) -> MarkedRows {
-        let Some(kind) = &self.records else { return MarkedRows::default() };
-        let (mut beyond, mut unread) = (vec![false; rows], vec![false; rows]);
-        let mut any = false;
-        kind.visit_record_roots(|signal, _, event| {
-            let Some(marks) = event.metadata.get("records").and_then(|records| records.get(&**signal)).and_then(|record| record.get("sample_marks")) else { return true };
-            for (field, marked) in [("beyond", &mut beyond), ("unread", &mut unread)] {
-                for run in marks.get(field).and_then(|runs| runs.as_array()).into_iter().flatten() {
-                    let at = |k: usize| run.get(k).and_then(|row| row.as_u64()).and_then(|row| usize::try_from(row).ok());
-                    let (Some(first), Some(last)) = (at(0), at(1)) else { continue };
-                    for row in first..=last.min(rows.saturating_sub(1)) { marked[row] = true; any = true; }
-                }
-            }
-            true
-        });
-        if !any { return MarkedRows::default(); }
-        let listed = |marked: Vec<bool>| marked.into_iter().enumerate().filter_map(|(row, on)| on.then_some(row)).collect();
-        MarkedRows { beyond: listed(beyond), unread: listed(unread) }
-    }
-
-    /// The marks of a curve drawn from this source against one of its Point axes, as x spans: none for any other
-    /// x, an axis that is not the whole Point domain's own, or nothing marked.
-    pub fn sample_marks(&self, curve: &super::output::CurveData) -> Option<Arc<super::output::SampleMarks>> {
-        let x = curve.x_ref.as_ref().filter(|x| x.domain == AxisDomain::Point && self.records.is_some())?;
-        let domain = self.schema.domain(DomainRole::Point);
-        let axis = domain.axis(&x.axis_id).filter(|axis| axis.len() == domain.size())?;
-        let rows = self.marked_rows(domain.size());
-        if rows.is_empty() { return None; }
-        let coordinates: Vec<f64> = (0..axis.len()).map(|row| match axis.coordinate(row) {
-            Some(Coordinate::Real(x)) => x,
-            Some(Coordinate::Integer(n)) => n as f64,
-            _ => f64::NAN,
-        }).collect();
-        let spans = |rows: &[usize]| super::output::SampleMarks::spans(&coordinates, rows);
-        Some(Arc::new(super::output::SampleMarks { beyond: spans(&rows.beyond), unread: spans(&rows.unread) }))
-    }
 }
 
 pub enum SourceData { Dense(Arc<DataBlock>), Segments(Vec<([usize; 2], Arc<DataBlock>)>) }
@@ -612,7 +531,7 @@ impl Source {
             Some(placed) => SourceData::Segments(placed.into_iter().map(|(origin, block)| (origin, block.clone())).collect()),
         };
         Ok(Source { site_geometry: SiteGeometries::from_read(read), schema: read.schema().clone(), repeat_counts: Some(read.repeat_counts()), data, block_id: block_id.into(), generation: key.generation.as_uuid().to_string().into(),
-            revision: key.revision, window: window.map(|w| (w.start, w.latest)), records: Some(read.kind().clone()) })
+            revision: key.revision, window: window.map(|w| (w.start, w.latest)) })
     }
     /// A figure archive's dataset under its recorded identity, dense or
     /// placed as its scientific block is.
@@ -626,7 +545,7 @@ impl Source {
             site_geometry: SiteGeometries::default(),
             schema: snapshot.schema().clone(), repeat_counts: Some(snapshot.repeat_counts().to_vec()), data,
             block_id: reference.block_id.as_str().into(), generation: reference.stream_generation.as_str().into(), revision: reference.revision,
-            window: snapshot.window().map(|(start, latest)| (start, i128::from(latest))), records: None,
+            window: snapshot.window().map(|(start, latest)| (start, i128::from(latest))),
         }
     }
 }

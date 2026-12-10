@@ -713,8 +713,6 @@ pub struct RectangleArtist {
     pub edgecolor: String,
     pub linewidth: f64,
     pub hatch: Option<String>,
-    /// `axvspan`: x on transData, y in axes fractions -- the span stands the frame's height whatever the y limits.
-    pub x_span: bool,
 }
 
 /// `set_bbox(dict(boxstyle="round|circle,pad=...", facecolor=..., edgecolor="none"))`.
@@ -1656,7 +1654,7 @@ fn text_ir(ctx: &EmitContext<'_>, nodes: &mut Nodes, an: &AxesNodes, index: usiz
 fn rectangle_ir(ctx: &EmitContext<'_>, an: &AxesNodes, r: &RectangleArtist) -> ir::Patch {
     let face = color::to_rgba_alpha(&r.facecolor, r.alpha).expect("rectangle face colour");
     let edge = color::to_rgba_alpha(&r.edgecolor, r.alpha).expect("rectangle edge colour");
-    let mut patch = artist::rectangle(face, edge, r.linewidth, true, if r.x_span { an.xaxis } else { an.trans_data });
+    let mut patch = artist::rectangle(face, edge, r.linewidth, true, an.trans_data);
     patch.artist.visible = r.visible;
     patch.artist.zorder = r.zorder;
     patch.artist.alpha = r.alpha;

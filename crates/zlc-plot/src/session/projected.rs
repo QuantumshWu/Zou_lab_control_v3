@@ -262,7 +262,7 @@ impl FitProjection {
         }
         let _span = crate::render::profile::span("prepare.projection");
         let snapshot = Snapshot::from_source(&source, schemas).map_err(projection_error)?;
-        let mut projected = match owner.project_snapshot(snapshot, &plan) {
+        let projected = match owner.project_snapshot(snapshot, &plan) {
             Ok(projected) => projected,
             Err(error) => {
                 // The panel keeps its previous projection: it carries on from this revision's shots.
@@ -272,7 +272,6 @@ impl FitProjection {
                 return Err(projection_error(error));
             }
         };
-        if let Payload::Curve(curve) = &mut projected.payload { curve.marks = source.sample_marks(curve); }
         let built = Built {
             revision: source.revision, source, view: Mutex::new(projected.view), histogram: owner.histogram.take(),
             carry: Mutex::new(owner.carry.take()), settings, plan,

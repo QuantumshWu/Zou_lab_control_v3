@@ -87,7 +87,7 @@ impl DataView {
     }
 
     fn curve_data(&self, x: &AxisRef, groups: &[AxisRef], series: Vec<CurveSeries>) -> CurveData {
-        CurveData { revision: self.revision(), generation: self.generation().clone(), x_ref: Some(x.clone()), group_by: groups.to_vec(), series, x_role: None, marks: None }
+        CurveData { revision: self.revision(), generation: self.generation().clone(), x_ref: Some(x.clone()), group_by: groups.to_vec(), series, x_role: None }
     }
 
     /// `DataView.curve`.

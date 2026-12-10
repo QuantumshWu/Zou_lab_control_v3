@@ -29,8 +29,6 @@ mod plugin_services;
 mod scan_service_tests;
 #[cfg(test)]
 mod point_map_tests;
-#[cfg(test)]
-mod saved_marks_tests;
 mod run_artifacts;
 mod run_fit;
 mod viewer_logic;
