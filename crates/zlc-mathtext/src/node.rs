@@ -32,6 +32,9 @@ pub(crate) struct CharNode {
     pub height: f64,
     pub depth: f64,
     pub size: u32,
+    /// An `Accent` (a `Char` subclass): its box is the glyph's ink, it is drawn offset by the ink's corner, and a
+    /// shrink reads its metrics again at the new size.
+    pub accent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,9 +85,20 @@ impl Node {
     /// `Char(c, state)`.
     pub(crate) fn char(fonts: &mut Fontset<'_>, c: &str, font: FontName, font_class: FontName, fontsize: f64, dpi: f64)
         -> Result<Self, Error> {
+        Self::glyph(fonts, c, font, font_class, fontsize, dpi, false)
+    }
+
+    /// `Accent(c, state)`.
+    pub(crate) fn accent(fonts: &mut Fontset<'_>, c: &str, font: FontName, font_class: FontName, fontsize: f64, dpi: f64)
+        -> Result<Self, Error> {
+        Self::glyph(fonts, c, font, font_class, fontsize, dpi, true)
+    }
+
+    fn glyph(fonts: &mut Fontset<'_>, c: &str, font: FontName, font_class: FontName, fontsize: f64, dpi: f64, accent: bool)
+        -> Result<Self, Error> {
         let metrics = fonts.metrics(font, font_class, c, fontsize, dpi)?;
         let mut node = CharNode { c: c.to_string(), font, font_class, fontsize, dpi, metrics,
-            width: 0.0, height: 0.0, depth: 0.0, size: 0 };
+            width: 0.0, height: 0.0, depth: 0.0, size: 0, accent };
         node.apply_metrics();
         Ok(Node::Char(node))
     }
@@ -123,7 +137,9 @@ impl Node {
     /// `getattr(node, 'shift_amount', 0.)`.
     pub(crate) fn shift_amount(&self) -> f64 { if let Node::List(l) = self { l.shift_amount } else { 0.0 } }
 
-    pub(crate) fn shrink(&mut self) {
+    /// `shrink()`; an `Accent` reads its metrics again (`_update_metrics`), which sets its font's size as Matplotlib's
+    /// does.
+    pub(crate) fn shrink(&mut self, fonts: &mut Fontset<'_>) -> Result<(), Error> {
         match self {
             Node::Char(c) => {
                 c.size += 1;
@@ -133,8 +149,12 @@ impl Node {
                     c.height *= SHRINK_FACTOR;
                     c.depth *= SHRINK_FACTOR;
                 }
+                if c.accent {
+                    c.metrics = fonts.metrics(c.font, c.font_class, &c.c, c.fontsize, c.dpi)?;
+                    c.apply_metrics();
+                }
             }
-            Node::List(l) => l.shrink(),
+            Node::List(l) => l.shrink(fonts)?,
             Node::Box(b) => {
                 b.size += 1;
                 if b.size < NUM_SIZE_LEVELS {
@@ -152,6 +172,7 @@ impl Node {
                 if *size < NUM_SIZE_LEVELS { spec.width *= SHRINK_FACTOR }
             }
         }
+        Ok(())
     }
 
     /// `get_kerning(next)`: a Char's advance correction plus the font kerning.
@@ -167,9 +188,15 @@ impl Node {
 }
 
 impl CharNode {
-    /// `Char._update_metrics` from the stored metrics.
+    /// `Char._update_metrics` (`Accent._update_metrics` for an accent) from the stored metrics.
     fn apply_metrics(&mut self) {
         let metrics = self.metrics;
+        if self.accent {
+            self.width = metrics.xmax - metrics.xmin;
+            self.height = metrics.ymax - metrics.ymin;
+            self.depth = 0.0;
+            return;
+        }
         self.width = if self.c == " " { metrics.advance } else { metrics.width };
         self.height = metrics.iceberg;
         self.depth = -(metrics.iceberg - metrics.height);
@@ -178,8 +205,8 @@ impl CharNode {
 
 impl ListNode {
     /// `List.shrink`.
-    pub(crate) fn shrink(&mut self) {
-        for child in &mut self.children { child.shrink() }
+    pub(crate) fn shrink(&mut self, fonts: &mut Fontset<'_>) -> Result<(), Error> {
+        for child in &mut self.children { child.shrink(fonts)? }
         self.size += 1;
         if self.size < NUM_SIZE_LEVELS {
             self.width *= SHRINK_FACTOR;
@@ -190,6 +217,7 @@ impl ListNode {
             self.shift_amount *= SHRINK_FACTOR;
             self.glue_set *= SHRINK_FACTOR;
         }
+        Ok(())
     }
 
     fn new(kind: ListKind, children: Vec<Node>) -> Self {
@@ -377,7 +405,9 @@ pub(crate) fn ship(root: &mut ListNode, xy: (f64, f64), fonts: &mut Fontset<'_>)
 }
 
 impl Shipper<'_, '_> {
+    /// `Char.render` (`render_glyph`); an `Accent` is drawn at (x − xmin, y + ymin).
     fn render_char(&mut self, c: &CharNode, x: f64, y: f64) -> Result<(), Error> {
+        let (x, y) = if c.accent { (x - c.metrics.xmin, y + c.metrics.ymin) } else { (x, y) };
         let info = self.fonts.get_info(c.font, c.font_class, &c.c, c.fontsize, c.dpi)?;
         self.output.glyphs.push(ShippedGlyph { ox: x, oy: y, info });
         Ok(())

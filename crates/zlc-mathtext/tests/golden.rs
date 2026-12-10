@@ -12,8 +12,8 @@ use zlc_mathtext::{Config, Error, MathText, Raster, Request};
 
 const HELVETICA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../science/src/zlc_plot/assets/helvetica-light-587ebe5a59211.ttf");
 /// Grammar the port refuses; a case using one may be refused instead of matched.
-const UNSUPPORTED: [&str; 14] = ["\\hat", "\\overline", "\\dfrac", "\\text", "\\operatorname", "\\boldsymbol",
-    "\\binom", "\\middle", "\\genfrac", "\\overset", "\\underset", "\\substack", "\\widehat", "\\tilde"];
+const UNSUPPORTED: [&str; 11] = ["\\overline", "\\dfrac", "\\text", "\\operatorname", "\\boldsymbol",
+    "\\binom", "\\middle", "\\genfrac", "\\overset", "\\underset", "\\substack"];
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -180,6 +180,16 @@ fn matplotlib_goldens() {
         failed += tally.failures.len();
     }
     assert_eq!(failed, 0, "golden failures");
+}
+
+/// Every accent and the Atom Workbench's plot words (`gen_golden.py OUT --accents`): matched, none refused.
+#[test]
+fn matplotlib_accent_goldens() {
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/accents.jsonl"));
+    let mut tally = Tally::default();
+    run(&path, &mut None, &mut tally, false);
+    for failure in tally.failures.iter().take(60) { println!("  FAIL {failure}") }
+    assert!(tally.failures.is_empty() && tally.unsupported == 0 && tally.layouts + tally.errors == tally.cases, "{tally:?}");
 }
 
 /// The committed goldens again with caches so small that layouts are evicted and

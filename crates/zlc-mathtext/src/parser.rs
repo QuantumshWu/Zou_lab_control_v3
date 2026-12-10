@@ -65,6 +65,27 @@ fn py_isdigit(c: char) -> bool { in_ranges(data::ISDIGIT_RANGES, c) }
 
 fn contains(set: &[&str], item: &str) -> bool { set.binary_search(&item).is_ok() }
 
+/// `Parser._accent_map`: the symbol an accent draws.
+fn accent_symbol(accent: &str) -> &'static str {
+    match accent {
+        "hat" | "^" => "\\circumflexaccent",
+        "breve" => "\\combiningbreve",
+        "bar" => "\\combiningoverline",
+        "grave" | "`" => "\\combininggraveaccent",
+        "acute" | "'" => "\\combiningacuteaccent",
+        "tilde" | "~" => "\\combiningtilde",
+        "dot" | "." => "\\combiningdotabove",
+        "ddot" | "\"" => "\\combiningdiaeresis",
+        "dddot" => "\\combiningthreedotsabove",
+        "ddddot" => "\\combiningfourdotsabove",
+        "vec" => "\\combiningrightarrowabove",
+        "overrightarrow" => "\\rightarrow",
+        "overleftarrow" => "\\leftarrow",
+        "mathring" => "\\circ",
+        other => unreachable!("{other} is not in _accent_map"),
+    }
+}
+
 /// A token value: a node, or (in `subsuper`'s script list) an operator.
 pub(crate) struct Parser<'p, 'f> {
     fonts: &'p mut Fontset<'f>,
@@ -400,8 +421,8 @@ impl<'p, 'f> Parser<'p, 'f> {
             let mut vlist = Vec::new();
             let mut shift = 0.0;
             let mut width = nucleus.width();
-            if let Some(sup) = sup.as_mut() { sup.shrink(); width = pymax(width, sup.width()) }
-            if let Some(sub) = sub.as_mut() { sub.shrink(); width = pymax(width, sub.width()) }
+            if let Some(sup) = sup.as_mut() { sup.shrink(self.fonts)?; width = pymax(width, sup.width()) }
+            if let Some(sub) = sub.as_mut() { sub.shrink(self.fonts)?; width = pymax(width, sub.width()) }
             let vgap = rule_thickness * 3.0;
             if let Some(sup) = sup {
                 let mut hlist = ListNode::hcentered(vec![sup], self.fonts)?;
@@ -476,14 +497,14 @@ impl<'p, 'f> Parser<'p, 'f> {
             None => {
                 let sub = sub.expect("a script");
                 let mut x = ListNode::hlist(vec![Node::kern(subkern), sub], true, self.fonts)?;
-                x.shrink();
+                x.shrink(self.fonts)?;
                 let shift_down = if dropsub { lc_baseline + constants.subdrop * x_height } else { constants.sub1 * x_height };
                 x.shift_amount = shift_down;
                 x
             }
             Some(sup) => {
                 let mut x = ListNode::hlist(vec![Node::kern(superkern), sup], true, self.fonts)?;
-                x.shrink();
+                x.shrink(self.fonts)?;
                 let mut shift_up = if dropsub { lc_height - constants.subdrop * x_height } else { constants.sup1 * x_height };
                 match sub {
                     None => {
@@ -492,7 +513,7 @@ impl<'p, 'f> Parser<'p, 'f> {
                     }
                     Some(sub) => {
                         let mut y = ListNode::hlist(vec![Node::kern(subkern), sub], true, self.fonts)?;
-                        y.shrink();
+                        y.shrink(self.fonts)?;
                         let shift_down = if dropsub { lc_baseline + constants.subdrop * x_height } else { constants.sub2 * x_height };
                         let clr = 2.0 * rule_thickness - ((shift_up - x.depth) - (y.height - shift_down));
                         if clr > 0.0 { shift_up += clr }
@@ -518,13 +539,18 @@ impl<'p, 'f> Parser<'p, 'f> {
     /// `placeable` (never skips whitespace itself; its alternatives do).
     fn placeable(&mut self, loc: usize) -> P<(usize, Node)> {
         let at = self.skip(loc);
-        // accent
+        // accent = csnames("accent", accents and wide accents) - named_placeable("sym")
         if at < self.s.len() && self.s[at] == '\\' {
             let end = self.alpha_end(at + 1);
             let name = self.text(at + 1, end);
             let alpha = end > at + 1 && (contains(data::ACCENT_NAMES, &name) || contains(data::WIDE_ACCENTS, &name));
             let symbolic = at + 1 < self.s.len() && matches!(self.s[at + 1], '"' | '`' | '\'' | '~' | '.' | '^');
-            if alpha || symbolic { return unsupported("accents") }
+            if alpha || symbolic {
+                let (accent, after) = if alpha { (name, end) } else { (self.s[at + 1].to_string(), at + 2) };
+                // named_placeable is a Forward that skips whitespace (`\bar n` is n's bar), as the nucleus's does.
+                let (end, sym) = stop(self.placeable(self.skip(after)), &format!("Expected placeable after \\{accent}"))?;
+                return Ok((end, self.accent_action(&accent, sym)?));
+            }
         }
         // symbol (no whitespace skipping)
         if let Some((sym, end)) = self.symbol_regex(loc) {
@@ -730,7 +756,7 @@ impl<'p, 'f> Parser<'p, 'f> {
         let state = *self.state();
         let thickness = Fontset::underline_thickness(state.fontsize, state.dpi);
         let (mut num, mut den) = (num.into_node(), den.into_node());
-        for _ in 0..style { num.shrink(); den.shrink(); }
+        for _ in 0..style { num.shrink(self.fonts)?; den.shrink(self.fonts)?; }
         let (num_width, den_width) = (num.width(), den.width());
         let mut cnum = ListNode::hcentered(vec![num], self.fonts)?;
         let mut cden = ListNode::hcentered(vec![den], self.fonts)?;
@@ -796,8 +822,8 @@ impl<'p, 'f> Parser<'p, 'f> {
             Some(nodes) if nodes.is_empty() => Node::plain_box(check_width * 0.5, 0.0, 0.0),
             Some(nodes) => {
                 let mut root = ListNode::hlist(nodes, true, self.fonts)?.into_node();
-                root.shrink();
-                root.shrink();
+                root.shrink(self.fonts)?;
+                root.shrink(self.fonts)?;
                 root
             }
         };
@@ -832,6 +858,51 @@ impl<'p, 'f> Parser<'p, 'f> {
         }
         let mut list = ListNode::hlist(vec![char], true, self.fonts)?;
         list.shift_amount = shift;
+        Ok(list)
+    }
+
+    /// `Parser.accent`'s action: the accent centred over `sym`, two underline thicknesses above it.
+    fn accent_action(&mut self, accent: &str, sym: Node) -> P<Node> {
+        let state = *self.state();
+        let thickness = Fontset::underline_thickness(state.fontsize, state.dpi);
+        let sym_width = sym.width();
+        let accent_box = if contains(data::WIDE_ACCENTS, accent) {
+            self.auto_width_accent(&format!("\\{accent}"), sym_width)?.into_node()
+        } else {
+            let mut accent_box = Node::accent(self.fonts, accent_symbol(accent), state.font, state.font_class, state.fontsize, state.dpi)?;
+            if accent == "mathring" {
+                accent_box.shrink(self.fonts)?;
+                accent_box.shrink(self.fonts)?;
+            }
+            accent_box
+        };
+        let mut centered = ListNode::hcentered(vec![Node::hbox(sym_width / 4.0), accent_box], self.fonts)?;
+        centered.hpack(sym_width, true);
+        let body = ListNode::hlist(vec![sym], true, self.fonts)?;
+        Ok(ListNode::vlist(vec![centered.into_node(), Node::vbox(0.0, thickness * 2.0), body.into_node()])?.into_node())
+    }
+
+    /// `AutoWidthChar(c, width, state, char_class=Accent)`: the first sized alternative at least `width` wide (else
+    /// the last), scaled to `width`.
+    fn auto_width_accent(&mut self, c: &str, width: f64) -> P<ListNode> {
+        let base = *self.state();
+        let alternatives = self.fonts.sized_alternatives(base.font, c)?;
+        let mut state = base;
+        let mut chosen = None;
+        for (fontname, sym) in &alternatives {
+            state.set_font(*fontname);
+            let char = Node::accent(self.fonts, sym, state.font, state.font_class, state.fontsize, state.dpi)?;
+            let char_width = char.width();
+            chosen = Some((char_width, sym.clone()));
+            if char_width >= width { break }
+        }
+        let Some((char_width, sym)) = chosen else { return raises("UnboundLocalError: a wide accent without sized alternatives") };
+        if char_width == 0.0 { return raises("ZeroDivisionError: float division by zero") }
+        state.fontsize *= width / char_width;
+        let char = Node::accent(self.fonts, &sym, state.font, state.font_class, state.fontsize, state.dpi)?;
+        let char_width = char.width();
+        let mut list = ListNode::hlist(vec![char], true, self.fonts)?;
+        list.width = char_width;
         Ok(list)
     }
 

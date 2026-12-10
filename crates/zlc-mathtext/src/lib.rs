@@ -19,9 +19,10 @@
 //!
 //! Text that Matplotlib rejects is [`Error::Syntax`] / [`Error::UnknownSymbol`] (it raises
 //! ValueError); [`Error::MatplotlibRaises`] where Matplotlib fails with another
-//! exception. Grammar this port does not implement (accents, `\operatorname`,
+//! exception. Grammar this port does not implement (`\operatorname`,
 //! `\boldsymbol`, `\dfrac`, `\binom`, `\genfrac`, `\overset`, `\underset`, `\overline`,
 //! `\text`, `\substack`, `\middle`) is [`Error::Unsupported`]: never approximated.
+//! Accents (`\bar`, `\hat`, `\vec`, ... and the wide ones) are ported (2026-12-10).
 //!
 //! Layouts and rasters are cached per (text, font file, size, dpi, flags[, antialiased]);
 //! a repeat costs a hash lookup, a new string (a live readout) tens of microseconds.
