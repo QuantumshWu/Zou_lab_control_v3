@@ -7,7 +7,7 @@
 import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
 import type {DynamicsResult,SolveStage} from './solver-types.js';
 import {OCCUPATION_NAME} from './plot-data.js';
-import type {MarkRecord,PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
+import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
 import {solveRefusal} from './tweezer.js';
 import {resolveSceneFrequencies} from './physics.js';
@@ -60,13 +60,11 @@ export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:r
  * population curve carry their error (`sigma`) as the result gives it (`populationAccuracy.endErrors`): a state's,
  * the loss's, an F group's own -- its sum's account, not its states' added --; none where the result has none. The row is the events' place in the
  * scan (`origin`), the order of ending their ordinal -- the data core takes a signal's events in rising ordinal
- * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. A point whose result falls short
- * (`pointShortfall`) marks its row in each of its events' records: every plot of the scan shades it. */
+ * (zlc-core `OutOfOrder`), and the points of a batch end in whatever order. A point short of its target is not
+ * marked in the plots (the user, 2026-12-10: no accuracy mark in a plot); the scan's progress counts it in words. */
 export function scanEvents(ended:number,row:number,motion:boolean,curves:readonly string[],result:DynamicsResult|undefined):PlotEvent[]{
   const last=result?result.timesUs.length-1:0,m=result?.motion,at=<T>(series:readonly T[]|undefined):T|null=>series?.[last]??null;
-  const short=result&&pointShortfall(result),mark=(on:boolean,kind:'beyond'|'unread')=>on?{[kind]:[[row,row]] as [number,number][]}:{};
-  const record:MarkRecord|undefined=short?{sample_marks:{...mark(short.beyond,'beyond'),...mark(short.unread,'unread')}}:undefined;
-  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{}),...(record?{record}:{})});
+  const event=(signal:string,values:(number|null)[],sigma?:(number|null)[]):PlotEvent=>({signal,ordinal:ended,origin:[0,row],values,...(sigma?{sigma}:{})});
   const photons=m?.photonsPerAtom,d2=at(photons?.D2),d1=at(photons?.D1);
   const population=(id:string):number|null=>{
     if(!result)return null;
@@ -117,8 +115,7 @@ export interface ScanPointOutcome {row:number;values:readonly number[];result?:D
  * (accuracy.ts `shortfalls`): a controlled quantity's error beyond its target, and one unread; with why, in the
  * result's own words (the reason every partial result carries, solver-types.ts readPopulationAccuracy). Undefined for
  * a result with neither -- a temperature with nothing to estimate (no atom held at the end) is no shortfall. The scan's
- * page counts such points (scan-section.ts) and its plots shade them (`scanEvents`, their events' record); the data
- * itself is the result's as it is. */
+ * page counts such points (scan-section.ts); nothing of it goes into the data or the plots. */
 export function pointShortfall(result:DynamicsResult):{beyond:boolean;unread:boolean;why:string}|undefined{
   const {beyond,unread}=shortfalls(result),reason=result.populationAccuracy?.reason;
   return beyond||unread?{beyond,unread,why:reason?solverText(reason):''}:undefined;
