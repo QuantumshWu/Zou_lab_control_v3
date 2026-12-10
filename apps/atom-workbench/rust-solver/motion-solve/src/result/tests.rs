@@ -38,6 +38,10 @@ fn totals_take_the_worst_look_in_the_contracts_units() {
     assert_eq!(t.population, Some(Total { error: 0.02, target: 0.05 }));
     assert_eq!(t.temperature, Some(Total { error: 0.1, target: 0.2 }), "relative to T at its output");
     assert_eq!(totals(&[], &[]), Totals { population: None, temperature: None }, "none looked at: no stand-in");
+    // A look its range settles takes no part: its error is the range's bound (the ledger's hint names it).
+    let settled = Look { account: Account { model: 30.0, step: f64::NAN, statistics: 0.0, target: 40.0, range: 35.0 }, ..looks[2] };
+    assert_eq!(totals(&[looks[2], settled], &[Some(0.0), Some(5.0), Some(10.0)]).temperature, Some(Total { error: 0.1, target: 0.2 }));
+    assert_eq!(totals(&[settled], &[Some(0.0), Some(5.0), Some(10.0)]).temperature, None);
 }
 
 /// A look without an estimate (no target, no a-priori part: fewer than two atoms held) takes no part in the totals;

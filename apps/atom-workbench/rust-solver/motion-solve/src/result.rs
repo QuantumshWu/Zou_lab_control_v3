@@ -126,8 +126,9 @@ pub struct RunRecord {
 
 /// The ledger's totals in the contract's meaning (contract §2.2 `approximations.totals`, the old engine's units, which
 /// the app reads): per kind the look whose a-priori part √(A² + c²) takes the most of its target, with that target --
-/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T). None for a kind no
-/// look of which has a number
+/// the population absolute; the total T relative to T at that output (√(A² + c²)/T against δT/T). A look its range
+/// settles (`motion_stats::Look::settled`) takes no part, as in the items: its error is the range's bound, none of
+/// these parts, and the ledger's hint names its outputs. None for a kind no look of which has a number
 /// (none looked at, or every one without an estimate): no stand-in error or target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Totals {
@@ -140,9 +141,8 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
     let worst = |of: &dyn Fn(&motion_stats::Look) -> bool| {
         looks
             .iter()
-            .filter(|l| of(l))
-            // The a-priori parts, no more than the range where it settles the look (`Account::range`).
-            .map(|l| (l.output, l.account.model.hypot(l.account.step).min(l.account.range), l.account.target))
+            .filter(|l| of(l) && !l.settled())
+            .map(|l| (l.output, l.account.model.hypot(l.account.step), l.account.target))
             .filter(|(_, e, t)| (e / t).is_finite())
             .max_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
     };
