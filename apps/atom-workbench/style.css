@@ -285,6 +285,9 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The board's first card stands a card pad in from the board's corner (panels.css: the host adds its own lead);
  * this page's lead is its column's edge, where its other rows start. */
 .plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
+/* A card placed and waiting for its first picture's size: the plots unseen and of no height, their width kept for the
+ * board's layout -- they come at their full height (plot-panels.ts `measured`). */
+.plot-panels.waiting { height: 0; overflow: hidden; visibility: hidden; }
 /* Start and Stop, then one room the rest of the row wide: the scan's course while a scan runs, the count once none
  * does -- the two take turns in it, each over the other, and neither moves anything. */
 .scan-commands { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: var(--row-gap) var(--section-gap); }

@@ -8,6 +8,7 @@ import {PanelBoard} from '../../desktop/ui/src/views/board.js';
 import {SaveFigure} from '../../desktop/ui/src/views/save_figure.js';
 import {Dialog} from '../../desktop/ui/src/fluent/index.js';
 import type {PlotDataset,PlotEvent,PlotSignal} from './plot-data.js';
+import type {Panel} from '../../desktop/ui/src/protocol.js';
 
 /** A panel on the board: its name (the card's), the signal it shows, its engine size preset and the unit its
  * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it).
@@ -36,6 +37,11 @@ export class Plots {
   private placed=new Map<string,{signal:string;xUnit?:string}>();
   /** The Datasets last committed, as sent. */
   private committed='';
+  /** The panels whose card holds its picture's room: the engine told its picture or the size it will be drawn at.
+   * Until every panel placed does, the plots stand unseen and take no height: a card that waits for its first
+   * picture is its title strip alone, and it would come at that height and then grow. (A panel just placed on a
+   * scan's signals is first told "no source read" -- an error -- and its size a moment later: an error is no room.) */
+  private readonly roomy=new Set<string>();
   /** Told each region drawn, moved or removed on a panel (the scan page narrows its plan by one). */
   selected:(selections:readonly PlotSelection[])=>void=()=>{};
 
@@ -44,16 +50,22 @@ export class Plots {
     this.root.append(this.refusal,this.board.root);
     this.board.onSave=panel=>void this.save(panel);
     this.transport.attach({
-      state:state=>{this.board.accept(state);const selections=(state as {selections?:PlotSelection[]}).selections;if(selections)this.selected(selections);},
+      state:state=>{this.board.accept(state);this.measured(state.panels);const selections=(state as {selections?:PlotSelection[]}).selections;if(selections)this.selected(selections);},
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
       shared:event=>this.board.shared(event),releaseMappings:mapping=>this.board.releaseMappings(mapping),
-      changed:()=>{const words=this.transport.lastError;if(this.refusal.textContent!==words)this.refusal.textContent=words;this.refusal.hidden=!words;},
+      changed:()=>{const words=this.transport.lastError;if(this.refusal.textContent!==words)this.refusal.textContent=words;this.refusal.hidden=!words;this.measured();},
     });
     // The pictures are drawn at the device ratio the desktop's are (scale.ts), shown 1:1.
     if(this.transport.connected)this.transport.send({action:'ready',dpr:Number(document.documentElement.dataset.qtDpr)||devicePixelRatio});
   }
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
+  /** The panels' state as the engine told it: which cards hold their room now; the plots are seen once all placed do
+   * (or the engine's refusal is to be read). */
+  private measured(panels?:readonly Panel[]):void{
+    for(const panel of panels??[])if(panel.frame||panel.display_size)this.roomy.add(panel.id);
+    this.root.classList.toggle('waiting',this.refusal.hidden&&[...this.placed.keys()].some(id=>!this.roomy.has(id)));
+  }
 
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
@@ -77,7 +89,7 @@ export class Plots {
    * panels show a scan's signals) leaves the last result's as they are. Panels no longer shown leave, new ones are
    * placed, a panel shown another signal or time unit is told. */
   show(datasets:readonly PlotDataset[]|undefined,panels:readonly PlotPanel[]):void{
-    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);}
+    for(const [id,old] of [...this.placed])if(!panels.some(panel=>panel.id===id)){this.transport.send({action:'close_panel',panel:id});this.placed.delete(id);this.roomy.delete(id);}
     if(datasets){
       const run={owner:OWNER,begin:{record:{},signals:datasets.map(data=>data.declaration)},commit:datasets.map(data=>data.event),seal:{}};
       const text=JSON.stringify(run);
@@ -96,5 +108,6 @@ export class Plots {
       }
       this.placed.set(panel.id,{signal:panel.signal,...(panel.xUnit===undefined?{}:{xUnit:panel.xUnit})});
     }
+    this.measured();
   }
 }
