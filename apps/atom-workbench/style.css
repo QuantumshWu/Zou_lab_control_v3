@@ -196,6 +196,11 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
 .population-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
+/* The result's toolbar above a page's plots (the distributions' axis and time, the photons' mode; a scan's 总温度 … 布居):
+ * where it does not apply it keeps its row, unseen -- the plots below never move as the view, the motion switch or
+ * the result changes (over fluent's `[hidden] { display: none !important }`). */
+#motion-toolbar, #scan-toolbar { min-height: var(--control); }
+#motion-toolbar[hidden], #scan-toolbar[hidden] { display: flex !important; visibility: hidden; }
 #population-mode { flex: none; width: auto; min-width: var(--combo-min, 0px); }
 .population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
 .population-note { padding-bottom: var(--cap-lift); color: var(--orange-dark); }
