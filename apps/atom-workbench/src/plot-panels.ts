@@ -13,6 +13,10 @@ import type {PlotDataset,PlotEvent,PlotSignal} from './plot-data.js';
  * time axis is shown in (the Display setting's start; the operator's own change in Setting stands after it).
  * `x`: the Point axis drawn along x, for a signal that is not among the result's Datasets (a scan's). */
 export interface PlotPanel {id:string;signal:string;size:string;xUnit?:string;x?:string}
+/** A panel's region as it changed (zlc-plot service.rs `selections`): the panel, the signal it was drawn on and the
+ * region in the plot's words (its selection document: `plot_kind`, `selector_kind`, `ranges` of `{axis, lower,
+ * upper}`), null when it went. */
+export interface PlotSelection {panel:string;signal:string;selection:{plot_kind:string;selector_kind:string;ranges:{axis:string;lower:number;upper:number}[]}|null}
 
 /** The run every result's Datasets are committed under: a new result replaces the last. */
 const OWNER='atom';
@@ -32,13 +36,15 @@ export class Plots {
   private placed=new Map<string,{signal:string;xUnit?:string}>();
   /** The Datasets last committed, as sent. */
   private committed='';
+  /** Told each region drawn, moved or removed on a panel (the scan page narrows its plan by one). */
+  selected:(selections:readonly PlotSelection[])=>void=()=>{};
 
   constructor(){
     this.root.className='plot-panels';this.refusal.className='note error wrap';this.refusal.setAttribute('role','alert');this.refusal.hidden=true;
     this.root.append(this.refusal,this.board.root);
     this.board.onSave=panel=>void this.save(panel);
     this.transport.attach({
-      state:state=>this.board.accept(state),
+      state:state=>{this.board.accept(state);const selections=(state as {selections?:PlotSelection[]}).selections;if(selections)this.selected(selections);},
       frame:frame=>this.board.frame(frame),image:(frame,image)=>this.board.image(frame,image),
       shared:event=>this.board.shared(event),releaseMappings:mapping=>this.board.releaseMappings(mapping),
       changed:()=>{const words=this.transport.lastError;if(this.refusal.textContent!==words)this.refusal.textContent=words;this.refusal.hidden=!words;},
@@ -48,6 +54,9 @@ export class Plots {
   }
   /** Whether this page can reach the program's plots (its window, or a served page's plot service). */
   get connected():boolean{return this.transport.connected;}
+  /** Whether a region can be drawn on the plots: the Selectors of the page they stand on (the Task Console's switch). */
+  get interactive():boolean{return this.board.interactive;}
+  set interactive(on:boolean){this.board.interactive=on;}
 
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */

@@ -4,23 +4,28 @@
 // each committed to the scan's Datasets as it finishes, in whatever order they finish (scan.ts).
 import {command} from '../../desktop/ui/src/fluent/button.js';
 import {element} from '../../desktop/ui/src/fluent/dom.js';
+import {setChecked,switchButton} from '../../desktop/ui/src/fluent/toggles.js';
 import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
 import type {LogicRow} from '../../desktop/ui/src/workbench.js';
 import type {ScanDocument,Scene} from './types.js';
 import type {ScanPlotAxis} from './plot-data.js';
-import type {Plots} from './plot-panels.js';
+import type {PlotSelection,Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
 import {CourseStrip,scanCourseView,type Course,type CourseView} from './solve-progress.js';
 import {remainingWords} from './format.js';
 import {UNREAD} from './accuracy.js';
-import {offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
+import {SCAN_SIGNALS,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
 
 /** What the page gives the section: the scene, the plots, the names a plot shows for the population curves, and
  * what it does when the plan changed (the fields' badges follow) and when a scan's state did (its page follows). */
 export interface ScanHost {scene():Scene;plots:Plots;curveLabels():Record<string,string>;planChanged():void;scanChanged():void;
   /** A scan is about to run: what of the page's must not run beside it stops. */
-  starting():void}
+  starting():void;
+  /** The Selectors were switched: whether a region can be drawn on the scan's plots follows (`selecting`). */
+  selectorsChanged():void;
+  /** What a region drawn on a scan's plot could not do, in the program's words (a warning of the status line). */
+  report(words:string):void}
 /** A scan as it stands: its axes as the plots have them, whether it had motion, its points and how many ended
  * (those without a result with why -- `problems` --, and those whose result falls short with how and why -- `short`,
  * scan.ts pointShortfall: an error beyond its target, one unread, or both), and whether it still runs. */
@@ -31,6 +36,9 @@ export interface ScanState {axes:ScanPlotAxis[];motion:boolean;total:number;done
 
 const EMPTY='{"axes":[]}';
 const NO_PLAN:ScanPreview={rows:[],axis_facts:[],axes:[],shape:[],point_count:0,problem:''};
+/** The regions that narrow a scan's plan: a box on an image, an x range on a curve or an image -- the Seamless Scan's
+ * (science zlc_atom/nodes/scan/plan.py SCAN_PLAN_SELECTIONS), as plot kind and selector kind. */
+const PLAN_REGIONS:readonly (readonly [plot:string,selector:string])[]=[['image','area'],['curve','x_range'],['image','x_range']];
 
 export class ScanSection {
   readonly root=element('section','scan-section');
@@ -41,6 +49,17 @@ export class ScanSection {
   /** The scan's course, beside its commands: the single solve's strip (solve-progress.ts), a node a point. */
   private readonly course=new CourseStrip();
   private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
+  /** Selectors (the Task Console's): whether a region can be drawn on the scan's plots -- one drawn there narrows the
+   * plan, as on the lab's Seamless Scan. On at the start. */
+  readonly selectors=switchButton(on=>{this.selecting=on;setChecked(this.selectors,on);this.host.selectorsChanged();},'Selectors');
+  selecting=true;
+  /** Each scan panel's region as it was last told (its selection document as sent): one told again unchanged -- a new
+   * scan's data under the same region -- narrows nothing again (zlc-workbench logic.rs `routed_selections`). */
+  private readonly routed=new Map<string,string>();
+  /** The plan as it was before a region narrowed it, with the panel whose region that is: given back when that region
+   * goes; the operator's own edit of the plan takes it over, and nothing is given back then (logic.rs
+   * `selection_restore`). */
+  private narrowed:{panel:string;plan:ScanDocument|undefined}|undefined;
   /** The plan text last read by the program, with its reading; the text being read now. */
   private read:{text:string;preview:ScanPreview}={text:EMPTY,preview:NO_PLAN};
   private asked='';
@@ -56,6 +75,9 @@ export class ScanSection {
     const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress,this.course.root);
     this.course.root.classList.add('scan-course');
     this.root.append(this.hint,this.editor.root,commands);
+    setChecked(this.selectors,true);this.selectors.classList.add('scan-selectors');
+    this.selectors.title='在扫描图上画一个 x 范围或方框：计划里那根轴收窄到它；去掉它，计划复原';
+    host.plots.selected=selections=>{for(const item of selections)this.region(item);};
   }
   private text():string{const plan=this.host.scene().scan;return plan?JSON.stringify(plan):EMPTY;}
   /** The knobs given to the scan besides the plan's own: the fields whose scan slot was clicked (the page's, not the
@@ -68,10 +90,11 @@ export class ScanSection {
   toggle(port:string):void{
     const scene=this.host.scene();if(!scanParameters(scene).some(item=>item.port===port)||this.state?.running)return;
     if(!this.scanned(port)){this.given.add(port);this.host.planChanged();this.refresh();return;}
-    if(scannedPorts(scene.scan).includes(port))this.assign(toggledPlan(scene.scan,port,()=>{throw new Error('unreachable: the port is on the plan');}));
+    if(scannedPorts(scene.scan).includes(port)){this.narrowed=undefined;this.assign(toggledPlan(scene.scan,port,()=>{throw new Error('unreachable: the port is on the plan');}));}
     this.given.delete(port);this.host.planChanged();this.refresh();
   }
-  private write(text:string):number{this.assign((JSON.parse(text) as ScanDocument).axes.length?JSON.parse(text) as ScanDocument:undefined);return this.revision;}
+  /** The operator's edit of the plan: it is theirs now, no region's to give back. */
+  private write(text:string):number{this.narrowed=undefined;this.assign((JSON.parse(text) as ScanDocument).axes.length?JSON.parse(text) as ScanDocument:undefined);return this.revision;}
   private assign(plan:ScanDocument|undefined):void{
     // A knob the plan steps stays offered when its axis goes (as a pulse field's Scan switch stays on): its slot takes it back.
     const scene=this.host.scene();for(const port of scannedPorts(scene.scan))this.given.add(port);
@@ -79,7 +102,40 @@ export class ScanSection {
     this.revision++;this.host.planChanged();this.refresh();
   }
   /** A new scene: the last scan is over and its editor's memory gone. */
-  reset():void{this.halt();this.given.clear();this.state=undefined;this.epoch++;this.revision=0;this.read={text:EMPTY,preview:NO_PLAN};this.asked='';this.refresh();}
+  reset():void{this.halt();this.given.clear();this.state=undefined;this.epoch++;this.revision=0;this.read={text:EMPTY,preview:NO_PLAN};this.asked='';this.routed.clear();this.narrowed=undefined;this.refresh();}
+
+  /** A scan panel's region as it changed (the Task Console's linked mode, zlc-workbench logic.rs `panel_selection`):
+   * drawn or moved, the plan as it was before this region narrowed it is narrowed to it by the lab's own reading (the
+   * program's `scan_select`: the scan authoring's `scan.select`, over the axes the scan's plots were drawn with);
+   * gone, what it narrowed is given back. While a scan runs its plan stays as it is: a region gone then gives back
+   * when the scan ends. */
+  private region({panel,signal,selection}:PlotSelection):void{
+    const text=selection===null?undefined:JSON.stringify(selection);
+    if(this.routed.get(panel)===text)return;
+    if(selection===null){this.routed.delete(panel);this.giveBack();return;}
+    this.routed.set(panel,text!);
+    const state=this.state;
+    if(!state||state.running||!Object.values(SCAN_SIGNALS).includes(signal))return;
+    if(!PLAN_REGIONS.some(([plot,kind])=>plot===selection.plot_kind&&kind===selection.selector_kind))return;
+    const drawnOver=this.narrowed?.panel===panel?this.narrowed.plan:this.host.scene().scan,revision=this.revision;
+    this.host.plots.ask({action:'scan_select',document:drawnOver??{axes:[]},selection,axes:state.axes}).then(answer=>{
+      // A region changed or gone since, a plan edited since or a scan begun since: this answer sets nothing.
+      if(this.routed.get(panel)!==text||this.revision!==revision||this.state?.running)return;
+      const {plan,preview}=answer as {plan:ScanDocument|null;preview?:ScanPreview};
+      if(!plan)return;
+      const before=this.narrowed?this.narrowed.plan:this.host.scene().scan;
+      // The plan's reading came with it: the editor shows the narrowed plan and its points at once.
+      if(preview)this.read={text:JSON.stringify(plan),preview};
+      this.assign(plan.axes.length?plan:undefined);
+      this.narrowed={panel,plan:before};
+    },error=>this.host.report(`${panel}: ${error instanceof Error?error.message:String(error)}`));
+  }
+  /** What a region narrowed, given back once that region is gone and no scan runs. */
+  private giveBack():void{
+    const narrowed=this.narrowed;
+    if(!narrowed||this.routed.has(narrowed.panel)||this.state?.running)return;
+    this.narrowed=undefined;this.assign(narrowed.plan);
+  }
 
   private port(knob:ScanParameter):Port{
     let current:number|null=null;try{const value=knob.read();if(Number.isFinite(value))current=value;}catch{/* a knob whose scene does not resolve stands nowhere */}
@@ -163,6 +219,7 @@ export class ScanSection {
       checkpoint:(row,result)=>{const point=state.under.get(row),ms=result.metrics.estimatedRemainingMs;if(!point)return;if(ms!==undefined)point.left={ms,at:performance.now()};told();},
     }).finally(()=>{
       plots.scan({seal:true});state.running=false;state.under.clear();if(this.state===state)this.stopped=undefined;
+      this.giveBack();
       this.refresh();this.host.scanChanged();
     });
     this.refresh();this.host.scanChanged();
