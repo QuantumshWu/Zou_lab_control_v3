@@ -1465,9 +1465,29 @@ function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,time
  * grid): two rows high (the user, 2026-12-09), four columns wide -- the widest preset the result area holds (the
  * next, eight columns, is 1498 px in a result area of 1294 at a 1920 window). A panel's Setting changes its own. */
 const PLOT_SIZE='2x4';
+/** The words under a result place's plots (the dynamics page's caption), if it has any. */
+const captionOf=(host:Element):Element|undefined=>host.nextElementSibling?.classList.contains('chart-caption')?host.nextElementSibling:undefined;
+/** Each result place's room while its plots were last seen there: its own height, and that of the words under them
+ * (shown: their line, even an empty one, stands under the plots). */
+const resultRoom=new WeakMap<Element,{chart:number;caption?:number}>();
+const resultRoomWatch=new ResizeObserver(entries=>{
+  for(const host of new Set(entries.map(entry=>entry.target.classList.contains('chart-caption')?entry.target.previousElementSibling!:entry.target))){
+    if(plots.root.parentElement!==host||plots.root.classList.contains('waiting'))continue;
+    const chart=host.getBoundingClientRect().height,caption=captionOf(host);
+    if(chart>0)resultRoom.set(host,{chart,caption:caption?.getClientRects().length?caption.getBoundingClientRect().height:undefined});
+  }
+});
 /** The data plots' place on a page (`host`: the dynamics page's, or the scan page's): the plots (the one board of plot
  * panels, on the page shown) when `markup` is undefined, else words standing there. */
 function plotPlace(markup?:string,host:HTMLElement=$('population-chart')):void{
+  const caption=captionOf(host) as HTMLElement|undefined;resultRoomWatch.observe(host);if(caption)resultRoomWatch.observe(caption);
+  // Words standing where a result was shown (it went: a value changed, a solve runs, it was refused or failed) keep
+  // the room the result had -- its plots and the words under them -- until a result comes: nothing below moves. A
+  // place where none was shown yet, or with nothing to stand there (no scan), keeps none.
+  const held=markup?resultRoom.get(host):undefined;
+  const keep=(node:HTMLElement,height:number|undefined)=>{const min=height===undefined?'':`${height}px`;
+    node.classList.toggle('held',height!==undefined);if(node.style.minHeight!==min)node.style.minHeight=min;};
+  keep(host,held?.chart);if(caption)keep(caption,held?.caption);
   if(markup===undefined){if(plots.root.parentElement!==host)host.replaceChildren(plots.root);}
   else{if(plots.root.parentElement===host)plots.root.remove();if(host.innerHTML!==markup)host.innerHTML=markup;}
 }
