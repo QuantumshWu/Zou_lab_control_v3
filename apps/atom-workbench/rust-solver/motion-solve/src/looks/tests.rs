@@ -70,7 +70,7 @@ fn quantities_list_rows_and_temperature_with_their_targets_the_loss_reported() {
         path: [None; 3],
         uncounted: 0.0,
     };
-    let scales = Scales { t_sc: 0.0 };
+    let scales = Scales { t_sc: 0.0, ceiling: f64::INFINITY };
     let q = quantities(&o, &scales);
     assert_eq!(q.iter().map(|x| x.0).collect::<Vec<_>>(), [Quantity::Row(0), Quantity::Row(1), Quantity::Temperature]);
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_))).all(|x| x.2 == POPULATION_TARGET));
@@ -89,6 +89,44 @@ fn quantities_list_rows_and_temperature_with_their_targets_the_loss_reported() {
     assert!(t.1.value.is_nan() && t.2.is_nan());
 }
 
+/// T's range (`settled`): the exact total T and its estimate both lie in [0, T_max], so T's whole error is at most
+/// R = max(T̂, T_max − T̂); where R is within T's target (δT over the held share) the look is settled at R -- with
+/// nearly every atom lost, not with most held; never without a ceiling, never another quantity, never without an
+/// estimate.
+#[test]
+fn a_nearly_emptied_trap_settles_t_by_its_range() {
+    let e = |value| Estimate { value, se: Some(0.01), groups: 4 };
+    let at = |held: f64, t: f64| Outputs {
+        t: 1.0,
+        loss: e(1.0 - held),
+        rows: vec![e(0.5)],
+        temperature: [None; 3],
+        temperature_total: Some(e(t)),
+        occupation: [None; 3],
+        path: [None; 3],
+        uncounted: 0.0,
+    };
+    let scales = Scales { t_sc: 10.0, ceiling: 900.0 };
+    // 1 % held at 100 µK: R = 800 µK against δT/h = √(10² + 10²)/0.01 ≈ 1414 µK.
+    assert_eq!(settled(&at(0.01, 100.0), Quantity::Temperature, &scales), Some(800.0));
+    // Most held: R = 800 µK against δT/h ≈ 16 µK.
+    assert_eq!(settled(&at(0.9, 100.0), Quantity::Temperature, &scales), None);
+    // T̂ above half the ceiling: R = T̂.
+    assert_eq!(settled(&at(0.01, 600.0), Quantity::Temperature, &scales), Some(600.0));
+    assert_eq!(settled(&at(0.01, 100.0), Quantity::Temperature, &Scales { ceiling: f64::INFINITY, ..scales }), None);
+    assert_eq!(settled(&at(0.01, 100.0), Quantity::Row(0), &scales), None);
+    assert_eq!(settled(&Outputs { temperature_total: None, ..at(0.01, 100.0) }, Quantity::Temperature, &scales), None);
+}
+
+/// The ceiling (`motion_core::units::held_ceiling`): the total T of atoms each with kinetic energy K_max at most,
+/// (2/3)·K_max/k_B.
+#[test]
+fn the_ceiling_is_two_thirds_of_the_depth() {
+    use motion_core::units::{held_ceiling, KT_PER_UK};
+    assert!((held_ceiling(1.5 * KT_PER_UK) - 1.0).abs() < 1e-15);
+    assert_eq!(held_ceiling(f64::INFINITY), f64::INFINITY);
+}
+
 #[test]
 fn strict_bounds_on_probabilities() {
     let s = Strict { uncounted: 0.01, dropped: 0.002, deviation: 0.5, rate: 0.3, lifted: 0.0, kinetic: 1.0 };
@@ -99,7 +137,7 @@ fn strict_bounds_on_probabilities() {
     // No atom held: the rows (0, a number) are read against the population target, as the loss; T has no estimate.
     let zero = Estimate { value: 0.0, se: Some(0.0), groups: 3 };
     let none = Outputs { t: 1.0, loss: Estimate { value: 1.0, se: Some(0.0), groups: 3 }, rows: vec![zero; 2], temperature: [None; 3], temperature_total: None, occupation: [None; 3], path: [None; 3], uncounted: 0.0 };
-    let q = quantities(&none, &Scales { t_sc: 1.0 });
+    let q = quantities(&none, &Scales { t_sc: 1.0, ceiling: f64::INFINITY });
     assert!(q.iter().filter(|x| matches!(x.0, Quantity::Row(_))).all(|x| x.1.value == 0.0 && x.2 == POPULATION_TARGET));
     assert!(q.iter().filter(|x| x.0 == Quantity::Temperature).all(|x| x.2.is_nan()));
 }

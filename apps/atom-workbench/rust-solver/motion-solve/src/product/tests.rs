@@ -22,7 +22,7 @@ fn items_take_each_part_at_its_largest_share() {
     let look = |model: f64, step: f64, statistics: f64, target: f64| Look {
         output: 1,
         quantity: Quantity::Row(0),
-        account: Account { model, step, statistics, target },
+        account: Account { model, step, statistics, target, range: f64::INFINITY },
         read,
     };
     let items = items(&[look(0.01, 0.0, 0.02, 0.05), look(0.0, 0.03, 0.0, 0.1)]);
@@ -42,6 +42,27 @@ fn items_take_each_part_at_its_largest_share() {
     assert!(none.iter().all(|i| i.estimate.is_some()), "a look with nothing to estimate leaves the items read: {none:?}");
 }
 
+/// A look its range settles (`Look::settled`): never chased, never room-less -- no count is asked for it, and a step
+/// error past its target (a companion that lost the atoms) leaves the level standable; no part of an item.
+#[test]
+fn a_settled_look_asks_no_count() {
+    use motion_stats::Read;
+    let settled = Look {
+        output: 1,
+        quantity: Quantity::Temperature,
+        account: Account { model: 1.0, step: 80.0, statistics: 30.0, target: 50.0, range: 40.0 },
+        read: Read { x: 80.0, se: 10.0, nu: 7.0 },
+    };
+    let open = Look { account: Account { range: f64::INFINITY, ..settled.account }, ..settled };
+    assert!(!chaseable(&settled) && !roomless(&settled));
+    assert!(roomless(&open), "unsettled, the same step leaves no room");
+    assert_eq!(stop_count(&[open], 64, 64), None);
+    assert_eq!(stop_count(&[settled], 64, 64), Some(64));
+    let row = Look { quantity: Quantity::Row(0), account: Account { model: 0.01, step: 0.0, statistics: 0.02, target: 0.05, range: f64::INFINITY }, ..settled };
+    let shares = items(&[row, Look { account: Account { step: f64::NAN, ..settled.account }, ..settled }]);
+    assert!(shares.iter().all(|i| i.estimate.is_some()), "the settled look's unread step is no item's: {shares:?}");
+}
+
 /// The lift's tail is a strict part of the shown rows' A, and of nothing else (the loss and T read no
 /// lift); its value at a time is the tally's (`tally::tests`).
 #[test]
@@ -58,7 +79,7 @@ fn the_lifts_tail_is_in_the_readings_account() {
 #[test]
 fn a_rebooked_ledger_sets_the_rows_a_alone() {
     use motion_stats::Read;
-    let look = |quantity, model: f64, step: f64| Look { output: 1, quantity, account: Account { model, step, statistics: 0.01, target: 0.05 }, read: Read { x: model.hypot(step), se: 0.002, nu: 7.0 } };
+    let look = |quantity, model: f64, step: f64| Look { output: 1, quantity, account: Account { model, step, statistics: 0.01, target: 0.05, range: f64::INFINITY }, read: Read { x: model.hypot(step), se: 0.002, nu: 7.0 } };
     let rebook = Rebook { looks: vec![look(Quantity::Row(0), 0.001, 0.003), look(Quantity::Temperature, 0.002, 0.004), look(Quantity::Row(1), 0.001, 0.003)], rows: vec![(0, 2.0, 0.001), (2, 2.0, 0.001)] };
     let errors = ModelAccount { times: vec![(2.0, vec![(Quantity::Row(0), 0.02, 0.03)])], flags: Vec::new(), lines: None, parts: Vec::new() };
     let got = rebook.with(&errors);

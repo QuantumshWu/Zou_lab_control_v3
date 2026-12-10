@@ -141,7 +141,8 @@ pub(crate) fn totals(looks: &[motion_stats::Look], temperature_uk: &[Option<f64>
         looks
             .iter()
             .filter(|l| of(l))
-            .map(|l| (l.output, l.account.model.hypot(l.account.step), l.account.target))
+            // The a-priori parts, no more than the range where it settles the look (`Account::range`).
+            .map(|l| (l.output, l.account.model.hypot(l.account.step).min(l.account.range), l.account.target))
             .filter(|(_, e, t)| (e / t).is_finite())
             .max_by(|a, b| (a.1 / a.2).total_cmp(&(b.1 / b.2)))
     };

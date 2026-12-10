@@ -204,6 +204,9 @@ fn pipeline(request: &Request, seed: u64, mut outbox: Outbox) -> Result<Solution
     });
     let mut schedule = Schedule::new(&request.times_us, &reported, setup.hbar_over_mass, setup.atom.recoil_wave_number()?);
     schedule.groups = row_groups(&request.states).into_iter().map(|(_, members)| members).collect();
+    // T's ceiling (`looks::settled`): the held atoms' kinetic energy is at most the trap's depth K_max = ½(ħ/m)κ_esc²,
+    // the ledger's strict bounds' (`product`).
+    schedule.scales.ceiling = motion_core::units::held_ceiling(0.5 * setup.hbar_over_mass * g.reach().kappa_escape.powi(2));
     let (ladder, _) = scout::ladder_of(&setup, &schedule)?;
     let runner = Runner::new(&setup, &schedule, seed, 2.0 * ladder.rungs[ladder.first]).paced(outbox.pace().clone());
     record.stage_times_ms.push(("建模".into(), ms(started) - bought.as_secs_f64() * 1e3));

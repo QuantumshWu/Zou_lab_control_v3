@@ -8,7 +8,7 @@
 //! - **The count** (item 2): the product's own stop on the accounts the level would book (`product::stop_count`).
 //! - **Standable** (item 3): every look with A² < ε² has A² + c² < ε² (a look whose c the pair cannot read is not
 //!   chased: the ledger shows it unread -- unless the companion lacks it, `pilot::PairRead::lacking`, and then the
-//!   read is no size, below).
+//!   read is no size, below); a look its range settles (`looks::settled`) needs no room (`product::roomless`).
 //! - **After a way** (item 4): per look μ̂ the near end of this read on its own SE, never below zero (`signal`; the
 //!   level above's read is not carried into it), z = (x − μ̂)/se, v from se² = 4μ̂v/g + 2v²/(g(g − 1)) (the
 //!   read's own U-statistic variance), split by the level above into the share moving as τ^{2p} and the rest (§12),

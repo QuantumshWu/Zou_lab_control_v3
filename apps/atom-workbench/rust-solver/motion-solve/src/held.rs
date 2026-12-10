@@ -70,7 +70,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         let c = averaged.changes[k] + averaged.roundings[k];
         for s in 0..STATES {
             path[s] += (rows[k][s] - rows[k - 1][s]).abs();
-            let account = Account { model: dropped.distance(times[k]) + x_pop * path[s], step: c, statistics: 0.0, target: POPULATION_TARGET };
+            let account = Account { model: dropped.distance(times[k]) + x_pop * path[s], step: c, statistics: 0.0, target: POPULATION_TARGET, range: f64::INFINITY };
             looks.push(Look { output: k, quantity: Quantity::Row(s), account, read: exact });
         }
     }
@@ -98,7 +98,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
             .enumerate()
             .map(|(g, (_, members))| {
                 let path: f64 = (1..=last).map(|k| (sum(k, members) - sum(k - 1, members)).abs()).sum();
-                let account = Account { model: dropped.distance(times[last]) + x_pop * path, step: members.len() as f64 * c, statistics: 0.0, target: POPULATION_TARGET };
+                let account = Account { model: dropped.distance(times[last]) + x_pop * path, step: members.len() as f64 * c, statistics: 0.0, target: POPULATION_TARGET, range: f64::INFINITY };
                 Look { output: last, quantity: Quantity::Group(g), account, read: exact }
             })
             .collect();

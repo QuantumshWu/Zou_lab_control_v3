@@ -1,14 +1,33 @@
 use super::*;
 
 fn look(output: usize, quantity: Quantity, model: f64, statistics: f64, target: f64, se: f64) -> Look {
-    Look { output, quantity, account: Account { model, step: 0.0, statistics, target }, read: Read { x: 0.0, se, nu: 15.0 } }
+    Look { output, quantity, account: Account { model, step: 0.0, statistics, target, range: f64::INFINITY }, read: Read { x: 0.0, se, nu: 15.0 } }
 }
 
 /// E = √(A² + c² + S²).
 #[test]
 fn an_account_totals_in_quadrature() {
-    let a = Account { model: 3.0, step: 4.0, statistics: 12.0, target: 1.0 };
+    let a = Account { model: 3.0, step: 4.0, statistics: 12.0, target: 1.0, range: f64::INFINITY };
     assert_eq!(a.total(), 13.0);
+}
+
+/// A look its range settles (`Account::range`): its whole error the smaller of its parts and R, R where a part is
+/// unread -- within its target, neither beyond nor unread; with no range the parts alone, an unread part unread still.
+#[test]
+fn a_range_bounds_the_whole_account() {
+    let settled = |step: f64| Account { model: 1.0, step, statistics: 2.0, target: 50.0, range: 40.0 };
+    assert_eq!(settled(f64::NAN).total(), 40.0, "a part unread: the range");
+    assert_eq!(settled(2.0).total(), 3.0, "the parts the smaller");
+    assert_eq!(settled(100.0).total(), 40.0, "the range the smaller");
+    let look = Look { output: 3, quantity: Quantity::Temperature, account: settled(f64::NAN), read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
+    assert!(!look.unread() && !look.beyond() && look.estimated() && look.settled());
+    let mut ledger = Ledger::new(vec![look, Look { output: 4, ..look }, Look { output: 5, ..look }]);
+    ledger.flag(&|_| "温度");
+    assert_eq!(ledger.stop(), Verdict::Within);
+    assert!(ledger.flagged.is_none());
+    assert_eq!(ledger.hints, ["输出 3–5：留在光阱中的原子很少，温度的误差以阱深为界"]);
+    let open = Account { range: f64::INFINITY, ..settled(f64::NAN) };
+    assert!(open.total().is_nan(), "no range: unread stays unread");
 }
 
 /// The stop (FINAL §2.8): within when every look's whole account √(A² + c² + S²) is within its target, beyond when one
@@ -32,7 +51,7 @@ fn the_stop_and_the_flags_go_by_the_whole_account() {
     assert_eq!((unread.stop(), unread.beyond(), unread.unread()), (Verdict::Beyond, vec![], vec![1]));
     assert!(unread.flagged.is_none());
     assert!(unread.hints[0].starts_with("输出 1：") && unread.hints[0].ends_with("读不出（统计）"), "{:?}", unread.hints);
-    let nan_step = Look { output: 4, quantity: Quantity::Loss, account: Account { model: 0.0, step: f64::NAN, statistics: 0.01, target: 0.05 }, read: Read { x: f64::NAN, se: 0.005, nu: 15.0 } };
+    let nan_step = Look { output: 4, quantity: Quantity::Loss, account: Account { model: 0.0, step: f64::NAN, statistics: 0.01, target: 0.05, range: f64::INFINITY }, read: Read { x: f64::NAN, se: 0.005, nu: 15.0 } };
     assert!(nan_step.unread() && !nan_step.beyond());
     let mut ledger = Ledger::new(vec![
         look(3, Quantity::Temperature, 2.0, 0.1, 1.0, 0.05),
@@ -52,7 +71,7 @@ fn the_stop_and_the_flags_go_by_the_whole_account() {
 #[test]
 fn a_quantity_without_an_estimate_is_unread_and_said_apart() {
     let name = |q: Quantity| if q == Quantity::Temperature { "温度" } else { "量" };
-    let none = |output: usize| Look { output, quantity: Quantity::Temperature, account: Account { model: f64::NAN, step: f64::NAN, statistics: f64::INFINITY, target: f64::NAN }, read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
+    let none = |output: usize| Look { output, quantity: Quantity::Temperature, account: Account { model: f64::NAN, step: f64::NAN, statistics: f64::INFINITY, target: f64::NAN, range: f64::INFINITY }, read: Read { x: f64::NAN, se: f64::INFINITY, nu: f64::INFINITY } };
     let mut looks: Vec<Look> = (80..=83).map(none).collect();
     looks.push(none(90));
     looks.push(look(99, Quantity::Row(0), 0.01, f64::INFINITY, 0.05, f64::INFINITY));

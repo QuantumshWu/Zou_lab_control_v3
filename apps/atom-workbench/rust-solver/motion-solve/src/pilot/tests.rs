@@ -118,6 +118,16 @@ fn a_look_the_companion_lacks_makes_the_read_no_size() {
     let nearly = leaves([0.95, 1.0, 0.9, 1.0], true, [true; 4]);
     assert_eq!(pair_core(&s, 4, &s.scales, &nearly, &emptied, None).lacking, 0, "short by chance: the gap within the noise");
     assert_eq!(pair_core(&s, 4, &s.scales, &held, &held, None).lacking, 0, "the companion reads T");
+    // Nearly every atom lost (3.75 % held) at T 50 µK: the companion's lack without a ceiling; under a ceiling of
+    // 100 µK the range settles T (R = 50 µK within δT/h ≈ 168 µK, `looks::settled`) -- read as a reported look, for
+    // its account alone, never a lack.
+    let few = leaves([0.95, 0.97, 0.96, 0.97], true, [true; 4]);
+    assert_eq!(pair_core(&s, 4, &s.scales, &few, &emptied, None).lacking, 2);
+    let capped = Scales { ceiling: 100.0, ..s.scales };
+    let read = pair_core(&s, 4, &capped, &few, &emptied, None);
+    assert_eq!(read.lacking, 0);
+    assert!(read.looks.iter().all(|l| l.quantity != Quantity::Temperature), "in no verdict, price or count");
+    assert_eq!(read.reported.iter().filter(|(l, _)| l.quantity == Quantity::Temperature).map(|(l, _)| l.at).collect::<Vec<_>>(), [0.5, 1.0]);
 }
 
 /// The verdict (the old engine's `screen` and `within`): within by every estimate, however wide its spread; beyond by
@@ -280,7 +290,7 @@ fn no_room_is_not_standable() {
     let look = |model: f64, step: f64| Look {
         output: 1,
         quantity: Quantity::Row(0),
-        account: Account { model, step, statistics: 0.02, target: 1.0 },
+        account: Account { model, step, statistics: 0.02, target: 1.0, range: f64::INFINITY },
         read: Read { x: model.hypot(step), se: 0.01, nu: 10.0 },
     };
     assert!(need_on(88, own_interval(&Estimate { value: 0.0, se: Some(0.01), groups: 11 }), 1.0 - 0.25 - 0.81).is_none(), "need_on drops it");
@@ -304,7 +314,7 @@ fn standing_counts_in_expectation() {
     let look = |step: f64| Look {
         output: 1,
         quantity: Quantity::Temperature,
-        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps },
+        account: Account { model: 0.0, step, statistics: 2.2 * se, target: eps, range: f64::INFINITY },
         read: Read { x: step, se, nu: 10.0 },
     };
     let drift = [Drift { value: t, aim: Aim::Temperature(t_sc), held: 1.0 }];

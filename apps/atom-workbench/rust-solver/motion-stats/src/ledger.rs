@@ -6,6 +6,8 @@
 //!     table deviation;
 //!   - c: the step error the pilot read at the output;
 //!   - S: the output's own statistical interval.
+//!   - R, where the quantity's range settles the look: the most its whole error can be, the quantity lying in a known
+//!     range -- E is then the smaller of √(A² + c² + S²) and R, a part unread included (`Account::range`).
 //! - **Stop** (FINAL_8state_pipeline §2.8): every look -- every quantity under a target at every output after t = 0 --
 //!   has its whole account within its target, √(A² + c² + S²) ≤ ε, S the look's own interval: the error the result
 //!   shows. No look passes on a lower end of its SE.
@@ -46,6 +48,10 @@ pub struct Account {
     pub statistics: f64,
     /// The target ε.
     pub target: f64,
+    /// R, the range's bound on the whole error where it settles the look (within the target: the quantity's range
+    /// alone holds it there, whatever the step and the count); infinite elsewhere -- a range beyond the target says
+    /// nothing the parts do not, and the look is booked on its parts alone. Writer: motion-solve `looks::settled`.
+    pub range: f64,
 }
 
 /// One look: a quantity at an output with its account and its reading (spec §6).
@@ -92,9 +98,15 @@ pub struct Ledger {
 }
 
 impl Account {
-    /// E = √(A² + c² + S²). Work: 6 + `DIVISION`.
+    /// E = √(A² + c² + S²), no more than R where the range settles the look (`range`): R where a part is unread, the
+    /// smaller where both are numbers. Work: 7 + `DIVISION`.
     pub fn total(&self) -> f64 {
-        (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt()
+        let parts = (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt();
+        if self.range.is_finite() {
+            parts.min(self.range)
+        } else {
+            parts
+        }
     }
 }
 
@@ -115,6 +127,11 @@ impl Look {
     pub fn estimated(&self) -> bool {
         !self.account.target.is_nan()
     }
+    /// Settled by its range (`Account::range`): within its target whatever its step and its count, so in no decision
+    /// of either -- no trajectory count chases it, no step is chosen on it.
+    pub fn settled(&self) -> bool {
+        self.account.range.is_finite()
+    }
 }
 
 impl Ledger {
@@ -128,7 +145,8 @@ impl Ledger {
     /// Writes the flags (spec intro): `flagged` the outputs `beyond` puts beyond with the worst look's parts as shares
     /// of its target; a hint naming the outputs with an unread look that has an estimate and which part it lacks; a
     /// hint naming the outputs whose held atoms' quantities have no estimate at all (fewer than two atoms held there:
-    /// neither value nor error). `name` a quantity in words. Work: a few per look.
+    /// neither value nor error); a hint naming the outputs whose looks their range settles (`Look::settled`: the error
+    /// shown is the range's bound, not a reading). `name` a quantity in words. Work: a few per look.
     pub fn flag(&mut self, name: &dyn Fn(Quantity) -> &'static str) {
         let beyond: Vec<&Look> = self.looks.iter().filter(|l| l.beyond()).collect();
         if let Some(worst) = beyond.iter().max_by(|x, y| (x.account.total() / x.account.target).total_cmp(&(y.account.total() / y.account.target))) {
@@ -179,6 +197,15 @@ impl Ledger {
                 "输出 {}：留在光阱中的原子少于两个，没有{}",
                 in_words(&outputs_of(&none)),
                 kinds_of(&none).join("、")
+            ));
+        }
+        // An error its range bounds is said as that: a wide error bar there is the range's, not a shortfall.
+        let settled: Vec<&Look> = self.looks.iter().filter(|l| l.settled()).collect();
+        if !settled.is_empty() {
+            self.hints.push(format!(
+                "输出 {}：留在光阱中的原子很少，{}的误差以阱深为界",
+                in_words(&outputs_of(&settled)),
+                kinds_of(&settled).join("、")
             ));
         }
     }

@@ -14,6 +14,14 @@
 //!   ensemble's row (`motion_stats::estimate`), the held share already in it.
 //! - **The held atoms' quantity** (`held_atoms`): T has no estimate with fewer than two atoms held; its looks are
 //!   there all the same, unread (`quantities`).
+//! - **T's range** (`settled`; the user, 2026-12-09: no temperature is owed where nearly every atom is lost): the exact
+//!   total T lies in [0, T_max], T_max the held atoms' ceiling (`motion_core::units::held_ceiling`: a held atom's
+//!   kinetic energy is at most the trap's depth, that being what lost means), and the estimate is never below zero; so
+//!   T's whole error is at most R = max(T̂, T_max − T̂), whatever the step, the count and the model. Where R is within
+//!   T's target -- h·R ≤ δT, the held share h small -- the look is settled by its range: booked no more than R
+//!   (`motion_stats::Account::range`), read by the pilot for its account alone and in none of its decisions, chased by
+//!   no count. Every quantity's error is bounded by its range so; only T's can be within its target, its target
+//!   growing as 1/h while the rows' and the loss's stay at `POPULATION_TARGET` against a range of at least 1/2.
 //! - **T_sc** = max(`SUB_DOPPLER_RECOILS`·T_rec, ħω̄/2k_B) (`motion_core::units::temperature_floor`), k_B·T_rec =
 //!   (ħk)²/m at the atom's D2 photon (`Atom::recoil_wave_number`), ω̄ the reported trap's lab-axis mean: the atom's
 //!   number, read off no batch (FINAL §2.9: the floor does not hang on what a batch happened to emit; the user,
@@ -37,18 +45,21 @@ use motion_core::{gamma_upper, Vec3};
 use motion_core::larger;
 use motion_stats::{sidak, student_t_quantile, wilson, Estimate, Outputs, Quantity, Read};
 
-/// T's floor of a run (spec intro).
+/// T's floor and ceiling of a run (spec intro).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Scales {
     /// T_sc (µK).
     pub t_sc: f64,
+    /// T_max (µK), the held atoms' ceiling (`motion_core::units::held_ceiling`, T's range): infinite until the
+    /// model's depth sets it (the solve, on its model's escape momentum).
+    pub ceiling: f64,
 }
 
 impl Scales {
     /// The scales from the atom's D2 photon's wave number (rad/µm), the reported trap's lab-axis frequencies (rad/µs)
-    /// and ħ/m (µm²/µs).
+    /// and ħ/m (µm²/µs); no ceiling yet.
     pub fn of(wave_number: f64, frequencies: Vec3, hbar_over_mass: f64) -> Scales {
-        Scales { t_sc: motion_core::units::temperature_floor(wave_number, frequencies, hbar_over_mass) }
+        Scales { t_sc: motion_core::units::temperature_floor(wave_number, frequencies, hbar_over_mass), ceiling: f64::INFINITY }
     }
 }
 
@@ -131,6 +142,16 @@ pub(crate) fn target(o: &Outputs, q: Quantity, scales: &Scales) -> Option<f64> {
 /// A held atoms' quantity's target ε over the held share h (spec intro): ε/h; none where nothing is held.
 pub(crate) fn held_target(target: f64, held: f64) -> Option<f64> {
     (held > 0.0).then(|| target / held)
+}
+
+/// The bound R a look's range puts on its whole error where it settles the look (spec intro, "T's range"): for the
+/// total T, R = max(T̂, T_max − T̂) where R is within T's target at the outputs `o`; none elsewhere, and for every other
+/// quantity. Readers: the pilot (a settled look in no decision) and the ledger (`motion_stats::Account::range`).
+pub(crate) fn settled(o: &Outputs, q: Quantity, scales: &Scales) -> Option<f64> {
+    let Quantity::Temperature = q else { return None };
+    let t = o.temperature_total?.value;
+    let range = t.max(scales.ceiling - t);
+    target(o, q, scales).filter(|&unit| range <= unit).map(|_| range)
 }
 
 /// δT = √((ε_T·T)² + T_sc²) (µK).

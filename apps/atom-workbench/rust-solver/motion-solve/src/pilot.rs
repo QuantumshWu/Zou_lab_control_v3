@@ -32,6 +32,9 @@
 //!   first --, the level read whose largest step error is the least is taken, flagged (`Settled::short`).
 //! - **The held share**: T's step errors are read against its target over the held
 //!   share 1 − L of the run level (`looks::target`), as the ledger books them.
+//! - **T's range** (`looks::settled`): a T look the trap's depth settles at the run level -- nearly every atom lost,
+//!   T's whole error bounded by max(T̂, T_max − T̂) within its target -- is read beside the reported quantities, for
+//!   its account alone: no step is chosen on it, and a companion that lost its atoms lacks nothing the level needs.
 //! - **The model error** (FINAL §2.6–§2.7; `model_error.rs`): booked only as read on trajectories of the result. F
 //!   and the early signal are made before the first level, on the first group's starts; each level read gives the
 //!   reading its own trajectories (their paths kept by its tally; another level's readings let go), its first group
@@ -97,8 +100,8 @@ pub(crate) struct PairRead {
     /// Per look the pair above's read (2τ against 4τ, uncarried) where a third level was held.
     pub upper: Vec<Option<Read>>,
     /// Per reported quantity at each output (`looks::reported`: the loss at every output, each group of rows' sum at
-    /// the last), in the outputs' order, its look and its read as a look's (relative to its share's square): in no
-    /// verdict, price or count. Reader: `step_errors_at`.
+    /// the last), and per look its range settles at the level (`looks::settled`), in the outputs' order, its look and
+    /// its read as a look's (relative to its share's square): in no verdict, price or count. Reader: `step_errors_at`.
     pub reported: Vec<(PairLook, Read)>,
     /// The looks under a target the companion lacks (`companion_lacks`): the run level reads them, the companion lost
     /// the atoms they stand on. Any makes the read no size (`sized`).
@@ -315,6 +318,9 @@ pub(crate) fn pair_core(
         let reported = crate::looks::reported(Some(k) == last, schedule.groups.len()).into_iter().map(|q| (q, false));
         for (q, chosen_on) in controlled.chain(reported) {
             let Some(unit) = target(&l.fine.0, q, scales).filter(|u| *u > 0.0) else { continue };
+            // A look its range settles at this level (`looks::settled`) is read as a reported one: for its account
+            // alone, in no verdict, price or count, never a companion's lack.
+            let chosen_on = chosen_on && crate::looks::settled(&l.fine.0, q, scales).is_none();
             let level = |x: &Outputs, y: &Outputs| -> Option<f64> { Some(richardson(value_of(x, q, &schedule.groups)? - value_of(y, q, &schedule.groups)?, 2.0, ORDER as f64) / unit) };
             // The look exists where the run level reads the quantity there; a pair that cannot read its error is a
             // read of no number, never zero.
@@ -806,7 +812,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             // reads it, an unread look's no-number room never), else the cap.
             let blocked = if priced.counts[0].is_none() {
                 let ledger = ledger_on(&ahead.now, booked);
-                let gone = ledger.iter().filter(|l| l.account.model < l.account.target && crate::product::room_of(l) <= 0.0).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                let gone = ledger.iter().filter(|l| crate::product::roomless(l)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
                 })

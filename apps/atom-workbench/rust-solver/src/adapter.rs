@@ -679,7 +679,7 @@ mod tests {
         let look = |output: usize, total: f64, target: f64| Look {
             output,
             quantity: Quantity::Temperature,
-            account: Account { model: total, step: 0.0, statistics: 0.0, target },
+            account: Account { model: total, step: 0.0, statistics: 0.0, target, range: f64::INFINITY },
             read: Read { x: 0.0, se: 0.0, nu: 1.0 },
         };
         let (within, beyond, unread, nothing) = (look(1, 1.0, 2.0), look(2, 3.0, 2.0), look(3, f64::NAN, 2.0), look(4, f64::NAN, f64::NAN));
