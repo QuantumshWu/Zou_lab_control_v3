@@ -7,9 +7,9 @@
 //!     ε/√2 in the account, reported whole, never chased down.
 //!   - *The fold's* (the split: the elements between the parts folded at second order, the jumps cut by part): U against
 //!     G. A controlled error of the 8-state model: booked whole, no cap.
-//!   Where G does not split U is G and the fold's line is zero. Both are steady states of the rest slot: a fold of
-//!   elements on a turning slot is not in U's rest slot and is not read (on the app's examples those elements are
-//!   below 1e-4 of their denominators; the rest slot's are 3e-3 to 1.3e-2).
+//!   Where G does not split U is G and the fold's line is zero. Each compares the ground block's zero tone: U's (and
+//!   G's) rest slot, and F's series on the same light -- the light of every slot of F's node, each tone at its own
+//!   frequency, the zero tone alone returned to the ground block (`series`), as the fold makes U's rest slot of it.
 //! - **Input**: the trajectories of a pilot level, read through the one reading path (`Tally::keep_paths`, FINAL
 //!   §2.5): each one's (r, κ) at the outputs after t = 0 it is held at, and its loss. **The invariant** (FINAL §2.7,
 //!   corrected in step 13): the readings booked are of trajectories of the result -- those of the level the pilot
@@ -24,7 +24,7 @@
 //! - **Each point** (`point`), at its (r, κ, t): G's node (the point fold, with its lift) and its Liouvillian Λ_G
 //!   (Ĝ the rest slot with the Doppler frame, `series::rest`; its jumps, every element pair within a component); G's
 //!   steady state g (Λ_G·g = 0, tr g = 1: the LU of Λ_G with its first row the trace's); the 32-state model F's node
-//!   and its zero-frequency series (`series`); per order m of `ORDERS` the steady state p_m of S_m, p_m = g + d_m,
+//!   and its zero-frequency series over all its slots (`series`); per order m of `ORDERS` the steady state p_m of S_m, p_m = g + d_m,
 //!   S_m·d_m = −S_m·g with tr d_m = 0, by GMRES preconditioned by that LU; read N_m(p_m) and N_G(g) per state --
 //!   N_m the populations of the series at order m (`Series::populations`), N_G G's own (its ground diagonal and the
 //!   lift's excited diagonal, `ground_populations`), each over its retained trace (tr p_m = tr g = 1), so its sum is

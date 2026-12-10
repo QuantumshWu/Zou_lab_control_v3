@@ -81,6 +81,89 @@ fn a_point_reads_the_steady_states() {
     assert!(z.iter().all(|x| x.iter().sum::<f64>() >= 1.0 - 1e-12), "weights {:?}", z.map(|x| x.iter().sum::<f64>()));
 }
 
+/// The populations of the series' steady state at order m on `g_model`'s Λ (as `point` makes p_m, at any m), each over
+/// the weight, and G's own N_G(g) likewise.
+fn at_order(g_model: &Model, f_model: &Model, hm: f64, (t, r, kappa): (f64, Vec3, Vec3), m: usize) -> ([f64; STATES], [f64; STATES]) {
+    let node = g_model.point_node(r, kappa, t, Making { lift: true, ..Making::default() }).unwrap();
+    let n = node.dimension();
+    let (lambda, _) = liouvillian(&rest(&node, g_model, kappa, hm), &components(&node, g_model));
+    let (lu, g, _) = steady(lambda, n, "G").unwrap();
+    let (ground, _) = ground_populations(&node, g_model, &g);
+    let f_node = f_model.point_node(r, kappa, t, Making::default()).unwrap();
+    let (series, _) = Series::new(&f_node, f_model, kappa, hm, n).unwrap();
+    let solve = |x: Vec<C64>| -> (Vec<C64>, Work) {
+        let mut b = Mat { rows: n * n, cols: 1, data: x };
+        b.data[0] = C64::ZERO;
+        let (y, w) = lu.solve(&b);
+        (y.data, w)
+    };
+    let as_mat = |x: &[C64]| Mat { rows: n, cols: n, data: x.to_vec() };
+    let (sg, _) = series.apply(&as_mat(&g), m);
+    let (b, _) = solve(sg.data.iter().map(|z| -*z).collect());
+    let mut step = |x: &Vec<C64>| {
+        let (s, w1) = series.apply(&as_mat(x), m);
+        let (y, w2) = solve(s.data);
+        Ok((x.clone(), y, w1 + w2))
+    };
+    let (solved, _) = gmres(&mut step, &b, Stop { tolerance: tolerance(), dimension: b.len(), stall: b.len() }).unwrap();
+    assert!(solved.residual <= tolerance(), "order {m}: GMRES residual {:e}", solved.residual);
+    let p: Vec<C64> = g.iter().zip(&solved.x).map(|(a, b)| *a + *b).collect();
+    let (np, _) = series.populations(&as_mat(&p), m);
+    let over = |x: [f64; STATES]| {
+        let w: f64 = x.iter().sum();
+        x.map(|v| v / w)
+    };
+    (over(np), over(ground))
+}
+
+/// The standing wave with its two beams `split_mhz` apart in frequency (the "minus" beam on a frequency axis of its
+/// own): the 8-state G and the 32-state F.
+fn split_standing_wave(split_mhz: f64) -> (Setup, Model, Model) {
+    let mut request = testing::scene("standing-1d");
+    let plus = request.beams.iter().find(|b| b.id == "plus").unwrap().frequency_index.clone();
+    // A new axis before the carrier (the last axis is the carrier's).
+    let axis = request.frequencies_mhz.len() - 1;
+    request.frequencies_mhz.insert(axis, split_mhz);
+    for b in &mut request.beams {
+        b.frequency_index.insert(axis, if b.id == "minus" { 1 } else { 0 });
+    }
+    let mut form = request.outside_forms.iter().find(|o| o.frequency_index == plus).unwrap().clone();
+    for o in &mut request.outside_forms {
+        o.frequency_index.insert(axis, 0);
+    }
+    form.frequency_index.insert(axis, 1);
+    request.outside_forms.push(form);
+    let (setup, _) = Setup::of(&request).unwrap();
+    let duration = *request.times_us.last().unwrap();
+    let ground = Retained { states: (0..motion_atom::GROUND).collect() };
+    let (g_model, _) = Model::build(setup.scene.clone(), setup.atom.clone(), setup.tweezer.clone(), ground, duration).unwrap();
+    let f_model = build_f(&setup, duration).unwrap();
+    (setup, g_model, f_model)
+}
+
+/// One fold rule: with light on a turning slot of F (two beams 2.1 MHz apart), the series' second order is G's rest
+/// slot -- the ground block's zero tone of the same light, each tone at its own frequency --, to the fold's own error
+/// (its convention within the order: G − O2 of CHECK8 §1.3): N_2(p_2) − N_G(g) as small as with both beams on one
+/// frequency, and far below the populations' change the second beam makes there.
+#[test]
+fn the_series_second_order_is_the_rest_slot_with_light_on_a_turning_slot() {
+    let at = (0.0, [0.0, 0.0, 0.05], [0.0, 0.0, 1.0]);
+    let worst = |a: &[f64; STATES], b: &[f64; STATES]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    let (setup, g_model, f_model) = split_standing_wave(2.1);
+    let f_node = f_model.point_node(at.1, at.2, at.0, Making::default()).unwrap();
+    let driven = |s: usize| {
+        let (n, a) = (f_node.dimension(), f_node.generator(s));
+        (0..n).any(|i| (0..n).any(|j| (i < motion_atom::GROUND) != (j < motion_atom::GROUND) && a[i * n + j] != C64::ZERO))
+    };
+    assert!((1..f_node.slots()).any(driven), "F has light on a turning slot");
+    let (z2, ng) = at_order(&g_model, &f_model, setup.hbar_over_mass, at, 2);
+    let (z4, _) = at_order(&g_model, &f_model, setup.hbar_over_mass, at, 4);
+    let (one_setup, one_g, one_f) = models();
+    let (one_z2, one_ng) = at_order(&one_g, &one_f, one_setup.hbar_over_mass, at, 2);
+    eprintln!("split: |Z2 − G| {:e}, |Z4 − G| {:e}; one frequency: |Z2 − G| {:e}; the split's change of G {:e}", worst(&z2, &ng), worst(&z4, &ng), worst(&one_z2, &one_ng), worst(&ng, &one_ng));
+    assert!(worst(&z2, &ng) <= 2.0 * worst(&one_z2, &one_ng).max(1e-3 * worst(&ng, &one_ng)), "the second order is G's rest slot to the fold's own error");
+}
+
 /// A path held at the outputs 1, 2, … to `held`, lost where given.
 fn path(number: u64, held: usize, lost: Option<f64>) -> Path {
     Path { number, points: (1..=held).map(|k| (k as f64, [0.0, 0.0, 0.01 * (number as f64 + k as f64)], [0.0, 0.0, 0.5 + 0.1 * k as f64])).collect(), lost }
