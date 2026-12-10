@@ -285,27 +285,32 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The board's first card stands a card pad in from the board's corner (panels.css: the host adds its own lead);
  * this page's lead is its column's edge, where its other rows start. */
 .plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
-.scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
+/* Start and Stop, then one room the rest of the row wide: the scan's course while a scan runs, the count once none
+ * does -- the two take turns in it, each over the other, and neither moves anything. */
+.scan-commands { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
-/* The count at the row's end, in a room of its own width: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing
- * beside it, and empty it keeps its line's height (what does not fit is in its tooltip, as which and why are). */
-.scan-progress { flex: none; width: 20em; height: var(--font-line); line-height: var(--font-line); margin-left: auto; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
+.scan-commands > .scan-course, .scan-commands > .scan-progress { grid-area: 1 / 3; }
+/* The count at the room's end: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing (what does not fit is in its
+ * tooltip, as which and why are); unseen while the course stands there. */
+.scan-progress { justify-self: end; min-width: 0; max-width: 100%; height: var(--font-line); line-height: var(--font-line); overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
+.scan-course:not([hidden]) ~ .scan-progress { visibility: hidden; }
 /* A scan's course: one row of one height from the scan's start to its end, whatever the points under way and their
  * words -- it never wraps, never grows and never moves what stands beside or below it. Its gauge and words first,
  * each its width kept; then the points, each a card of three lines (its values; its step and trajectories; in the
  * product its stop's number) of one width, in its own place while it runs (solve-progress.ts `CourseStrip`); more
- * points than the row holds scroll sideways, the bar inside the row's height. */
-.scan-course { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; align-items: center; overflow: hidden; }
-/* No scan running: the course keeps its room, unseen -- the row stands at the course's height before a scan, while it
- * runs and after it, and nothing below it moves when a scan starts or ends (over fluent's `[hidden] { display: none
- * !important }` and the strip's own). */
+ * points than the row holds scroll sideways, the bar inside the row's height. A card is as wide as its longest line
+ * ("正式 · 1234 条", "误差/目标 1.25"): at a 1920 window five stand whole beside the gauge. */
+.scan-course { min-width: 0; flex-wrap: nowrap; align-items: center; overflow: hidden; }
+/* No scan running: the course keeps its room, unseen, under the count -- the row stands at the course's height before a
+ * scan, while it runs and after it, and nothing below it moves when a scan starts or ends (over fluent's `[hidden] {
+ * display: none !important }` and the strip's own). */
 .scan-commands > .scan-course[hidden] { display: flex !important; visibility: hidden; }
 .scan-course > .course-gauge { order: -3; }
 .scan-course > .course-gauge-words { order: -2; width: calc(8ch + 1em); overflow: hidden; text-overflow: ellipsis; }
 .scan-course > .course-words { order: -1; width: calc(3ch + 3em); overflow: hidden; text-overflow: ellipsis; }
-.scan-course .course { flex: 1 1 0; min-width: 0; align-self: flex-start; align-items: flex-start; gap: 0 calc(3 * var(--row-gap)); height: calc(3 * var(--font-line) + var(--scrollbar)); overflow-x: auto; overflow-y: hidden; }
-.scan-course .course-node { grid-template-columns: var(--dot) calc(8ch + 4em); grid-template-rows: repeat(3, var(--font-line)); }
+.scan-course .course { flex: 1 1 0; min-width: 0; align-self: flex-start; align-items: flex-start; gap: 0 calc(2 * var(--row-gap)); height: calc(3 * var(--font-line) + var(--scrollbar)); overflow-x: auto; overflow-y: hidden; }
+.scan-course .course-node { grid-template-columns: var(--dot) calc(8ch + 3.5em); grid-template-rows: repeat(3, var(--font-line)); }
 .scan-course .course-label, .scan-course .course-detail, .scan-course .course-note { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scan-course .course-detail { display: block; grid-row: 2; color: var(--muted-ink); }
 .scan-course .course-note { display: block; grid-row: 3; color: var(--muted-ink); }
