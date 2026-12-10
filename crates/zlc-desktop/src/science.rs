@@ -179,7 +179,7 @@ impl Science {
             let mut inputs = Vec::with_capacity(job.inputs.len());
             for input in &job.inputs {
                 inputs.push(json!({"panel":input.panel,"kind":input.kind,"window":input.window,"signal":input.signal.as_ref(),
-                    "epoch":input.epoch,"reason":input.reason,"waiting":input.waiting}));
+                    "epoch":input.epoch,"reason":input.reason,"waiting":input.waiting,"fresh":input.fresh}));
                 let Some(source) = &input.read else { continue };
                 let key = (input.signal.clone(),match source.kind() {ReadKind::Window(window)=>window.width,_=>0});
                 let held = &mut self.documents.get_mut(&at).expect("made").reads;

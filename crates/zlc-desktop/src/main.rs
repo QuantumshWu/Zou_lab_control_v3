@@ -1747,6 +1747,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 let id = panel["id"].as_str().ok_or("Panel has no identity")?;
                                 if let Some(front) = fronts.get(id) {
                                     panel["frame"] = json!({"width":front.width,"height":front.height,"sequence":sequence});
+                                } else if !panel["display_size"].is_null() {
+                                    // Described by its size alone (a new finite run with nothing yet): no picture, not the last one.
                                 } else if let Some(old) = accepted["panels"].as_array().and_then(|panels| panels.iter().find(|p| p["id"] == id)) {
                                     panel["frame"] = old["frame"].clone();
                                 }
