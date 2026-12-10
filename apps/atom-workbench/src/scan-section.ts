@@ -39,6 +39,8 @@ const NO_PLAN:ScanPreview={rows:[],axis_facts:[],axes:[],shape:[],point_count:0,
 /** The regions that narrow a scan's plan: a box on an image, an x range on a curve or an image -- the Seamless Scan's
  * (science zlc_atom/nodes/scan/plan.py SCAN_PLAN_SELECTIONS), as plot kind and selector kind. */
 const PLAN_REGIONS:readonly (readonly [plot:string,selector:string])[]=[['image','area'],['curve','x_range'],['image','x_range']];
+/** What the plan's line under its rows says of a reading: its shape and its point count (none: a plan of no point). */
+const pointWords=(preview:ScanPreview):string=>preview.point_count?`${preview.shape.length>1?`${preview.shape.join(' × ')} = `:''}${preview.point_count} points`:'';
 
 export class ScanSection {
   readonly root=element('section','scan-section');
@@ -72,7 +74,9 @@ export class ScanSection {
   state:ScanState|undefined;
 
   constructor(private readonly host:ScanHost){
-    const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.progress,this.course.root);
+    // Start and Stop stand side by side, each on or off; the count at the row's end: what changes as a scan goes moves
+    // nothing beside it.
+    const commands=element('div','scan-commands');commands.append(this.start.root,this.stop.root,this.course.root,this.progress);
     this.course.root.classList.add('scan-course');
     this.root.append(this.hint,this.editor.root,commands);
     setChecked(this.selectors,true);this.selectors.classList.add('scan-selectors');
@@ -156,14 +160,16 @@ export class ScanSection {
         .then(read=>{if(this.asked!==read.text)return;this.asked='';this.read=read;this.refresh();this.host.scanChanged();});
     }
     const current=this.read.text===text,preview=this.read.preview,running=!!this.state?.running;
+    // The reading is of `plan_source`: while the plan written now is not read yet the editor keeps its line, dimmed,
+    // where it stands (scan_plan.ts `pending`) -- the line never goes and comes back as the operator writes.
     const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.filter(knob=>this.scanned(knob.port)).map(knob=>this.port(knob)),
-      withheld:{},unoffered:{},summary:current&&preview.point_count?`${preview.shape.length>1?`${preview.shape.join(' × ')} = `:''}${preview.point_count} points`:'',
-      rows:preview.rows as Facts['rows'],axis_facts:preview.axis_facts as Facts['axis_facts'],plan_source:this.read.text,problem:current?preview.problem:'',api:null};
+      withheld:{},unoffered:{},summary:pointWords(preview),
+      rows:preview.rows as Facts['rows'],axis_facts:preview.axis_facts as Facts['axis_facts'],plan_source:this.read.text,problem:preview.problem,api:null};
     const row={node_id:`atom-scan-${this.epoch}`,name:'Scan',type_id:'atom-scan',node_kind:'task',draft_revision:this.revision,values:{plan:text},controls:[],source_signal:null,source_label:null,
       source_choices:[],device_keys:{},artifact_inputs:{}} as unknown as LogicRow;
     this.editor.update(row,facts,running?'A scan is running':'');
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
-    this.start.hidden=running||text===EMPTY;this.start.disabled=!ready;this.stop.hidden=!running;
+    this.start.disabled=running||!ready;this.stop.disabled=!running;
     // While it runs the course says how many points ended; the count stands here once it is over. Beside it the points
     // with no result, those with an error beyond its target and those with one unread, each kind by its number (a point
     // with both is in both); which and why in the tooltip.
@@ -173,9 +179,9 @@ export class ScanSection {
     if(this.progress.textContent!==words)this.progress.textContent=words;
     const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
     this.course.show(this.courseView());
-    this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=text===EMPTY&&!state;
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
-    const none=text===EMPTY&&!facts.ports.length;this.editor.root.hidden=none;this.hint.hidden=!none;
+    const none=text===EMPTY&&!facts.ports.length&&!state;this.editor.root.hidden=none;this.hint.hidden=!none;
+    this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=none;
   }
 
   /** The running scan's course (none when no scan runs). */

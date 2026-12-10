@@ -287,7 +287,7 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .plot-panels > .panel-board { margin-left: calc(-1 * var(--card-pad)); }
 .scan-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
-.scan-progress { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.scan-progress { margin-left: auto; color: var(--muted-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .scan-course { flex: 1 1 0; flex-wrap: wrap; row-gap: var(--row-gap); overflow: visible; }
 .scan-course .course { flex-wrap: wrap; gap: var(--row-gap) calc(3 * var(--row-gap)); }
 /* A scan's points under way: each with the step it is at beside it (the one-line course keeps it in the tooltip). */

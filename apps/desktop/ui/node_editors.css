@@ -33,8 +33,14 @@
 /* "By hand" in the label column; nothing before a port's row. */
 .axis-kind { grid-column: 1; }
 .scan-axes > .axis-port, .scan-axes > .axis-name { grid-column: 2; min-width: 0; width: 100%; }
-.axis-values { grid-column: 3; display: flex; min-width: 0; }
-.axis-values > .axis-list { flex: 1; min-width: 0; }
+/* Range and Values take turns in one place: the one not shown keeps its room (unseen), so switching the mode moves
+ * and resizes nothing beside it -- the knob's box keeps its width. */
+.axis-values { grid-column: 3; display: grid; min-width: 0; }
+.axis-values > .range-bank, .axis-values > .axis-list { grid-area: 1 / 1; }
+.axis-values > .axis-list { min-width: 0; width: 100%; }
+/* (over fluent's `[hidden] { display: none !important }`: hidden here is unseen, its room kept) */
+.axis-values > .range-bank[hidden] { display: flex !important; visibility: hidden; }
+.axis-values > .axis-list[hidden] { display: block !important; visibility: hidden; }
 .range-bank { display: flex; align-items: center; gap: var(--row-gap); }
 .range-bank > .spin { flex: none; width: var(--range-end-w); }
 .range-bank > .spin:last-child { width: var(--range-count-w); }
@@ -51,6 +57,11 @@
 /* What a row's values are, and what is wrong with them, under the row from the axis's text. */
 .axis-notes { grid-column: 2 / -1; display: flex; flex-direction: column; padding-left: var(--field-text-inset); margin-top: calc(-1 * var(--row-gap) / 2); }
 .axis-notes:not(:has(> :not([hidden]))) { display: none; }
+/* What the plan amounts to, or why it cannot be read: one line under the rows, kept while the plan has rows. */
+.plan-status { min-height: var(--font-line); }
+.plan-status.problem { color: var(--red-dark); }
+/* A note of the plan before the edit, kept in its place until the plan written now is read. */
+.scan-plan .stale, .scan-plan .stale.problem { color: var(--disabled-ink); }
 
 /* The API values: a section of its own, its names in the page's one label column. */
 .scan-plan > .section-title:not(:first-child) { margin-top: calc(var(--section-gap) - var(--row-gap)); }

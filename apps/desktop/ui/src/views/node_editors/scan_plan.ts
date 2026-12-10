@@ -328,6 +328,9 @@ class AxisRowView {
       const update = (): void => {
         if (document.activeElement !== input) input.value = link.formula ?? "";
         chip.title = `x is ${this.axisLabel()}`;
+        // Between an edit and its reading the line keeps what it said, dimmed: nothing under the row comes or goes.
+        preview.classList.toggle("stale", this.owner.pending);
+        if (this.owner.pending) return;
         const fact = this.owner.currentFacts(this.entry.port)?.links?.[index];
         const known = fact?.port === link.port ? fact : undefined;
         const [span, count] = known ? endsText(known, link.unit) : ["", ""];
@@ -343,12 +346,20 @@ class AxisRowView {
     return cells;
   }
 
-  /** What the knob plays, from the facts of the plan as written now: between an edit and its
-   * preview nothing is said (the facts are of the plan before it). */
-  showPlayed(): void {
-    const played = this.owner.currentFacts(this.entry.port)?.played;
-    setText(this.played, played ? playedText(played, this.entry.unit) : "");
-    this.played.hidden = !this.played.textContent;
+  /** The notes under the row -- what the knob plays where that is not what was written, a list
+   * no range describes, each linked parameter's line -- from the facts of the plan as written now.
+   * Between an edit and its reading each keeps what it said, dimmed (the facts are of the plan
+   * before it): nothing under a row comes, goes or moves while the operator writes. */
+  showNotes(): void {
+    const pending = this.owner.pending;
+    for (const note of [this.played, this.custom]) note.classList.toggle("stale", pending);
+    if (!pending) {
+      const played = this.owner.currentFacts(this.entry.port)?.played;
+      setText(this.played, played ? playedText(played, this.entry.unit) : "");
+      this.played.hidden = !this.played.textContent;
+      setText(this.custom, this.entry.mode !== "values" && this.customValues ? "custom values" : "");
+      this.custom.hidden = !this.custom.textContent;
+    }
     this.linkedUpdates.forEach(update => update());
   }
 
@@ -421,7 +432,7 @@ class AxisRowView {
     if (document.activeElement !== this.list) this.list.value = entry.value_text;
     const fact = this.owner.axisFacts(entry.port);
     this.flag(this.list, fact?.value_text === entry.value_text ? fact.values_bounds ?? [] : [], LIST_TIP);
-    this.showPlayed();
+    this.showNotes();
     // A unit with other spellings is a picker; one without is a word.
     const port = this.port();
     const offered = port?.units.some(([symbol]) => symbol === entry.unit) ? port.units : [];
@@ -436,6 +447,7 @@ class AxisRowView {
    * digits (the default sweep too), now read in it, against the port's limits there. */
   private unitPicked(symbol: string): void {
     if (symbol === this.entry.unit) return;
+    this.owner.touch();
     this.entry = { ...this.entry, unit: symbol };
     this.show(this.entry);
     this.owner.emitPlan();
@@ -446,8 +458,7 @@ class AxisRowView {
     this.mode.setCurrent(this.entry.mode);
     this.bank.hidden = values;
     this.list.hidden = !values;
-    setText(this.custom, !values && this.customValues ? "custom values" : "");
-    this.custom.hidden = !this.custom.textContent;
+    this.showNotes();
   }
 
   set locked(locked: boolean) {
@@ -460,6 +471,7 @@ class AxisRowView {
 
   private pickMode(mode: Axis["mode"]): void {
     if (mode === this.entry.mode) return;
+    this.owner.touch();
     this.entry = { ...this.entry, mode };
     this.showMode();
     this.owner.emitPlan();
@@ -468,6 +480,7 @@ class AxisRowView {
   /** A knob owns its banks, mode, unit and steps; row position owns none of them. */
   private portChanged(port: string): void {
     if (port === this.entry.port) return;
+    this.owner.touch();
     this.owner.remember(this);
     const offered = this.owner.ports.find(item => item.port === port);
     const kept = this.owner.recall(port);
@@ -482,6 +495,7 @@ class AxisRowView {
   private spinsEdited(): void {
     const start = Number(this.start.text), stop = Number(this.stop.text), count = Math.round(Number(this.points.text));
     if (![start, stop, count].every(Number.isFinite) || count < 1) return;
+    this.owner.touch();
     this.customValues = null;
     this.entry = { ...this.entry, ...rangeBank(start, stop, count) };
     this.showMode();
@@ -510,8 +524,13 @@ export class ScanPlanEditor implements NodeEditor {
   private addManual = button("Add manual axis", () => this.addRow(true));
   private axes = element("div", "scan-axes");
   private unread = element("p", "field-error");
-  private problem = element("p", "field-error");
-  private summary = element("p", "note wrap");
+  /** What the plan amounts to ("3 × 5 = 15 points"), or why it cannot be read: one line under
+   * the rows, in one place. Between an edit and its reading it keeps what it said, dimmed. */
+  private status = element("p", "note wrap plan-status");
+  /** The plan text the draft holds now (the facts may be of an earlier one). */
+  private draftText: string | null = null;
+  /** A row's edit under way, not yet written as `planText` (`touch`). */
+  private editing = false;
   private previewSignature = "";
   private apiTitle = sectionTitle("API values");
   private apiForm = element("div", "form api-values");
@@ -538,7 +557,7 @@ export class ScanPlanEditor implements NodeEditor {
    * anything written back.  `manual`: whether an axis a hand moves is offered (a program
    * whose every knob it sets itself has none). */
   constructor(private edit: DraftEdit, private readOnly = false, manual = true) {
-    this.root.append(sectionTitle("Scan plan", this.add, this.addManual), this.axes, this.unread, this.problem, this.summary,
+    this.root.append(sectionTitle("Scan plan", this.add, this.addManual), this.axes, this.unread, this.status,
       this.apiTitle, this.apiForm, this.parked, this.apiNote);
     if (readOnly) for (const node of [this.add, this.addManual, this.apiTitle, this.apiForm, this.parked, this.apiNote]) node.hidden = true;
     this.addManual.hidden ||= !manual;
@@ -558,6 +577,9 @@ export class ScanPlanEditor implements NodeEditor {
     this.rows = [];
     this.axes.replaceChildren();
     this.planText = null;
+    this.editing = false;
+    // Another node's plan: what was said of the last one is not kept, dimmed or not.
+    setText(this.status, "");
     this.previewSignature = "";
     this.shownUnits.clear();
     this.apiFields.clear();
@@ -594,6 +616,7 @@ export class ScanPlanEditor implements NodeEditor {
     this.ports = facts.ports;
     this.locked = locked;
     const text = String(row.values.plan ?? "");
+    this.draftText = text;
     // Native authoring facts are a pure function of this source. Comparing the
     // token avoids serializing long explicit value banks on every status push.
     const preview = facts.plan_source;
@@ -610,10 +633,8 @@ export class ScanPlanEditor implements NodeEditor {
     for (const view of this.rows) view.locked = Boolean(locked);
     setText(this.unread, facts.unread || "");
     this.unread.hidden = !facts.unread;
-    setText(this.problem, facts.problem);
-    this.problem.hidden = !facts.problem;
-    setText(this.summary, facts.problem ? "" : facts.summary);
-    this.summary.hidden = !this.summary.textContent;
+    this.showStatus();
+    for (const view of this.rows) view.showNotes();
     if (!this.readOnly) this.updateApi(row, facts);
   }
 
@@ -625,6 +646,24 @@ export class ScanPlanEditor implements NodeEditor {
     const lost = this.facts?.unoffered[current];
     if (lost) entries.push({ key: current, group: lost.group, label: `${lost.leaf} (${current in this.facts!.withheld ? "its bracket is empty" : current.startsWith(this.families.device) ? "unavailable" : "not in this pulse"})` });
     return choiceTree(entries, current, "ports");
+  }
+
+  /** Whether the facts are of another plan than the one written now: an edit, or a draft, not read yet. */
+  get pending(): boolean { return this.editing || (this.facts !== null && (this.facts.plan_source !== this.planText || this.facts.plan_source !== this.draftText)); }
+  /** A row is being edited: until the plan it writes is sent, its notes are of the plan before it. */
+  touch(): void { this.editing = true; }
+
+  /** The plan's line: what the reading says, or -- while the plan written now is not read yet -- what it said,
+   * dimmed. It holds its line while the plan has rows, said or not. */
+  private showStatus(): void {
+    const pending = this.pending;
+    this.status.classList.toggle("stale", pending);
+    if (!pending) {
+      const problem = this.facts?.problem ?? "";
+      setText(this.status, problem || this.facts?.summary || "");
+      this.status.classList.toggle("problem", Boolean(problem));
+    }
+    this.status.hidden = !this.rows.length && !this.status.textContent;
   }
 
   axisFacts(port: string): AxisFacts | undefined { return this.facts?.axis_facts.find(axis => axis.port === port); }
@@ -702,8 +741,10 @@ export class ScanPlanEditor implements NodeEditor {
     this.placeRows(this.rows);
     this.axes.classList.toggle("has-manual", this.rows.some(view => view.manual));
     this.axes.classList.toggle("has-links", this.rows.some(view => view.entry.link_enabled));
+    this.editing = false;
     this.planText = JSON.stringify({ axes: order.map(axis => ({ port: axis.port, unit: axis.unit, values: axis.values, ...(axis.range ? { range: axis.range } : {}), ...(axis.coordinate_of !== undefined ? { coordinate_of: axis.coordinate_of } : {}), mode: axis.mode, value_text: axis.value_text, ...(axis.links || axis.link_enabled ? { link_enabled: axis.link_enabled === true, links: axis.links ?? [] } : {}) })) });
-    for (const view of this.rows) view.showPlayed();
+    for (const view of this.rows) view.showNotes();
+    this.showStatus();
     this.edit({ plan: this.planText }, "Scan plan");
   }
 

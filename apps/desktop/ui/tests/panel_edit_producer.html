@@ -22,7 +22,8 @@ const transport={request:()=>Promise.resolve(null),note:()=>{},choosePath:()=>Pr
 const view=new PanelEditView('edit-panel-1','panel-1',{views:new Map(),signals:[]},command=>{sent.push(command);return sent.length},node=>opened.push(node),transport);
 document.getElementById('host').append(view.root);
 const card=()=>[...view.root.querySelectorAll('.panel-edit-card')].find(node=>node.querySelector('.section-title')?.textContent==='Direct producer');
-const shown=node=>Boolean(node&&node.offsetParent);
+// Shown: laid out and seen (Range and Values take turns in one place; the one not shown keeps its room, unseen).
+const shown=node=>Boolean(node&&node.offsetParent&&getComputedStyle(node).visibility!=='hidden');
 // A seamless scan as the workbench rows it: its plan a text field, the scan_plan editor's model managing it.
 const freq={port:'device:rf:frequency',label:'rf.frequency',group:'rf',leaf:'frequency',unit:'Hz',lo:1e6,hi:6e9,current:1e8,grid:null,display_unit:null,
   units:[['GHz',9],['MHz',6],['kHz',3],['Hz',0]],limits:{},currents:{},families:{GHz:'Hz',MHz:'Hz',kHz:'Hz',Hz:'Hz'}};

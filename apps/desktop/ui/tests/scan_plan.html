@@ -198,13 +198,42 @@ try {
      {played_facts:{[ports.once.port]:{first:5,last:7,count:2,written:3,moved:0,distinct:2}}});
    equal(shown(along),['3 points written, 2 distinct values played: 5 … 7 count'],'merged by its group');
    for(const t of [plain,moved,merged,one,along]) equal(t.edits.filter(edit=>'plan' in edit),[],'what plays is not written back');
-   // An edit leaves the note unsaid until its own preview: the facts at hand are of the plan before it.
+   // Between an edit and its own preview each note keeps what it said, dimmed, in its place: the facts at hand are of
+   // the plan before it, and nothing under a row comes, goes or moves while the operator writes.
    const spin=moved.editor.root.querySelector('.range-bank input');
+   const notes=t=>[...t.editor.root.querySelectorAll('.axis-played, .linked-preview')].filter(node=>!node.hidden&&node.textContent);
+   const boxes=t=>notes(t).map(node=>JSON.stringify(node.getBoundingClientRect()));
+   const before=boxes(moved);
    spin.value='2';spin.dispatchEvent(new Event('change'));
-   equal(shown(moved),[],'nothing said between an edit and its preview');
+   equal(shown(moved),["Plays 1 … 10 count (5 points): 3 moved onto the knob's grid","Plays 0.04 … 0.3 µs (5 points): 2 moved onto the knob's grid"],'the notes kept between an edit and its preview');
+   assert(notes(moved).every(node=>node.classList.contains('stale')),'and dimmed');
+   equal(boxes(moved),before,'where they stood');
    moved.again([ports.repeats,ports.hold]);
    equal(shown(moved),["Plays 1 … 10 count (5 points): 3 moved onto the knob's grid","Plays 0.04 … 0.3 µs (5 points): 2 moved onto the knob's grid"],
      'said again once the preview of the plan as written is in');
+   assert(notes(moved).every(node=>!node.classList.contains('stale')),'no longer dimmed');
+ });
+ await check('the line under the rows keeps its place and its words, dimmed, from an edit until its reading; a problem is said there',async()=>{
+   const t=setup([{port:port.port,unit:'mVpp',values:[],range:{start:10,stop:30,count:5},mode:'range',value_text:''}],null,[port],{summary:'5 points'});
+   const line=()=>[...t.editor.root.querySelectorAll(':scope > p')].filter(node=>!node.hidden);
+   const said=()=>line().map(node=>[node.textContent,node.classList.contains('stale'),node.classList.contains('problem'),JSON.stringify(node.getBoundingClientRect())]);
+   const [first]=said();
+   equal(said().map(([words,stale])=>[words,stale]),[['5 points',false]],'what the plan is');
+   const points=t.editor.root.querySelectorAll('.range-bank input')[2];
+   points.value='10';points.dispatchEvent(new Event('change'));
+   equal(said(),[['5 points',true,false,first[3]]],'kept, dimmed, in its place, while the edit is read');
+   // The draft comes back before its reading: still the reading before.
+   t.editor.update({node_id:'scan',values:{plan:t.edits.at(-1).plan,api_values:''}},scanFacts({editor:'scan_plan',manages:['plan','api_values'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},
+     host_advanced:['api:','device:','manual:'],ports:[port],withheld:{},unoffered:{},summary:'5 points',problem:'',api:null},
+     [{port:port.port,unit:'mVpp',values:[],range:{start:10,stop:30,count:5},mode:'range',value_text:''}]),'');
+   equal(said(),[['5 points',true,false,first[3]]],'a draft not read yet');
+   t.editor.update({node_id:'scan',values:{plan:t.edits.at(-1).plan,api_values:''}},scanFacts({editor:'scan_plan',manages:['plan','api_values'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},
+     host_advanced:['api:','device:','manual:'],ports:[port],withheld:{},unoffered:{},summary:'10 points',problem:'',api:null},t.plan()),'');
+   equal(said(),[['10 points',false,false,first[3]]],'the reading of the plan as written');
+   points.value='3';points.dispatchEvent(new Event('change'));
+   t.editor.update({node_id:'scan',values:{plan:t.edits.at(-1).plan,api_values:''}},scanFacts({editor:'scan_plan',manages:['plan','api_values'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},
+     host_advanced:['api:','device:','manual:'],ports:[port],withheld:{},unoffered:{},summary:'',problem:'rf.level: outside its limits',api:null},t.plan()),'');
+   equal(said().map(([words,stale,problem,box])=>[words,stale,problem,box]),[['rf.level: outside its limits',false,true,first[3]]],'a problem, in the same place');
  });
  await check("an API value's name sets the page's one label column, whole while it takes no more than half the page",async()=>{
    const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='../style.css';
