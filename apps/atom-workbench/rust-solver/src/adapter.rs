@@ -409,7 +409,7 @@ pub fn solve(line: &Value, publish: &mut dyn FnMut(&Value), staged: &mut dyn FnM
 
 /// The tweezer's trap of a native line, before any solve (`motion_solve::tweezer_trap`: the trap light alone, for the
 /// reported trap's reference state): `trapFrequencyKHz`, its lab-axis frequencies ω/2π (kHz) `{x, y, z}`. Reader: the
-/// page's live trap frequencies under the tweezer (src/trap-frequency.ts). Refused with the owner's reason where the
+/// page's live trap frequencies in the tweezer's inspector (src/trap-frequency.ts). Refused with the owner's reason where the
 /// line maps to no request or the well holds no atom.
 pub fn trap(line: &Value) -> Result<Value, String> {
     let (trap, _) = engine::tweezer_trap(&Request::from_native(line)?)?;

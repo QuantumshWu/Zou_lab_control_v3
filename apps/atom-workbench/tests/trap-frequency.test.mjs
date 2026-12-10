@@ -30,29 +30,31 @@ test('the trap is asked under its own identity, as the scene\'s trajectory alone
 });
 
 test('the view shows the answer of the inputs as they stand, never one asked for before an edit',async()=>{
-  // The view's DOM, as little of it as it uses.
-  const node=()=>({className:'',title:'',textContent:'',classes:new Set(),setAttribute(){},get classList(){const c=this.classes;return {add:k=>c.add(k),remove:k=>c.delete(k),toggle:(k,on)=>on?c.add(k):c.delete(k)};}});
-  globalThis.document??={createElement:node};globalThis.window??=globalThis;
-  const {TrapFrequencies,TRAP_PAUSE_MS,trapWords}=await import('../dist/js/atom-workbench/src/trap-frequency.js');
-  const asked=[],answers=[];
-  const view=new TrapFrequencies(scene=>{asked.push(scene.name);return new Promise((resolve,reject)=>answers.push({resolve,reject}));});
+  globalThis.window??=globalThis;
+  const {TrapFrequencies,TRAP_PAUSE_MS,trapKHz}=await import('../dist/js/atom-workbench/src/trap-frequency.js');
+  const asked=[],answers=[];let changes=0;
+  const view=new TrapFrequencies(scene=>{asked.push(scene.name);return new Promise((resolve,reject)=>answers.push({resolve,reject}));},()=>changes++);
   const scene=defaultScene(),key=s=>s.name,wait=()=>new Promise(resolve=>setTimeout(resolve,TRAP_PAUSE_MS+20));
+  const shown=()=>[0,1,2].map(axis=>trapKHz(view.reading,axis));
   scene.name='A';view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A']);
+  assert.deepEqual(asked,['A']);assert.deepEqual([shown(),view.pending,changes],[[null,null,null],true,1]);
   // An edit while A is asked for: B waits for A's answer, which is not shown.
   scene.name='B';view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A']);assert.ok(view.root.classes.has('pending'));
+  assert.deepEqual(asked,['A']);assert.ok(view.pending);
   answers[0].resolve([1,2,3]);await tick();await tick();
-  assert.equal(view.root.textContent,'');assert.deepEqual(asked,['A','B']);
+  assert.deepEqual(shown(),[null,null,null]);assert.deepEqual(asked,['A','B']);
   answers[1].resolve([98.1,98.1,17.3]);await tick();
-  assert.equal(view.root.textContent,trapWords({kHz:[98.1,98.1,17.3]}));assert.equal(view.root.textContent,'光镊阱频 x 98.1 · y 98.1 · z 17.3 kHz');
-  assert.ok(!view.root.classes.has('pending'));
-  // A refusal says why, with a dash; a scene without its tweezer asks for nothing.
+  assert.deepEqual([shown(),view.pending,changes],[[98.1,98.1,17.3],false,2]);
+  // Inputs edited and then undone before the pause ends: the reading stands, and nothing is asked.
+  scene.name='B2';view.update(scene,scene.dynamics,key);assert.ok(view.pending);
+  scene.name='B';view.update(scene,scene.dynamics,key);await wait();
+  assert.deepEqual([asked,shown(),view.pending],[['A','B'],[98.1,98.1,17.3],false]);
+  // A refusal says why, with no frequencies; a scene without its tweezer asks for nothing.
   scene.name='C';view.update(scene,scene.dynamics,key);await wait();
   answers[2].reject(Error('光镊不约束原子'));await tick();
-  assert.equal(view.root.textContent,'光镊阱频 — 光镊不约束原子');
+  assert.deepEqual([view.reading,shown(),view.pending],[{refusal:'光镊不约束原子'},[null,null,null],false]);
   scene.name='D';scene.tweezer.beam.enabled=false;view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A','B','C']);assert.match(view.root.textContent,/^光镊阱频 — 需要光镊/);
+  assert.deepEqual(asked,['A','B','C']);assert.match(view.reading.refusal,/^需要光镊/);
 });
 
 test('the worker sends the trap to its own lane as the worker\'s trap operation and answers once',async()=>{

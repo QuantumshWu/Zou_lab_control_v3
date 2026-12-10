@@ -27,7 +27,7 @@ import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPrese
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
 import {meanInputsKey,trapInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
-import {TrapFrequencies} from './trap-frequency.js';
+import {TRAP_TIP,TrapFrequencies,trapKHz} from './trap-frequency.js';
 import {CurrentResults} from './current-results.js';
 import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,type SolveInputs,type SolveKind} from './solve-plan.js';
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
@@ -140,8 +140,8 @@ root.innerHTML=`<div class="workbench">
 </div></div><input type="file" id="file-input" accept="application/json,.json" hidden>`;
 
 const workbench=root.querySelector<HTMLElement>('.workbench')!,workspace=root.querySelector<HTMLElement>('.workspace')!;
-// The tweezer's trap frequencies under its row, live as the scene is edited (trap-frequency.ts).
-const trapFrequencies=new TrapFrequencies((next,settings)=>solver.trap(next,settings));$('tweezer-list').after(trapFrequencies.root);
+// The tweezer's trap frequencies, live as the scene is edited (trap-frequency.ts); shown in its inspector (`trapRows`).
+const trapFrequencies=new TrapFrequencies((next,settings)=>solver.trap(next,settings),()=>refreshTrapRows());
 
 // The header card: the scene's identity (its name edited where it stands), its muted summary and
 // the file commands (v3 TaskConsole header).
@@ -722,9 +722,28 @@ function tweezerInspector():void{
   bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueLabel(l),spin:true,inexact:true}),
     {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after,`${scope}:frequency-value`);
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
+  trapRows(beam);
   directionSection(group('方向'),l,'laser');
   polarizationSection(l);
   lightShiftField(group('能级图'),l);
+}
+const TRAP_AXES=['x','y','z'] as const;
+/** 阱频 (trap-frequency.ts): the tweezer's own trap, ω/2π along x, y and z, greyed under its beam's rows as 强度 I is --
+ * the last answer dimmed while the inputs have changed since, a dash with the reason in its tip where there is no trap. */
+function trapRows(beam:HTMLElement):void{
+  TRAP_AXES.forEach((axis,k)=>bindField(inspectorFields,beam,'inspector',()=>{
+    const reading=trapFrequencies.reading;
+    return {name:`trap-${axis}`,label:`阱频 ${axis}`,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:trapKHz(reading,k),
+      unit:'kHz',units:unitChoices(['kHz'],'频率'),description:TRAP_TIP,unavailable_reason:reading&&'refusal' in reading?reading.refusal:TRAP_TIP};
+  },()=>{throw new Error(TRAP_TIP);},{scope:'trap'}));
+  refreshTrapRows();
+}
+/** The trap rows re-read the reading, if the tweezer's inspector is open. */
+function refreshTrapRows():void{
+  for(const axis of TRAP_AXES){
+    const bound=inspectorFields.get(`inspector:trap:trap-${axis}`);if(!bound)continue;
+    bound.refresh();bound.field.root.classList.toggle('trap-pending',trapFrequencies.pending);
+  }
 }
 /** 方向's 反射光 (reflection.ts): a mirror far away that sends this light straight back. A light with one selects it
  * instead; at the laser limit the command waits, its tip saying why. */
