@@ -98,6 +98,27 @@ try {
    board.layout();
    equal(at('D'),[g,yA],'D under C');
  });
+ await check('a card described by its size alone stands blank at that size; a picture of before is not drawn on it',()=>{
+   const rows=E=>board.accept({type:'state',panels:[...['C','A','D'].map(id=>({id,kind:'image',display_size:{width:300,height:heights[id]}})),{id:'E',kind:'curve',...E}]});
+   const frame=sequence=>({width:300,height:120,sequence});
+   rows({frame:frame(5)});
+   const view=board.views.get('E'),canvas=view.canvas;
+   const draw=sequence=>view.draw(new ImageData(300,120),frame(sequence));
+   const shown=()=>[canvas.width,canvas.height,canvas.style.visibility];
+   assert(draw(5),'drawn');
+   equal(shown(),[300,120,''],'its picture');
+   rows({});
+   equal(shown(),[300,120,''],'given no frame and no size: it keeps its picture (a stream between its shots)');
+   rows({frame:frame(6)});
+   rows({display_size:{width:300/(Number(document.documentElement.dataset.frameScale)||dpr),height:120/(Number(document.documentElement.dataset.frameScale)||dpr)}});
+   equal(shown(),[300,120,'hidden'],'its size alone: blank, the same size');
+   assert(!board.staged.has('E'),'the picture on its way is no longer awaited');
+   assert(!draw(6)&&!draw(5),'a picture of before is not drawn');
+   equal(shown(),[300,120,'hidden'],'still blank');
+   rows({frame:frame(7)});
+   assert(draw(7),'its next picture is drawn');
+   equal(shown(),[300,120,''],'painted');
+ });
  document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
 } catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}
 </script>
