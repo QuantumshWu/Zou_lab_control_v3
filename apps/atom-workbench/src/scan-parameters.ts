@@ -22,8 +22,6 @@ export interface ScanParameter {
   read():number;write(value:number,unit:string):void;
 }
 const WAVELENGTH_NM={nm:1,'μm':1e3} as const;
-/** A frequency's symbol as a plot typesets it: ν − ν_ref with "ref" lowered; ν and λ as they are. */
-const plotSymbol=(symbol:string):string=>symbol==='ν − ν_ref'?'$\\nu - \\nu_\\mathrm{ref}$':symbol;
 /** The units of one quantity as decades against `unit`. */
 function ladder<U extends string>(units:readonly U[],size:Readonly<Record<U,number>>,unit:U):(readonly [string,number])[]{
   return units.map(u=>[u,Math.round(Math.log10(size[u]/size[unit]))] as const);
@@ -53,10 +51,11 @@ export function scanParameters(scene:Scene):ScanParameter[]{
   };
   const beam=(l:Laser,owner:string):void=>{
     const key=`laser:${l.id}`,now=frequencyValue(l).unit;
-    const symbol=frequencyValueSymbol(l),name=`${owner} ${plotSymbol(symbol)}`;
-    if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,symbol,'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
+    // Its name typeset as the inspector's label is (λ, ν, ν − ν_ref), its words plain.
+    const symbol=frequencyValueSymbol(l),name=`${owner} ${symbol.tex}`;
+    if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,symbol.words,'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
       ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as 'nm'|'μm'),name);
-    else add(`${key}:frequency-value`,owner,symbol,'Frequency',now,ladder(DETUNING_UNITS,DETUNING_UNIT_MHZ,now),-MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],
+    else add(`${key}:frequency-value`,owner,symbol.words,'Frequency',now,ladder(DETUNING_UNITS,DETUNING_UNIT_MHZ,now),-MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],
       ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as typeof now),name);
     if(l.intensityMode!=='intensity')add(`${key}:power`,owner,'P','Power',l.powerUnit,ladder(POWER_UNITS,POWER_MW,l.powerUnit),0,Number.MAX_VALUE,
       ()=>powerReading(l).value,(v,u)=>writeLaserPower(l,v,u as typeof l.powerUnit));

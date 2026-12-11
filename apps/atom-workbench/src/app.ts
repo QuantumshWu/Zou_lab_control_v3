@@ -12,6 +12,8 @@ import {StatusStrip,type StatusWord} from '../../desktop/ui/src/fluent/status.js
 import {TabWidget} from '../../desktop/ui/src/fluent/tabs.js';
 import {Menu} from '../../desktop/ui/src/fluent/menu.js';
 import {setMiddle} from '../../desktop/ui/src/fluent/elide.js';
+import {formulaMarkup,readTextAsMath} from '../../desktop/ui/src/fluent/math.js';
+import {renderToString} from 'katex';
 import {drawBadges} from '../../desktop/ui/src/fluent/badge.js';
 import {Segmented,setChecked,switchButton,checkBox} from '../../desktop/ui/src/fluent/toggles.js';
 import {TableView} from '../../desktop/ui/src/fluent/table.js';
@@ -50,7 +52,6 @@ import {SCAN_SIGNALS} from './scan.js';
 import {incidentTransitions,laserEmits,laserReferenceStateId,referenceBeam,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
 import {escapeHtml as esc,levelsChart,number} from './charts.js';
 import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
-import {math} from './math.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
 import {LOSS_CURVE,PLOT_LABELS,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
@@ -58,7 +59,7 @@ import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS}
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
 import {installWindowChrome} from './window-chrome.js';
-import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
+import {FREQUENCY_SYMBOLS,formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
 import {UNREAD,UNREAD_NOTE,errorPercent,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,temperatureUnread,unreadSentence} from './accuracy.js';
 import {InlineName} from './inline-name.js';
@@ -66,6 +67,9 @@ import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
 import {TEMPERATURE_UNITS,temperatureReading} from './temperature.js';
 
+// The controls' words read `$…$` as math (the shared library's math.ts), set by this program's KaTeX: a label is
+// typeset as the plots typeset theirs (ui-design.md §7).
+readTextAsMath({renderToString});
 installWindowChrome();
 
 type View='levels'|'dynamics'|'space'|'scan';
@@ -597,7 +601,7 @@ const readingUnits=(groups:readonly TreeGroup[]):NonNullable<FieldSpec['units']>
  * says what it follows from, then the whole number. */
 function absoluteFrequencyRow(registry:Map<string,BoundField>,parent:HTMLElement,scope:string,object:DefinedFrequency,reading:FrequencyReading,from:()=>string):Field{
   const shown=()=>{let value:FrequencyValue|undefined;try{value=anchorValue(objectAnchor(scene,object));}catch{value=undefined;}return reading.read(value,scene);};
-  return bindDerived(registry,parent,'inspector',scope,()=>{const now=shown(),why=now.tip?`${from()}；${now.tip}`:from();return {name:'frequency',label:'ν',description:why,from:why};},
+  return bindDerived(registry,parent,'inspector',scope,()=>{const now=shown(),why=now.tip?`${from()}；${now.tip}`:from();return {name:'frequency',label:FREQUENCY_SYMBOLS.absolute.tex,description:why,from:why};},
     ()=>{const now=shown();return {value:now.value,unit:now.unit,text:now.text};},()=>readingUnits(shown().units),u=>reading.setUnit(u as FrequencyUnit));
 }
 /** A reading that may not be computable now (a frequency not yet resolved): NaN in its unit. */
@@ -643,11 +647,11 @@ function directionSection(g:HTMLElement,object:MagneticField|Laser,kind:'field'|
     set({...object.direction,reference});},{after});
   if(object.direction.reference.kind==='angles'){
     const angles=()=>object.direction.reference as Extract<ReferenceAxis,{kind:'angles'}>;
-    bindField(fields,g,'inspector',()=>numberSpec('reference-theta','参考 θ',angles().thetaDeg,'°',{minimum:0,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:Number(v),phiDeg:angles().phiDeg}}));
-    bindField(fields,g,'inspector',()=>numberSpec('reference-phi','参考 φ',angles().phiDeg,'°',{minimum:-180,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:angles().thetaDeg,phiDeg:Number(v)}}));
+    bindField(fields,g,'inspector',()=>numberSpec('reference-theta','参考 $\\theta$',angles().thetaDeg,'°',{minimum:0,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:Number(v),phiDeg:angles().phiDeg}}));
+    bindField(fields,g,'inspector',()=>numberSpec('reference-phi','参考 $\\varphi$',angles().phiDeg,'°',{minimum:-180,maximum:180,step:1}),v=>set({...object.direction,reference:{kind:'angles',thetaDeg:angles().thetaDeg,phiDeg:Number(v)}}));
   }
-  bindField(fields,g,'inspector',()=>numberSpec('offset-theta','偏离 θ′',object.direction.thetaDeg,'°',{minimum:0,maximum:180,step:1,description:'相对参考轴的极角'}),v=>set({...object.direction,thetaDeg:Number(v)}),{port:`${kind}:${object.id}:offset-theta`});
-  bindField(fields,g,'inspector',()=>numberSpec('offset-phi','偏离 φ′',object.direction.phiDeg,'°',{minimum:-180,maximum:180,step:1,description:'相对参考轴的方位角'}),v=>set({...object.direction,phiDeg:Number(v)}),{port:`${kind}:${object.id}:offset-phi`});
+  bindField(fields,g,'inspector',()=>numberSpec('offset-theta','偏离 $\\theta\'$',object.direction.thetaDeg,'°',{minimum:0,maximum:180,step:1,description:'相对参考轴的极角'}),v=>set({...object.direction,thetaDeg:Number(v)}),{port:`${kind}:${object.id}:offset-theta`});
+  bindField(fields,g,'inspector',()=>numberSpec('offset-phi','偏离 $\\varphi\'$',object.direction.phiDeg,'°',{minimum:-180,maximum:180,step:1,description:'相对参考轴的方位角'}),v=>set({...object.direction,phiDeg:Number(v)}),{port:`${kind}:${object.id}:offset-phi`});
   if(kind==='laser'){
     const actions=element('div','preset-actions full-form-row');actions.role='group';actions.setAttribute('aria-label','相对磁场方向');
     for(const [mode,text] of [['parallel','沿 +B'],['anti','沿 −B'],['perpendicular','垂直 B']] as const){
@@ -662,7 +666,7 @@ function directionSection(g:HTMLElement,object:MagneticField|Laser,kind:'field'|
 const actualDirection=element('span','direction-reading');
 function refreshDirection(object:MagneticField|Laser):void{
   let markup='—';
-  try{const axis=directionAxis(scene.fields,object.direction),angle=(name:string,deg:number)=>`<span class="direction-angle"><span class="slot-label">${name}</span><span class="slot angle">${formatNumber(deg,{places:2})}°</span></span>`;markup=angle('θ',axis.thetaDeg)+angle('φ',axis.phiDeg);}catch{/* The reference row says why. */}
+  try{const axis=directionAxis(scene.fields,object.direction),angle=(name:string,deg:number)=>`<span class="direction-angle"><span class="slot-label">${name}</span><span class="slot angle">${formatNumber(deg,{places:2})}°</span></span>`;markup=angle(formulaMarkup('\\theta'),axis.thetaDeg)+angle(formulaMarkup('\\varphi'),axis.phiDeg);}catch{/* The reference row says why. */}
   if(actualDirection.innerHTML!==markup)actualDirection.innerHTML=markup;
 }
 function renderInspector():void{
@@ -704,31 +708,31 @@ function renderInspector():void{
 function strengthRows(strength:HTMLElement,l:Laser,modes:[IntensityMode,string][]):void{
   const fields=inspectorFields,scope=`laser:${l.id}`,mode=l.intensityMode;
   bindField(fields,strength,'inspector',()=>({name:'intensity-mode',label:'给定',kind:'choice',choices:modes,value:l.intensityMode}),v=>{setLaserIntensityMode(l,v as IntensityMode);},{scope,after:()=>{renderInspector();renderObjects();update();}});
-  if(mode!=='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'power',label:'功率 P',minimum:0,spin:true,inexact:true}),
+  if(mode!=='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'power',label:'功率 $P$',minimum:0,spin:true,inexact:true}),
     {read:()=>powerReading(l),write:(v,u)=>writeLaserPower(l,v,u as PowerUnit),units:()=>unitChoices(POWER_UNITS,'功率')},undefined,`${scope}:power`);
-  if(mode==='power')bindQuantity(fields,strength,'inspector',scope,()=>({name:'waist',label:'束腰 w₀',minimum:0,spin:true,inexact:true}),
+  if(mode==='power')bindQuantity(fields,strength,'inspector',scope,()=>({name:'waist',label:'束腰 $w_0$',minimum:0,spin:true,inexact:true}),
     {read:()=>waistReading(l),write:(v,u)=>writeLaserWaist(l,v,u as WaistUnit),units:()=>unitChoices(WAIST_UNITS,'长度')},undefined,`${scope}:waist`);
   if(mode==='na'){
     bindField(fields,strength,'inspector',()=>numberSpec('numerical-aperture','数值孔径 NA',l.numericalAperture??DEFAULT_NUMERICAL_APERTURE,'',{spin:true}),
       v=>setLaserNumericalAperture(l,Number(v)),{scope,port:`${scope}:numerical-aperture`});
-    bindDerived(fields,strength,'inspector',scope,{name:'output-waist',label:'束腰 w₀',description:'w₀ = λ/(π·NA)',from:'w₀ = λ/(π·NA)'},
+    bindDerived(fields,strength,'inspector',scope,{name:'output-waist',label:'束腰 $w_0$',description:'w₀ = λ/(π·NA)',from:'w₀ = λ/(π·NA)'},
       ()=>attempt(()=>waistReading(l),()=>l.waistUnit),unitChoices(WAIST_UNITS,'长度'),u=>{l.waistUnit=u as WaistUnit;});
   }
-  if(mode==='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'intensity',label:'强度 I',minimum:0,spin:true,inexact:true}),
+  if(mode==='intensity')bindQuantity(fields,strength,'inspector',scope,()=>({name:'intensity',label:'强度 $I$',minimum:0,spin:true,inexact:true}),
     {read:()=>intensityReading(l),write:(v,u)=>writeLaserIntensity(l,v,u as IntensityUnit),units:()=>unitChoices(INTENSITY_UNITS,'强度')},undefined,`${scope}:intensity`);
-  else bindDerived(fields,strength,'inspector',scope,{name:'intensity',label:'强度 I',description:'I = 2P/(πw₀²)',from:'I = 2P/(πw₀²)'},
+  else bindDerived(fields,strength,'inspector',scope,{name:'intensity',label:'强度 $I$',description:'I = 2P/(πw₀²)',from:'I = 2P/(πw₀²)'},
     ()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
 }
 /** 偏振: the ellipse's axis ψ and ellipticity χ about the beam's own k, the presets, the σ⁻/π/σ⁺ shares on the
  * quantization axis, and under 相位 the optical phase at the atom. */
 function polarizationSection(l:Laser):void{
   const fields=inspectorFields,host=$('inspector-controls'),p=group('偏振');
-  bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 ψ',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);},{port:`laser:${l.id}:polarization`});
-  bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'0 线偏振；±45° 圆偏振，+ 为左旋'}),v=>{l.ellipticityDeg=Number(v);},{port:`laser:${l.id}:ellipticity`});
+  bindField(fields,p,'inspector',()=>numberSpec('polarization','主轴 $\\psi$',l.polarizationAngleDeg,'°',{minimum:-90,maximum:90,step:1}),v=>{l.polarizationAngleDeg=Number(v);},{port:`laser:${l.id}:polarization`});
+  bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 $\\chi$',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'0 线偏振；±45° 圆偏振，+ 为左旋'}),v=>{l.ellipticityDeg=Number(v);},{port:`laser:${l.id}:ellipticity`});
   const shape=polarizationButtons(l,POLARIZATION_PRESETS,'偏振预设');shape.classList.add('full-form-row');p.append(shape);
   const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
   const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form('narrow');more.append(phase);
-  bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);},{port:`laser:${l.id}:laser-phase`});
+  bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 $\\varphi_0$',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);},{port:`laser:${l.id}:laser-phase`});
 }
 /** 显示光移 (ui-design.md §4): every beam drives the dynamics; this only chooses the levels chart's background. Beside
  * it, the one warning of a light too close to resonance for a static shift. */
@@ -741,7 +745,7 @@ function lightShiftField(chart:HTMLElement,l:Laser):void{
 function tweezerInspector():void{
   const fields=inspectorFields,trap=scene.tweezer,l=trap.beam,scope=`laser:${l.id}`,after=()=>{renderInspector();renderObjects();update();};normalizeLaserIntensity(l);
   const beam=group('光束');
-  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueSymbol(l),description:frequencyValueTip(l),spin:true,inexact:true}),
+  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueSymbol(l).tex,description:frequencyValueTip(l),spin:true,inexact:true}),
     {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after,`${scope}:frequency-value`);
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
   trapRows(beam);
@@ -757,7 +761,7 @@ let trapDepthUnit:TemperatureUnit=TRAP_DEPTH_UNITS[0]!;
  * where there is no trap; the depth's unit picker converts it. */
 function trapRows(beam:HTMLElement):void{
   TRAP_AXES.forEach((axis,k)=>bindField(inspectorFields,beam,'inspector',()=>{const reading=tweezerTrap(scene,dynamics());
-    return {name:`trap-${axis}`,label:`阱频 ${axis}`,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:trapKHz(reading,k),
+    return {name:`trap-${axis}`,label:`阱频 $${axis}$`,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:trapKHz(reading,k),
       unit:'kHz',units:unitChoices(['kHz'],'频率'),description:TRAP_TIP,unavailable_reason:trapReason(reading,TRAP_TIP)};},
   ()=>{throw new Error(TRAP_TIP);},{scope:'trap'}));
   bindField(inspectorFields,beam,'inspector',()=>{const reading=tweezerTrap(scene,dynamics());
@@ -778,13 +782,13 @@ function reflectionAction(g:HTMLElement,l:Laser):void{
 /** A mirror's inputs (reflection.ts), a reflection's only ones: R, φ and the λ/4 double pass with its fast axis. */
 function mirrorFields(m:HTMLElement,l:Laser):void{
   const fields=inspectorFields,mirror=l.reflection!,scope=`laser:${l.id}`;
-  bindField(fields,m,'inspector',()=>numberSpec('reflectivity','反射率 R',Number((mirror.reflectivity*100).toPrecision(12)),'%',{minimum:0,maximum:100,step:1}),
+  bindField(fields,m,'inspector',()=>numberSpec('reflectivity','反射率 $R$',Number((mirror.reflectivity*100).toPrecision(12)),'%',{minimum:0,maximum:100,step:1}),
     v=>{const r=Number(v);if(!(r>=0&&r<=100))throw new Error('反射率应为 0 至 100%');mirror.reflectivity=r/100;},{scope,port:`${scope}:reflectivity`});
-  bindField(fields,m,'inspector',()=>numberSpec('mirror-phase','相位 φ',mirror.phaseDeg,'°',{minimum:-180,maximum:180,step:1,description:'反射光在原子处相对源的相位'}),
+  bindField(fields,m,'inspector',()=>numberSpec('mirror-phase','相位 $\\varphi$',mirror.phaseDeg,'°',{minimum:-180,maximum:180,step:1,description:'反射光在原子处相对源的相位'}),
     v=>{const p=Number(v);if(!(Math.abs(p)<=180))throw new Error('相位应为 −180° 至 180°');mirror.phaseDeg=p;},{scope,port:`${scope}:mirror-phase`});
-  bindField(fields,m,'inspector',()=>({name:'quarter-wave',label:'λ/4 波片',kind:'boolean',value:mirror.quarterWave,description:'两次通过：圆偏振的旋向保持，线偏振以快轴为镜像'}),
+  bindField(fields,m,'inspector',()=>({name:'quarter-wave',label:'$\\lambda/4$ 波片',kind:'boolean',value:mirror.quarterWave,description:'两次通过：圆偏振的旋向保持，线偏振以快轴为镜像'}),
     v=>{mirror.quarterWave=v===true;},{scope,after:()=>{renderInspector();renderObjects();update();}});
-  bindField(fields,m,'inspector',()=>({...numberSpec('plate-angle','快轴角 θ',mirror.plateAngleDeg,'°',{minimum:-90,maximum:90,step:1}),
+  bindField(fields,m,'inspector',()=>({...numberSpec('plate-angle','快轴角 $\\theta$',mirror.plateAngleDeg,'°',{minimum:-90,maximum:90,step:1}),
     ...(mirror.quarterWave?{}:{unavailable_reason:'未开 λ/4 波片'})}),
     v=>{const t=Number(v);if(!(Math.abs(t)<=90))throw new Error('快轴角应为 −90° 至 90°');mirror.plateAngleDeg=t;},{scope});
 }
@@ -802,14 +806,14 @@ function reflectionInspector(l:Laser):void{
   d.append(fieldRow('方向',actualDirection));refreshDirection(l);
   const share='源 × R';
   if(l.intensityMode!=='intensity'){
-    bindDerived(fields,d,'inspector',scope,{name:'power',label:'功率 P',description:share,from:share},()=>attempt(()=>powerReading(l),()=>l.powerUnit),unitChoices(POWER_UNITS,'功率'),u=>{l.powerUnit=u as PowerUnit;});
-    bindDerived(fields,d,'inspector',scope,{name:'waist',label:'束腰 w₀',description:from,from},()=>attempt(()=>waistReading(l),()=>l.waistUnit),unitChoices(WAIST_UNITS,'长度'),u=>{l.waistUnit=u as WaistUnit;});
+    bindDerived(fields,d,'inspector',scope,{name:'power',label:'功率 $P$',description:share,from:share},()=>attempt(()=>powerReading(l),()=>l.powerUnit),unitChoices(POWER_UNITS,'功率'),u=>{l.powerUnit=u as PowerUnit;});
+    bindDerived(fields,d,'inspector',scope,{name:'waist',label:'束腰 $w_0$',description:from,from},()=>attempt(()=>waistReading(l),()=>l.waistUnit),unitChoices(WAIST_UNITS,'长度'),u=>{l.waistUnit=u as WaistUnit;});
   }
-  bindDerived(fields,d,'inspector',scope,{name:'intensity',label:'强度 I',description:share,from:share},()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
-  derived('polarization','主轴 ψ',()=>l.polarizationAngleDeg,'°');
-  derived('ellipticity','椭圆率 χ',()=>l.ellipticityDeg,'°');
+  bindDerived(fields,d,'inspector',scope,{name:'intensity',label:'强度 $I$',description:share,from:share},()=>attempt(()=>intensityReading(l),()=>l.intensityUnit),unitChoices(INTENSITY_UNITS,'强度'),u=>{l.intensityUnit=u as IntensityUnit;});
+  derived('polarization','主轴 $\\psi$',()=>l.polarizationAngleDeg,'°');
+  derived('ellipticity','椭圆率 $\\chi$',()=>l.ellipticityDeg,'°');
   const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';d.append(pol);
-  derived('laser-phase','初相位 φ₀',()=>l.phaseDeg,'°');
+  derived('laser-phase','初相位 $\\varphi_0$',()=>l.phaseDeg,'°');
   const detach=command('解除关联',()=>{
     try{detachReflection(scene,l);}catch(error){note(message(error),'error');return;}
     controlsKey='';renderObjects();renderInspector();update();
@@ -851,22 +855,19 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
     v=>{if(v===null||v===''){if(r.photon){const nu=photonFrequencyMHz(r,scene)??0;r.offsetMHz+=r.photon.direction==='emit'?-nu:nu;delete r.photon;}return;}
       const [kind,...rest]=String(v).split(':'),id=rest.join(':');if((kind!=='laser'&&kind!=='reference')||!objectOf(scene,String(v)))throw new Error('未知的光子来源');r.photon={source:{kind,id},direction:r.photon?.direction??'absorb'};},{after});
   if(r.photon)bindField(fields,f,'inspector',()=>({name:'level-direction',label:'方向',kind:'choice',segmented:true,choices:[['absorb','吸收 +hν'],['emit','受激辐射 −hν']],value:r.photon?.direction??'absorb'}),v=>{if(r.photon)r.photon.direction=v as 'absorb'|'emit';},{after});
-  bindQuantity(fields,f,'inspector',`level:${r.id}`,()=>({name:'level-offset',label:'偏移 δ',spin:true,inexact:true}),
+  bindQuantity(fields,f,'inspector',`level:${r.id}`,()=>({name:'level-offset',label:'偏移 $\\delta$',spin:true,inexact:true}),
     {read:()=>offsetReading(r),write:(v,u)=>setReferenceOffset(r,v,u as DetuningUnit),units:()=>unitChoices(FREQUENCY_UNITS,'频率')},after);
 }
-/** Words that name ν_ref, as a form label or a table header lowers its "ref" (the shared controls set `ν_{ref}` so;
- * Unicode has no subscript f): "ν − ν_ref / MHz" → "ν − ν_{ref} / MHz". Tips and plot names keep their own spelling. */
-function lowered(words:string):string{return words.replaceAll('ν_ref','ν_{ref}');}
 function frequencySection(f:HTMLElement,object:DefinedFrequency,reading:FrequencyReading):void{
   const fields=inspectorFields,key=objectKey(scene,object),following=new Set([key,...followers(scene,key)]);
   // No base that is itself or follows it: no cycle can be chosen. No reflection: it has no frequency of its own (follow its source).
   const offered=<T extends {id:string}>(kind:'laser'|'reference',list:readonly T[])=>list.filter(o=>!following.has(`${kind}:${o.id}`));
-  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'ν_{ref}',kind:'choice',
+  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'$\\nu_\\mathrm{ref}$',kind:'choice',
     tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',compact:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
     // The closed box is short ("零场 F=2 → F′=3"): its tip names the base whole, and says a laser or a reference frequency is followed.
     value:baseKey(now),description:`ν_ref：${now.kind==='absolute'?'绝对（ν_ref = 0）':now.kind==='transition'?baseName(now,scene):`跟随 ${baseName(now,scene)}`}；换基准不改变光频`};},
     v=>{const base=parseBase(String(v));if(!base)throw new Error('未知的频率基准');setFrequencyBase(scene,object,base);},{after:()=>{renderInspector();renderObjects();update();}});
-  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:lowered(frequencyValueSymbol(object)),description:frequencyValueTip(object),spin:true,inexact:true}),
+  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueSymbol(object).tex,description:frequencyValueTip(object),spin:true,inexact:true}),
     {read:()=>frequencyValue(object),write:(v,u)=>setFrequencyValue(scene,object,v,u as FrequencyDisplayUnit),
       units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]},undefined,
     // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
@@ -892,7 +893,7 @@ function renderInitial():void{
     }else if(spec.kind==='unpolarized')host.append(unpolarizedChoice.root);
     else if(spec.kind==='thermal'){
       const rows=form('initial-form narrow');host.append(rows);
-      bindQuantity(initialFields,rows,'initial','initial',()=>({name:'temperature',label:'温度 T',spin:true,inexact:true,description:'8 个基态上的 Boltzmann 分布'}),
+      bindQuantity(initialFields,rows,'initial','initial',()=>({name:'temperature',label:'温度 $T$',spin:true,inexact:true,description:'8 个基态上的 Boltzmann 分布'}),
         {read:()=>{const now=initialSpec(scene);return temperatureReading(now.kind==='thermal'?now.temperatureK:DEFAULT_TEMPERATURE_K,dynamics().temperatureUnit!);},
           write:(v,u)=>setTemperature(scene,v,u as TemperatureUnit,allLevels()),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},()=>{renderInitial();update();});
     }else host.append(weightsSummary,editWeights.root);
@@ -941,7 +942,7 @@ async function editInitialWeights():Promise<void>{
  * field the first field's reference axis (physics.ts composeMagneticField). */
 /** The axis σ and π are read on, short; why it is that axis when no field sets it is the tip (ui-design.md §7). */
 function quantizationWords(a:Analysis):{label:string;tip:string}{return a.fieldMagnitudeG>0?{label:'B',tip:'量子化轴：总磁场'}:scene.fields[0]?{label:scene.fields[0].name,tip:'B = 0：量子化轴取这个磁场的参考轴'}:{label:'+z',tip:'无磁场：量子化轴取 +z'};}
-function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[math('\\sigma^-'),p.minus],[math('\\pi'),p.pi],[math('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="pol-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></div><span class="slot percent">${esc(populationPercent(Number(v)))}</span></div>`).join('');}
+function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[formulaMarkup('\\sigma^-'),p.minus],[formulaMarkup('\\pi'),p.pi],[formulaMarkup('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="pol-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></div><span class="slot percent">${esc(populationPercent(Number(v)))}</span></div>`).join('');}
 
 
 function paintStateBadges():void{
@@ -992,25 +993,25 @@ function buildSelectionPanel():SelectionPanel{
   // ν₁₂ and ν₁₂ − ν_ref: the frequency reading's unit, base and whole number (frequency-controls.ts); the difference to 1 Hz.
   const frequency=()=>pairFrequencyReading.read(pairValue,scene),shift=()=>pairReading.read(pairValue,scene,hertzText);
   const frequencyWhy=()=>!pairState.pair?NO_PAIR:pairValue?undefined:'态未解析：频率未定义';
-  bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`|E₂ − E₁|/h；${frequency().tip}`;return {name:'pair-frequency',label:'ν₁₂',description:why,from:why};},
+  bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`|E₂ − E₁|/h；${frequency().tip}`;return {name:'pair-frequency',label:'$\\nu_{12}$',description:why,from:why};},
     ()=>{const r=frequency();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(frequency().units),u=>pairFrequencyReading.setUnit(u as FrequencyUnit));
-  const base=bindField(pairFields,left,'pair',()=>({name:'pair-base',label:'ν_{ref}',kind:'choice',tree:pairBases(),allow_none:true,placeholder:PAIR_AUTOMATIC,value:pairReading.chosenBase()??null,
+  const base=bindField(pairFields,left,'pair',()=>({name:'pair-base',label:'$\\nu_\\mathrm{ref}$',kind:'choice',tree:pairBases(),allow_none:true,placeholder:PAIR_AUTOMATIC,value:pairReading.chosenBase()??null,
     description:`ν₁₂ − ν_ref 与跃迁矩元表的频率列都减去它；缺省"${PAIR_AUTOMATIC}"为这两个态在零场下的 ν₁₂`}),
     v=>pairReading.setBase(v===null||v===''?undefined:String(v)),{after:()=>renderResults(false)});
-  const difference=bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`ν₁₂ 减 ν_ref；${shift().tip}`;return {name:'pair-shift',label:'ν₁₂ − ν_{ref}',description:why,from:why};},
+  const difference=bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`ν₁₂ 减 ν_ref；${shift().tip}`;return {name:'pair-shift',label:'$\\nu_{12} - \\nu_\\mathrm{ref}$',description:why,from:why};},
     ()=>{const r=shift();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(shift().units),u=>{pairReading.setUnit(u as FrequencyUnit);renderResults(false);});
   // |d₁₂| and Ω/2π: the coupling, or why there is none; Ω on the light selected, named in its tip.
   const couplingWhy=()=>!pairState.pair?NO_PAIR:pairState.why;
-  bindDerived(pairFields,right,'pair','',()=>{const why=couplingWhy()??'电偶极矩元';return {name:'pair-dipole',label:'|d₁₂|',description:why,from:why};},
+  bindDerived(pairFields,right,'pair','',()=>{const why=couplingWhy()??'电偶极矩元';return {name:'pair-dipole',label:'$|d_{12}|$',description:why,from:why};},
     ()=>{const c=couplingWhy()?undefined:pairState.coupling,amplitude=c?Math.abs(c.amplitudeCM):NaN;
       return dipoleUnit==='C·m'?{value:amplitude,unit:'C·m',text:`${measuredNumber(amplitude/1e-29,4)} × 10⁻²⁹`}:{value:amplitude/EA0,unit:'e·a₀',text:measuredNumber(amplitude/EA0,4)};},
     [{value:'e·a₀',label:'e·a₀',group:'电偶极矩'},{value:'C·m',label:'C·m',group:'电偶极矩'}],u=>{dipoleUnit=u;});
   const rabiWhy=()=>couplingWhy()??(pairState.light?undefined:'未选中激光：Ω/2π 读选中的那束光');
-  bindDerived(pairFields,right,'pair','',()=>{const l=pairState.light,why=rabiWhy()??`「${l!.name}」${l!.enabled?'':'（未启用）'}在这条跃迁上的 Ω/2π`;return {name:'pair-rabi',label:'Ω/2π',description:why,from:why};},
+  bindDerived(pairFields,right,'pair','',()=>{const l=pairState.light,why=rabiWhy()??`「${l!.name}」${l!.enabled?'':'（未启用）'}在这条跃迁上的 Ω/2π`;return {name:'pair-rabi',label:'$\\Omega/2\\pi$',description:why,from:why};},
     ()=>{const rabi=rabiWhy()?NaN:pairState.coupling?.rabiMHz??NaN,value=rabiUnit==='kHz'?rabi*1e3:rabi;return {value,unit:rabiUnit,text:measuredNumber(value,4)};},
     unitChoices(['kHz','MHz'],'频率'),u=>{rabiUnit=u;});
   const populationWhy=()=>!pairState.pair?NO_PAIR:pairState.reference?'态 2 是参考能级，没有布居':pairPopulation===undefined?'布居待计算':undefined;
-  bindDerived(pairFields,right,'pair','',()=>{const why=populationWhy()??'态 2 的长期平均布居 p̄';return {name:'pair-population',label:'p̄₂',description:why,from:why};},
+  bindDerived(pairFields,right,'pair','',()=>{const why=populationWhy()??'态 2 的长期平均布居 p̄';return {name:'pair-population',label:'$\\bar{p}_2$',description:why,from:why};},
     ()=>{const p=populationWhy()?NaN:pairPopulation!;return {value:p*100,unit:'%',text:populationValue(p).replace(/%$/,'')};},[{value:'%',label:'%'}],()=>{});
   requestAnimationFrame(()=>alignUnitPickers(grid));
   return panel;
@@ -1059,19 +1060,18 @@ function renderDetails(hostId:string,markup:string):void{
 }
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
-type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;componentWords:string;frequency:string;frequencyTip:string;rabi:string;strength:number};
+type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;frequency:string;frequencyTip:string;rabi:string;strength:number};
 function transitionTable(transitions:Transition[]):{heading:string;rows:TransitionRow[]}{
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(lights(scene).find(l=>l.id===t.laserId)))!;
   const fixed=pairReading.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
   const pref=pairReading.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
-  return {heading:lowered(readingHeading(!relative,unit)),rows:listed.map(t=>{
+  return {heading:readingHeading(!relative,unit),rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
   // A difference to 1 Hz (as ν₁₂ − ν_ref), an absolute frequency to twelve digits; every digit in the tip.
   const reading=ν&&origin?inUnit(difference(ν,origin),unit):NaN;
   return {id:t.id,from:endpoints.fromId,to:endpoints.toId,emission:endpoints.emission,
-    component:mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+'),
+    component:mixed?'混合':t.q===-1?'$\\sigma^-$':t.q===0?'$\\pi$':'$\\sigma^+$',
     componentTip:mixed?'多个球分量相干耦合':t.mLabelApproximate?`q=${t.q}；mF 为主成分标签`:`q=${t.q}；Δm=${endpoints.deltaM}`,
-    componentWords:mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus',
     frequency:Number.isFinite(reading)?relative?hertzText(reading,unit):readoutText(reading,false):'—',frequencyTip:Number.isFinite(reading)?`${reading} ${unit}`:'',rabi:measuredNumber(t.rabiMHz,4),strength:t.strength*t.weight};
 })};}
 /** 跃迁矩元 as a fluent TableView: its rows found by their transition and its two states (a click picks the pair,
@@ -1079,10 +1079,10 @@ function transitionTable(transitions:Transition[]):{heading:string;rows:Transiti
 const transitionTable$=new TableView<TransitionRow>([
   {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
    markup:row=>`${stateCell(row.from)} → ${stateCell(row.to)}`},
-  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,markup:row=>`<span aria-label="${esc(row.componentWords)}">${row.component}</span>`},
+  {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,text:row=>row.component},
   // As wide as 1 Hz needs: a difference of some THz in MHz, or twelve digits of a frequency in THz.
-  {key:'frequency',title:lowered(readingHeading(false,'MHz')),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
-  {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
+  {key:'frequency',title:readingHeading(false,'MHz'),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
+  {key:'rabi',title:'$\\Omega/2\\pi$ / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 循环跃迁，含偏振权重',
    markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);

@@ -6,7 +6,7 @@ import type {DetuningUnit,FrequencyBaseSpec,Laser,LaserFrequencyAnchor,Level,Lig
 import {lights} from './types.js';
 import {RB87,captureLaserFrequencyAnchor,transitionReferenceMHz} from './physics.js';
 import {referenceEnergyMHz,zeroFieldLevel} from './reference-energy.js';
-import {formatNumber,TERMS,fSymbol} from './format.js';
+import {FREQUENCY_SYMBOLS,formatNumber,TERMS,fSymbol} from './format.js';
 
 export type FrequencyValue={centroidMHz:number;offsetMHz:number};
 export type WavelengthUnit='nm'|'μm';
@@ -90,10 +90,10 @@ export function transitionShortName(t:ZeroFieldTransition):string{
 }
 /** A transition's photon frequency |ν| (an emission's gap read the other way). */
 export function photon(v:FrequencyValue):FrequencyValue{return total(v)<0?value(-v.centroidMHz,-v.offsetMHz):v;}
-/** What a column reading against ν_ref in this unit says it is: "ν − ν_ref / MHz" (ν_ref is named where it is
- * chosen); read absolutely, "ν / THz". */
+/** What a column reading against ν_ref in this unit says it is, typeset: "ν − ν_ref / MHz" (ν_ref is named where it
+ * is chosen); read absolutely, "ν / THz". */
 export function readingHeading(absolute:boolean,unit:FrequencyUnit):string{
-  return absolute?`ν / ${unit}`:`ν − ν_ref / ${unit}`;
+  return `${(absolute?FREQUENCY_SYMBOLS.absolute:FREQUENCY_SYMBOLS.offset).tex} / ${unit}`;
 }
 export function baseName(base:FrequencyBase,scene:FrequencyScene):string{
   return base.kind==='absolute'?'绝对':base.kind==='transition'?transitionName(base):base.kind==='reference'?scene.referenceFrequencies.find(r=>r.id===base.id)?.name??base.id:lights(scene).find(l=>l.id===base.id)?.name??base.id;

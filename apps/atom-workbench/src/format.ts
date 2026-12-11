@@ -92,6 +92,15 @@ export function signedInteger(n:number):string{return n>0?`+${n}`:n<0?`${MINUS}$
 export function subscript(n:number):string{return String(n).replace(/\d/g,d=>SUBSCRIPT[Number(d)]!);}
 
 export const TERMS={ground:'5S₁/₂',D1:'5P₁/₂',D2:'5P₃/₂'} as const;
+/** A frequency's symbol (ui-design.md §1.3), as labels and plots typeset it -- `tex`, the plots' mathtext, which the
+ * page's controls set by KaTeX -- and in plain words (`words`: a scan's knob, its errors): the vacuum wavelength λ, an
+ * absolute frequency ν, and an object's frequency minus its base's, ν − ν_ref. */
+export const FREQUENCY_SYMBOLS={
+  wavelength:{tex:'$\\lambda$',words:'λ'},
+  absolute:{tex:'$\\nu$',words:'ν'},
+  offset:{tex:'$\\nu - \\nu_\\mathrm{ref}$',words:'ν − ν_ref'},
+} as const;
+export type FrequencySymbol=(typeof FREQUENCY_SYMBOLS)[keyof typeof FREQUENCY_SYMBOLS];
 /** F, F″ (5P₁/₂) and F′ (5P₃/₂): the hyperfine quantum number of each manifold. */
 export function fSymbol(manifold:Level['manifold']):string{return manifold==='ground'?'F':manifold==='D1'?'F″':'F′';}
 

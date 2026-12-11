@@ -31,7 +31,6 @@ body.atom-native-window > #app { flex: 1; height: calc(100vh - var(--title-bar-h
 h3, h4 { margin: 0; }
 a { color: var(--ink-accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.katex { font-size: 1.05em; }
 
 /* ---------- the window: header card, status strip, the workspace ------- */
 .workbench { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: var(--window-pad-half); padding: var(--window-pad); }
@@ -243,7 +242,6 @@ a:hover { text-decoration: underline; }
 /* 跃迁矩元 (a fluent TableView, app.ts transitionTable$): nine rows high, then it scrolls; a row reads as a link to its pair. */
 .table-view.transition-table { max-height: calc(var(--table-header-h) + 9 * var(--table-row-h)); }
 .transition-table .table-row:not(.head) { cursor: pointer; }
-.transition-table .table-cell .katex { font-size: 1em; }
 /* 耦合强度: its number a cell's number (on the row's line, as the numbers beside it), a meter under that line the
  * cell's width -- the number had stood smaller at the top of a box of its own, 2.5 px above the row's middle. */
 .transition-table .table-cell[data-column="strength"] { position: relative; color: var(--muted-ink); }

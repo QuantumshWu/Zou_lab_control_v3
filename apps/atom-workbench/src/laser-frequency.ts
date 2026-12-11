@@ -1,6 +1,7 @@
 import { RB87, captureLaserFrequencyAnchor, expressionAnchor, expressionKey, resolveSceneFrequencies } from './physics.js';
 import type { DetuningUnit, FrequencyBaseSpec, FrequencyDisplayUnit, FrequencyExpr, Laser, LaserFrequencyAnchor, LightScene, Scene, SpectralLine, ZeroFieldTransition } from './types.js';
 import { lights } from './types.js';
+import { FREQUENCY_SYMBOLS, type FrequencySymbol } from './format.js';
 
 export const DETUNING_UNITS: readonly DetuningUnit[] = ['Hz','kHz','MHz','GHz','THz'];
 export const DETUNING_UNIT_MHZ: Readonly<Record<DetuningUnit,number>> = {
@@ -121,8 +122,8 @@ export function setFrequencyValue(scene:FrequencyScene,object:DefinedFrequency,v
 }
 /** The definition's value as what it is (ui-design.md §1.3): a wavelength λ, an absolute frequency ν, or this
  * object's frequency minus its base's, ν − ν_ref (ν_ref is the row above it). */
-export function frequencyValueSymbol(object:DefinedFrequency):string {
-  const f=object.frequency;return 'wavelengthNm' in f?'λ':f.base.kind==='absolute'?'ν':'ν − ν_ref';
+export function frequencyValueSymbol(object:DefinedFrequency):FrequencySymbol {
+  const f=object.frequency;return 'wavelengthNm' in f?FREQUENCY_SYMBOLS.wavelength:f.base.kind==='absolute'?FREQUENCY_SYMBOLS.absolute:FREQUENCY_SYMBOLS.offset;
 }
 /** What the value is, in its tip. */
 export function frequencyValueTip(object:DefinedFrequency):string {
