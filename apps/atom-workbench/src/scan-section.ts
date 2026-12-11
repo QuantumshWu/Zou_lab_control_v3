@@ -3,7 +3,7 @@
 // read by the program (plot-panels.ts `ask`); a scan's points are solved in batches on a solver client of its own,
 // each committed to the scan's Datasets as it finishes, in whatever order they finish (scan.ts).
 import {command} from '../../desktop/ui/src/fluent/button.js';
-import {element,keepPlace} from '../../desktop/ui/src/fluent/dom.js';
+import {element} from '../../desktop/ui/src/fluent/dom.js';
 import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
 import type {LogicRow} from '../../desktop/ui/src/workbench.js';
 import type {ScanDocument,Scene} from './types.js';
@@ -163,16 +163,16 @@ export class ScanSection {
     this.editor.update(row,facts,running?'A scan is running':'');
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
     this.start.disabled=running||!ready;this.stop.disabled=!running;
-    // While it runs the course says how many points ended; the count stands here once it is over. Beside it the points
-    // with no result, those with an error beyond its target and those with one unread, each kind by its number (a point
-    // with both is in both); which and why in the tooltip.
+    // The points with no result, those with an error beyond its target and those with one unread, each kind by its
+    // number (a point with both is in both); which and why in the tooltip. While it runs they are the course's remark,
+    // under its gauge (the course says how many points ended); once it is over the count says them after its own.
     const state=this.state,count=(n:number,words:string)=>n?[`${words} ${n}`]:[];
     const marks=state?[...count(state.problems.length,'无效'),...count(state.short.filter(s=>s.beyond).length,'超出目标'),...count(state.short.filter(s=>s.unread).length,UNREAD)]:[];
-    const words=!state?'':[...(running?[]:[`${state.done}/${state.total}`]),...marks].join(' · ');
+    const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';
+    const words=!state||running?'':[`${state.done}/${state.total}`,...marks].join(' · ');
     if(this.progress.textContent!==words)this.progress.textContent=words;
-    const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
-    // The count is unseen while the course stands over it.
-    const view=this.courseView();this.course.show(view);keepPlace(this.progress,!view);
+    const tip=running?'':why;if(this.progress.title!==tip)this.progress.title=tip;
+    const view=this.courseView();this.course.show(view&&{...view,remark:marks.join(' · '),remarkTitle:why});
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
     const none=text===EMPTY&&!facts.ports.length&&!state;this.editor.root.hidden=none;this.hint.hidden=!none;
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=none;
