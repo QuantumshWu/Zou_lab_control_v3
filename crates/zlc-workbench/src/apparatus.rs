@@ -82,7 +82,9 @@ pub enum LiveState { Opening, Open, Closing, Failed }
 
 /// A device change in progress: v2's busy word while it runs, its line once it settles.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Settling { Init, Apply, Close(String), Shutdown, Restart { device: String, port: String } }
+pub enum Settling { Init, Apply, Close(String), Shutdown, Restart { device: String, port: String },
+                   /// Rows opening again after their plugin process was ended to release another device.
+                   Reopen(Vec<String>) }
 
 /// A hardware scan in flight: who asked, the types still to answer (`queued`: of them, those not
 /// asked yet, waiting for a type of their resource kind), what came back, the bound resources every
@@ -1183,15 +1185,39 @@ impl Workbench {
             Settling::Restart { device, port } if self.devices.get(device).is_some_and(|live| live.state == LiveState::Open) =>
                 format!("{port}'s USB device restarted · {} opened again · {loaded} loaded", self.device_role(device)),
             Settling::Restart { port, .. } => format!("{port}'s USB device restarted · {loaded} loaded"),
+            Settling::Reopen(ids) => format!("{} opened again: their plugin process was ended to release a device that did not answer · {loaded} loaded",
+                ids.iter().map(|id| self.device_role(id)).collect::<Vec<_>>().join(", ")),
         };
         // v2 _outcome: each failure's reason on the line; then what a resolve found (a port now in the apparatus).
         if !failed.is_empty() { text += &format!(" · {} failed -- {}", failed.len(), failed.join("; ")); }
         for line in &found { text += &format!(" · {line}"); }
         let kind = match kind { Settling::Init => "init", Settling::Apply => "apply", Settling::Close(_) => "close", Settling::Shutdown => "shutdown",
-                                Settling::Restart { .. } => "restart" };
+                                Settling::Restart { .. } => "restart", Settling::Reopen(_) => "displaced" };
         // The line the Device Manager shows once it is all done, and which rows stand open.
         zlc_core::journal::lifecycle("workbench", "devices_settled", json!({"kind": kind, "line": text, "open": open}));
         self.report = (text, if failed.is_empty() { "task" } else { "warning" });
+    }
+
+    /// Row `id`, lost because its plugin process was ended to release another device that did not
+    /// answer, opens again as it was opened (not as the draft may stand since): Apply's retry of a
+    /// failed row, done at once. False when it is not such a row (closed or closing meanwhile).
+    pub(crate) fn reopen_displaced(&mut self, id: &str) -> bool {
+        let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Failed && !live.close_failed && !live.close_pending) else { return false };
+        let entry = live.entry.clone();
+        zlc_core::journal::lifecycle("workbench", "devices_apply", json!({"kind": "displaced", "retrying": [id]}));
+        self.devices.remove(id);
+        self.open_entry(entry);
+        match &mut self.settling {
+            Some(Settling::Reopen(ids)) => ids.push(id.to_owned()),
+            Some(_) => {}
+            None => {
+                self.found.clear();
+                self.settling = Some(Settling::Reopen(vec![id.to_owned()]));
+                self.settling_since = Some(std::time::Instant::now());
+            }
+        }
+        self.settle();
+        true
     }
 
     /// Its open failed or it was lost: said in the journal and in its own log. A row whose named
@@ -1470,6 +1496,7 @@ impl Workbench {
                         Settling::Close(id) => format!("closing {}", self.device_role(id)),
                         Settling::Shutdown => "shutting down devices".to_owned(),
                         Settling::Restart { device, .. } => format!("opening {} again", self.device_role(device)),
+                        Settling::Reopen(ids) => format!("opening {} again", ids.iter().map(|id| self.device_role(id)).collect::<Vec<_>>().join(", ")),
                     }).or_else(|| (busy > 0).then(|| "applying device changes".to_owned())).map(|words| words + &finding) },
         })
     }

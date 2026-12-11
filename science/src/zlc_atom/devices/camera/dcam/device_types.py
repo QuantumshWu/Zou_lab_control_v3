@@ -93,6 +93,9 @@ DEVICE_TYPES = (
         ("camera.adapter",),
         factory=_dcam_factory,
         identity="dcam-camera:index={device_index}",
+        # A call into DCAM-API can stay inside the driver (arming thousands of locked buffers
+        # stalled the PC at a small ROI); ending the process is then what releases the camera.
+        isolated="a DCAM-API call can stay inside the driver; the process then ended to release the camera holds no other kind of device",
         label="Hamamatsu qCMOS (DCAM)",
         description=(
             "Hamamatsu ORCA-Quest qCMOS over DCAM-API: externally triggered (rising edge) "

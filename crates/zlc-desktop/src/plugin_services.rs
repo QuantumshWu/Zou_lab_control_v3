@@ -72,7 +72,7 @@ pub fn offline()->Result<(),Box<dyn std::error::Error>>{
             let scope=request["scope"].as_str().unwrap_or("");
             if operation=="scope.release"{scopes.remove(scope);return Ok(Value::Null);}
             // A fit of no run (an analysis called outside one): the engine `run.fit` uses.
-            if operation=="run.fit"{return crate::run_fit::offline_answer(&request["params"]);}
+            if operation=="run.fit"{return super::run_fit::offline_answer(&request["params"]);}
             scopes.entry(scope.into()).or_default().dispatch(operation,&request["params"],
                 &zlc_workbench::services::arrays::decode,&zlc_workbench::services::arrays::encode)
         })();

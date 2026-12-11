@@ -2,6 +2,7 @@
 
 import os
 import math
+import threading
 import time
 from pathlib import Path
 
@@ -88,6 +89,22 @@ class EchoDevice:
 
     def sleep(self, seconds):
         time.sleep(seconds)
+
+
+class WedgedDevice:
+    """A vendor handle whose call can stay inside its driver for ever (as pylon's StartGrabbing did)."""
+
+    def __init__(self):
+        self._never = threading.Event()
+
+    def wedge(self):
+        self._never.wait()
+
+    def answer(self):
+        return os.getpid()
+
+    def close(self):
+        pass
 
 
 class PlainDevice:
@@ -202,6 +219,9 @@ def _held(key, values):
 
 
 DEVICE_TYPES = (
+    # A call that never returns: only ending its process lets it go, and that process serves nothing else's type.
+    DeviceType("test.wedged", "test", SCHEMA, ("test.echo",), factory=lambda key, values: WedgedDevice(),
+               isolated="its call can stay inside its driver for ever; ending its process is what releases it"),
     # Held elsewhere: the processes with the fixture "SDK" (a DLL a test helper loads) are named.
     DeviceType("test.held", "test", SCHEMA, ("test.echo",), factory=_held, sdk_modules=("zlc_fixture_sdk_*.dll",)),
     DeviceType("test.fabric", "test", SCHEMA, ("test.echo",), factory=lambda key, values: FabricDevice(values),

@@ -28,17 +28,21 @@ fn viewer_of_instance(instance: &str) -> Option<u32> {
 pub fn viewer_of_event(event: &HostEvent) -> Option<u32> {
     match event {
         HostEvent::RunReady { instance, .. } | HostEvent::RunProgress { instance, .. } | HostEvent::RunFinished { instance, .. } | HostEvent::Request { instance, .. } => viewer_of_instance(instance),
-        HostEvent::Failed { instances, .. } => instances.first().and_then(|instance| viewer_of_instance(instance)),
+        HostEvent::Failed { instances, .. } | HostEvent::Displaced { instances, .. } => instances.first().and_then(|instance| viewer_of_instance(instance)),
         _ => None,
     }
 }
 
-/// A lost process's instances, when they are not all one document's: each told apart.
+/// A lost (or displaced) process's instances, when they are not all one document's: each told apart.
 pub fn split_failed(event: &HostEvent) -> Option<Vec<HostEvent>> {
-    let HostEvent::Failed { instances, reason } = event else { return None };
+    let (HostEvent::Failed { instances, reason } | HostEvent::Displaced { instances, reason }) = event else { return None };
     let first = instances.first().map(|instance| viewer_of_instance(instance))?;
     if instances.iter().all(|instance| viewer_of_instance(instance) == first) { return None; }
-    Some(instances.iter().map(|instance| HostEvent::Failed { instances: vec![instance.clone()], reason: reason.clone() }).collect())
+    let displaced = matches!(event, HostEvent::Displaced { .. });
+    Some(instances.iter().map(|instance| {
+        let (instances, reason) = (vec![instance.clone()], reason.clone());
+        if displaced { HostEvent::Displaced { instances, reason } } else { HostEvent::Failed { instances, reason } }
+    }).collect())
 }
 
 /// What a Viewer's workbench sees of the application: the signals that Viewer offers, and no panels

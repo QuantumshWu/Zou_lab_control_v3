@@ -200,19 +200,15 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
         if let HostEvent::Failed { instances, reason } = events.recv_timeout(Duration::from_secs(15)).expect("failure event") { break (instances, reason); }
     };
     // A call that overruns its deadline fails its instance only: it leaves the process,
-    // the others carry on, and it opens again (its stuck call ends on its own).
+    // the others carry on, and it opens again once its process has let it go (its stuck call
+    // ends on its own within the release bound): waited for, never refused.
     host.open("slow", "test.echo", json!({}), json!({})).unwrap();
     let overran = host.spi("slow", "sleep", json!([10]), json!({}), Duration::from_millis(200)).err().unwrap();
     assert_eq!(overran.kind, ErrorKind::Timeout, "{overran}");
     assert_eq!(failure().0, ["slow"]);
     host.spi("echo", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        match host.open("slow", "test.echo", json!({}), json!({})) {
-            Ok(_) => break,
-            Err(error) => { assert!(error.message.contains("still releasing"), "{error}"); assert!(std::time::Instant::now() < until); std::thread::sleep(Duration::from_millis(50)); }
-        }
-    }
+    host.open("slow", "test.echo", json!({}), json!({})).unwrap();
+    assert_eq!(host.instances().into_iter().find(|(name, ..)| name == "slow").unwrap().2, pid, "let go in time: its process was not ended");
     host.spi("slow", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
     // A crash ends the process: every instance in it fails (v2: the device's error
     // state), and each opens again in a new one.

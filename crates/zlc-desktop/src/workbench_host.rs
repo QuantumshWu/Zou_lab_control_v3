@@ -441,6 +441,7 @@ impl Builtin {
         };
         match event {
             HostEvent::Failed { instances, reason } => instances.into_iter().map(|instance| Event::Failed { instance, error: reason.clone() }).collect(),
+            HostEvent::Displaced { instances, reason } => instances.into_iter().map(|instance| Event::Displaced { instance, error: reason.clone() }).collect(),
             HostEvent::RunReady { .. } => { self.camera_fact(&ours, "running", None); vec![Event::RunReady { run: ours }] }
             HostEvent::RunProgress { message, current, total, .. } => vec![Event::RunProgress { run: ours, message, current, total }],
             HostEvent::RunFinished { run, outcome, error, generation, .. } => {

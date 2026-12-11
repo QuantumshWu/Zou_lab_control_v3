@@ -2078,7 +2078,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         AppEvent::Plugin(event) => builtin.host_event(event),
                         AppEvent::Workbench(event) => {
                             // A sequencer lost with its computer lets its board go: the device is held failed.
-                            if let zlc_workbench::Event::Failed { instance, .. } = &event { pulse.lose_device(instance); }
+                            if let zlc_workbench::Event::Failed { instance, .. } | zlc_workbench::Event::Displaced { instance, .. } = &event { pulse.lose_device(instance); }
                             std::iter::once(event).chain(builtin.replay()).collect()
                         }
                         _ => {

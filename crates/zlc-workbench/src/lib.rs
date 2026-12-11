@@ -111,6 +111,9 @@ pub enum Event {
     /// A device's working point carries how long its own open took ([`with_open_time`]).
     Opened { instance: String, working_point: Value },
     Failed { instance: String, error: String },
+    /// Closed through no fault of its own: its plugin process was ended to release another instance
+    /// that did not answer. It fails, and opens again as it was opened.
+    Displaced { instance: String, error: String },
     Closed { instance: String, error: Option<String> },
     /// `event`, the outcome of an open or a resolve of `instance` on this computer, with each serial
     /// port that would not open on its way (PLUGIN_PROTOCOL §7 `serial_faults`; [`Event::met_serial_faults`]).
@@ -146,6 +149,7 @@ impl Event {
             Event::Lifecycle { revision, event, .. } => { let mut inner = event.journal(); inner["lifecycle_revision"] = json!(revision); inner }
             Event::Opened { instance, .. } => json!({"fact": "opened", "instance": instance}),
             Event::Failed { instance, error } => json!({"fact": "failed", "instance": instance, "error": error}),
+            Event::Displaced { instance, error } => json!({"fact": "displaced", "instance": instance, "error": error}),
             Event::Closed { instance, error } => json!({"fact": "closed", "instance": instance, "error": error}),
             Event::SerialFaults { instance, faults, event } => {
                 let mut inner = event.journal();
@@ -619,6 +623,7 @@ impl Workbench {
         match event {
             Event::Opened { instance, working_point } => self.instance_opened(&instance, working_point, host),
             Event::Failed { instance, error } => self.instance_failed(&instance, error, host),
+            Event::Displaced { instance, error } => self.instance_displaced(&instance, error, host),
             Event::Closed { instance, error } => self.instance_closed(&instance, error, host),
             Event::Facts { instance, facts } => self.device_facts(&instance, facts, host),
             Event::Answered { ticket, result } => self.answered(ticket, result, host),

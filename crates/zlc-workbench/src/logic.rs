@@ -1743,6 +1743,17 @@ impl Workbench {
         }
     }
 
+    /// Its plugin process was ended to release another instance that did not answer: it fails as a
+    /// lost one does (its runs end, its Starts are refused), then opens again as it was opened -- a
+    /// device row as it stood open, a node as its Start would open it.
+    pub(crate) fn instance_displaced(&mut self, instance: &str, error: String, host: &mut dyn Host) {
+        self.instance_failed(instance, error, host);
+        match instance.strip_prefix(NODE_INSTANCE) {
+            Some(id) => { self.reopen_failed(id); }
+            None => if self.reopen_displaced(instance) { self.bench_changed(host); },
+        }
+    }
+
     pub(crate) fn instance_closed(&mut self, instance: &str, error: Option<String>, host: &mut dyn Host) {
         match instance.strip_prefix(NODE_INSTANCE) {
             Some(id) => if let (Ok(node), Some(error)) = (self.node_mut(id), error) { node.instance = Instance::Failed(error); },

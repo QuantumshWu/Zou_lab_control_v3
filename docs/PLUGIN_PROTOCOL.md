@@ -33,7 +33,7 @@ when nothing uses it any more: no process waits warm for the next open, none is
 started ahead. A node instance keeps its warm imports, Numba caches and GPU context
 across runs, so Start does not pay interpreter startup. State instances share --
 the simulation `SimulationWorld` every virtual device stands in, a vendor runtime
-that is a process singleton (libdaq2, DCAM) -- is simply in that one process.
+that is a process singleton (libdaq2) -- is simply in that one process.
 Plugins never render plots and never own Runtime history; the GIL that once made
 one process slow belonged to the plots, which are Rust now.
 
@@ -41,8 +41,12 @@ one process slow belonged to the plots, which are Rust now.
 declares why (`DeviceType(isolated="...")`, `NodeType(isolated="...")`, descriptor
 `isolated`): a vendor SDK that crashes or hangs its process, a DLL that conflicts
 with another's, a GPU context that measurably slows the others. Its instances
-then share one process of their own; the reason stands beside the declaration.
-No type declares it today.
+then share one process of their own (with its hardware scans: a vendor runtime that
+is a process singleton, DCAM, is the one its devices use); the reason stands beside
+the declaration. A camera whose SDK call can stay inside the driver (`camera.pylon`,
+`camera.dcam`) declares it: the process the core ends to release such a camera
+(section 7, unresponsive) holds no other kind of device. The addressing card
+(`addressing.biaozhang_pxied01`) declares it for its DLL.
 
 Every child is placed in one Windows Job object with KILL_ON_JOB_CLOSE, so no
 plugin survives the core (no orphan holding a camera). The core spawns children
@@ -248,7 +252,7 @@ spawned -> ready -> open -> (idle <-> running) -> closing -> closed
 | hardware scan (process) | `discover {type_id, module, excluded}` (no instance; in the process its instances open in, so a vendor runtime that is a process singleton -- DCAM -- is the one its devices use; `excluded`: the bound resources, section 2) | the type's `discover(excluded=...)` (or `discover()`) on a thread of its own | `{found: [{instance_id, role, parameters, note?}], notes}` (`note`: one line for the operator on the hardware found, shown with the find, never part of the row it adds); the core stops waiting at its deadline (20 s, v2) and drops a late answer |
 | resolve (process) | `resolve {type_id, module, parameters, excluded}` (no instance; Init, before the row opens; `excluded`: the bound resources but the row's own) | the type's `resolve(projected parameters, excluded)` on a thread of its own | `{found: {name: value}, this_open?: {name: value}, note}`: `found`, the values found (none: open as authored), pinned into the row; `this_open`, values this open uses over the row's without writing them (what a search that found nothing opens with); an error fails the row and says what it tried and passed over. Deadline 20 s |
 | close | `close {instance}` | device: its closer (stop capture, release SDK); node: stop run | `{state}`; a process left with nothing to serve ends |
-| abandon | event `abandon {instance}` | stop accepting work for the instance; keep its name reserved until the overrunning call returns and cleanup succeeds | none |
+| abandon | event `abandon {instance}` | stop accepting work for the instance; keep its name reserved until the overrunning call returns and cleanup succeeds, then tell the core event `released {instance}` | none; the core ends the process if `released` has not come 10 s after `abandon` (section 7) |
 | exit (process) | `exit` | closes what is left | `{}`, then exits 0 |
 
 `simulation` is the installation's simulation mapping, given to a device type
@@ -968,8 +972,18 @@ On expiry the caller gets `timeout`. A callee already executing is not interrupt
 its bounded timeouts or the run's `run.stop`; a run's own code that does not is stopped by the host, section 4). An instance that leaves a request
 unanswered for deadline + 5 s is **unresponsive**: the core marks it failed, seals
 its running generation as failed with that reason and tells the process `abandon`;
-the process and its other instances carry on. A new Open is explicitly refused while
-the previous operation still owns its device; it may retry after cleanup completes.
+the process and its other instances carry on. The process has 10 s (`LOST_RELEASE`:
+how long a lost instance may take to let go of what it holds) to say `released`, its
+overrunning call returned and its device closed; else the core ends the process, as
+shutdown ends one that overruns: the operating system then closes every handle the
+instance held (a camera is free again without unplugging it). A process serving
+nothing else is ended at once. The other instances it served are then *displaced*
+(`HostEvent::Displaced`, not failed): the application opens them again as they were
+opened (the Device Manager's line says so). An Open or a Close of the instance while
+its process is still letting it go waits for that, or for the process to be ended,
+and is then answered: never refused as "still releasing". A device type whose SDK call
+can stay inside its driver declares `isolated` (section 1), so the process ended to
+release it holds no other kind of device.
 A process whose reader thread misses 60 consecutive `ping`s (1 s period, sent
 whatever its lanes are doing; a Numba compilation holds the GIL for seconds) is
 stuck as a whole: the core terminates it. Process exit (stdout EOF) is detected

@@ -108,9 +108,10 @@ journal/session.jsonl
     plugins process_started / ended    a plugin process (`key`: the one shared process, or `type:<id>`), its
       / process_not_started            pid and start time; at its end the reason, exit code, whether it was
                                        asked to end (`expected`; else it crashed), its instances, its last log
-    workbench devices_apply            an Init, Apply, Close, shut down or the reopen after a USB device restart:
-                                       rows to open (`retrying`: ones that had failed), to close, to close and
-                                       open again as they now stand
+    workbench devices_apply            an Init, Apply, Close, shut down, the reopen after a USB device restart, or
+                                       (`displaced`) of a row whose plugin process was ended to release another
+                                       device that did not answer: rows to open (`retrying`: ones that had
+                                       failed), to close, to close and open again as they now stand
     workbench device_resolving /       a row whose port is left blank, looked for before it opens (every free
       device_resolved                  port at once); `found`: whether the search found anything (only what
                                        it found is written into the row; a miss leaves the row as it was),
@@ -137,7 +138,8 @@ journal/session.jsonl
                                        a devices_apply of kind restart opens the row again
     workbench device_close / closed    a close asked, and its outcome with `ms`;
     plugins device_close /             the plugin side of a close; a device whose call overran its deadline
-      device_unresponsive
+      device_unresponsive              (its process then lets it go within 10 s, or is ended: that process's
+                                       process_ended says so in `ended_by`)
     workbench devices_settled          the Device Manager's line once all of it is done, the rows open
 
 journal/sessions/session-<start us>.jsonl
