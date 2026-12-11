@@ -132,18 +132,6 @@ fn respond(request: Request, line: &Value) -> Value {
             adapter::solve_batch(&points, &mut ended, &mut staged, &mut published);
             return json!({"id":id,"protocol":NATIVE_PROTOCOL,"result":{"points":points.len()}});
         }
-        // The tweezer's trap of the line's model, before any solve (adapter.rs `trap`): no stage, no checkpoint.
-        Some("trap") => {
-            let result = match (request.model_schema.as_deref(), request.model.as_ref()) {
-                (Some(FULL_MODEL_SCHEMA), Some(_)) => adapter::trap(line),
-                (Some(FULL_MODEL_SCHEMA), None) => Err("The trap requires a model".into()),
-                _ => Err(format!("Unsupported native model schema; this worker serves {FULL_MODEL_SCHEMA}")),
-            };
-            return match result {
-                Ok(result) => json!({"id":id,"protocol":NATIVE_PROTOCOL,"result":result}),
-                Err(error) => json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":error}),
-            };
-        }
         Some(_) => return json!({"id":id,"protocol":NATIVE_PROTOCOL,"error":"Unknown native operation"}),
         None => {}
     }
@@ -286,30 +274,6 @@ mod tests {
         line["options"]["durationUs"] = json!(duration);
         line["options"]["samples"] = json!(samples);
         line
-    }
-    /// `trap` answers the tweezer's trap of a line at once, before any solve: R1_TWEEZER's frequencies are those of the
-    /// reference that scene's expectation derives for its reported trap -- the tweezer alone, no other light
-    /// (motion-solve/refs/expect/R1_TWEEZER.json) --, the same for the atom held (no motion block's axis and
-    /// temperature).
-    #[test]
-    fn the_trap_operation_answers_the_tweezer_s_frequencies() {
-        let frequencies = |line: &Value| {
-            let out = request(line.clone());
-            assert!(out["error"].is_null(), "{out}");
-            let f = &out["result"]["trapFrequencyKHz"];
-            [f["x"].as_f64().unwrap(), f["y"].as_f64().unwrap(), f["z"].as_f64().unwrap()]
-        };
-        let mut line = scene("R1_TWEEZER", 10., 5);
-        line["op"] = json!("trap");
-        let moving = frequencies(&line);
-        for (got, expected) in moving.iter().zip([11.929110228767618, 74.64738070817195, 74.64738070817195]) {
-            assert!((got - expected).abs() <= 1e-6 * expected, "{moving:?}");
-        }
-        let mut held = line.clone();
-        for key in ["axis", "temperatureUK"] {
-            held["model"]["motion"].as_object_mut().unwrap().remove(key);
-        }
-        assert_eq!(frequencies(&held), moving);
     }
     /// A motion request is a trajectory alone of 3D motion, its trap one of its beams, read by the solver's own mapping
     /// (motion_atom::Request::from_native), computed on the CPU (a request names no device).

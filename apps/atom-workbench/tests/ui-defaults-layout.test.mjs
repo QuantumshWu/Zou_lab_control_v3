@@ -38,3 +38,45 @@ test('mF bands include the lowest complete shifted state card and lower padding'
     assert.ok(height>=Math.max(...bands)+23.99);
   }
 });
+
+test('a reference laser is drawn as a laser is, dashed, its name packed with the lights\' names; one not resolved is not drawn',async()=>{
+  const {resolveSceneFrequencies}=await import('../dist/js/atom-workbench/src/physics.js');
+  const scene=defaultScene();
+  scene.referenceFrequencies=[{id:'frequency-1',name:'锁频点',frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:-12},frequencyUnit:'MHz'}];
+  resolveSceneFrequencies(scene);const analysis=spectroscopyAnalysis(scene,undefined,false);
+  // A frequency the scene cannot resolve (the analysis refuses such a scene; the chart, given one, leaves it out).
+  scene.referenceFrequencies.push({id:'frequency-2',name:'无解',frequency:{base:{kind:'reference',id:'nowhere'},offsetMHz:0},frequencyUnit:'MHz'});
+  const svg=combinedLevelsChart(scene,analysis,undefined,{line:'D2',labelled:[],initialId:'ground-2-2'});
+  const markers=[...svg.matchAll(/<g class="laser-energy-marker[^"]*"[^>]*data-laser-id="([^"]+)"[\s\S]*?<\/g>/g)];
+  const reference=markers.find(m=>m[1]==='frequency-1');
+  assert.ok(reference,'the reference laser is drawn');
+  assert.match(reference[0],/reference-laser-marker/);
+  assert.match(reference[0],/<line [^>]*x2="810"[^>]*stroke-dasharray/,'its arrow is dashed and ends where a laser\'s does');
+  assert.match(reference[0],/>锁频点<\/text>/);
+  assert.ok(!markers.some(m=>m[1]==='frequency-2'),'one whose frequency is not resolved is not drawn');
+  for(const m of markers.filter(m=>m[1]!=='frequency-1'))assert.doesNotMatch(m[0],/stroke-dasharray/,'a laser\'s arrow is solid');
+  const labels=markers.map(m=>Number(m[0].match(/<text x="830" y="([\d.]+)"/)[1])).sort((a,b)=>a-b);
+  for(let i=1;i<labels.length;i++)assert.ok(labels[i]-labels[i-1]>=12,'the names do not overlap');
+});
+
+test('a hidden group\'s marks are not drawn and nothing else in the chart moves',async()=>{
+  const {resolveSceneFrequencies}=await import('../dist/js/atom-workbench/src/physics.js');
+  const scene=defaultScene();
+  scene.referenceFrequencies=[{id:'frequency-1',name:'锁频点',frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:-12},frequencyUnit:'MHz'}];
+  scene.references=[{id:'reference-1',name:'虚拟态',anchorId:'ground-2-0',anchorMode:'follow',offsetMHz:0,offsetUnit:'MHz'}];
+  resolveSceneFrequencies(scene);const analysis=spectroscopyAnalysis(scene,undefined,false);
+  const chart=hidden=>combinedLevelsChart(scene,analysis,undefined,{line:'D2',labelled:[],initialId:'ground-2-2',hidden:new Set(hidden)});
+  const places=svg=>({view:svg.match(/viewBox="([^"]+)"/)[1],
+    states:Object.fromEntries([...svg.matchAll(/<g class="level-node[^"]*" data-state="([^"]+)"[\s\S]*?class="state-energy"/g)].map(m=>[m[1],m[0].length])),
+    names:Object.fromEntries([...svg.matchAll(/<g class="laser-energy-marker[^"]*"[^>]*data-laser-id="([^"]+)"[\s\S]*?<text x="830" y="([\d.]+)"/g)].map(m=>[m[1],m[2]]))});
+  const all=places(chart([]));
+  const tweezer=scene.tweezer.beam.id,lasers=scene.lasers.map(l=>l.id);
+  for(const [group,gone] of [['laser',lasers],['tweezer',[tweezer]],['reference',['frequency-1']]]){
+    const svg=chart([group]),now=places(svg);
+    assert.equal(now.view,all.view,`${group}: the chart keeps its size`);
+    for(const id of gone)assert.ok(!(id in now.names),`${group}: ${id} not drawn`);
+    for(const [id,y] of Object.entries(now.names))assert.equal(y,all.names[id],`${group}: ${id}'s name keeps its place`);
+    for(const [id,at] of Object.entries(now.states))assert.equal(at,all.states[id],`${group}: ${id} unchanged`);
+    assert.equal(/>参考能级<|data-state="reference-1"/.test(svg),group!=='reference',`${group}: the reference levels' column`);
+  }
+});

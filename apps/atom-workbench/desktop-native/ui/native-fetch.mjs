@@ -1,6 +1,6 @@
 /** Experimental browser transport for the existing DynamicsClient protocol.
  * This is a native desktop bridge, NOT a pure-HTML/WASM population solver.
- * Only /api/solve and /api/trap are intercepted. No historical result cache is maintained. */
+ * Only /api/solve is intercepted. No historical result cache is maintained. */
 export function installNativeFetch({worker,postNative,originalFetch=globalThis.fetch?.bind(globalThis),timeoutMs=120000,shutdownTimeoutMs=500}){
  if(!worker?.postMessage||!worker?.addEventListener||!worker?.terminate||typeof postNative!=='function')throw new TypeError('Native fetch requires a Worker and native bridge');
  if(!Number.isFinite(timeoutMs)||timeoutMs<=0||!Number.isFinite(shutdownTimeoutMs)||shutdownTimeoutMs<=0)throw new TypeError('Invalid native fetch timeout');
@@ -80,9 +80,7 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
   let url,request;
   try{url=new URL(input instanceof Request?input.url:String(input),globalThis.location?.href??'http://127.0.0.1:4180/');}
   catch(error){return Promise.reject(error);}
-  // A solve, or the tweezer's trap of a scene (its own lane, model-worker.mjs `solve`).
-  const kind={'/api/solve':'solve','/api/trap':'trap'}[url.pathname];
-  if(!kind)return originalFetch?originalFetch(input,init):Promise.reject(new TypeError('No fallback fetch is available.'));
+  if(url.pathname!=='/api/solve')return originalFetch?originalFetch(input,init):Promise.reject(new TypeError('No fallback fetch is available.'));
   if(phase!=='active')return Promise.reject(aborted('The native fetch adapter is closed.'));
   try{request=input instanceof Request?new Request(input,init):new Request(url,init);}
   catch(error){return Promise.reject(error);}
@@ -97,7 +95,7 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     try{body=JSON.parse(text);}catch{
      release(job);resolve(new Response(JSON.stringify({error:'Invalid JSON solve request.',code:'invalid-request'}),{status:400,headers:{'Content-Type':'application/json'}}));return;
     }
-    job.dispatched=true;job.motion=!!body?.options?.motion||Array.isArray(body?.batch);worker.postMessage({kind,channel:job.channel,request:body});
+    job.dispatched=true;job.motion=!!body?.options?.motion||Array.isArray(body?.batch);worker.postMessage({kind:'solve',channel:job.channel,request:body});
    }).catch(error=>fail(job,error instanceof Error?error:new Error(String(error))));
   });
  }

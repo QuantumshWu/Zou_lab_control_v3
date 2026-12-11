@@ -1,82 +1,70 @@
-// The tweezer's live trap frequencies (ui-design.md §6.21): the client's request and reading, the view's order (an
-// answer for inputs since changed is never shown) and the worker's own lane. Controlled replies only; the numbers are
-// the Rust worker's own (rust-solver/src/main.rs `the_trap_operation_answers_the_tweezer_s_frequencies`).
+// The tweezer's trap depth and frequencies, computed by the page (ui-design.md §6.21, src/trap-frequency.ts): the depth
+// is the levels chart's static shift of the tweezer alone, the frequencies the Gaussian beam's curvature at the focus on
+// the lab axes, and every case without a trap says why.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {DynamicsClient} from '../dist/js/atom-workbench/src/solver-client.js';
 import {defaultScene} from '../dist/js/atom-workbench/src/types.js';
-import {FULL_MODEL_SCHEMA,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
-import {createModelWorker} from '../desktop-native/ui/model-worker.mjs';
-import {motionRequest} from '../dist/js/atom-workbench/src/motion.js';
+import {exampleScene} from '../dist/js/atom-workbench/src/examples.js';
+import {tweezerTrap,trapKHz,trapDepth,chiefState} from '../dist/js/atom-workbench/src/trap-frequency.js';
+import {spectroscopyAnalysis} from '../dist/js/atom-workbench/src/spectroscopy.js';
+import {MHZ_PER_MK} from '../dist/js/atom-workbench/src/frequency-value.js';
+import {RB87} from '../dist/js/atom-workbench/src/physics.js';
 
-const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
+const close=(a,b,relative)=>Math.abs(a-b)<=relative*Math.max(Math.abs(a),Math.abs(b));
+const H=6.62607015e-34,C=299792458;
+/** The levels chart's shift of the chief state with the tweezer's 显示光移 alone on (MHz, a trap's depth positive). */
+function chartDepthMHz(scene){
+  for(const laser of scene.lasers)laser.showLightShift=false;scene.tweezer.beam.showLightShift=true;
+  return -spectroscopyAnalysis(scene).ground.find(level=>level.id===chiefState(scene,scene.dynamics)).starkShiftMHz;
+}
+/** ω/2π (kHz) of a curvature K (J/m²). */
+const kHz=K=>Math.sqrt(K/RB87.massKg)/(2*Math.PI)/1e3;
+/** The default tweezer's curvatures across and along the beam (J/m²) for a depth (MHz). */
+function curvatures(scene,depthMHz){
+  const beam=scene.tweezer.beam,w=beam.waistUm*1e-6,zR=Math.PI*w*w/(beam.frequency.wavelengthNm*1e-9),U=depthMHz*1e6*H;
+  return {across:4*U/(w*w),along:2*U/(zR*zR)};
+}
 
-test('the trap is asked under its own identity, as the scene\'s trajectory alone, and read strictly',async()=>{
-  const calls=[];
-  const client=new DynamicsClient({clientId:'page',fetch:async(url,init)=>{const body=JSON.parse(init.body);calls.push({url,body});
-    return new Response(JSON.stringify({request:body.request,trapFrequencyKHz:{x:100.5,y:100.5,z:19.3}}),{status:200});}});
-  const scene=defaultScene();
-  assert.deepEqual(await client.trap(scene,scene.dynamics),[100.5,100.5,19.3]);
-  const {url,body}=calls[0];
-  assert.equal(url,'/api/trap');assert.equal(body.modelSchema,FULL_MODEL_SCHEMA);
-  assert.deepEqual(body.request,{clientId:'page-trap',sequence:1});
-  assert.equal(body.options.includeMean,false);assert.equal(body.options.meanOnly,false);
-  assert.equal(!!body.options.motion,scene.dynamics.motion.enabled);
-  // The engine's refusal is the reason; an answer that is not three positive numbers is refused.
-  const refusing=new DynamicsClient({clientId:'page',fetch:async()=>new Response(JSON.stringify({error:'光镊不约束原子：原子的势能从焦点往下走，找不到局部极小',code:'numerical-failure'}),{status:422})});
-  await assert.rejects(refusing.trap(scene,scene.dynamics),/光镊不约束原子/);
-  const broken=new DynamicsClient({clientId:'page',fetch:async(url,init)=>new Response(JSON.stringify({request:JSON.parse(init.body).request,trapFrequencyKHz:{x:1,y:0,z:1}}),{status:200})});
-  await assert.rejects(broken.trap(scene,scene.dynamics),/阱频结果无效/);
+test('the depth is the levels chart\'s shift of the tweezer alone; the frequencies its Gaussian curvature',()=>{
+  for(const scene of [defaultScene(),exampleScene('mot'),exampleScene('probe'),exampleScene('pgc1d')]){
+    const reading=tweezerTrap(scene,scene.dynamics);
+    assert.ok('depthUK' in reading,JSON.stringify(reading));
+    // The levels chart with the tweezer's 显示光移 alone on draws this shift for the chief state.
+    assert.equal(reading.depthUK,chartDepthMHz(structuredClone(scene))/MHZ_PER_MK*1e3);
+    assert.equal(trapDepth(reading,'mK'),reading.depthUK/1e3);assert.equal(trapDepth(reading,'μK'),reading.depthUK);
+  }
+  // The default tweezer (852 nm, 4 mW, w₀ 1.2 µm along +x, the reference R1_TWEEZER's): its depth and frequencies are
+  // the closed forms, and the reference's own (motion-solve/refs/expect/R1_TWEEZER.json: 27.593170175282044 k_B × 30 µK,
+  // its second-order model's, 6.5e-7 from the all-order shift) to 1e-6.
+  const scene=defaultScene(),reading=tweezerTrap(scene,scene.dynamics),{across,along}=curvatures(scene,reading.depthUK*1e-3*MHZ_PER_MK);
+  for(const [axis,expected] of [kHz(along),kHz(across),kHz(across)].entries())assert.ok(close(trapKHz(reading,axis),expected,1e-12),`${axis}: ${trapKHz(reading,axis)} ${expected}`);
+  for(const [got,expected] of [[reading.depthUK,27.593170175282044*30],[trapKHz(reading,0),11.929110228767618],[trapKHz(reading,1),74.64738070817195],[trapKHz(reading,2),74.64738070817195]])
+    assert.ok(close(got,expected,1e-6),`${got} ${expected}`);
+  // About 1.5 mK for the lab's tweezer at 7.25 mW (examples.ts LAB).
+  assert.ok(close(tweezerTrap(exampleScene('probe'),exampleScene('probe').dynamics).depthUK,1500,1e-3));
 });
 
-test('the view shows the answer of the inputs as they stand, never one asked for before an edit',async()=>{
-  globalThis.window??=globalThis;
-  const {TrapFrequencies,TRAP_PAUSE_MS,trapKHz}=await import('../dist/js/atom-workbench/src/trap-frequency.js');
-  const asked=[],answers=[];let changes=0;
-  const view=new TrapFrequencies(scene=>{asked.push(scene.name);return new Promise((resolve,reject)=>answers.push({resolve,reject}));},()=>changes++);
-  const scene=defaultScene(),key=s=>s.name,wait=()=>new Promise(resolve=>setTimeout(resolve,TRAP_PAUSE_MS+20));
-  const shown=()=>[0,1,2].map(axis=>trapKHz(view.reading,axis));
-  scene.name='A';view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A']);assert.deepEqual([shown(),view.pending,changes],[[null,null,null],true,1]);
-  // An edit while A is asked for: B waits for A's answer, which is not shown.
-  scene.name='B';view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A']);assert.ok(view.pending);
-  answers[0].resolve([1,2,3]);await tick();await tick();
-  assert.deepEqual(shown(),[null,null,null]);assert.deepEqual(asked,['A','B']);
-  answers[1].resolve([98.1,98.1,17.3]);await tick();
-  assert.deepEqual([shown(),view.pending,changes],[[98.1,98.1,17.3],false,2]);
-  // Inputs edited and then undone before the pause ends: the reading stands, and nothing is asked.
-  scene.name='B2';view.update(scene,scene.dynamics,key);assert.ok(view.pending);
-  scene.name='B';view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual([asked,shown(),view.pending],[['A','B'],[98.1,98.1,17.3],false]);
-  // A refusal says why, with no frequencies; a scene without its tweezer asks for nothing.
-  scene.name='C';view.update(scene,scene.dynamics,key);await wait();
-  answers[2].reject(Error('光镊不约束原子'));await tick();
-  assert.deepEqual([view.reading,shown(),view.pending],[{refusal:'光镊不约束原子'},[null,null,null],false]);
-  scene.name='D';scene.tweezer.beam.enabled=false;view.update(scene,scene.dynamics,key);await wait();
-  assert.deepEqual(asked,['A','B','C']);assert.match(view.reading.refusal,/^需要光镊/);
-});
-
-test('the worker sends the trap to its own lane as the worker\'s trap operation and answers once',async()=>{
-  const events=[],writes=[];let worker;
-  const host=command=>{
-    const event=message=>queueMicrotask(()=>void worker.receive({kind:'native',event:{lane:command.lane,generation:command.generation,...message}}));
-    if(command.op==='open')event({kind:'opened',pid:1,binarySha256:'binary'});
-    if(command.op==='close')event({kind:'closed'});
-    if(command.op!=='write')return;
-    const request=command.message;
-    if(request.id===0)event({kind:'message',message:{id:0,protocol:NATIVE_PROTOCOL,capabilities:[FULL_MODEL_SCHEMA]}});
-    else if(request.id===-1)event({kind:'message',message:{id:-1,protocol:NATIVE_PROTOCOL,ready:true}});
-    else{writes.push({...request,lane:command.lane});event({kind:'message',message:{id:request.id,protocol:NATIVE_PROTOCOL,result:{trapFrequencyKHz:{x:1,y:2,z:3}}}});}
+test('a tilted tweezer turns its curvature onto the lab axes',()=>{
+  // Each orientation against its own depth: turning the beam turns its polarization against the field, which moves the
+  // depth by its vector and tensor parts (a few 1e-6 here).
+  const scene=defaultScene(),check=(expected,words)=>{
+    const reading=tweezerTrap(scene,scene.dynamics),{across,along}=curvatures(scene,reading.depthUK*1e-3*MHZ_PER_MK);
+    for(const [axis,K] of expected(across,along).entries())assert.ok(close(trapKHz(reading,axis),kHz(K),1e-12),`${words} ${axis}: ${trapKHz(reading,axis)} ${kHz(K)}`);
   };
-  worker=createModelWorker(message=>{events.push(message);if(message.kind==='native')host(message.command);});
-  await worker.receive({kind:'native',event:{kind:'configuration',binarySha256:'binary',buildSha256:'build'}});
-  const scene=defaultScene(),token={clientId:'page-trap',sequence:1};
-  await worker.receive({kind:'trap',channel:'trap',request:{scene,modelSchema:FULL_MODEL_SCHEMA,request:token,options:{durationUs:1000,samples:3,includeMean:false,meanOnly:false,motion:motionRequest(scene.dynamics)}}});
-  for(let i=0;i<50&&!events.some(e=>e.channel==='trap'&&e.kind==='response');i++)await tick();
-  assert.deepEqual(writes.map(w=>[w.lane,w.op]),[['trap','trap']]);
-  assert.deepEqual(events.filter(e=>e.channel==='trap').map(e=>e.kind),['dispatched','response']);
-  const response=events.find(e=>e.channel==='trap'&&e.kind==='response');
-  assert.deepEqual([response.status,response.data],[200,{request:token,trapFrequencyKHz:{x:1,y:2,z:3}}]);
-  await worker.receive({kind:'shutdown'});
+  // Along +y: the across curvature on x and z, the along one on y.
+  scene.tweezer.beam.direction={reference:{kind:'axis',axis:'+y'},thetaDeg:0,phiDeg:0};
+  check((across,along)=>[across,along,across],'+y');
+  // 45° from +z toward +x: x and z each take half of each curvature, y the across one alone.
+  scene.tweezer.beam.direction={reference:{kind:'axis',axis:'+z'},thetaDeg:45,phiDeg:0};
+  check((across,along)=>[(across+along)/2,across,(across+along)/2],'45°');
+});
+
+test('without a trap the rows say why',()=>{
+  const reason=scene=>{const reading=tweezerTrap(scene,scene.dynamics);assert.ok('refusal' in reading,JSON.stringify(reading));assert.equal(trapKHz(reading,0),null);assert.equal(trapDepth(reading,'mK'),null);return reading.refusal;};
+  const off=defaultScene();off.tweezer.beam.enabled=false;assert.match(reason(off),/^需要光镊：请在左栏打开光镊/);
+  const dark=defaultScene();dark.tweezer.beam.powerMW=0;dark.tweezer.beam.intensityMWcm2=0;assert.match(reason(dark),/^需要光镊：光镊功率为零/);
+  // Blue of the D lines the ground state is pushed out of the focus.
+  const blue=defaultScene();blue.tweezer.beam.frequency={wavelengthNm:760};delete blue.tweezer.beam.frequencyAnchor;assert.match(reason(blue),/^光镊不约束原子/);
+  // So near D2 that a static shift does not hold (the levels chart's rule).
+  const near=defaultScene();near.tweezer.beam.frequency={wavelengthNm:780.3};delete near.tweezer.beam.frequencyAnchor;assert.match(reason(near),/^光镊的静态光移不成立/);
 });

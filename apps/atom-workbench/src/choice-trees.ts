@@ -23,7 +23,7 @@ export function frequencyBaseTree(options:{absolute:string;absoluteText?:string;
  const groups:TreeGroup[]=[{heading:'绝对',leaves:[{key:'absolute',label:options.absolute,text:options.absoluteText??`绝对（${options.absolute}）`}]}];
  for(const group of transitionTree(options.compact))groups.push({heading:group.heading,leaves:[],children:group.children!.map(child=>({heading:child.heading,leaves:child.leaves.map(leaf=>{const [from,line,Fg,Fe]=leaf.key.split('-');return {...leaf,key:transitionKey({...(from==='D1'?{fromManifold:'D1' as const}:{}),line:line as 'D1'|'D2',Fg:Number(Fg) as 1|2,Fe:Number(Fe)})};})}))});
  const named=(kind:string)=>(o:{id:string;name:string})=>({key:`${kind}:${o.id}`,label:o.name,text:o.name});
- if(options.references?.length)groups.push({heading:'参考频率',leaves:options.references.map(named('reference'))});
+ if(options.references?.length)groups.push({heading:'参考激光',leaves:options.references.map(named('reference'))});
  if(options.lasers?.length)groups.push({heading:'激光',leaves:options.lasers.map(named('laser'))});
  return groups;
 }

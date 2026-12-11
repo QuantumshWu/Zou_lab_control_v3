@@ -1,5 +1,5 @@
 import {combinedLevelsChart} from './combined-level-chart.js';
-import type {SpectralLine} from './types.js';
+import type {LightGroup,SpectralLine} from './types.js';
 import {formatNumber} from './format.js';
 
 export const escapeHtml = (value: unknown): string => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
@@ -22,6 +22,9 @@ export interface LevelChartOptions {
   meanPopulations?:Record<string,number>|null;
   /** Actual SVG viewport width, preserving readable text in narrow panels. */
   viewportWidth?:number;
+  /** The groups whose marks are not drawn (the scene list's eyes): their arrows, the 参考's also the reference levels'
+   * column. The layout is the same as with every group shown. */
+  hidden?:ReadonlySet<LightGroup>;
 }
 export const levelsChart=combinedLevelsChart;
 

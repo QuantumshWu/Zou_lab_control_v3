@@ -8,7 +8,7 @@ export type SolveKind='mean'|'full'|'trajectory';
 export interface SolveInputs{trajectoryKey:string;meanKey:string}
 
 /** The request a page needs now, none when what it shows is here: the mean at T on every page,
- * the trajectory on all but the levels' long-time mode. A page showing a motion trajectory
+ * the trajectory on all but the levels' page (the atom at rest, p̄ alone). A page showing a motion trajectory
  * (`motion`) needs it alone: the motion has no long-time mean, and the internal p̄(T) -- the atom
  * at rest at the focus -- is no part of a motion result. */
 export function plannedSolve(showsTrajectory:boolean,have:{trajectory:boolean;mean:boolean},motion=false):SolveKind|undefined{
