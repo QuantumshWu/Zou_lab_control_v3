@@ -67,8 +67,8 @@ import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
 import {TEMPERATURE_UNITS,temperatureReading} from './temperature.js';
 
-// The controls' words read `$…$` as math (the shared library's math.ts), set by this program's KaTeX: a label is
-// typeset as the plots typeset theirs (ui-design.md §7).
+// The controls' words read `$…$` as math (the shared library's math.ts), read by this program's KaTeX and shown in
+// the interface's own font: a label is written as the plots write theirs (ui-design.md §7).
 readTextAsMath({renderToString});
 installWindowChrome();
 
