@@ -31,9 +31,6 @@ body.atom-native-window > #app { flex: 1; height: calc(100vh - var(--title-bar-h
 h3, h4 { margin: 0; }
 a { color: var(--ink-accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-sub, sup { font-size: .75em; line-height: 0; position: relative; vertical-align: baseline; }
-sup { top: -.5em; } sub { bottom: -.2em; }
-input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .katex { font-size: 1.05em; }
 
 /* ---------- the window: header card, status strip, the workspace ------- */
@@ -61,7 +58,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .inline-name-text:hover { border-color: var(--placeholder); }
 .inline-name-text:focus-visible { outline: none; border-color: var(--accent); }
 .inline-name-edit { min-width: calc(4 * var(--control)); max-width: 100%; padding-bottom: 0; border-color: var(--accent); background: var(--surface); color: var(--text); }
-.inline-name-edit[aria-invalid=true] { border-color: var(--red-dark); }
 /* Its box's padding stands where the heading's ink did. */
 .header .identity > .inline-name, .inspector-heading > .inline-name { margin-left: calc(var(--edge) - var(--field-text-inset)); }
 
@@ -84,11 +80,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .scene-collapse { position: relative; }
 .scene-chevron { display: block; width: var(--info-chevron-box); height: var(--info-chevron-box); margin: auto; background: var(--graphite); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: 90deg; }
 .scene-list { display: flex; flex-direction: column; gap: var(--edge); }
-/* A group's eye (激光, 光镊, 参考): open while its marks are drawn, crossed while hidden; one face, one width either way.
- * The heading without ＋ (光镊) keeps ＋'s room, so the eyes stand in one column. */
-.group-eye { position: relative; }
-.eye-mark { display: block; width: calc(var(--control) * .6); height: calc(var(--control) * .6); margin: auto; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3C/svg%3E") center / 100% 100% no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3C/svg%3E") center / 100% 100% no-repeat; }
-.group-eye.hidden-group .eye-mark { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3Cpath d='M2.5 13.5L13.5 2.5'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3Cpath d='M2.5 13.5L13.5 2.5'/%3E%3C/svg%3E"); }
+/* A group's eye (激光, 光镊, 参考) is fluent's eye-toggle; the heading without ＋ (光镊) keeps ＋'s room, so the eyes
+ * stand in one column. */
 .add-object-gap { flex: none; width: var(--control); }
 .scene-object { display: flex; align-items: center; gap: var(--edge); min-width: 0; padding-left: var(--card-title-pad); border-radius: var(--radius); }
 .scene-object:hover { background: var(--accent-tint); }
@@ -120,9 +113,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .mean-horizon { flex: none; }
 .initial-controls > select { width: 100%; min-width: 0; }
 .initial-controls > .form { min-width: 0; --label-width: max-content; }
-/* The panel is narrow: the temperature box takes the row, not half of it. */
-.initial-controls .field-control.capped > .spin { flex: 1 1 auto; }
-.initial-controls .field-control.capped::after { content: none; }
 .initial-summary { color: var(--muted-ink); overflow-wrap: anywhere; }
 .initial-note { margin: 0; }
 .initial-controls > button { align-self: flex-start; }
@@ -205,18 +195,16 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The level page's population row: what colours the cards, the fixed scale, F totals, 计算. */
 .population-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
 /* The result's toolbar above a page's plots (the distributions' axis and time, the photons' mode; a scan's 总温度 … 布居):
- * where it does not apply it keeps its row, unseen -- the plots below never move as the view, the motion switch or
- * the result changes (over fluent's `[hidden] { display: none !important }`). */
+ * where it does not apply it keeps its row, unseen (keepPlace) -- the plots below never move as the view, the motion
+ * switch or the result changes. */
 #motion-toolbar, #scan-toolbar { min-height: var(--control); }
-#motion-toolbar[hidden], #scan-toolbar[hidden] { display: flex !important; visibility: hidden; }
 /* What colours the cards: the atom at rest (ui-design.md §6.10). */
 .population-label { white-space: nowrap; padding-bottom: var(--cap-lift); }
-.population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.slot.time { min-width: 9ch; }
+.population-toolbar > .slot { padding-bottom: var(--cap-lift); }
 /* Populations shown outside the tolerance (ui-design.md §6.16): their estimated error, marked. */
-.population-accuracy { display: inline-grid; padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
-/* Its place is as wide as the widest words it can say, kept when it says nothing; dimmed words wait for the next answer. */
-.population-accuracy > * { grid-area: 1 / 1; }
-.population-accuracy-sizer { visibility: hidden; }
+.population-accuracy { padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Its place (fluent's widest-words) is kept when it says nothing; dimmed words wait for the next answer. */
 .population-accuracy.stale .population-accuracy-words { opacity: .45; }
 .population-scale { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 .scale-bar { width: calc(2 * var(--control)); height: calc(var(--control) / 5); border-radius: var(--radius); background: linear-gradient(to right, var(--population-0), var(--population-1)); }
@@ -237,19 +225,11 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .selection-index circle, .state-selection-number circle { fill: var(--orange-dark); }
 .selection-index text, .state-selection-number text { fill: var(--surface); }
 .state-selection-number { pointer-events: none; }
-/* Two forms side by side, the left at the panel's left edge and the right at its right edge (as the pair row's ❶ and
- * 清除, the actions' 设为初态 and 标记); each row label | value | unit, the columns shared down each form. */
+/* Two fluent forms (narrow) side by side, the left at the panel's left edge and the right at its right edge (as the pair
+ * row's ❶ and 清除, the actions' 设为初态 and 标记); each as wide as its half of the panel, never as its words -- a
+ * state or a base with longer words moves nothing -- and under the other where the two do not fit side by side. */
 .pair-grid { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--row-gap) var(--section-gap); }
-.pair-form { grid-template-columns: max-content 20ch max-content; }
-.pair-form .field-control { display: grid; grid-column: 2 / -1; grid-template-columns: subgrid; }
-.pair-form .field-control::after { content: none; }
-/* A label is never cut: its column as wide as its whole words (ν₁₂ − ν_ref, its "ref" lowered). */
-.pair-form .field-label { min-width: calc(var(--whole-width) + var(--label-trail)); }
-.pair-form .spin { max-width: none; }
-.pair-form .spin input { font-variant-numeric: tabular-nums; }
-/* ν_ref spans the value and the unit columns. */
-.pair-form .field-control > select.tree-combo:not(.unit-picker) { grid-column: 1 / -1; }
-.transition-table .table-cell { font-variant-numeric: tabular-nums; }
+.pair-grid > .form { flex: 1 1 calc(12 * var(--control)); min-width: 0; }
 .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap); }
 .mark-editor { margin-left: auto; display: flex; align-items: center; gap: var(--row-gap); }
 .mark-editor input { width: var(--number-edit-min-w); }
@@ -392,7 +372,6 @@ button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: 
 .polarization-axis-label { flex-basis: 100%; color: var(--muted-ink); }
 .pol-row { flex: 1; min-width: 0; display: grid; grid-template-columns: 1fr auto; gap: var(--edge); }
 .pol-row > span { color: var(--muted-ink); }
-.pol-row strong { min-width: 7ch; font-weight: 400; text-align: right; font-variant-numeric: tabular-nums; }
 .bar-track { grid-row: 2; grid-column: 1 / -1; height: var(--segment-rim); background: var(--divider); overflow: hidden; }
 .bar-fill { display: block; height: 100%; background: var(--accent-strong); }
 .advanced-controls { margin-top: var(--section-gap); border-top: var(--edge) solid var(--divider); }
@@ -405,23 +384,11 @@ button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: 
 .reflection-source { display: flex; align-items: center; gap: var(--edge); min-height: var(--control); color: var(--muted-ink); }
 .reflection-source > button { min-width: 0; padding: 0 var(--field-text-inset) var(--cap-lift); }
 .reflection-source > button:hover { text-decoration: underline; }
-.derived-section .readout-edit, .derived-section .direction-reading, .derived-section .direction-reading .slot { color: var(--disabled-ink); }
+.derived-section .direction-reading, .derived-section .direction-reading .slot { color: var(--disabled-ink); }
 /* A switch on a form row of its own stands at the row's start, its words beside it. */
 .form > .switch.full-form-row { justify-self: start; }
-/* A number with a unit picker takes the room the picker leaves, up to the number cap: beside a
- * kW/cm²-wide picker a computed intensity or an output waist still shows its digits. */
-.inspector-panel .field-control.capped:has(> select.unit-picker) > .spin { flex: 1 1 auto; }
-.inspector-panel .field-control.capped:has(> select.unit-picker)::after { content: none; }
-.field-control > .unit { flex: none; width: calc(var(--combo-chrome) + 3em); min-width: calc(var(--combo-chrome) + 3em); }
-.field-control > .unit { padding-left: var(--field-text-inset); color: var(--muted-ink); white-space: nowrap; }
-.field-control > .segmented { min-width: 0; }
-.field-control > select.tree-combo:not(.unit-picker) { width: 100%; min-width: 0; }
 /* The one warning beside 显示光移: the light is too close for a static shift. */
 .mixing-warning { grid-column: 1 / -1; margin: 0; color: var(--orange-dark); }
-
-/* ---------- no resident explanation (ui-design.md §7) ------------------- */
-/* Why a row cannot be edited is its hover tip (the fluent Field sets both); the sentence under the row is not shown here. */
-.field > .field-error.field-note { display: none; }
 
 /* ---------- narrow windows: the rail, then the inspector as an overlay -- */
 .scene-compact .workspace { grid-template-columns: var(--atom-rail-w) minmax(0, 1fr) var(--atom-inspector-w); }
@@ -438,8 +405,3 @@ button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: 
 
   .mark-editor { margin-left: 0; }
 }
-
-/* ν_ref (subscript-label.ts): the words before "ref" and the lowered, smaller "ref" drawn from their data-text; a
- * lowered "ref" never makes a line taller. */
-.typeset-text::before, .subscript::before { content: attr(data-text); white-space: pre; }
-.subscript { font-size: .75em; position: relative; top: .3em; line-height: 0; }

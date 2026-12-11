@@ -22,7 +22,7 @@ export class InlineName {
       if(event.key==='Escape'){event.preventDefault();event.stopPropagation();this.finish(false);}
     });
     this.edit.addEventListener('blur',()=>this.finish(true));
-    this.edit.addEventListener('input',()=>{this.edit.removeAttribute('aria-invalid');this.edit.title='';});
+    this.edit.addEventListener('input',()=>{this.edit.removeAttribute('aria-invalid');this.edit.classList.remove('invalid');this.edit.title='';});
   }
   get editing():boolean{return !this.edit.hidden;}
   set value(name:string){
@@ -41,10 +41,10 @@ export class InlineName {
     const name=this.edit.value.trim();
     if(keep&&name!==this.name){
       const problem=this.rename(name);
-      if(problem){this.edit.setAttribute('aria-invalid','true');this.edit.title=problem;if(document.activeElement!==this.edit)this.close();return;}
+      if(problem){this.edit.setAttribute('aria-invalid','true');this.edit.classList.add('invalid');this.edit.title=problem;if(document.activeElement!==this.edit)this.close();return;}
       this.value=name;
     }
     this.close();
   }
-  private close():void{this.edit.hidden=true;this.text.hidden=false;this.edit.removeAttribute('aria-invalid');this.edit.title='';this.edit.value=this.name;}
+  private close():void{this.edit.hidden=true;this.text.hidden=false;this.edit.removeAttribute('aria-invalid');this.edit.classList.remove('invalid');this.edit.title='';this.edit.value=this.name;}
 }

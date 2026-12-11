@@ -20,7 +20,6 @@ import {offsetReading,photonFrequencyMHz,setReferenceOffset} from './reference-e
 import {typedDigits,type Reading} from './unit-input.js';
 import {frequencyBaseTree,stateTree} from './choice-trees.js';
 import {alignLevelReadouts} from './readout-alignment.js';
-import {keepSubscripts} from './subscript-label.js';
 import {expressionBase,followers,frequencyValue,frequencyValueSymbol,frequencyValueTip,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
 import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,hertzText,baseKey,baseName,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyUnit,type FrequencyValue} from './frequency-value.js';
 import {FrequencyReading,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
@@ -117,7 +116,7 @@ const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
 
 // ---------------------------------------------------------------- the window
-root.innerHTML=`<div class="workbench">
+root.innerHTML=`<div class="workbench notes-in-tips">
 <div class="workspace">
 <aside class="card scene-panel" aria-label="实验场景">
  <div class="title-row panel-heading"><span class="heading">实验场景</span><span class="spacer"></span><span id="toggle-scene-slot"></span></div>
@@ -181,12 +180,12 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
-<div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
+<div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" style="visibility: hidden" inert></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"><div class="empty-state error space-error">参数无效</div></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
 const scanPage=page('scan',`<div class="title-row page-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
-<div id="scan-controls" class="dynamics-controls"></div><div class="population-toolbar" id="scan-toolbar" hidden></div><div class="chart-surface" id="scan-chart"></div>`);
+<div id="scan-controls" class="dynamics-controls"></div><div class="population-toolbar" id="scan-toolbar" style="visibility: hidden" inert></div><div class="chart-surface" id="scan-chart"></div>`);
 tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dynamics','布居演化',dynamicsPage);tabs.addPermanent('space','方向与偏振',spacePage);tabs.addPermanent('scan','扫描',scanPage);
 // TabWidget sizes a label by a canvas measure of its words; for CJK the canvas falls back to a
 // narrower face than the page does, so the labels keep their own width and nothing is cut.
@@ -228,11 +227,11 @@ const addReference=command('＋',()=>new Menu([{label:'参考激光',action:()=>
 const hiddenGroups=new Set<LightGroup>();
 const groupEyes=(['laser','tweezer','reference'] as const).map(group=>{
   const eye=command('',()=>{if(!hiddenGroups.delete(group))hiddenGroups.add(group);showGroupEyes();renderResults(false);},{role:'quiet',square:true,title:group==='reference'?'在能级图中显示或隐藏这一组':'在能级图和 3D 图中显示或隐藏这一组'});
-  eye.root.id=`${group}-eye`;eye.root.classList.add('group-eye');eye.root.dataset.group=group;eye.root.append(element('span','eye-mark'));
+  eye.root.id=`${group}-eye`;eye.root.classList.add('group-eye','eye-toggle');eye.root.dataset.group=group;
   $(`${group}-eye-slot`).replaceWith(eye.root);return {group,eye};
 });
 function showGroupEyes():void{
-  for(const {group,eye} of groupEyes){const hidden=hiddenGroups.has(group);eye.root.classList.toggle('hidden-group',hidden);eye.root.setAttribute('aria-pressed',String(hidden));eye.root.setAttribute('aria-label',`${hidden?'显示':'隐藏'}${{laser:'激光',tweezer:'光镊',reference:'参考'}[group]}`);}
+  for(const {group,eye} of groupEyes){const hidden=hiddenGroups.has(group);eye.root.setAttribute('aria-pressed',String(hidden));eye.root.setAttribute('aria-label',`${hidden?'显示':'隐藏'}${{laser:'激光',tweezer:'光镊',reference:'参考'}[group]}`);}
 }
 /** A beam is drawn (levels chart, 3D view, its legend) unless its group is hidden. */
 function beamShown(light:Laser):boolean{return !hiddenGroups.has(lightGroup(scene,light));}
@@ -604,7 +603,7 @@ function absoluteFrequencyRow(registry:Map<string,BoundField>,parent:HTMLElement
 /** A reading that may not be computable now (a frequency not yet resolved): NaN in its unit. */
 const attempt=(reading:()=>Reading,unit:()=>string):Reading=>{try{return reading();}catch{return {value:NaN,unit:unit()};}};
 
-function group(title:string,parent=$('inspector-controls')):HTMLElement{const section=element('section','control-section');const g=form();g.append(sectionTitle(title));section.append(g);parent.append(section);return g;}
+function group(title:string,parent=$('inspector-controls')):HTMLElement{const section=element('section','control-section');const g=form('narrow');g.append(sectionTitle(title));section.append(g);parent.append(section);return g;}
 function selectControl(parent:HTMLElement,label:string,value:string,options:[string,string][],changed:(value:string)=>void):HTMLSelectElement{
   if(label==='参考态'){
     const tree=new TreeCombo(changed);tree.setTree(stateTree(allLevels(),scene.references),value,'跟随动力学初态');tree.root.setAttribute('aria-label',label);treeOwners.set(tree.root,tree);const r=fieldRow(label,tree.root);r.classList.add('choice-field');parent.append(r);return tree.root;
@@ -728,7 +727,7 @@ function polarizationSection(l:Laser):void{
   bindField(fields,p,'inspector',()=>numberSpec('ellipticity','椭圆率 χ',l.ellipticityDeg,'°',{minimum:-45,maximum:45,step:1,description:'0 线偏振；±45° 圆偏振，+ 为左旋'}),v=>{l.ellipticityDeg=Number(v);},{port:`laser:${l.id}:ellipticity`});
   const shape=polarizationButtons(l,POLARIZATION_PRESETS,'偏振预设');shape.classList.add('full-form-row');p.append(shape);
   const pol=element('div','polarization-bars full-form-row');pol.id='polarization-bars';p.append(pol);
-  const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form();more.append(phase);
+  const more=element('details','advanced-controls');more.innerHTML='<summary>相位</summary>';host.append(more);const phase=form('narrow');more.append(phase);
   bindField(fields,phase,'inspector',()=>numberSpec('laser-phase','初相位 φ₀',l.phaseDeg??0,'°',{minimum:-180,maximum:180,step:1}),v=>{l.phaseDeg=Number(v);},{port:`laser:${l.id}:laser-phase`});
 }
 /** 显示光移 (ui-design.md §4): every beam drives the dynamics; this only chooses the levels chart's background. Beside
@@ -855,22 +854,23 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   bindQuantity(fields,f,'inspector',`level:${r.id}`,()=>({name:'level-offset',label:'偏移 δ',spin:true,inexact:true}),
     {read:()=>offsetReading(r),write:(v,u)=>setReferenceOffset(r,v,u as DetuningUnit),units:()=>unitChoices(FREQUENCY_UNITS,'频率')},after);
 }
+/** Words that name ν_ref, as a form label or a table header lowers its "ref" (the shared controls set `ν_{ref}` so;
+ * Unicode has no subscript f): "ν − ν_ref / MHz" → "ν − ν_{ref} / MHz". Tips and plot names keep their own spelling. */
+function lowered(words:string):string{return words.replaceAll('ν_ref','ν_{ref}');}
 function frequencySection(f:HTMLElement,object:DefinedFrequency,reading:FrequencyReading):void{
   const fields=inspectorFields,key=objectKey(scene,object),following=new Set([key,...followers(scene,key)]);
   // No base that is itself or follows it: no cycle can be chosen. No reflection: it has no frequency of its own (follow its source).
   const offered=<T extends {id:string}>(kind:'laser'|'reference',list:readonly T[])=>list.filter(o=>!following.has(`${kind}:${o.id}`));
-  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'ν_ref',kind:'choice',
+  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'ν_{ref}',kind:'choice',
     tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',compact:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
     // The closed box is short ("零场 F=2 → F′=3"): its tip names the base whole, and says a laser or a reference frequency is followed.
     value:baseKey(now),description:`ν_ref：${now.kind==='absolute'?'绝对（ν_ref = 0）':now.kind==='transition'?baseName(now,scene):`跟随 ${baseName(now,scene)}`}；换基准不改变光频`};},
     v=>{const base=parseBase(String(v));if(!base)throw new Error('未知的频率基准');setFrequencyBase(scene,object,base);},{after:()=>{renderInspector();renderObjects();update();}});
-  keepSubscripts(base.label);
-  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueSymbol(object),description:frequencyValueTip(object),spin:true,inexact:true}),
+  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:lowered(frequencyValueSymbol(object)),description:frequencyValueTip(object),spin:true,inexact:true}),
     {read:()=>frequencyValue(object),write:(v,u)=>setFrequencyValue(scene,object,v,u as FrequencyDisplayUnit),
       units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]},undefined,
     // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
     key.startsWith('laser:')?`${key}:frequency-value`:undefined);
-  keepSubscripts(value.label);
   absoluteFrequencyRow(fields,f,key,object,reading,()=>{const f=object.frequency!;return 'wavelengthNm' in f?'由 λ：ν = c/λ':expressionBase(f).kind==='absolute'?'即上面的 ν':'ν = ν_ref + (ν − ν_ref)';});
 }
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
@@ -891,7 +891,7 @@ function renderInitial():void{
       initialTree??=new TreeCombo(id=>setInitialState(id));initialTree.root.id='initial-state-picker';initialTree.root.setAttribute('aria-label','初态');host.append(initialTree.root);
     }else if(spec.kind==='unpolarized')host.append(unpolarizedChoice.root);
     else if(spec.kind==='thermal'){
-      const rows=form('initial-form');host.append(rows);
+      const rows=form('initial-form narrow');host.append(rows);
       bindQuantity(initialFields,rows,'initial','initial',()=>({name:'temperature',label:'温度 T',spin:true,inexact:true,description:'8 个基态上的 Boltzmann 分布'}),
         {read:()=>{const now=initialSpec(scene);return temperatureReading(now.kind==='thermal'?now.temperatureK:DEFAULT_TEMPERATURE_K,dynamics().temperatureUnit!);},
           write:(v,u)=>setTemperature(scene,v,u as TemperatureUnit,allLevels()),units:()=>unitChoices(TEMPERATURE_UNITS,'温度')},()=>{renderInitial();update();});
@@ -926,7 +926,7 @@ async function editInitialWeights():Promise<void>{
   dialog.content.append(grid,total);
   dialog.addAction('取消','cancel');const ok=dialog.addAction('确定','ok','primary');
   const read=():Record<string,number>|undefined=>{let bad=false;const out:Record<string,number>={};
-    for(const [id,input] of inputs){const text=input.value.trim(),value=text===''?0:Number(text),valid=Number.isFinite(value)&&value>=0;input.toggleAttribute('aria-invalid',!valid);if(!valid){bad=true;continue;}if(value>0)out[id]=value;}
+    for(const [id,input] of inputs){const text=input.value.trim(),value=text===''?0:Number(text),valid=Number.isFinite(value)&&value>=0;input.toggleAttribute('aria-invalid',!valid);input.classList.toggle('invalid',!valid);if(!valid){bad=true;continue;}if(value>0)out[id]=value;}
     return bad?undefined:out;};
   const refresh=():void=>{const w=read(),sum=w?Object.values(w).reduce((s,v)=>s+v,0):0;
     for(const [id,share] of fractions)share.textContent=w&&sum>0&&w[id]?`${formatNumber(w[id]!/sum*100,{digits:3})}%`:'';
@@ -941,7 +941,7 @@ async function editInitialWeights():Promise<void>{
  * field the first field's reference axis (physics.ts composeMagneticField). */
 /** The axis σ and π are read on, short; why it is that axis when no field sets it is the tip (ui-design.md §7). */
 function quantizationWords(a:Analysis):{label:string;tip:string}{return a.fieldMagnitudeG>0?{label:'B',tip:'量子化轴：总磁场'}:scene.fields[0]?{label:scene.fields[0].name,tip:'B = 0：量子化轴取这个磁场的参考轴'}:{label:'+z',tip:'无磁场：量子化轴取 +z'};}
-function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[math('\\sigma^-'),p.minus],[math('\\pi'),p.pi],[math('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="pol-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></div><strong>${esc(populationPercent(Number(v)))}</strong></div>`).join('');}
+function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[math('\\sigma^-'),p.minus],[math('\\pi'),p.pi],[math('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="pol-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></div><span class="slot percent">${esc(populationPercent(Number(v)))}</span></div>`).join('');}
 
 
 function paintStateBadges():void{
@@ -988,19 +988,17 @@ function buildSelectionPanel():SelectionPanel{
   panel.initial.onclick=()=>{const l=getLevel(labelTarget()??'');if(l)setInitialState(l.id);};
   panel.markSave.onclick=()=>{const id=labelTarget();if(id&&getLevel(id)){const v=panel.markText.value.trim();if(v)scene.marks[id]=v;else delete scene.marks[id];update();}};
   panel.monitor.onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];controlsKey='';showView('dynamics');};
-  const grid=host.querySelector<HTMLElement>('.pair-grid')!,left=form('pair-form'),right=form('pair-form');grid.append(left,right);
+  const grid=host.querySelector<HTMLElement>('.pair-grid')!,left=form('pair-form narrow'),right=form('pair-form narrow');grid.append(left,right);
   // ν₁₂ and ν₁₂ − ν_ref: the frequency reading's unit, base and whole number (frequency-controls.ts); the difference to 1 Hz.
   const frequency=()=>pairFrequencyReading.read(pairValue,scene),shift=()=>pairReading.read(pairValue,scene,hertzText);
   const frequencyWhy=()=>!pairState.pair?NO_PAIR:pairValue?undefined:'态未解析：频率未定义';
   bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`|E₂ − E₁|/h；${frequency().tip}`;return {name:'pair-frequency',label:'ν₁₂',description:why,from:why};},
     ()=>{const r=frequency();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(frequency().units),u=>pairFrequencyReading.setUnit(u as FrequencyUnit));
-  const base=bindField(pairFields,left,'pair',()=>({name:'pair-base',label:'ν_ref',kind:'choice',tree:pairBases(),allow_none:true,placeholder:PAIR_AUTOMATIC,value:pairReading.chosenBase()??null,
+  const base=bindField(pairFields,left,'pair',()=>({name:'pair-base',label:'ν_{ref}',kind:'choice',tree:pairBases(),allow_none:true,placeholder:PAIR_AUTOMATIC,value:pairReading.chosenBase()??null,
     description:`ν₁₂ − ν_ref 与跃迁矩元表的频率列都减去它；缺省"${PAIR_AUTOMATIC}"为这两个态在零场下的 ν₁₂`}),
     v=>pairReading.setBase(v===null||v===''?undefined:String(v)),{after:()=>renderResults(false)});
-  keepSubscripts(base.label);
-  const difference=bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`ν₁₂ 减 ν_ref；${shift().tip}`;return {name:'pair-shift',label:'ν₁₂ − ν_ref',description:why,from:why};},
+  const difference=bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`ν₁₂ 减 ν_ref；${shift().tip}`;return {name:'pair-shift',label:'ν₁₂ − ν_{ref}',description:why,from:why};},
     ()=>{const r=shift();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(shift().units),u=>{pairReading.setUnit(u as FrequencyUnit);renderResults(false);});
-  keepSubscripts(difference.label);
   // |d₁₂| and Ω/2π: the coupling, or why there is none; Ω on the light selected, named in its tip.
   const couplingWhy=()=>!pairState.pair?NO_PAIR:pairState.why;
   bindDerived(pairFields,right,'pair','',()=>{const why=couplingWhy()??'电偶极矩元';return {name:'pair-dipole',label:'|d₁₂|',description:why,from:why};},
@@ -1066,7 +1064,7 @@ function transitionTable(transitions:Transition[]):{heading:string;rows:Transiti
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(lights(scene).find(l=>l.id===t.laserId)))!;
   const fixed=pairReading.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
   const pref=pairReading.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
-  return {heading:readingHeading(!relative,unit),rows:listed.map(t=>{
+  return {heading:lowered(readingHeading(!relative,unit)),rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
   // A difference to 1 Hz (as ν₁₂ − ν_ref), an absolute frequency to twelve digits; every digit in the tip.
   const reading=ν&&origin?inUnit(difference(ν,origin),unit):NaN;
@@ -1083,14 +1081,12 @@ const transitionTable$=new TableView<TransitionRow>([
    markup:row=>`${stateCell(row.from)} → ${stateCell(row.to)}`},
   {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,markup:row=>`<span aria-label="${esc(row.componentWords)}">${row.component}</span>`},
   // As wide as 1 Hz needs: a difference of some THz in MHz, or twelve digits of a frequency in THz.
-  {key:'frequency',title:readingHeading(false,'MHz'),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
+  {key:'frequency',title:lowered(readingHeading(false,'MHz')),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
   {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 循环跃迁，含偏振权重',
    markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);
 transitionTable$.root.classList.add('transition-table');
-// Its header's ν_ref with "ref" lowered.
-keepSubscripts(transitionTable$.root.querySelector<HTMLElement>('.table-row.head')!);
 transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
 // The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
 transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};
@@ -1376,8 +1372,8 @@ const populationTotals=element('span','population-data');populationTotals.id='po
  * place is always kept, as wide as the widest words it can say (an error ≥ the 5% tolerance has at most two digits and
  * one decimal, or 100%); empty while there is nothing to mark; while the next answer is pending its last words stay,
  * dimmed, until the answer comes. Nothing beside it ever moves. */
-const populationAccuracy=element('span','population-accuracy'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
-populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','population-accuracy-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
+const populationAccuracy=element('span','population-accuracy widest-words'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
+populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','widest-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
 $('population-toolbar').append(populationKind,meanHorizon.root,populationAccuracy,populationLegend,populationTotals);
 function populationToolbar():void{
   const snap=populationSnapshot(),p=snap.populations;
@@ -1455,7 +1451,7 @@ const monitorNone=command('清空',()=>{const d=dynamics();d.monitoredStateIds=[
 const distributionCompare=checkBox('对比时刻',on=>{motionCompare=on?0:undefined;update();});distributionCompare.id='distribution-compare';
 const distributionTime=element('input');distributionTime.type='range';distributionTime.id='distribution-time';distributionTime.setAttribute('aria-label','对比的时刻');
 distributionTime.oninput=()=>{motionCompare=Number(distributionTime.value);update();};
-const distributionTimeValue=element('span','population-time-value');distributionTimeValue.id='distribution-time-value';
+const distributionTimeValue=element('span','slot readout time');distributionTimeValue.id='distribution-time-value';
 /** A result's distributions are along one of its axes at a time (an index into MOTION_AXES). */
 let distributionAxis=0;
 const distributionAxisControl=new Segmented(value=>{distributionAxis=Number(value);update();});
@@ -1475,7 +1471,7 @@ function renderScan():void{
   const d=dynamics(),time=durationReading(d),scan=scanSection.state,host=$('scan-chart');
   setText('scan-run',`${time.value} ${time.unit} · 运动 ${motionOn()?'开':'关'}`);$('scan-run').title='扫描每个点的演化；在「布居演化」页设定';
   scanSection.refresh();
-  $('scan-toolbar').hidden=!(scan?scan.motion:motionOn());
+  keepPlace($('scan-toolbar'),Boolean(scan?scan.motion:motionOn()));
   const scanData=scene.display?.scan??'temperature';scanDataControl.setCurrent(scanData);
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
@@ -1517,7 +1513,7 @@ $('scan-toolbar').append(scanDataControl.root);
 /** The toolbar of the distributions drawn, listed at `listed`'s samples: the axis they are along,
  * and 对比时刻 when a time before the last is listed. */
 function distributionToolbar(listed:Pick<Distributions,'samples'>|undefined,timesUs:readonly number[],photons=false):void{
-  const earlier=listed?listed.samples.length-1:0;$('motion-toolbar').hidden=!listed&&!photons;
+  const earlier=listed?listed.samples.length-1:0;keepPlace($('motion-toolbar'),Boolean(listed||photons));
   distributionAxisControl.root.hidden=!listed;distributionAxisControl.setCurrent(String(distributionAxis));
   photonModeControl.root.hidden=!photons;photonModeControl.setCurrent(photonMode);
   distributionCompare.hidden=earlier<1;if(earlier<1){distributionTime.hidden=true;distributionTimeValue.hidden=true;return;}
@@ -1711,7 +1707,7 @@ function spaceFailed(on:boolean):void{$('space-chart').classList.toggle('failed'
 function showAnalysisError():void{
   const markup='<div class="empty-state error">参数无效</div>';
   if(view==='levels'){$('levels-chart').innerHTML=markup;$('selection-readout').hidden=true;$('population-toolbar').hidden=true;$('levels-details').replaceChildren();}
-  else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
+  else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();keepPlace($('motion-toolbar'),false);}
   else if(view==='space')spaceFailed(true);
   else plotPlace(markup,$('scan-chart'));
 }
