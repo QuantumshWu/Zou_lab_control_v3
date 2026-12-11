@@ -16,7 +16,7 @@ $testProfile = Join-Path $checkout '.local\ui-test-profile'
 foreach ($test in Get-ChildItem -LiteralPath (Join-Path $checkout 'apps\desktop\ui\tests') -Filter '*.html') {
     $url = ([Uri]$test.FullName).AbsoluteUri
     $dom = (Invoke-Quiet {
-        & $Browser --headless --disable-gpu --allow-file-access-from-files --no-first-run "--user-data-dir=$testProfile" --dump-dom --timeout=15000 --virtual-time-budget=10000 $url | Out-String
+        & $Browser --headless --disable-gpu --allow-file-access-from-files --no-first-run --disable-sync --disable-extensions "--user-data-dir=$testProfile" --dump-dom --timeout=15000 --virtual-time-budget=10000 $url | Out-String
     }) -join "`n"
     $match = [regex]::Match($dom, '<pre id="result">(.*?)</pre>', 'Singleline')
     if (-not $match.Success) { throw "$($test.Name): browser returned no test result." }
