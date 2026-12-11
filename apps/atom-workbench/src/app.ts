@@ -20,8 +20,9 @@ import {offsetReading,photonFrequencyMHz,setReferenceOffset} from './reference-e
 import {typedDigits,type Reading} from './unit-input.js';
 import {frequencyBaseTree,stateTree} from './choice-trees.js';
 import {alignLevelReadouts} from './readout-alignment.js';
-import {expressionBase,followers,frequencyValue,frequencyValueLabel,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
-import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
+import {keepSubscripts} from './subscript-label.js';
+import {expressionBase,followers,frequencyValue,frequencyValueSymbol,frequencyValueTip,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
+import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,baseName,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
 import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
 import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
@@ -427,12 +428,13 @@ async function removeObject(kind:Exclude<ObjectKind,'tweezer'>,id:string):Promis
   controlsKey='';renderObjects();renderInspector();update();
   if(selected)requestAnimationFrame(()=>root.querySelector<HTMLButtonElement>(`[data-object-id="${CSS.escape(selection.id)}"]`)?.focus({preventScroll:true}));
 }
-/** How a frequency is defined, in a list line: 852 nm · 384.23 THz · Δ −12 MHz · 跟随 探测光 +6.568 GHz. */
+/** How a frequency is defined, in a list line: 852 nm · 384.23 THz, or its ν − ν_ref signed -- −12 MHz against a
+ * zero-field transition (which one is the inspector's: the line has no room), 探测光 +6.568 GHz against an object. */
 function frequencyDetail(object:DefinedFrequency):string{
   const f=object.frequency;if(!f)return '';
   const {value,unit}=frequencyValue(object);if('wavelengthNm' in f||f.base.kind==='absolute')return withUnit(value,unit,{digits:6});
-  const offset=withUnit(value,unit,{digits:4,signed:true});if(f.base.kind==='transition')return `Δ ${offset}`;
-  return `跟随 ${objectOf(scene,`${f.base.kind}:${f.base.id}`)?.name??f.base.id} ${offset}`;
+  const offset=withUnit(value,unit,{digits:4,signed:true});
+  return f.base.kind==='transition'?offset:`${objectOf(scene,`${f.base.kind}:${f.base.id}`)?.name??f.base.id} ${offset}`;
 }
 function laserDetail(l:Laser):string{return frequencyDetail(l);}
 /** A reflection in a list line (its ↩ says what it is): its mirror, as a laser's line is its frequency
@@ -719,7 +721,7 @@ function lightShiftField(chart:HTMLElement,l:Laser):void{
 function tweezerInspector():void{
   const fields=inspectorFields,trap=scene.tweezer,l=trap.beam,scope=`laser:${l.id}`,after=()=>{renderInspector();renderObjects();update();};normalizeLaserIntensity(l);
   const beam=group('光束');
-  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueLabel(l),spin:true,inexact:true}),
+  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueSymbol(l),description:frequencyValueTip(l),spin:true,inexact:true}),
     {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after,`${scope}:frequency-value`);
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
   trapRows(beam);
@@ -838,15 +840,18 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:Frequenc
   const fields=inspectorFields,key=objectKey(scene,object),following=new Set([key,...followers(scene,key)]);
   // No base that is itself or follows it: no cycle can be chosen. No reflection: it has no frequency of its own (follow its source).
   const offered=<T extends {id:string}>(kind:'laser'|'reference',list:readonly T[])=>list.filter(o=>!following.has(`${kind}:${o.id}`));
-  bindField(fields,f,'inspector',()=>({name:'frequency-base',label:'相对',kind:'choice',
-    tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',follow:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
-    value:baseKey(expressionBase(object.frequency!)),description:'换基准不改变光频'}),
+  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'ν_ref',kind:'choice',
+    tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',compact:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
+    // The closed box is short ("零场 F=2 → F′=3"): its tip names the base whole, and says a laser or a reference frequency is followed.
+    value:baseKey(now),description:`ν_ref：${now.kind==='absolute'?'绝对（ν_ref = 0）':now.kind==='transition'?baseName(now,scene):`跟随 ${baseName(now,scene)}`}；换基准不改变光频`};},
     v=>{const base=parseBase(String(v));if(!base)throw new Error('未知的频率基准');setFrequencyBase(scene,object,base);},{after:()=>{renderInspector();renderObjects();update();}});
-  bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueLabel(object),spin:true,inexact:true}),
+  keepSubscripts(base.label);
+  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueSymbol(object),description:frequencyValueTip(object),spin:true,inexact:true}),
     {read:()=>frequencyValue(object),write:(v,u)=>setFrequencyValue(scene,object,v,u as FrequencyDisplayUnit),
       units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]},undefined,
     // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
     key.startsWith('laser:')?`${key}:frequency-value`:undefined);
+  keepSubscripts(value.label);
   // The absolute frequency the definition gives, in its natural unit; an absolute definition is it already.
   if(expressionBase(object.frequency!).kind!=='absolute')f.append(fieldRow('频率 ν',readout.readout.root));
   readout.show(anchorValue(objectAnchor(scene,object)),scene);
@@ -939,12 +944,12 @@ let pairValue:FrequencyValue|undefined,pairZeroField:FrequencyValue|undefined;
 const pairFrequency=new FrequencyReadout('pair-frequency',readoutPrefs,{temperature:true,changed:()=>{}});
 const pairReadout=new FrequencyReadout('pair',readoutPrefs,{
   bases:()=>frequencyBaseTree({absolute:'光频',absoluteText:'绝对',lasers:lights(scene),references:scene.referenceFrequencies}),
-  automatic:()=>({name:'零场 ν₁₂',value:pairZeroField}),
+  automatic:()=>({name:'零场（同一对态）',value:pairZeroField}),
   changed:()=>renderResults(false),
 });
 const pairRow=element('div','pair-frequency'),pairPart=(...nodes:HTMLElement[])=>{const part=element('span','pair-part');part.append(...nodes);return part;};
-const pairLabel=element('span','pair-label','ν₁₂'),shiftLabel=element('span','pair-label','Δν');
-pairLabel.title='|E₂ − E₁|/h';shiftLabel.title='ν₁₂ − ν(参考)';
+const pairLabel=element('span','pair-label','ν₁₂'),shiftLabel=element('span','pair-label','ν₁₂ − ν_ref');
+pairLabel.title='|E₂ − E₁|/h';shiftLabel.title='ν₁₂ 减 ν_ref';keepSubscripts(shiftLabel);keepSubscripts(pairReadout.baseLabel);
 pairRow.append(pairPart(pairLabel,pairFrequency.readout.root,pairFrequency.unit.root),pairPart(shiftLabel,pairReadout.readout.root,pairReadout.unit.root,pairReadout.baseLabel,pairReadout.base!.root));
 function showPair():void{pairFrequency.show(pairValue,scene);pairReadout.show(pairValue,scene);}
 /** The state the actions act on: the one labelled 2, else the one labelled 1. */
@@ -1005,7 +1010,7 @@ function transitionTable(transitions:Transition[]):{heading:string;rows:Transiti
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(lights(scene).find(l=>l.id===t.laserId)))!;
   const fixed=pairReadout.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
   const pref=pairReadout.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
-  return {heading:fixed?readingHeading(fixed.base,scene,unit):`ν − ν(零场) / ${unit}`,rows:listed.map(t=>{
+  return {heading:readingHeading(!relative,unit),rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
   return {id:t.id,from:endpoints.fromId,to:endpoints.toId,emission:endpoints.emission,
     component:mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+'),
@@ -1019,12 +1024,14 @@ const transitionTable$=new TableView<TransitionRow>([
   {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
    markup:row=>`${stateCell(row.from)} → ${stateCell(row.to)}`},
   {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,markup:row=>`<span aria-label="${esc(row.componentWords)}">${row.component}</span>`},
-  {key:'frequency',title:'ν − ν(零场) / MHz',text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
+  {key:'frequency',title:readingHeading(false,'MHz'),text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
   {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 循环跃迁，含偏振权重',
    markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);
 transitionTable$.root.classList.add('transition-table');
+// Its header's ν_ref with "ref" lowered.
+keepSubscripts(transitionTable$.root.querySelector<HTMLElement>('.table-row.head')!);
 transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
 // The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
 transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};

@@ -1,5 +1,5 @@
 // The frequency readout control (ui-design.md §1.4): a v3 Readout, a v3 unit
-// picker and a "相对" base. A readout is a display: another unit or base converts
+// picker and its base ν_ref. A readout is a display: another unit or base converts
 // the reading (the quantity stays); both are this readout position's display
 // preference, never physics.
 import {Readout} from '../../desktop/ui/src/fluent/readout.js';
@@ -43,12 +43,12 @@ export type ReadoutOptions={
   changed:()=>void;
 };
 
-/** "Δν  +2.099  [MHz ▾]  相对 [零场 ν₁₂ ▾]"; without bases "ν₁₂  6.834 682 610 9  [GHz ▾]". */
+/** "ν₁₂ − ν_ref  +2.099  [MHz ▾]  ν_ref [零场（同一对态） ▾]"; without bases "ν₁₂  6.834 682 610 9  [GHz ▾]". */
 export class FrequencyReadout{
   readonly readout=new Readout('');
   readonly unit:TreeCombo;
   readonly base:TreeCombo|undefined;
-  readonly baseLabel=element('span','frequency-base-label','相对');
+  readonly baseLabel=element('span','frequency-base-label','ν_ref');
   private last:{value:FrequencyValue|undefined;scene:LightScene&Pick<Scene,'referenceFrequencies'>}|undefined;
   private automaticWords:string|null=null;
   constructor(readonly key:string,private prefs:ReadoutPreferences,private options:ReadoutOptions){
@@ -86,7 +86,7 @@ export class FrequencyReadout{
     const shown=inUnit(reading,unit),words=value?`${readoutText(shown,!absolute)}${this.options.unitPicker===false?` ${unit}`:''}`:'—';
     this.readout.text=words;
     // The whole number, as computed, for the one who needs every digit.
-    this.readout.root.title=value&&Number.isFinite(shown)?`${shown} ${unit}${isTemperatureEquivalentUnit(unit)?'（ΔE/k_B）':absolute?'':`（相对 ${name}）`}`:'';
+    this.readout.root.title=value&&Number.isFinite(shown)?`${shown} ${unit}${isTemperatureEquivalentUnit(unit)?'（ΔE/k_B）':absolute?'':`（ν_ref：${name}）`}`:'';
     this.unit.setTree(unitTree(absolute&&reading>0,this.options.temperature),unit);
     if(!this.base)return;
     const automaticText=automatic?automatic.name:null;

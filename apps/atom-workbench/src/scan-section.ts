@@ -200,7 +200,9 @@ export class ScanSection {
     let stopped=false;
     this.state=state;this.stopped=()=>{stopped=true;};
     plots.scan({begin:scanSignals(axes,motion,curves,this.host.curveLabels())});
-    const where=(values:readonly number[])=>axes.map((axis,k)=>`${axis.label} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
+    // A point in words: each knob as words name it (a plot's label may be mathtext).
+    const words=(port:string)=>{const knob=knobs.find(knob=>knob.port===port);return knob?[knob.owner,knob.leaf].filter(Boolean).join(' '):port;};
+    const where=(values:readonly number[])=>axes.map((axis,k)=>`${words(axis.port)} = ${values[k]}${axis.unit?` ${axis.unit}`:''}`).join(', ');
     // A batch has at most one point per logical processor of this machine (scan.ts runScan).
     const told=()=>{this.refresh();this.host.scanChanged();};
     void runScan(scene,preview,navigator.hardwareConcurrency,(points,ended,under)=>this.solver.solveBatch(points,ended,under),point=>{

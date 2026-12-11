@@ -38,8 +38,8 @@ test('bases round-trip through their keys, and every offered base parses',()=>{
   assert.equal(offered.filter(key=>key.startsWith('transition:')).length,zeroFieldTransitionOptions().length);
   assert.ok(offered.includes(`laser:${scene.lasers[0].id}`)&&offered.includes('absolute'));
   assert.equal(baseValue({kind:'laser',id:'gone'},scene),undefined);
-  assert.equal(readingHeading({kind:'laser',id:scene.lasers[0].id},scene,'MHz'),`ν − ν(${scene.lasers[0].name}) / MHz`);
-  assert.equal(readingHeading({kind:'absolute'},scene,'THz'),'ν / THz');
+  assert.equal(readingHeading(false,'MHz'),'ν − ν_ref / MHz');
+  assert.equal(readingHeading(true,'THz'),'ν / THz');
 });
 
 // Digit groups are U+202F (narrow no-break space).

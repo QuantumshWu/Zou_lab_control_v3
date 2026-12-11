@@ -80,14 +80,20 @@ export function baseValue(base:FrequencyBase,scene:FrequencyScene):FrequencyValu
   if(base.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===base.id);return r?.frequencyAnchor?anchorValue(r.frequencyAnchor):undefined;}
   const laser=lights(scene).find(l=>l.id===base.id);return laser?laserValue(laser):undefined;
 }
+/** A zero-field transition as a base, never mistaken for the shifted one: "零场 5S₁/₂ F=2 → 5P₃/₂ F′=3". */
 export function transitionName(t:ZeroFieldTransition):string{
-  const from=t.fromManifold??'ground';return `${TERMS[from]} ${fSymbol(from)}=${t.Fg} → ${TERMS[t.line]} ${fSymbol(t.line)}=${t.Fe}`;
+  const from=t.fromManifold??'ground';return `零场 ${TERMS[from]} ${fSymbol(from)}=${t.Fg} → ${TERMS[t.line]} ${fSymbol(t.line)}=${t.Fe}`;
+}
+/** The same where a box is narrow: "零场 F=2 → F′=3" (F, F″, F′ name the manifolds, so it is one transition still). */
+export function transitionShortName(t:ZeroFieldTransition):string{
+  return `零场 ${fSymbol(t.fromManifold??'ground')}=${t.Fg} → ${fSymbol(t.line)}=${t.Fe}`;
 }
 /** A transition's photon frequency |ν| (an emission's gap read the other way). */
 export function photon(v:FrequencyValue):FrequencyValue{return total(v)<0?value(-v.centroidMHz,-v.offsetMHz):v;}
-/** What a column reading this base and unit says it is: "ν − ν(探测光) / MHz". */
-export function readingHeading(base:FrequencyBase,scene:FrequencyScene,unit:FrequencyUnit):string{
-  return base.kind==='absolute'?`ν / ${unit}`:`ν − ν(${baseName(base,scene)}) / ${unit}`;
+/** What a column reading against ν_ref in this unit says it is: "ν − ν_ref / MHz" (ν_ref is named where it is
+ * chosen); read absolutely, "ν / THz". */
+export function readingHeading(absolute:boolean,unit:FrequencyUnit):string{
+  return absolute?`ν / ${unit}`:`ν − ν_ref / ${unit}`;
 }
 export function baseName(base:FrequencyBase,scene:FrequencyScene):string{
   return base.kind==='absolute'?'绝对':base.kind==='transition'?transitionName(base):base.kind==='reference'?scene.referenceFrequencies.find(r=>r.id===base.id)?.name??base.id:lights(scene).find(l=>l.id===base.id)?.name??base.id;
