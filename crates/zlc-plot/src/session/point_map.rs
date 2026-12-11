@@ -165,7 +165,8 @@ impl PlotSession {
             }
             SeriesAction::Release => {
                 let Some((generation, start, pressed)) = self.sites.press.take() else { return false };
-                if !over_map || generation != map.generation || (start.0-pixel.0).hypot(start.1-pixel.1) > click_radius*self.device_pixel_ratio {
+                if !over_map || generation != map.generation
+                    || !crate::interaction::within_click_radius(start, pixel, click_radius * self.device_pixel_ratio) {
                     return false;
                 }
                 if hit != pressed { return false; }

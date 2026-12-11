@@ -377,8 +377,8 @@ const ORIGIN: CrosshairPoint = CrosshairPoint { x: 0.0, y: 0.0 };
 
 fn selector_gesture(t: &AxisTransform, kind: SelectorKind, handle: DragHandle, reading: CrosshairPoint, started: bool) -> SelectorGesture {
     let state = SelectorState { value: SelectorValue::Threshold(0.0), revision: 0, facet_index: None };
-    SelectorGesture { axes: AxesId::of(t), transform: t.clone(), kind, state, handle, origin: reading, origin_px: (0.0, 0.0), reading,
-                      started, moved: false }
+    SelectorGesture { axes: AxesId::of(t), transform: t.clone(), kind, state, handle, origin: reading, origin_px: (0.0, 0.0), click_radius: 0.0,
+                      reading, started, moved: false }
 }
 
 fn pan_gesture(t: &AxisTransform, axes: AxesId) -> PanGesture {
@@ -420,7 +420,7 @@ fn session_pointer_rules_match() {
         let mut history = ClickHistory::new();
         for step in sequence[1].as_array().unwrap() {
             let button = step[1].as_u64().unwrap() as u8;
-            let got = history.is_double_click(button, step[2].as_bool().unwrap(), step[3].as_i64(), opt_pair(&step[4]), f(&step[0]), &d);
+            let got = history.is_double_click(button, step[2].as_bool().unwrap(), step[3].as_i64(), opt_pair(&step[4]), f(&step[0]), &d, 1.0);
             assert_eq!(got, step[5].as_bool().unwrap(), "double click {step}");
             let held: serde_json::Map<String, J> = [1u8, 2, 3].iter()
                 .filter_map(|button| history.last(*button).map(|(t, x, y)| (button.to_string(), json!([b(t), b(x), b(y)])))).collect();
@@ -668,7 +668,7 @@ impl Pipeline {
 
     fn press(&mut self, button: u8, pixel: (f64, f64), double: bool, on_rail: bool, now: f64) -> R<()> {
         let transform = if on_rail { self.rail.clone().unwrap() } else { self.main.clone() };
-        let is_double = self.clicks.is_double_click(button, double, Some(0), Some(pixel), now, &self.defaults);
+        let is_double = self.clicks.is_double_click(button, double, Some(0), Some(pixel), now, &self.defaults, self.dpr);
         self.cancel_gesture()?;
         if button == 1 && is_double { return Ok(()); }
         if button == 2 {
@@ -713,7 +713,8 @@ impl Pipeline {
             _ => Ok(None),
         })?;
         let axes = self.main_axes();
-        self.gesture = selector_press(point, pixel, hit, true, None, &transform, |_| Some(axes))?.map(PointerGesture::Selector);
+        let click_radius = self.defaults.click_radius(self.dpr);
+        self.gesture = selector_press(point, pixel, hit, true, None, &transform, click_radius, |_| Some(axes))?.map(PointerGesture::Selector);
         Ok(())
     }
 
@@ -810,7 +811,7 @@ impl Pipeline {
 #[test]
 fn gesture_pipeline_matches() {
     let data = load();
-    let mut events = 0;
+    let (mut events, mut beyond_oracle) = (0, 0);
     for (number, c) in data["pipeline"].as_array().unwrap().iter().enumerate() {
         let (w, h) = pair(&c[2]);
         let mut p = Pipeline {
@@ -824,6 +825,14 @@ fn gesture_pipeline_matches() {
             p.calls.clear();
             let now = f(&step[5]);
             let pixel = opt_pair(&step[2]);
+            // The v2 oracle started a selector drag on any one-pixel move; a
+            // press is now a click until the hand leaves the click radius
+            // (`within_click_radius`).  From the first move or release inside
+            // that radius but off the press pixel the oracle no longer
+            // speaks for this sequence.
+            if let (Some("move" | "release"), Some(PointerGesture::Selector(g)), Some(at)) = (step[0].as_str(), &p.gesture, pixel) {
+                if !g.moved && at != g.origin_px && within_click_radius(g.origin_px, at, g.click_radius) { beyond_oracle += 1; break; }
+            }
             let got = match step[0].as_str().unwrap() {
                 "press" => outcome(p.press(step[1].as_u64().unwrap() as u8, pixel.unwrap(), step[3].as_bool().unwrap(), step[4].as_bool().unwrap(), now), |_| J::Null),
                 "move" => outcome(p.motion(pixel.unwrap()), |_| J::Null),
@@ -842,6 +851,63 @@ fn gesture_pipeline_matches() {
         }
     }
     assert!(events > 5_000, "{events}");
+    assert!(beyond_oracle < 30, "{beyond_oracle} sequences left the v2 oracle at a trembling click");
+}
+
+/// The one click-versus-drag rule on a selector press: a click until the
+/// hand leaves the click radius (device pixels at the session's ratio); a
+/// tremble of a pixel or two arms nothing, and let go on blank space it is a
+/// blank click; a move beyond the radius drags an Area from the press.
+#[test]
+fn a_selector_press_is_a_click_until_the_hand_leaves_the_click_radius() {
+    let t = AxisTransform::linear("main", None, (0.0, 0.0, 1.0, 1.0), (0.0, 100.0), (0.0, 100.0));
+    let canvas = CanvasSize::new(100.0, 100.0).unwrap();
+    let radius = InteractionDefaults::default().click_radius(2.0);
+    assert_eq!(radius, 12.0, "six logical pixels at a device pixel ratio of two");
+    let read = |at: (f64, f64)| {
+        let (x, y) = t.canonical_reading(Some(at), canvas).unwrap().expect("inside the axes");
+        CrosshairPoint::new(x, y).unwrap()
+    };
+    let press = |at: (f64, f64)| {
+        selector_press(read(at), at, None, true, None, &t, radius, |_| Some(AxesId::of(&t))).unwrap().expect("a new Area armed")
+    };
+    let mut controller = SelectorController::new();
+
+    let mut tremble = press((50.0, 50.0));
+    for at in [(51.0, 50.0), (51.0, 52.0), (50.0, 50.0 + radius)] {
+        let motion = selector_motion(&mut controller, &mut tremble, at, canvas, false);
+        assert!(!motion.started, "{at:?} is inside the click radius");
+        assert_eq!(motion.step.unwrap(), SelectorStep::Armed, "{at:?}");
+    }
+    assert_eq!(selector_release(&mut controller, &mut tremble, (52.0, 51.0), canvas, false).unwrap(), SelectorRelease::BlankClick);
+    assert!(controller.states().is_empty(), "a trembling click creates no selection");
+
+    let mut still = press((50.0, 50.0));
+    assert_eq!(selector_release(&mut controller, &mut still, (50.0, 50.0), canvas, false).unwrap(), SelectorRelease::BlankClick);
+    let mut flung = press((50.0, 50.0));
+    assert_eq!(selector_release(&mut controller, &mut flung, (50.0, 50.0 + radius + 1.0), canvas, false).unwrap(), SelectorRelease::Abandoned,
+               "let go beyond the radius with no move between: nothing");
+
+    let mut drag = press((50.0, 50.0));
+    assert_eq!(selector_motion(&mut controller, &mut drag, (53.0, 52.0), canvas, false).step.unwrap(), SelectorStep::Armed);
+    let motion = selector_motion(&mut controller, &mut drag, (50.0 + radius, 50.0 + 1.0), canvas, false);
+    assert!(motion.started, "one pixel beyond the radius starts the drag");
+    assert!(matches!(motion.step.unwrap(), SelectorStep::Preview(state) if state.kind() == SelectorKind::Area));
+    let (from, to) = (read((50.0, 50.0)), read((70.0, 30.0)));
+    let SelectorRelease::Commit(area) = selector_release(&mut controller, &mut drag, (70.0, 30.0), canvas, false).unwrap() else {
+        panic!("a drag beyond the radius commits an Area");
+    };
+    assert_eq!(area.value, SelectorValue::Area(RectangleRange {
+        x: NumericRange::new(from.x.min(to.x), from.x.max(to.x)).unwrap(), y: NumericRange::new(from.y.min(to.y), from.y.max(to.y)).unwrap() }),
+        "the Area runs from the press, the travel inside the radius kept");
+    controller.commit_finished(area).unwrap();
+
+    let held = controller.states()[0];
+    let mut on_it = selector_press(read((60.0, 60.0)), (60.0, 60.0), Some((held, DragHandle::Body)), true, None, &t, radius,
+                                   |_| Some(AxesId::of(&t))).unwrap().unwrap();
+    assert_eq!(selector_motion(&mut controller, &mut on_it, (61.0, 61.0), canvas, false).step.unwrap(), SelectorStep::Armed);
+    assert_eq!(selector_release(&mut controller, &mut on_it, (61.0, 61.0), canvas, false).unwrap(), SelectorRelease::Abandoned,
+               "a trembling click on a selector leaves it where it is");
 }
 
 #[test]
@@ -860,6 +926,6 @@ fn scene_gestures_match() {
     }
     for c in data["pick"].as_array().unwrap() {
         let defaults = InteractionDefaults { double_click_radius_px: f(&c[2]), ..InteractionDefaults::default() };
-        assert_eq!(is_pick_click(pair(&c[0]), pair(&c[1]), &defaults), c[3].as_bool().unwrap(), "pick {c}");
+        assert_eq!(within_click_radius(pair(&c[0]), pair(&c[1]), defaults.click_radius(1.0)), c[3].as_bool().unwrap(), "pick {c}");
     }
 }

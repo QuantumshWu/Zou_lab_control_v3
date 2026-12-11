@@ -921,7 +921,9 @@ impl Renderer {
                 if !self.accepts_series_focus(axes) { return false; }
                 let Some(press) = press else { return false };
                 if axes != Some(press.0) || self.facet.focus != press.1 { return false; }
-                if (px - press.2).hypot(py - press.3) > click_radius * self.plan.device_pixel_ratio { return false; }
+                if !crate::interaction::within_click_radius((press.2, press.3), (px, py), click_radius * self.plan.device_pixel_ratio) {
+                    return false;
+                }
                 let hit = self.series_hit(axes, px, py, hit_radius);
                 if press.4 != hit.as_ref().map(|h| h.identity.clone()) { return false; }
                 handled = hit.is_some() || before.is_some();
