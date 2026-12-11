@@ -119,14 +119,14 @@ export function setFrequencyValue(scene:FrequencyScene,object:DefinedFrequency,v
   const offset=value*DETUNING_UNIT_MHZ[unit];if(Math.abs(offset)>MAX_DETUNING_MHZ)throw new Error('频率超出 ±5000 THz。');
   writeExpression(scene,object,{base:'wavelengthNm' in f?{kind:'absolute'}:f.base,offsetMHz:offset},unit);
 }
-/** What the definition's value is called. */
-export function frequencyValueLabel(object:DefinedFrequency):string {
-  const f=object.frequency,symbol=frequencyValueSymbol(object);
-  return `${'wavelengthNm' in f?'波长':f.base.kind==='absolute'?'频率':f.base.kind==='transition'?'失谐':'偏频'} ${symbol}`;
-}
-/** The definition's value as a symbol: a wavelength λ, an absolute frequency ν, a difference Δ. */
+/** The definition's value as what it is (ui-design.md §1.3): a wavelength λ, an absolute frequency ν, or this
+ * object's frequency minus its base's, ν − ν_ref (ν_ref is the row above it). */
 export function frequencyValueSymbol(object:DefinedFrequency):string {
-  const f=object.frequency;return 'wavelengthNm' in f?'λ':f.base.kind==='absolute'?'ν':'Δ';
+  const f=object.frequency;return 'wavelengthNm' in f?'λ':f.base.kind==='absolute'?'ν':'ν − ν_ref';
+}
+/** What the value is, in its tip. */
+export function frequencyValueTip(object:DefinedFrequency):string {
+  const f=object.frequency;return 'wavelengthNm' in f?'真空波长':f.base.kind==='absolute'?'光频':'本光频率减 ν_ref；负值表示低于 ν_ref';
 }
 /** The base at the end of an object's chain: a zero-field transition or absolute. */
 function rootBase(scene:FrequencyScene,object:DefinedFrequency):FrequencyBaseSpec {

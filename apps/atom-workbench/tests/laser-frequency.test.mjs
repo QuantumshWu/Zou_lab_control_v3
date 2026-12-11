@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { defaultScene } from '../dist/js/atom-workbench/src/types.js';
 import { analyze, atomicSystem, couplingBetweenStates, laserCarrierOffsetMHz, laserFrequencyDifferenceMHz, laserFrequencyMHz,
   laserIntensityMWcm2, RB87, resolveSceneFrequencies, transitionReferenceMHz, zeroFieldTransitionFrequencyMHz } from '../dist/js/atom-workbench/src/physics.js';
-import { frequencyValue, setFrequencyBase, setFrequencyValue, zeroFieldTransitionOptions } from '../dist/js/atom-workbench/src/laser-frequency.js';
+import { frequencyValue, frequencyValueSymbol, setFrequencyBase, setFrequencyValue, zeroFieldTransitionOptions } from '../dist/js/atom-workbench/src/laser-frequency.js';
 import { validateScene } from '../dist/js/atom-workbench/src/scene-file.js';
 import { buildFullMasterModel } from '../dist/js/atom-workbench/src/full-master-model.js';
 import { beamOf } from './model-operators.mjs';
@@ -34,6 +34,16 @@ test('a base change keeps the actual frequency and the offset unit',()=>{
   for(const ref of zeroFieldTransitionOptions()){setFrequencyBase(s,beam,{kind:'transition',...ref});near(laserFrequencyMHz(beam),initial,1e-7);}
 });
 
+// ui-design.md §1.3: the value row says which minus which -- this light's frequency minus its base's, ν − ν_ref --
+// for every offset base; ν for an absolute frequency, λ for a wavelength. Only the words: the sign stays ν − ν_ref.
+test('a definition\'s value is called ν − ν_ref against any base, ν when absolute, λ as a wavelength',()=>{
+  const s=scene(),beam=s.lasers[0],probe=s.lasers.find(l=>l!==beam)??beam;
+  setFrequencyBase(s,beam,{kind:'transition',line:'D2',Fg:2,Fe:3});setFrequencyValue(s,beam,-12,'MHz');
+  assert.equal(frequencyValueSymbol(beam),'ν − ν_ref');assert.deepEqual(frequencyValue(beam),{value:-12,unit:'MHz'});
+  setFrequencyBase(s,beam,{kind:'absolute'});assert.equal(frequencyValueSymbol(beam),'ν');
+  setFrequencyValue(s,beam,780.24,'nm');assert.equal(frequencyValueSymbol(beam),'λ');
+  if(probe!==beam){setFrequencyBase(s,probe,{kind:'laser',id:beam.id});assert.equal(frequencyValueSymbol(probe),'ν − ν_ref');}
+});
 test('a detuning has no per-unit range: any finite value with a positive optical frequency, Hz precision kept',()=>{
   const s=scene(),beam=s.lasers[0];
   for(const unit of ['Hz','kHz','MHz','GHz'])for(const value of [-5000,5000,-12345.678,98765.4321]){setFrequencyValue(s,beam,value,unit);near(frequencyValue(beam).value,value,Math.abs(value)*1e-15);assert.equal(beam.frequencyUnit,unit);}

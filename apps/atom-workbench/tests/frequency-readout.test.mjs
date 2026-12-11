@@ -5,7 +5,7 @@ import { RB87, analyze, laserFrequencyMHz, zeroFieldTransitionFrequencyMHz } fro
 import { spectroscopyAnalysis } from '../dist/js/atom-workbench/src/spectroscopy.js';
 import { zeroFieldTransitionOptions } from '../dist/js/atom-workbench/src/laser-frequency.js';
 import { C_NM_MHZ, baseKey, baseValue, difference, gap, inUnit, laserValue, levelValue, parseBase, photon, readingHeading,
-  readoutText, stateValue, total, transitionKey, transitionValue, value, zeroFieldStateValue } from '../dist/js/atom-workbench/src/frequency-value.js';
+  readoutText, hertzText, stateValue, total, transitionKey, transitionValue, value, zeroFieldStateValue } from '../dist/js/atom-workbench/src/frequency-value.js';
 import { frequencyBaseTree } from '../dist/js/atom-workbench/src/choice-trees.js';
 import { laserEmits, levelReadoutMHz, referenceReadoutMHz, setLaserReferenceState } from '../dist/js/atom-workbench/src/transition-view.js';
 
@@ -38,8 +38,8 @@ test('bases round-trip through their keys, and every offered base parses',()=>{
   assert.equal(offered.filter(key=>key.startsWith('transition:')).length,zeroFieldTransitionOptions().length);
   assert.ok(offered.includes(`laser:${scene.lasers[0].id}`)&&offered.includes('absolute'));
   assert.equal(baseValue({kind:'laser',id:'gone'},scene),undefined);
-  assert.equal(readingHeading({kind:'laser',id:scene.lasers[0].id},scene,'MHz'),`ν − ν(${scene.lasers[0].name}) / MHz`);
-  assert.equal(readingHeading({kind:'absolute'},scene,'THz'),'ν / THz');
+  assert.equal(readingHeading(false,'MHz'),'ν − ν_ref / MHz');
+  assert.equal(readingHeading(true,'THz'),'ν / THz');
 });
 
 // Digit groups are U+202F (narrow no-break space).
@@ -48,6 +48,10 @@ test('a readout spells twelve significant digits in groups of three, ≈ when it
   assert.equal(readoutText(384230484.468562123,false),'≈ 384\u202F230\u202F484.469');
   assert.equal(readoutText(-12.25,true),'−12.25');
   assert.equal(readoutText(Number.NaN,false),'—');
+  assert.equal(readoutText(384.22807880421715,false,10),'≈ 384.228 078 8');
+  assert.equal(hertzText(33.0707714,'MHz'),'+33.070 771');
+  assert.equal(hertzText(-6.8026665296,'GHz'),'−6.802 666 530');
+  assert.equal(hertzText(-12.4,'Hz'),'−12');
   near(inUnit(C_NM_MHZ/780.241,'nm'),780.241,1e-9);
   near(inUnit(C_NM_MHZ/780.241,'μm'),0.780241,1e-12);
   assert.ok(Number.isNaN(inUnit(-1,'nm')),'a relative reading has no wavelength');

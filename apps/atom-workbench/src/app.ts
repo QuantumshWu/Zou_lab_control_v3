@@ -20,9 +20,10 @@ import {offsetReading,photonFrequencyMHz,setReferenceOffset} from './reference-e
 import {typedDigits,type Reading} from './unit-input.js';
 import {frequencyBaseTree,stateTree} from './choice-trees.js';
 import {alignLevelReadouts} from './readout-alignment.js';
-import {expressionBase,followers,frequencyValue,frequencyValueLabel,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
-import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
-import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
+import {keepSubscripts} from './subscript-label.js';
+import {expressionBase,followers,frequencyValue,frequencyValueSymbol,frequencyValueTip,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
+import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,hertzText,baseKey,baseName,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyUnit,type FrequencyValue} from './frequency-value.js';
+import {FrequencyReading,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
 import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
@@ -31,7 +32,7 @@ import {TRAP_DEPTH_TIP,TRAP_DEPTH_UNITS,TRAP_TIP,trapDepth,trapKHz,trapReason,tw
 import {CurrentResults} from './current-results.js';
 import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,type SolveInputs,type SolveKind} from './solve-plan.js';
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
-import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
+import {EA0,STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
 import {lightGroup,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
@@ -435,12 +436,13 @@ async function removeObject(kind:Exclude<ObjectKind,'tweezer'>,id:string):Promis
   controlsKey='';renderObjects();renderInspector();update();
   if(selected)requestAnimationFrame(()=>root.querySelector<HTMLButtonElement>(`[data-object-id="${CSS.escape(selection.id)}"]`)?.focus({preventScroll:true}));
 }
-/** How a frequency is defined, in a list line: 852 nm · 384.23 THz · Δ −12 MHz · 跟随 探测光 +6.568 GHz. */
+/** How a frequency is defined, in a list line: 852 nm · 384.23 THz, or its ν − ν_ref signed -- −12 MHz against a
+ * zero-field transition (which one is the inspector's: the line has no room), 探测光 +6.568 GHz against an object. */
 function frequencyDetail(object:DefinedFrequency):string{
   const f=object.frequency;if(!f)return '';
   const {value,unit}=frequencyValue(object);if('wavelengthNm' in f||f.base.kind==='absolute')return withUnit(value,unit,{digits:6});
-  const offset=withUnit(value,unit,{digits:4,signed:true});if(f.base.kind==='transition')return `Δ ${offset}`;
-  return `跟随 ${objectOf(scene,`${f.base.kind}:${f.base.id}`)?.name??f.base.id} ${offset}`;
+  const offset=withUnit(value,unit,{digits:4,signed:true});
+  return f.base.kind==='transition'?offset:`${objectOf(scene,`${f.base.kind}:${f.base.id}`)?.name??f.base.id} ${offset}`;
 }
 function laserDetail(l:Laser):string{return frequencyDetail(l);}
 /** A reflection in a list line (its ↩ says what it is): its mirror, as a laser's line is its frequency
@@ -578,13 +580,26 @@ function bindQuantity(registry:Map<string,BoundField>,parent:HTMLElement,prefix:
     }});
   return field;
 }
-/** A computed quantity in an input's place (强度 I from P and w₀, the output waist from NA): its
+/** A computed quantity in an input's place (强度 I from P and w₀, the output waist from NA, a laser's ν): its
  * box disabled (the tooltip says what it follows from), its unit picker live. A display converts:
- * another unit reads the same quantity. */
-function bindDerived(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:{name:string;label:string;description:string;from:string},reading:()=>Reading,units:NonNullable<FieldSpec['units']>,pick:(unit:string)=>void):Field{
-  const {from,...words}=spec;
-  return bindField(registry,parent,prefix,()=>{const r=reading();return {...words,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:Number.isFinite(r.value)?r.value:null,unit:r.unit,units,unavailable_reason:from};},
-    ()=>{throw new Error(from);},{scope,computed:true,unit:pick,after:()=>{/* a display unit: the row re-reads itself */}});
+ * another unit reads the same quantity. A reading may spell itself (`text`: a frequency's digit groups);
+ * words that change with the state (`spec` a function) are read again with it. */
+type DerivedWords={name:string;label:string;description:string;from:string};
+function bindDerived(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:DerivedWords|(()=>DerivedWords),reading:()=>Reading&{text?:string},units:NonNullable<FieldSpec['units']>|(()=>NonNullable<FieldSpec['units']>),pick:(unit:string)=>void):Field{
+  const words=()=>typeof spec==='function'?spec():spec;
+  return bindField(registry,parent,prefix,()=>{const {from,...shown}=words(),r=reading(),value=Number.isFinite(r.value)?r.value:null;
+    return {...shown,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value,...(value!==null&&r.text!==undefined?{text:r.text}:{}),unit:r.unit,units:typeof units==='function'?units():units,unavailable_reason:from};},
+    ()=>{throw new Error(words().from);},{scope,computed:true,unit:pick,after:()=>{/* a display unit: the row re-reads itself */}});
+}
+/** A reading's units as a Field offers them, under their families. */
+const readingUnits=(groups:readonly TreeGroup[]):NonNullable<FieldSpec['units']>=>groups.flatMap(g=>g.leaves.map(leaf=>({value:leaf.key,label:leaf.label,group:g.heading})));
+/** ν: the absolute frequency a definition gives (ui-design.md §1.3), greyed as 强度 I is -- always there, also when the
+ * definition is absolute (then it is the input again), so changing the base never adds or removes a row. Its tip
+ * says what it follows from, then the whole number. */
+function absoluteFrequencyRow(registry:Map<string,BoundField>,parent:HTMLElement,scope:string,object:DefinedFrequency,reading:FrequencyReading,from:()=>string):Field{
+  const shown=()=>{let value:FrequencyValue|undefined;try{value=anchorValue(objectAnchor(scene,object));}catch{value=undefined;}return reading.read(value,scene);};
+  return bindDerived(registry,parent,'inspector',scope,()=>{const now=shown(),why=now.tip?`${from()}；${now.tip}`:from();return {name:'frequency',label:'ν',description:why,from:why};},
+    ()=>{const now=shown();return {value:now.value,unit:now.unit,text:now.text};},()=>readingUnits(shown().units),u=>reading.setUnit(u as FrequencyUnit));
 }
 /** A reading that may not be computable now (a frequency not yet resolved): NaN in its unit. */
 const attempt=(reading:()=>Reading,unit:()=>string):Reading=>{try{return reading();}catch{return {value:NaN,unit:unit()};}};
@@ -662,7 +677,7 @@ function renderInspector():void{
   else if(selection.kind==='tweezer')tweezerInspector();
   else if(selection.kind==='reference'){
     const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(!r)return;
-    frequencySection(group('频率'),r,referenceReadout);
+    frequencySection(group('频率'),r,referenceReading);
   }else if(selection.kind==='level'){
     const r=scene.references.find(r=>r.id===selection.id);if(!r)return;levelSection(group('定义'),r);
   }else if(selection.kind==='field'){
@@ -673,7 +688,7 @@ function renderInspector():void{
   }else{
     const l=scene.lasers.find(l=>l.id===selection.id);if(!l)return;normalizeLaserIntensity(l);
     const f=group('频率');
-    frequencySection(f,l,laserReadout);
+    frequencySection(f,l,laserReading);
     const originPicker=selectControl(f,'参考态',l.referenceStateId??'',[['','跟随动力学初态'],...allLevels().map(state=>[state.id,stateText(state)] as [string,string]),...scene.references.map(ref=>[ref.id,ref.name+' · 参考能级'] as [string,string])],id=>{setLaserReferenceState(scene,l,id||undefined);renderInspector();renderResults(false);});originPicker.id='laser-reference-state';originPicker.setAttribute('aria-label','参考出发态');originPicker.title='能级图上这束光的箭头起点';
     if(scene.references.some(r=>r.id===l.referenceStateId))selectControl(f,'光子方向',l.referenceProcess??'absorption',[['absorption','吸收 ↑'],['emission','受激辐射 ↓']],v=>{l.referenceProcess=v as 'absorption'|'emission';update();});
     strengthRows(group('强度'),l,[['intensity','强度'],['power','功率 + 束腰'],['na','功率 + NA']]);
@@ -727,7 +742,7 @@ function lightShiftField(chart:HTMLElement,l:Laser):void{
 function tweezerInspector():void{
   const fields=inspectorFields,trap=scene.tweezer,l=trap.beam,scope=`laser:${l.id}`,after=()=>{renderInspector();renderObjects();update();};normalizeLaserIntensity(l);
   const beam=group('光束');
-  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueLabel(l),spin:true,inexact:true}),
+  bindQuantity(fields,beam,'inspector',scope,()=>({name:'frequency-value',label:frequencyValueSymbol(l),description:frequencyValueTip(l),spin:true,inexact:true}),
     {read:()=>frequencyValue(l),write:(v,u)=>setFrequencyValue(scene,l,v,u as FrequencyDisplayUnit),units:()=>[...unitChoices(WAVELENGTH_UNITS,'波长'),...unitChoices(FREQUENCY_UNITS,'频率')]},after,`${scope}:frequency-value`);
   strengthRows(beam,l,[['power','束腰'],['na','数值孔径']]);
   trapRows(beam);
@@ -784,8 +799,7 @@ function reflectionInspector(l:Laser):void{
   // What the source gives it: greyed, each row's tip saying so.
   const d=group('随源'),from='随源';d.parentElement!.classList.add('derived-section');
   const derived=(name:string,label:string,value:()=>number,unit:string)=>bindField(fields,d,'inspector',()=>({...numberSpec(name,label,value(),unit),unavailable_reason:from}),()=>{throw new Error(from);});
-  d.append(fieldRow('频率 ν',laserReadout.readout.root));
-  try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}
+  absoluteFrequencyRow(fields,d,scope,l,laserReading,()=>from);
   d.append(fieldRow('方向',actualDirection));refreshDirection(l);
   const share='源 × R';
   if(l.intensityMode!=='intensity'){
@@ -806,7 +820,8 @@ function reflectionInspector(l:Laser):void{
 /** 频率 (ui-design.md §1.3–1.4): the definition -- "相对" a base and the value against it -- then
  * the absolute frequency it defines. */
 const readoutPrefs=new ReadoutPreferences(()=>((scene.display??={}).readouts??={}) as Record<string,ReadoutPreference>);
-const laserReadout=new FrequencyReadout('laser-frequency',readoutPrefs,{unitPicker:false,changed:()=>{}});
+// Ten significant digits (0.1 MHz at an optical frequency): twelve do not fit the inspector's box; the tip has every digit.
+const laserReading=new FrequencyReading('laser-frequency',readoutPrefs,{digits:10});
 const mixingWarning=element('p','note wrap mixing-warning','⚠ 离共振太近');
 /** A laser's |Ω/2Δ| and whether it is too close to resonance for a static light shift to
  * represent its effect: the levels chart draws one only while |Ω/2Δ| ≤ 1% and every virtual
@@ -826,7 +841,7 @@ function refreshMixing(l:Laser):void{
   mixingWarning.hidden=!(l.showLightShift===true&&m?.tooClose);
   mixingWarning.title=m&&Number.isFinite(m.ratio)?`能级图不画它的光移：|Ω/2Δ| ${populationValue(m.ratio)}，上限 1%`:'';
 }
-const referenceReadout=new FrequencyReadout('reference-frequency',readoutPrefs,{unitPicker:false,changed:()=>{}});
+const referenceReading=new FrequencyReading('reference-frequency',readoutPrefs,{digits:10});
 /** 参考能级 (§1.6): E = E(锚点) ± hν(光子) + hδ -- a linked photon follows its laser or reference frequency. */
 function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   const fields=inspectorFields,after=()=>{renderObjects();renderInspector();update();};
@@ -840,22 +855,23 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   bindQuantity(fields,f,'inspector',`level:${r.id}`,()=>({name:'level-offset',label:'偏移 δ',spin:true,inexact:true}),
     {read:()=>offsetReading(r),write:(v,u)=>setReferenceOffset(r,v,u as DetuningUnit),units:()=>unitChoices(FREQUENCY_UNITS,'频率')},after);
 }
-function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:FrequencyReadout):void{
+function frequencySection(f:HTMLElement,object:DefinedFrequency,reading:FrequencyReading):void{
   const fields=inspectorFields,key=objectKey(scene,object),following=new Set([key,...followers(scene,key)]);
   // No base that is itself or follows it: no cycle can be chosen. No reflection: it has no frequency of its own (follow its source).
   const offered=<T extends {id:string}>(kind:'laser'|'reference',list:readonly T[])=>list.filter(o=>!following.has(`${kind}:${o.id}`));
-  bindField(fields,f,'inspector',()=>({name:'frequency-base',label:'相对',kind:'choice',
-    tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',follow:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
-    value:baseKey(expressionBase(object.frequency!)),description:'换基准不改变光频'}),
+  const base=bindField(fields,f,'inspector',()=>{const now=expressionBase(object.frequency!);return {name:'frequency-base',label:'ν_ref',kind:'choice',
+    tree:frequencyBaseTree({absolute:'光频或真空波长',absoluteText:'绝对',compact:true,lasers:offered('laser',lights(scene).filter(l=>!l.reflection)),references:offered('reference',scene.referenceFrequencies)}),
+    // The closed box is short ("零场 F=2 → F′=3"): its tip names the base whole, and says a laser or a reference frequency is followed.
+    value:baseKey(now),description:`ν_ref：${now.kind==='absolute'?'绝对（ν_ref = 0）':now.kind==='transition'?baseName(now,scene):`跟随 ${baseName(now,scene)}`}；换基准不改变光频`};},
     v=>{const base=parseBase(String(v));if(!base)throw new Error('未知的频率基准');setFrequencyBase(scene,object,base);},{after:()=>{renderInspector();renderObjects();update();}});
-  bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueLabel(object),spin:true,inexact:true}),
+  keepSubscripts(base.label);
+  const value=bindQuantity(fields,f,'inspector',key,()=>({name:'frequency-value',label:frequencyValueSymbol(object),description:frequencyValueTip(object),spin:true,inexact:true}),
     {read:()=>frequencyValue(object),write:(v,u)=>setFrequencyValue(scene,object,v,u as FrequencyDisplayUnit),
       units:()=>[...unitChoices(FREQUENCY_UNITS,'频率'),...(expressionBase(object.frequency!).kind==='absolute'?unitChoices(WAVELENGTH_UNITS,'波长'):[])]},undefined,
     // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
     key.startsWith('laser:')?`${key}:frequency-value`:undefined);
-  // The absolute frequency the definition gives, in its natural unit; an absolute definition is it already.
-  if(expressionBase(object.frequency!).kind!=='absolute')f.append(fieldRow('频率 ν',readout.readout.root));
-  readout.show(anchorValue(objectAnchor(scene,object)),scene);
+  keepSubscripts(value.label);
+  absoluteFrequencyRow(fields,f,key,object,reading,()=>{const f=object.frequency!;return 'wavelengthNm' in f?'由 λ：ν = c/λ':expressionBase(f).kind==='absolute'?'即上面的 ν':'ν = ν_ref + (ν − ν_ref)';});
 }
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
 // Four kinds do not fit the scene panel side by side: a combo box.
@@ -938,52 +954,101 @@ function paintStateBadges():void{
 function photonValue(fromId:string,toId:string,zeroField=false):FrequencyValue|undefined{
   const read=zeroField?zeroFieldStateValue:stateValue,a=read(fromId,allLevels(),scene),b=read(toId,allLevels(),scene);return a&&b?photon(gap(a,b)):undefined;
 }
-/** The two-state readout (ui-design.md §1.8): ν₁₂ itself, then Δν = ν₁₂ − ν(参考) against the
- * frequency chosen beside it; by default the same two states at zero field, so Δν is what the
- * field and the lasers shown (显示光移) move this transition by. */
+/** The two-state panel (ui-design.md §1.8): a pair row (❶ ⇄ ❷, 清除), two forms side by side whose rows share their
+ * columns (label | value | unit) -- ν₁₂, ν_ref, ν₁₂ − ν_ref on the left; |d₁₂|, Ω/2π, p̄₂ on the right --, and a row of
+ * actions. Built once and updated in place: every row is always there, a value that cannot be given is "—" with its
+ * reason in its tip, so nothing moves on a pick, a swap, a light selected, a base or a unit changed. */
 let pairValue:FrequencyValue|undefined,pairZeroField:FrequencyValue|undefined;
-const pairFrequency=new FrequencyReadout('pair-frequency',readoutPrefs,{temperature:true,changed:()=>{}});
-const pairReadout=new FrequencyReadout('pair',readoutPrefs,{
-  bases:()=>frequencyBaseTree({absolute:'光频',absoluteText:'绝对',lasers:lights(scene),references:scene.referenceFrequencies}),
-  automatic:()=>({name:'零场 ν₁₂',value:pairZeroField}),
-  changed:()=>renderResults(false),
-});
-const pairRow=element('div','pair-frequency'),pairPart=(...nodes:HTMLElement[])=>{const part=element('span','pair-part');part.append(...nodes);return part;};
-const pairLabel=element('span','pair-label','ν₁₂'),shiftLabel=element('span','pair-label','Δν');
-pairLabel.title='|E₂ − E₁|/h';shiftLabel.title='ν₁₂ − ν(参考)';
-pairRow.append(pairPart(pairLabel,pairFrequency.readout.root,pairFrequency.unit.root),pairPart(shiftLabel,pairReadout.readout.root,pairReadout.unit.root,pairReadout.baseLabel,pairReadout.base!.root));
-function showPair():void{pairFrequency.show(pairValue,scene);pairReadout.show(pairValue,scene);}
+const PAIR_AUTOMATIC='零场（同一对态）';
+const pairBases=()=>frequencyBaseTree({absolute:'光频',absoluteText:'绝对',lasers:lights(scene),references:scene.referenceFrequencies});
+const pairFrequencyReading=new FrequencyReading('pair-frequency',readoutPrefs,{temperature:true});
+const pairReading=new FrequencyReading('pair',readoutPrefs,{bases:pairBases,automatic:()=>({name:PAIR_AUTOMATIC,value:pairZeroField})});
+/** What the panel reads now: the pair, why a coupling cannot be given (else the coupling), the light Ω is read on. */
+type PairCoupling={amplitudeCM:number;rabiMHz?:number};
+let pairState:{pair:boolean;defined:boolean;coupling?:PairCoupling;why?:string;light?:Laser;reference:boolean}={pair:false,defined:false,reference:false};
+/** p̄ of the state labelled 2, when known. */
+let pairPopulation:number|undefined;
+// The units |d| and Ω/2π are read in: a display of this session, never saved.
+let dipoleUnit='e·a₀',rabiUnit='MHz';
+const NO_PAIR='未选两个态';
+const pairFields=new Map<string,BoundField>();
+type SelectionPanel={badges:Record<LabelSlot,HTMLElement>;pickers:Record<LabelSlot,TreeCombo>;swap:ReturnType<typeof command>;clear:HTMLButtonElement;initial:HTMLButtonElement;monitor:HTMLButtonElement;markText:HTMLInputElement;markSave:HTMLButtonElement};
+let selectionPanel:SelectionPanel|undefined;
 /** The state the actions act on: the one labelled 2, else the one labelled 1. */
 function labelTarget():string|undefined{return stateLabels.second??stateLabels.first;}
-/** The two-state readout: the states labelled 1 and 2 (each badge clears its label), and with
- * both ν₁₂, Δν, the coupling and the population of 2. */
-function selectionReadout(a:Analysis,l:Laser|undefined):string{
-  const from=stateLabels.first,to=stateLabels.second,target=labelTarget(),physical=!!target&&!!getLevel(target);
-  const badge=(slot:LabelSlot,n:1|2)=>`<span class="selection-index${stateLabels[slot]?' set':''}" data-badge-number="${n}"${stateLabels[slot]?` data-clear-label="${slot}" role="button" tabindex="0" title="取消标记 ${n}"`:''}>${n}</span>`;
-  const pickers=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint">${badge('first',1)}<div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint">${badge('second',2)}<div id="label-second"></div></div></div><button class="quiet" id="clear-selection"${from||to?'':' disabled'}>清除</button></div>`;
-  const actions=`<div class="selection-actions"><button class="quiet" id="use-as-initial"${physical?'':' disabled'}>设为初态</button><button class="quiet" id="monitor-selected"${[from,to].some(id=>id&&getLevel(id))?'':' disabled'}>观察布居</button><div class="mark-editor"><input id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记" value="${esc(target&&physical?scene.marks[target]??'':'')}"${physical?'':' disabled'}><button id="save-mark"${physical?'':' disabled'}>标记</button></div></div>`;
-  pairValue=pairZeroField=undefined;
-  // Without two states the readout keeps its rows, each value a dash in its slot: picking the pair fills them in
-  // place and moves nothing (the panel never grows when a state is picked).
-  const slot=(label:string,value:string,width:string,title='')=>`<span${title?` title="${title}"`:''}>${label} <b class="slot ${width}">${value}</b></span>`;
-  if(!from||!to)return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${slot('|d|','—','dipole')}<span>p₂ <b class="slot percent">—</b></span></div>${actions}`;
-  const defined=a.spectroscopy?.status!=='unresolved';
-  pairValue=defined?photonValue(from,to):undefined;pairZeroField=photonValue(from,to,true);
-  const first=getLevel(from),second=getLevel(to);let coupling='';
-  // Each reading in a slot as wide as its longest value, so none moves another.
-  if(first&&second){const referenceLaser=selectedBeam(l)?l:scene.lasers[0],transition=defined&&referenceLaser?spectroscopyCoupling(a,referenceLaser,first.id,second.id):undefined;coupling=!defined?'<span>矩元未定义</span>':transition?(transition.allowed?slot('|d|',`${measuredNumber(Math.abs(transition.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','电偶极矩元')+(l&&selectedBeam(l)?slot(l.enabled?'Ω/2π':'Ω/2π（未启用）',`${measuredNumber(transition.rabiMHz,4)} MHz`,'rabi'):''):'<span>E1 禁戒</span>'):'';}
-  else coupling='<span>参考能级</span>';
-  if(first&&second&&defined&&!scene.lasers.length){const bare=dipoleBetweenStates(first.id,second.id,a.fieldMagnitudeG);coupling=bare.allowed?slot('|d|',`${measuredNumber(Math.abs(bare.amplitudeCM)/1e-29,4)} × 10⁻²⁹ C·m`,'dipole','电偶极矩元'):'<span>E1 禁戒</span>';}
-  const pop=populationSnapshot().populations?.[to];
-  return `${pickers}<div id="pair-frequency-slot"></div><div class="compact-readout">${coupling}<span data-current-population ${pop===undefined?'hidden':''}>p₂ <b class="slot percent">${pop===undefined?'—':populationValue(pop)}</b></span></div>${actions}`;
+function buildSelectionPanel():SelectionPanel{
+  const host=$('selection-readout');
+  host.innerHTML=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint"><span class="selection-index" data-badge-number="1"></span><div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint"><span class="selection-index" data-badge-number="2"></span><div id="label-second"></div></div></div><button class="quiet" id="clear-selection">清除</button></div><div class="pair-grid"></div><div class="selection-actions"><button class="quiet" id="use-as-initial">设为初态</button><button class="quiet" id="monitor-selected">观察布居</button><div class="mark-editor"><input id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记名"><button id="save-mark">标记</button></div></div>`;
+  const picker=(slot:LabelSlot,hostId:string,words:string)=>{const tree=new TreeCombo(id=>applyLabels(withLabel(stateLabels,slot,id||undefined)));tree.root.setAttribute('aria-label',words);$(hostId).append(tree.root);return tree;};
+  const swap=command('⇄',()=>applyLabels(swapLabels(stateLabels)),{role:'quiet',glyph:true,square:true,title:'交换 1 和 2'});$('label-swap').append(swap.root);
+  const [first,second]=[...host.querySelectorAll<HTMLElement>('.selection-index')] as [HTMLElement,HTMLElement];
+  const panel:SelectionPanel={badges:{first,second},pickers:{first:picker('first','label-first','标记 1 的态'),second:picker('second','label-second','标记 2 的态')},swap,
+    clear:$<HTMLButtonElement>('clear-selection'),initial:$<HTMLButtonElement>('use-as-initial'),monitor:$<HTMLButtonElement>('monitor-selected'),markText:$<HTMLInputElement>('mark-text'),markSave:$<HTMLButtonElement>('save-mark')};
+  panel.clear.onclick=()=>applyLabels({});
+  panel.initial.onclick=()=>{const l=getLevel(labelTarget()??'');if(l)setInitialState(l.id);};
+  panel.markSave.onclick=()=>{const id=labelTarget();if(id&&getLevel(id)){const v=panel.markText.value.trim();if(v)scene.marks[id]=v;else delete scene.marks[id];update();}};
+  panel.monitor.onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];controlsKey='';showView('dynamics');};
+  const grid=host.querySelector<HTMLElement>('.pair-grid')!,left=form('pair-form'),right=form('pair-form');grid.append(left,right);
+  // ν₁₂ and ν₁₂ − ν_ref: the frequency reading's unit, base and whole number (frequency-controls.ts); the difference to 1 Hz.
+  const frequency=()=>pairFrequencyReading.read(pairValue,scene),shift=()=>pairReading.read(pairValue,scene,hertzText);
+  const frequencyWhy=()=>!pairState.pair?NO_PAIR:pairValue?undefined:'态未解析：频率未定义';
+  bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`|E₂ − E₁|/h；${frequency().tip}`;return {name:'pair-frequency',label:'ν₁₂',description:why,from:why};},
+    ()=>{const r=frequency();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(frequency().units),u=>pairFrequencyReading.setUnit(u as FrequencyUnit));
+  const base=bindField(pairFields,left,'pair',()=>({name:'pair-base',label:'ν_ref',kind:'choice',tree:pairBases(),allow_none:true,placeholder:PAIR_AUTOMATIC,value:pairReading.chosenBase()??null,
+    description:`ν₁₂ − ν_ref 与跃迁矩元表的频率列都减去它；缺省"${PAIR_AUTOMATIC}"为这两个态在零场下的 ν₁₂`}),
+    v=>pairReading.setBase(v===null||v===''?undefined:String(v)),{after:()=>renderResults(false)});
+  keepSubscripts(base.label);
+  const difference=bindDerived(pairFields,left,'pair','',()=>{const why=frequencyWhy()??`ν₁₂ 减 ν_ref；${shift().tip}`;return {name:'pair-shift',label:'ν₁₂ − ν_ref',description:why,from:why};},
+    ()=>{const r=shift();return {value:r.value,unit:r.unit,text:r.text};},()=>readingUnits(shift().units),u=>{pairReading.setUnit(u as FrequencyUnit);renderResults(false);});
+  keepSubscripts(difference.label);
+  // |d₁₂| and Ω/2π: the coupling, or why there is none; Ω on the light selected, named in its tip.
+  const couplingWhy=()=>!pairState.pair?NO_PAIR:pairState.why;
+  bindDerived(pairFields,right,'pair','',()=>{const why=couplingWhy()??'电偶极矩元';return {name:'pair-dipole',label:'|d₁₂|',description:why,from:why};},
+    ()=>{const c=couplingWhy()?undefined:pairState.coupling,amplitude=c?Math.abs(c.amplitudeCM):NaN;
+      return dipoleUnit==='C·m'?{value:amplitude,unit:'C·m',text:`${measuredNumber(amplitude/1e-29,4)} × 10⁻²⁹`}:{value:amplitude/EA0,unit:'e·a₀',text:measuredNumber(amplitude/EA0,4)};},
+    [{value:'e·a₀',label:'e·a₀',group:'电偶极矩'},{value:'C·m',label:'C·m',group:'电偶极矩'}],u=>{dipoleUnit=u;});
+  const rabiWhy=()=>couplingWhy()??(pairState.light?undefined:'未选中激光：Ω/2π 读选中的那束光');
+  bindDerived(pairFields,right,'pair','',()=>{const l=pairState.light,why=rabiWhy()??`「${l!.name}」${l!.enabled?'':'（未启用）'}在这条跃迁上的 Ω/2π`;return {name:'pair-rabi',label:'Ω/2π',description:why,from:why};},
+    ()=>{const rabi=rabiWhy()?NaN:pairState.coupling?.rabiMHz??NaN,value=rabiUnit==='kHz'?rabi*1e3:rabi;return {value,unit:rabiUnit,text:measuredNumber(value,4)};},
+    unitChoices(['kHz','MHz'],'频率'),u=>{rabiUnit=u;});
+  const populationWhy=()=>!pairState.pair?NO_PAIR:pairState.reference?'态 2 是参考能级，没有布居':pairPopulation===undefined?'布居待计算':undefined;
+  bindDerived(pairFields,right,'pair','',()=>{const why=populationWhy()??'态 2 的长期平均布居 p̄';return {name:'pair-population',label:'p̄₂',description:why,from:why};},
+    ()=>{const p=populationWhy()?NaN:pairPopulation!;return {value:p*100,unit:'%',text:populationValue(p).replace(/%$/,'')};},[{value:'%',label:'%'}],()=>{});
+  requestAnimationFrame(()=>alignUnitPickers(grid));
+  return panel;
 }
-/** Solver responses update scientific readouts without unmounting an operator's editor. */
+/** The pair panel's population row from `snapshot` (or unknown while the shown result is obsolete). */
+function refreshPairPopulation(populations:Record<string,number>|undefined):void{
+  pairPopulation=stateLabels.second?populations?.[stateLabels.second]:undefined;pairFields.get('pair::pair-population')?.refresh();
+}
+/** The panel for the labelled pair, its rows read again in place. */
 function renderSelection(a:Analysis,l:Laser|undefined):void{
-  const host=$('selection-readout'),key=JSON.stringify([stateLabels,scene.marks,scene.references.map(r=>[r.id,r.name])]),next=element('div');next.innerHTML=selectionReadout(a,l);
-  if(host.dataset.selectionKey!==key){disposeTrees(host);host.innerHTML=next.innerHTML;host.dataset.selectionKey=key;bindSelection();$('pair-frequency-slot')?.replaceWith(pairRow);showPair();return;}
-  if(!pairRow.isConnected)$('pair-frequency-slot')?.replaceWith(pairRow);
-  showPair();
-  const readout=host.querySelector('.compact-readout'),updated=next.querySelector('.compact-readout');if(readout&&updated&&readout.innerHTML!==updated.innerHTML)readout.innerHTML=updated.innerHTML;
+  const panel=selectionPanel??=buildSelectionPanel(),from=stateLabels.first,to=stateLabels.second,target=labelTarget(),physical=!!target&&!!getLevel(target);
+  const groups=stateTree(allLevels(),scene.references);
+  for(const slot of ['first','second'] as const){
+    const set=!!stateLabels[slot],badge=panel.badges[slot],n=slot==='first'?1:2;
+    panel.pickers[slot].setTree(groups,stateLabels[slot]??'','未标记');
+    badge.classList.toggle('set',set);
+    if(set){badge.dataset.clearLabel=slot;badge.setAttribute('role','button');badge.tabIndex=0;badge.title=`取消标记 ${n}`;}
+    else{delete badge.dataset.clearLabel;badge.removeAttribute('role');badge.removeAttribute('tabindex');badge.removeAttribute('title');}
+  }
+  panel.swap.disabled=!from||!to;panel.clear.disabled=!from&&!to;
+  panel.initial.disabled=!physical;panel.monitor.disabled=![from,to].some(id=>id&&getLevel(id));panel.markText.disabled=panel.markSave.disabled=!physical;
+  // The mark's words are the target's when the target or the marks change, never under the operator's typing.
+  const host=$('selection-readout'),key=JSON.stringify([stateLabels,scene.marks]);
+  if(host.dataset.selectionKey!==key){host.dataset.selectionKey=key;panel.markText.value=target&&physical?scene.marks[target]??'':'';}
+  // What the rows read.
+  const defined=a.spectroscopy?.status!=='unresolved',first=from&&getLevel(from),second=to&&getLevel(to);
+  pairValue=from&&to&&defined?photonValue(from,to):undefined;pairZeroField=from&&to?photonValue(from,to,true):undefined;
+  let coupling:PairCoupling|undefined,why:string|undefined;
+  if(!first||!second)why='一端是参考能级：没有矩元';
+  else if(!defined)why='态未解析：矩元未定义';
+  else if(!scene.lasers.length){const bare=dipoleBetweenStates(first.id,second.id,a.fieldMagnitudeG);if(bare.allowed)coupling={amplitudeCM:bare.amplitudeCM};else why='E1 禁戒：这两个态之间没有电偶极矩元';}
+  else{const light=selectedBeam(l)?l!:scene.lasers[0]!,transition=spectroscopyCoupling(a,light,first.id,second.id);
+    if(!transition)why='矩元未定义';else if(!transition.allowed)why='E1 禁戒：这两个态之间没有电偶极矩元';else coupling={amplitudeCM:transition.amplitudeCM,...(selectedBeam(l)?{rabiMHz:transition.rabiMHz}:{})};}
+  pairState={pair:!!from&&!!to,defined,...(coupling?{coupling}:{}),...(why?{why}:{}),...(selectedBeam(l)?{light:l!}:{}),reference:!!to&&!second};
+  pairPopulation=to&&second?populationSnapshot().populations?.[to]:undefined;
+  refreshFields(pairFields);
 }
 function renderDetails(hostId:string,markup:string):void{
   const host=$(hostId),next=element('div');next.innerHTML=markup;const nodes:HTMLElement[]=[];
@@ -994,30 +1059,22 @@ function renderDetails(hostId:string,markup:string):void{
   }
   reconcileChildren(host,nodes);
 }
-function bindSelection():void{
-  const groups=stateTree(allLevels(),scene.references);
-  const picker=(slot:LabelSlot,host:string,words:string)=>{const tree=new TreeCombo(id=>applyLabels(withLabel(stateLabels,slot,id||undefined)));tree.setTree(groups,stateLabels[slot]??'','未标记');tree.root.setAttribute('aria-label',words);treeOwners.set(tree.root,tree);$(host).append(tree.root);};
-  picker('first','label-first','标记 1 的态');picker('second','label-second','标记 2 的态');
-  const swap=command('⇄',()=>applyLabels(swapLabels(stateLabels)),{role:'quiet',glyph:true,square:true,title:'交换 1 和 2'});swap.disabled=!stateLabels.first||!stateLabels.second;$('label-swap').append(swap.root);
-  if($('clear-selection'))$('clear-selection').onclick=()=>applyLabels({});
-  if($('use-as-initial'))$('use-as-initial').onclick=()=>{const l=getLevel(labelTarget()??'');if(l)setInitialState(l.id);};
-  if($('save-mark'))$('save-mark').onclick=()=>{const id=labelTarget();if(id&&getLevel(id)){const v=$<HTMLInputElement>('mark-text').value.trim();if(v)scene.marks[id]=v;else delete scene.marks[id];update();}};
-  if($('monitor-selected'))$('monitor-selected').onclick=()=>{const ids=labelled(stateLabels).map(l=>l.id).filter(id=>getLevel(id));dynamics().monitoredStateIds=[...new Set([...dynamics().monitoredStateIds,...ids])];controlsKey='';showView('dynamics');};
-}
 /** The table reads the two-state readout's base and unit (ui-design.md §1.8): the chosen base for
  * every row, or under the zero-field default each row against its own two states at zero field. Only components with Ω ≠ 0 are listed. */
-type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;componentWords:string;frequency:string;rabi:string;strength:number};
+type TransitionRow={id:string;from:string;to:string;emission:boolean;component:string;componentTip:string;componentWords:string;frequency:string;frequencyTip:string;rabi:string;strength:number};
 function transitionTable(transitions:Transition[]):{heading:string;rows:TransitionRow[]}{
   const listed=transitions.filter(t=>t.rabiMHz>0),ends=(t:Transition)=>transitionEndpoints(t,referenceStateId(lights(scene).find(l=>l.id===t.laserId)))!;
-  const fixed=pairReadout.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
-  const pref=pairReadout.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
-  return {heading:fixed?readingHeading(fixed.base,scene,unit):`ν − ν(零场) / ${unit}`,rows:listed.map(t=>{
+  const fixed=pairReading.fixedBase(scene),relative=fixed?.base.kind!=='absolute';
+  const pref=pairReading.chosenUnit(),unit:DetuningUnit=pref&&isDetuningUnit(pref)?pref:relative?'MHz':'THz';
+  return {heading:readingHeading(!relative,unit),rows:listed.map(t=>{
   const endpoints=ends(t),mixed=t.mixedPolarization===true,ν=photonValue(endpoints.fromId,endpoints.toId),origin=fixed?.value??photonValue(endpoints.fromId,endpoints.toId,true);
+  // A difference to 1 Hz (as ν₁₂ − ν_ref), an absolute frequency to twelve digits; every digit in the tip.
+  const reading=ν&&origin?inUnit(difference(ν,origin),unit):NaN;
   return {id:t.id,from:endpoints.fromId,to:endpoints.toId,emission:endpoints.emission,
     component:mixed?'混合':math(t.q===-1?'\\sigma^-':t.q===0?'\\pi':'\\sigma^+'),
     componentTip:mixed?'多个球分量相干耦合':t.mLabelApproximate?`q=${t.q}；mF 为主成分标签`:`q=${t.q}；Δm=${endpoints.deltaM}`,
     componentWords:mixed?'混合分量':t.q===-1?'sigma minus':t.q===0?'pi':'sigma plus',
-    frequency:ν&&origin?formatNumber(inUnit(difference(ν,origin),unit),{digits:relative?9:12,signed:relative}):'—',rabi:measuredNumber(t.rabiMHz,4),strength:t.strength*t.weight};
+    frequency:Number.isFinite(reading)?relative?hertzText(reading,unit):readoutText(reading,false):'—',frequencyTip:Number.isFinite(reading)?`${reading} ${unit}`:'',rabi:measuredNumber(t.rabiMHz,4),strength:t.strength*t.weight};
 })};}
 /** 跃迁矩元 as a fluent TableView: its rows found by their transition and its two states (a click picks the pair,
  * as the arrows do), every column as wide as it declares. */
@@ -1025,12 +1082,15 @@ const transitionTable$=new TableView<TransitionRow>([
   {key:'route',title:'参考态 → 末态',left:true,grow:1,fit:'5P₃/₂ · F′=3 · m=−3 → 5P₃/₂ · F′=3 · m=−3',tip:row=>row.emission?'受激辐射':'吸收',
    markup:row=>`${stateCell(row.from)} → ${stateCell(row.to)}`},
   {key:'component',title:'分量',fit:'混合',tip:row=>row.componentTip,markup:row=>`<span aria-label="${esc(row.componentWords)}">${row.component}</span>`},
-  {key:'frequency',title:'ν − ν(零场) / MHz',text:row=>row.frequency,fit:'−000 000 000.000 000 000'},
+  // As wide as 1 Hz needs: a difference of some THz in MHz, or twelve digits of a frequency in THz.
+  {key:'frequency',title:readingHeading(false,'MHz'),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
   {key:'rabi',title:'Ω/2π / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 循环跃迁，含偏振权重',
    markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);
 transitionTable$.root.classList.add('transition-table');
+// Its header's ν_ref with "ref" lowered.
+keepSubscripts(transitionTable$.root.querySelector<HTMLElement>('.table-row.head')!);
 transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
 // The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
 transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};
@@ -1091,7 +1151,7 @@ function invalidateObsoletePopulation():void{
   const key=shownKey();
   if(renderedPopulationKey&&renderedPopulationKey!==key){
     if(view==='levels')patchLevelPopulations($('levels-chart'),{label:'布居待计算',meanLabel:meanSymbol(undefined),initialId:singleInitialId()});
-    const oldReadout=$('selection-readout').querySelector<HTMLElement>('[data-current-population]');if(oldReadout){oldReadout.hidden=true;const value=oldReadout.querySelector('b');if(value)value.textContent='—';}
+    refreshPairPopulation(undefined);
     root.dataset.populationFresh='false';if(latestAnalysis&&view==='levels')populationToolbar();
   }
 }
@@ -1108,9 +1168,7 @@ function refreshPopulationOnly():void{
   if(view==='levels'){
     const snapshot=populationSnapshot();populationToolbar();paintLevelPopulations(snapshot);
     alignLevelReadouts($('levels-chart'));
-    // The readout editor and its focusable state chips remain mounted.
-    const p=$('selection-readout').querySelector<HTMLElement>('[data-current-population]'),value=stateLabels.second?snapshot.populations?.[stateLabels.second]:undefined;
-    if(p){p.hidden=value===undefined;const b=p.querySelector('b');if(b)b.textContent=value===undefined?'—':populationValue(value);}
+    refreshPairPopulation(snapshot.populations);
   }else if(view==='dynamics')renderDynamics(latestAnalysis);
   renderResultDetails();
   renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());root.dataset.populationPaintCount=String(++populationPaintCount);refreshStatus();
@@ -1670,8 +1728,7 @@ function renderResults(allowSolve=true):void{
   const laser=activeLaser(view==='levels'?spectral:undefined);
   manifoldFocus.setCurrent(spectral);root.dataset.view=view;
   if($('polarization-bars'))$('polarization-bars').innerHTML=polarizationBars(a,selectedLight()??laser);
-  {const l=selectedLight();if(l&&laserReadout.readout.root.isConnected){try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}}if(l&&mixingWarning.isConnected)refreshMixing(l);}
-  if(selection.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(r&&referenceReadout.readout.root.isConnected){try{referenceReadout.show(anchorValue(objectAnchor(scene,r)),scene);}catch{referenceReadout.show(undefined,scene);}}}
+  {const l=selectedLight();if(l&&mixingWarning.isConnected)refreshMixing(l);}
   const field=withUnit(a.fieldMagnitudeG,'G',{digits:4});
   // The header's summary: the field's magnitude last, so a value of another length moves nothing.
   const summary=(...parts:string[])=>setText('summary',parts.join(' · ')),fieldPart=`B ${field}`;

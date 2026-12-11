@@ -2,7 +2,8 @@
 // object that owns it as the scene list shows it (λ₁, B₁, ⊙), its own symbol, the units it is written in and
 // where it stands. A knob is written through the setter its inspector row writes through, so a value the
 // inspector would refuse is refused here with the same words. A plot names a knob by its symbols alone
-// (`name`: "λ₂ Δ"), never by the object's name.
+// (`name`: "λ₂ P"; a frequency's typeset, as plots read their labels as mathtext: "λ₂ $\nu - \nu_\mathrm{ref}$"),
+// never by the object's name; words name it by `owner` and `leaf` ("λ₂ ν − ν_ref").
 import type {Direction,Laser,Scene} from './types.js';
 import {MAXIMUM_DURATION_US} from './types.js';
 import {subscript} from './format.js';
@@ -21,6 +22,8 @@ export interface ScanParameter {
   read():number;write(value:number,unit:string):void;
 }
 const WAVELENGTH_NM={nm:1,'μm':1e3} as const;
+/** A frequency's symbol as a plot typesets it: ν − ν_ref with "ref" lowered; ν and λ as they are. */
+const plotSymbol=(symbol:string):string=>symbol==='ν − ν_ref'?'$\\nu - \\nu_\\mathrm{ref}$':symbol;
 /** The units of one quantity as decades against `unit`. */
 function ladder<U extends string>(units:readonly U[],size:Readonly<Record<U,number>>,unit:U):(readonly [string,number])[]{
   return units.map(u=>[u,Math.round(Math.log10(size[u]/size[unit]))] as const);
@@ -32,11 +35,13 @@ export function scanParameters(scene:Scene):ScanParameter[]{
   const list:ScanParameter[]=[];
   const add=(port:string,owner:string,leaf:string,family:string,unit:string,units:(readonly [string,number])[],lo:number,hi:number,read:()=>number,write:(value:number,unit:string)=>void,
     name=owner?`${owner} ${leaf}`:leaf):void=>{
+    // Words name it as text does (a plot's mathtext name is no words).
+    const words=name.includes('$')?`${owner} ${leaf}`:name;
     list.push({port,owner,leaf,name,family,unit,units,lo,hi,read,write:(value,spelling)=>{
       const decade=units.find(([symbol])=>symbol===spelling)?.[1];
-      if(decade===undefined)throw new Error(`${name} 不能写成 ${spelling||'无单位'}`);
+      if(decade===undefined)throw new Error(`${words} 不能写成 ${spelling||'无单位'}`);
       const own=value*10**decade;
-      if(!Number.isFinite(own)||own<lo||own>hi)throw new Error(`${name} 应为 ${lo} 至 ${hi}${unit?` ${unit}`:''}`);
+      if(!Number.isFinite(own)||own<lo||own>hi)throw new Error(`${words} 应为 ${lo} 至 ${hi}${unit?` ${unit}`:''}`);
       write(value,spelling);
     }});
   };
@@ -48,10 +53,11 @@ export function scanParameters(scene:Scene):ScanParameter[]{
   };
   const beam=(l:Laser,owner:string):void=>{
     const key=`laser:${l.id}`,now=frequencyValue(l).unit;
-    if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,frequencyValueSymbol(l),'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
-      ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as 'nm'|'μm'));
-    else add(`${key}:frequency-value`,owner,frequencyValueSymbol(l),'Frequency',now,ladder(DETUNING_UNITS,DETUNING_UNIT_MHZ,now),-MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],
-      ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as typeof now));
+    const symbol=frequencyValueSymbol(l),name=`${owner} ${plotSymbol(symbol)}`;
+    if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,symbol,'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
+      ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as 'nm'|'μm'),name);
+    else add(`${key}:frequency-value`,owner,symbol,'Frequency',now,ladder(DETUNING_UNITS,DETUNING_UNIT_MHZ,now),-MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],
+      ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as typeof now),name);
     if(l.intensityMode!=='intensity')add(`${key}:power`,owner,'P','Power',l.powerUnit,ladder(POWER_UNITS,POWER_MW,l.powerUnit),0,Number.MAX_VALUE,
       ()=>powerReading(l).value,(v,u)=>writeLaserPower(l,v,u as typeof l.powerUnit));
     if(l.intensityMode==='power')add(`${key}:waist`,owner,'w₀','Length',l.waistUnit,ladder(WAIST_UNITS,WAIST_UM,l.waistUnit),0,Number.MAX_VALUE,

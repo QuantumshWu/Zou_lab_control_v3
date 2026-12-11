@@ -22,6 +22,10 @@ export const READOUT_NUMBER_RIGHT=11,READOUT_UNIT_LEFT=14;
 const readout=(x:number,y:number,side:'above'|'below',value:{number:string;unit:string},className:string,attrs='')=>
  `<text class="${className}" x="${x+READOUT_NUMBER_RIGHT}" y="${y}" data-line-y="${y}" data-right-x="${x+READOUT_NUMBER_RIGHT}" data-side="${side}" text-anchor="end" font-size="13" fill="#323130" ${attrs}>${escapeHtml(value.number)}</text>`+
  `<text class="level-readout-unit" x="${x+READOUT_UNIT_LEFT}" y="${y}" font-size="11" style="fill:var(--muted-ink)">${escapeHtml(value.unit)}</text>`;
+/** With a laser, what a card's value is, in its tip (nothing of it is drawn): the state's height above its anchor
+ * (transition-view.ts levelReadoutMHz) -- for an excited state the opposite sign of the laser's own ν − ν_ref. */
+const VALUE_TIP='该态高于其锚点多少，正值更高；激发态读 ν(参考态→e) − ν_L，与激光的 ν − ν_ref 方向相反';
+const tipped=(tip:string|undefined,markup:string)=>tip?`<g class="level-value"><title>${escapeHtml(tip)}</title>${markup}</g>`:markup;
 /** The static shift's numerical bound (spectroscopy.ts): partitioning and states outside the model. */
 const boundText=(s:Level)=>{const b=s.shiftBound;if(!b||b.floquetMHz+b.outsideMHz===0)return '';const hz=(mhz:number)=>withUnit(mhz*1e6,'Hz',{digits:2});
  return `; 数值误差 ≤ ${hz(b.floquetMHz+b.outsideMHz)}（分块 ${hz(b.floquetMHz)}，32 态外 ${hz(b.outsideMHz)}；不含原子数据的不确定度）`;};
@@ -67,7 +71,7 @@ export function combinedLevelsChart(scene:Scene,a:Analysis,laser:Laser|undefined
  svg+=ln(xx-29,yy,xx+29,yy,`class="state-energy" stroke="${initial?'#323130':style.ink}" stroke-width="2"`);
  if(mark!==undefined)svg+=selectionNumber(xx,yy,mark);
  if(ground)svg+=readout(xx,yy,'above',percent(o.meanPopulations?.[s.id]),'mean-population-label',`data-state-id="${s.id}"`);
- svg+=readout(xx,yy,'below',reading(read),'level-value-label',`data-state-id="${s.id}" data-quantity="${laser?'detuning':'total-shift'}" data-value-mhz="${read??''}"`);
+ svg+=tipped(laser&&VALUE_TIP,readout(xx,yy,'below',reading(read),'level-value-label',`data-state-id="${s.id}" data-quantity="${laser?'detuning':'total-shift'}" data-value-mhz="${read??''}"`));
  if(scene.marks[s.id])svg+=t(xx,yy-(ground?31:14),scene.marks[s.id]!, 'text-anchor="middle" font-size="10"');svg+='</g>';}
  svg+='</g>';}
  const stateLayer=svg;svg=prefix;
@@ -84,6 +88,6 @@ export function combinedLevelsChart(scene:Scene,a:Analysis,laser:Laser|undefined
  svg+=stateLayer;
  // The reference levels' column: not drawn while 参考 is hidden (refY keeps every other place where it was).
  if(refs.length&&!hidden.has('reference'))svg+=t(940,33,'参考能级','text-anchor="middle" font-size="12" fill="#605e5c"');
- for(const r of hidden.has('reference')?[]:refs){const yy=refY.get(r.id)!,e=refE.get(r.id)!,value=laser?(r.id===sourceId?0:referenceReadoutMHz(photonSide,e,energyManifold(e))):e-referenceEnergyMHz({...r,anchorMode:'zero-field'},all,scene)!,mark=o.labelled.find(l=>l.id===r.id)?.label,selected=mark!==undefined;svg+=`<g class="level-node reference-node${selected?' selected':''}" data-state="${escapeHtml(r.id)}" tabindex="0" role="button" aria-pressed="${selected}" aria-label="${escapeHtml(r.name)}，仅能量参考"><title>${escapeHtml(r.name)} · E/h=${fmt(e)}</title>`+`<rect class="state-population-background" x="902" y="${yy-26}" width="76" height="52" rx="6" fill="var(--surface, #fff)" stroke="none"/>`+t(940,yy-15,short(r.name,72),`data-line-y="${yy}" data-center-x="940" data-side="above" dominant-baseline="central" text-anchor="middle" font-size="13"`)+(mark!==undefined?selectionNumber(940,yy,mark):'')+ln(911,yy,969,yy,'class="state-energy" stroke="#323130" stroke-width="2"')+readout(940,yy,'below',reading(value),'level-value-label reference-detuning-label',`data-state-id="${escapeHtml(r.id)}" data-value-mhz="${value??''}"`)+'</g>';}
+ for(const r of hidden.has('reference')?[]:refs){const yy=refY.get(r.id)!,e=refE.get(r.id)!,value=laser?(r.id===sourceId?0:referenceReadoutMHz(photonSide,e,energyManifold(e))):e-referenceEnergyMHz({...r,anchorMode:'zero-field'},all,scene)!,mark=o.labelled.find(l=>l.id===r.id)?.label,selected=mark!==undefined;svg+=`<g class="level-node reference-node${selected?' selected':''}" data-state="${escapeHtml(r.id)}" tabindex="0" role="button" aria-pressed="${selected}" aria-label="${escapeHtml(r.name)}，仅能量参考"><title>${escapeHtml(r.name)} · E/h=${fmt(e)}</title>`+`<rect class="state-population-background" x="902" y="${yy-26}" width="76" height="52" rx="6" fill="var(--surface, #fff)" stroke="none"/>`+t(940,yy-15,short(r.name,72),`data-line-y="${yy}" data-center-x="940" data-side="above" dominant-baseline="central" text-anchor="middle" font-size="13"`)+(mark!==undefined?selectionNumber(940,yy,mark):'')+ln(911,yy,969,yy,'class="state-energy" stroke="#323130" stroke-width="2"')+tipped(laser&&VALUE_TIP,readout(940,yy,'below',reading(value),'level-value-label reference-detuning-label',`data-state-id="${escapeHtml(r.id)}" data-value-mhz="${value??''}"`))+'</g>';}
  return `<svg class="chart-svg levels-svg" role="group" aria-label="Rb87 全部32态与参考能级" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" style="font-variant-numeric:tabular-nums">${svg}</svg>`;
 }

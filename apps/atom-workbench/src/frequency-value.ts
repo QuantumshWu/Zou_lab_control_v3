@@ -80,14 +80,20 @@ export function baseValue(base:FrequencyBase,scene:FrequencyScene):FrequencyValu
   if(base.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===base.id);return r?.frequencyAnchor?anchorValue(r.frequencyAnchor):undefined;}
   const laser=lights(scene).find(l=>l.id===base.id);return laser?laserValue(laser):undefined;
 }
+/** A zero-field transition as a base, never mistaken for the shifted one: "零场 5S₁/₂ F=2 → 5P₃/₂ F′=3". */
 export function transitionName(t:ZeroFieldTransition):string{
-  const from=t.fromManifold??'ground';return `${TERMS[from]} ${fSymbol(from)}=${t.Fg} → ${TERMS[t.line]} ${fSymbol(t.line)}=${t.Fe}`;
+  const from=t.fromManifold??'ground';return `零场 ${TERMS[from]} ${fSymbol(from)}=${t.Fg} → ${TERMS[t.line]} ${fSymbol(t.line)}=${t.Fe}`;
+}
+/** The same where a box is narrow: "零场 F=2 → F′=3" (F, F″, F′ name the manifolds, so it is one transition still). */
+export function transitionShortName(t:ZeroFieldTransition):string{
+  return `零场 ${fSymbol(t.fromManifold??'ground')}=${t.Fg} → ${fSymbol(t.line)}=${t.Fe}`;
 }
 /** A transition's photon frequency |ν| (an emission's gap read the other way). */
 export function photon(v:FrequencyValue):FrequencyValue{return total(v)<0?value(-v.centroidMHz,-v.offsetMHz):v;}
-/** What a column reading this base and unit says it is: "ν − ν(探测光) / MHz". */
-export function readingHeading(base:FrequencyBase,scene:FrequencyScene,unit:FrequencyUnit):string{
-  return base.kind==='absolute'?`ν / ${unit}`:`ν − ν(${baseName(base,scene)}) / ${unit}`;
+/** What a column reading against ν_ref in this unit says it is: "ν − ν_ref / MHz" (ν_ref is named where it is
+ * chosen); read absolutely, "ν / THz". */
+export function readingHeading(absolute:boolean,unit:FrequencyUnit):string{
+  return absolute?`ν / ${unit}`:`ν − ν_ref / ${unit}`;
 }
 export function baseName(base:FrequencyBase,scene:FrequencyScene):string{
   return base.kind==='absolute'?'绝对':base.kind==='transition'?transitionName(base):base.kind==='reference'?scene.referenceFrequencies.find(r=>r.id===base.id)?.name??base.id:lights(scene).find(l=>l.id===base.id)?.name??base.id;
@@ -104,9 +110,16 @@ export function inUnit(mhz:number,unit:FrequencyUnit):number{
 /** A readout's words: twelve significant digits at most, grouped in threes on
  * both sides of the point (SI), "≈ " when the value had more; a plus sign on a
  * relative reading. */
-export function readoutText(reading:number,signed:boolean):string{
+/** A frequency difference in `unit` to 1 Hz, signed, its decimals in groups of three ("+33.070 771" MHz). */
+export function hertzText(reading:number,unit:FrequencyUnit):string{
   if(!Number.isFinite(reading))return '—';
-  const twelve=Number(reading.toPrecision(12)),rounded=Math.abs(twelve-reading)>Math.abs(reading)*1e-14;
-  const text=formatNumber(twelve,{digits:12,signed}).replace(/\.(\d+)/,(_,digits:string)=>'.'+digits.replace(/(\d{3})(?=\d)/g,'$1 '));
+  const places=Math.max(0,Math.round(Math.log10(inUnit(1,'MHz')/inUnit(1,unit)*1e6)));
+  const [whole,fraction='']=Math.abs(reading).toFixed(places).split('.');
+  return `${reading<0?'−':'+'}${whole}${fraction?'.'+fraction.replace(/(\d{3})(?=\d)/g,'$1\u202F'):''}`;
+}
+export function readoutText(reading:number,signed:boolean,digits=12):string{
+  if(!Number.isFinite(reading))return '—';
+  const twelve=Number(reading.toPrecision(digits)),rounded=Math.abs(twelve-reading)>Math.abs(reading)*1e-14;
+  const text=formatNumber(twelve,{digits,signed}).replace(/\.(\d+)/,(_,digits:string)=>'.'+digits.replace(/(\d{3})(?=\d)/g,'$1 '));
   return `${rounded?'≈ ':''}${text}`;
 }
