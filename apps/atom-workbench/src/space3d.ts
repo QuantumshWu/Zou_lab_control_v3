@@ -28,6 +28,8 @@ export interface SpaceView {
 export type SpaceOptions={
   /** The camera left a named view (a drag, the keyboard) or took one. */
   onViewChange?(name: SpaceViewName): void;
+  /** Whether a beam is drawn now (its scene-list group not hidden); every beam when not given. */
+  beamShown?(laser: Laser): boolean;
 };
 
 type Point = { x: number; y: number; z: number; scale: number };
@@ -197,7 +199,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     // The selected object's reference axis, dashed through the atom: its direction is this axis
     // and the offset (θ′, φ′) from it.
     const chosen=currentSelection.kind==='laser'?lights(currentScene).find(l=>l.id===currentSelection.id):currentSelection.kind==='field'?currentScene.fields.find(f=>f.id===currentSelection.id):undefined;
-    if(chosen){
+    if(chosen&&!(currentSelection.kind==='laser'&&options.beamShown?.(chosen as Laser)===false)){
       try{
         const axis=referenceAxis(currentScene.fields,chosen.direction.reference),n=direction(axis.thetaDeg+(axis.thetaResidualDeg??0),axis.phiDeg+(axis.phiResidualDeg??0));
         const colour=currentSelection.kind==='field'?ink.field:resolveColour(host,lightToken(currentScene,currentSelection.id));
@@ -208,7 +210,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     const partner=currentSelection.kind==='laser'&&chosen?partnerOf(currentScene,chosen as Laser):undefined,tweezer=tweezerOf(currentScene);
     lights(currentScene).forEach(laser => {
       const pol = laser.enabled?currentAnalysis.polarizations[laser.id]:undefined;
-      if (!pol) return;
+      if (!pol||options.beamShown?.(laser)===false) return;
       const target:Target={kind:'laser',id:laser.id},selected=same(target,currentSelection),hovered=same(target,hover),paired=laser===partner;
       const color=resolveColour(host,lightToken(currentScene,laser.id)),alpha=selected?1:hovered?.9:paired?.75:anySelected?.32:.75,lineWidth=selected?2.2:paired?1.5:1.1;
       const {k, u, v} = pol,reflected=!!laser.reflection;

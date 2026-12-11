@@ -58,3 +58,25 @@ test('a reference laser is drawn as a laser is, dashed, its name packed with the
   const labels=markers.map(m=>Number(m[0].match(/<text x="830" y="([\d.]+)"/)[1])).sort((a,b)=>a-b);
   for(let i=1;i<labels.length;i++)assert.ok(labels[i]-labels[i-1]>=12,'the names do not overlap');
 });
+
+test('a hidden group\'s marks are not drawn and nothing else in the chart moves',async()=>{
+  const {resolveSceneFrequencies}=await import('../dist/js/atom-workbench/src/physics.js');
+  const scene=defaultScene();
+  scene.referenceFrequencies=[{id:'frequency-1',name:'锁频点',frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:-12},frequencyUnit:'MHz'}];
+  scene.references=[{id:'reference-1',name:'虚拟态',anchorId:'ground-2-0',anchorMode:'follow',offsetMHz:0,offsetUnit:'MHz'}];
+  resolveSceneFrequencies(scene);const analysis=spectroscopyAnalysis(scene,undefined,false);
+  const chart=hidden=>combinedLevelsChart(scene,analysis,undefined,{line:'D2',labelled:[],initialId:'ground-2-2',hidden:new Set(hidden)});
+  const places=svg=>({view:svg.match(/viewBox="([^"]+)"/)[1],
+    states:Object.fromEntries([...svg.matchAll(/<g class="level-node[^"]*" data-state="([^"]+)"[\s\S]*?class="state-energy"/g)].map(m=>[m[1],m[0].length])),
+    names:Object.fromEntries([...svg.matchAll(/<g class="laser-energy-marker[^"]*"[^>]*data-laser-id="([^"]+)"[\s\S]*?<text x="830" y="([\d.]+)"/g)].map(m=>[m[1],m[2]]))});
+  const all=places(chart([]));
+  const tweezer=scene.tweezer.beam.id,lasers=scene.lasers.map(l=>l.id);
+  for(const [group,gone] of [['laser',lasers],['tweezer',[tweezer]],['reference',['frequency-1']]]){
+    const svg=chart([group]),now=places(svg);
+    assert.equal(now.view,all.view,`${group}: the chart keeps its size`);
+    for(const id of gone)assert.ok(!(id in now.names),`${group}: ${id} not drawn`);
+    for(const [id,y] of Object.entries(now.names))assert.equal(y,all.names[id],`${group}: ${id}'s name keeps its place`);
+    for(const [id,at] of Object.entries(now.states))assert.equal(at,all.states[id],`${group}: ${id} unchanged`);
+    assert.equal(/>参考能级<|data-state="reference-1"/.test(svg),group!=='reference',`${group}: the reference levels' column`);
+  }
+});

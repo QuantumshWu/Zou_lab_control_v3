@@ -92,6 +92,36 @@ await check('the time segmented', ALL, async () => { const segment = [...documen
     if (!document.querySelector('#levels-chart .reference-laser-marker.active')) failures.push('a reference laser: its arrow clicked does not select it');
   }
 }
+// The groups' eyes (激光, 光镊, 参考): each hides its group's marks in the levels chart (and the 3D view) and moves nothing --
+// not in the scene list, not in the chart. A reference level first, so that 参考 hides its column too.
+{
+  document.querySelector('#add-reference').click(); await frames();
+  [...document.querySelectorAll('.menu-item')].find(node => node.textContent.trim() === '参考能级')?.click(); await frames();
+  click(document.querySelector('#levels-chart .levels-svg')); await frames();
+  const SCENE = [...FRAME, '.scene-panel .title-row > *', '.scene-panel .scene-object', '.scene-panel .scene-object > *', '.tab-page:not([hidden]) .chart-surface'];
+  const marks = group => [...document.querySelectorAll('#levels-chart .laser-energy-marker')].filter(node => group === 'reference' ? node.classList.contains('reference-laser-marker') : !node.classList.contains('reference-laser-marker'));
+  for (const group of ['laser', 'tweezer', 'reference']) {
+    const eye = document.querySelector(`#${group}-eye`);
+    if (!eye) { failures.push(`no eye for ${group}`); continue; }
+    const before = marks(group).length;
+    // The chart is drawn anew: what stays keeps its place by its own name (the states' lines, the other arrows' names).
+    const places = () => ({ view: document.querySelector('#levels-chart .levels-svg')?.getAttribute('viewBox'),
+      states: Object.fromEntries([...document.querySelectorAll('#levels-chart .level-node[data-state] .state-energy')].map(node => [node.closest('[data-state]').dataset.state, `${node.getAttribute('x1')},${node.getAttribute('y1')}`])),
+      names: Object.fromEntries([...document.querySelectorAll('#levels-chart .laser-energy-marker')].map(node => [node.dataset.laserId, node.querySelector('text')?.getAttribute('y')])) });
+    const placed = places();
+    await check(`the ${group} eye: hidden`, SCENE, async () => click(eye));
+    const now = places();
+    if (now.view !== placed.view) failures.push(`the ${group} eye: the chart's size ${placed.view} -> ${now.view}`);
+    for (const [key, at] of [...Object.entries(now.states), ...Object.entries(now.names)]) { const was = placed.states[key] ?? placed.names[key]; if (was !== at) failures.push(`the ${group} eye: ${key} moved ${was} -> ${at}`); }
+    if (eye.getAttribute('aria-pressed') !== 'true') failures.push(`the ${group} eye does not say hidden`);
+    if (group === 'reference') {
+      if (marks('reference').length) failures.push('参考 hidden: a reference laser arrow drawn');
+      if (document.querySelector('#levels-chart .reference-node') || [...document.querySelectorAll('#levels-chart text')].some(node => node.textContent === '参考能级')) failures.push('参考 hidden: the reference levels drawn');
+    } else if (group === 'laser' && (!before || marks('laser').length >= before)) failures.push(`激光 hidden: the lasers' arrows ${before} -> ${marks('laser').length}`);
+    await check(`the ${group} eye: shown again`, SCENE, async () => click(eye));
+    if (group === 'reference' && !document.querySelector('#levels-chart .reference-node')) failures.push('参考 shown again: no reference level');
+  }
+}
 // 布居演化's controls: the curves' disclosure opened, a curve ticked, the chart's quantity and its scale switched.
 const DYNAMICS = [...FRAME, '.tab-page:not([hidden]) .dynamics-controls', '.tab-page:not([hidden]) .dynamics-controls > *', '.tab-page:not([hidden]) .page-title > *'];
 show('布居演化'); await frames();
@@ -103,6 +133,16 @@ for (const index of [1, 0]) await check(`the chart quantity ${index}`, DYNAMICS,
 show('方向与偏振'); await frames();
 for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`, [...FRAME, '.tab-page:not([hidden]) .space-legend', '.tab-page:not([hidden]) .atom-space3d'],
   async () => click(document.querySelectorAll('.tab-page:not([hidden]) .space-legend button')[index]));
+// 激光 hidden: the lasers leave the 3D view's legend (and its picture); the tweezer stays.
+{
+  const legendLasers = () => [...document.querySelectorAll('.tab-page:not([hidden]) .space-legend [data-laser-id]')].map(node => node.textContent.trim());
+  const before = legendLasers();
+  await check('the laser eye: hidden on the 3D page', [...FRAME, '.tab-page:not([hidden]) .atom-space3d', '.scene-panel .title-row > *'], async () => click(document.querySelector('#laser-eye')));
+  const after = legendLasers();
+  if (!(after.length === 1 && before.length > 1)) failures.push(`激光 hidden: the 3D legend lists ${before.length} -> ${after.length} beams (${after.join(', ')})`);
+  click(document.querySelector('#laser-eye')); await frames();
+  if (legendLasers().length !== before.length) failures.push('激光 shown again: the 3D legend did not come back');
+}
 show('能级与跃迁'); await frames();
 // The status line: a solve's course and the model-scope mark come and go on it, its height and the workspace staying.
 if (!document.querySelector('#status #solve-progress') || !document.querySelector('#status #model-scope') || document.querySelector('.status-band, .model-scope:not(#model-scope)'))

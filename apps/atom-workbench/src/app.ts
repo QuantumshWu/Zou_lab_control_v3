@@ -33,7 +33,7 @@ import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
 import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
-import {lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
+import {lightGroup,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
@@ -122,11 +122,11 @@ root.innerHTML=`<div class="workbench">
  <div class="title-row panel-heading"><span class="heading">实验场景</span><span class="spacer"></span><span id="toggle-scene-slot"></span></div>
  <div class="title-row object-heading"><span class="heading">磁场</span><span class="object-count" id="field-count"></span><span class="spacer"></span><span id="add-field-slot"></span></div>
  <div id="field-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">激光</span><span class="object-count" id="laser-count"></span><span class="spacer"></span><span id="add-laser-slot"></span></div>
+ <div class="title-row object-heading"><span class="heading">激光</span><span class="object-count" id="laser-count"></span><span class="spacer"></span><span id="laser-eye-slot"></span><span id="add-laser-slot"></span></div>
  <div id="laser-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">光镊</span></div>
+ <div class="title-row object-heading"><span class="heading">光镊</span><span class="spacer"></span><span id="tweezer-eye-slot"></span><span class="add-object-gap"></span></div>
  <div id="tweezer-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">参考</span><span class="object-count" id="reference-count"></span><span class="spacer"></span><span id="add-reference-slot"></span></div>
+ <div class="title-row object-heading"><span class="heading">参考</span><span class="object-count" id="reference-count"></span><span class="spacer"></span><span id="reference-eye-slot"></span><span id="add-reference-slot"></span></div>
  <div id="reference-list" class="scene-list"></div>
  <span id="initial-shortcut-slot"></span>
  <div class="state-selector"><div class="title-row object-heading"><span class="heading">初态</span></div><div id="initial-state-controls" class="initial-controls"></div></div>
@@ -223,6 +223,20 @@ toggleScene.root.append(element('span','scene-chevron'));$('toggle-scene-slot').
 const addField=command('＋',()=>addObject('field'),{role:'quiet',glyph:true,title:'添加磁场'});addField.root.id='add-field';addField.root.setAttribute('aria-label','添加磁场');$('add-field-slot').replaceWith(addField.root);
 const addLaser=command('＋',()=>addObject('laser'),{role:'quiet',glyph:true,title:'添加激光'});addLaser.root.id='add-laser';addLaser.root.setAttribute('aria-label','添加激光');$('add-laser-slot').replaceWith(addLaser.root);
 const addReference=command('＋',()=>new Menu([{label:'参考激光',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
+// Each group's eye (激光, 光镊, 参考): its marks shown or hidden in the levels chart and the 3D view -- display only, in no
+// request, no cache key and no file; a scene opened or new shows every group. The button is always there, one width.
+const hiddenGroups=new Set<LightGroup>();
+const groupEyes=(['laser','tweezer','reference'] as const).map(group=>{
+  const eye=command('',()=>{if(!hiddenGroups.delete(group))hiddenGroups.add(group);showGroupEyes();renderResults(false);},{role:'quiet',square:true,title:group==='reference'?'在能级图中显示或隐藏这一组':'在能级图和 3D 图中显示或隐藏这一组'});
+  eye.root.id=`${group}-eye`;eye.root.classList.add('group-eye');eye.root.dataset.group=group;eye.root.append(element('span','eye-mark'));
+  $(`${group}-eye-slot`).replaceWith(eye.root);return {group,eye};
+});
+function showGroupEyes():void{
+  for(const {group,eye} of groupEyes){const hidden=hiddenGroups.has(group);eye.root.classList.toggle('hidden-group',hidden);eye.root.setAttribute('aria-pressed',String(hidden));eye.root.setAttribute('aria-label',`${hidden?'显示':'隐藏'}${{laser:'激光',tweezer:'光镊',reference:'参考'}[group]}`);}
+}
+/** A beam is drawn (levels chart, 3D view, its legend) unless its group is hidden. */
+function beamShown(light:Laser):boolean{return !hiddenGroups.has(lightGroup(scene,light));}
+showGroupEyes();
 const initialShortcut=command('ψ₀',()=>toggleScenePanel(true),{role:'quiet',square:true});initialShortcut.root.classList.add('scene-initial-shortcut');initialShortcut.root.setAttribute('aria-label','选择初态');$('initial-shortcut-slot').replaceWith(initialShortcut.root);
 // The inspector's heading: the selected object's name, edited where it stands, and Close.
 const inspectorName=new InlineName(name=>renameSelected(name),'对象名称','heading');$('inspector-name-slot').replaceWith(inspectorName.root);
@@ -1599,7 +1613,7 @@ function renderSpaceLegend(a:Analysis):void{
   const isSelected=(kind:'field'|'laser',id:string)=>kind==='laser'&&selection.kind==='tweezer'?scene.tweezer.beam.id===id:selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
-  for(const l of lights(scene).filter(l=>l.enabled))
+  for(const l of lights(scene).filter(l=>l.enabled&&beamShown(l)))
     items.push(`<button class="quiet legend-item${isSelected('laser',l.id)?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}</span></button>`);
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
@@ -1639,7 +1653,7 @@ function renderResults(allowSolve=true):void{
     summary(`钟跃迁 ${Number.isFinite(clockGap)?withUnit(clockGap/1000,'GHz',{places:6}):'未定义'}`,fieldPart);
     const {tag,warning}=shiftTag(a);setText('shift-tag',tag);$('shift-tag').title='能级图计入的外场';setText('shift-warning',warning);$('shift-warning').hidden=!warning;$('shift-warning').title=warning?'离共振太近，没有静态光移':'';
     renderSelection(a,laser);
-    levelsChart$.innerHTML=levelsChart(scene,a,laser,{line:spectral,labelled:labelled(stateLabels),initialId:singleInitialId(),populations:snapshot.populations,meanPopulations:meanPopulationsInView(a),populationLabel:snapshot.label,viewportWidth:levelsChart$.clientWidth});
+    levelsChart$.innerHTML=levelsChart(scene,a,laser,{line:spectral,labelled:labelled(stateLabels),initialId:singleInitialId(),populations:snapshot.populations,meanPopulations:meanPopulationsInView(a),populationLabel:snapshot.label,viewportWidth:levelsChart$.clientWidth,hidden:hiddenGroups});
     // The cards' hover words say their populations (and an estimated error outside the tolerance) from the start.
     paintLevelPopulations(snapshot);
     const table=transitionTable(transitions);
@@ -1652,7 +1666,7 @@ function renderResults(allowSolve=true):void{
     summary(fieldPart);
     spaceViews.setWithheld('k',!laser||!pol);
     const spaceSelection:SpaceSelection=selection.kind==='field'||selection.kind==='laser'?{kind:selection.kind,id:selection.id}:selection.kind==='tweezer'?{kind:'laser',id:scene.tweezer.beam.id}:{kind:'none',id:''};
-    const host=$('space-chart');if(!spaceMount.isConnected)host.replaceChildren(spaceMount);if(!spaceRenderer)spaceRenderer=renderSpace3D(spaceMount,scene,a,spaceSelection,{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);}});else spaceRenderer.update(scene,a,spaceSelection);
+    const host=$('space-chart');if(!spaceMount.isConnected)host.replaceChildren(spaceMount);if(!spaceRenderer)spaceRenderer=renderSpace3D(spaceMount,scene,a,spaceSelection,{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);},beamShown});else spaceRenderer.update(scene,a,spaceSelection);
     renderSpaceLegend(a);
   }
   renderResultDetails();
@@ -1665,7 +1679,7 @@ function renderResults(allowSolve=true):void{
 function replaceScene(next:Scene,text:string):void{
   unitDrafts.clear();fieldProblems.clear();solver.cancel();solverRevision++;clearTimeout(solverTimer);lastCheckpoint=undefined;course=undefined;requestedKey='';requestedKind=undefined;running=undefined;stoppedKey='';solverError='';solverBusy=false;solverQueued=false;controlsKey='';trajectories.clear();means.clear();
   disposeTrees($('levels-details'));$('levels-details').replaceChildren();$('selection-readout').dataset.selectionKey='';
-  normalizeScene(next);scene=next;scanSection.reset();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));
+  normalizeScene(next);scene=next;scanSection.reset();hiddenGroups.clear();showGroupEyes();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));
   selection=firstObject(scene);
   renderInitial();renderObjects();renderInspector();markBaseline();update();note(text);
 }

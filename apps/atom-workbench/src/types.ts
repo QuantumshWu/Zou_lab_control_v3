@@ -232,6 +232,11 @@ export type LightScene=Pick<Scene,'lasers'>&Partial<Pick<Scene,'tweezer'>>;
 export function lights(scene:LightScene):Laser[]{
   const t=scene.tweezer;return t?[t.beam,...scene.lasers]:scene.lasers;
 }
+/** The scene list's groups of lights -- 激光, 光镊, 参考 (the reference lasers and levels) --, each of which the views can
+ * hide (ui-design.md §1.7): display only, in no request and no file. */
+export type LightGroup='laser'|'tweezer'|'reference';
+/** A beam's group: the tweezer's, else the lasers'. */
+export function lightGroup(scene:LightScene,light:Laser):Exclude<LightGroup,'reference'>{return scene.tweezer?.beam.id===light.id?'tweezer':'laser';}
 /** The population accuracy of every solve: an absolute error of 0.05 in probability units (5%), the solver's own
  * target (rust-solver/motion-core units.rs `POPULATION_TARGET`); a result states the target it was run to. */
 export const POPULATION_TOLERANCE=.05;
