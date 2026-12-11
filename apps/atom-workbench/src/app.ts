@@ -47,7 +47,7 @@ import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
 import {ScanSection} from './scan-section.js';
 import {SCAN_SIGNALS} from './scan.js';
-import {incidentTransitions,laserEmits,laserReferenceStateId,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
+import {incidentTransitions,laserEmits,laserReferenceStateId,referenceBeam,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
 import {escapeHtml as esc,levelsChart,number} from './charts.js';
 import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
 import {math} from './math.js';
@@ -222,7 +222,7 @@ const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});
 toggleScene.root.append(element('span','scene-chevron'));$('toggle-scene-slot').replaceWith(toggleScene.root);
 const addField=command('＋',()=>addObject('field'),{role:'quiet',glyph:true,title:'添加磁场'});addField.root.id='add-field';addField.root.setAttribute('aria-label','添加磁场');$('add-field-slot').replaceWith(addField.root);
 const addLaser=command('＋',()=>addObject('laser'),{role:'quiet',glyph:true,title:'添加激光'});addLaser.root.id='add-laser';addLaser.root.setAttribute('aria-label','添加激光');$('add-laser-slot').replaceWith(addLaser.root);
-const addReference=command('＋',()=>new Menu([{label:'参考频率',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
+const addReference=command('＋',()=>new Menu([{label:'参考激光',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
 const initialShortcut=command('ψ₀',()=>toggleScenePanel(true),{role:'quiet',square:true});initialShortcut.root.classList.add('scene-initial-shortcut');initialShortcut.root.setAttribute('aria-label','选择初态');$('initial-shortcut-slot').replaceWith(initialShortcut.root);
 // The inspector's heading: the selected object's name, edited where it stands, and Close.
 const inspectorName=new InlineName(name=>renameSelected(name),'对象名称','heading');$('inspector-name-slot').replaceWith(inspectorName.root);
@@ -249,15 +249,12 @@ function activeLaser(_line?:SpectralLine):Laser|undefined{
 }
 /** The selected beam: a laser of the list, or the tweezer's. */
 function selectedLight():Laser|undefined{return selection.kind==='tweezer'?scene.tweezer.beam:selection.kind==='laser'?scene.lasers.find(l=>l.id===selection.id):undefined;}
-/** A beam picked where it is drawn (a chart's arrow, the 3D view, a legend): its laser, or the tweezer for either of its beams. */
+/** A beam picked where it is drawn (a chart's arrow, the 3D view, a legend): its laser, the tweezer for either of its
+ * beams, or a reference laser (drawn in the levels chart as a laser is). */
 function pickLight(id:string):void{
   if(scene.tweezer.beam.id===id)pick({kind:'tweezer',id:scene.tweezer.beam.id});
   else if(scene.lasers.some(l=>l.id===id))pick({kind:'laser',id});
-}
-/** A reference frequency as the levels chart reads a beam: its frequency, no intensity, no geometry. */
-function referenceBeam(r:ReferenceFrequency):Laser{
-  return {id:r.id,name:r.name,enabled:true,line:r.frequencyAnchor?.line??'D2',frequency:r.frequency,frequencyUnit:r.frequencyUnit,frequencyAnchor:r.frequencyAnchor,showLightShift:false,
-    intensityMode:'intensity',intensityMWcm2:0,powerUnit:'mW',waistUnit:'μm',intensityUnit:'mW/cm²',direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0};
+  else if(scene.referenceFrequencies.some(r=>r.id===id))pick({kind:'reference',id});
 }
 /** The selected beam itself, not a reference frequency read as one. */
 function selectedBeam(l:Laser|undefined):boolean{return !!l&&lights(scene).includes(l);}
@@ -450,7 +447,7 @@ function unlinkPhotons(kind:'laser'|'reference',id:string):void{
 }
 async function removeReference(kind:'reference'|'level',id:string):Promise<void>{
   const object=kind==='reference'?scene.referenceFrequencies.find(r=>r.id===id):scene.references.find(r=>r.id===id);if(!object)return;
-  const noun=kind==='reference'?'参考频率':'参考能级',following=kind==='reference'?[...lights(scene),...scene.referenceFrequencies].filter(o=>o.frequency&&'base' in o.frequency&&o.frequency.base.kind==='reference'&&o.frequency.base.id===id).map(o=>o.name):[];
+  const noun=kind==='reference'?'参考激光':'参考能级',following=kind==='reference'?[...lights(scene),...scene.referenceFrequencies].filter(o=>o.frequency&&'base' in o.frequency&&o.frequency.base.kind==='reference'&&o.frequency.base.id===id).map(o=>o.name):[];
   const linked=kind==='reference'?scene.references.filter(r=>r.photon?.source.kind==='reference'&&r.photon.source.id===id).map(r=>r.name):[];
   const consequences=[following.length?`${following.join('、')}不再跟随它，频率不变`:'',linked.length?`${linked.join('、')}不再链接它，能量不变`:''].filter(Boolean).join('；');
   if(!await confirm(`删除${noun}`,`删除「${object.name}」？${consequences?consequences+'。':''}无法撤销。`,{confirmText:'删除',cancelText:'取消',kind:'warning'}))return;
@@ -492,7 +489,7 @@ function directionDetail(d:Direction):string{
 }
 function nextObjectName(prefix:string,objects:{name:string}[]):string{const used=new Set(objects.map(o=>o.name));let n=1;while(used.has(`${prefix} ${n}`))n++;return `${prefix} ${n}`;}
 function addObject(kind:ObjectKind):void{
-  if(kind==='reference'){if(scene.referenceFrequencies.length>=8){note('最多 8 个参考频率','warning');return;}const id=`frequency-${Date.now()}`;scene.referenceFrequencies.push({id,name:nextObjectName('参考频率',scene.referenceFrequencies),frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0},frequencyUnit:'MHz'});resolveSceneFrequencies(scene);select({kind:'reference',id});update();return;}
+  if(kind==='reference'){if(scene.referenceFrequencies.length>=8){note('最多 8 个参考激光','warning');return;}const id=`frequency-${Date.now()}`;scene.referenceFrequencies.push({id,name:nextObjectName('参考激光',scene.referenceFrequencies),frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0},frequencyUnit:'MHz'});resolveSceneFrequencies(scene);select({kind:'reference',id});update();return;}
   if(kind==='level'){
     // From the selected beam's origin, one of its photons up (or down): the old 取激光终点, now a link.
     if(scene.references.length>=12){note('最多 12 个参考能级','warning');return;}const id=`reference-${Date.now()}`,beam=selectedBeam(activeLaser())?activeLaser():undefined,origin=beam?referenceStateId(beam):initialId();
@@ -824,7 +821,7 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   const fields=inspectorFields,after=()=>{renderObjects();renderInspector();update();};
   bindField(fields,f,'inspector',()=>({name:'level-anchor',label:'锚点',kind:'choice',tree:stateTree(allLevels()),value:r.anchorId}),v=>{if(!getLevel(String(v)))throw new Error('锚点必须是真实原子态');r.anchorId=String(v);},{after});
   bindField(fields,f,'inspector',()=>({name:'level-mode',label:'锚点能量',kind:'choice',segmented:true,choices:[['follow','随锚点'],['zero-field','固定零场']],value:r.anchorMode??'follow'}),v=>{r.anchorMode=v as 'follow'|'zero-field';},{after});
-  const sources=[{heading:'激光',leaves:lights(scene).map(l=>({key:`laser:${l.id}`,label:l.name,text:l.name}))},...(scene.referenceFrequencies.length?[{heading:'参考频率',leaves:scene.referenceFrequencies.map(o=>({key:`reference:${o.id}`,label:o.name,text:o.name}))}]:[])];
+  const sources=[{heading:'激光',leaves:lights(scene).map(l=>({key:`laser:${l.id}`,label:l.name,text:l.name}))},...(scene.referenceFrequencies.length?[{heading:'参考激光',leaves:scene.referenceFrequencies.map(o=>({key:`reference:${o.id}`,label:o.name,text:o.name}))}]:[])];
   bindField(fields,f,'inspector',()=>({name:'level-photon',label:'光子',kind:'choice',tree:sources,allow_none:true,placeholder:'无',value:r.photon?`${r.photon.source.kind}:${r.photon.source.id}`:null,description:'能级随它的频率移动'}),
     v=>{if(v===null||v===''){if(r.photon){const nu=photonFrequencyMHz(r,scene)??0;r.offsetMHz+=r.photon.direction==='emit'?-nu:nu;delete r.photon;}return;}
       const [kind,...rest]=String(v).split(':'),id=rest.join(':');if((kind!=='laser'&&kind!=='reference')||!objectOf(scene,String(v)))throw new Error('未知的光子来源');r.photon={source:{kind,id},direction:r.photon?.direction??'absorb'};},{after});

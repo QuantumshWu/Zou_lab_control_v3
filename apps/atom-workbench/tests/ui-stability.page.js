@@ -77,6 +77,21 @@ if (!document.querySelector('#label-first select')?.value) failures.push('a tran
   if (toolbar?.querySelector('#population-kind')?.textContent.trim() !== '静止原子 p̄') failures.push('the levels toolbar does not say 静止原子 p̄');
 }
 await check('the time segmented', ALL, async () => { const segment = [...document.querySelectorAll('.tab-page:not([hidden]) .population-toolbar .segmented button')].at(-1); if (segment) click(segment); });
+// A reference laser (参考激光) added through 参考's ＋ menu is drawn in the levels chart as a laser is, dashed; a click on
+// its arrow selects it.
+{
+  document.querySelector('#add-reference').click(); await frames();
+  const item = [...document.querySelectorAll('.menu-item')].find(node => node.textContent.trim() === '参考激光');
+  if (!item) failures.push('参考 ＋: no 参考激光 item'); else { item.click(); await frames(); }
+  const arrow = document.querySelector('#levels-chart .reference-laser-marker line[stroke-dasharray]');
+  if (!arrow) failures.push('a reference laser: no dashed arrow in the levels chart');
+  else {
+    click(document.querySelector('#levels-chart .levels-svg')); await frames();
+    if (document.querySelector('#levels-chart .reference-laser-marker.active')) failures.push('a reference laser: still selected after a click on empty space');
+    click(document.querySelector('#levels-chart .reference-laser-marker')); await frames();
+    if (!document.querySelector('#levels-chart .reference-laser-marker.active')) failures.push('a reference laser: its arrow clicked does not select it');
+  }
+}
 // 布居演化's controls: the curves' disclosure opened, a curve ticked, the chart's quantity and its scale switched.
 const DYNAMICS = [...FRAME, '.tab-page:not([hidden]) .dynamics-controls', '.tab-page:not([hidden]) .dynamics-controls > *', '.tab-page:not([hidden]) .page-title > *'];
 show('布居演化'); await frames();
