@@ -851,7 +851,8 @@ fn gesture_pipeline_matches() {
         }
     }
     assert!(events > 5_000, "{events}");
-    assert!(beyond_oracle < 30, "{beyond_oracle} sequences left the v2 oracle at a trembling click");
+    // The corpus is fixed: exactly these 14 of its 450 sequences tremble inside the radius (counted when the rule changed).
+    assert_eq!(beyond_oracle, 14, "sequences that left the v2 oracle at a trembling click");
 }
 
 /// The one click-versus-drag rule on a selector press: a click until the
