@@ -33,7 +33,7 @@ import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
 import {STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
-import {lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE} from './types.js';
+import {lightGroup,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
@@ -47,7 +47,7 @@ import {DynamicsClient,type SolverFailureRecord} from './solver-client.js';
 import {startupScene,validateScene} from './scene-file.js';
 import {ScanSection} from './scan-section.js';
 import {SCAN_SIGNALS} from './scan.js';
-import {incidentTransitions,laserEmits,laserReferenceStateId,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
+import {incidentTransitions,laserEmits,laserReferenceStateId,referenceBeam,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
 import {escapeHtml as esc,levelsChart,number} from './charts.js';
 import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
 import {math} from './math.js';
@@ -57,7 +57,6 @@ import {LOSS_CURVE,PLOT_LABELS,POPULATION_GROUPS,populationDisplayIds,withPopula
 import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS} from './duration.js';
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
-import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
@@ -75,7 +74,6 @@ type ObjectKind=Exclude<Selection['kind'],'none'>;
 const APP_TITLE='Rb87 实验工作台';
 const STORAGE='rb87-workbench-demo-v4',root=document.querySelector<HTMLDivElement>('#app')!;
 let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})(),STORAGE),view:View='levels',spectral:SpectralLine='D2',selection:Selection=firstObject(scene);
-let populationMode:'mean'|'time'='mean',populationTimeIndex=-1;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
 type MotionView='populations'|'temperature'|'momentum'|'position';
@@ -124,11 +122,11 @@ root.innerHTML=`<div class="workbench">
  <div class="title-row panel-heading"><span class="heading">实验场景</span><span class="spacer"></span><span id="toggle-scene-slot"></span></div>
  <div class="title-row object-heading"><span class="heading">磁场</span><span class="object-count" id="field-count"></span><span class="spacer"></span><span id="add-field-slot"></span></div>
  <div id="field-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">激光</span><span class="object-count" id="laser-count"></span><span class="spacer"></span><span id="add-laser-slot"></span></div>
+ <div class="title-row object-heading"><span class="heading">激光</span><span class="object-count" id="laser-count"></span><span class="spacer"></span><span id="laser-eye-slot"></span><span id="add-laser-slot"></span></div>
  <div id="laser-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">光镊</span></div>
+ <div class="title-row object-heading"><span class="heading">光镊</span><span class="spacer"></span><span id="tweezer-eye-slot"></span><span class="add-object-gap"></span></div>
  <div id="tweezer-list" class="scene-list"></div>
- <div class="title-row object-heading"><span class="heading">参考</span><span class="object-count" id="reference-count"></span><span class="spacer"></span><span id="add-reference-slot"></span></div>
+ <div class="title-row object-heading"><span class="heading">参考</span><span class="object-count" id="reference-count"></span><span class="spacer"></span><span id="reference-eye-slot"></span><span id="add-reference-slot"></span></div>
  <div id="reference-list" class="scene-list"></div>
  <span id="initial-shortcut-slot"></span>
  <div class="state-selector"><div class="title-row object-heading"><span class="heading">初态</span></div><div id="initial-state-controls" class="initial-controls"></div></div>
@@ -223,7 +221,21 @@ const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});
 toggleScene.root.append(element('span','scene-chevron'));$('toggle-scene-slot').replaceWith(toggleScene.root);
 const addField=command('＋',()=>addObject('field'),{role:'quiet',glyph:true,title:'添加磁场'});addField.root.id='add-field';addField.root.setAttribute('aria-label','添加磁场');$('add-field-slot').replaceWith(addField.root);
 const addLaser=command('＋',()=>addObject('laser'),{role:'quiet',glyph:true,title:'添加激光'});addLaser.root.id='add-laser';addLaser.root.setAttribute('aria-label','添加激光');$('add-laser-slot').replaceWith(addLaser.root);
-const addReference=command('＋',()=>new Menu([{label:'参考频率',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
+const addReference=command('＋',()=>new Menu([{label:'参考激光',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
+// Each group's eye (激光, 光镊, 参考): its marks shown or hidden in the levels chart and the 3D view -- display only, in no
+// request, no cache key and no file; a scene opened or new shows every group. The button is always there, one width.
+const hiddenGroups=new Set<LightGroup>();
+const groupEyes=(['laser','tweezer','reference'] as const).map(group=>{
+  const eye=command('',()=>{if(!hiddenGroups.delete(group))hiddenGroups.add(group);showGroupEyes();renderResults(false);},{role:'quiet',square:true,title:group==='reference'?'在能级图中显示或隐藏这一组':'在能级图和 3D 图中显示或隐藏这一组'});
+  eye.root.id=`${group}-eye`;eye.root.classList.add('group-eye');eye.root.dataset.group=group;eye.root.append(element('span','eye-mark'));
+  $(`${group}-eye-slot`).replaceWith(eye.root);return {group,eye};
+});
+function showGroupEyes():void{
+  for(const {group,eye} of groupEyes){const hidden=hiddenGroups.has(group);eye.root.classList.toggle('hidden-group',hidden);eye.root.setAttribute('aria-pressed',String(hidden));eye.root.setAttribute('aria-label',`${hidden?'显示':'隐藏'}${{laser:'激光',tweezer:'光镊',reference:'参考'}[group]}`);}
+}
+/** A beam is drawn (levels chart, 3D view, its legend) unless its group is hidden. */
+function beamShown(light:Laser):boolean{return !hiddenGroups.has(lightGroup(scene,light));}
+showGroupEyes();
 const initialShortcut=command('ψ₀',()=>toggleScenePanel(true),{role:'quiet',square:true});initialShortcut.root.classList.add('scene-initial-shortcut');initialShortcut.root.setAttribute('aria-label','选择初态');$('initial-shortcut-slot').replaceWith(initialShortcut.root);
 // The inspector's heading: the selected object's name, edited where it stands, and Close.
 const inspectorName=new InlineName(name=>renameSelected(name),'对象名称','heading');$('inspector-name-slot').replaceWith(inspectorName.root);
@@ -250,15 +262,12 @@ function activeLaser(_line?:SpectralLine):Laser|undefined{
 }
 /** The selected beam: a laser of the list, or the tweezer's. */
 function selectedLight():Laser|undefined{return selection.kind==='tweezer'?scene.tweezer.beam:selection.kind==='laser'?scene.lasers.find(l=>l.id===selection.id):undefined;}
-/** A beam picked where it is drawn (a chart's arrow, the 3D view, a legend): its laser, or the tweezer for either of its beams. */
+/** A beam picked where it is drawn (a chart's arrow, the 3D view, a legend): its laser, the tweezer for either of its
+ * beams, or a reference laser (drawn in the levels chart as a laser is). */
 function pickLight(id:string):void{
   if(scene.tweezer.beam.id===id)pick({kind:'tweezer',id:scene.tweezer.beam.id});
   else if(scene.lasers.some(l=>l.id===id))pick({kind:'laser',id});
-}
-/** A reference frequency as the levels chart reads a beam: its frequency, no intensity, no geometry. */
-function referenceBeam(r:ReferenceFrequency):Laser{
-  return {id:r.id,name:r.name,enabled:true,line:r.frequencyAnchor?.line??'D2',frequency:r.frequency,frequencyUnit:r.frequencyUnit,frequencyAnchor:r.frequencyAnchor,showLightShift:false,
-    intensityMode:'intensity',intensityMWcm2:0,powerUnit:'mW',waistUnit:'μm',intensityUnit:'mW/cm²',direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0};
+  else if(scene.referenceFrequencies.some(r=>r.id===id))pick({kind:'reference',id});
 }
 /** The selected beam itself, not a reference frequency read as one. */
 function selectedBeam(l:Laser|undefined):boolean{return !!l&&lights(scene).includes(l);}
@@ -451,7 +460,7 @@ function unlinkPhotons(kind:'laser'|'reference',id:string):void{
 }
 async function removeReference(kind:'reference'|'level',id:string):Promise<void>{
   const object=kind==='reference'?scene.referenceFrequencies.find(r=>r.id===id):scene.references.find(r=>r.id===id);if(!object)return;
-  const noun=kind==='reference'?'参考频率':'参考能级',following=kind==='reference'?[...lights(scene),...scene.referenceFrequencies].filter(o=>o.frequency&&'base' in o.frequency&&o.frequency.base.kind==='reference'&&o.frequency.base.id===id).map(o=>o.name):[];
+  const noun=kind==='reference'?'参考激光':'参考能级',following=kind==='reference'?[...lights(scene),...scene.referenceFrequencies].filter(o=>o.frequency&&'base' in o.frequency&&o.frequency.base.kind==='reference'&&o.frequency.base.id===id).map(o=>o.name):[];
   const linked=kind==='reference'?scene.references.filter(r=>r.photon?.source.kind==='reference'&&r.photon.source.id===id).map(r=>r.name):[];
   const consequences=[following.length?`${following.join('、')}不再跟随它，频率不变`:'',linked.length?`${linked.join('、')}不再链接它，能量不变`:''].filter(Boolean).join('；');
   if(!await confirm(`删除${noun}`,`删除「${object.name}」？${consequences?consequences+'。':''}无法撤销。`,{confirmText:'删除',cancelText:'取消',kind:'warning'}))return;
@@ -493,7 +502,7 @@ function directionDetail(d:Direction):string{
 }
 function nextObjectName(prefix:string,objects:{name:string}[]):string{const used=new Set(objects.map(o=>o.name));let n=1;while(used.has(`${prefix} ${n}`))n++;return `${prefix} ${n}`;}
 function addObject(kind:ObjectKind):void{
-  if(kind==='reference'){if(scene.referenceFrequencies.length>=8){note('最多 8 个参考频率','warning');return;}const id=`frequency-${Date.now()}`;scene.referenceFrequencies.push({id,name:nextObjectName('参考频率',scene.referenceFrequencies),frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0},frequencyUnit:'MHz'});resolveSceneFrequencies(scene);select({kind:'reference',id});update();return;}
+  if(kind==='reference'){if(scene.referenceFrequencies.length>=8){note('最多 8 个参考激光','warning');return;}const id=`frequency-${Date.now()}`;scene.referenceFrequencies.push({id,name:nextObjectName('参考激光',scene.referenceFrequencies),frequency:{base:{kind:'transition',line:'D2',Fg:2,Fe:3},offsetMHz:0},frequencyUnit:'MHz'});resolveSceneFrequencies(scene);select({kind:'reference',id});update();return;}
   if(kind==='level'){
     // From the selected beam's origin, one of its photons up (or down): the old 取激光终点, now a link.
     if(scene.references.length>=12){note('最多 12 个参考能级','warning');return;}const id=`reference-${Date.now()}`,beam=selectedBeam(activeLaser())?activeLaser():undefined,origin=beam?referenceStateId(beam):initialId();
@@ -823,7 +832,7 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   const fields=inspectorFields,after=()=>{renderObjects();renderInspector();update();};
   bindField(fields,f,'inspector',()=>({name:'level-anchor',label:'锚点',kind:'choice',tree:stateTree(allLevels()),value:r.anchorId}),v=>{if(!getLevel(String(v)))throw new Error('锚点必须是真实原子态');r.anchorId=String(v);},{after});
   bindField(fields,f,'inspector',()=>({name:'level-mode',label:'锚点能量',kind:'choice',segmented:true,choices:[['follow','随锚点'],['zero-field','固定零场']],value:r.anchorMode??'follow'}),v=>{r.anchorMode=v as 'follow'|'zero-field';},{after});
-  const sources=[{heading:'激光',leaves:lights(scene).map(l=>({key:`laser:${l.id}`,label:l.name,text:l.name}))},...(scene.referenceFrequencies.length?[{heading:'参考频率',leaves:scene.referenceFrequencies.map(o=>({key:`reference:${o.id}`,label:o.name,text:o.name}))}]:[])];
+  const sources=[{heading:'激光',leaves:lights(scene).map(l=>({key:`laser:${l.id}`,label:l.name,text:l.name}))},...(scene.referenceFrequencies.length?[{heading:'参考激光',leaves:scene.referenceFrequencies.map(o=>({key:`reference:${o.id}`,label:o.name,text:o.name}))}]:[])];
   bindField(fields,f,'inspector',()=>({name:'level-photon',label:'光子',kind:'choice',tree:sources,allow_none:true,placeholder:'无',value:r.photon?`${r.photon.source.kind}:${r.photon.source.id}`:null,description:'能级随它的频率移动'}),
     v=>{if(v===null||v===''){if(r.photon){const nu=photonFrequencyMHz(r,scene)??0;r.offsetMHz+=r.photon.direction==='emit'?-nu:nu;delete r.photon;}return;}
       const [kind,...rest]=String(v).split(':'),id=rest.join(':');if((kind!=='laser'&&kind!=='reference')||!objectOf(scene,String(v)))throw new Error('未知的光子来源');r.photon={source:{kind,id},direction:r.photon?.direction??'absorb'};},{after});
@@ -1032,8 +1041,8 @@ let transitionRows:TransitionRow[]=[];
 function resultPage():View{return view;}
 /** Whether the page shown is one of the scene's own solve (the levels' or the dynamics'): the others ask for none. */
 function showsResult():boolean{return view==='levels'||view==='dynamics';}
-/** The page shows a trajectory: every page but the levels' long-time mode (p̄ alone). */
-function showsTrajectory():boolean{return !(resultPage()==='levels'&&populationMode==='mean');}
+/** The page shows a trajectory: every page but the levels', which shows the atom at rest (p̄ alone). */
+function showsTrajectory():boolean{return resultPage()!=='levels';}
 /** What a mean depends on: the physics and the initial state (not the duration, the samples or T). */
 function meanKey():string{return meanInputsKey(scene,dynamics());}
 /** What a trajectory depends on: the mean's inputs, the duration and the samples (not T). */
@@ -1086,8 +1095,8 @@ function invalidateObsoletePopulation():void{
     root.dataset.populationFresh='false';if(latestAnalysis&&view==='levels')populationToolbar();
   }
 }
-/** The levels chart's populations and their hover words; a value outside its tolerance says its error and that
- * tolerance: the snapshot's own (a motion trajectory's p(t) is tested against 5%), p̄(T)'s ε. */
+/** The levels chart's populations -- p̄(T), the atom at rest -- and their hover words; a value outside the tolerance
+ * says its error and that tolerance. */
 function paintLevelPopulations(snapshot:ReturnType<typeof populationSnapshot>):void{
   const result=currentResult();
   patchLevelPopulations($('levels-chart'),{populations:snapshot.populations,mean:meanPopulationsInView(),label:snapshot.label,meanLabel:meanSymbol(),initialId:singleInitialId(),
@@ -1186,7 +1195,7 @@ function refreshEvolveStart():void{
   evolveStart.hidden=solverBusy&&!!running&&running.kind!=='mean';evolveStart.disabled=scanBusy||!kind;
   const why=scanBusy?'扫描运行中：停止后再计算':refusal?refusal:kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
 }
-/** What the page shows: the mean at T alone in the levels' long-time mode, else the trajectory
+/** What the page shows: the mean at T alone on the levels' page, else the trajectory
  * with the mean at T (or none yet). */
 function currentRecord():SolvedRecord|undefined{
   const mean=cachedMean();if(!showsTrajectory())return mean;
@@ -1211,29 +1220,13 @@ function meanPopulationsInView(a=latestAnalysis):Record<string,number>|undefined
   let entries=projectedPopulationCache.get(a);if(!entries){entries=new WeakMap();projectedPopulationCache.set(a,entries);}if(entries.has(mean))return entries.get(mean)??undefined;
   const projected=projectSpectroscopyPopulations(a,{states:result.states.map(state=>state.id),populations:result.states.map(state=>mean.populations![state.id]??0),density:mean.density,basis:result.states});entries.set(mean,projected);return projected??undefined;
 }
-/** The populations the levels chart is coloured by, what they are, and their estimated error with the tolerance it
- * is tested against: p̄(T)'s (ε), or the chosen sample's (the trajectory's own, `resultTolerance`). */
-function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number}{
+/** The populations the levels chart is coloured by -- p̄(T) of the atom at rest at the focus --, what they are, and
+ * their estimated error with the tolerance it is tested against (ε). */
+function populationSnapshot():{populations?:Record<string,number>;label:string;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number}{
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
   // p̄(T) not within: beyond where its error is a number, unread where it has none.
-  if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};}
-  const index=populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1),timeUs=result.timesUs[index]??0;
-  const tolerance=resultTolerance(result),error=sampleErrors(result)?.[index],beyond=sampleBeyond(result)[index]===true;
-  const accuracy=error===undefined?{}:{error,outside:beyond,unread:error===null,tolerance};
-  // A motion result's populations are the probabilities of being held and in each state; with 丢失 they add up to one.
-  const loss=result.motion?{loss:result.motion.lossProbability[index]!}:{};
-  // p(t) is in the model basis; on the chart's states it reads by id only while the bases'
-  // difference stays within the population accuracy (population-basis.ts).
-  const basisError=resultPage()==='levels'?timeBasisError(result):0;
-  if(!(basisError<=POPULATION_TOLERANCE))return {label:'p(t) 未着色',timeUs};
-  return {populations:Object.fromEntries(Object.entries(result.populations).map(([id,values])=>[id,values[index]??0])),label:`p(${formatNumber(timeUs,{digits:4})} μs)${basisError>1e-6?` · 基差 ≤ ${formatNumber(basisError,{digits:2})}`:''}`,timeUs,...accuracy,...loss};
-}
-/** How much carrying the result's p(t) over to the chart's states by id can change them. */
-const basisErrors=new WeakMap<object,{analysis:Analysis;error:number}>();
-function timeBasisError(result:DynamicsResult,a=latestAnalysis):number{
-  const saved=basisErrors.get(result);if(saved?.analysis===a)return saved.error;
-  const error=idMappingError(result.states,allLevels(a));basisErrors.set(result,{analysis:a,error});return error;
+  const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};
 }
 /** 详情 (ui-design.md §7): the shown result's numbers -- a label and a value each --, its notes, one line each (a
  * failure's reason, what lies outside the model's scope, each error beyond its target, the engine's hints), and a
@@ -1304,13 +1297,10 @@ function openDetails():void{
   if(!showsResult()){view='dynamics';update();}
   resultDetails.open=true;renderResultDetails();requestAnimationFrame(()=>resultDetails.scrollIntoView({block:'nearest'}));
 }
-// The levels page's population row: what the cards are coloured by, the scale and the F totals.
-// FluentComboBox: as wide as its widest choice, whichever is picked (a raw select was as wide as the picked one).
-const populationModeBox=new ComboBox(value=>{populationMode=value as 'mean'|'time';update();});
-const populationMode$=populationModeBox.root;populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','布居着色');
-/** The mode's choices, the long-time one named for what it is (a resting atom's p̄ while motion is on). */
-function showPopulationModes(meanText:string):void{populationModeBox.setChoices([['mean',meanText],['time','时刻 p(t)']]);populationModeBox.value=populationMode;}
-/** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside the mode; there is no t → ∞). p̄(T) is the
+// The levels page's population row: what the cards are coloured by -- the atom at rest at the focus, the motion's
+// trajectory being the 布居演化 page's --, its time T, the scale and the F totals; laid out once, nothing comes or goes.
+const populationKind=element('span','population-label','静止原子 p̄');populationKind.id='population-kind';populationKind.title='原子静止于光镊焦点时内态的布居，不含运动';
+/** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside its label; there is no t → ∞). p̄(T) is the
  * population at t = T with only the fast oscillations around T averaged out, not an average over
  * 0–T. A mean run returns both, so changing T shows the other from the cache. */
 const HORIZONS:[string,number][]=[['1e6',1e6],['1e5',1e5]];
@@ -1321,37 +1311,33 @@ function horizonText(us:number):string{return us===1e6?'1 s':us===1e5?'100 ms':d
  * solver's echo). While no converged mean is here (pending, refused or unresolved), the horizon
  * being asked for. */
 function meanSymbol(result=currentResult()):string{const mean=result?.mean;return `p̄(${horizonText(mean?.converged&&mean.horizonUs!==undefined?mean.horizonUs:dynamics().meanHorizonUs)})`;}
-const populationTime=element('input');populationTime.type='range';populationTime.id='population-time';populationTime.setAttribute('aria-label','布居时间');
-populationTime.oninput=()=>{populationTimeIndex=Number(populationTime.value);update();};
-const populationTimeValue=element('span','population-time-value');populationTimeValue.id='population-time-value';
 const populationLegend=element('span','population-scale');populationLegend.setAttribute('aria-label','布居色标');
 populationLegend.append(element('span','scale-end','0'),element('span','scale-bar'),element('span','scale-end','100%'));
 const populationTotals=element('span','population-data');populationTotals.id='population-data';
-/** Shown in place of the totals when p(t) cannot colour the chart. */
-const populationNote=element('span','population-note');
-/** The coloured populations' estimated error when it exceeds the tolerance: they are shown, marked. */
-const populationAccuracy=element('span','population-accuracy');populationAccuracy.hidden=true;
-$('population-toolbar').append(populationMode$,meanHorizon.root,populationTime,populationTimeValue,populationAccuracy,populationLegend,populationTotals,populationNote);
+/** The coloured populations' estimated error when it exceeds the tolerance (or is unread): they are shown, marked. Its
+ * place is always kept, as wide as the widest words it can say (an error ≥ the 5% tolerance has at most two digits and
+ * one decimal, or 100%); empty while there is nothing to mark; while the next answer is pending its last words stay,
+ * dimmed, until the answer comes. Nothing beside it ever moves. */
+const populationAccuracy=element('span','population-accuracy'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
+populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','population-accuracy-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
+$('population-toolbar').append(populationKind,meanHorizon.root,populationAccuracy,populationLegend,populationTotals);
 function populationToolbar():void{
-  const snap=populationSnapshot(),result=currentResult(),p=snap.populations;
-  if(populationMode$.value!==populationMode)populationMode$.value=populationMode;
-  // With motion on p̄(T) is the internal state's, the atom at rest at the focus: named so.
-  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';showPopulationModes(meanText);
-  populationMode$.title=motionOn()?'p̄ 不含运动：原子静止于焦点':'';
+  const snap=populationSnapshot(),p=snap.populations;
   meanHorizon.setCurrent(HORIZONS.find(([,us])=>us===dynamics().meanHorizonUs)![0]);
-  const timed=populationMode==='time'&&!!result;populationTime.hidden=!timed;populationTimeValue.hidden=!timed;
-  if(timed){const max=String(result.timesUs.length-1),value=String(populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1));if(populationTime.max!==max)populationTime.max=max;if(populationTime.value!==value)populationTime.value=value;populationTimeValue.textContent=durationText(snap.timeUs??0,dynamics().durationUnit);}
   const sum=(filter:(id:string)=>boolean)=>p?Object.entries(p).reduce((total,[id,value])=>total+(filter(id)?value:0),0):undefined;
   const f1=sum(id=>/^ground-1-/.test(id)),f2=sum(id=>/^ground-2-/.test(id)),pe=sum(id=>!id.startsWith('ground-'));
   // Each total in a slot as wide as 100.00%, so a total of another length moves nothing.
-  const markup=`<span class="population-total">F=1 <b class="slot percent">${populationPercent(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${populationPercent(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${populationPercent(pe)}</b></span>`+
-    (p&&snap.loss!==undefined?`<span class="population-total">${LOSS_CURVE.label} <b class="slot percent">${populationPercent(snap.loss)}</b></span>`:'');
+  const markup=`<span class="population-total">F=1 <b class="slot percent">${populationPercent(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${populationPercent(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${populationPercent(pe)}</b></span>`;
   if(populationTotals.innerHTML!==markup)populationTotals.innerHTML=markup;
-  const uncoloured=!!result&&!p&&populationMode==='time';populationNote.textContent=uncoloured?`⚠ ${snap.label}`:'';populationNote.hidden=!uncoloured;populationNote.title=uncoloured?'计算所用的基与能级图的基不同，布居不能按态着色':'';
-  // Marked where the sample's error is above its tolerance, or unread (no number, never taken as within).
+  // Marked where p̄(T)'s error is above its tolerance, or unread (no number, never taken as within).
   const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
   const words=!shown?'':marked&&snap.error!=null?`⚠ 误差 ${errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
-  if(populationAccuracy.textContent!==words)populationAccuracy.textContent=words;populationAccuracy.hidden=!shown;
+  // The mean of these inputs not here yet (no result, or a mean placeholder) and due (not refused, not failed): the last
+  // words stay, dimmed. An answer that is here -- populations or none -- says its own words (none: the place empty).
+  const mean=currentResult()?.mean,pending=(!mean||mean.status==='not-requested')&&!solveRefusal(scene)&&!currentSolverError();
+  populationAccuracy.classList.toggle('stale',pending);
+  if(pending)return;
+  if(populationAccuracyWords.textContent!==words)populationAccuracyWords.textContent=words;
   populationAccuracy.title=!shown?'':`${snap.label} 的误差目标 ${errorPercent(tolerance)}`;
 }
 
@@ -1633,14 +1619,14 @@ function renderSpaceLegend(a:Analysis):void{
   const isSelected=(kind:'field'|'laser',id:string)=>kind==='laser'&&selection.kind==='tweezer'?scene.tweezer.beam.id===id:selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
-  for(const l of lights(scene).filter(l=>l.enabled))
+  for(const l of lights(scene).filter(l=>l.enabled&&beamShown(l)))
     items.push(`<button class="quiet legend-item${isSelected('laser',l.id)?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}</span></button>`);
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
 /** The 3D view (space3d.ts), made once -- at idle after startup, while its page is hidden, so that its WebGL context
  * and shaders are ready before the first visit -- and kept mounted in its page. */
 function spaceRendererFor(a:Analysis):ReturnType<typeof renderSpace3D>{
-  return spaceRenderer??=renderSpace3D(spaceMount,scene,a,spaceSelection(),{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);}});
+  return spaceRenderer??=renderSpace3D(spaceMount,scene,a,spaceSelection(),{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);},beamShown});
 }
 /** The window's selection as the 3D view shows it: the tweezer is its beam. */
 function spaceSelection():SpaceSelection{
@@ -1697,7 +1683,7 @@ function renderResults(allowSolve=true):void{
     summary(`钟跃迁 ${Number.isFinite(clockGap)?withUnit(clockGap/1000,'GHz',{places:6}):'未定义'}`,fieldPart);
     const {tag,warning}=shiftTag(a);setText('shift-tag',tag);$('shift-tag').title='能级图计入的外场';setText('shift-warning',warning);$('shift-warning').hidden=!warning;$('shift-warning').title=warning?'离共振太近，没有静态光移':'';
     renderSelection(a,laser);
-    levelsChart$.innerHTML=levelsChart(scene,a,laser,{line:spectral,labelled:labelled(stateLabels),initialId:singleInitialId(),populations:snapshot.populations,meanPopulations:meanPopulationsInView(a),populationLabel:snapshot.label,viewportWidth:levelsChart$.clientWidth});
+    levelsChart$.innerHTML=levelsChart(scene,a,laser,{line:spectral,labelled:labelled(stateLabels),initialId:singleInitialId(),populations:snapshot.populations,meanPopulations:meanPopulationsInView(a),populationLabel:snapshot.label,viewportWidth:levelsChart$.clientWidth,hidden:hiddenGroups});
     // The cards' hover words say their populations (and an estimated error outside the tolerance) from the start.
     paintLevelPopulations(snapshot);
     const table=transitionTable(transitions);
@@ -1717,7 +1703,7 @@ function renderResults(allowSolve=true):void{
 function replaceScene(next:Scene,text:string):void{
   unitDrafts.clear();fieldProblems.clear();solver.cancel();solverRevision++;clearTimeout(solverTimer);lastCheckpoint=undefined;course=undefined;requestedKey='';requestedKind=undefined;running=undefined;stoppedKey='';solverError='';solverBusy=false;solverQueued=false;controlsKey='';trajectories.clear();means.clear();
   disposeTrees($('levels-details'));$('levels-details').replaceChildren();$('selection-readout').dataset.selectionKey='';
-  normalizeScene(next);scene=next;scanSection.reset();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));populationTimeIndex=-1;
+  normalizeScene(next);scene=next;scanSection.reset();hiddenGroups.clear();showGroupEyes();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));
   selection=firstObject(scene);
   renderInitial();renderObjects();renderInspector();markBaseline();update();note(text);
 }

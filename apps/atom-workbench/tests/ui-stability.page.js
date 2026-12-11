@@ -70,9 +70,80 @@ if (!transitionRows().length) failures.push('跃迁矩元: no rows');
 for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click((transitionRows()[at] ?? transitionRows().at(-1)).firstElementChild));
 if (!document.querySelector('#label-first select')?.value) failures.push('a transition picked: its pair not labelled');
 // The population controls.
-await check('the population colouring switched', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
-await check('the population colouring switched back', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
+// The levels page shows the atom at rest only: its toolbar names it and has no mode chooser and no time slider.
+{
+  const toolbar = document.querySelector('.tab-page:not([hidden]) .population-toolbar');
+  if (toolbar?.querySelector('select, input[type=range]')) failures.push('the levels toolbar has a mode chooser or a slider');
+  if (toolbar?.querySelector('#population-kind')?.textContent.trim() !== '静止原子 p̄') failures.push('the levels toolbar does not say 静止原子 p̄');
+}
+// A result arriving and its accuracy warning coming, changing, waiting dimmed for the next answer and going: no solver
+// here, so the toolbar is set as populationToolbar sets it (the warning's words, its stale class, the totals' values).
+{
+  const TOOLBAR = [...FRAME, '.tab-page:not([hidden]) .population-toolbar > *', '.tab-page:not([hidden]) .population-data > *', '.tab-page:not([hidden]) .chart-surface'];
+  const warning = document.querySelector('#population-accuracy'), words = warning?.querySelector('.population-accuracy-words');
+  if (!words) failures.push('the levels toolbar has no accuracy warning in its place');
+  else {
+    const totals = () => [...document.querySelectorAll('.tab-page:not([hidden]) .population-data .slot')];
+    await check('a result arriving (the totals filled)', TOOLBAR, async () => totals().forEach((node, i) => { node.textContent = ['0.03%', '99.97%', '100.00%'][i] ?? '1%'; }));
+    for (const [what, text] of [['comes', '⚠ 误差 5.2%'], ['grows', '⚠ 误差 100%'], ['is unread', '⚠ 误差未读出'], ['reads two digits', '⚠ 误差 12%']])
+      await check(`the accuracy warning ${what}`, TOOLBAR, async () => { words.textContent = text; });
+    await check('the accuracy warning waits dimmed for the next answer', TOOLBAR, async () => warning.classList.add('stale'));
+    if (getComputedStyle(words).opacity === '1') failures.push('the waiting accuracy warning is not dimmed');
+    // An answer without populations to colour by (布居未定义): its own words, none -- the stale mark and the last words go.
+    await check('an answer without populations clears the waiting warning', TOOLBAR, async () => { warning.classList.remove('stale'); words.textContent = ''; });
+    if (warning.classList.contains('stale') || words.textContent) failures.push('an answer without populations: the warning still waits or speaks');
+    await check('the accuracy warning comes again', TOOLBAR, async () => { words.textContent = '⚠ 误差 5.2%'; });
+    await check('the accuracy warning goes', TOOLBAR, async () => { words.textContent = ''; });
+    if (!(warning.getBoundingClientRect().width > 0)) failures.push('the accuracy warning keeps no place when empty');
+    await check('the totals emptied', TOOLBAR, async () => totals().forEach(node => { node.textContent = '—'; }));
+  }
+}
 await check('the time segmented', ALL, async () => { const segment = [...document.querySelectorAll('.tab-page:not([hidden]) .population-toolbar .segmented button')].at(-1); if (segment) click(segment); });
+// A reference laser (参考激光) added through 参考's ＋ menu is drawn in the levels chart as a laser is, dashed; a click on
+// its arrow selects it.
+{
+  document.querySelector('#add-reference').click(); await frames();
+  const item = [...document.querySelectorAll('.menu-item')].find(node => node.textContent.trim() === '参考激光');
+  if (!item) failures.push('参考 ＋: no 参考激光 item'); else { item.click(); await frames(); }
+  const arrow = document.querySelector('#levels-chart .reference-laser-marker line[stroke-dasharray]');
+  if (!arrow) failures.push('a reference laser: no dashed arrow in the levels chart');
+  else {
+    click(document.querySelector('#levels-chart .levels-svg')); await frames();
+    if (document.querySelector('#levels-chart .reference-laser-marker.active')) failures.push('a reference laser: still selected after a click on empty space');
+    click(document.querySelector('#levels-chart .reference-laser-marker')); await frames();
+    if (!document.querySelector('#levels-chart .reference-laser-marker.active')) failures.push('a reference laser: its arrow clicked does not select it');
+  }
+}
+// The groups' eyes (激光, 光镊, 参考): each hides its group's marks in the levels chart (and the 3D view) and moves nothing --
+// not in the scene list, not in the chart. A reference level first, so that 参考 hides its column too.
+{
+  document.querySelector('#add-reference').click(); await frames();
+  [...document.querySelectorAll('.menu-item')].find(node => node.textContent.trim() === '参考能级')?.click(); await frames();
+  click(document.querySelector('#levels-chart .levels-svg')); await frames();
+  const SCENE = [...FRAME, '.scene-panel .title-row > *', '.scene-panel .scene-object', '.scene-panel .scene-object > *', '.tab-page:not([hidden]) .chart-surface'];
+  const marks = group => [...document.querySelectorAll('#levels-chart .laser-energy-marker')].filter(node => group === 'reference' ? node.classList.contains('reference-laser-marker') : !node.classList.contains('reference-laser-marker'));
+  for (const group of ['laser', 'tweezer', 'reference']) {
+    const eye = document.querySelector(`#${group}-eye`);
+    if (!eye) { failures.push(`no eye for ${group}`); continue; }
+    const before = marks(group).length;
+    // The chart is drawn anew: what stays keeps its place by its own name (the states' lines, the other arrows' names).
+    const places = () => ({ view: document.querySelector('#levels-chart .levels-svg')?.getAttribute('viewBox'),
+      states: Object.fromEntries([...document.querySelectorAll('#levels-chart .level-node[data-state] .state-energy')].map(node => [node.closest('[data-state]').dataset.state, `${node.getAttribute('x1')},${node.getAttribute('y1')}`])),
+      names: Object.fromEntries([...document.querySelectorAll('#levels-chart .laser-energy-marker')].map(node => [node.dataset.laserId, node.querySelector('text')?.getAttribute('y')])) });
+    const placed = places();
+    await check(`the ${group} eye: hidden`, SCENE, async () => click(eye));
+    const now = places();
+    if (now.view !== placed.view) failures.push(`the ${group} eye: the chart's size ${placed.view} -> ${now.view}`);
+    for (const [key, at] of [...Object.entries(now.states), ...Object.entries(now.names)]) { const was = placed.states[key] ?? placed.names[key]; if (was !== at) failures.push(`the ${group} eye: ${key} moved ${was} -> ${at}`); }
+    if (eye.getAttribute('aria-pressed') !== 'true') failures.push(`the ${group} eye does not say hidden`);
+    if (group === 'reference') {
+      if (marks('reference').length) failures.push('参考 hidden: a reference laser arrow drawn');
+      if (document.querySelector('#levels-chart .reference-node') || [...document.querySelectorAll('#levels-chart text')].some(node => node.textContent === '参考能级')) failures.push('参考 hidden: the reference levels drawn');
+    } else if (group === 'laser' && (!before || marks('laser').length >= before)) failures.push(`激光 hidden: the lasers' arrows ${before} -> ${marks('laser').length}`);
+    await check(`the ${group} eye: shown again`, SCENE, async () => click(eye));
+    if (group === 'reference' && !document.querySelector('#levels-chart .reference-node')) failures.push('参考 shown again: no reference level');
+  }
+}
 // 布居演化's controls: the curves' disclosure opened, a curve ticked, the chart's quantity and its scale switched.
 const DYNAMICS = [...FRAME, '.tab-page:not([hidden]) .dynamics-controls', '.tab-page:not([hidden]) .dynamics-controls > *', '.tab-page:not([hidden]) .page-title > *'];
 show('布居演化'); await frames();
@@ -130,6 +201,38 @@ checks.push('the 3D view idle while hidden, its field animation on');
   if (draws < 3) failures.push(`the field animation did not resume on show (${draws} frames in 0.3 s)`);
   animation.click(); await frames();
   CanvasRenderingContext2D.prototype.clearRect = clear;
+}
+// 激光 hidden: the lasers leave the 3D view's legend (and its picture); the tweezer stays.
+{
+  const legendLasers = () => [...document.querySelectorAll('.tab-page:not([hidden]) .space-legend [data-laser-id]')].map(node => node.textContent.trim());
+  const before = legendLasers();
+  await check('the laser eye: hidden on the 3D page', [...FRAME, '.tab-page:not([hidden]) .atom-space3d', '.scene-panel .title-row > *'], async () => click(document.querySelector('#laser-eye')));
+  const after = legendLasers();
+  if (!(after.length === 1 && before.length > 1)) failures.push(`激光 hidden: the 3D legend lists ${before.length} -> ${after.length} beams (${after.join(', ')})`);
+  click(document.querySelector('#laser-eye')); await frames();
+  if (legendLasers().length !== before.length) failures.push('激光 shown again: the 3D legend did not come back');
+}
+// A group hidden on 方向与偏振 is redrawn at once; one hidden while the page is away is honoured on the first frame after
+// the switch (fewer inked pixels than with every beam, none undrawn).
+checks.push('a group hidden on the 3D page redraws it at once; hidden away, on its first frame');
+{
+  let draws = 0; const clear = CanvasRenderingContext2D.prototype.clearRect;
+  CanvasRenderingContext2D.prototype.clearRect = function (...args) { if (this.canvas.classList.contains('space-canvas')) draws++; return clear.apply(this, args); };
+  await frames(); draws = 0;
+  click(document.querySelector('#tweezer-eye')); await frames();
+  if (!draws) failures.push('the tweezer eye on the 3D page: no redraw');
+  click(document.querySelector('#tweezer-eye')); await frames();
+  CanvasRenderingContext2D.prototype.clearRect = clear;
+  // Both pictures as the first frame paints them (the view's canvases are read before the browser paints).
+  show('能级与跃迁'); await frames();
+  show('方向与偏振'); await Promise.resolve();
+  const all = picture();
+  await frames(); show('能级与跃迁'); await frames();
+  click(document.querySelector('#laser-eye')); await frames();
+  show('方向与偏振'); await Promise.resolve();
+  const hidden = picture();
+  if (hidden.blank > 0 || !(hidden.marks < all.marks)) failures.push(`激光 hidden away: the 3D view's first frame ${JSON.stringify(hidden)} against ${JSON.stringify(all)}`);
+  await frames(); click(document.querySelector('#laser-eye')); await frames();
 }
 show('能级与跃迁'); await frames();
 // The status line: a solve's course and the model-scope mark come and go on it, its height and the workspace staying.

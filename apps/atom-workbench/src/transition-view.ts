@@ -1,6 +1,12 @@
-import type {Analysis,Laser,Level,Scene,SpectralLine,Transition} from './types.js';
+import type {Analysis,Laser,Level,ReferenceFrequency,Scene,SpectralLine,Transition} from './types.js';
 import {absoluteEnergyMHz,laserCarrierOffsetMHz,laserFrequencyMHz} from './physics.js';
 
+/** A reference laser (参考激光) as the levels chart reads a beam: its frequency only -- no intensity, no geometry; it
+ * acts on nothing. Its arrow starts where a laser's would (laserReferenceStateId). */
+export function referenceBeam(r:ReferenceFrequency):Laser{
+  return {id:r.id,name:r.name,enabled:true,line:r.frequencyAnchor?.line??'D2',frequency:r.frequency,frequencyUnit:r.frequencyUnit,frequencyAnchor:r.frequencyAnchor,showLightShift:false,
+    intensityMode:'intensity',intensityMWcm2:0,powerUnit:'mW',waistUnit:'μm',intensityUnit:'mW/cm²',direction:{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0},polarizationAngleDeg:0,ellipticityDeg:0,phaseDeg:0};
+}
 /** A spectroscopy origin belongs to one beam. It never changes rho(0). */
 export function laserReferenceStateId(scene:Scene,laser?:Laser):string {
   return laser?.referenceStateId??scene.dynamics.initialStateId;

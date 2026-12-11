@@ -86,6 +86,12 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .scene-collapse { position: relative; }
 .scene-chevron { display: block; width: var(--info-chevron-box); height: var(--info-chevron-box); margin: auto; background: var(--graphite); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: 90deg; }
 .scene-list { display: flex; flex-direction: column; gap: var(--edge); }
+/* A group's eye (激光, 光镊, 参考): open while its marks are drawn, crossed while hidden; one face, one width either way.
+ * The heading without ＋ (光镊) keeps ＋'s room, so the eyes stand in one column. */
+.group-eye { position: relative; }
+.eye-mark { display: block; width: calc(var(--control) * .6); height: calc(var(--control) * .6); margin: auto; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3C/svg%3E") center / 100% 100% no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3C/svg%3E") center / 100% 100% no-repeat; }
+.group-eye.hidden-group .eye-mark { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3Cpath d='M2.5 13.5L13.5 2.5'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M1.5 8C3.2 5 5.4 3.6 8 3.6S12.8 5 14.5 8C12.8 11 10.6 12.4 8 12.4S3.2 11 1.5 8Z'/%3E%3Ccircle cx='8' cy='8' r='2.1'/%3E%3Cpath d='M2.5 13.5L13.5 2.5'/%3E%3C/svg%3E"); }
+.add-object-gap { flex: none; width: var(--control); }
 .scene-object { display: flex; align-items: center; gap: var(--edge); min-width: 0; padding-left: var(--card-title-pad); border-radius: var(--radius); }
 .scene-object:hover { background: var(--accent-tint); }
 .scene-object.selected { background: var(--selected); }
@@ -134,7 +140,8 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* The collapsed rail: each object its symbol and place (λ₁, λ₂ …), its name in the tooltip. */
 .scene-compact .scene-panel { padding-left: var(--card-inset); padding-right: var(--card-inset); }
 .scene-compact .scene-panel .heading, .scene-compact .object-count, .scene-compact .scene-panel .spacer,
-.scene-compact .object-copy, .scene-compact .object-toggle, .scene-compact .object-toggle-gap, .scene-compact .remove-object, .scene-compact .remove-object-gap, .scene-compact .state-selector { display: none; }
+.scene-compact .object-copy, .scene-compact .object-toggle, .scene-compact .object-toggle-gap, .scene-compact .remove-object, .scene-compact .remove-object-gap, .scene-compact .state-selector,
+.scene-compact .group-eye, .scene-compact .add-object-gap { display: none; }
 .scene-compact .panel-heading, .scene-compact .object-heading { justify-content: center; }
 .scene-compact .scene-collapse .scene-chevron { rotate: -90deg; }
 .scene-compact .scene-object { justify-content: center; padding-left: 0; }
@@ -204,14 +211,18 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
  * the result changes (over fluent's `[hidden] { display: none !important }`). */
 #motion-toolbar, #scan-toolbar { min-height: var(--control); }
 #motion-toolbar[hidden], #scan-toolbar[hidden] { display: flex !important; visibility: hidden; }
-#population-mode { flex: none; width: auto; min-width: var(--combo-min, 0px); }
+/* What colours the cards: the atom at rest (ui-design.md §6.10). */
+.population-label { white-space: nowrap; padding-bottom: var(--cap-lift); }
 .population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
-.population-note { padding-bottom: var(--cap-lift); color: var(--orange-dark); }
 /* Populations shown outside the tolerance (ui-design.md §6.16): their estimated error, marked. */
-.population-accuracy { padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.population-accuracy { display: inline-grid; padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Its place is as wide as the widest words it can say, kept when it says nothing; dimmed words wait for the next answer. */
+.population-accuracy > * { grid-area: 1 / 1; }
+.population-accuracy-sizer { visibility: hidden; }
+.population-accuracy.stale .population-accuracy-words { opacity: .45; }
 .population-scale { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 .scale-bar { width: calc(2 * var(--control)); height: calc(var(--control) / 5); border-radius: var(--radius); background: linear-gradient(to right, var(--population-0), var(--population-1)); }
-/* The F totals keep together: with the horizon beside the mode they move to their own row when narrow. */
+/* The F totals keep together: with the horizon beside its label they move to their own row when narrow. */
 .population-data { flex: 1 0 auto; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
 .population-total { white-space: nowrap; color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 
