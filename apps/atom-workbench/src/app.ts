@@ -1317,8 +1317,12 @@ function meanSymbol(result=currentResult()):string{const mean=result?.mean;retur
 const populationLegend=element('span','population-scale');populationLegend.setAttribute('aria-label','布居色标');
 populationLegend.append(element('span','scale-end','0'),element('span','scale-bar'),element('span','scale-end','100%'));
 const populationTotals=element('span','population-data');populationTotals.id='population-data';
-/** The coloured populations' estimated error when it exceeds the tolerance: they are shown, marked. */
-const populationAccuracy=element('span','population-accuracy');populationAccuracy.hidden=true;
+/** The coloured populations' estimated error when it exceeds the tolerance (or is unread): they are shown, marked. Its
+ * place is always kept, as wide as the widest words it can say (an error ≥ the 5% tolerance has at most two digits and
+ * one decimal, or 100%); empty while there is nothing to mark; while the next answer is pending its last words stay,
+ * dimmed, until the answer comes. Nothing beside it ever moves. */
+const populationAccuracy=element('span','population-accuracy'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
+populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','population-accuracy-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
 $('population-toolbar').append(populationKind,meanHorizon.root,populationAccuracy,populationLegend,populationTotals);
 function populationToolbar():void{
   const snap=populationSnapshot(),p=snap.populations;
@@ -1331,7 +1335,10 @@ function populationToolbar():void{
   // Marked where p̄(T)'s error is above its tolerance, or unread (no number, never taken as within).
   const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
   const words=!shown?'':marked&&snap.error!=null?`⚠ 误差 ${errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
-  if(populationAccuracy.textContent!==words)populationAccuracy.textContent=words;populationAccuracy.hidden=!shown;
+  // No populations yet while an answer is due (not refused, not failed): the last words stay, dimmed.
+  const pending=!p&&!solveRefusal(scene)&&!currentSolverError();populationAccuracy.classList.toggle('stale',pending);
+  if(pending)return;
+  if(populationAccuracyWords.textContent!==words)populationAccuracyWords.textContent=words;
   populationAccuracy.title=!shown?'':`${snap.label} 的误差目标 ${errorPercent(tolerance)}`;
 }
 

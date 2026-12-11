@@ -76,6 +76,24 @@ if (!document.querySelector('#label-first select')?.value) failures.push('a tran
   if (toolbar?.querySelector('select, input[type=range]')) failures.push('the levels toolbar has a mode chooser or a slider');
   if (toolbar?.querySelector('#population-kind')?.textContent.trim() !== '静止原子 p̄') failures.push('the levels toolbar does not say 静止原子 p̄');
 }
+// A result arriving and its accuracy warning coming, changing, waiting dimmed for the next answer and going: no solver
+// here, so the toolbar is set as populationToolbar sets it (the warning's words, its stale class, the totals' values).
+{
+  const TOOLBAR = [...FRAME, '.tab-page:not([hidden]) .population-toolbar > *', '.tab-page:not([hidden]) .population-data > *', '.tab-page:not([hidden]) .chart-surface'];
+  const warning = document.querySelector('#population-accuracy'), words = warning?.querySelector('.population-accuracy-words');
+  if (!words) failures.push('the levels toolbar has no accuracy warning in its place');
+  else {
+    const totals = () => [...document.querySelectorAll('.tab-page:not([hidden]) .population-data .slot')];
+    await check('a result arriving (the totals filled)', TOOLBAR, async () => totals().forEach((node, i) => { node.textContent = ['0.03%', '99.97%', '100.00%'][i] ?? '1%'; }));
+    for (const [what, text] of [['comes', '⚠ 误差 5.2%'], ['grows', '⚠ 误差 100%'], ['is unread', '⚠ 误差未读出'], ['reads two digits', '⚠ 误差 12%']])
+      await check(`the accuracy warning ${what}`, TOOLBAR, async () => { words.textContent = text; });
+    await check('the accuracy warning waits dimmed for the next answer', TOOLBAR, async () => warning.classList.add('stale'));
+    if (getComputedStyle(words).opacity === '1') failures.push('the waiting accuracy warning is not dimmed');
+    await check('the accuracy warning goes', TOOLBAR, async () => { warning.classList.remove('stale'); words.textContent = ''; });
+    if (!(warning.getBoundingClientRect().width > 0)) failures.push('the accuracy warning keeps no place when empty');
+    await check('the totals emptied', TOOLBAR, async () => totals().forEach(node => { node.textContent = '—'; }));
+  }
+}
 await check('the time segmented', ALL, async () => { const segment = [...document.querySelectorAll('.tab-page:not([hidden]) .population-toolbar .segmented button')].at(-1); if (segment) click(segment); });
 // A reference laser (参考激光) added through 参考's ＋ menu is drawn in the levels chart as a laser is, dashed; a click on
 // its arrow selects it.
