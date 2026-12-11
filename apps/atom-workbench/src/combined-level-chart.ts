@@ -31,7 +31,7 @@ const boundText=(s:Level)=>{const b=s.shiftBound;if(!b||b.floquetMHz+b.outsideMH
  return `; 数值误差 ≤ ${hz(b.floquetMHz+b.outsideMHz)}（分块 ${hz(b.floquetMHz)}，32 态外 ${hz(b.outsideMHz)}；不含原子数据的不确定度）`;};
 // Compact Fluent marker: ordinary numerals, the shared selected face and text
 // colors. Its dedicated gutter never recolors or overlays a population readout.
-const selectionNumber=(x:number,y:number,label:1|2)=>`<g class="state-selection-number" data-badge-number="${label}" data-badge-x="${x-51}" data-badge-y="${y-14}" aria-label="标记 ${label}"><circle cx="${x-43}" cy="${y}" r="7" fill="var(--orange-dark, #A65F00)"/><text x="${x-43}" y="${y+3.5}" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">${label}</text></g>`;
+const selectionNumber=(x:number,y:number,label:1|2)=>`<g class="badge-mark state-selection-number" data-badge-number="${label}" data-badge-x="${x-51}" data-badge-y="${y-14}" aria-label="标记 ${label}"><circle cx="${x-43}" cy="${y}" r="7" fill="var(--orange-dark, #A65F00)"/><text x="${x-43}" y="${y+3.5}" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">${label}</text></g>`;
 export function combinedLevelsChart(scene:Scene,a:Analysis,laser:Laser|undefined,o:LevelChartOptions):string{
  const all=[...a.ground,...a.D1,...a.D2],byId=new Map(all.map(s=>[s.id,s])),refs=scene.references,W=990,x=(m:number)=>480+m*90;
  const refE=new Map(refs.map(r=>[r.id,referenceEnergyMHz(r,all,scene)!]));

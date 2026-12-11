@@ -3,7 +3,7 @@
 // read by the program (plot-panels.ts `ask`); a scan's points are solved in batches on a solver client of its own,
 // each committed to the scan's Datasets as it finishes, in whatever order they finish (scan.ts).
 import {command} from '../../desktop/ui/src/fluent/button.js';
-import {element} from '../../desktop/ui/src/fluent/dom.js';
+import {element,keepPlace} from '../../desktop/ui/src/fluent/dom.js';
 import {ScanPlanEditor,firstSweep,type Facts,type Port} from '../../desktop/ui/src/views/node_editors/scan_plan.js';
 import type {LogicRow} from '../../desktop/ui/src/workbench.js';
 import type {ScanDocument,Scene} from './types.js';
@@ -11,7 +11,8 @@ import type {ScanPlotAxis} from './plot-data.js';
 import type {PlotSelection,Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
-import {CourseStrip,scanCourseView,type Course,type CourseView} from './solve-progress.js';
+import {COURSE_WORDS,scanCourseView,type Course,type CourseView} from './solve-progress.js';
+import {CourseStrip} from '../../desktop/ui/src/fluent/course.js';
 import {remainingWords} from './format.js';
 import {UNREAD} from './accuracy.js';
 import {SCAN_SIGNALS,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
@@ -45,8 +46,9 @@ export class ScanSection {
   private readonly start=command('开始扫描',()=>this.run(),{role:'primary'});
   private readonly stop=command('停止',()=>this.halt());
   private readonly progress=element('span','scan-progress');
-  /** The scan's course, beside its commands: the single solve's strip (solve-progress.ts), a node a point. */
-  private readonly course=new CourseStrip();
+  /** The scan's course, beside its commands: the shared course strip (fluent/course.ts), a card a point; with no scan
+   * its room kept, unseen, so the row stands at its height before, during and after a scan. */
+  private readonly course=new CourseStrip({...COURSE_WORDS,cards:true,keepRoom:true});
   private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
   /** Each scan panel's region as it was last told (its selection document as sent): one told again unchanged -- a new
    * scan's data under the same region -- narrows nothing again (zlc-workbench logic.rs `routed_selections`). */
@@ -169,7 +171,8 @@ export class ScanSection {
     const words=!state?'':[...(running?[]:[`${state.done}/${state.total}`]),...marks].join(' · ');
     if(this.progress.textContent!==words)this.progress.textContent=words;
     const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
-    this.course.show(this.courseView());
+    // The count is unseen while the course stands over it.
+    const view=this.courseView();this.course.show(view);keepPlace(this.progress,!view);
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
     const none=text===EMPTY&&!facts.ports.length&&!state;this.editor.root.hidden=none;this.hint.hidden=!none;
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=none;

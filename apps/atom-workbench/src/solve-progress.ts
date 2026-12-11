@@ -19,7 +19,7 @@ import {SOLVE_STEPS} from './solver-types.js';
 import {POPULATION_TOLERANCE} from './types.js';
 import {errorPercent,largestError} from './accuracy.js';
 import {formatNumber,withUnit} from './format.js';
-import {Keyed,element,reconcileChildren,setText,setTitle} from '../../desktop/ui/src/fluent/dom.js';
+import type {CourseNode,CourseView} from '../../desktop/ui/src/fluent/course.js';
 
 /** One checkpoint as the course keeps it: when it came (ms after the request), the trajectories and the time step (μs)
  * it rests on, and its largest estimated population error (absolute) over the outputs -- none where an output's error
@@ -43,16 +43,12 @@ export function addMark(course:Course,mark:CourseMark):void{
   if(!last||last.trajectories!==mark.trajectories||last.stepUs!==mark.stepUs||last.error!==mark.error)course.marks.push(mark);
 }
 
-/** A node's state; `vacant` a scan's place whose point ended, kept empty so the others stay where they stand. */
-export type CourseState='done'|'current'|'pending'|'vacant';
-/** A node of the course: its words, the line under them (a scan's point: its step and trajectories), a scan's point's
- * third line (its stop's number in the product, else empty) and its tooltip. */
-export interface CourseNode {key:string;label:string;detail:string;note?:string;state:CourseState;title:string}
-/** The course as shown: its nodes in order; beside them the gauge -- 1 at the targets or within them -- with its words,
- * none before a checkpoint or a batch; and the words on what the step in progress is at. */
-export interface CourseView {nodes:CourseNode[];gauge?:{fraction:number;words:string;title:string};words:string;
-  /** The nodes stand side by side (a scan's points under way), not one after another: no line joins them. */
-  parallel?:boolean}
+// The course is shown by the shared library's CourseStrip (fluent/course.ts): a node of a solve is a step -- its words,
+// the line under them (a scan's point: its step and trajectories), a scan's point's third line (its stop's number in
+// the product, else empty) --; the gauge is 1 at the targets or within them, none before a checkpoint or a batch.
+export type {CourseNode,CourseView};
+/** What the course's list is called, and its side-by-side points' separator, in this program's words. */
+export const COURSE_WORDS={label:'计算流程',separator:'；'} as const;
 
 /** Each step's name, its short name (a scan's point beside its values) and what it does. */
 const STEPS:Record<SolveStep,{label:string;short:string;does:string}>={
@@ -170,67 +166,4 @@ export function scanCourseView(under:readonly {key:string;label:string;course:Co
       title:[STEPS[now.step].does,`已用 ${clockWords(nowMs-course.startedAt)}`,view.words,view.gauge?.words??''].filter(Boolean).join(' · ')};
   });
   return {nodes,parallel:true,gauge:{fraction:total?done/total:0,words:`${done}/${total} 点`,title:'已算完的点 / 全部；哪个点先算完就先画出来，不按扫描的次序'},words:nodes.length?`在算 ${nodes.length} 点`:''};
-}
-
-/** One node's view: a dot, its words and the line under them. */
-class NodeView {
-  readonly root=element('li','course-node');
-  private readonly dot=element('span','course-dot');
-  private readonly label=element('span','course-label');
-  private readonly detail=element('span','course-detail');
-  private readonly note=element('span','course-note');
-  constructor(){this.dot.setAttribute('aria-hidden','true');this.root.append(this.dot,this.label,this.detail,this.note);}
-  show(node:CourseNode):void{
-    if(this.root.dataset.state!==node.state)this.root.dataset.state=node.state;
-    setText(this.label,node.label);setText(this.detail,node.detail);setText(this.note,node.note??'');setTitle(this.root,node.title);
-    if(node.state==='current')this.root.setAttribute('aria-current','step');else this.root.removeAttribute('aria-current');
-  }
-}
-
-/** The course's row (`#solve-progress`): its nodes joined by links -- a link done up to the node in progress --, the
- * gauge and its words. Hidden with no course. Updated in place: a node keeps its tooltip while the clock runs. */
-export class CourseStrip {
-  readonly root=element('div','solve-progress');
-  private readonly list=element('ol','course');
-  private readonly gauge=element('div','course-gauge');
-  private readonly fill=element('span','course-fill');
-  private readonly gaugeWords=element('span','course-gauge-words');
-  private readonly words=element('span','course-words');
-  private readonly nodes=new Keyed<NodeView>(()=>new NodeView());
-  private readonly links=new Keyed<{root:HTMLElement}>(()=>{const root=element('li','course-link');root.setAttribute('aria-hidden','true');return {root};});
-  /** Side by side (a scan's points under way): each point's place, kept while it runs; a point that ends leaves its
-   * place empty for the next one to take, so no other point moves. */
-  private places:(string|undefined)[]=[];
-  constructor(){
-    this.root.hidden=true;this.list.setAttribute('aria-label','计算流程');
-    this.gauge.setAttribute('role','meter');this.gauge.setAttribute('aria-valuemin','0');this.gauge.setAttribute('aria-valuemax','1');this.gauge.append(this.fill);
-    this.root.append(this.list,this.gauge,this.gaugeWords,this.words);
-  }
-  show(view:CourseView|undefined):void{
-    this.root.hidden=!view;if(!view){this.places=[];return;}
-    this.root.classList.toggle('parallel',!!view.parallel);
-    const shown=view.parallel?this.placed(view.nodes):view.nodes;
-    const nodes=this.nodes.sync(shown.map(n=>n.key)),links=this.links.sync(view.parallel?[]:shown.slice(1).map(n=>n.key));
-    shown.forEach((n,i)=>nodes[i]!.show(n));
-    // A link is done when the node it leads to is reached or in progress.
-    links.forEach((link,i)=>link.root.classList.toggle('done',shown[i+1]!.state!=='pending'));
-    reconcileChildren(this.list,shown.flatMap((_,i)=>i&&!view.parallel?[links[i-1]!.root,nodes[i]!.root]:[nodes[i]!.root]));
-    const gauge=view.gauge;this.gauge.hidden=!gauge;this.gaugeWords.hidden=!gauge;
-    if(gauge){
-      this.fill.style.width=`${100*gauge.fraction}%`;this.gauge.setAttribute('aria-valuenow',String(gauge.fraction));this.gauge.setAttribute('aria-valuetext',gauge.words);
-      setText(this.gaugeWords,gauge.words);setTitle(this.gauge,gauge.title);setTitle(this.gaugeWords,gauge.title);
-    }
-    setText(this.words,view.words);
-    // The whole course in the root's tooltip: on the status line it is one line, cut where the line is short.
-    setTitle(this.root,[view.nodes.map(n=>[n.label,n.detail,n.note].filter(Boolean).join(' ')).join(view.parallel?'；':' → '),gauge?.words??'',view.words].filter(Boolean).join(' · '));
-  }
-  /** The points under way in their places (`places`): a new one takes the first empty place, else one after the
-   * last; an empty place before a taken one is a vacant node. */
-  private placed(under:readonly CourseNode[]):CourseNode[]{
-    const keys=new Set(under.map(n=>n.key)),byKey=new Map(under.map(n=>[n.key,n]));
-    this.places=this.places.map(key=>key!==undefined&&keys.has(key)?key:undefined);
-    for(const {key} of under)if(!this.places.includes(key)){const free=this.places.indexOf(undefined);if(free<0)this.places.push(key);else this.places[free]=key;}
-    while(this.places.length&&this.places.at(-1)===undefined)this.places.pop();
-    return this.places.map((key,i)=>key===undefined?{key:`vacant ${i}`,label:'',detail:'',note:'',state:'vacant',title:''}:byKey.get(key)!);
-  }
 }
