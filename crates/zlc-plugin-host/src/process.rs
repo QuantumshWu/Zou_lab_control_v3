@@ -1,5 +1,5 @@
 //! One plugin host process: its stdio channel, pending requests and log.
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
@@ -55,6 +55,12 @@ pub(crate) struct PluginProcess {
     /// Requests that passed their deadline unanswered, by id: since when, and the instance asked.
     overdue: Mutex<HashMap<u64, (Instant, Option<String>)>>,
     pub missed_pings: AtomicU64,
+    /// Instances the core took out of it as unresponsive that it has not yet said it let go
+    /// (`released`), each with when the core ends the process if it has not.
+    releasing: Mutex<BTreeMap<String, Instant>>,
+    let_go: Condvar,
+    /// The instances the core ended it to release (empty: it was not ended for that).
+    pub ended_for: Mutex<Vec<String>>,
 }
 
 impl PluginProcess {
@@ -66,6 +72,7 @@ impl PluginProcess {
             pid: AtomicU32::new(child.id()), interpreter: OnceLock::new(), ended_by: Mutex::default(), key, writer: Outgoing::new(writer), pending: Mutex::default(), snapshots: Mutex::default(), snapshot_done: Condvar::new(), next: AtomicU64::new(1),
             alive: AtomicBool::new(true), retiring: AtomicBool::new(false), child: Mutex::new(child),
             log: Mutex::default(), instances: Mutex::default(), users: AtomicUsize::new(0), overdue: Mutex::default(), missed_pings: AtomicU64::new(0),
+            releasing: Mutex::default(), let_go: Condvar::new(), ended_for: Mutex::default(),
         });
         (process, stdout, stderr)
     }
@@ -244,11 +251,46 @@ impl PluginProcess {
         late.into_iter().filter_map(|id| overdue.remove(&id)).map(|(_, instance)| instance).collect()
     }
 
-    /// The channel ended: every waiter learns the process is gone.
+    /// `instance` was taken out of it as unresponsive: it is to say it let go by `until`.
+    pub fn releasing(&self, instance: &str, until: Instant) {
+        self.releasing.lock().unwrap().entry(instance.to_owned()).or_insert(until);
+    }
+
+    /// It said it let `instance` go (`released`): its call returned and its device closed.
+    pub fn released(&self, instance: &str) {
+        self.releasing.lock().unwrap().remove(instance);
+        self.let_go.notify_all();
+    }
+
+    pub fn is_releasing(&self, instance: &str) -> bool { self.releasing.lock().unwrap().contains_key(instance) }
+
+    /// The instances it has not let go by their time.
+    pub fn release_overdue(&self) -> Vec<String> {
+        let now = Instant::now();
+        self.releasing.lock().unwrap().iter().filter(|(_, until)| **until <= now).map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Wait until it has let `instance` go (or it has ended), at most until its time or `deadline`
+    /// from now, whichever is first. False: it still holds it.
+    pub fn wait_released(&self, instance: &str, deadline: Duration) -> bool {
+        let asked = Instant::now() + deadline;
+        let mut releasing = self.releasing.lock().unwrap();
+        loop {
+            let Some(until) = releasing.get(instance).copied() else { return true };
+            if !self.alive.load(Ordering::Acquire) { return true; }
+            let left = until.min(asked).saturating_duration_since(Instant::now());
+            if left.is_zero() { return false; }
+            releasing = self.let_go.wait_timeout(releasing, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+    }
+
+    /// The channel ended: every waiter learns the process is gone (and with it everything it held).
     pub fn ended(&self) {
         self.alive.store(false, Ordering::Release);
         self.pending.lock().unwrap().clear();
         self.snapshot_done.notify_all();
+        self.releasing.lock().unwrap().clear();
+        self.let_go.notify_all();
         self.writer.close();
     }
 

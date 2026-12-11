@@ -1,15 +1,18 @@
-//! A device's life in the session journal, across a real plugin process (needs ZLC_PLUGIN_PYTHON):
+//! A device's life across a real plugin process (needs ZLC_PLUGIN_PYTHON): in the session journal,
 //! its process's start, each open with where and how long, what the device says of itself, and a
-//! failure whole, with the plugin's Python traceback.
+//! failure whole, with the plugin's Python traceback; and a device whose call never returns, let go
+//! by ending its process.
 mod support;
 
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zlc_core::control::SafeActions;
 use zlc_core::journal;
 use zlc_core::runtime::Runtime;
-use zlc_plugin_host::{HostConfig, PluginHost};
+use zlc_plugin_host::{ErrorKind, HostConfig, HostEvent, PluginHost};
 
 #[test]
 fn an_open_is_kept_with_its_process_its_time_and_a_failure_whole() {
@@ -95,4 +98,103 @@ fn an_open_is_kept_with_its_process_its_time_and_a_failure_whole() {
     assert!(lines.iter().all(|line| rolling.contains(line)), "every lifecycle line is in the hour's journal too");
     drop(host);
     std::fs::remove_dir_all(&folder).ok();
+}
+
+/// A call that never returns (a vendor SDK stuck in its driver): its instance is declared lost, its
+/// process is ended within the release bound -- what the OS then closes is what the instance held --
+/// while an instance in another process carries on; the instance its process also served is
+/// displaced (opened again by the application); its close is answered, never "still releasing";
+/// and it opens again at once. An open of the name while it is still being let go waits for that,
+/// or for its process to be ended, and is never refused.
+#[test]
+fn a_device_whose_call_never_returns_is_let_go_by_ending_its_process() {
+    let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else {
+        eprintln!("ZLC_PLUGIN_PYTHON is not set: skipping the plugin process test");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config = HostConfig { python: python.into(), python_path: vec![root.join("../../science/src"), root.join("tests/plugins")],
+        packages: vec!["zlc_test_plugins".into()], memory_limit_mib: Some(3072) };
+    let (sender, events) = mpsc::channel();
+    let sender = std::sync::Mutex::new(sender);
+    let host = PluginHost::new(config, Runtime::new(), SafeActions::new(), move |event| { let _ = sender.lock().unwrap().send(event); }).unwrap();
+    support::install(&host).unwrap();
+    let pid = |name: &str| host.instances().into_iter().find(|(open, ..)| open == name).map(|(.., pid)| pid);
+    // The release bound (LOST_RELEASE, 10 s) and, past it, the watcher's tick and the kill's wait.
+    let bound = Duration::from_secs(10) + Duration::from_secs(4);
+
+    host.open("echo", "test.echo", json!({}), json!({})).unwrap();
+    host.open("wedged", "test.wedged", json!({}), json!({})).unwrap();
+    host.open("peer", "test.wedged", json!({}), json!({})).unwrap();
+    let (shared, own) = (pid("echo").unwrap(), pid("wedged").unwrap());
+    assert_ne!(shared, own, "an isolated type has a process of its own");
+    assert_eq!(pid("peer"), Some(own), "its instances share it");
+    assert_eq!(host.spi("peer", "answer", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!(own));
+
+    let wedged = host.spi("wedged", "wedge", json!([]), json!({}), Duration::from_millis(200)).err().expect("it overran");
+    assert_eq!(wedged.kind, ErrorKind::Timeout, "{wedged}");
+    let next = |until: Instant| -> HostEvent {
+        events.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("no event in time"))
+    };
+    // Declared lost once overdue past its grace; the process has the bound to let it go.
+    let lost = loop {
+        match next(Instant::now() + Duration::from_secs(15)) {
+            HostEvent::Failed { instances, reason } => break (instances, reason, Instant::now()),
+            _ => {}
+        }
+    };
+    assert_eq!(lost.0, ["wedged"]);
+    assert!(lost.1.contains("did not answer within its deadline") && lost.1.contains("is ended"), "{}", lost.1);
+    // An instance in another process carries on meanwhile.
+    host.spi("echo", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
+    // Its call never returns: its process is ended within the bound, and the peer it also served
+    // is displaced; the device's log says what released it.
+    let (mut displaced, mut released) = (None, false);
+    while displaced.is_none() || !released {
+        match next(lost.2 + bound) {
+            HostEvent::Displaced { instances, reason } => displaced = Some((instances, reason)),
+            HostEvent::DeviceLog { instance, line } if instance == "wedged" => {
+                assert!(line.contains(&format!("pid {own}")) && line.contains("ended to release it"), "{line}");
+                released = true;
+            }
+            HostEvent::Failed { instances, reason } => panic!("{instances:?} failed: {reason}"),
+            _ => {}
+        }
+    }
+    let (instances, reason) = displaced.unwrap();
+    assert_eq!(instances, ["peer"]);
+    assert!(reason.contains("ended to release wedged"), "{reason}");
+    assert!(lost.2.elapsed() < bound, "ended within the bound: {:?}", lost.2.elapsed());
+    assert_eq!((pid("wedged"), pid("peer"), pid("echo")), (None, None, Some(shared)));
+    host.spi("echo", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
+
+    // Its close is answered at once, and it opens again at once, in a new process.
+    let asked = Instant::now();
+    host.close("wedged").unwrap();
+    host.open("wedged", "test.wedged", json!({}), json!({})).unwrap();
+    host.open("peer", "test.wedged", json!({}), json!({})).unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+    let again = pid("wedged").unwrap();
+    assert_ne!(again, own);
+    assert_eq!(host.spi("wedged", "answer", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!(again));
+
+    // Lost again: an open of its name, at once, waits for its release (here, for its process to be
+    // ended at the bound) and is never refused.
+    let wedged = host.spi("wedged", "wedge", json!([]), json!({}), Duration::from_millis(200)).err().expect("it overran");
+    assert_eq!(wedged.kind, ErrorKind::Timeout, "{wedged}");
+    let lost = loop {
+        match next(Instant::now() + Duration::from_secs(15)) {
+            HostEvent::Failed { instances, .. } => break (instances, Instant::now()),
+            _ => {}
+        }
+    };
+    assert_eq!(lost.0, ["wedged"]);
+    host.open("wedged", "test.wedged", json!({}), json!({})).unwrap();
+    assert!(lost.1.elapsed() < bound, "opened once its process was ended: {:?}", lost.1.elapsed());
+    let third = pid("wedged").unwrap();
+    assert!(third != again && third != own);
+    assert_eq!(host.spi("wedged", "answer", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!(third));
+    assert_eq!(pid("peer"), None, "the peer was displaced with that process");
+    assert_eq!(pid("echo"), Some(shared));
+    host.shutdown();
 }

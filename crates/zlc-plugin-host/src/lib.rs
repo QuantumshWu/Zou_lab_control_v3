@@ -204,6 +204,10 @@ fn base_home(python: &std::path::Path) -> PathBuf {
 pub enum HostEvent {
     /// Instances lost with their process (crash, hang, protocol error).
     Failed { instances: Vec<String>, reason: String },
+    /// Instances closed through no fault of their own: their process was ended to release another
+    /// instance in it that did not answer and did not let go ([`LOST_RELEASE`]). The application
+    /// opens them again, as it opened them.
+    Displaced { instances: Vec<String>, reason: String },
     RunReady { instance: String, run: String },
     RunProgress { instance: String, run: String, message: String, current: Option<u64>, total: Option<u64> },
     /// `generation`: the Runtime generation the run published under, if it began.
@@ -463,8 +467,10 @@ pub struct PluginHost { inner: Arc<Inner> }
 
 const OPEN_DEADLINE: Duration = Duration::from_secs(180);
 const CALL_DEADLINE: Duration = Duration::from_secs(120);
-/// How long a lost device's client may take to let its dead server go.
-const LOST_CLOSE: Duration = Duration::from_secs(10);
+/// How long a lost instance may take to let go of what it holds -- a device's client its dead
+/// server; an instance that did not answer (`unresponsive`) its overrunning call and its close --
+/// before the core ends what holds it: a process ended releases every handle it had.
+const LOST_RELEASE: Duration = Duration::from_secs(10);
 /// How long an instance may take to close when the application ends.
 const SHUTDOWN_CLOSE: Duration = Duration::from_secs(3);
 const SAFE_DEADLINE: Duration = Duration::from_secs(2);
@@ -564,6 +570,8 @@ impl PluginHost {
         let (began, key) = (Instant::now(), Self::key_of(&descriptor));
         let mut pid = None;
         let opened = (|| {
+            // The same name still being let go in a process opens once it is, or once that process is ended.
+            inner.settle_release(instance, OPEN_DEADLINE);
             let process = inner.acquire(&key, Some(instance))?;
             pid = Some(process.pid());
             let reply = match process.request("open", json!({"instance": instance, "type_id": type_id, "module": descriptor.module,
@@ -641,7 +649,7 @@ impl PluginHost {
     /// does (v2's error state; Apply opens it again).
     pub fn lost(&self, instance: &str, reason: &str) {
         if !self.inner.state.lock().unwrap().instances.get(instance).is_some_and(|entry| entry.descriptor.is_device()) { return; }
-        let _ = self.close_within(instance, LOST_CLOSE);
+        let _ = self.close_within(instance, LOST_RELEASE);
         (self.inner.events)(HostEvent::Failed { instances: vec![instance.to_owned()], reason: reason.to_owned() });
     }
 
@@ -755,10 +763,13 @@ impl PluginHost {
         let Some((serving, descriptor)) = serving else {
             // A node whose process was lost is closed all the same: what its finished runs published goes with it.
             if instance.starts_with(zlc_core::control::NODE_INSTANCE) { let _ = inner.runtime.withdraw(public_instance(instance)); }
+            // One taken out of its process as unresponsive is answered once that process has let it
+            // go, or has been ended, which lets go of everything it held: never refused while it is.
+            inner.settle_release(instance, deadline);
             // Init can fail after acquiring a handle but before admission. Its
             // SDK lane owns that cleanup even though no live host entry exists.
             let processes: Vec<_> = inner.processes.lock().unwrap().values()
-                .filter(|process| process.alive.load(Ordering::Acquire) && !process.retiring.load(Ordering::Acquire)).cloned().collect();
+                .filter(|process| process.alive.load(Ordering::Acquire) && !process.retiring.load(Ordering::Acquire) && !process.ending()).cloned().collect();
             for process in processes { process.request("close", json!({"instance": instance}), deadline)?; }
             return Ok(());
         };
@@ -1294,12 +1305,16 @@ impl Inner {
     }
 
     /// An instance whose call overran its deadline leaves its process, which carries on
-    /// with the others, and fails; it can be opened again.
+    /// with the others, and fails; the process has [`LOST_RELEASE`] to let it go (`released`), else
+    /// it is ended ([`Inner::end_to_release`]); it can be opened again.
     fn unresponsive(&self, process: &Arc<PluginProcess>, instance: &str) {
         let held = self.state.lock().unwrap().instances.get(instance).filter(|entry| entry.serving.pid() == process.pid())
             .map(|entry| (entry.descriptor.clone(), entry.run.as_ref().map(|run| run.id.clone())));
         let Some((descriptor, run)) = held else { return };
-        let reason = format!("{instance} did not answer within its deadline; it was taken out of the plugin process");
+        let reason = format!("{instance} did not answer within its deadline; its plugin process lets it go within {} s or is ended, which releases it",
+            LOST_RELEASE.as_secs());
+        // Before it is told: it may let go, and say so, at once.
+        process.releasing(instance, Instant::now() + LOST_RELEASE);
         eprintln!("Plugin {}:{}: {reason}", process.key, process.pid());
         if descriptor.is_device() {
             zlc_core::journal::lifecycle("plugins", "device_unresponsive", json!({"instance": instance, "type_id": descriptor.type_id,
@@ -1311,6 +1326,45 @@ impl Inner {
         process.instances.lock().unwrap().remove(instance);
         (self.events)(HostEvent::Failed { instances: vec![instance.to_owned()], reason });
         self.release_process(process);
+        // It served nothing else: it has ended (`retire`), and what the instance held with it.
+        if process.retiring.load(Ordering::Acquire) {
+            (self.events)(HostEvent::DeviceLog { instance: instance.to_owned(),
+                line: format!("its plugin process (pid {}), which served nothing else, was ended to release it", process.pid()) });
+        }
+    }
+
+    /// A process that has not let go of `names` (instances taken out of it as unresponsive) in
+    /// [`LOST_RELEASE`] is ended, as shutdown ends one that overruns: its handles close with it, and
+    /// the instances it also served are displaced ([`HostEvent::Displaced`], `process_exited`).
+    /// Marked under its gate, so no open joins it from then on; a successor of its key waits for it to be gone.
+    fn end_to_release(&self, process: &Arc<PluginProcess>, names: &[String]) {
+        let how = format!("killed: {} was not let go within {} s of not answering", names.join(", "), LOST_RELEASE.as_secs());
+        {
+            let gate = self.gate(&process.key);
+            let _held = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut ended_for = process.ended_for.lock().unwrap();
+            if !ended_for.is_empty() || process.retiring.load(Ordering::Acquire) { return; }
+            ended_for.extend(names.iter().cloned());
+            process.ended_as(&how);
+        }
+        eprintln!("Plugin {}:{}: {how}", process.key, process.pid());
+        if !process.kill(&how) {
+            zlc_core::journal::lifecycle("plugins", "process_not_gone", json!({"key": process.key, "pid": process.pid(),
+                "waited_s": KILL_WAIT.as_secs_f64(), "ended_by": process.ended_by()}));
+        }
+    }
+
+    /// `instance`, if a process is still letting it go, once it has, or once that process has been
+    /// ended: at most until its [`LOST_RELEASE`] has passed, or `deadline` from now.
+    fn settle_release(&self, instance: &str, deadline: Duration) {
+        let holding: Vec<_> = self.processes.lock().unwrap().values().filter(|process| process.is_releasing(instance)).cloned().collect();
+        for process in holding {
+            if !process.wait_released(instance, deadline) {
+                let mut names = process.release_overdue();
+                if !names.iter().any(|name| name == instance) { names.push(instance.to_owned()); }
+                self.end_to_release(&process, &names);
+            }
+        }
     }
 
     /// Ask a process to exit, and kill it if it has not within [`RETIRE_ASK`]; a
@@ -1389,7 +1443,19 @@ impl Inner {
             held.into_iter().filter_map(|lease| state.leases.remove(&lease)).collect()
         };
         drop(released);
-        if !names.is_empty() && !retiring { (self.events)(HostEvent::Failed { instances: names, reason: detail }); }
+        // Ended to release an instance that did not answer: that instance is let go now, and the
+        // others it served are displaced, to be opened again.
+        let ended_for = process.ended_for.lock().unwrap().clone();
+        for name in &ended_for {
+            (self.events)(HostEvent::DeviceLog { instance: name.clone(), line: format!("its plugin process (pid {}) was ended to release it", process.pid()) });
+        }
+        if names.is_empty() || retiring { return; }
+        if ended_for.is_empty() {
+            (self.events)(HostEvent::Failed { instances: names, reason: detail });
+        } else {
+            let reason = format!("its plugin process was ended to release {}, which did not answer; it opens again", ended_for.join(", "));
+            (self.events)(HostEvent::Displaced { instances: names, reason });
+        }
     }
 
     // ------------------------------------------------------------ plugin -> core
@@ -1453,6 +1519,8 @@ impl Inner {
                         error:Some(error), generation });
                 }
             }
+            // An instance taken out of it as unresponsive has been let go: its call returned and its device closed.
+            "released" => process.released(&text("instance")),
             // Its log stays this core's too (the publishing machine's row narrates it).
             "device.log" => if process.instances.lock().unwrap().contains(&text("instance")) {
                 let forward = self.state.lock().unwrap().instances.get(&text("instance")).and_then(|entry| entry.published.clone());
@@ -2138,7 +2206,11 @@ fn watch(weak: Weak<Inner>) {
                 process.kill(&format!("killed: unresponsive ({why})"));
                 continue;
             }
-            if let Some(inner) = weak.upgrade() { for instance in overdue.into_iter().flatten() { inner.unresponsive(&process, &instance); } }
+            if let Some(inner) = weak.upgrade() {
+                for instance in overdue.into_iter().flatten() { inner.unresponsive(&process, &instance); }
+                let held = process.release_overdue();
+                if !held.is_empty() { inner.end_to_release(&process, &held); continue; }
+            }
             if process.ping() { process.missed_pings.store(0, Ordering::Relaxed); }
             else { process.missed_pings.fetch_add(1, Ordering::Relaxed); }
         }

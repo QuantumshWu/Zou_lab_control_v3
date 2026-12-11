@@ -278,8 +278,9 @@ class Process:
             if watched is not None:
                 watched.tell(params.get("told") or {})
         elif op == "abandon":
-            # The core gave up on an instance whose call overran its deadline (§7): it
-            # rejects new opens until its lane returns and releases its device.
+            # The core gave up on an instance whose call overran its deadline (§7): its
+            # lane closes its device once that call returns and tells the core ``released``;
+            # the core ends the process if that does not come in time.
             instance = self.instances.get(str(params.get("instance")))
             if instance is not None:
                 instance.abandon()
@@ -585,7 +586,8 @@ class Instance:
                     continue
             if self.abandoned:
                 # An overrun owns its handle until it actually returns. If
-                # cleanup fails, keep this lane available for a cleanup retry.
+                # cleanup fails, keep this lane available for a cleanup retry;
+                # the core ends the process if it is not let go in time.
                 try:
                     self.close_device()
                 except BaseException as error:
@@ -593,6 +595,11 @@ class Instance:
                     self.abandoned = False
                     continue
                 self._detach()
+                # The core waits for this (or ends the process): its name can be opened again.
+                try:
+                    self.process.event("released", {"instance": self.name}, plain=True)
+                except (OSError, RuntimeError, ValueError):
+                    pass
             return
 
     def abandon(self) -> None:

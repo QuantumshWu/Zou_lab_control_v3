@@ -16,8 +16,11 @@ class Owner:
         self.instances = {}
         self.answers = {}
         self.events = {}
+        self.told = []
         self.hook = lambda identity: None
     def decode(self, value): return value
+    def event(self, op, params, **kwargs):
+        self.told.append((op, params))
     def reply(self, identity, result=None, **kwargs):
         self.answers[identity] = (result, kwargs)
         self.hook(identity)
@@ -466,9 +469,12 @@ class Lifecycle(unittest.TestCase):
                 owner.send(2,'open');self.assertTrue(owner.wait(2))
                 self.assertIn('still releasing',str(owner.answers[2][1]['error']))
                 self.assertEqual(held,{'port'})
+                self.assertEqual(owner.told,[],'nothing is let go while the call runs')
                 release.set();old._thread.join(2)
                 self.assertFalse(held)
                 self.assertNotIn('n100_com3',owner.instances)
+                # The core is told once it is let go: it waits for that, or ends the process.
+                self.assertEqual(owner.told,[('released',{'instance':'n100_com3'})])
                 owner.send(3,'open');self.assertTrue(owner.wait(3))
                 self.assertNotIn('error',owner.answers[3][1])
             finally: release.set();owner.cleanup()
