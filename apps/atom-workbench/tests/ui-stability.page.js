@@ -70,8 +70,12 @@ if (!transitionRows().length) failures.push('跃迁矩元: no rows');
 for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click((transitionRows()[at] ?? transitionRows().at(-1)).firstElementChild));
 if (!document.querySelector('#label-first select')?.value) failures.push('a transition picked: its pair not labelled');
 // The population controls.
-await check('the population colouring switched', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
-await check('the population colouring switched back', ALL, async () => { const select = document.querySelector('#population-mode'); select.value = [...select.options].map(o => o.value).find(v => v !== select.value); select.dispatchEvent(new Event('change', { bubbles: true })); });
+// The levels page shows the atom at rest only: its toolbar names it and has no mode chooser and no time slider.
+{
+  const toolbar = document.querySelector('.tab-page:not([hidden]) .population-toolbar');
+  if (toolbar?.querySelector('select, input[type=range]')) failures.push('the levels toolbar has a mode chooser or a slider');
+  if (toolbar?.querySelector('#population-kind')?.textContent.trim() !== '静止原子 p̄') failures.push('the levels toolbar does not say 静止原子 p̄');
+}
 await check('the time segmented', ALL, async () => { const segment = [...document.querySelectorAll('.tab-page:not([hidden]) .population-toolbar .segmented button')].at(-1); if (segment) click(segment); });
 // 布居演化's controls: the curves' disclosure opened, a curve ticked, the chart's quantity and its scale switched.
 const DYNAMICS = [...FRAME, '.tab-page:not([hidden]) .dynamics-controls', '.tab-page:not([hidden]) .dynamics-controls > *', '.tab-page:not([hidden]) .page-title > *'];

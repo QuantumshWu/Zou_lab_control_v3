@@ -57,7 +57,6 @@ import {LOSS_CURVE,PLOT_LABELS,POPULATION_GROUPS,populationDisplayIds,withPopula
 import {durationReading,setDuration,durationText,timeDisplayUnit,DURATION_UNITS} from './duration.js';
 import type {DurationUnit} from './types.js';
 import {patchLevelPopulations} from './level-population-dom.js';
-import {idMappingError} from './population-basis.js';
 import {installWindowChrome} from './window-chrome.js';
 import {formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
@@ -75,7 +74,6 @@ type ObjectKind=Exclude<Selection['kind'],'none'>;
 const APP_TITLE='Rb87 实验工作台';
 const STORAGE='rb87-workbench-demo-v4',root=document.querySelector<HTMLDivElement>('#app')!;
 let scene=startupScene((()=>{try{return localStorage;}catch{return undefined;}})(),STORAGE),view:View='levels',spectral:SpectralLine='D2',selection:Selection=firstObject(scene);
-let populationMode:'mean'|'time'='mean',populationTimeIndex=-1;
 /** 布居演化 with motion: what its chart shows, and the listed time (an index into the shown
  * distribution's samples) a distribution is compared at, if any. */
 type MotionView='populations'|'temperature'|'momentum'|'position';
@@ -1035,8 +1033,8 @@ let transitionRows:TransitionRow[]=[];
 function resultPage():View{return view;}
 /** Whether the page shown is one of the scene's own solve (the levels' or the dynamics'): the others ask for none. */
 function showsResult():boolean{return view==='levels'||view==='dynamics';}
-/** The page shows a trajectory: every page but the levels' long-time mode (p̄ alone). */
-function showsTrajectory():boolean{return !(resultPage()==='levels'&&populationMode==='mean');}
+/** The page shows a trajectory: every page but the levels', which shows the atom at rest (p̄ alone). */
+function showsTrajectory():boolean{return resultPage()!=='levels';}
 /** What a mean depends on: the physics and the initial state (not the duration, the samples or T). */
 function meanKey():string{return meanInputsKey(scene,dynamics());}
 /** What a trajectory depends on: the mean's inputs, the duration and the samples (not T). */
@@ -1089,8 +1087,8 @@ function invalidateObsoletePopulation():void{
     root.dataset.populationFresh='false';if(latestAnalysis&&view==='levels')populationToolbar();
   }
 }
-/** The levels chart's populations and their hover words; a value outside its tolerance says its error and that
- * tolerance: the snapshot's own (a motion trajectory's p(t) is tested against 5%), p̄(T)'s ε. */
+/** The levels chart's populations -- p̄(T), the atom at rest -- and their hover words; a value outside the tolerance
+ * says its error and that tolerance. */
 function paintLevelPopulations(snapshot:ReturnType<typeof populationSnapshot>):void{
   const result=currentResult();
   patchLevelPopulations($('levels-chart'),{populations:snapshot.populations,mean:meanPopulationsInView(),label:snapshot.label,meanLabel:meanSymbol(),initialId:singleInitialId(),
@@ -1189,7 +1187,7 @@ function refreshEvolveStart():void{
   evolveStart.hidden=solverBusy&&!!running&&running.kind!=='mean';evolveStart.disabled=scanBusy||!kind;
   const why=scanBusy?'扫描运行中：停止后再计算':refusal?refusal:kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
 }
-/** What the page shows: the mean at T alone in the levels' long-time mode, else the trajectory
+/** What the page shows: the mean at T alone on the levels' page, else the trajectory
  * with the mean at T (or none yet). */
 function currentRecord():SolvedRecord|undefined{
   const mean=cachedMean();if(!showsTrajectory())return mean;
@@ -1214,29 +1212,13 @@ function meanPopulationsInView(a=latestAnalysis):Record<string,number>|undefined
   let entries=projectedPopulationCache.get(a);if(!entries){entries=new WeakMap();projectedPopulationCache.set(a,entries);}if(entries.has(mean))return entries.get(mean)??undefined;
   const projected=projectSpectroscopyPopulations(a,{states:result.states.map(state=>state.id),populations:result.states.map(state=>mean.populations![state.id]??0),density:mean.density,basis:result.states});entries.set(mean,projected);return projected??undefined;
 }
-/** The populations the levels chart is coloured by, what they are, and their estimated error with the tolerance it
- * is tested against: p̄(T)'s (ε), or the chosen sample's (the trajectory's own, `resultTolerance`). */
-function populationSnapshot():{populations?:Record<string,number>;label:string;timeUs?:number;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number;loss?:number}{
+/** The populations the levels chart is coloured by -- p̄(T) of the atom at rest at the focus --, what they are, and
+ * their estimated error with the tolerance it is tested against (ε). */
+function populationSnapshot():{populations?:Record<string,number>;label:string;error?:number|null;outside?:boolean;unread?:boolean;tolerance?:number}{
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
   // p̄(T) not within: beyond where its error is a number, unread where it has none.
-  if(populationMode==='mean'){const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};}
-  const index=populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1),timeUs=result.timesUs[index]??0;
-  const tolerance=resultTolerance(result),error=sampleErrors(result)?.[index],beyond=sampleBeyond(result)[index]===true;
-  const accuracy=error===undefined?{}:{error,outside:beyond,unread:error===null,tolerance};
-  // A motion result's populations are the probabilities of being held and in each state; with 丢失 they add up to one.
-  const loss=result.motion?{loss:result.motion.lossProbability[index]!}:{};
-  // p(t) is in the model basis; on the chart's states it reads by id only while the bases'
-  // difference stays within the population accuracy (population-basis.ts).
-  const basisError=resultPage()==='levels'?timeBasisError(result):0;
-  if(!(basisError<=POPULATION_TOLERANCE))return {label:'p(t) 未着色',timeUs};
-  return {populations:Object.fromEntries(Object.entries(result.populations).map(([id,values])=>[id,values[index]??0])),label:`p(${formatNumber(timeUs,{digits:4})} μs)${basisError>1e-6?` · 基差 ≤ ${formatNumber(basisError,{digits:2})}`:''}`,timeUs,...accuracy,...loss};
-}
-/** How much carrying the result's p(t) over to the chart's states by id can change them. */
-const basisErrors=new WeakMap<object,{analysis:Analysis;error:number}>();
-function timeBasisError(result:DynamicsResult,a=latestAnalysis):number{
-  const saved=basisErrors.get(result);if(saved?.analysis===a)return saved.error;
-  const error=idMappingError(result.states,allLevels(a));basisErrors.set(result,{analysis:a,error});return error;
+  const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};
 }
 /** 详情 (ui-design.md §7): the shown result's numbers -- a label and a value each --, its notes, one line each (a
  * failure's reason, what lies outside the model's scope, each error beyond its target, the engine's hints), and a
@@ -1307,13 +1289,10 @@ function openDetails():void{
   if(!showsResult()){view='dynamics';update();}
   resultDetails.open=true;renderResultDetails();requestAnimationFrame(()=>resultDetails.scrollIntoView({block:'nearest'}));
 }
-// The levels page's population row: what the cards are coloured by, the scale and the F totals.
-// FluentComboBox: as wide as its widest choice, whichever is picked (a raw select was as wide as the picked one).
-const populationModeBox=new ComboBox(value=>{populationMode=value as 'mean'|'time';update();});
-const populationMode$=populationModeBox.root;populationMode$.id='population-mode';populationMode$.setAttribute('aria-label','布居着色');
-/** The mode's choices, the long-time one named for what it is (a resting atom's p̄ while motion is on). */
-function showPopulationModes(meanText:string):void{populationModeBox.setChoices([['mean',meanText],['time','时刻 p(t)']]);populationModeBox.value=populationMode;}
-/** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside the mode; there is no t → ∞). p̄(T) is the
+// The levels page's population row: what the cards are coloured by -- the atom at rest at the focus, the motion's
+// trajectory being the 布居演化 page's --, its time T, the scale and the F totals; laid out once, nothing comes or goes.
+const populationKind=element('span','population-label','静止原子 p̄');populationKind.id='population-kind';populationKind.title='原子静止于光镊焦点时内态的布居，不含运动';
+/** p̄(T)'s time T: 1 s · 100 ms (in the toolbar beside its label; there is no t → ∞). p̄(T) is the
  * population at t = T with only the fast oscillations around T averaged out, not an average over
  * 0–T. A mean run returns both, so changing T shows the other from the cache. */
 const HORIZONS:[string,number][]=[['1e6',1e6],['1e5',1e5]];
@@ -1324,34 +1303,21 @@ function horizonText(us:number):string{return us===1e6?'1 s':us===1e5?'100 ms':d
  * solver's echo). While no converged mean is here (pending, refused or unresolved), the horizon
  * being asked for. */
 function meanSymbol(result=currentResult()):string{const mean=result?.mean;return `p̄(${horizonText(mean?.converged&&mean.horizonUs!==undefined?mean.horizonUs:dynamics().meanHorizonUs)})`;}
-const populationTime=element('input');populationTime.type='range';populationTime.id='population-time';populationTime.setAttribute('aria-label','布居时间');
-populationTime.oninput=()=>{populationTimeIndex=Number(populationTime.value);update();};
-const populationTimeValue=element('span','population-time-value');populationTimeValue.id='population-time-value';
 const populationLegend=element('span','population-scale');populationLegend.setAttribute('aria-label','布居色标');
 populationLegend.append(element('span','scale-end','0'),element('span','scale-bar'),element('span','scale-end','100%'));
 const populationTotals=element('span','population-data');populationTotals.id='population-data';
-/** Shown in place of the totals when p(t) cannot colour the chart. */
-const populationNote=element('span','population-note');
 /** The coloured populations' estimated error when it exceeds the tolerance: they are shown, marked. */
 const populationAccuracy=element('span','population-accuracy');populationAccuracy.hidden=true;
-$('population-toolbar').append(populationMode$,meanHorizon.root,populationTime,populationTimeValue,populationAccuracy,populationLegend,populationTotals,populationNote);
+$('population-toolbar').append(populationKind,meanHorizon.root,populationAccuracy,populationLegend,populationTotals);
 function populationToolbar():void{
-  const snap=populationSnapshot(),result=currentResult(),p=snap.populations;
-  if(populationMode$.value!==populationMode)populationMode$.value=populationMode;
-  // With motion on p̄(T) is the internal state's, the atom at rest at the focus: named so.
-  const meanText=motionOn()?'静止原子 p̄':'长期布居 p̄';showPopulationModes(meanText);
-  populationMode$.title=motionOn()?'p̄ 不含运动：原子静止于焦点':'';
+  const snap=populationSnapshot(),p=snap.populations;
   meanHorizon.setCurrent(HORIZONS.find(([,us])=>us===dynamics().meanHorizonUs)![0]);
-  const timed=populationMode==='time'&&!!result;populationTime.hidden=!timed;populationTimeValue.hidden=!timed;
-  if(timed){const max=String(result.timesUs.length-1),value=String(populationTimeIndex<0?result.timesUs.length-1:Math.min(populationTimeIndex,result.timesUs.length-1));if(populationTime.max!==max)populationTime.max=max;if(populationTime.value!==value)populationTime.value=value;populationTimeValue.textContent=durationText(snap.timeUs??0,dynamics().durationUnit);}
   const sum=(filter:(id:string)=>boolean)=>p?Object.entries(p).reduce((total,[id,value])=>total+(filter(id)?value:0),0):undefined;
   const f1=sum(id=>/^ground-1-/.test(id)),f2=sum(id=>/^ground-2-/.test(id)),pe=sum(id=>!id.startsWith('ground-'));
   // Each total in a slot as wide as 100.00%, so a total of another length moves nothing.
-  const markup=`<span class="population-total">F=1 <b class="slot percent">${populationPercent(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${populationPercent(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${populationPercent(pe)}</b></span>`+
-    (p&&snap.loss!==undefined?`<span class="population-total">${LOSS_CURVE.label} <b class="slot percent">${populationPercent(snap.loss)}</b></span>`:'');
+  const markup=`<span class="population-total">F=1 <b class="slot percent">${populationPercent(f1)}</b></span><span class="population-total">F=2 <b class="slot percent">${populationPercent(f2)}</b></span><span class="population-total">激发态 <b class="slot percent">${populationPercent(pe)}</b></span>`;
   if(populationTotals.innerHTML!==markup)populationTotals.innerHTML=markup;
-  const uncoloured=!!result&&!p&&populationMode==='time';populationNote.textContent=uncoloured?`⚠ ${snap.label}`:'';populationNote.hidden=!uncoloured;populationNote.title=uncoloured?'计算所用的基与能级图的基不同，布居不能按态着色':'';
-  // Marked where the sample's error is above its tolerance, or unread (no number, never taken as within).
+  // Marked where p̄(T)'s error is above its tolerance, or unread (no number, never taken as within).
   const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
   const words=!shown?'':marked&&snap.error!=null?`⚠ 误差 ${errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
   if(populationAccuracy.textContent!==words)populationAccuracy.textContent=words;populationAccuracy.hidden=!shown;
@@ -1702,7 +1668,7 @@ function renderResults(allowSolve=true):void{
 function replaceScene(next:Scene,text:string):void{
   unitDrafts.clear();fieldProblems.clear();solver.cancel();solverRevision++;clearTimeout(solverTimer);lastCheckpoint=undefined;course=undefined;requestedKey='';requestedKind=undefined;running=undefined;stoppedKey='';solverError='';solverBusy=false;solverQueued=false;controlsKey='';trajectories.clear();means.clear();
   disposeTrees($('levels-details'));$('levels-details').replaceChildren();$('selection-readout').dataset.selectionKey='';
-  normalizeScene(next);scene=next;scanSection.reset();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));populationTimeIndex=-1;
+  normalizeScene(next);scene=next;scanSection.reset();stateLabels=keepLabels(stateLabels,id=>!id.startsWith('reference-')||!!scene.references.some(r=>r.id===id));
   selection=firstObject(scene);
   renderInitial();renderObjects();renderInspector();markBaseline();update();note(text);
 }

@@ -207,14 +207,14 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
  * the result changes (over fluent's `[hidden] { display: none !important }`). */
 #motion-toolbar, #scan-toolbar { min-height: var(--control); }
 #motion-toolbar[hidden], #scan-toolbar[hidden] { display: flex !important; visibility: hidden; }
-#population-mode { flex: none; width: auto; min-width: var(--combo-min, 0px); }
+/* What colours the cards: the atom at rest (ui-design.md §6.10). */
+.population-label { white-space: nowrap; padding-bottom: var(--cap-lift); }
 .population-time-value { min-width: 9ch; text-align: right; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; }
-.population-note { padding-bottom: var(--cap-lift); color: var(--orange-dark); }
 /* Populations shown outside the tolerance (ui-design.md §6.16): their estimated error, marked. */
 .population-accuracy { padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .population-scale { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 .scale-bar { width: calc(2 * var(--control)); height: calc(var(--control) / 5); border-radius: var(--radius); background: linear-gradient(to right, var(--population-0), var(--population-1)); }
-/* The F totals keep together: with the horizon beside the mode they move to their own row when narrow. */
+/* The F totals keep together: with the horizon beside its label they move to their own row when narrow. */
 .population-data { flex: 1 0 auto; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap) var(--section-gap); }
 .population-total { white-space: nowrap; color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 
