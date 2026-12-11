@@ -1350,6 +1350,26 @@ mod tests {
         assert_eq!(workbench.apparatus_state()["action"], "apply");
     }
 
+    /// A device (and a node) whose plugin process was ended to release another device that did not
+    /// answer opens again at once, as it stood open, and the Device Manager's line says why: no Apply.
+    #[test]
+    fn a_displaced_device_and_node_open_again_at_once() {
+        let (_root, mut workbench, calls, mut host) = rig("audit-displaced", catalog());
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        let why = "its plugin process was ended to release cam2, which did not answer; it opens again";
+        event(&mut workbench, Event::Displaced { instance: "mot_camera".into(), error: why.into() }, &mut host);
+        event(&mut workbench, Event::Displaced { instance: node_instance("camera_measurement"), error: why.into() }, &mut host);
+        assert_eq!(count(&calls, "open mot_camera camera.virtual_mot"), 2, "opened again at once");
+        assert_eq!(count(&calls, &format!("open {} camera_measurement", node_instance("camera_measurement"))), 2, "the node too");
+        assert!(workbench.apparatus_state()["busy"].as_str().is_some_and(|busy| busy.starts_with("opening")), "{}", workbench.apparatus_state()["busy"]);
+        event(&mut workbench, Event::Opened { instance: "mot_camera".into(), working_point: json!({}) }, &mut host);
+        let report = workbench.apparatus_state()["report"].clone();
+        assert!(report["text"].as_str().is_some_and(|text| text.contains("opened again: their plugin process was ended to release a device that did not answer")),
+            "{report}");
+        assert_eq!(report["severity"], "task");
+        assert_eq!(workbench.apparatus_state()["action"], "shut_down", "nothing is left to apply");
+    }
+
     #[test]
     fn simulation_rules_come_from_the_plugin_and_missing_declarations_preserve_saved_values() {
         let (_root, mut workbench, _calls, mut host) = rig("simulation-schema-owner", catalog());
