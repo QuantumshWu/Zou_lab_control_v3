@@ -162,8 +162,9 @@
         const middle = rect.top + rect.height / 2;
         const box = cut({ left: rect.left, right: rect.right, top: middle - m.size / 2, bottom: middle + m.size / 2 }, clip);
         // A formula's glyphs (KaTeX) stand on the line's baseline by its own layout, in its own fonts: overlaps only.
-        const baseline = parent.closest(".katex") ? undefined : rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent;
-        if (area(box)) out.push({ node, box, layer: layerOf(node), baseline, size: m.size, middle });
+        const formula = parent.closest(".katex") ?? undefined;
+        const baseline = formula ? undefined : rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent;
+        if (area(box)) out.push({ node, box, layer: layerOf(node), baseline, size: m.size, middle, formula });
       }
     }
     for (const field of root.querySelectorAll?.("input, select") ?? []) {
@@ -191,6 +192,9 @@
     for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
       const p = all[a], q = all[b];
       if (p.layer !== q.layer || (p.node === q.node && p.words === undefined)) continue;
+      // One formula is one text: KaTeX sets its glyphs against one another (an accent over its letter, a script
+      // under the accent), and each is checked against the texts around it, not against its own formula's.
+      if (p.formula && p.formula === q.formula) continue;
       const x = Math.min(p.box.right, q.box.right) - Math.max(p.box.left, q.box.left), y = Math.min(p.box.bottom, q.box.bottom) - Math.max(p.box.top, q.box.top);
       if (x > TOLERANCE && y > TOLERANCE)
         failures.push(`(i) texts overlap by ${x.toFixed(1)} x ${y.toFixed(1)} px: ${p.words !== undefined ? `canvas "${p.words}"` : describe(p.node)} and ${q.words !== undefined ? `canvas "${q.words}"` : describe(q.node)}`);
@@ -395,12 +399,13 @@
       const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
       const first = walker.nextNode();
       if (!first) continue;
-      // Its words: its first text, and with a lowered piece in them (ν − ν_{ref} / MHz: three texts) on to the last
-      // text that stands with them -- not one in an element of its own beside them.
-      const LOWERED = "sub, sup, .typeset-sub";
-      const home = text => { let at = text.parentElement; while (at && at !== head && at.matches(LOWERED)) at = at.parentElement; return at; };
+      // Its words: its first text, and with a script or a formula in them ($\nu - \nu_\mathrm{ref}$ / MHz: texts in
+      // KaTeX's boxes, then " / MHz") on to the last text that stands with them -- not one in an element of its own
+      // beside them.
+      const SET = "sub, sup, .math, .math *";
+      const home = text => { let at = text.parentElement; while (at && at !== head && at.matches(SET)) at = at.parentElement; return at; };
       let lastText = first;
-      if (head.querySelector(LOWERED))
+      if (head.querySelector("sub, sup, .math"))
         for (let next = walker.nextNode(); next; next = walker.nextNode()) if (home(next) === home(first)) lastText = next;
       const range = document.createRange();
       range.setStart(first, 0);

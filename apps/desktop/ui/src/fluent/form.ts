@@ -1,5 +1,6 @@
 import { assign, element, labelColumnWidth, setText, setTitle, token, type Value } from "./dom.js";
-import { fontOf, measurer, plainWords, setFragments, setMiddle, subscripted, wholeText } from "./elide.js";
+import { fontOf, measurer, setTypeset, wholeText, wholeWidth } from "./elide.js";
+import { hasMath, mathPlain } from "./math.js";
 import { comboFace, hintWidest } from "./combo.js";
 import { SpinBox, approximateText, decimals, numberText } from "./spin.js";
 import { drawBadges } from "./badge.js";
@@ -189,7 +190,7 @@ export class Field {
       // An Auto row: the switch that says whether Auto holds the value is the
       // first cell of the control column, the editor it governs after it.
       this.automatic = switchButton(on => this.toggleAutomatic(on), ["Auto", "Manual"]);
-      this.automatic.setAttribute("aria-label", `${spec.label}: automatic`);
+      this.automatic.setAttribute("aria-label", `${mathPlain(spec.label)}: automatic`);
       this.cell.append(this.automatic);
     }
     if (spec.kind === "boolean" && !spec.allow_none) {
@@ -342,14 +343,13 @@ export class Field {
     const label = spec.unit && spec.unit !== "1" && !spec.units?.length ? `${spec.label} (${spec.unit})` : spec.label;
     // A row out of use asks for nothing.
     const words = this.marked && spec.enabled !== false && (spec.required ?? !spec.allow_none) ? `${label} *` : label;
-    // _fit_label: a label wider than the column the form gives it keeps its start and its end; one with lowered
-    // pieces (ν_{ref}) keeps them whole and gives up the middle of its words.
-    const typeset = subscripted(words);
-    if (typeset) setFragments(this.label, typeset); else setMiddle(this.label, words, "none");
-    // Its name read aloud in plain words (the lowered piece is a span of its own).
-    const spoken = typeset ? plainWords(words) : null;
+    // _fit_label: a label wider than the column the form gives it keeps its start and its end; one with a formula
+    // ($\nu_\mathrm{ref}$, math.ts) keeps it whole and gives up the middle of the words around it.
+    setTypeset(this.label, words, "none");
+    // Its name read aloud and its tip in plain words: a formula by its words (ν_ref).
+    const spoken = hasMath(words) ? mathPlain(words) : null;
     if (this.label.getAttribute("aria-label") !== spoken) { if (spoken) this.label.setAttribute("aria-label", spoken); else this.label.removeAttribute("aria-label"); }
-    setTitle(this.label, spec.description || plainWords(spec.label));
+    setTitle(this.label, spec.description || mathPlain(spec.label));
     this.cell.classList.toggle("pending", Boolean(spec.pending));
     if (this.slot) {
       drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
@@ -492,7 +492,8 @@ export class Field {
       this.input.setCurrent(value);
     } else {
       setChecked(this.input, Boolean(value));
-      if (this.input.getAttribute("aria-label") !== this.spec.label) this.input.setAttribute("aria-label", this.spec.label);
+      const spoken = mathPlain(this.spec.label);
+      if (this.input.getAttribute("aria-label") !== spoken) this.input.setAttribute("aria-label", spoken);
     }
   }
 
@@ -516,7 +517,7 @@ export class Field {
   /** Browse…: the owner's native dialog, starting at the path's text; a pick is the new value. */
   private browse(): void {
     const spec = this.spec;
-    void this.handlers.browse?.({ title: `Choose ${spec.label}`, filter: spec.filter, start: this.path!.value, folder: spec.directory, dir: spec.mode === "dir" })
+    void this.handlers.browse?.({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path!.value, folder: spec.directory, dir: spec.mode === "dir" })
       .then(chosen => { if (chosen !== null) { this.path!.value = chosen; this.submit(chosen); } });
   }
 
@@ -657,13 +658,12 @@ export function sectionTitle(text: string, ...trailing: HTMLElement[]): HTMLDivE
   return heading;
 }
 
-/** A row's label: its words, lowered pieces (ν_{ref}) set lower and smaller. */
+/** A row's label: its words, a formula in them typeset (math.ts) and read aloud in plain words. */
 function labelWords(text: string): HTMLSpanElement {
-  const typeset = subscripted(text);
-  if (!typeset) return element("span", "field-label", text);
+  if (!hasMath(text)) return element("span", "field-label", text);
   const words = element("span", "field-label");
-  setFragments(words, typeset);
-  words.setAttribute("aria-label", plainWords(text));
+  setTypeset(words, text, "none");
+  words.setAttribute("aria-label", mathPlain(text));
   return words;
 }
 
@@ -709,7 +709,7 @@ export function shareLabelColumn(host: HTMLElement, floor = 0): void {
   // A `.label-column` word stands in the column outside a form ("By hand").
   const advances = [...host.querySelectorAll<HTMLElement>(".form .field-label, .label-column")]
     .filter(label => wholeText(label) && label.offsetParent)
-    .map(label => measurer(fontOf(getComputedStyle(label)))(wholeText(label)));
+    .map(label => wholeWidth(label, measurer(fontOf(getComputedStyle(label)))));
   const least = Math.max(floor, token("--label-min")), half = host.clientWidth / 2;
   const width = advances.length ? `${Math.min(labelColumnWidth(advances, least), Math.max(least, half || Infinity))}px` : "";
   if (host.style.getPropertyValue("--label-width") !== width) {

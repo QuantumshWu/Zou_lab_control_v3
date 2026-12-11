@@ -1,7 +1,9 @@
 import { element, keepPlace, setText, setTitle, token } from "./dom.js";
-import { SUBSCRIPT_SCALE, fontOf, measurer, setFragments, subscripted, typesetWidth } from "./elide.js";
+import { fontOf, measurer, relayoutOnFormulaFonts, typesetWidth } from "./elide.js";
+import { hasMath, mathMarkup } from "./math.js";
 
-/** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed),
+/** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed;
+ * words and text may hold a formula, `$…$`, where the program reads words as math -- math.ts),
  * its marked-up words (`markup`: words with sub- and superscripts or a formula, laid out as a text cell's words --
  * the same padding, its capitals on the row's middle --, set again only when they change), or a control the owner
  * keeps in the cell (`control`, told the cell is new the first time; a cell an edge of air above and below it).  Its width is declared,
@@ -73,10 +75,13 @@ export class TableView<R> {
     if (changed || !this.head.children.length) {
       this.head.replaceChildren(...this.columns.map(column => {
         const cell = element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`);
-        // A header with lowered pieces (ν − ν_{ref} / MHz) sets them lower and smaller, its words one piece of the
-        // cell (a flex box spaces its children apart).
-        const typeset = subscripted(column.title);
-        if (typeset) { const words = element("span"); setFragments(words, typeset); cell.append(words); } else setText(cell, column.title);
+        // A header with a formula ($\nu - \nu_\mathrm{ref}$ / MHz) typesets it, its words one piece of the cell (a flex
+        // box spaces its children apart).
+        if (hasMath(column.title)) {
+          const words = element("span");
+          words.innerHTML = mathMarkup(column.title);
+          cell.append(words);
+        } else setText(cell, column.title);
         return cell;
       }));
       for (const entry of this.rows.values()) this.fill(entry, false);
@@ -93,12 +98,14 @@ export class TableView<R> {
     if (key === this.measured) return;
     this.measured = key;
     const semibold = (font: string): string => font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`);
-    const body = measurer(font), heading = measurer(semibold(font)), headingSmall = measurer(semibold(fontOf(style, SUBSCRIPT_SCALE)));
+    const body = measurer(font), heading = measurer(semibold(font));
+    // A formula is measured as the page lays it, in fonts that may come later: then the columns are laid out again.
+    if (this.columns.some(column => hasMath(column.title))) relayoutOnFormulaFonts(this.root, () => { this.measured = ""; this.layout(); });
     const chrome = `2 * var(--table-cell-pad)`;
     // The tree's column also holds the deepest indent and a disclosure before its words.
     const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
     const tracks = this.columns.map(column => {
-      const words = Math.ceil(Math.max(typesetWidth(column.title, heading, headingSmall), column.fit ? body(column.fit) : 0));
+      const words = Math.ceil(Math.max(typesetWidth(column.title, heading, style.fontSize), column.fit ? body(column.fit) : 0));
       const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
       const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
       return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
@@ -284,9 +291,14 @@ export class TableView<R> {
       if (column.tip) setTitle(cell, column.tip(entry.row));
       if (column.key === this.tree?.column) { this.treeCell(entry, cell, column); continue; }
       if (column.control) { column.control(entry.row, cell, fresh); continue; }
-      if (column.markup) { const markup = column.markup(entry.row); if (cell.dataset.markup !== markup) { cell.dataset.markup = markup; cell.innerHTML = markup; } continue; }
+      if (column.markup) { markUp(cell, column.markup(entry.row)); continue; }
       if (this.editing?.key === this.keyOf(entry.row) && this.editing.column === column.key) continue;
-      setText(cell, column.text?.(entry.row) ?? "");
+      const text = column.text?.(entry.row) ?? "";
+      if (hasMath(text)) markUp(cell, mathMarkup(text));
+      else {
+        delete cell.dataset.markup;
+        setText(cell, text);
+      }
     }
   }
 
@@ -321,6 +333,7 @@ export class TableView<R> {
     input.spellcheck = false;
     input.value = typed ?? draft(entry.row);
     cell.replaceChildren(input);
+    delete cell.dataset.markup;
     cell.classList.add("editing");
     let done = false;
     const finish = (keep: boolean, next: string | null): void => {
@@ -365,3 +378,9 @@ export class TableView<R> {
   }
 }
 
+/** A cell's marked-up words, written only when they change. */
+function markUp(cell: HTMLElement, markup: string): void {
+  if (cell.dataset.markup === markup) return;
+  cell.dataset.markup = markup;
+  cell.innerHTML = markup;
+}

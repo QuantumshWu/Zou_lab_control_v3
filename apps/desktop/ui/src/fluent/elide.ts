@@ -7,8 +7,11 @@
 // is measured here with the box's own font, each text once per font, and
 // refitted only when its box is resized or its text changes: all the boxes
 // a state changed are read together and then written together, so a state
-// costs one layout however many it touches.
+// costs one layout however many it touches.  A formula in the words (math.ts)
+// is never cut: it stands whole, measured as the page lays it, and only the
+// words around it give up room.
 import { setText } from "./dom.js";
+import { formulaMarkup, formulaWords, mathPieces } from "./math.js";
 
 /** Where a text gives up room: its tail (Qt ElideRight) or its middle (ElideMiddle). */
 export type Elide = "right" | "middle";
@@ -38,44 +41,86 @@ export function measurer(font: string): (text: string) => number {
   };
 }
 
-/** A node's font as the canvas takes it (the `font` shorthand is empty when a font-variant has no shorthand spelling);
- * `scale` sizes it as a piece set smaller in it is (a subscript, SUBSCRIPT_SCALE). */
-export function fontOf(style: CSSStyleDeclaration, scale = 1): string {
-  const size = scale === 1 ? style.fontSize : `${parseFloat(style.fontSize) * scale}px`;
-  return `${style.fontStyle} ${style.fontWeight} ${size} ${style.fontFamily}`;
+/** A node's font as the canvas takes it (the `font` shorthand is empty when a font-variant has no shorthand spelling). */
+export function fontOf(style: CSSStyleDeclaration): string {
+  return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
 }
 
-/** A lowered piece of words (fluent.css `.typeset-sub`, 0.75 of its line's font). */
-export const SUBSCRIPT = "typeset-sub";
-export const SUBSCRIPT_SCALE = 0.75;
-const LOWERED = /_\{([^{}]*)\}/g;
+/** Words with formulas (math.ts) as a fragment line: each formula whole, the words between given up from their
+ * middles; null for words without one (and always while math is off). */
+function typeset(text: string): Fragment[] | null {
+  const pieces = mathPieces(text);
+  return pieces && pieces.map(piece => piece.math ? { text: formulaWords(piece.text), html: formulaMarkup(piece.text), elide: null }
+    : { text: piece.text, elide: "middle" as const });
+}
 
-/** Words with lowered pieces, written `ν_{ref}` -- what Unicode cannot write (it has no subscript f) -- as a fragment
- * line: the words whole and each lowered piece set smaller and lower, never making its line taller; null for words
- * with none.  A form label and a table header take them so. */
-export function subscripted(text: string): Fragment[] | null {
-  if (!text.includes("_{")) return null;
-  const fragments: Fragment[] = [];
-  let at = 0;
-  for (const match of text.matchAll(LOWERED)) {
-    if (match.index! > at) fragments.push({ text: text.slice(at, match.index), elide: "middle" });
-    if (match[1]) fragments.push({ text: match[1], className: SUBSCRIPT, elide: null });
-    at = match.index! + match[0].length;
+/** A formula's width as the page lays it, by its font size and markup (measured in the page: KaTeX sets it in its
+ * own fonts, which no canvas font names). */
+const formulaWidths = new Map<string, number>();
+const formulaKey = (size: string, html: string): string => `${size}\u0001${html}`;
+let ruler: HTMLDivElement | null = null;
+
+/** The formulas not measured yet, measured together: written into a hidden box at once, then read (one layout). */
+function measureFormulas(wanted: readonly { size: string; html: string }[]): void {
+  const fresh = new Map<string, { size: string; html: string }>();
+  for (const formula of wanted) {
+    const key = formulaKey(formula.size, formula.html);
+    if (!formulaWidths.has(key)) fresh.set(key, formula);
   }
-  if (!at) return null;
-  if (at < text.length) fragments.push({ text: text.slice(at), elide: "middle" });
-  return fragments;
+  if (!fresh.size) return;
+  if (!ruler) {
+    ruler = document.createElement("div");
+    ruler.setAttribute("aria-hidden", "true");
+    ruler.style.cssText = "position: fixed; left: 0; top: 0; visibility: hidden; white-space: nowrap; pointer-events: none";
+    // A formula measured before its fonts came was measured in a fallback: measured again once they come.
+    document.fonts?.addEventListener("loadingdone", remeasure);
+  }
+  if (!ruler.isConnected) document.body.append(ruler);
+  const boxes = [...fresh.values()].map(({ size, html }) => {
+    const box = document.createElement("span");
+    box.style.fontSize = size;
+    box.innerHTML = html;
+    return box;
+  });
+  ruler.replaceChildren(...boxes);
+  [...fresh.keys()].forEach((key, at) => formulaWidths.set(key, boxes[at]!.getBoundingClientRect().width));
+  ruler.replaceChildren();
 }
 
-/** The same words in plain text, for a tooltip or a name read aloud: ν_{ref} → ν_ref. */
-export function plainWords(text: string): string {
-  return text.replace(LOWERED, "_$1");
+/** Each piece's natural advance: words by `measure`, a formula as the page lays it at font size `size`. */
+function advances(fragments: readonly Fragment[], measure: (text: string) => number, size: string): number[] {
+  return fragments.map(fragment => fragment.html === undefined ? measure(fragment.text) : formulaWidths.get(formulaKey(size, fragment.html)) ?? 0);
 }
 
-/** The advance of words that may hold lowered pieces, each piece in its smaller font. */
-export function typesetWidth(text: string, measure: (text: string) => number, small: (text: string) => number): number {
-  const fragments = subscripted(text);
-  return fragments ? fragments.reduce((sum, fragment) => sum + (fragment.className === SUBSCRIPT ? small : measure)(fragment.text), 0) : measure(text);
+const formulasOf = (fragments: readonly Fragment[], size: string): { size: string; html: string }[] =>
+  fragments.flatMap(fragment => fragment.html === undefined ? [] : [{ size, html: fragment.html }]);
+
+/** The advance of words that may hold formulas: the words by `measure` (the canvas, in their font), each formula as
+ * the page lays it at font size `size` -- what a column declared from its words is measured with. */
+export function typesetWidth(text: string, measure: (text: string) => number, size: string): number {
+  const fragments = typeset(text);
+  if (!fragments) return measure(text);
+  measureFormulas(formulasOf(fragments, size));
+  return advances(fragments, measure, size).reduce((sum, advance) => sum + advance, 0);
+}
+
+/** Controls laid out from typesetWidth (a table's columns), laid out again when a formula's fonts come. */
+const relayouts = new WeakMap<HTMLElement, () => void>();
+const RELAYOUT = "relayoutOnFormulaFonts";
+export function relayoutOnFormulaFonts(root: HTMLElement, layout: () => void): void {
+  relayouts.set(root, layout);
+  root.dataset[RELAYOUT] = "";
+}
+
+/** Every formula measured again in the fonts now loaded: the lines holding one fitted again, the controls laid out
+ * from them laid out again. */
+function remeasure(): void {
+  if (!formulaWidths.size) return;
+  formulaWidths.clear();
+  const lines = new Set<HTMLElement>();
+  for (const formula of document.querySelectorAll<HTMLElement>(".math")) if (formula.parentElement && fitted.has(formula.parentElement)) lines.add(formula.parentElement);
+  fitAll([...lines]);
+  for (const root of document.querySelectorAll<HTMLElement>(`[data-relayout-on-formula-fonts]`)) relayouts.get(root)?.();
 }
 
 const graphemes = (text: string): string[] => [...new Intl.Segmenter().segment(text)].map(part => part.segment);
@@ -107,17 +152,28 @@ export function elideRight(text: string, width: number, measure: (text: string) 
   return `${parts.slice(0, kept).join("")}${ELLIPSIS}`;
 }
 
-/** What a node says in full: its text before any eliding. */
+/** What a node says in full: its text before any eliding (a formula by its words). */
 export function wholeText(node: HTMLElement): string {
   const entry = fitted.get(node);
   return entry?.kind === "middle" ? entry.text : entry?.kind === "fragments" ? entry.fragments.map(fragment => fragment.text).join("") : node.textContent ?? "";
 }
 
-/** One coloured piece of a line: `elide` is how it gives up room, null for
- * structure that never does (a bracket, a separator, an id). */
-export type Fragment = { text: string; className?: string; elide: Elide | null };
+/** The room a node's whole words take, the words by `measure` (the canvas, in the node's font) and a formula as the
+ * page lays it: what a column sized by its labels is measured with. */
+export function wholeWidth(node: HTMLElement, measure: (text: string) => number): number {
+  const entry = fitted.get(node);
+  if (entry?.kind !== "fragments" || !entry.fragments.some(fragment => fragment.html !== undefined)) return measure(wholeText(node));
+  const size = getComputedStyle(node).fontSize;
+  measureFormulas(formulasOf(entry.fragments, size));
+  return advances(entry.fragments, measure, size).reduce((sum, advance) => sum + advance, 0);
+}
 
-type Fitted = { kind: "middle"; text: string; tip: Tip } | { kind: "fragments"; fragments: readonly Fragment[]; signature: string };
+/** One coloured piece of a line: `elide` is how it gives up room, null for
+ * structure that never does (a bracket, a separator, an id, a formula).
+ * `html`: a formula (math.ts formulaMarkup), `text` its words. */
+export type Fragment = { text: string; className?: string; html?: string; elide: Elide | null };
+
+type Fitted = { kind: "middle"; text: string; tip: Tip } | { kind: "fragments"; fragments: readonly Fragment[]; signature: string; tip: Tip };
 const fitted = new WeakMap<HTMLElement, Fitted>();
 /** What a fragment line last drew (its shown texts and classes). */
 const drawn = new WeakMap<HTMLElement, string>();
@@ -142,11 +198,13 @@ function fitAll(nodes: readonly HTMLElement[]): void {
     // read to the fraction (clientWidth's whole CSS px would cut a text that fits by a fraction).
     const inset = [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth].reduce((sum, side) => sum + (parseFloat(side) || 0), 0);
     const width = node.clientWidth ? node.getBoundingClientRect().width - inset : 0;
-    return { node, entry, width, inset, measure: measurer(fontOf(style)), small: measurer(fontOf(style, SUBSCRIPT_SCALE)) };
+    return { node, entry, width, inset, measure: measurer(fontOf(style)), size: style.fontSize };
   });
+  // The formulas these lines hold and no line has held before, measured together (one more layout).
+  measureFormulas(writes.flatMap(write => write?.entry.kind === "fragments" ? formulasOf(write.entry.fragments, write.size) : []));
   for (const write of writes) {
     if (!write) continue;
-    const { node, entry, width, inset, measure, small } = write;
+    const { node, entry, width, inset, measure, size } = write;
     if (entry.kind === "middle") {
       const shown = width > 0 ? elideMiddle(entry.text, width, measure) : entry.text;
       setText(node, shown);
@@ -158,7 +216,7 @@ function fitAll(nodes: readonly HTMLElement[]): void {
         const title = entry.tip === "always" || shown !== entry.text ? entry.text : "";
         if (node.title !== title) node.title = title;
       }
-    } else showFragments(node, entry.fragments, width, measure, small);
+    } else showFragments(node, entry, width, measure, size);
   }
 }
 
@@ -174,26 +232,38 @@ export function setMiddle(node: HTMLElement, text: string, tip: Tip = "always"):
   watch(node, { kind: "middle", text, tip });
 }
 
+/** A control's own words that may hold a formula (math.ts) -- a form's or a row's label: with one, a fragment line,
+ * the formula whole and the words around it giving up their middles, the tip in plain words; without, setMiddle.
+ * An operator's names (a document's, an object's) are never read so: they are words, whatever they hold. */
+export function setTypeset(node: HTMLElement, text: string, tip: Tip = "always"): void {
+  const fragments = typeset(text);
+  if (fragments) setLine(node, fragments, tip, `\u0001${tip}\u0001${text}`); else setMiddle(node, text, tip);
+}
+
 /** v2 elide_fragments: a line of fragments shortened to its node's width with
  * its structure kept -- the fixed pieces whole, the room left shared between
  * the others by equal claim (a piece that fits in its share hands the rest
  * back), none below an ellipsis. */
 export function setFragments(node: HTMLElement, fragments: readonly Fragment[]): void {
-  const signature = JSON.stringify(fragments);
+  setLine(node, fragments, "none", JSON.stringify(fragments));
+}
+
+function setLine(node: HTMLElement, fragments: readonly Fragment[], tip: Tip, signature: string): void {
   const entry = fitted.get(node);
   if (entry?.kind === "fragments" && entry.signature === signature) return;
   // Whole at once, as setMiddle writes its text: a box sized by its words (a form's label column) is measured with
   // them all, never with what it held before; cut before it is painted.
   drawFragments(node, fragments, fragments.map(fragment => fragment.text));
-  watch(node, { kind: "fragments", fragments: fragments.map(fragment => ({ ...fragment })), signature });
+  watch(node, { kind: "fragments", fragments: fragments.map(fragment => ({ ...fragment })), signature, tip });
 }
 
-function showFragments(node: HTMLElement, fragments: readonly Fragment[], width: number, measure: (text: string) => number,
-                       small: (text: string) => number): void {
-  // A lowered piece in its own smaller font: measured in the line's, the words would seem wider than they stand.
-  const natural = fragments.map(fragment => (fragment.className === SUBSCRIPT ? small : measure)(fragment.text));
+function showFragments(node: HTMLElement, entry: Extract<Fitted, { kind: "fragments" }>, width: number, measure: (text: string) => number,
+                       size: string): void {
+  const fragments = entry.fragments;
+  const natural = advances(fragments, measure, size);
   const shown = fragments.map(fragment => fragment.text);
-  if (width > 0 && natural.reduce((sum, value) => sum + value, 0) > width) {
+  const overflows = width > 0 && natural.reduce((sum, value) => sum + value, 0) > width;
+  if (overflows) {
     const fixed = fragments.reduce((sum, fragment, at) => sum + (fragment.elide ? 0 : natural[at]!), 0);
     let claimants = fragments.flatMap((fragment, at) => fragment.elide && natural[at] ? [at] : []);
     const floor = measure(ELLIPSIS);
@@ -214,14 +284,20 @@ function showFragments(node: HTMLElement, fragments: readonly Fragment[], width:
     }
   }
   drawFragments(node, fragments, shown);
+  // The tip says the whole words in plain text: always, or while some of them is cut or runs past the node.
+  if (entry.tip !== "none") {
+    const title = entry.tip === "always" || overflows ? fragments.map(fragment => fragment.text).join("") : "";
+    if (node.title !== title) node.title = title;
+  }
 }
 
 /** The fragments as `shown` (their texts, some cut), written only when they differ from what the node shows. */
 function drawFragments(node: HTMLElement, fragments: readonly Fragment[], shown: readonly string[]): void {
-  const signature = JSON.stringify([shown, fragments.map(fragment => fragment.className ?? "")]);
+  const signature = JSON.stringify([shown, fragments.map(fragment => fragment.className ?? ""), fragments.map(fragment => fragment.html ?? "")]);
   if (drawn.get(node) === signature) return;
   drawn.set(node, signature);
   node.replaceChildren(...fragments.map((fragment, at) => {
+    if (fragment.html !== undefined) return document.createRange().createContextualFragment(fragment.html);
     if (!fragment.className) return document.createTextNode(shown[at]!);
     const span = document.createElement("span");
     span.className = fragment.className;
