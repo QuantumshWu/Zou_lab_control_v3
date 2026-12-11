@@ -106,9 +106,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .object-toggle-gap { width: var(--switch-width, 0); }
 /* The tweezer's row is never removed: the place of the remove button stays, so its switch stands in the column of the others. */
 .remove-object-gap { flex: none; width: var(--control); }
-/* The tweezer's trap frequencies in its inspector (trap-frequency.ts, app.ts trapRows): greyed rows, their last answer
-   dimmed while the scene's edits are not yet answered. */
-.field.trap-pending .field-control { opacity: .55; }
 /* A laser's reflection stands indented under it, its symbol ↩ (reflection.ts). */
 .scene-object.reflected { margin-left: calc(var(--control) * .45); }
 .object-symbol.reference { font-style: italic; }
