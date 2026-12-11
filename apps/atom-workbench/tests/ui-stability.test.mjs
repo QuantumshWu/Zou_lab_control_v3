@@ -4,7 +4,7 @@
 // no solver (its calls fail as they do without one). Skipped where Edge is not installed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {existsSync,readFileSync,rmSync} from 'node:fs';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {dirname,join} from 'node:path';
@@ -13,6 +13,19 @@ import {tmpdir} from 'node:os';
 const here=dirname(fileURLToPath(import.meta.url)),page=join(here,'../dist/index.html');
 const edge=['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+/** Ends this run's Edge, all of it: Browser.close over its own endpoint, then whatever still runs on this run's profile
+ * (killing the started process alone left its browser and helpers running, about 15 processes a run). */
+async function closeEdge(browser,port,profile){
+  try{
+    const version=await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    const socket=new WebSocket(version.webSocketDebuggerUrl);
+    await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve);socket.addEventListener('error',reject);});
+    socket.send(JSON.stringify({id:1,method:'Browser.close'}));
+  }catch{}
+  if(browser.exitCode===null&&browser.signalCode===null)await Promise.race([new Promise(resolve=>browser.once('exit',resolve)),sleep(5000)]);
+  spawnSync('powershell',['-NoProfile','-NonInteractive','-Command',
+    `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'msedge.exe' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`],{stdio:'ignore'});
+}
 
 test('no interaction moves what stands around it (headless Edge, 1920x1080)',{skip:!edge&&'Edge is not installed',timeout:180000},async()=>{
   assert.ok(existsSync(page),'build first: node scripts/build.mjs');
@@ -39,5 +52,5 @@ test('no interaction moves what stands around it (headless Edge, 1920x1080)',{sk
     const result=answer.result.result.value;
     assert.ok(result.checks.length>=20,`checks run: ${result.checks.length}`);
     assert.deepEqual(result.failures,[]);
-  }finally{browser.kill();await sleep(500);try{rmSync(profile,{recursive:true,force:true});}catch{}}
+  }finally{await closeEdge(browser,port,profile);try{rmSync(profile,{recursive:true,force:true});}catch{}}
 });
