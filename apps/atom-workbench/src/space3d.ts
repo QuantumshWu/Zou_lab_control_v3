@@ -15,9 +15,13 @@ export type SpaceSelection={kind:'laser'|'field'|'none';id:string};
 /** 3D: the free camera; x, y, z: along a lab axis; B: along the quantization axis; k: along the selected beam. */
 export type SpaceViewName='free'|'x'|'y'|'z'|'B'|'k';
 
-/** A retained, camera-controlled view. update() never resets the camera. */
+/** A retained, camera-controlled view. update() never resets the camera. It draws only while shown: it starts
+ * hidden, and setShown(true) sizes it and draws it at once, in the caller's task, so the first frame painted after it
+ * shows is the finished picture with whatever arrived while it was hidden; hidden, it draws nothing (the field
+ * animation stops and resumes on show). */
 export interface SpaceView {
   update(scene: Scene, analysis: Analysis, selection: SpaceSelection): void;
+  setShown(on: boolean): void;
   setView(name: SpaceViewName): void;
   setAnimation(on: boolean): void;
   setPlane(on: boolean): void;
@@ -82,7 +86,7 @@ export function cameraAlong(d:Vec3):{yaw:number;pitch:number}{
 export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: Analysis, selection: SpaceSelection, options: SpaceOptions = {}): SpaceView {
   let currentScene = scene, currentAnalysis = analysis, currentSelection = selection;
   let width = 760, height = 480, dpr = 1, yaw = FREE.yaw, pitch = FREE.pitch, distance = 7.6, viewName:SpaceViewName='free';
-  let animation = 0, destroyed = false, animateField = false, phase = 0, previousTime = 0;
+  let animation = 0, destroyed = false, shown = false, size = '', animateField = false, phase = 0, previousTime = 0;
   let showPlane=true;
   let hitRays:HitRay[]=[],hitLabels:HitLabel[]=[],hover:Target|undefined;
   let pointerOrigin:{x:number;y:number}|undefined,dragged=false;
@@ -132,7 +136,9 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
   function leaveView():void{if(viewName!=='free'){viewName='free';options.onViewChange?.('free');}}
   function reset(): void { distance = 7.6; phase = 0; applyView('free'); options.onViewChange?.('free'); }
   function zoom(factor: number): void { distance = clamp(distance * factor, 4.5, 13); queueDraw(); }
-  function queueDraw(): void { if (!animation && !destroyed) animation = requestAnimationFrame(draw); }
+  function queueDraw(): void { if (!animation && !destroyed && shown) animation = requestAnimationFrame(draw); }
+  /** The frame drawn now, in this task: what the browser paints next is the finished picture. */
+  function drawNow(): void { cancelAnimationFrame(animation); draw(performance.now()); }
   function frame() {
     const forward: Vec3 = [Math.cos(pitch) * Math.cos(yaw), Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch)];
     const right: Vec3 = [-Math.sin(yaw), Math.cos(yaw), 0];
@@ -146,7 +152,7 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
   }
   function draw(time: number): void {
     animation = 0;
-    if (destroyed || !host.isConnected) return;
+    if (destroyed || !shown) return;
     if (animateField && previousTime) phase = (phase + Math.min(time - previousTime, 60) * .0018) % TAU;
     previousTime = time;
     const ink=colours();
@@ -323,12 +329,22 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
     if (animateField) queueDraw();
   }
 
-  function resize(): void {
+  /** The host's size taken, '' while it has none (its page hidden). A canvas's size is set only when it changes:
+   * setting it clears the canvas. */
+  function measure(): string {
     const bounds = host.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
+    if (!bounds.width || !bounds.height) return '';
     width = bounds.width; height = bounds.height; dpr = Math.min(window.devicePixelRatio || 1, 3);
-    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
-    queueDraw();
+    const w = Math.round(width * dpr), h = Math.round(height * dpr);
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    return `${width}x${height}@${dpr}`;
+  }
+  /** A new size is drawn before it is painted (a resize observer runs after layout, before paint). */
+  function resize(): void {
+    if (!shown) return;
+    const next = measure();
+    if (next && next !== size) { size = next; drawNow(); }
   }
   function pinchDistance(): number {
     const list = [...pointers.values()];
@@ -388,13 +404,18 @@ export function renderSpace3D(container: HTMLElement, scene: Scene, analysis: An
   }, eventOptions);
   const resizeObserver = new ResizeObserver(resize); resizeObserver.observe(host);
   window.addEventListener('resize', resize, eventOptions);
-  resize(); queueDraw();
   return {
     update(nextScene, nextAnalysis, nextSelection) {
       currentScene = nextScene; currentAnalysis = nextAnalysis; currentSelection = nextSelection;
       // 沿 B / 沿 k follow the axis they name; 沿 k without a selected beam is not a view.
       if(viewName==='B'||viewName==='k'){const d=directionFor(viewName);if(d)({yaw,pitch}=cameraAlong(d));else{viewName='free';options.onViewChange?.('free');}}
       queueDraw();
+    },
+    setShown(on){
+      if(destroyed||on===shown)return;
+      shown=on;previousTime=0;
+      if(!on){cancelAnimationFrame(animation);animation=0;return;}
+      size=measure();if(size)drawNow();
     },
     setView(name){applyView(name);if(viewName!==name)options.onViewChange?.(viewName);},
     setAnimation(on){animateField=on;previousTime=0;queueDraw();},

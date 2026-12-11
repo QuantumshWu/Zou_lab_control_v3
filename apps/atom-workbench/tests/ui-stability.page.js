@@ -155,6 +155,53 @@ for (const index of [1, 0]) await check(`the chart quantity ${index}`, DYNAMICS,
 show('方向与偏振'); await frames();
 for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`, [...FRAME, '.tab-page:not([hidden]) .space-legend', '.tab-page:not([hidden]) .atom-space3d'],
   async () => click(document.querySelectorAll('.tab-page:not([hidden]) .space-legend button')[index]));
+// 方向与偏振 shown again and again: its 3D view is drawn in the task that shows the page, so the first frame painted is
+// the finished picture (no pixel undrawn, nothing black) and nothing on the page moves from that frame on.
+const SPACE = ['.tab-page:not([hidden]) .page-title > *', '.tab-page:not([hidden]) .atom-space3d', '.tab-page:not([hidden]) .space-legend',
+  '.tab-page:not([hidden]) .space-legend > *'];
+/** The 3D view's two canvases as they stand before the browser paints: the shares of their pixels undrawn, black and inked. */
+const picture = () => {
+  const view = document.querySelector('.space-page .atom-space3d');
+  if (!view) return { mounted: false };
+  const [depth, overlay] = view.querySelectorAll('canvas');
+  const scratch = document.createElement('canvas'); scratch.width = depth.width; scratch.height = depth.height;
+  const ink = scratch.getContext('2d', { willReadFrequently: true }); ink.drawImage(depth, 0, 0); ink.drawImage(overlay, 0, 0, depth.width, depth.height);
+  const data = ink.getImageData(0, 0, scratch.width, scratch.height).data, n = data.length / 4; let blank = 0, black = 0, marks = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 255) blank++; else if (data[i] < 40 && data[i + 1] < 40 && data[i + 2] < 40) black++; else if (data[i] < 250 || data[i + 1] < 250 || data[i + 2] < 250) marks++;
+  }
+  return { blank: blank / n, black: black / n, marks: marks / n, sized: depth.width === Math.round(view.clientWidth) && depth.height === Math.round(view.clientHeight) && overlay.width === depth.width && overlay.height === depth.height };
+};
+let lastSpace;
+for (let visit = 1; visit <= 3; visit++) {
+  const name = `the 方向与偏振 page shown (${visit}): its first frame`;
+  checks.push(name);
+  show('能级与跃迁'); await frames();
+  show('方向与偏振'); await Promise.resolve();  // the app's microtask ran: the page is as its first frame paints it
+  const first = pick(SPACE).map(item => ({ ...item, box: box(item.node) })), seen = picture();
+  if (seen.mounted === false || seen.blank > 0 || seen.black > 0.005 || seen.marks < 0.02 || !seen.sized) failures.push(`${name}: not the finished picture ${JSON.stringify(seen)}`);
+  await frames();
+  for (const item of [...first, ...(lastSpace ?? [])]) {
+    if (!item.node.isConnected || !visible(item.node)) { failures.push(`${name}: ${item.selector} gone`); continue; }
+    const after = box(item.node), moved = item.box.findIndex((value, k) => Math.abs(value - after[k]) > 0.5);
+    if (moved >= 0) failures.push(`${name}: ${item.selector} ${['left', 'top', 'width', 'height'][moved]} ${item.box[moved].toFixed(1)} -> ${after[moved].toFixed(1)}`);
+  }
+  lastSpace = pick(SPACE).map(item => ({ ...item, box: box(item.node) }));
+}
+// With the field animation on, the 3D view draws nothing while its page is hidden, and draws again when it shows.
+checks.push('the 3D view idle while hidden, its field animation on');
+{
+  let draws = 0; const clear = CanvasRenderingContext2D.prototype.clearRect;
+  CanvasRenderingContext2D.prototype.clearRect = function (...args) { if (this.canvas.classList.contains('space-canvas')) draws++; return clear.apply(this, args); };
+  const animation = document.querySelector('.space-page .row-switch');
+  animation.click(); await wait(300);
+  show('能级与跃迁'); await frames(); draws = 0; await wait(1000);
+  if (draws) failures.push(`the 3D view drew ${draws} frames in 1 s while hidden`);
+  show('方向与偏振'); await wait(300);
+  if (draws < 3) failures.push(`the field animation did not resume on show (${draws} frames in 0.3 s)`);
+  animation.click(); await frames();
+  CanvasRenderingContext2D.prototype.clearRect = clear;
+}
 // 激光 hidden: the lasers leave the 3D view's legend (and its picture); the tweezer stays.
 {
   const legendLasers = () => [...document.querySelectorAll('.tab-page:not([hidden]) .space-legend [data-laser-id]')].map(node => node.textContent.trim());
@@ -164,6 +211,28 @@ for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`
   if (!(after.length === 1 && before.length > 1)) failures.push(`激光 hidden: the 3D legend lists ${before.length} -> ${after.length} beams (${after.join(', ')})`);
   click(document.querySelector('#laser-eye')); await frames();
   if (legendLasers().length !== before.length) failures.push('激光 shown again: the 3D legend did not come back');
+}
+// A group hidden on 方向与偏振 is redrawn at once; one hidden while the page is away is honoured on the first frame after
+// the switch (fewer inked pixels than with every beam, none undrawn).
+checks.push('a group hidden on the 3D page redraws it at once; hidden away, on its first frame');
+{
+  let draws = 0; const clear = CanvasRenderingContext2D.prototype.clearRect;
+  CanvasRenderingContext2D.prototype.clearRect = function (...args) { if (this.canvas.classList.contains('space-canvas')) draws++; return clear.apply(this, args); };
+  await frames(); draws = 0;
+  click(document.querySelector('#tweezer-eye')); await frames();
+  if (!draws) failures.push('the tweezer eye on the 3D page: no redraw');
+  click(document.querySelector('#tweezer-eye')); await frames();
+  CanvasRenderingContext2D.prototype.clearRect = clear;
+  // Both pictures as the first frame paints them (the view's canvases are read before the browser paints).
+  show('能级与跃迁'); await frames();
+  show('方向与偏振'); await Promise.resolve();
+  const all = picture();
+  await frames(); show('能级与跃迁'); await frames();
+  click(document.querySelector('#laser-eye')); await frames();
+  show('方向与偏振'); await Promise.resolve();
+  const hidden = picture();
+  if (hidden.blank > 0 || !(hidden.marks < all.marks)) failures.push(`激光 hidden away: the 3D view's first frame ${JSON.stringify(hidden)} against ${JSON.stringify(all)}`);
+  await frames(); click(document.querySelector('#laser-eye')); await frames();
 }
 show('能级与跃迁'); await frames();
 // The status line: a solve's course and the model-scope mark come and go on it, its height and the workspace staying.
@@ -199,6 +268,42 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 });
 // Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
+// The tweezer's inspector: under its beam's rows three greyed trap frequencies and 阱深, in that order, each a number
+// computed by the page (no solver here) with what it is in its tip, the depth's unit picker live (mK first, then μK);
+// its power and its waist edited and the depth's unit switched, nothing in the inspector moves.
+await check('the tweezer picked', FRAME, async () => click(document.querySelector('.scene-object .object-select[data-object-kind="tweezer"]')));
+const TRAP_ROWS = ['阱频 x', '阱频 y', '阱频 z', '阱深'];
+function trapRowsRead(when) {
+  const rows = TRAP_ROWS.map(words => field(words));
+  if (rows.some(row => !row)) { failures.push(`${when}: the trap rows are not ${TRAP_ROWS.join(', ')} (${rows.map(row => !!row)})`); return; }
+  if (rows.some((row, k) => k && !(rows[k - 1].compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) || row.parentElement !== rows[0].parentElement))
+    failures.push(`${when}: the trap rows are not in order in one section`);
+  for (const [k, row] of rows.entries()) {
+    const input = row.querySelector('input');
+    if (!input?.disabled) failures.push(`${when}: ${TRAP_ROWS[k]} is not greyed`);
+    if (!/^≈ \d/.test(input?.value ?? '')) failures.push(`${when}: ${TRAP_ROWS[k]} reads "${input?.value}", not a number`);
+    if (!input?.title) failures.push(`${when}: ${TRAP_ROWS[k]} has no tip`);
+  }
+  const unit = rows[3].querySelector('select.unit-picker');
+  if (!unit || unit.disabled || [...unit.options].map(option => option.value).filter(Boolean).join(',') !== 'mK,μK') failures.push(`${when}: 阱深's unit picker is not live with mK, μK`);
+}
+trapRowsRead('the tweezer picked');
+if (field('阱深')?.querySelector('select.unit-picker')?.value !== 'mK') failures.push('阱深 is not shown in mK first');
+const depthShown = () => field('阱深')?.querySelector('input')?.value;
+for (const [words, digits] of [['功率', '7.2512345'], ['束腰', '1.2345678']]) {
+  const before = depthShown();
+  await check(`the tweezer ${words} with more digits`, [...FRAME, ...INSPECTOR], async () => {
+    const input = field(words)?.querySelector('input');
+    input.focus(); input.value = digits; input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.blur();
+  });
+  if (depthShown() === before) failures.push(`阱深 did not follow the tweezer's ${words} (${before})`);
+  trapRowsRead(`the tweezer ${words} edited`);
+}
+for (const [index, unitName] of [[1, 'μK'], [0, 'mK']]) {
+  await check(`the trap depth unit switched to ${unitName}`, [...FRAME, ...INSPECTOR], async () => treePick(field('阱深')?.querySelector('select.unit-picker'), index));
+  if (field('阱深')?.querySelector('select.unit-picker')?.value !== unitName) failures.push(`阱深's unit did not switch to ${unitName}`);
+}
+trapRowsRead('the depth unit switched');
 // What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
 // disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
 for (const words of ['能级与跃迁', '布居演化', '方向与偏振']) {

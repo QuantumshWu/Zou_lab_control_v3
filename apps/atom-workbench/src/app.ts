@@ -26,8 +26,8 @@ import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './freq
 import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
-import {meanInputsKey,trapInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
-import {TRAP_TIP,TrapFrequencies,trapKHz} from './trap-frequency.js';
+import {meanInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
+import {TRAP_DEPTH_TIP,TRAP_DEPTH_UNITS,TRAP_TIP,trapDepth,trapKHz,trapReason,tweezerTrap} from './trap-frequency.js';
 import {CurrentResults} from './current-results.js';
 import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,type SolveInputs,type SolveKind} from './solve-plan.js';
 import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
@@ -138,9 +138,6 @@ root.innerHTML=`<div class="workbench">
 </div></div><input type="file" id="file-input" accept="application/json,.json" hidden>`;
 
 const workbench=root.querySelector<HTMLElement>('.workbench')!,workspace=root.querySelector<HTMLElement>('.workspace')!;
-// The tweezer's trap frequencies, live as the scene is edited (trap-frequency.ts); shown in its inspector (`trapRows`).
-const trapFrequencies=new TrapFrequencies((next,settings)=>solver.trap(next,settings),()=>refreshTrapRows());
-
 // The header card: the scene's identity (its name edited where it stands), its muted summary and
 // the file commands (v3 TaskConsole header).
 const header=element('header','card header');
@@ -184,7 +181,7 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
 <div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
-const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
+const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"><div class="empty-state error space-error">参数无效</div></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
 const scanPage=page('scan',`<div class="title-row page-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
@@ -194,7 +191,7 @@ tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dyna
 // narrower face than the page does, so the labels keep their own width and nothing is cut.
 (['levels','dynamics','space','scan'] as const).forEach((key,i)=>{const tab=tabs.strip.children[i] as HTMLElement|undefined;if(!tab)return;tab.dataset.view=key;tab.querySelector<HTMLElement>('.tab-label')?.style.removeProperty('width');});
 tabs.setCurrent(view);
-tabs.onChange=key=>{if(view!==key)showView(key as View);};
+tabs.onChange=key=>{showSpace(key==='space');if(view!==key)showView(key as View);};
 function showView(next:View):void{view=next;update();}
 workspace.querySelector('.scene-panel')!.after(tabs.root);
 
@@ -216,6 +213,8 @@ const spacePlane=checkBox('xy 参考面',on=>spaceRenderer?.setPlane(on));setChe
 const zoomOut=command('−',()=>spaceRenderer?.zoomBy(1.14),{role:'quiet',glyph:true,title:'缩小'}),zoomIn=command('＋',()=>spaceRenderer?.zoomBy(.88),{role:'quiet',glyph:true,title:'放大'}),resetView=command('⟲',()=>spaceRenderer?.reset(),{role:'quiet',glyph:true,title:'复位视角'});
 zoomOut.root.setAttribute('aria-label','缩小');zoomIn.root.setAttribute('aria-label','放大');resetView.root.setAttribute('aria-label','复位视角');
 $('space-commands').replaceWith(spaceViews.root,spaceAnimation,spacePlane,element('span','spacer'),zoomOut.root,zoomIn.root,resetView.root);
+// The 3D view stays mounted in its page: leaving the page hides it with the page, nothing is taken down.
+$('space-chart').prepend(spaceMount);
 
 // Scene panel commands.
 const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});toggleScene.root.id='toggle-scene';toggleScene.root.classList.add('scene-collapse');
@@ -737,22 +736,20 @@ function tweezerInspector():void{
   lightShiftField(group('能级图'),l);
 }
 const TRAP_AXES=['x','y','z'] as const;
-/** 阱频 (trap-frequency.ts): the tweezer's own trap, ω/2π along x, y and z, greyed under its beam's rows as 强度 I is --
- * the last answer dimmed while the inputs have changed since, a dash with the reason in its tip where there is no trap. */
+/** The depth row's unit: a display's, picked for this run, not saved. */
+let trapDepthUnit:TemperatureUnit=TRAP_DEPTH_UNITS[0]!;
+/** 阱频 and 阱深 (trap-frequency.ts): the tweezer's own trap, ω/2π along x, y and z and its depth as a temperature,
+ * greyed under its beam's rows as 强度 I is and computed as the rows are drawn -- a dash with the reason in its tip
+ * where there is no trap; the depth's unit picker converts it. */
 function trapRows(beam:HTMLElement):void{
-  TRAP_AXES.forEach((axis,k)=>bindField(inspectorFields,beam,'inspector',()=>{
-    const reading=trapFrequencies.reading;
+  TRAP_AXES.forEach((axis,k)=>bindField(inspectorFields,beam,'inspector',()=>{const reading=tweezerTrap(scene,dynamics());
     return {name:`trap-${axis}`,label:`阱频 ${axis}`,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:trapKHz(reading,k),
-      unit:'kHz',units:unitChoices(['kHz'],'频率'),description:TRAP_TIP,unavailable_reason:reading&&'refusal' in reading?reading.refusal:TRAP_TIP};
-  },()=>{throw new Error(TRAP_TIP);},{scope:'trap'}));
-  refreshTrapRows();
-}
-/** The trap rows re-read the reading, if the tweezer's inspector is open. */
-function refreshTrapRows():void{
-  for(const axis of TRAP_AXES){
-    const bound=inspectorFields.get(`inspector:trap:trap-${axis}`);if(!bound)continue;
-    bound.refresh();bound.field.root.classList.toggle('trap-pending',trapFrequencies.pending);
-  }
+      unit:'kHz',units:unitChoices(['kHz'],'频率'),description:TRAP_TIP,unavailable_reason:trapReason(reading,TRAP_TIP)};},
+  ()=>{throw new Error(TRAP_TIP);},{scope:'trap'}));
+  bindField(inspectorFields,beam,'inspector',()=>{const reading=tweezerTrap(scene,dynamics());
+    return {name:'trap-depth',label:'阱深',kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:trapDepth(reading,trapDepthUnit),
+      unit:trapDepthUnit,units:unitChoices(TRAP_DEPTH_UNITS,'温度'),description:TRAP_DEPTH_TIP,unavailable_reason:trapReason(reading,TRAP_DEPTH_TIP)};},
+  ()=>{throw new Error(TRAP_DEPTH_TIP);},{scope:'trap',computed:true,unit:unit=>{trapDepthUnit=unit as TemperatureUnit;},after:()=>{/* a display unit: the row re-reads itself */}});
 }
 /** 方向's 反射光 (reflection.ts): a mirror far away that sends this light straight back. A light with one selects it
  * instead; at the laser limit the command waits, its tip saying why. */
@@ -1626,11 +1623,38 @@ function renderSpaceLegend(a:Analysis):void{
     items.push(`<button class="quiet legend-item${isSelected('laser',l.id)?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}</span></button>`);
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
+/** The 3D view (space3d.ts), made once -- at idle after startup, while its page is hidden, so that its WebGL context
+ * and shaders are ready before the first visit -- and kept mounted in its page. */
+function spaceRendererFor(a:Analysis):ReturnType<typeof renderSpace3D>{
+  return spaceRenderer??=renderSpace3D(spaceMount,scene,a,spaceSelection(),{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);},beamShown});
+}
+/** The window's selection as the 3D view shows it: the tweezer is its beam. */
+function spaceSelection():SpaceSelection{
+  return selection.kind==='field'||selection.kind==='laser'?{kind:selection.kind,id:selection.id}:selection.kind==='tweezer'?{kind:'laser',id:scene.tweezer.beam.id}:{kind:'none',id:''};
+}
+/** 方向与偏振's view and legend brought to the scene; the view draws them when it shows. */
+function renderSpace(a:Analysis):void{
+  const laser=activeLaser();
+  spaceViews.setWithheld('k',!laser||!a.polarizations[laser.id]);
+  spaceFailed(false);spaceRendererFor(a).update(scene,a,spaceSelection());
+  renderSpaceLegend(a);
+}
+/** 方向与偏振 shown or left. TabWidget tells its owner before it shows the page, so the view is shown in a microtask:
+ * still in the task of the switch, once the page is laid out and before the browser paints -- the first frame painted
+ * is the finished picture. Left, the view draws nothing (its field animation stops). */
+function showSpace(on:boolean):void{
+  if(!on){spaceRenderer?.setShown(false);return;}
+  if(analysisError)spaceFailed(true);else renderSpace(latestAnalysis);
+  queueMicrotask(()=>{if(tabs.currentKey==='space')spaceRenderer?.setShown(true);});
+}
+/** Parameters that cannot be analysed: said in the 3D view's place, which keeps its size (the view stays mounted under
+ * the words, unseen). */
+function spaceFailed(on:boolean):void{$('space-chart').classList.toggle('failed',on);}
 function showAnalysisError():void{
   const markup='<div class="empty-state error">参数无效</div>';
   if(view==='levels'){$('levels-chart').innerHTML=markup;$('selection-readout').hidden=true;$('population-toolbar').hidden=true;$('levels-details').replaceChildren();}
   else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
-  else if(view==='space'){spaceMount.remove();$('space-chart').innerHTML=markup;}
+  else if(view==='space')spaceFailed(true);
   else plotPlace(markup,$('scan-chart'));
 }
 
@@ -1639,15 +1663,12 @@ function renderResults(allowSolve=true):void{
   const focusHost=focused&&(levelsChart$.contains(focused)?levelsChart$:levelsDetails.contains(focused)?levelsDetails:undefined),focusAttribute=focused&&['data-state','data-laser-id','data-transition'].find(attr=>focused.hasAttribute(attr)),focusValue=focusAttribute?focused?.getAttribute(focusAttribute):undefined;
   if(tabs.currentKey!==view)tabs.setCurrent(view);
   invalidateObsoletePopulation();
-  // The tweezer's trap of the inputs as they stand (asked for after a pause in the edits).
-  trapFrequencies.update(scene,dynamics(),trapInputsKey);
   let a:Analysis;
   try{a=cachedAnalysis();latestAnalysis=a;analysisError='';stateLabels=keepLabels(stateLabels,id=>allLevels(a).some(state=>state.id===id)||!!scene.references.some(ref=>ref.id===id));}
   catch(error){analysisError=message(error);console.error(error);showAnalysisError();setText('summary','—');refreshStatus();return;}
   refreshDirectionStates();refreshFields(inspectorFields);renderScope(a);
-  const laser=activeLaser(view==='levels'?spectral:undefined),pol=laser?a.polarizations[laser.id]:undefined;
+  const laser=activeLaser(view==='levels'?spectral:undefined);
   manifoldFocus.setCurrent(spectral);root.dataset.view=view;
-  if(view!=='space'&&spaceMount.isConnected)spaceMount.remove();
   if($('polarization-bars'))$('polarization-bars').innerHTML=polarizationBars(a,selectedLight()??laser);
   {const l=selectedLight();if(l&&laserReadout.readout.root.isConnected){try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}}if(l&&mixingWarning.isConnected)refreshMixing(l);}
   if(selection.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(r&&referenceReadout.readout.root.isConnected){try{referenceReadout.show(anchorValue(objectAnchor(scene,r)),scene);}catch{referenceReadout.show(undefined,scene);}}}
@@ -1671,13 +1692,7 @@ function renderResults(allowSolve=true):void{
     transitionRows=table.rows;transitionTable$.titles({frequency:table.heading});transitionTable$.setRows(transitionRows,null);
   }else if(view==='dynamics'){summary(fieldPart);renderDynamics(a);}
   else if(view==='scan'){summary(fieldPart);renderScan();}
-  else{
-    summary(fieldPart);
-    spaceViews.setWithheld('k',!laser||!pol);
-    const spaceSelection:SpaceSelection=selection.kind==='field'||selection.kind==='laser'?{kind:selection.kind,id:selection.id}:selection.kind==='tweezer'?{kind:'laser',id:scene.tweezer.beam.id}:{kind:'none',id:''};
-    const host=$('space-chart');if(!spaceMount.isConnected)host.replaceChildren(spaceMount);if(!spaceRenderer)spaceRenderer=renderSpace3D(spaceMount,scene,a,spaceSelection,{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);},beamShown});else spaceRenderer.update(scene,a,spaceSelection);
-    renderSpaceLegend(a);
-  }
+  else{summary(fieldPart);renderSpace(a);}
   renderResultDetails();
   paintStateBadges();renderCount++;renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());refreshStatus();root.dataset.renderCount=String(renderCount);root.dataset.energyRenderedAt=String(performance.now());
   if(focusHost&&focusAttribute&&focusValue)focusHost.querySelector<HTMLElement>(`[${focusAttribute}="${CSS.escape(focusValue)}"]`)?.focus({preventScroll:true});
@@ -1783,3 +1798,5 @@ let chartWidth=0,resizeFrame=0;new ResizeObserver(entries=>{const width=Math.rou
 // ---------------------------------------------------------------- start
 normalizeScene(scene);markBaseline();
 syncLayout();latestAnalysis=analyze(scene);renderInitial();renderObjects();renderInspector();renderResults();
+// The 3D view prepared at idle while its page is hidden: even the first visit draws at once.
+requestIdleCallback(()=>spaceRendererFor(latestAnalysis));

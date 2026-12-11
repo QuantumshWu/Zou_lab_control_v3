@@ -1,4 +1,4 @@
-import {prepareNativeBatch,prepareNativeSolve,prepareNativeTrap} from '../../scripts/native-protocol.mjs';
+import {prepareNativeBatch,prepareNativeSolve} from '../../scripts/native-protocol.mjs';
 import {createNativeServiceClass} from '../../scripts/native-service-core.mjs';
 import {IpcNativeLane} from './ipc-lane.mjs';
 const NativeService=createNativeServiceClass(IpcNativeLane);
@@ -14,8 +14,7 @@ export function createModelWorker(post){
     if(!service){if(pending.length>=8)finish(channel,503,{error:'Native bridge is not ready.',code:'solver-unavailable'});else pending.push({channel,run});return;}
     void run();
   }
-  /** A solve, or with `trap` the tweezer's trap of its scene (native-protocol.mjs prepareNativeTrap), answered once. */
-  async function solve(channel,input,trap=false){
+  async function solve(channel,input){
     let task,streaming=false,token;
     const event=(type,data,status)=>{streaming=true;post({kind:'stream',channel,event:{type,data,...(status===undefined?{}:{status})},done:type==='result'||type==='error'});};
     // The lane gave the request to its worker: the page's own deadline starts now (native-fetch.mjs).
@@ -25,13 +24,6 @@ export function createModelWorker(post){
       token=input.request;
       if(!token||typeof token.clientId!=='string'||!/^[-\w]{1,96}$/.test(token.clientId)||!Number.isSafeInteger(token.sequence)||token.sequence<1)throw Error('Invalid request identity');
       if(input.stream!==undefined&&typeof input.stream!=='boolean')throw Error('Invalid stream option');
-      if(trap){
-        if(input.batch!==undefined)throw Error('Scene required');
-        task=service.submit(prepareNativeTrap(input),token);active.set(channel,task);taken(task);
-        const result=await task.promise;
-        if(active.get(channel)===task)finish(channel,200,{request:token,trapFrequencyKHz:result.trapFrequencyKHz});
-        return;
-      }
       // A batch (a scan's points): each point streamed as it ends, in whatever order; then how many there were.
       if(input.batch!==undefined){
         const batch=prepareNativeBatch(input);
@@ -70,7 +62,7 @@ export function createModelWorker(post){
       }
       service?.lanes[event.lane]?.receive(event);return;
     }
-    if(message.kind==='solve'||message.kind==='trap'){whenServed(message.channel,()=>solve(message.channel,message.request,message.kind==='trap'));return;}
+    if(message.kind==='solve'){whenServed(message.channel,()=>solve(message.channel,message.request));return;}
     if(message.kind==='cancel'){
       for(let i=pending.length-1;i>=0;i--)if(pending[i].channel===message.channel)pending.splice(i,1);
       const task=active.get(message.channel);active.delete(message.channel);task?.cancel();return;

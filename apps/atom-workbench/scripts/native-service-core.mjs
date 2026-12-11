@@ -6,7 +6,7 @@ const refused=error=>({promise:Promise.reject(error),dispatched:new Promise(()=>
 
 export function createNativeServiceClass(NativeLane){
 return class NativeService {
-  constructor(options){Object.assign(this,options);this.sequence=0;this.closed=false;this.verified=false;this.current=new Map();this.seen=new Map();this.lanes={mean:new NativeLane(this,'mean'),trajectory:new NativeLane(this,'trajectory'),trap:new NativeLane(this,'trap')};}
+  constructor(options){Object.assign(this,options);this.sequence=0;this.closed=false;this.verified=false;this.current=new Map();this.seen=new Map();this.lanes={mean:new NativeLane(this,'mean'),trajectory:new NativeLane(this,'trajectory')};}
   /** A solve: `onProgress` takes each checkpoint's result, `onStage` each stage of a motion solve's pipeline (the
    * worker's `stage` progress, adapter.rs `stage`; read by the app's course, src/solve-progress.ts).
    * A batch (`payload.points`, native-protocol.mjs prepareNativeBatch) is one job of the trajectory lane, the
@@ -25,9 +25,8 @@ return class NativeService {
     this.seen.delete(token.clientId);this.seen.set(token.clientId,token.sequence);
     if(this.seen.size>128)for(const id of this.seen.keys())if(!this.current.has(id)){this.seen.delete(id);break;}
     // Requests are serial per lane: meanOnly means run on the mean lane,
-    // finite trajectories (with their inline mean) on the trajectory lane, the tweezer's trap (native-protocol.mjs
-    // prepareNativeTrap) on its own lane, so it never waits behind a solve.
-    const lane=this.lanes[payload.op==='trap'?'trap':!payload.points&&payload.options.meanOnly?'mean':'trajectory'];
+    // finite trajectories (with their inline mean) on the trajectory lane.
+    const lane=this.lanes[!payload.points&&payload.options.meanOnly?'mean':'trajectory'];
     let job,taken;const dispatched=new Promise(resolve=>{taken=resolve;});const promise=new Promise((resolve,reject)=>{
       const expire=()=>lane.cancel(job,failure('求解超时，已终止对应 Rust 进程；可修改参数后重试。',504,'solver-timeout'));
       // A motion solve runs as long as its checkpoints and stages keep coming: each one restarts its deadline.
