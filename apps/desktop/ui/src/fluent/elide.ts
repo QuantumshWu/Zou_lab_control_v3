@@ -54,17 +54,18 @@ function typeset(text: string): Fragment[] | null {
     : { text: piece.text, elide: "middle" as const });
 }
 
-/** A formula's width as the page lays it, by its font size and markup (measured in the page: KaTeX sets it in its
- * own fonts, which no canvas font names). */
+/** A formula's width as the page lays it, by its font and markup (measured in the page: a script stands smaller in
+ * an element of its own, a combining accent takes no room). */
 const formulaWidths = new Map<string, number>();
-const formulaKey = (size: string, html: string): string => `${size}\u0001${html}`;
+const formulaKey = (font: string, html: string): string => `${font}\u0001${html}`;
 let ruler: HTMLDivElement | null = null;
 
-/** The formulas not measured yet, measured together: written into a hidden box at once, then read (one layout). */
-function measureFormulas(wanted: readonly { size: string; html: string }[]): void {
-  const fresh = new Map<string, { size: string; html: string }>();
+/** The formulas not measured yet, measured together: written into a hidden box at once, each in the canvas font of
+ * the words it stands in, then read (one layout). */
+function measureFormulas(wanted: readonly { font: string; html: string }[]): void {
+  const fresh = new Map<string, { font: string; html: string }>();
   for (const formula of wanted) {
-    const key = formulaKey(formula.size, formula.html);
+    const key = formulaKey(formula.font, formula.html);
     if (!formulaWidths.has(key)) fresh.set(key, formula);
   }
   if (!fresh.size) return;
@@ -72,13 +73,11 @@ function measureFormulas(wanted: readonly { size: string; html: string }[]): voi
     ruler = document.createElement("div");
     ruler.setAttribute("aria-hidden", "true");
     ruler.style.cssText = "position: fixed; left: 0; top: 0; visibility: hidden; white-space: nowrap; pointer-events: none";
-    // A formula measured before its fonts came was measured in a fallback: measured again once they come.
-    document.fonts?.addEventListener("loadingdone", remeasure);
   }
   if (!ruler.isConnected) document.body.append(ruler);
-  const boxes = [...fresh.values()].map(({ size, html }) => {
+  const boxes = [...fresh.values()].map(({ font, html }) => {
     const box = document.createElement("span");
-    box.style.fontSize = size;
+    box.style.font = font;
     box.innerHTML = html;
     return box;
   });
@@ -87,40 +86,21 @@ function measureFormulas(wanted: readonly { size: string; html: string }[]): voi
   ruler.replaceChildren();
 }
 
-/** Each piece's natural advance: words by `measure`, a formula as the page lays it at font size `size`. */
-function advances(fragments: readonly Fragment[], measure: (text: string) => number, size: string): number[] {
-  return fragments.map(fragment => fragment.html === undefined ? measure(fragment.text) : formulaWidths.get(formulaKey(size, fragment.html)) ?? 0);
+/** Each piece's natural advance: words by `measure`, a formula as the page lays it in `font` (`measure`'s). */
+function advances(fragments: readonly Fragment[], measure: (text: string) => number, font: string): number[] {
+  return fragments.map(fragment => fragment.html === undefined ? measure(fragment.text) : formulaWidths.get(formulaKey(font, fragment.html)) ?? 0);
 }
 
-const formulasOf = (fragments: readonly Fragment[], size: string): { size: string; html: string }[] =>
-  fragments.flatMap(fragment => fragment.html === undefined ? [] : [{ size, html: fragment.html }]);
+const formulasOf = (fragments: readonly Fragment[], font: string): { font: string; html: string }[] =>
+  fragments.flatMap(fragment => fragment.html === undefined ? [] : [{ font, html: fragment.html }]);
 
-/** The advance of words that may hold formulas: the words by `measure` (the canvas, in their font), each formula as
- * the page lays it at font size `size` -- what a column declared from its words is measured with. */
-export function typesetWidth(text: string, measure: (text: string) => number, size: string): number {
+/** The advance of words that may hold formulas: the words by `measure` (the canvas, in `font`), each formula as the
+ * page lays it in `font` -- what a column declared from its words is measured with. */
+export function typesetWidth(text: string, measure: (text: string) => number, font: string): number {
   const fragments = typeset(text);
   if (!fragments) return measure(text);
-  measureFormulas(formulasOf(fragments, size));
-  return advances(fragments, measure, size).reduce((sum, advance) => sum + advance, 0);
-}
-
-/** Controls laid out from typesetWidth (a table's columns), laid out again when a formula's fonts come. */
-const relayouts = new WeakMap<HTMLElement, () => void>();
-const RELAYOUT = "relayoutOnFormulaFonts";
-export function relayoutOnFormulaFonts(root: HTMLElement, layout: () => void): void {
-  relayouts.set(root, layout);
-  root.dataset[RELAYOUT] = "";
-}
-
-/** Every formula measured again in the fonts now loaded: the lines holding one fitted again, the controls laid out
- * from them laid out again. */
-function remeasure(): void {
-  if (!formulaWidths.size) return;
-  formulaWidths.clear();
-  const lines = new Set<HTMLElement>();
-  for (const formula of document.querySelectorAll<HTMLElement>(".math")) if (formula.parentElement && fitted.has(formula.parentElement)) lines.add(formula.parentElement);
-  fitAll([...lines]);
-  for (const root of document.querySelectorAll<HTMLElement>(`[data-relayout-on-formula-fonts]`)) relayouts.get(root)?.();
+  measureFormulas(formulasOf(fragments, font));
+  return advances(fragments, measure, font).reduce((sum, advance) => sum + advance, 0);
 }
 
 const graphemes = (text: string): string[] => [...new Intl.Segmenter().segment(text)].map(part => part.segment);
@@ -163,9 +143,9 @@ export function wholeText(node: HTMLElement): string {
 export function wholeWidth(node: HTMLElement, measure: (text: string) => number): number {
   const entry = fitted.get(node);
   if (entry?.kind !== "fragments" || !entry.fragments.some(fragment => fragment.html !== undefined)) return measure(wholeText(node));
-  const size = getComputedStyle(node).fontSize;
-  measureFormulas(formulasOf(entry.fragments, size));
-  return advances(entry.fragments, measure, size).reduce((sum, advance) => sum + advance, 0);
+  const font = fontOf(getComputedStyle(node));
+  measureFormulas(formulasOf(entry.fragments, font));
+  return advances(entry.fragments, measure, font).reduce((sum, advance) => sum + advance, 0);
 }
 
 /** One coloured piece of a line: `elide` is how it gives up room, null for
@@ -198,13 +178,14 @@ function fitAll(nodes: readonly HTMLElement[]): void {
     // read to the fraction (clientWidth's whole CSS px would cut a text that fits by a fraction).
     const inset = [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth].reduce((sum, side) => sum + (parseFloat(side) || 0), 0);
     const width = node.clientWidth ? node.getBoundingClientRect().width - inset : 0;
-    return { node, entry, width, inset, measure: measurer(fontOf(style)), size: style.fontSize };
+    const font = fontOf(style);
+    return { node, entry, width, inset, measure: measurer(font), font };
   });
   // The formulas these lines hold and no line has held before, measured together (one more layout).
-  measureFormulas(writes.flatMap(write => write?.entry.kind === "fragments" ? formulasOf(write.entry.fragments, write.size) : []));
+  measureFormulas(writes.flatMap(write => write?.entry.kind === "fragments" ? formulasOf(write.entry.fragments, write.font) : []));
   for (const write of writes) {
     if (!write) continue;
-    const { node, entry, width, inset, measure, size } = write;
+    const { node, entry, width, inset, measure, font } = write;
     if (entry.kind === "middle") {
       const shown = width > 0 ? elideMiddle(entry.text, width, measure) : entry.text;
       setText(node, shown);
@@ -216,7 +197,7 @@ function fitAll(nodes: readonly HTMLElement[]): void {
         const title = entry.tip === "always" || shown !== entry.text ? entry.text : "";
         if (node.title !== title) node.title = title;
       }
-    } else showFragments(node, entry, width, measure, size);
+    } else showFragments(node, entry, width, measure, font);
   }
 }
 
@@ -258,9 +239,9 @@ function setLine(node: HTMLElement, fragments: readonly Fragment[], tip: Tip, si
 }
 
 function showFragments(node: HTMLElement, entry: Extract<Fitted, { kind: "fragments" }>, width: number, measure: (text: string) => number,
-                       size: string): void {
+                       font: string): void {
   const fragments = entry.fragments;
-  const natural = advances(fragments, measure, size);
+  const natural = advances(fragments, measure, font);
   const shown = fragments.map(fragment => fragment.text);
   const overflows = width > 0 && natural.reduce((sum, value) => sum + value, 0) > width;
   if (overflows) {

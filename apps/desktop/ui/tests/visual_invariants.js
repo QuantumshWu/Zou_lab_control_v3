@@ -161,10 +161,8 @@
         if (rect.width < TOLERANCE) continue;
         const middle = rect.top + rect.height / 2;
         const box = cut({ left: rect.left, right: rect.right, top: middle - m.size / 2, bottom: middle + m.size / 2 }, clip);
-        // A formula's glyphs (KaTeX) stand on the line's baseline by its own layout, in its own fonts: overlaps only.
-        const formula = parent.closest(".katex") ?? undefined;
-        const baseline = formula ? undefined : rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent;
-        if (area(box)) out.push({ node, box, layer: layerOf(node), baseline, size: m.size, middle, formula });
+        const baseline = rect.top + (rect.height - m.ascent - m.descent) / 2 + m.ascent;
+        if (area(box)) out.push({ node, box, layer: layerOf(node), baseline, size: m.size, middle });
       }
     }
     for (const field of root.querySelectorAll?.("input, select") ?? []) {
@@ -192,9 +190,6 @@
     for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
       const p = all[a], q = all[b];
       if (p.layer !== q.layer || (p.node === q.node && p.words === undefined)) continue;
-      // One formula is one text: KaTeX sets its glyphs against one another (an accent over its letter, a script
-      // under the accent), and each is checked against the texts around it, not against its own formula's.
-      if (p.formula && p.formula === q.formula) continue;
       const x = Math.min(p.box.right, q.box.right) - Math.max(p.box.left, q.box.left), y = Math.min(p.box.bottom, q.box.bottom) - Math.max(p.box.top, q.box.top);
       if (x > TOLERANCE && y > TOLERANCE)
         failures.push(`(i) texts overlap by ${x.toFixed(1)} x ${y.toFixed(1)} px: ${p.words !== undefined ? `canvas "${p.words}"` : describe(p.node)} and ${q.words !== undefined ? `canvas "${q.words}"` : describe(q.node)}`);
@@ -228,7 +223,7 @@
   function textPlace(node) {
     if (node.matches("input, select")) return fieldText(node);
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() && text.parentElement && shown(text.parentElement)
-      && !text.parentElement.closest(".words > span:not(.current), .katex, svg") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+      && !text.parentElement.closest(".words > span:not(.current), svg") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
     const text = walker.nextNode();
     if (!text) return null;
     const range = document.createRange();
@@ -361,8 +356,6 @@
       const [indent, fold] = cell.children;
       if (shown(cell) && fold && indent.getBoundingClientRect().width < TOLERANCE) items.push({ node: fold, box: fold.getBoundingClientRect() });
     }
-    // A formula (KaTeX) by its own box: its glyphs stand inside the struts and spacing it lays them in.
-    for (const formula of table.querySelectorAll(".katex")) if (shown(formula)) items.push({ node: formula, box: formula.getBoundingClientRect() });
     for (const input of table.querySelectorAll(".table-cell.editing > input")) {
       if (!shown(input)) continue;
       const place = fieldText(input), frame = input.getBoundingClientRect();
@@ -375,7 +368,7 @@
       items.push({ node, box: frame.getBoundingClientRect() });
     }
     const walker = document.createTreeWalker(table, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() && text.parentElement
-      && !text.parentElement.closest("script, style, option, svg, button, select, .check-combo, .switch, .table-cell.tree, .katex") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+      && !text.parentElement.closest("script, style, option, svg, button, select, .check-combo, .switch, .table-cell.tree") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
     for (let text = walker.nextNode(); text; text = walker.nextNode()) {
       if (!shown(text.parentElement)) continue;
       // Where the words are laid, seen or scrolled away: a column's place does not depend on the viewport.
@@ -399,8 +392,8 @@
       const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
       const first = walker.nextNode();
       if (!first) continue;
-      // Its words: its first text, and with a script or a formula in them ($\nu - \nu_\mathrm{ref}$ / MHz: texts in
-      // KaTeX's boxes, then " / MHz") on to the last text that stands with them -- not one in an element of its own
+      // Its words: its first text, and with a script or a formula in them ($\nu - \nu_\mathrm{ref}$ / MHz: "ν − ν",
+      // "ref" under it, " / MHz") on to the last text that stands with them -- not one in an element of its own
       // beside them.
       const SET = "sub, sup, .math, .math *";
       const home = text => { let at = text.parentElement; while (at && at !== head && at.matches(SET)) at = at.parentElement; return at; };

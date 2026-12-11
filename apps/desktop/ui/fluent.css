@@ -44,19 +44,14 @@ p { margin: 0; }
 .note.wrap { white-space: normal; line-height: var(--font-line); }
 .readout { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
 .readout.error { color: var(--red-dark); }
-/* Sub- and superscripts in a table cell's markup (5S<sub>1/2</sub>): 0.75 of the line's font, never making their line
- * taller. */
+/* Sub- and superscripts in a table cell's markup (5S<sub>1/2</sub>) and in a formula (ν with "ref" under it): 0.75 of
+ * the line's font, never making their line taller. */
 sub, sup { font-size: .75em; line-height: 0; position: relative; vertical-align: baseline; }
 sup { top: -.5em; }
 sub { bottom: -.2em; }
-/* A formula in words (math.ts: `$…$` where the program reads words as math), KaTeX's: a little larger than the words
- * beside it, as TeX's serif stands smaller than a sans of one size (KaTeX's own 1.21em is for a serif page), never
- * broken across lines, and never making its line taller than the words' own: KaTeX's line height (1.2 at its larger
- * font) and its struts (a script's depth, a slash's) did, and the words beside a formula stood above their control's
- * middle.  The formula stands on the words' baseline as KaTeX sets it; its box gives up an em above and below, so
- * the words' line alone sets the line's height (as sub and sup above). */
-.math { white-space: nowrap; display: inline-block; margin-block: -1em; }
-.math > .katex { font-size: 1.05em; line-height: 0; }
+/* A formula in words (math.ts: `$…$` where the program reads words as math): in the words' own font, as the
+ * controls' symbols were always written (its scripts as sub and sup above), never broken across lines. */
+.math { white-space: nowrap; }
 .elided { min-width: 0; }
 /* A FluentLabel that is a row of its card (min height control_height(), its
  * first line where a control centres its text): a long one wraps below. */
