@@ -1,5 +1,5 @@
 import { assign, element, labelColumnWidth, setText, setTitle, token } from "./dom.js";
-import { fontOf, measurer, setMiddle, wholeText } from "./elide.js";
+import { fontOf, measurer, plainWords, setFragments, setMiddle, subscripted, wholeText } from "./elide.js";
 import { comboFace, hintWidest } from "./combo.js";
 import { SpinBox, approximateText, decimals, numberText } from "./spin.js";
 import { drawBadges } from "./badge.js";
@@ -279,9 +279,22 @@ export class Field {
         const label = spec.unit && spec.unit !== "1" && !spec.units?.length ? `${spec.label} (${spec.unit})` : spec.label;
         // A row out of use asks for nothing.
         const words = this.marked && spec.enabled !== false && (spec.required ?? !spec.allow_none) ? `${label} *` : label;
-        // _fit_label: a label wider than the column the form gives it keeps its start and its end.
-        setMiddle(this.label, words, "none");
-        setTitle(this.label, spec.description || spec.label);
+        // _fit_label: a label wider than the column the form gives it keeps its start and its end; one with lowered
+        // pieces (ν_{ref}) keeps them whole and gives up the middle of its words.
+        const typeset = subscripted(words);
+        if (typeset)
+            setFragments(this.label, typeset);
+        else
+            setMiddle(this.label, words, "none");
+        // Its name read aloud in plain words (the lowered piece is a span of its own).
+        const spoken = typeset ? plainWords(words) : null;
+        if (this.label.getAttribute("aria-label") !== spoken) {
+            if (spoken)
+                this.label.setAttribute("aria-label", spoken);
+            else
+                this.label.removeAttribute("aria-label");
+        }
+        setTitle(this.label, spec.description || plainWords(spec.label));
         this.cell.classList.toggle("pending", Boolean(spec.pending));
         if (this.slot) {
             drawBadges(this.slot, [spec.scan ? ["S", "scan"] : ["", "default"]]);
@@ -626,12 +639,22 @@ export function sectionTitle(text, ...trailing) {
     heading.append(element("span", "", text), ...trailing);
     return heading;
 }
+/** A row's label: its words, lowered pieces (ν_{ref}) set lower and smaller. */
+function labelWords(text) {
+    const typeset = subscripted(text);
+    if (!typeset)
+        return element("span", "field-label", text);
+    const words = element("span", "field-label");
+    setFragments(words, typeset);
+    words.setAttribute("aria-label", plainWords(text));
+    return words;
+}
 /** FluentSettingRow: `[label | controls flush-left]`, laid on its form's columns. */
 export function row(label, ...controls) {
     const node = element("div", "field");
     const cell = element("div", "field-control");
     cell.append(...controls);
-    const words = typeof label === "string" ? element("span", "field-label", label) : label;
+    const words = typeof label === "string" ? labelWords(label) : label;
     words.classList.add("field-label");
     node.append(words, cell);
     return node;

@@ -1,5 +1,5 @@
 import { element, keepPlace, setText, setTitle, token } from "./dom.js";
-import { fontOf, measurer } from "./elide.js";
+import { SUBSCRIPT_SCALE, fontOf, measurer, setFragments, subscripted, typesetWidth } from "./elide.js";
 /** FluentTableView over rows the owner holds whole (a few hundred at most): a header row that stays at the top,
  * a hairline under each row, numbers set right in tabular digits, the columns as wide as they declare and the rows
  * one height (a control's, when a column holds controls), whatever they hold or is typed into them.  A column is
@@ -58,7 +58,20 @@ export class TableView {
                 changed = true;
             }
         if (changed || !this.head.children.length) {
-            this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`, column.title)));
+            this.head.replaceChildren(...this.columns.map(column => {
+                const cell = element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`);
+                // A header with lowered pieces (ν − ν_{ref} / MHz) sets them lower and smaller, its words one piece of the
+                // cell (a flex box spaces its children apart).
+                const typeset = subscripted(column.title);
+                if (typeset) {
+                    const words = element("span");
+                    setFragments(words, typeset);
+                    cell.append(words);
+                }
+                else
+                    setText(cell, column.title);
+                return cell;
+            }));
             for (const entry of this.rows.values())
                 this.fill(entry, false);
         }
@@ -74,12 +87,13 @@ export class TableView {
         if (key === this.measured)
             return;
         this.measured = key;
-        const body = measurer(font), heading = measurer(font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`));
+        const semibold = (font) => font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`);
+        const body = measurer(font), heading = measurer(semibold(font)), headingSmall = measurer(semibold(fontOf(style, SUBSCRIPT_SCALE)));
         const chrome = `2 * var(--table-cell-pad)`;
         // The tree's column also holds the deepest indent and a disclosure before its words.
         const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
         const tracks = this.columns.map(column => {
-            const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
+            const words = Math.ceil(Math.max(typesetWidth(column.title, heading, headingSmall), column.fit ? body(column.fit) : 0));
             const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
             const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
             return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
