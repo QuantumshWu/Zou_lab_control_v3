@@ -1,11 +1,13 @@
 import {lineMesh,triangleMesh,rasterizeDepth,type DepthPoint,type DepthTriangle} from './space-raster.js';
-/** Hardware depth buffer, with the same per-pixel rule in the Canvas fallback. */
+/** Hardware depth buffer, with the same per-pixel rule in the Canvas fallback. Both canvases are transparent until
+ * drawn, so a canvas not drawn yet shows the panel under it, never black; a drawn frame is opaque white under its
+ * marks (the raster's tints are mixed on white), alike on both paths. */
 export class SpaceDepthRenderer {
  private gl:WebGL2RenderingContext|null=null;private ctx:CanvasRenderingContext2D|null=null;
  private program?:WebGLProgram;private buffer?:WebGLBuffer;private position=0;private color=0;
  private width=1;private height=1;private ratio=1;private distance=7.6;private triangles:DepthTriangle[]=[];
  constructor(readonly canvas:HTMLCanvasElement){
-  try{this.gl=canvas.getContext('webgl2',{alpha:false,antialias:true});}catch{}
+  try{this.gl=canvas.getContext('webgl2',{alpha:true,antialias:true});}catch{}
   if(this.gl){const gl=this.gl;
    const shader=(type:number,source:string)=>{const s=gl.createShader(type)!;gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s)??'Depth shader failed');return s;};
    const p=gl.createProgram()!;gl.attachShader(p,shader(gl.VERTEX_SHADER,'#version 300 es\nin vec4 position;in vec4 color;out vec4 ink;void main(){gl_Position=position;ink=color;}'));gl.attachShader(p,shader(gl.FRAGMENT_SHADER,'#version 300 es\nprecision highp float;in vec4 ink;out vec4 fragment;void main(){fragment=ink;}'));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error('Depth renderer link failed');
@@ -25,7 +27,8 @@ export class SpaceDepthRenderer {
   gl.enableVertexAttribArray(this.position);gl.vertexAttribPointer(this.position,4,gl.FLOAT,false,32,0);gl.enableVertexAttribArray(this.color);gl.vertexAttribPointer(this.color,4,gl.FLOAT,false,32,16);
   const draw=(triangles:DepthTriangle[])=>{const data=new Float32Array(triangles.length*24);let at=0;for(const t of triangles)for(const p of t.points){const w=this.distance-p.z,near=.1,far=40,depth=far/(far-near)-far*near/((far-near)*w);data.set([(2*p.x/this.width-1)*w,(1-2*p.y/this.height)*w,(2*depth-1)*w,w,...t.color,t.alpha],at);at+=8;}gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,data.length/8);};
   gl.disable(gl.BLEND);draw(this.triangles.filter(t=>t.opaque));
-  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);draw(this.triangles.filter(t=>!t.opaque).sort((a,b)=>a.points.reduce((s,p)=>s+p.z,0)-b.points.reduce((s,p)=>s+p.z,0)));gl.depthMask(true);
+  // The translucent marks blend their colour over what is under them and keep the frame opaque.
+  gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);draw(this.triangles.filter(t=>!t.opaque).sort((a,b)=>a.points.reduce((s,p)=>s+p.z,0)-b.points.reduce((s,p)=>s+p.z,0)));gl.depthMask(true);
  }
  destroy():void{if(this.gl){this.gl.deleteBuffer(this.buffer!);this.gl.deleteProgram(this.program!);}}
 }

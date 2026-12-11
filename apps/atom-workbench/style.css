@@ -346,6 +346,10 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 /* ---------- 方向与偏振 ---------------------------------------------------- */
 .space-title { flex-wrap: wrap; height: auto; }
 .space-surface { overflow: visible; }
+/* Parameters that cannot be analysed: the words stand in the 3D view's place, the view mounted and unseen under them. */
+.space-error { position: absolute; inset: 0; min-height: 0; }
+.space-surface:not(.failed) > .space-error { display: none; }
+.space-surface.failed > .retained-space-view { visibility: hidden; }
 .atom-space3d { position: relative; min-width: 0; min-height: calc(14 * var(--control)); height: clamp(calc(14 * var(--control)), 58vh, calc(21 * var(--control))); overflow: hidden; background: var(--surface); border-radius: var(--radius); isolation: isolate; }
 .atom-space3d > canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
 .space-depth-canvas { pointer-events: none; }
