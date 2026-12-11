@@ -186,7 +186,7 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
 <div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" hidden></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
-const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"></div><div class="space-legend" id="space-legend"></div>`);
+const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"><div class="empty-state error space-error">参数无效</div></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
 const scanPage=page('scan',`<div class="title-row page-title"><span class="scan-run" id="scan-run"></span><span class="spacer"></span></div>
@@ -196,7 +196,7 @@ tabs.addPermanent('levels','能级与跃迁',levelsPage);tabs.addPermanent('dyna
 // narrower face than the page does, so the labels keep their own width and nothing is cut.
 (['levels','dynamics','space','scan'] as const).forEach((key,i)=>{const tab=tabs.strip.children[i] as HTMLElement|undefined;if(!tab)return;tab.dataset.view=key;tab.querySelector<HTMLElement>('.tab-label')?.style.removeProperty('width');});
 tabs.setCurrent(view);
-tabs.onChange=key=>{if(view!==key)showView(key as View);};
+tabs.onChange=key=>{showSpace(key==='space');if(view!==key)showView(key as View);};
 function showView(next:View):void{view=next;update();}
 workspace.querySelector('.scene-panel')!.after(tabs.root);
 
@@ -218,6 +218,8 @@ const spacePlane=checkBox('xy 参考面',on=>spaceRenderer?.setPlane(on));setChe
 const zoomOut=command('−',()=>spaceRenderer?.zoomBy(1.14),{role:'quiet',glyph:true,title:'缩小'}),zoomIn=command('＋',()=>spaceRenderer?.zoomBy(.88),{role:'quiet',glyph:true,title:'放大'}),resetView=command('⟲',()=>spaceRenderer?.reset(),{role:'quiet',glyph:true,title:'复位视角'});
 zoomOut.root.setAttribute('aria-label','缩小');zoomIn.root.setAttribute('aria-label','放大');resetView.root.setAttribute('aria-label','复位视角');
 $('space-commands').replaceWith(spaceViews.root,spaceAnimation,spacePlane,element('span','spacer'),zoomOut.root,zoomIn.root,resetView.root);
+// The 3D view stays mounted in its page: leaving the page hides it with the page, nothing is taken down.
+$('space-chart').prepend(spaceMount);
 
 // Scene panel commands.
 const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});toggleScene.root.id='toggle-scene';toggleScene.root.classList.add('scene-collapse');
@@ -1640,11 +1642,38 @@ function renderSpaceLegend(a:Analysis):void{
     items.push(`<button class="quiet legend-item${isSelected('laser',l.id)?' active':''}" data-laser-id="${esc(l.id)}">${swatch(laserColour(scene,l.id),false,!!l.reflection)}<span>${esc(l.name)}</span></button>`);
   const markup=items.join('');if($('space-legend').innerHTML!==markup)$('space-legend').innerHTML=markup;
 }
+/** The 3D view (space3d.ts), made once -- at idle after startup, while its page is hidden, so that its WebGL context
+ * and shaders are ready before the first visit -- and kept mounted in its page. */
+function spaceRendererFor(a:Analysis):ReturnType<typeof renderSpace3D>{
+  return spaceRenderer??=renderSpace3D(spaceMount,scene,a,spaceSelection(),{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);}});
+}
+/** The window's selection as the 3D view shows it: the tweezer is its beam. */
+function spaceSelection():SpaceSelection{
+  return selection.kind==='field'||selection.kind==='laser'?{kind:selection.kind,id:selection.id}:selection.kind==='tweezer'?{kind:'laser',id:scene.tweezer.beam.id}:{kind:'none',id:''};
+}
+/** 方向与偏振's view and legend brought to the scene; the view draws them when it shows. */
+function renderSpace(a:Analysis):void{
+  const laser=activeLaser();
+  spaceViews.setWithheld('k',!laser||!a.polarizations[laser.id]);
+  spaceFailed(false);spaceRendererFor(a).update(scene,a,spaceSelection());
+  renderSpaceLegend(a);
+}
+/** 方向与偏振 shown or left. TabWidget tells its owner before it shows the page, so the view is shown in a microtask:
+ * still in the task of the switch, once the page is laid out and before the browser paints -- the first frame painted
+ * is the finished picture. Left, the view draws nothing (its field animation stops). */
+function showSpace(on:boolean):void{
+  if(!on){spaceRenderer?.setShown(false);return;}
+  if(analysisError)spaceFailed(true);else renderSpace(latestAnalysis);
+  queueMicrotask(()=>{if(tabs.currentKey==='space')spaceRenderer?.setShown(true);});
+}
+/** Parameters that cannot be analysed: said in the 3D view's place, which keeps its size (the view stays mounted under
+ * the words, unseen). */
+function spaceFailed(on:boolean):void{$('space-chart').classList.toggle('failed',on);}
 function showAnalysisError():void{
   const markup='<div class="empty-state error">参数无效</div>';
   if(view==='levels'){$('levels-chart').innerHTML=markup;$('selection-readout').hidden=true;$('population-toolbar').hidden=true;$('levels-details').replaceChildren();}
   else if(view==='dynamics'){plotPlace(markup);$('population-caption').replaceChildren();$('motion-toolbar').hidden=true;}
-  else if(view==='space'){spaceMount.remove();$('space-chart').innerHTML=markup;}
+  else if(view==='space')spaceFailed(true);
   else plotPlace(markup,$('scan-chart'));
 }
 
@@ -1659,9 +1688,8 @@ function renderResults(allowSolve=true):void{
   try{a=cachedAnalysis();latestAnalysis=a;analysisError='';stateLabels=keepLabels(stateLabels,id=>allLevels(a).some(state=>state.id===id)||!!scene.references.some(ref=>ref.id===id));}
   catch(error){analysisError=message(error);console.error(error);showAnalysisError();setText('summary','—');refreshStatus();return;}
   refreshDirectionStates();refreshFields(inspectorFields);renderScope(a);
-  const laser=activeLaser(view==='levels'?spectral:undefined),pol=laser?a.polarizations[laser.id]:undefined;
+  const laser=activeLaser(view==='levels'?spectral:undefined);
   manifoldFocus.setCurrent(spectral);root.dataset.view=view;
-  if(view!=='space'&&spaceMount.isConnected)spaceMount.remove();
   if($('polarization-bars'))$('polarization-bars').innerHTML=polarizationBars(a,selectedLight()??laser);
   {const l=selectedLight();if(l&&laserReadout.readout.root.isConnected){try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}}if(l&&mixingWarning.isConnected)refreshMixing(l);}
   if(selection.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(r&&referenceReadout.readout.root.isConnected){try{referenceReadout.show(anchorValue(objectAnchor(scene,r)),scene);}catch{referenceReadout.show(undefined,scene);}}}
@@ -1685,13 +1713,7 @@ function renderResults(allowSolve=true):void{
     transitionRows=table.rows;transitionTable$.titles({frequency:table.heading});transitionTable$.setRows(transitionRows,null);
   }else if(view==='dynamics'){summary(fieldPart);renderDynamics(a);}
   else if(view==='scan'){summary(fieldPart);renderScan();}
-  else{
-    summary(fieldPart);
-    spaceViews.setWithheld('k',!laser||!pol);
-    const spaceSelection:SpaceSelection=selection.kind==='field'||selection.kind==='laser'?{kind:selection.kind,id:selection.id}:selection.kind==='tweezer'?{kind:'laser',id:scene.tweezer.beam.id}:{kind:'none',id:''};
-    const host=$('space-chart');if(!spaceMount.isConnected)host.replaceChildren(spaceMount);if(!spaceRenderer)spaceRenderer=renderSpace3D(spaceMount,scene,a,spaceSelection,{onViewChange:name=>{spaceView=name;spaceViews.setCurrent(name);}});else spaceRenderer.update(scene,a,spaceSelection);
-    renderSpaceLegend(a);
-  }
+  else{summary(fieldPart);renderSpace(a);}
   renderResultDetails();
   paintStateBadges();renderCount++;renderedPopulationKey=shownKey();root.dataset.populationFresh=String(!!currentResult());refreshStatus();root.dataset.renderCount=String(renderCount);root.dataset.energyRenderedAt=String(performance.now());
   if(focusHost&&focusAttribute&&focusValue)focusHost.querySelector<HTMLElement>(`[${focusAttribute}="${CSS.escape(focusValue)}"]`)?.focus({preventScroll:true});
@@ -1797,3 +1819,5 @@ let chartWidth=0,resizeFrame=0;new ResizeObserver(entries=>{const width=Math.rou
 // ---------------------------------------------------------------- start
 normalizeScene(scene);markBaseline();
 syncLayout();latestAnalysis=analyze(scene);renderInitial();renderObjects();renderInspector();renderResults();
+// The 3D view prepared at idle while its page is hidden: even the first visit draws at once.
+requestIdleCallback(()=>spaceRendererFor(latestAnalysis));

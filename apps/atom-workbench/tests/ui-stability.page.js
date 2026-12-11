@@ -84,6 +84,53 @@ for (const index of [1, 0]) await check(`the chart quantity ${index}`, DYNAMICS,
 show('方向与偏振'); await frames();
 for (const index of [1, 0]) await check(`a beam picked in the legend (${index})`, [...FRAME, '.tab-page:not([hidden]) .space-legend', '.tab-page:not([hidden]) .atom-space3d'],
   async () => click(document.querySelectorAll('.tab-page:not([hidden]) .space-legend button')[index]));
+// 方向与偏振 shown again and again: its 3D view is drawn in the task that shows the page, so the first frame painted is
+// the finished picture (no pixel undrawn, nothing black) and nothing on the page moves from that frame on.
+const SPACE = ['.tab-page:not([hidden]) .page-title > *', '.tab-page:not([hidden]) .atom-space3d', '.tab-page:not([hidden]) .space-legend',
+  '.tab-page:not([hidden]) .space-legend > *'];
+/** The 3D view's two canvases as they stand before the browser paints: the shares of their pixels undrawn, black and inked. */
+const picture = () => {
+  const view = document.querySelector('.space-page .atom-space3d');
+  if (!view) return { mounted: false };
+  const [depth, overlay] = view.querySelectorAll('canvas');
+  const scratch = document.createElement('canvas'); scratch.width = depth.width; scratch.height = depth.height;
+  const ink = scratch.getContext('2d', { willReadFrequently: true }); ink.drawImage(depth, 0, 0); ink.drawImage(overlay, 0, 0, depth.width, depth.height);
+  const data = ink.getImageData(0, 0, scratch.width, scratch.height).data, n = data.length / 4; let blank = 0, black = 0, marks = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 255) blank++; else if (data[i] < 40 && data[i + 1] < 40 && data[i + 2] < 40) black++; else if (data[i] < 250 || data[i + 1] < 250 || data[i + 2] < 250) marks++;
+  }
+  return { blank: blank / n, black: black / n, marks: marks / n, sized: depth.width === Math.round(view.clientWidth) && depth.height === Math.round(view.clientHeight) && overlay.width === depth.width && overlay.height === depth.height };
+};
+let lastSpace;
+for (let visit = 1; visit <= 3; visit++) {
+  const name = `the 方向与偏振 page shown (${visit}): its first frame`;
+  checks.push(name);
+  show('能级与跃迁'); await frames();
+  show('方向与偏振'); await Promise.resolve();  // the app's microtask ran: the page is as its first frame paints it
+  const first = pick(SPACE).map(item => ({ ...item, box: box(item.node) })), seen = picture();
+  if (seen.mounted === false || seen.blank > 0 || seen.black > 0.005 || seen.marks < 0.02 || !seen.sized) failures.push(`${name}: not the finished picture ${JSON.stringify(seen)}`);
+  await frames();
+  for (const item of [...first, ...(lastSpace ?? [])]) {
+    if (!item.node.isConnected || !visible(item.node)) { failures.push(`${name}: ${item.selector} gone`); continue; }
+    const after = box(item.node), moved = item.box.findIndex((value, k) => Math.abs(value - after[k]) > 0.5);
+    if (moved >= 0) failures.push(`${name}: ${item.selector} ${['left', 'top', 'width', 'height'][moved]} ${item.box[moved].toFixed(1)} -> ${after[moved].toFixed(1)}`);
+  }
+  lastSpace = pick(SPACE).map(item => ({ ...item, box: box(item.node) }));
+}
+// With the field animation on, the 3D view draws nothing while its page is hidden, and draws again when it shows.
+checks.push('the 3D view idle while hidden, its field animation on');
+{
+  let draws = 0; const clear = CanvasRenderingContext2D.prototype.clearRect;
+  CanvasRenderingContext2D.prototype.clearRect = function (...args) { if (this.canvas.classList.contains('space-canvas')) draws++; return clear.apply(this, args); };
+  const animation = document.querySelector('.space-page .row-switch');
+  animation.click(); await wait(300);
+  show('能级与跃迁'); await frames(); draws = 0; await wait(1000);
+  if (draws) failures.push(`the 3D view drew ${draws} frames in 1 s while hidden`);
+  show('方向与偏振'); await wait(300);
+  if (draws < 3) failures.push(`the field animation did not resume on show (${draws} frames in 0.3 s)`);
+  animation.click(); await frames();
+  CanvasRenderingContext2D.prototype.clearRect = clear;
+}
 show('能级与跃迁'); await frames();
 // The status line: a solve's course and the model-scope mark come and go on it, its height and the workspace staying.
 if (!document.querySelector('#status #solve-progress') || !document.querySelector('#status #model-scope') || document.querySelector('.status-band, .model-scope:not(#model-scope)'))
