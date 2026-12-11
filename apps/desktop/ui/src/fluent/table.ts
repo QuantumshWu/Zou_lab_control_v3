@@ -1,5 +1,5 @@
 import { element, keepPlace, setText, setTitle, token } from "./dom.js";
-import { fontOf, measurer } from "./elide.js";
+import { SUBSCRIPT_SCALE, fontOf, measurer, setFragments, subscripted, typesetWidth } from "./elide.js";
 
 /** A column: its words, its text (a typed one: what its editor starts from, and what it does with the text typed),
  * its marked-up words (`markup`: words with sub- and superscripts or a formula, laid out as a text cell's words --
@@ -71,7 +71,14 @@ export class TableView<R> {
     let changed = false;
     for (const column of this.columns) if (words[column.key] && words[column.key] !== column.title) { column.title = words[column.key]!; changed = true; }
     if (changed || !this.head.children.length) {
-      this.head.replaceChildren(...this.columns.map(column => element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`, column.title)));
+      this.head.replaceChildren(...this.columns.map(column => {
+        const cell = element("span", `table-cell${column.left || column.key === this.tree?.column ? " left" : ""}`);
+        // A header with lowered pieces (ν − ν_{ref} / MHz) sets them lower and smaller, its words one piece of the
+        // cell (a flex box spaces its children apart).
+        const typeset = subscripted(column.title);
+        if (typeset) { const words = element("span"); setFragments(words, typeset); cell.append(words); } else setText(cell, column.title);
+        return cell;
+      }));
       for (const entry of this.rows.values()) this.fill(entry, false);
     }
     this.layout();
@@ -85,12 +92,13 @@ export class TableView<R> {
     const key = `${font}|${token("--table-cell-pad")}|${this.columns.map(column => column.title).join("\u0001")}`;
     if (key === this.measured) return;
     this.measured = key;
-    const body = measurer(font), heading = measurer(font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`));
+    const semibold = (font: string): string => font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`);
+    const body = measurer(font), heading = measurer(semibold(font)), headingSmall = measurer(semibold(fontOf(style, SUBSCRIPT_SCALE)));
     const chrome = `2 * var(--table-cell-pad)`;
     // The tree's column also holds the deepest indent and a disclosure before its words.
     const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
     const tracks = this.columns.map(column => {
-      const words = Math.ceil(Math.max(heading(column.title), column.fit ? body(column.fit) : 0));
+      const words = Math.ceil(Math.max(typesetWidth(column.title, heading, headingSmall), column.fit ? body(column.fit) : 0));
       const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
       const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
       return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;

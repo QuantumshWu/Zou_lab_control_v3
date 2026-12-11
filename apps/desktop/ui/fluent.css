@@ -44,6 +44,11 @@ p { margin: 0; }
 .note.wrap { white-space: normal; line-height: var(--font-line); }
 .readout { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
 .readout.error { color: var(--red-dark); }
+/* Sub- and superscripts in words (a table cell's markup, 5S<sub>1/2</sub>; a label's or a header's ν_{ref}, elide.ts
+ * `subscripted`): 0.75 of the line's font (SUBSCRIPT_SCALE), never making their line taller. */
+sub, sup, .typeset-sub { font-size: .75em; line-height: 0; position: relative; vertical-align: baseline; }
+sup { top: -.5em; }
+sub, .typeset-sub { bottom: -.2em; }
 .elided { min-width: 0; }
 /* A FluentLabel that is a row of its card (min height control_height(), its
  * first line where a control centres its text): a long one wraps below. */
@@ -119,6 +124,12 @@ button:disabled, button:disabled:hover, button:disabled:active {
   background: var(--divider); border-color: var(--divider); color: var(--disabled-ink);
 }
 button.quiet:disabled, button.destructive.glyph:disabled { background: transparent; border-color: transparent; color: var(--disabled-ink); }
+/* Show or hide (a quiet square command, aria-pressed while what it governs is hidden): an open eye, crossed while
+ * hidden -- one face, one width either way. */
+button.eye-toggle { position: relative; }
+button.eye-toggle::after { content: ""; position: absolute; inset: 0; margin: auto; width: calc(var(--control) * .6); height: calc(var(--control) * .6); background: currentColor;
+  -webkit-mask: var(--eye-glyph) center / 100% 100% no-repeat; mask: var(--eye-glyph) center / 100% 100% no-repeat; }
+button.eye-toggle[aria-pressed="true"]::after { -webkit-mask-image: var(--eye-crossed-glyph); mask-image: var(--eye-crossed-glyph); }
 /* fit_button_words: every word a command can say in one cell; the slot is the widest. */
 button .words { display: inline-grid; }
 button .words > span { grid-area: 1 / 1; visibility: hidden; text-align: center; }
@@ -375,6 +386,12 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 .field-control.capped::after { content: ""; flex: 1 1 0; margin-left: calc(-1 * var(--row-gap)); }
 /* An edit's frame and padding are its flex floor: the stretch has the same, so the halves are even. */
 .field-control.capped:has(> input.number)::after { padding-left: calc(2 * var(--field-text-inset)); }
+/* A narrow form (an inspector, a side panel: form("narrow")): a number beside a unit picker takes the room the picker
+ * leaves, up to the number edge -- the stretch's half would cut its digits beside a wide picker (kW/cm²). */
+.form.narrow .field-control.capped:has(> select.unit-picker) > :is(.spin, input.number) { flex: 1 1 auto; }
+.form.narrow .field-control.capped:has(> select.unit-picker)::after { content: none; }
+/* ... and a choice there is cut in its face where its words are wider than the column, never widening the form. */
+.form.narrow .field-control > select:not(.unit-picker) { min-width: 0; }
 /* A form's number edge is its widest box's (share_label_column number_edge_hint):
  * a form with a spin box reserves the step chip's room. */
 :is(.config-column, .logic-editor-body, .settings-body):not(:has(.spin.step-hint)) { --number-cap: var(--number-cap-plain); }
@@ -485,6 +502,8 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
 .field > .field-error { grid-column: 2 / -1; }
 /* Why the row cannot be edited, said as plainly but not as a fault. */
 .field > .field-error.field-note { color: var(--muted-ink); }
+/* A page that says why a row cannot be edited in the row's tip only (the Field sets both): no line under the row. */
+.notes-in-tips .field > .field-error.field-note { display: none; }
 /* A note in a form is a line of the form's own: across both columns, never in the label column. */
 .form-note, .form > .note { grid-column: 1 / -1; margin: 0; }
 /* A whole page held (a running task, a frozen panel), or a reason several rows share: said
@@ -835,6 +854,13 @@ button.quiet.disclosure { color: var(--text); }
 /* A number right-aligned in a slot as wide as its longest value (tabular digits), so a value of another length
  * never moves what stands after it; a page gives each kind of slot its width (.slot.percent { min-width: 7ch }). */
 .slot { display: inline-block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 400; color: var(--text); }
+/* A slot that reads out where something else stands (the time a slider is at): in a readout's ink. */
+.slot.readout { color: var(--muted-ink); }
+/* Words that change in place (a warning and its figure): as wide as the widest they can say -- each of those in the
+ * same cell, unseen (.widest-sizer) -- so nothing beside them moves as they change, come or go. */
+.widest-words { display: inline-grid; }
+.widest-words > * { grid-area: 1 / 1; }
+.widest-words > .widest-sizer { visibility: hidden; }
 
 /* ---------- a native disclosure (details/summary), as InfoTree's ---------- */
 /* Its summary a control high, InfoTree's chevron before its words, turned while it is closed. */

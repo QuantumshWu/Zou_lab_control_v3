@@ -392,10 +392,19 @@
       const band = head.getBoundingClientRect(), own = getComputedStyle(head);
       const align = ["flex-end", "flow-end", "end", "right"].includes(own.justifyContent) || ["right", "end"].includes(own.textAlign) ? "right"
         : own.justifyContent === "center" || own.textAlign === "center" ? "centre" : "left";
-      const first = document.createTreeWalker(head, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT }).nextNode();
+      const walker = document.createTreeWalker(head, NodeFilter.SHOW_TEXT, { acceptNode: text => text.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+      const first = walker.nextNode();
       if (!first) continue;
+      // Its words: its first text, and with a lowered piece in them (ν − ν_{ref} / MHz: three texts) on to the last
+      // text that stands with them -- not one in an element of its own beside them.
+      const LOWERED = "sub, sup, .typeset-sub";
+      const home = text => { let at = text.parentElement; while (at && at !== head && at.matches(LOWERED)) at = at.parentElement; return at; };
+      let lastText = first;
+      if (head.querySelector(LOWERED))
+        for (let next = walker.nextNode(); next; next = walker.nextNode()) if (home(next) === home(first)) lastText = next;
       const range = document.createRange();
-      range.selectNodeContents(first);
+      range.setStart(first, 0);
+      range.setEnd(lastText, lastText.length);
       const words = range.getBoundingClientRect();
       const edge = align === "right" ? words.right : align === "centre" ? (words.left + words.right) / 2 : words.left;
       // The heading's own row is no row of the column; what the column holds lies within the heading's box across.

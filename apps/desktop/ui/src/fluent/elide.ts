@@ -38,9 +38,44 @@ export function measurer(font: string): (text: string) => number {
   };
 }
 
-/** A node's font as the canvas takes it (the `font` shorthand is empty when a font-variant has no shorthand spelling). */
-export function fontOf(style: CSSStyleDeclaration): string {
-  return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+/** A node's font as the canvas takes it (the `font` shorthand is empty when a font-variant has no shorthand spelling);
+ * `scale` sizes it as a piece set smaller in it is (a subscript, SUBSCRIPT_SCALE). */
+export function fontOf(style: CSSStyleDeclaration, scale = 1): string {
+  const size = scale === 1 ? style.fontSize : `${parseFloat(style.fontSize) * scale}px`;
+  return `${style.fontStyle} ${style.fontWeight} ${size} ${style.fontFamily}`;
+}
+
+/** A lowered piece of words (fluent.css `.typeset-sub`, 0.75 of its line's font). */
+export const SUBSCRIPT = "typeset-sub";
+export const SUBSCRIPT_SCALE = 0.75;
+const LOWERED = /_\{([^{}]*)\}/g;
+
+/** Words with lowered pieces, written `ν_{ref}` -- what Unicode cannot write (it has no subscript f) -- as a fragment
+ * line: the words whole and each lowered piece set smaller and lower, never making its line taller; null for words
+ * with none.  A form label and a table header take them so. */
+export function subscripted(text: string): Fragment[] | null {
+  if (!text.includes("_{")) return null;
+  const fragments: Fragment[] = [];
+  let at = 0;
+  for (const match of text.matchAll(LOWERED)) {
+    if (match.index! > at) fragments.push({ text: text.slice(at, match.index), elide: "middle" });
+    if (match[1]) fragments.push({ text: match[1], className: SUBSCRIPT, elide: null });
+    at = match.index! + match[0].length;
+  }
+  if (!at) return null;
+  if (at < text.length) fragments.push({ text: text.slice(at), elide: "middle" });
+  return fragments;
+}
+
+/** The same words in plain text, for a tooltip or a name read aloud: ν_{ref} → ν_ref. */
+export function plainWords(text: string): string {
+  return text.replace(LOWERED, "_$1");
+}
+
+/** The advance of words that may hold lowered pieces, each piece in its smaller font. */
+export function typesetWidth(text: string, measure: (text: string) => number, small: (text: string) => number): number {
+  const fragments = subscripted(text);
+  return fragments ? fragments.reduce((sum, fragment) => sum + (fragment.className === SUBSCRIPT ? small : measure)(fragment.text), 0) : measure(text);
 }
 
 const graphemes = (text: string): string[] => [...new Intl.Segmenter().segment(text)].map(part => part.segment);
@@ -107,11 +142,11 @@ function fitAll(nodes: readonly HTMLElement[]): void {
     // read to the fraction (clientWidth's whole CSS px would cut a text that fits by a fraction).
     const inset = [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth].reduce((sum, side) => sum + (parseFloat(side) || 0), 0);
     const width = node.clientWidth ? node.getBoundingClientRect().width - inset : 0;
-    return { node, entry, width, inset, measure: measurer(fontOf(style)) };
+    return { node, entry, width, inset, measure: measurer(fontOf(style)), small: measurer(fontOf(style, SUBSCRIPT_SCALE)) };
   });
   for (const write of writes) {
     if (!write) continue;
-    const { node, entry, width, inset, measure } = write;
+    const { node, entry, width, inset, measure, small } = write;
     if (entry.kind === "middle") {
       const shown = width > 0 ? elideMiddle(entry.text, width, measure) : entry.text;
       setText(node, shown);
@@ -123,7 +158,7 @@ function fitAll(nodes: readonly HTMLElement[]): void {
         const title = entry.tip === "always" || shown !== entry.text ? entry.text : "";
         if (node.title !== title) node.title = title;
       }
-    } else showFragments(node, entry.fragments, width, measure);
+    } else showFragments(node, entry.fragments, width, measure, small);
   }
 }
 
@@ -132,7 +167,9 @@ function fitAll(nodes: readonly HTMLElement[]): void {
 export function setMiddle(node: HTMLElement, text: string, tip: Tip = "always"): void {
   const entry = fitted.get(node);
   if (entry?.kind === "middle" && entry.text === text && entry.tip === tip) return;
-  // Whole at once (what reads it in this turn reads it all); cut before it is painted.
+  // Whole at once (what reads it in this turn reads it all); cut before it is painted.  A fragment line it showed
+  // before is gone: shown again, it is drawn again.
+  drawn.delete(node);
   setText(node, text);
   watch(node, { kind: "middle", text, tip });
 }
@@ -145,11 +182,16 @@ export function setFragments(node: HTMLElement, fragments: readonly Fragment[]):
   const signature = JSON.stringify(fragments);
   const entry = fitted.get(node);
   if (entry?.kind === "fragments" && entry.signature === signature) return;
+  // Whole at once, as setMiddle writes its text: a box sized by its words (a form's label column) is measured with
+  // them all, never with what it held before; cut before it is painted.
+  drawFragments(node, fragments, fragments.map(fragment => fragment.text));
   watch(node, { kind: "fragments", fragments: fragments.map(fragment => ({ ...fragment })), signature });
 }
 
-function showFragments(node: HTMLElement, fragments: readonly Fragment[], width: number, measure: (text: string) => number): void {
-  const natural = fragments.map(fragment => measure(fragment.text));
+function showFragments(node: HTMLElement, fragments: readonly Fragment[], width: number, measure: (text: string) => number,
+                       small: (text: string) => number): void {
+  // A lowered piece in its own smaller font: measured in the line's, the words would seem wider than they stand.
+  const natural = fragments.map(fragment => (fragment.className === SUBSCRIPT ? small : measure)(fragment.text));
   const shown = fragments.map(fragment => fragment.text);
   if (width > 0 && natural.reduce((sum, value) => sum + value, 0) > width) {
     const fixed = fragments.reduce((sum, fragment, at) => sum + (fragment.elide ? 0 : natural[at]!), 0);
@@ -171,6 +213,11 @@ function showFragments(node: HTMLElement, fragments: readonly Fragment[], width:
       claimants = claimants.filter(at => !satisfied.includes(at));
     }
   }
+  drawFragments(node, fragments, shown);
+}
+
+/** The fragments as `shown` (their texts, some cut), written only when they differ from what the node shows. */
+function drawFragments(node: HTMLElement, fragments: readonly Fragment[], shown: readonly string[]): void {
   const signature = JSON.stringify([shown, fragments.map(fragment => fragment.className ?? "")]);
   if (drawn.get(node) === signature) return;
   drawn.set(node, signature);
