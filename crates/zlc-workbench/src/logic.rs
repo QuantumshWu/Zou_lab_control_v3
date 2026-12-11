@@ -986,8 +986,9 @@ impl Workbench {
     }
 
     /// v2 `_commit_logic_draft`: a field whose value changes is no longer a region's to
-    /// give back -- the edit is the operator's (a region's own write records its owner
-    /// again right after, `selection_patched`).
+    /// give back -- the edit is the operator's, and the value it leaves is the node's own
+    /// from then on (a region's own write puts back the value kept from before it right
+    /// after, `selection_patched`; a region's removal is its own restore).
     fn release_selections(&mut self, id: &str, fields: &[String]) {
         self.selection_restore.retain(|(node, field), _| node != id || !fields.contains(field));
     }
@@ -1026,7 +1027,8 @@ impl Workbench {
     }
 
     /// The producer's answer: the draft fields the region sets, each remembered with
-    /// what it held before (once, whichever panel set it first). A region that has
+    /// what it held before any region wrote it (kept through every later region write and
+    /// every run start; the region that wrote it last owns it). A region that has
     /// changed or gone since it asked sets nothing, nor one asked about a draft edited since,
     /// nor one another region was asked after: the region asked next is asked now.
     pub(crate) fn selection_patched(&mut self, id: &str, ticket: u64, panel: &str, selection: &Value, result: Result<Value, String>) {
@@ -1549,9 +1551,8 @@ impl Workbench {
             source_lost: None, error: None, claims, frozen: frozen.clone(), start_record: folder.map(|folder| folder.record), previewed: BTreeSet::new(), preview_baseline, preview_panels: Vec::new(),
             acquisition: pending.acquisition.clone(), children: Vec::new(), snapshot_owner, bench: None, record: None });
         self.trim_runs();
-        // v2 _activate_candidate: what a run starts with is its producer's own; a region that
-        // wrote it no longer gives it back.
-        self.selection_restore.retain(|(node, _), _| node != id);
+        // A run starting with what a region wrote leaves the value kept for that region as it
+        // is (`selection_restore`): removing the region still gives back the node's own value.
         let node = self.node_mut(id)?;
         node.run = Some(run_id);
         node.running = Some(draft);
