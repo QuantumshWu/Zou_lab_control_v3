@@ -85,6 +85,9 @@ DEVICE_TYPES = (
         ("camera.adapter",),
         factory=_pylon_factory,
         identity="pylon-camera:serial={serial}",
+        # A call into pylon can stay inside the driver (StartGrabbing allocating a buffer per
+        # frame took 76 s at a 2x1 ROI); ending the process is then what releases the camera.
+        isolated="a pylon call can stay inside the driver; the process then ended to release the camera holds no other kind of device",
         # Every program that can hold a Basler camera has pylon's base or Basler's GenICam build loaded.
         sdk_modules=("Pylon*.dll", "GCBase*Basler*.dll"),
         label="Basler camera (pylon)",

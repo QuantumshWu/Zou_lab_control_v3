@@ -33,7 +33,7 @@ when nothing uses it any more: no process waits warm for the next open, none is
 started ahead. A node instance keeps its warm imports, Numba caches and GPU context
 across runs, so Start does not pay interpreter startup. State instances share --
 the simulation `SimulationWorld` every virtual device stands in, a vendor runtime
-that is a process singleton (libdaq2, DCAM) -- is simply in that one process.
+that is a process singleton (libdaq2) -- is simply in that one process.
 Plugins never render plots and never own Runtime history; the GIL that once made
 one process slow belonged to the plots, which are Rust now.
 
@@ -41,8 +41,12 @@ one process slow belonged to the plots, which are Rust now.
 declares why (`DeviceType(isolated="...")`, `NodeType(isolated="...")`, descriptor
 `isolated`): a vendor SDK that crashes or hangs its process, a DLL that conflicts
 with another's, a GPU context that measurably slows the others. Its instances
-then share one process of their own; the reason stands beside the declaration.
-No type declares it today.
+then share one process of their own (with its hardware scans: a vendor runtime that
+is a process singleton, DCAM, is the one its devices use); the reason stands beside
+the declaration. A camera whose SDK call can stay inside the driver (`camera.pylon`,
+`camera.dcam`) declares it: the process the core ends to release such a camera
+(section 7, unresponsive) holds no other kind of device. The addressing card
+(`addressing.biaozhang_pxied01`) declares it for its DLL.
 
 Every child is placed in one Windows Job object with KILL_ON_JOB_CLOSE, so no
 plugin survives the core (no orphan holding a camera). The core spawns children
