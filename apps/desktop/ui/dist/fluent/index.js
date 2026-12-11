@@ -21,6 +21,7 @@ export * from "./info_pane.js";
 export * from "./flow_graph.js";
 export * from "./readout.js";
 export * from "./elide.js";
+export * from "./math.js";
 export * from "./popup.js";
 export * from "./popover.js";
 export * from "./lanes.js";
