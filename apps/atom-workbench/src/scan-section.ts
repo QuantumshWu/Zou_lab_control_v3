@@ -11,7 +11,8 @@ import type {ScanPlotAxis} from './plot-data.js';
 import type {PlotSelection,Plots} from './plot-panels.js';
 import {DynamicsClient} from './solver-client.js';
 import {scanParameters,type ScanParameter} from './scan-parameters.js';
-import {CourseStrip,scanCourseView,type Course,type CourseView} from './solve-progress.js';
+import {COURSE_WORDS,scanCourseView,type Course,type CourseView} from './solve-progress.js';
+import {CourseStrip} from '../../desktop/ui/src/fluent/course.js';
 import {remainingWords} from './format.js';
 import {UNREAD} from './accuracy.js';
 import {SCAN_SIGNALS,offeredPlan,pointShortfall,runScan,scanCurves,scanEvents,scanPlotAxes,scanSignals,scannedPorts,toggledPlan,type ScanPreview} from './scan.js';
@@ -45,8 +46,9 @@ export class ScanSection {
   private readonly start=command('开始扫描',()=>this.run(),{role:'primary'});
   private readonly stop=command('停止',()=>this.halt());
   private readonly progress=element('span','scan-progress');
-  /** The scan's course, beside its commands: the single solve's strip (solve-progress.ts), a node a point. */
-  private readonly course=new CourseStrip();
+  /** The scan's course, beside its commands: the shared course strip (fluent/course.ts), a card a point; with no scan
+   * its room kept, unseen, so the row stands at its height before, during and after a scan. */
+  private readonly course=new CourseStrip({...COURSE_WORDS,cards:true,keepRoom:true});
   private readonly hint=element('p','scan-hint','在参数框的扫描槽上点一下，把它交给扫描');
   /** Each scan panel's region as it was last told (its selection document as sent): one told again unchanged -- a new
    * scan's data under the same region -- narrows nothing again (zlc-workbench logic.rs `routed_selections`). */
@@ -161,15 +163,16 @@ export class ScanSection {
     this.editor.update(row,facts,running?'A scan is running':'');
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
     this.start.disabled=running||!ready;this.stop.disabled=!running;
-    // While it runs the course says how many points ended; the count stands here once it is over. Beside it the points
-    // with no result, those with an error beyond its target and those with one unread, each kind by its number (a point
-    // with both is in both); which and why in the tooltip.
+    // The points with no result, those with an error beyond its target and those with one unread, each kind by its
+    // number (a point with both is in both); which and why in the tooltip. While it runs they are the course's remark,
+    // under its gauge (the course says how many points ended); once it is over the count says them after its own.
     const state=this.state,count=(n:number,words:string)=>n?[`${words} ${n}`]:[];
     const marks=state?[...count(state.problems.length,'无效'),...count(state.short.filter(s=>s.beyond).length,'超出目标'),...count(state.short.filter(s=>s.unread).length,UNREAD)]:[];
-    const words=!state?'':[...(running?[]:[`${state.done}/${state.total}`]),...marks].join(' · ');
+    const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';
+    const words=!state||running?'':[`${state.done}/${state.total}`,...marks].join(' · ');
     if(this.progress.textContent!==words)this.progress.textContent=words;
-    const why=state?[...state.problems,...state.short.map(s=>s.words)].join('\n'):'';if(this.progress.title!==why)this.progress.title=why;
-    this.course.show(this.courseView());
+    const tip=running?'':why;if(this.progress.title!==tip)this.progress.title=tip;
+    const view=this.courseView();this.course.show(view&&{...view,remark:marks.join(' · '),remarkTitle:why});
     // Nothing offered and nothing planned: the editor has nothing to choose from, and the page says how to offer.
     const none=text===EMPTY&&!facts.ports.length&&!state;this.editor.root.hidden=none;this.hint.hidden=!none;
     this.root.querySelector<HTMLElement>('.scan-commands')!.hidden=none;

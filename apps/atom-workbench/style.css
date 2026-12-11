@@ -29,36 +29,17 @@ body { overflow: hidden; }
 body.atom-native-window { display: flex; flex-direction: column; }
 body.atom-native-window > #app { flex: 1; height: calc(100vh - var(--title-bar-h)); }
 h3, h4 { margin: 0; }
-a { color: var(--ink-accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
 
 /* ---------- the window: header card, status strip, the workspace ------- */
 .workbench { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: var(--window-pad-half); padding: var(--window-pad); }
 .header { flex: none; display: flex; align-items: center; gap: var(--row-gap); height: var(--header-h); padding: var(--header-pad-v) var(--window-pad); min-width: 0; }
-.header .identity { flex: 0 1 auto; min-width: 0; gap: var(--dot-gap); padding-bottom: 0; overflow: visible; }
-/* The name's width is its whole text's (elide.ts --whole-width), never the cut text it shows:
- * .identity sizes itself by its children's widths, so sized by a cut name it would keep a longer
- * name cut after the scene changes or the window widens again. It still shrinks when room is short. */
+.header .identity { flex: 0 1 auto; min-width: 0; gap: var(--dot-gap); }
+/* The scene's name (fluent's inline name, sized by its whole name) shrinks where the header is short. */
 .header .document-name { flex: 0 1 auto; min-width: 0; max-width: var(--document-name-max); }
-.header .document-name > .inline-name-text { flex: 0 1 var(--whole-width, auto); width: var(--whole-width, auto); }
 .header > .summary { flex: 1; min-width: 0; height: var(--control); align-content: center; padding-bottom: var(--cap-lift); color: var(--muted-ink); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* The status line's numbers in tabular digits: the wall time and the countdown, each written last,
  * change in place. */
 #status .strip-text { font-variant-numeric: tabular-nums; }
-
-/* ---------- a name edited where it stands (inline-name.ts) -------------- */
-/* The name and its edit share one box -- the field's edge and inner padding -- so editing moves nothing. */
-.inline-name { display: inline-flex; align-items: center; min-width: 0; }
-/* A heading's name edited where it stands: its words' box (a control high, its own --cap-lift) centres its capitals;
- * the heading's --cap-lift on the box holding it lifted them twice, 1.5 px above the words beside it. */
-.inline-name.heading { padding-bottom: 0; }
-.inline-name-text, .inline-name-edit { box-sizing: border-box; height: var(--control); padding: 0 calc(var(--field-text-inset) - var(--edge)) var(--cap-lift); border: var(--edge) solid transparent; border-radius: var(--radius); font: inherit; font-weight: var(--heading-weight); }
-.inline-name-text { display: block; min-width: 0; overflow: hidden; white-space: nowrap; align-content: center; cursor: text; }
-.inline-name-text:hover { border-color: var(--placeholder); }
-.inline-name-text:focus-visible { outline: none; border-color: var(--accent); }
-.inline-name-edit { min-width: calc(4 * var(--control)); max-width: 100%; padding-bottom: 0; border-color: var(--accent); background: var(--surface); color: var(--text); }
-/* Its box's padding stands where the heading's ink did. */
-.header .identity > .inline-name, .inspector-heading > .inline-name { margin-left: calc(var(--edge) - var(--field-text-inset)); }
 
 .slot.percent { min-width: 7ch; }
 .slot.angle { min-width: 6.5ch; }
@@ -76,65 +57,28 @@ a:hover { text-decoration: underline; }
 .panel-heading, .object-heading { min-height: var(--control); }
 .object-heading { margin-top: var(--row-gap); }
 .object-count { color: var(--muted-ink); padding-bottom: var(--cap-lift); }
-.scene-collapse { position: relative; }
-.scene-chevron { display: block; width: var(--info-chevron-box); height: var(--info-chevron-box); margin: auto; background: var(--graphite); -webkit-mask: var(--info-chevron-mask) center / 100% 100% no-repeat; mask: var(--info-chevron-mask) center / 100% 100% no-repeat; rotate: 90deg; }
-.scene-list { display: flex; flex-direction: column; gap: var(--edge); }
 /* A group's eye (激光, 光镊, 参考) is fluent's eye-toggle; the heading without ＋ (光镊) keeps ＋'s room, so the eyes
  * stand in one column. */
 .add-object-gap { flex: none; width: var(--control); }
-.scene-object { display: flex; align-items: center; gap: var(--edge); min-width: 0; padding-left: var(--card-title-pad); border-radius: var(--radius); }
-.scene-object:hover { background: var(--accent-tint); }
-.scene-object.selected { background: var(--selected); }
-.object-select { flex: 1; min-width: 0; height: auto; min-height: calc(var(--control) + var(--font-line) - var(--row-gap)); justify-content: flex-start; gap: var(--row-gap); padding: 0; border: 0; background: transparent; color: var(--text); text-align: left; }
-.object-select:hover, .object-select:active { background: transparent; border: 0; }
-.scene-object.disabled .object-select { color: var(--disabled-ink); }
-/* The symbol is a glyph label: FluentButton's glyph face, pt × 1.35. */
-.object-symbol { flex: none; display: inline-flex; align-items: baseline; min-width: calc(var(--control) * .8); color: var(--ink-accent); font-size: calc(var(--font-size) * 1.35); line-height: 1; }
-.object-symbol.field { color: var(--config-green-dark); font-style: italic; }
-.object-index { font-style: normal; }
-.object-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.object-name, .object-detail { display: block; min-width: 0; overflow: hidden; white-space: nowrap; line-height: var(--font-line); }
-.object-detail { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
-.scene-object.disabled .object-detail, .scene-object.disabled .object-symbol { color: var(--disabled-ink); }
-.object-toggle, .remove-object { flex: none; }
 .scene-initial-shortcut { display: none; }
-/* A reference has no on/off switch: its place in the row stays. */
-.object-toggle-gap { width: var(--switch-width, 0); }
-/* The tweezer's row is never removed: the place of the remove button stays, so its switch stands in the column of the others. */
-.remove-object-gap { flex: none; width: var(--control); }
-/* A laser's reflection stands indented under it, its symbol ↩ (reflection.ts). */
-.scene-object.reflected { margin-left: calc(var(--control) * .45); }
-.object-symbol.reference { font-style: italic; }
-.object-symbol.level { color: var(--muted-ink); }
 .state-selector { margin-top: var(--section-gap); padding-top: var(--row-gap); border-top: var(--edge) solid var(--divider); }
 /* 初态: its kind, then what that kind needs (ui-design.md §3). */
 .initial-controls { display: flex; flex-direction: column; gap: var(--row-gap); min-width: 0; }
 .mean-horizon { flex: none; }
-.initial-controls > select { width: 100%; min-width: 0; }
 .initial-controls > .form { min-width: 0; --label-width: max-content; }
 .initial-summary { color: var(--muted-ink); overflow-wrap: anywhere; }
 .initial-note { margin: 0; }
 .initial-controls > button { align-self: flex-start; }
-/* 自定义初态: one weight per state on an F × m grid, its normalized share under it. */
-.weights-grid { display: grid; grid-template-columns: max-content repeat(7, calc(2.5 * var(--control))); gap: var(--row-gap); align-items: start; margin: var(--row-gap) 0; }
-.weights-corner, .weights-head { color: var(--muted-ink); text-align: center; }
-.weights-row { color: var(--muted-ink); white-space: nowrap; align-self: center; padding-right: var(--row-gap); }
-.weights-cell { display: flex; flex-direction: column; gap: var(--q); min-width: 0; }
-.weights-cell input { width: 100%; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.weights-fraction { min-height: 1lh; color: var(--muted-ink); font-variant-numeric: tabular-nums; text-align: right; }
-.weights-total { margin: 0; }
+/* 自定义初态: fluent's grid of fields, one weight per state on the F × m grid, its normalized share under it; each
+ * column a weight's width. */
+.weights-grid { --field-grid-column: calc(2.5 * var(--control)); margin: var(--row-gap) 0; }
 
-/* The collapsed rail: each object its symbol and place (λ₁, λ₂ …), its name in the tooltip. */
+/* The collapsed rail: each object its symbol and place (λ₁, λ₂ …) -- fluent's compact item list --, its name in the
+ * tooltip; the panel's headings' words and commands and 初态 out of the rail. */
 .scene-compact .scene-panel { padding-left: var(--card-inset); padding-right: var(--card-inset); }
-.scene-compact .scene-panel .heading, .scene-compact .object-count, .scene-compact .scene-panel .spacer,
-.scene-compact .object-copy, .scene-compact .object-toggle, .scene-compact .object-toggle-gap, .scene-compact .remove-object, .scene-compact .remove-object-gap, .scene-compact .state-selector,
+.scene-compact .scene-panel .heading, .scene-compact .object-count, .scene-compact .scene-panel .spacer, .scene-compact .state-selector,
 .scene-compact .group-eye, .scene-compact .add-object-gap { display: none; }
 .scene-compact .panel-heading, .scene-compact .object-heading { justify-content: center; }
-.scene-compact .scene-collapse .scene-chevron { rotate: -90deg; }
-.scene-compact .scene-object { justify-content: center; padding-left: 0; }
-.scene-compact .scene-object.reflected { margin-left: 0; }
-.scene-compact .object-select { justify-content: center; min-height: var(--control); }
-.scene-compact .object-symbol { min-width: 0; }
 .scene-compact .scene-initial-shortcut { display: inline-flex; margin-top: var(--section-gap); width: 100%; }
 
 /* ---------- the analysis pages (v3 TabWidget) --------------------------- */
@@ -144,37 +88,13 @@ a:hover { text-decoration: underline; }
 .page-title { flex: none; min-height: var(--control); margin-top: var(--row-gap); }
 .page-title .heading { flex: 0 1 auto; min-width: 0; }
 .page-title > .summary { flex: 1; min-width: 0; color: var(--muted-ink); padding-bottom: var(--cap-lift); font-variant-numeric: tabular-nums; }
-/* The levels chart's one tag: what its shift includes (B + 光镊); a warning only when it is undefined. */
-/* A fluent .chip, a control high on the title row; its words cut where the row is short. */
-.shift-tag { flex: 0 1 auto; min-width: 0; height: var(--control); display: block; align-content: center; overflow: hidden; text-overflow: ellipsis; }
 /* The model-scope mark on the status line (app.ts scopeMark): a quiet command in the warning's ink, its place kept. */
-#status .scope-mark { flex: none; color: var(--orange-dark); }
+#status .scope-mark { flex: none; }
 .model-scope[hidden] { display: none; }
 .model-scope > .scope-head { font-weight: 600; }
-/* ---------- a running motion solve's course (solve-progress.ts) ---------- */
-/* On the status line after its words, one line high: its nodes -- a dot and its words -- joined by links, done up to
- * the node in progress; the gauge and its words; cut where the line is short (whole in its tooltip). */
-.solve-progress { flex: 0 1 auto; min-width: 0; display: flex; flex-wrap: nowrap; align-items: center; gap: calc(2 * var(--row-gap)); overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.solve-progress[hidden], .solve-progress [hidden] { display: none; }
-.course { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; margin: 0; padding: 0; list-style: none; }
-.course-node { flex: none; display: grid; grid-template-columns: var(--dot) auto; column-gap: var(--dot-gap); align-items: center; line-height: var(--font-line); white-space: nowrap; }
-.course-dot { grid-row: 1; grid-column: 1; box-sizing: border-box; width: var(--dot); height: var(--dot); border: calc(2 * var(--edge)) solid var(--neutral-fill); border-radius: 50%; background: var(--surface); }
-.course-node[data-state="done"] > .course-dot { border-color: var(--accent-strong); background: var(--accent-strong); }
-.course-node[data-state="current"] > .course-dot { border-color: var(--accent-strong); }
-.course-label { grid-row: 1; grid-column: 2; color: var(--text); }
-.course-node[data-state="current"] > .course-label { font-weight: 600; }
-.course-node[data-state="pending"] > .course-label { color: var(--muted-ink); }
-/* A node's detail and note are its tooltip's on the one-line course. */
-.course-detail, .course-note { display: none; }
-/* A link's width, not its basis: the course's own width (its max-content) counts widths, so a basis alone would leave
- * every link at its least. */
-.course-link { flex: 0 1 auto; width: calc(1.5 * var(--control)); min-width: calc(2 * var(--row-gap)); height: calc(2 * var(--edge)); margin: 0 var(--dot-gap); align-self: center; background: var(--divider); }
-.course-link.done { background: var(--accent-strong); }
-.course-gauge { flex: none; width: calc(4 * var(--control)); height: calc(var(--dot) / 2); border-radius: calc(var(--dot) / 4); background: var(--divider); overflow: hidden; }
-.course-fill { display: block; height: 100%; background: var(--accent-strong); }
-.course-gauge-words { flex: none; white-space: nowrap; }
-.course-words { flex: none; color: var(--muted-ink); white-space: nowrap; }
-.shift-warning { flex: 0 1 auto; min-width: 0; padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A running motion solve's course (fluent's course strip, solve-progress.ts) stands on the status line after its words. */
+/* The levels chart's one tag (a fluent .chip.tag): what its shift includes (B + 光镊); a warning beside it only when it is undefined. */
+.shift-warning { flex: 0 1 auto; min-width: 0; padding-bottom: var(--cap-lift); }
 .chart-surface { position: relative; flex: none; min-width: 0; overflow-x: auto; overflow-y: hidden; }
 .chart-surface > svg.chart-svg { display: block; width: 100%; max-width: calc(36 * var(--control)); height: auto; margin: auto; }
 .chart-surface > svg.chart-svg text { font-family: var(--font-family); font-variant-numeric: tabular-nums; }
@@ -202,9 +122,7 @@ a:hover { text-decoration: underline; }
 .slot.time { min-width: 9ch; }
 .population-toolbar > .slot { padding-bottom: var(--cap-lift); }
 /* Populations shown outside the tolerance (ui-design.md §6.16): their estimated error, marked. */
-.population-accuracy { padding-bottom: var(--cap-lift); color: var(--orange-dark); white-space: nowrap; font-variant-numeric: tabular-nums; }
-/* Its place (fluent's widest-words) is kept when it says nothing; dimmed words wait for the next answer. */
-.population-accuracy.stale .population-accuracy-words { opacity: .45; }
+.population-accuracy { padding-bottom: var(--cap-lift); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .population-scale { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--muted-ink); padding-bottom: var(--cap-lift); }
 .scale-bar { width: calc(2 * var(--control)); height: calc(var(--control) / 5); border-radius: var(--radius); background: linear-gradient(to right, var(--population-0), var(--population-1)); }
 /* The F totals keep together: with the horizon beside its label they move to their own row when narrow. */
@@ -216,13 +134,6 @@ a:hover { text-decoration: underline; }
 .selection-top { display: flex; align-items: center; gap: var(--row-gap); }
 .selection-pair { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: var(--row-gap); align-items: center; }
 .selection-endpoint { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--row-gap); align-items: center; }
-.selection-endpoint select { width: 100%; min-width: 0; }
-/* A label's badge: dimmed while the label is free; a set one clears its label when clicked. */
-.selection-index { display: inline-flex; align-items: center; flex: none; width: var(--pulse-badge); opacity: .45; }
-.selection-index.set { opacity: 1; cursor: pointer; }
-.selection-index svg { display: block; }
-.selection-index circle, .state-selection-number circle { fill: var(--orange-dark); }
-.selection-index text, .state-selection-number text { fill: var(--surface); }
 .state-selection-number { pointer-events: none; }
 /* Two fluent forms (narrow) side by side, the left at the panel's left edge and the right at its right edge (as the pair
  * row's ❶ and 清除, the actions' 设为初态 and 标记); each as wide as its half of the panel, never as its words -- a
@@ -231,28 +142,14 @@ a:hover { text-decoration: underline; }
 .pair-grid > .form { flex: 1 1 calc(12 * var(--control)); min-width: 0; }
 .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap); }
 .mark-editor { margin-left: auto; display: flex; align-items: center; gap: var(--row-gap); }
-.mark-editor input { width: var(--number-edit-min-w); }
 
-/* ---------- details: transitions, reference levels, solver -------------- */
-.details-card { flex: none; border: var(--edge) solid var(--divider); border-radius: var(--radius); }
-.details-card:empty { display: none; }
-.details-card > details { padding: 0 var(--card-inset); }
-.details-card > details[open] { padding-bottom: var(--card-inset); }
-.details-card > details + details { border-top: var(--edge) solid var(--divider); }
-/* 跃迁矩元 (a fluent TableView, app.ts transitionTable$): nine rows high, then it scrolls; a row reads as a link to its pair. */
+/* ---------- details (fluent's .details-card): transitions, reference levels, solver -------------- */
+/* 跃迁矩元 (a fluent TableView, row-links, app.ts transitionTable$; 耦合强度 a meter under its number): nine rows high, then it scrolls. */
 .table-view.transition-table { max-height: calc(var(--table-header-h) + 9 * var(--table-row-h)); }
-.transition-table .table-row:not(.head) { cursor: pointer; }
-/* 耦合强度: its number a cell's number (on the row's line, as the numbers beside it), a meter under that line the
- * cell's width -- the number had stood smaller at the top of a box of its own, 2.5 px above the row's middle. */
-.transition-table .table-cell[data-column="strength"] { position: relative; color: var(--muted-ink); }
-.strength-track { position: absolute; left: var(--table-cell-pad); right: var(--table-cell-pad); bottom: calc((100% + var(--cap-lift) - var(--font-line)) / 2 - var(--segment-rim)); height: var(--segment-rim); background: var(--divider); }
-.strength-track > span { position: absolute; left: 0; top: 0; height: 100%; background: var(--accent-strong); }
 .state-label { white-space: nowrap; }
 .solver-readouts.form { margin: var(--row-gap) 0; }
 /* 详情's reasons (ui-design.md §7): one short line each, shown only once 详情 is opened. */
 .result-notes { margin: var(--row-gap) 0 0; padding-left: var(--control); color: var(--muted-ink); white-space: normal; overflow-wrap: anywhere; line-height: var(--font-line); }
-/* The marks on the status line: something is beyond its target or outside the model; the reason is their tip and in 详情. */
-#model-scope, #accuracy-mark { color: var(--orange-dark); }
 /* 详情's approximation ledger (a fluent TableView, read only): each approximation, its estimated error and what the
  * engine did; the items that read zero at the column's precision closed in one line under it. */
 .table-view.ledger-table { margin-top: var(--row-gap); }
@@ -264,9 +161,7 @@ a:hover { text-decoration: underline; }
 /* Each settings form as wide as a number with its unit picker needs: forms that do not fit side by side wrap. */
 .dynamics-config.form { flex: 1 1 calc(12 * var(--control)); min-width: 0; max-width: calc(14 * var(--control)); }
 .monitor-controls { flex: 1 1 100%; border-top: var(--edge) solid var(--divider); }
-.monitor-controls > summary .spacer { flex: 1; }
 .monitor-controls > summary .monitor-count { color: var(--muted-ink); }
-.monitor-controls > summary > button { font-weight: 400; }
 /* 扫描 (ui-design.md §6.25): the run in a line, the lab's scan plan editor, then Start or Stop and how far the scan is. */
 .scan-run { color: var(--muted-ink); }
 .scan-section { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: var(--row-gap); container: scan / inline-size; }
@@ -301,32 +196,14 @@ a:hover { text-decoration: underline; }
 /* 开始计算 is not shown while its solve runs (its stop is the status line's): its row stays. */
 #dynamics-run { min-height: var(--control); }
 .scan-commands > .scan-course, .scan-commands > .scan-progress { grid-area: 1 / 3; }
-/* The count at the room's end: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing (what does not fit is in its
- * tooltip, as which and why are); unseen while the course stands there. */
+/* The count at the room's end once a scan is over: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing (what does
+ * not fit is in its tooltip, as which and why are). While a scan runs it says nothing: its flags are the course's remark. */
 .scan-progress { justify-self: end; min-width: 0; max-width: 100%; height: var(--font-line); line-height: var(--font-line); overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted-ink);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
-.scan-course:not([hidden]) ~ .scan-progress { visibility: hidden; }
-/* A scan's course: one row of one height from the scan's start to its end, whatever the points under way and their
- * words -- it never wraps, never grows and never moves what stands beside or below it. Its gauge and words first,
- * each its width kept; then the points, each a card of three lines (its values; its step and trajectories; in the
- * product its stop's number) of one width, in its own place while it runs (solve-progress.ts `CourseStrip`); more
- * points than the row holds scroll sideways, the bar inside the row's height. A card is as wide as its longest line
+/* A scan's course: fluent's course strip in cards (scan-section.ts), its room kept, unseen, before and after a scan.
+ * Its slots' widths: the gauge's words ("12/120 点"), the words ("在算 6 点"), and a card as wide as its longest line
  * ("正式 · 1234 条", "误差/目标 1.25"): at a 1920 window five stand whole beside the gauge. */
-.scan-course { min-width: 0; flex-wrap: nowrap; align-items: center; overflow: hidden; }
-/* No scan running: the course keeps its room, unseen, under the count -- the row stands at the course's height before a
- * scan, while it runs and after it, and nothing below it moves when a scan starts or ends (over fluent's `[hidden] {
- * display: none !important }` and the strip's own). */
-.scan-commands > .scan-course[hidden] { display: flex !important; visibility: hidden; }
-.scan-course > .course-gauge { order: -3; }
-.scan-course > .course-gauge-words { order: -2; width: calc(8ch + 1em); overflow: hidden; text-overflow: ellipsis; }
-.scan-course > .course-words { order: -1; width: calc(3ch + 3em); overflow: hidden; text-overflow: ellipsis; }
-.scan-course .course { flex: 1 1 0; min-width: 0; align-self: flex-start; align-items: flex-start; gap: 0 calc(2 * var(--row-gap)); height: calc(3 * var(--font-line) + var(--scrollbar)); overflow-x: auto; overflow-y: hidden; }
-.scan-course .course-node { grid-template-columns: var(--dot) calc(8ch + 3.5em); grid-template-rows: repeat(3, var(--font-line)); }
-.scan-course .course-label, .scan-course .course-detail, .scan-course .course-note { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.scan-course .course-detail { display: block; grid-row: 2; color: var(--muted-ink); }
-.scan-course .course-note { display: block; grid-row: 3; color: var(--muted-ink); }
-.scan-course .course-node[data-state="vacant"] { visibility: hidden; }
-.solve-progress.parallel .course-link { display: none; }
+.scan-course { --course-gauge-words-w: calc(8ch + 1em); --course-words-w: calc(3ch + 3em); --course-card-w: calc(8ch + 3.5em); }
 .scan-hint { margin: 0; color: var(--muted-ink); }
 .scan-hint[hidden] { display: none; }
 .monitor-tree { display: grid; gap: var(--row-gap); padding-bottom: var(--row-gap); }
@@ -349,11 +226,8 @@ a:hover { text-decoration: underline; }
 .space-depth-canvas { pointer-events: none; }
 .space-canvas { touch-action: none; cursor: grab; outline: none; }
 .space-hint { position: absolute; left: var(--card-pad); bottom: var(--card-pad); color: var(--muted-ink); pointer-events: none; }
+/* Its items are fluent's legend items. */
 .space-legend { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--edge) var(--row-gap); }
-.legend-item { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--text); white-space: nowrap; padding-bottom: var(--cap-lift); }
-button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: var(--text); }
-.legend-swatch { flex: none; width: calc(1.2 * var(--chip-pad-x)); height: var(--segment-rim); border-radius: var(--radius); }
-.legend-swatch.thick { height: calc(2 * var(--segment-rim)); }
 
 /* ---------- inspector -------------------------------------------------- */
 .inspector-heading { min-height: var(--control); margin-bottom: var(--row-gap); }
@@ -362,31 +236,21 @@ button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: 
 .control-section + .control-section { margin-top: var(--section-gap); }
 .control-section .section-title { min-height: var(--control); }
 .full-form-row { grid-column: 1 / -1; min-width: 0; }
-.preset-actions { display: flex; gap: var(--row-gap); min-width: 0; }
-.preset-actions > button { flex: 1 1 0; min-width: 0; padding-left: 0; padding-right: 0; }
-/* Presets beside a label fill the control column, as the presets on their own row fill the row. */
-.field-control > .preset-actions { flex: 1 1 auto; }
+/* σ⁻, π, σ⁺: fluent's meter rows side by side under the axis they are read on. */
 .polarization-bars { display: flex; flex-wrap: wrap; gap: var(--row-gap); }
-.polarization-axis-label { flex-basis: 100%; color: var(--muted-ink); }
-.pol-row { flex: 1; min-width: 0; display: grid; grid-template-columns: 1fr auto; gap: var(--edge); }
-.pol-row > span { color: var(--muted-ink); }
-.bar-track { grid-row: 2; grid-column: 1 / -1; height: var(--segment-rim); background: var(--divider); overflow: hidden; }
-.bar-fill { display: block; height: 100%; background: var(--accent-strong); }
+.polarization-axis-label { flex-basis: 100%; }
+.polarization-bars > .meter-row { flex: 1; }
 .advanced-controls { margin-top: var(--section-gap); border-top: var(--edge) solid var(--divider); }
 .advanced-controls > .form { margin-top: var(--row-gap); }
 /* The actual direction: θ and φ in fixed slots, at a field's text inset. */
 .direction-reading { display: flex; align-items: center; gap: var(--section-gap); min-height: var(--control); padding: 0 0 var(--cap-lift) var(--field-text-inset); font-variant-numeric: tabular-nums; }
 .direction-angle { display: inline-flex; gap: var(--row-gap); }
-/* A reflection's inspector (reflection.ts): 反射自 and its source, a link in the source's colour;
+/* A reflection's inspector (reflection.ts): 反射自 and its source, a fluent link in the source's colour;
  * what the source gives it is read-only, greyed as an unavailable input is. */
 .reflection-source { display: flex; align-items: center; gap: var(--edge); min-height: var(--control); color: var(--muted-ink); }
-.reflection-source > button { min-width: 0; padding: 0 var(--field-text-inset) var(--cap-lift); }
-.reflection-source > button:hover { text-decoration: underline; }
 .derived-section .direction-reading, .derived-section .direction-reading .slot { color: var(--disabled-ink); }
 /* A switch on a form row of its own stands at the row's start, its words beside it. */
 .form > .switch.full-form-row { justify-self: start; }
-/* The one warning beside 显示光移: the light is too close for a static shift. */
-.mixing-warning { grid-column: 1 / -1; margin: 0; color: var(--orange-dark); }
 
 /* ---------- narrow windows: the rail, then the inspector as an overlay -- */
 .scene-compact .workspace { grid-template-columns: var(--atom-rail-w) minmax(0, 1fr) var(--atom-inspector-w); }

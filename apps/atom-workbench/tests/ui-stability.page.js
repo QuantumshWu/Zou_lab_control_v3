@@ -121,7 +121,7 @@ for (const [k, side] of [...document.querySelectorAll('#selection-readout .pair-
   if (toolbar?.querySelector('#population-kind')?.textContent.trim() !== '静止原子 p̄') failures.push('the levels toolbar does not say 静止原子 p̄');
 }
 // A result arriving and its accuracy warning coming, changing, waiting dimmed for the next answer and going: no solver
-// here, so the toolbar is set as populationToolbar sets it (the warning's words, its stale class, the totals' values).
+// here, so the toolbar is set as populationToolbar sets it (the warning's words, its outdated class, the totals' values).
 {
   const TOOLBAR = [...FRAME, '.tab-page:not([hidden]) .population-toolbar > *', '.tab-page:not([hidden]) .population-data > *', '.tab-page:not([hidden]) .chart-surface'];
   const warning = document.querySelector('#population-accuracy'), words = warning?.querySelector('.population-accuracy-words');
@@ -131,11 +131,13 @@ for (const [k, side] of [...document.querySelectorAll('#selection-readout .pair-
     await check('a result arriving (the totals filled)', TOOLBAR, async () => totals().forEach((node, i) => { node.textContent = ['0.03%', '99.97%', '100.00%'][i] ?? '1%'; }));
     for (const [what, text] of [['comes', '⚠ 误差 5.2%'], ['grows', '⚠ 误差 100%'], ['is unread', '⚠ 误差未读出'], ['reads two digits', '⚠ 误差 12%']])
       await check(`the accuracy warning ${what}`, TOOLBAR, async () => { words.textContent = text; });
-    await check('the accuracy warning waits dimmed for the next answer', TOOLBAR, async () => warning.classList.add('stale'));
-    if (getComputedStyle(words).opacity === '1') failures.push('the waiting accuracy warning is not dimmed');
-    // An answer without populations to colour by (布居未定义): its own words, none -- the stale mark and the last words go.
-    await check('an answer without populations clears the waiting warning', TOOLBAR, async () => { warning.classList.remove('stale'); words.textContent = ''; });
-    if (warning.classList.contains('stale') || words.textContent) failures.push('an answer without populations: the warning still waits or speaks');
+    await check('the accuracy warning waits dimmed for the next answer', TOOLBAR, async () => warning.classList.add('outdated'));
+    { const probe = document.createElement('span'); probe.style.color = 'var(--disabled-ink)'; document.body.append(probe);
+      if (getComputedStyle(words).color !== getComputedStyle(probe).color) failures.push('the waiting accuracy warning is not in the pending (disabled) ink');
+      probe.remove(); }
+    // An answer without populations to colour by (布居未定义): its own words, none -- the outdated mark and the last words go.
+    await check('an answer without populations clears the waiting warning', TOOLBAR, async () => { warning.classList.remove('outdated'); words.textContent = ''; });
+    if (warning.classList.contains('outdated') || words.textContent) failures.push('an answer without populations: the warning still waits or speaks');
     await check('the accuracy warning comes again', TOOLBAR, async () => { words.textContent = '⚠ 误差 5.2%'; });
     await check('the accuracy warning goes', TOOLBAR, async () => { words.textContent = ''; });
     if (!(warning.getBoundingClientRect().width > 0)) failures.push('the accuracy warning keeps no place when empty');
@@ -285,7 +287,7 @@ if (!document.querySelector('#status #solve-progress') || !document.querySelecto
 // A long course stands where the app puts one (#solve-progress, after the status words; the app hides its own again
 // whenever it redraws, so a copy of its markup stands in).
 const longCourse = document.createElement('div');
-longCourse.className = 'solve-progress';
+longCourse.className = 'course-strip';
 longCourse.innerHTML = `<ol class="course">${Array.from({ length: 12 }, (_, i) => `<li class="course-node" data-state="${i ? 'pending' : 'current'}"><span class="course-dot"></span><span class="course-label">第 ${i + 1} 步 求解运动方程</span><span class="course-detail">细节</span></li>`).join('<li class="course-link"></li>')}</ol><span class="course-words">00:12</span>`;
 for (const [what, toggle] of [['a long course shown on the status line', () => { document.querySelector('#solve-progress').after(longCourse); }],
   ['the course gone', () => {
@@ -380,6 +382,62 @@ for (const [index, unitName] of [[1, 'μK'], [0, 'mK']]) {
   if (field('阱深')?.querySelector('select.unit-picker')?.value !== unitName) failures.push(`阱深's unit did not switch to ${unitName}`);
 }
 trapRowsRead('the depth unit switched');
+// A name edited where it stands (fluent's inline name), in the header and in the inspector's heading: the edit takes the
+// name's place and the name comes back, nothing around it moving.
+const HEADER = ['.header', '.header > *', '.header .identity > *', '.inspector-heading > *'];
+for (const [what, host] of [['the scene name', () => document.querySelector('#scene-name')], ['the inspector name', () => document.querySelector('.inspector-heading .inline-name')]]) {
+  await check(`${what} edited`, [...FRAME, ...HEADER], async () => { const text = host()?.querySelector('.inline-name-text'); if (!text) throw Error('no name'); click(text); });
+  if (!host()?.querySelector('.inline-name-edit:not([hidden])')) failures.push(`${what}: no edit box opened`);
+  await check(`${what} edit left with Escape`, [...FRAME, ...HEADER], async () => host().querySelector('.inline-name-edit').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+}
+// A scene row switched off and on, and a row removed (the last field, added for this): the other rows and the frame stand.
+const ROWS = ['.scene-panel .item-row', '.scene-panel .item-row > *', '.scene-panel .object-heading'];
+const firstLaserSwitch = () => document.querySelector('#laser-list .item-row .switch');
+await check('a scene row switched off', [...FRAME, ...ROWS], async () => click(firstLaserSwitch()));
+await check('a scene row switched on again', [...FRAME, ...ROWS], async () => click(firstLaserSwitch()));
+click(document.querySelector('#add-field')); await frames();
+{
+  const fieldRows = () => document.querySelectorAll('#field-list .item-row');
+  const count = fieldRows().length;
+  // The rows above it stand (those under it close up, as a list does).
+  await check('a scene row removed', [...FRAME, '#field-list .item-row:not(:last-child)', '#field-list .item-row:not(:last-child) > *'], async () => { click([...fieldRows()].at(-1).querySelector('button.destructive')); await frames();
+    const yes = [...document.querySelectorAll('dialog[open] button')].find(node => /删除|确定/.test(node.textContent)); if (yes) click(yes); });
+  await frames(); if (fieldRows().length !== count - 1) failures.push(`a scene row removed: ${count} rows -> ${fieldRows().length}`);
+}
+// 详情 and 跃迁矩元 (fluent's .details-card) opened and closed: what stands above them stays.
+for (const summary of document.querySelectorAll('.tab-page:not([hidden]) .details-card > details > summary')) {
+  const name = summary.textContent.trim().slice(0, 8);
+  await check(`the details card ${name} toggled`, ALL, async () => click(summary));
+  await check(`the details card ${name} toggled back`, ALL, async () => click(summary));
+}
+// The initial state's weights (fluent's grid of fields, in a dialog): a weight typed, its share and the total come in
+// their places, nothing in the dialog moves; numbers stand left in their boxes as every number box's.
+{
+  const kind = document.querySelector('.initial-kind');
+  await treePickOrChoose(kind, '自定义');
+  const edit = [...document.querySelectorAll('.state-selector button')].find(node => node.textContent.trim() === '编辑权重…');
+  if (!edit) failures.push('the initial state: no 编辑权重…');
+  else {
+    click(edit); await frames();
+    const dialog = document.querySelector('dialog[open]'), inputs = [...(dialog?.querySelectorAll('.field-grid input') ?? [])];
+    if (!inputs.length) failures.push('the weights: no grid of fields');
+    else {
+      if (inputs.some(input => getComputedStyle(input).textAlign !== 'start' && getComputedStyle(input).textAlign !== 'left')) failures.push('the weights: a number box not left-aligned');
+      const DIALOG = ['dialog[open]', 'dialog[open] .field-grid > *', 'dialog[open] .field-grid input', 'dialog[open] .dialog-actions > *'];
+      for (const [k, value] of [[0, '2'], [3, '1'], [0, '']]) await check(`a weight typed (${k}: "${value}")`, DIALOG, async () => {
+        const input = inputs[k]; input.focus(); input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); });
+      const cancel = [...dialog.querySelectorAll('button')].find(node => node.textContent.trim() === '取消'); if (cancel) click(cancel); await frames();
+    }
+  }
+}
+/** A fluent ComboBox's choice picked by its words, as the hand picks it (the box pressed, then its row). */
+async function treePickOrChoose(select, words) {
+  select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); await frames();
+  const row = [...document.querySelectorAll(':popover-open .select-row')].find(node => node.textContent.trim() === words);
+  if (!row) { failures.push(`no choice ${words}`); return; }
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) row.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, button: 0 }));
+  await frames();
+}
 // What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
 // disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
 for (const words of ['能级与跃迁', '布居演化', '方向与偏振']) {

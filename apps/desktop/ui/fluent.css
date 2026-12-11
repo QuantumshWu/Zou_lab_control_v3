@@ -879,3 +879,183 @@ input[type=range] { flex: 1 1 calc(3 * var(--control)); max-width: calc(5 * var(
 input[type=range]::-webkit-slider-runnable-track { height: var(--segment-rim); border-radius: var(--radius); background: var(--neutral-fill); }
 input[type=range]::-webkit-slider-thumb { appearance: none; width: var(--check-size); height: var(--check-size); margin-top: calc((var(--segment-rim) - var(--check-size)) / 2); border-radius: 50%; background: var(--accent); }
 input[type=range]:hover::-webkit-slider-thumb { background: var(--accent-hover); }
+
+/* ================= pieces a program opts into (v3 only; the lab program uses none of them) ================= */
+
+/* ---------- a name edited where it stands (inline_name.ts) --------------- */
+/* The name and its edit share one box -- a field's edge and inner padding --, so editing moves nothing; its words
+ * stand where plain words beside it would (the box's padding where their ink starts). Sized by its whole name
+ * (elide.ts --whole-width), never by the cut text it shows, so a longer name comes back whole when room does. */
+.inline-name { position: relative; display: inline-flex; align-items: center; min-width: 0; margin-left: calc(var(--edge) - var(--field-text-inset)); }
+/* A heading's name: its words' box (a control high, its own --cap-lift) centres its capitals; the heading's --cap-lift
+ * on the box holding it would lift them twice. */
+.inline-name.heading { padding-bottom: 0; }
+.inline-name-text, .inline-name-edit { box-sizing: border-box; height: var(--control); padding: 0 calc(var(--field-text-inset) - var(--edge)) var(--cap-lift); border: var(--edge) solid transparent; border-radius: var(--radius); font: inherit; font-weight: var(--heading-weight); }
+.inline-name-text { display: block; flex: 0 1 var(--whole-width, auto); width: var(--whole-width, auto); min-width: 0; overflow: hidden; white-space: nowrap; align-content: center; cursor: text; }
+.inline-name-text:hover { border-color: var(--placeholder); }
+.inline-name-text:focus-visible { outline: none; border-color: var(--accent); }
+/* The edit stands over the name's box (its room kept), over what follows where it is wider. */
+.inline-name-edit { position: absolute; left: 0; top: 0; z-index: 1; min-width: calc(4 * var(--control)); padding-bottom: 0; border-color: var(--accent); background: var(--surface); color: var(--text); }
+/* An identity whose name is edited in place: the name's own box centres its capitals and its edge shows whole. */
+.identity:has(> .inline-name) { padding-bottom: 0; overflow: visible; }
+
+/* ---------- a list of objects to pick (an item list) ---------------------- */
+/* Rows an edge apart; a row is its pick -- a symbol in its identity's ink (--item-ink) and its name over a muted line --
+ * then its own commands (a switch, a ghost ×); a command a row has not keeps its place (.item-gap), so every row's
+ * commands stand in one column. The row under the pointer ACCENT_TINT, the picked one SELECTED; a row switched off
+ * in the disabled ink. An indented row stands under the row it belongs to. */
+.item-list { display: flex; flex-direction: column; gap: var(--edge); min-width: 0; }
+.item-row { display: flex; align-items: center; gap: var(--edge); min-width: 0; padding-left: var(--card-title-pad); border-radius: var(--radius); }
+.item-row:hover { background: var(--accent-tint); }
+.item-row.selected { background: var(--selected); }
+.item-row.indented { margin-left: calc(var(--control) * .45); }
+.item-row > :not(.item-pick) { flex: none; }
+.item-gap { width: var(--control); }
+.item-gap.switch-gap { width: var(--switch-w); }
+/* The pick: the row's face, not a command's -- no fill of its own under the pointer or pressed. */
+button.item-pick { flex: 1; min-width: 0; height: auto; min-height: calc(var(--control) + var(--font-line) - var(--row-gap)); justify-content: flex-start; gap: var(--row-gap);
+  padding: 0; border: 0; background: transparent; color: var(--text); text-align: left; }
+button.item-pick:hover, button.item-pick:active { background: transparent; border: 0; }
+/* The symbol is a glyph label: FluentButton's glyph face, pt × 1.35. */
+.item-symbol { flex: none; display: inline-flex; align-items: baseline; min-width: calc(var(--control) * .8); color: var(--item-ink, var(--ink-accent)); font-size: calc(var(--font-size) * 1.35); line-height: 1; }
+.item-words { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.item-name, .item-detail { display: block; min-width: 0; overflow: hidden; white-space: nowrap; line-height: var(--font-line); }
+.item-detail { color: var(--muted-ink); font-variant-numeric: tabular-nums; }
+.item-row.disabled .item-pick, .item-row.disabled .item-detail, .item-row.disabled .item-symbol { color: var(--disabled-ink); }
+/* Compact (a collapsed rail): each row its symbol alone, centred; its words in the pick's tooltip. */
+.item-list.compact .item-row { justify-content: center; padding-left: 0; margin-left: 0; }
+.item-list.compact .item-row > :not(.item-pick), .item-list.compact .item-words { display: none; }
+.item-list.compact .item-pick { justify-content: center; min-height: var(--control); }
+.item-list.compact .item-symbol { min-width: 0; }
+
+/* ---------- a card of disclosures ----------------------------------------- */
+/* A bordered card whose sections are native disclosures (details), a card inset from its edge, a hairline between
+ * them; nothing while it holds none. */
+.details-card { flex: none; border: var(--edge) solid var(--divider); border-radius: var(--radius); }
+.details-card:empty { display: none; }
+.details-card > details { padding: 0 var(--card-inset); }
+.details-card > details[open] { padding-bottom: var(--card-inset); }
+.details-card > details + details { border-top: var(--edge) solid var(--divider); }
+/* A command in a disclosure's summary keeps a command's weight, not the summary's. */
+details > summary button { font-weight: 400; }
+
+/* ---------- a disclosure whose rows go to the side ------------------------ */
+/* The disclosure's chevron turned a quarter: right while closed, left while open (a rail that opens to its right). */
+.disclosure.sideways::after { rotate: -90deg; }
+
+/* ---------- a legend's items (a key under a picture) ---------------------- */
+/* An item: its swatch (--swatch-ink, a line of a segment rim; .thick twice that; .dashed broken) and its words; as a
+ * quiet command it picks what it names, its words at a field's text inset, in the text ink. */
+.legend-item { display: inline-flex; align-items: center; gap: var(--row-gap); color: var(--text); white-space: nowrap; padding-bottom: var(--cap-lift); }
+button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: var(--text); }
+.legend-swatch { flex: none; width: calc(1.2 * var(--chip-pad-x)); height: var(--segment-rim); border-radius: var(--radius); background: var(--swatch-ink, var(--muted-ink)); }
+.legend-swatch.thick { height: calc(2 * var(--segment-rim)); }
+.legend-swatch.dashed { background: repeating-linear-gradient(90deg, var(--swatch-ink, var(--muted-ink)) 0 calc(3 * var(--q)), transparent calc(3 * var(--q)) calc(5 * var(--q))); }
+
+/* ---------- a link: a quiet command that leads to what it names ----------- */
+button.link { min-width: 0; padding: 0 var(--field-text-inset) var(--cap-lift); }
+button.link:hover { text-decoration: underline; }
+
+/* ---------- a tag: a chip a control high on a title row ------------------- */
+/* Its words cut with an ellipsis where the row is short (the whole in its tip). */
+.chip.tag { flex: 0 1 auto; min-width: 0; height: var(--control); display: block; align-content: center; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- commands sharing a row evenly --------------------------------- */
+/* Each the same share of the row, its words centred, no side padding (presets: 左旋 · 线 · 右旋); beside a label
+ * they fill the control column. */
+.even-commands { display: flex; gap: var(--row-gap); min-width: 0; }
+.even-commands > button { flex: 1 1 0; min-width: 0; padding-left: 0; padding-right: 0; }
+.field-control > .even-commands { flex: 1 1 auto; }
+
+/* ---------- a choice that gives up room; a short text box ----------------- */
+/* A choice cut in its face where its column is narrower than its widest words, never widening the column (as a
+ * narrow form's choice). */
+select.narrow { min-width: 0; }
+/* A short text box (a mark's name beside its command): a blank-or-number box's width. */
+input.short { flex: none; width: var(--number-edit-min-w); }
+
+/* ---------- a grid of fields ---------------------------------------------- */
+/* A field per cell of rows × columns (--field-grid-columns of them, each --field-grid-column wide, a page's width for
+ * its kind of cell): the columns' heads at a field's text inset over the fields, each row's label in the label column
+ * on its field's line; a cell may hold a reading under its field (.field-grid-reading), at the field's text inset. */
+.field-grid { display: grid; grid-template-columns: max-content repeat(var(--field-grid-columns, 1), var(--field-grid-column, var(--number-edit-min-w))); gap: var(--row-gap); align-items: start; }
+.field-grid-head { padding: 0 var(--field-text-inset) var(--cap-lift); color: var(--muted-ink); white-space: nowrap; }
+.field-grid-head:first-child { padding-left: 0; }
+.field-grid-label { height: var(--control); align-content: center; padding: 0 var(--label-trail) var(--cap-lift) 0; color: var(--muted-ink); white-space: nowrap; }
+.field-grid-cell { display: flex; flex-direction: column; gap: var(--q); min-width: 0; }
+.field-grid-reading { min-height: var(--font-line); line-height: var(--font-line); padding: 0 var(--field-text-inset); color: var(--muted-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* ---------- a meter: how much of a whole, as a bar ------------------------ */
+/* A segment rim's track in DIVIDER, its fill (.meter-fill, its width the share) in ACCENT_STRONG. In a table cell it
+ * stands under the cell's number, the cell's width, the number a reading in the readout's ink; in a .meter-row it is
+ * under the row's words and value, the row's width. */
+.meter { position: relative; display: block; height: var(--segment-rim); background: var(--divider); overflow: hidden; }
+.meter > .meter-fill { position: absolute; left: 0; top: 0; display: block; height: 100%; background: var(--accent-strong); }
+.table-cell:has(> .meter) { position: relative; color: var(--muted-ink); }
+.table-cell > .meter { position: absolute; left: var(--table-cell-pad); right: var(--table-cell-pad); bottom: calc((100% + var(--cap-lift) - var(--font-line)) / 2 - var(--segment-rim)); }
+.meter-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--edge); min-width: 0; color: var(--muted-ink); }
+.meter-row > .meter { grid-row: 2; grid-column: 1 / -1; }
+
+/* ---------- a badge on its own (badge.ts drawBadges outside a value box) -- */
+/* Its colour its source's, as a value box's badge: a scan's ORANGE_DARK, none PLACEHOLDER; one that acts (clears what
+ * it marks) under the pointer. */
+.badge-mark { display: inline-flex; align-items: center; flex: none; width: var(--pulse-badge); }
+.badge-mark > svg { display: block; }
+.badge-mark circle { fill: var(--placeholder); }
+.badge-mark circle[data-source="scan"] { fill: var(--orange-dark); }
+.badge-mark text { fill: var(--surface); }
+.badge-mark[role="button"] { cursor: pointer; }
+
+/* ---------- a table whose rows lead somewhere ----------------------------- */
+/* A click on a row picks what it names: the pointer says so. */
+.table-view.row-links .table-row:not(.head) { cursor: pointer; }
+
+/* ---------- warning words; the last answer kept while the next is pending ---------- */
+/* Words in the warning's ink (ORANGE_DARK) where data-state holds something else (.ink[data-state] needs it); a quiet
+ * command so marked keeps the ink under the pointer. */
+.warning-ink, button.quiet.warning-ink, button.quiet.warning-ink:hover, button.quiet.warning-ink:active { color: var(--orange-dark); }
+/* What stands is the last answer and the next is pending: its words stay where they are, in the disabled ink (as the
+ * scan plan's reading waits), until the answer comes. */
+.outdated, .outdated * { color: var(--disabled-ink); }
+
+/* ---------- a course: the steps of a run as it goes (course.ts) ----------- */
+/* One line high: its nodes -- a dot and its words -- joined by links, done up to the node in progress; then the lead:
+ * the gauge and its words, the words on the step in progress; cut where the line is short (whole in its tooltip). */
+.course-strip { flex: 0 1 auto; min-width: 0; display: flex; flex-wrap: nowrap; align-items: center; gap: calc(2 * var(--row-gap)); overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.course { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.course-node { flex: none; display: grid; grid-template-columns: var(--dot) auto; column-gap: var(--dot-gap); align-items: center; line-height: var(--font-line); white-space: nowrap; }
+.course-dot { grid-row: 1; grid-column: 1; box-sizing: border-box; width: var(--dot); height: var(--dot); border: calc(2 * var(--edge)) solid var(--neutral-fill); border-radius: 50%; background: var(--surface); }
+.course-node[data-state="done"] > .course-dot { border-color: var(--accent-strong); background: var(--accent-strong); }
+.course-node[data-state="current"] > .course-dot { border-color: var(--accent-strong); }
+.course-label { grid-row: 1; grid-column: 2; color: var(--text); }
+.course-node[data-state="current"] > .course-label { font-weight: 600; }
+.course-node[data-state="pending"] > .course-label { color: var(--muted-ink); }
+/* A node's detail and note, and the course's remark, are its tooltip's on the one-line course. */
+.course-detail, .course-note, .course-remark { display: none; }
+/* A link's width, not its basis: the course's own width (its max-content) counts widths, so a basis alone would leave
+ * every link at its least. */
+.course-link { flex: 0 1 auto; width: calc(1.5 * var(--control)); min-width: calc(2 * var(--row-gap)); height: calc(2 * var(--edge)); margin: 0 var(--dot-gap); align-self: center; background: var(--divider); }
+.course-link.done { background: var(--accent-strong); }
+.course-lead { display: contents; }
+.course-gauge { flex: none; width: calc(4 * var(--control)); height: calc(var(--dot) / 2); border-radius: calc(var(--dot) / 4); background: var(--divider); overflow: hidden; }
+.course-fill { display: block; height: 100%; background: var(--accent-strong); }
+.course-gauge-words { flex: none; white-space: nowrap; }
+.course-words { flex: none; color: var(--muted-ink); white-space: nowrap; }
+/* Cards (runs side by side, a scan's points): one row of one height whatever the cards under way and their words --
+ * it never wraps, never grows and never moves what stands beside or below it. The lead first, three lines high: the
+ * gauge, its words and the words on the second line, the course's remark (its flags so far) on the third; then the
+ * cards, each three lines (its words; its detail; its note) of one width (--course-card-w), a card in its own place
+ * while it runs (an ended one's place vacant); more cards than the row holds scroll sideways, the bar inside the
+ * row's height. A page gives the lead's word slots and the card their widths (--course-gauge-words-w,
+ * --course-words-w, --course-card-w). */
+.course-strip.cards { align-items: flex-start; }
+.course-strip.cards > .course-lead { order: -1; flex: none; display: grid; grid-template-columns: auto var(--course-gauge-words-w, auto) var(--course-words-w, auto); grid-template-rows: repeat(3, var(--font-line)); column-gap: calc(2 * var(--row-gap)); align-items: center; }
+.course-strip.cards .course-gauge, .course-strip.cards .course-gauge-words, .course-strip.cards .course-words { grid-row: 2; }
+.course-strip.cards .course-gauge-words, .course-strip.cards .course-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.course-strip.cards .course-remark { display: block; grid-row: 3; grid-column: 1 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted-ink); }
+.course-strip.cards .course { flex: 1 1 0; min-width: 0; align-self: flex-start; align-items: flex-start; gap: 0 calc(2 * var(--row-gap)); height: calc(3 * var(--font-line) + var(--scrollbar)); overflow-x: auto; overflow-y: hidden; }
+.course-strip.cards .course-node { grid-template-columns: var(--dot) var(--course-card-w, auto); grid-template-rows: repeat(3, var(--font-line)); }
+.course-strip.cards .course-label, .course-strip.cards .course-detail, .course-strip.cards .course-note { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.course-strip.cards .course-detail { display: block; grid-row: 2; color: var(--muted-ink); }
+.course-strip.cards .course-note { display: block; grid-row: 3; color: var(--muted-ink); }
+.course-strip.cards .course-node[data-state="vacant"] { visibility: hidden; }

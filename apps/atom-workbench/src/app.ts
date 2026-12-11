@@ -32,7 +32,8 @@ import {meanInputsKey,trajectoryInputsKey} from './dynamics-cache-key.js';
 import {TRAP_DEPTH_TIP,TRAP_DEPTH_UNITS,TRAP_TIP,trapDepth,trapKHz,trapReason,tweezerTrap} from './trap-frequency.js';
 import {CurrentResults} from './current-results.js';
 import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions,type SolveInputs,type SolveKind} from './solve-plan.js';
-import {CourseStrip,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
+import {COURSE_WORDS,addMark,clockChangesInMs,courseMark,courseView,currentStep,type Course} from './solve-progress.js';
+import {CourseStrip} from '../../desktop/ui/src/fluent/course.js';
 import {EA0,STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
 import {lightGroup,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
@@ -62,7 +63,7 @@ import {installWindowChrome} from './window-chrome.js';
 import {FREQUENCY_SYMBOLS,formatElapsed,formatNumber,hyperfineLabel,idLabel,labelStateIds,remainingWords,signedInteger,stateLabel,subscript,withUnit} from './format.js';
 import {solverText} from './solver-words.js';
 import {UNREAD,UNREAD_NOTE,errorPercent,exceedsNote,largestError,ledgerRows,outsideRuns,partialSentence,resultTolerance,sampleBeyond,sampleErrors,sampleUnread,temperatureUnread,unreadSentence} from './accuracy.js';
-import {InlineName} from './inline-name.js';
+import {InlineName,type InlineNameWords} from '../../desktop/ui/src/fluent/inline_name.js';
 import {EXAMPLES,exampleScene} from './examples.js';
 import {DEFAULT_TEMPERATURE_K,INITIAL_KINDS,UNPOLARIZED,initialSpec,initialSummary,setInitialSpec,setTemperature,startingSpec,type InitialKind,type UnpolarizedManifold} from './initial-state.js';
 import {TEMPERATURE_UNITS,temperatureReading} from './temperature.js';
@@ -125,13 +126,13 @@ root.innerHTML=`<div class="workbench notes-in-tips">
 <aside class="card scene-panel" aria-label="实验场景">
  <div class="title-row panel-heading"><span class="heading">实验场景</span><span class="spacer"></span><span id="toggle-scene-slot"></span></div>
  <div class="title-row object-heading"><span class="heading">磁场</span><span class="object-count" id="field-count"></span><span class="spacer"></span><span id="add-field-slot"></span></div>
- <div id="field-list" class="scene-list"></div>
+ <div id="field-list" class="scene-list item-list"></div>
  <div class="title-row object-heading"><span class="heading">激光</span><span class="object-count" id="laser-count"></span><span class="spacer"></span><span id="laser-eye-slot"></span><span id="add-laser-slot"></span></div>
- <div id="laser-list" class="scene-list"></div>
+ <div id="laser-list" class="scene-list item-list"></div>
  <div class="title-row object-heading"><span class="heading">光镊</span><span class="spacer"></span><span id="tweezer-eye-slot"></span><span class="add-object-gap"></span></div>
- <div id="tweezer-list" class="scene-list"></div>
+ <div id="tweezer-list" class="scene-list item-list"></div>
  <div class="title-row object-heading"><span class="heading">参考</span><span class="object-count" id="reference-count"></span><span class="spacer"></span><span id="reference-eye-slot"></span><span id="add-reference-slot"></span></div>
- <div id="reference-list" class="scene-list"></div>
+ <div id="reference-list" class="scene-list item-list"></div>
  <span id="initial-shortcut-slot"></span>
  <div class="state-selector"><div class="title-row object-heading"><span class="heading">初态</span></div><div id="initial-state-controls" class="initial-controls"></div></div>
 </aside>
@@ -145,7 +146,9 @@ const workbench=root.querySelector<HTMLElement>('.workbench')!,workspace=root.qu
 // The header card: the scene's identity (its name edited where it stands), its muted summary and
 // the file commands (v3 TaskConsole header).
 const header=element('header','card header');
-const sceneName=new InlineName(name=>renameScene(name),'场景名称','heading document-name');sceneName.root.id='scene-name';
+/** A name's tip and spoken words where it is edited in place. */
+const RENAME_WORDS:InlineNameWords={tip:name=>`${name}（点击重命名）`,spoken:(what,name)=>`${what}：${name}，点击重命名`};
+const sceneName=new InlineName(name=>renameScene(name),'场景名称','heading document-name',RENAME_WORDS);sceneName.root.id='scene-name';
 const identity=element('div','identity');identity.append(sceneName.root);
 const summaryLine=element('span','summary');summaryLine.id='summary';
 const examplesCommand=command('示例…',()=>showExamples());examplesCommand.root.id='examples-button';
@@ -163,7 +166,7 @@ const strip=new StatusStrip({action:['停止',()=>scanBusy?scanSection.halt():st
 const scopeMark=command('⚠ 模型范围外',()=>openDetails(),{role:'quiet'});scopeMark.root.id='model-scope';
 const accuracyMark=command('⚠ 误差超标',()=>openDetails(),{role:'quiet'});accuracyMark.root.id='accuracy-mark';
 const unreadMark=command(`⚠ 误差${UNREAD}`,()=>openDetails(),{role:'quiet'});unreadMark.root.id='unread-mark';
-for(const mark of [unreadMark,accuracyMark,scopeMark]){mark.root.classList.add('scope-mark');keepPlace(mark.root,false);strip.trailing.prepend(mark.root);}
+for(const mark of [unreadMark,accuracyMark,scopeMark]){mark.root.classList.add('scope-mark','warning-ink');keepPlace(mark.root,false);strip.trailing.prepend(mark.root);}
 /** The lasers whose effect the model does not hold, each named with the reason (spectroscopy.ts
  * modelScope): a warning, not a refusal -- every result is computed and shown all the same. */
 let scopeNotes:ScopeNote[]=[];
@@ -171,7 +174,7 @@ let scopeNotes:ScopeNote[]=[];
  * scope mark beside `scopeNotes`; empty: none, or no result judged. */
 let scopeRegime='';
 // While a motion solve runs: its course, step by step (solve-progress.ts).
-const courseStrip=new CourseStrip();courseStrip.root.id='solve-progress';
+const courseStrip=new CourseStrip(COURSE_WORDS);courseStrip.root.id='solve-progress';
 // A running motion solve's course stands on the status line itself, one line high, after its words (cut where the
 // line is short, whole in its tooltip): a solve starting or ending never moves the workspace under it.
 strip.text.after(courseStrip.root);
@@ -180,7 +183,7 @@ workbench.prepend(header,strip.root);
 // The analysis pages and the scan's (v3 FluentTabWidget); each page's own controls on its title row.
 const tabs=new TabWidget();tabs.root.classList.add('main-tabs');
 const page=(key:View,markup:string)=>{const node=element('div',`atom-page ${key}-page`);node.innerHTML=markup;return node;};
-const levelsPage=page('levels',`<div class="title-row page-title"><span class="chip shift-tag" id="shift-tag"></span><span class="shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
+const levelsPage=page('levels',`<div class="title-row page-title"><span class="chip tag" id="shift-tag"></span><span class="note warning-ink shift-warning" id="shift-warning"></span><span class="spacer"></span><span id="levels-commands"></span></div>
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
@@ -221,8 +224,8 @@ $('space-commands').replaceWith(spaceViews.root,spaceAnimation,spacePlane,elemen
 $('space-chart').prepend(spaceMount);
 
 // Scene panel commands.
-const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});toggleScene.root.id='toggle-scene';toggleScene.root.classList.add('scene-collapse');
-toggleScene.root.append(element('span','scene-chevron'));$('toggle-scene-slot').replaceWith(toggleScene.root);
+const toggleScene=command('',()=>toggleScenePanel(),{role:'quiet',square:true});toggleScene.root.id='toggle-scene';toggleScene.root.classList.add('disclosure','sideways');
+$('toggle-scene-slot').replaceWith(toggleScene.root);
 const addField=command('＋',()=>addObject('field'),{role:'quiet',glyph:true,title:'添加磁场'});addField.root.id='add-field';addField.root.setAttribute('aria-label','添加磁场');$('add-field-slot').replaceWith(addField.root);
 const addLaser=command('＋',()=>addObject('laser'),{role:'quiet',glyph:true,title:'添加激光'});addLaser.root.id='add-laser';addLaser.root.setAttribute('aria-label','添加激光');$('add-laser-slot').replaceWith(addLaser.root);
 const addReference=command('＋',()=>new Menu([{label:'参考激光',action:()=>addObject('reference')},{label:'参考能级',action:()=>addObject('level')}]).openBelow(addReference.root),{role:'quiet',glyph:true,title:'添加参考'});addReference.root.id='add-reference';addReference.root.setAttribute('aria-label','添加参考');$('add-reference-slot').replaceWith(addReference.root);
@@ -242,7 +245,7 @@ function beamShown(light:Laser):boolean{return !hiddenGroups.has(lightGroup(scen
 showGroupEyes();
 const initialShortcut=command('ψ₀',()=>toggleScenePanel(true),{role:'quiet',square:true});initialShortcut.root.classList.add('scene-initial-shortcut');initialShortcut.root.setAttribute('aria-label','选择初态');$('initial-shortcut-slot').replaceWith(initialShortcut.root);
 // The inspector's heading: the selected object's name, edited where it stands, and Close.
-const inspectorName=new InlineName(name=>renameSelected(name),'对象名称','heading');$('inspector-name-slot').replaceWith(inspectorName.root);
+const inspectorName=new InlineName(name=>renameSelected(name),'对象名称','heading',RENAME_WORDS);$('inspector-name-slot').replaceWith(inspectorName.root);
 const closeInspector=command('×',()=>{root.classList.remove('inspector-open');syncLayout();inspectorToggle.root.focus();},{role:'quiet',glyph:true,title:'关闭参数'});closeInspector.root.classList.add('inspector-dismiss');closeInspector.root.setAttribute('aria-label','关闭参数');
 $('inspector-commands').replaceWith(closeInspector.root);
 
@@ -404,11 +407,13 @@ function selectState(id:string):void{applyLabels(clickState(stateLabels,id));}
  * tweezer's one row (tweezer.ts) is never removed: its switch says whether the scene has a tweezer. */
 function item(kind:ObjectKind,id:string,index:number,name:string,sub:string,enabled:boolean,onToggle?:(v:boolean)=>void):HTMLElement{
   const reflected=kind==='laser'&&!!scene.lasers.find(l=>l.id===id)?.reflection;
-  const div=element('div',`scene-object${reflected?' reflected':''}${selection.kind===kind&&selection.id===id?' selected':''}${enabled?'':' disabled'}`);
-  const button=element('button','object-select');button.type='button';button.dataset.objectId=id;button.dataset.objectKind=kind;
+  const div=element('div',`item-row scene-object${reflected?' indented':''}${selection.kind===kind&&selection.id===id?' selected':''}${enabled?'':' disabled'}`);
+  const button=element('button','item-pick object-select');button.type='button';button.dataset.objectId=id;button.dataset.objectKind=kind;
   button.setAttribute('aria-label',`编辑${name}`);button.setAttribute('aria-pressed',String(selection.kind===kind&&selection.id===id));
-  const symbol=element('span',`object-symbol ${kind}`);symbol.append(...reflected?['↩']:kind==='tweezer'?['⊙']:[kind==='field'?'B':kind==='laser'?'λ':kind==='reference'?'ν':'E',element('span','object-index',subscript(index))]);if(kind==='laser'||kind==='tweezer'||kind==='reference')symbol.style.color=laserColour(scene,id);
-  const copy=element('span','object-copy'),title=element('span','object-name'),subtitle=element('span','object-detail');
+  // Its symbol in its identity's ink: a light's colour, the field's green, a level's muted ink; B and ν italic, as in the plots.
+  const symbol=element('span','item-symbol');symbol.append(...reflected?['↩']:kind==='tweezer'?['⊙']:[kind==='field'||kind==='reference'?element('i','',kind==='field'?'B':'ν'):kind==='laser'?'λ':'E',subscript(index)]);
+  symbol.style.setProperty('--item-ink',kind==='field'?'var(--field-ink)':kind==='level'?'var(--muted-ink)':laserColour(scene,id));
+  const copy=element('span','item-words'),title=element('span','item-name'),subtitle=element('span','item-detail');
   setMiddle(title,name,'cut');setMiddle(subtitle,sub,'cut');
   copy.append(title,subtitle);button.append(symbol,copy);
   // In the collapsed rail only the symbol shows: the button says what it stands for.
@@ -416,8 +421,8 @@ function item(kind:ObjectKind,id:string,index:number,name:string,sub:string,enab
   button.onclick=()=>pick({kind,id});
   const toggle=onToggle?switchButton(next=>{onToggle(next);setChecked(toggle!,next);div.classList.toggle('disabled',!next);update();}):undefined;
   if(toggle){setChecked(toggle,enabled);toggle.classList.add('object-toggle');toggle.setAttribute('aria-label',`启用${name}`);}
-  div.append(button,...(toggle?[toggle]:[element('span','object-toggle-gap')]));
-  if(kind==='tweezer'){div.append(element('span','remove-object-gap'));return div;}
+  div.append(button,...(toggle?[toggle]:[element('span','item-gap switch-gap')]));
+  if(kind==='tweezer'){div.append(element('span','item-gap'));return div;}
   const remove=command('×',()=>void removeObject(kind,id),{role:'destructive',glyph:true,square:true,title:`删除${name}`}).root;
   remove.classList.add('remove-object');remove.setAttribute('aria-label',`删除${name}`);
   div.append(remove);return div;
@@ -619,7 +624,7 @@ function disposeTrees(host:HTMLElement):void{host.querySelectorAll<HTMLSelectEle
 /** Presets are commands, not modes. Rendering never selects or re-applies one. A preset is the
  * light's own polarization about its own k: it never moves the light (physics.ts setPolarizationPreset). */
 function polarizationButtons(laser:Laser,choices:readonly (readonly [PolarizationPreset,string,string])[],label:string):HTMLElement{
-  const actions=element('div','preset-actions');actions.role='group';actions.setAttribute('aria-label',label);
+  const actions=element('div','even-commands preset-actions');actions.role='group';actions.setAttribute('aria-label',label);
   for(const [preset,text,convention] of choices){
     const action=command(text,()=>{setPolarizationPreset(laser,preset);refreshFields(inspectorFields);renderObjects();renderInspector();update();});
     action.root.dataset.polarizationAction=preset;action.root.title=convention;actions.append(action.root);
@@ -653,7 +658,7 @@ function directionSection(g:HTMLElement,object:MagneticField|Laser,kind:'field'|
   bindField(fields,g,'inspector',()=>numberSpec('offset-theta','偏离 $\\theta\'$',object.direction.thetaDeg,'°',{minimum:0,maximum:180,step:1,description:'相对参考轴的极角'}),v=>set({...object.direction,thetaDeg:Number(v)}),{port:`${kind}:${object.id}:offset-theta`});
   bindField(fields,g,'inspector',()=>numberSpec('offset-phi','偏离 $\\varphi\'$',object.direction.phiDeg,'°',{minimum:-180,maximum:180,step:1,description:'相对参考轴的方位角'}),v=>set({...object.direction,phiDeg:Number(v)}),{port:`${kind}:${object.id}:offset-phi`});
   if(kind==='laser'){
-    const actions=element('div','preset-actions full-form-row');actions.role='group';actions.setAttribute('aria-label','相对磁场方向');
+    const actions=element('div','even-commands preset-actions full-form-row');actions.role='group';actions.setAttribute('aria-label','相对磁场方向');
     for(const [mode,text] of [['parallel','沿 +B'],['anti','沿 −B'],['perpendicular','垂直 B']] as const){
       const action=command(text,()=>{set(shortcutDirection(shortcutField(scene.fields,object.direction),mode));after();});
       action.root.dataset.direction=mode;actions.append(action.root);directionCommands.push({command:action,mode});
@@ -796,7 +801,7 @@ function mirrorFields(m:HTMLElement,l:Laser):void{
  * source gives it, read-only; 解除关联 last. */
 function reflectionInspector(l:Laser):void{
   const host=$('inspector-controls'),fields=inspectorFields,source=sourceOf(scene,l),scope=`laser:${l.id}`;if(!source)return;
-  const link=command(`「${source.name}」`,()=>pick({kind:'laser',id:source.id}),{role:'quiet'});link.root.id='reflection-source';link.root.style.color=laserColour(scene,source.id);
+  const link=command(`「${source.name}」`,()=>pick({kind:'laser',id:source.id}),{role:'quiet'});link.root.id='reflection-source';link.root.classList.add('link');link.root.style.color=laserColour(scene,source.id);
   const header=element('div','reflection-source');header.append(element('span','','↩ 反射自'),link.root);host.append(header);
   mirrorFields(group('反射镜'),l);
   // What the source gives it: greyed, each row's tip saying so.
@@ -818,14 +823,14 @@ function reflectionInspector(l:Laser):void{
     try{detachReflection(scene,l);}catch(error){note(message(error),'error');return;}
     controlsKey='';renderObjects();renderInspector();update();
   },{title:'变为独立的激光'});
-  detach.root.id='detach-reflection';const actions=element('div','preset-actions full-form-row');actions.append(detach.root);d.append(actions);
+  detach.root.id='detach-reflection';const actions=element('div','even-commands preset-actions full-form-row');actions.append(detach.root);d.append(actions);
 }
 /** 频率 (ui-design.md §1.3–1.4): the definition -- "相对" a base and the value against it -- then
  * the absolute frequency it defines. */
 const readoutPrefs=new ReadoutPreferences(()=>((scene.display??={}).readouts??={}) as Record<string,ReadoutPreference>);
 // Ten significant digits (0.1 MHz at an optical frequency): twelve do not fit the inspector's box; the tip has every digit.
 const laserReading=new FrequencyReading('laser-frequency',readoutPrefs,{digits:10});
-const mixingWarning=element('p','note wrap mixing-warning','⚠ 离共振太近');
+const mixingWarning=element('p','note wrap warning-ink mixing-warning','⚠ 离共振太近');
 /** A laser's |Ω/2Δ| and whether it is too close to resonance for a static light shift to
  * represent its effect: the levels chart draws one only while |Ω/2Δ| ≤ 1% and every virtual
  * transition keeps its minimum detuning (spectroscopy.ts displayMixing). Recomputed only
@@ -877,7 +882,7 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,reading:Frequenc
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
 // Four kinds do not fit the scene panel side by side: a combo box.
 const initialKindBox=new ComboBox(picked=>{const kind=picked as InitialKind,levels=allLevels();applyInitial(startingSpec(kind,initialSpec(scene),levels));if(kind==='weights')void editInitialWeights();});
-initialKindBox.root.classList.add('initial-kind');initialKindBox.setChoices(INITIAL_KINDS.map(([kind,words])=>[kind,words] as [Value,string]));
+initialKindBox.root.classList.add('initial-kind','narrow');initialKindBox.setChoices(INITIAL_KINDS.map(([kind,words])=>[kind,words] as [Value,string]));
 const initialKind={root:initialKindBox.root,setCurrent(kind:string){initialKindBox.value=kind;}};initialKind.root.setAttribute('aria-label','初态类型');
 const unpolarizedChoice=new Segmented(manifold=>applyInitial({kind:'unpolarized',manifold:manifold as UnpolarizedManifold}));
 unpolarizedChoice.setChoices(UNPOLARIZED);unpolarizedChoice.root.setAttribute('aria-label','未极化的流形');
@@ -889,7 +894,7 @@ function renderInitial():void{
   if(initialBody!==spec.kind||!host.contains(initialKind.root)){
     initialBody=spec.kind;disposeTrees(host);initialFields.clear();host.replaceChildren(initialKind.root);
     if(spec.kind==='state'){
-      initialTree??=new TreeCombo(id=>setInitialState(id));initialTree.root.id='initial-state-picker';initialTree.root.setAttribute('aria-label','初态');host.append(initialTree.root);
+      initialTree??=new TreeCombo(id=>setInitialState(id));initialTree.root.id='initial-state-picker';initialTree.root.classList.add('narrow');initialTree.root.setAttribute('aria-label','初态');host.append(initialTree.root);
     }else if(spec.kind==='unpolarized')host.append(unpolarizedChoice.root);
     else if(spec.kind==='thermal'){
       const rows=form('initial-form narrow');host.append(rows);
@@ -912,18 +917,19 @@ function setInitialState(id:string):void{const state=getLevel(id);if(!state)retu
 /** 自定义: a weight for any of the 32 states, in an F × m grid; shown normalized. */
 async function editInitialWeights():Promise<void>{
   const levels=allLevels(),start=initialSpec(scene),weights=start.kind==='weights'?start.weights:(startingSpec('weights',start,levels) as {weights:Record<string,number>}).weights;
-  const dialog=new Dialog('自定义初态'),grid=element('div','weights-grid'),inputs=new Map<string,HTMLInputElement>(),fractions=new Map<string,HTMLElement>();
-  grid.append(element('span','weights-corner','m'),...[-3,-2,-1,0,1,2,3].map(m=>element('span','weights-head',signedInteger(m))));
+  const dialog=new Dialog('自定义初态'),grid=element('div','field-grid weights-grid'),inputs=new Map<string,HTMLInputElement>(),fractions=new Map<string,HTMLElement>();
+  const ms=[-3,-2,-1,0,1,2,3];grid.style.setProperty('--field-grid-columns',String(ms.length));
+  grid.append(element('span','field-grid-head','m'),...ms.map(m=>element('span','field-grid-head',signedInteger(m))));
   for(const [manifold,F] of [['ground',1],['ground',2],['D1',1],['D1',2],['D2',0],['D2',1],['D2',2],['D2',3]] as const){
-    grid.append(element('span','weights-row',hyperfineLabel(manifold,F)));
-    for(let m=-3;m<=3;m++){
-      const cell=element('span','weights-cell');grid.append(cell);if(Math.abs(m)>F)continue;
+    grid.append(element('span','field-grid-label',hyperfineLabel(manifold,F)));
+    for(const m of ms){
+      const cell=element('span','field-grid-cell');grid.append(cell);if(Math.abs(m)>F)continue;
       const id=`${manifold}-${F}-${m}`,input=element('input');input.type='text';input.inputMode='decimal';input.spellcheck=false;input.setAttribute('aria-label',`${idLabel(id)} 的权重`);
       input.value=weights[id]?String(Number(weights[id]!.toPrecision(12))):'';
-      const share=element('span','weights-fraction');cell.append(input,share);inputs.set(id,input);fractions.set(id,share);
+      const share=element('span','field-grid-reading');cell.append(input,share);inputs.set(id,input);fractions.set(id,share);
     }
   }
-  const total=element('p','note wrap weights-total');
+  const total=element('p','note wrap');
   dialog.content.append(grid,total);
   dialog.addAction('取消','cancel');const ok=dialog.addAction('确定','ok','primary');
   const read=():Record<string,number>|undefined=>{let bad=false;const out:Record<string,number>={};
@@ -942,12 +948,12 @@ async function editInitialWeights():Promise<void>{
  * field the first field's reference axis (physics.ts composeMagneticField). */
 /** The axis σ and π are read on, short; why it is that axis when no field sets it is the tip (ui-design.md §7). */
 function quantizationWords(a:Analysis):{label:string;tip:string}{return a.fieldMagnitudeG>0?{label:'B',tip:'量子化轴：总磁场'}:scene.fields[0]?{label:scene.fields[0].name,tip:'B = 0：量子化轴取这个磁场的参考轴'}:{label:'+z',tip:'无磁场：量子化轴取 +z'};}
-function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[formulaMarkup('\\sigma^-'),p.minus],[formulaMarkup('\\pi'),p.pi],[formulaMarkup('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="pol-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></div><span class="slot percent">${esc(populationPercent(Number(v)))}</span></div>`).join('');}
+function polarizationBars(a:Analysis,l:Laser|undefined):string{const p=l?a.polarizations[l.id]:undefined;if(!p)return '';const axis=quantizationWords(a);return `<span class="note polarization-axis-label" title="${esc(axis.tip)}">相对 ${esc(axis.label)}</span>`+[[formulaMarkup('\\sigma^-'),p.minus],[formulaMarkup('\\pi'),p.pi],[formulaMarkup('\\sigma^+'),p.plus]].map(([label,v])=>`<div class="meter-row"><span>${label}</span><span class="meter"><span class="meter-fill" style="width:${Math.max(0,Math.min(100,Number(v)*100))}%"></span></span><span class="slot readout percent">${esc(populationPercent(Number(v)))}</span></div>`).join('');}
 
 
 function paintStateBadges():void{
   if(view==='levels')alignLevelReadouts($('levels-chart'));
-  document.querySelectorAll<HTMLElement>('.selection-index[data-badge-number]').forEach(host=>drawBadges(host,[[host.dataset.badgeNumber!,'scan']]));
+  document.querySelectorAll<HTMLElement>('.selection-index[data-badge-number]').forEach(host=>drawBadges(host,[[host.dataset.badgeNumber!,host.dataset.clearLabel?'scan':'']]));
   $('levels-chart').querySelectorAll<SVGGElement>('.state-selection-number').forEach(group=>{const holder=document.createElement('span');drawBadges(holder,[[group.dataset.badgeNumber!,'scan']]);const svg=holder.firstElementChild!;svg.setAttribute('x',group.dataset.badgeX!);svg.setAttribute('y',group.dataset.badgeY!);group.replaceChildren(svg);});
 }
 /** A transition's photon frequency ν₁₂ = |E₂ − E₁|/h (the pickers say absorption or emission);
@@ -979,8 +985,8 @@ let selectionPanel:SelectionPanel|undefined;
 function labelTarget():string|undefined{return stateLabels.second??stateLabels.first;}
 function buildSelectionPanel():SelectionPanel{
   const host=$('selection-readout');
-  host.innerHTML=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint"><span class="selection-index" data-badge-number="1"></span><div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint"><span class="selection-index" data-badge-number="2"></span><div id="label-second"></div></div></div><button class="quiet" id="clear-selection">清除</button></div><div class="pair-grid"></div><div class="selection-actions"><button class="quiet" id="use-as-initial">设为初态</button><button class="quiet" id="monitor-selected">观察布居</button><div class="mark-editor"><input id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记名"><button id="save-mark">标记</button></div></div>`;
-  const picker=(slot:LabelSlot,hostId:string,words:string)=>{const tree=new TreeCombo(id=>applyLabels(withLabel(stateLabels,slot,id||undefined)));tree.root.setAttribute('aria-label',words);$(hostId).append(tree.root);return tree;};
+  host.innerHTML=`<div class="selection-top"><div class="selection-pair"><div class="selection-endpoint"><span class="badge-mark selection-index" data-badge-number="1"></span><div id="label-first"></div></div><div id="label-swap"></div><div class="selection-endpoint"><span class="badge-mark selection-index" data-badge-number="2"></span><div id="label-second"></div></div></div><button class="quiet" id="clear-selection">清除</button></div><div class="pair-grid"></div><div class="selection-actions"><button class="quiet" id="use-as-initial">设为初态</button><button class="quiet" id="monitor-selected">观察布居</button><div class="mark-editor"><input class="short" id="mark-text" maxlength="32" aria-label="能级标记" placeholder="标记名"><button id="save-mark">标记</button></div></div>`;
+  const picker=(slot:LabelSlot,hostId:string,words:string)=>{const tree=new TreeCombo(id=>applyLabels(withLabel(stateLabels,slot,id||undefined)));tree.root.classList.add('narrow');tree.root.setAttribute('aria-label',words);$(hostId).append(tree.root);return tree;};
   const swap=command('⇄',()=>applyLabels(swapLabels(stateLabels)),{role:'quiet',glyph:true,square:true,title:'交换 1 和 2'});$('label-swap').append(swap.root);
   const [first,second]=[...host.querySelectorAll<HTMLElement>('.selection-index')] as [HTMLElement,HTMLElement];
   const panel:SelectionPanel={badges:{first,second},pickers:{first:picker('first','label-first','标记 1 的态'),second:picker('second','label-second','标记 2 的态')},swap,
@@ -1027,9 +1033,9 @@ function renderSelection(a:Analysis,l:Laser|undefined):void{
   for(const slot of ['first','second'] as const){
     const set=!!stateLabels[slot],badge=panel.badges[slot],n=slot==='first'?1:2;
     panel.pickers[slot].setTree(groups,stateLabels[slot]??'','未标记');
-    badge.classList.toggle('set',set);
     if(set){badge.dataset.clearLabel=slot;badge.setAttribute('role','button');badge.tabIndex=0;badge.title=`取消标记 ${n}`;}
     else{delete badge.dataset.clearLabel;badge.removeAttribute('role');badge.removeAttribute('tabindex');badge.removeAttribute('title');}
+    drawBadges(badge,[[String(n),set?'scan':'']]);
   }
   panel.swap.disabled=!from||!to;panel.clear.disabled=!from&&!to;
   panel.initial.disabled=!physical;panel.monitor.disabled=![from,to].some(id=>id&&getLevel(id));panel.markText.disabled=panel.markSave.disabled=!physical;
@@ -1084,9 +1090,9 @@ const transitionTable$=new TableView<TransitionRow>([
   {key:'frequency',title:readingHeading(false,'MHz'),text:row=>row.frequency,tip:row=>row.frequencyTip,fit:'−0000000.000 000'},
   {key:'rabi',title:'$\\Omega/2\\pi$ / MHz',text:row=>row.rabi,fit:'0000.000'},
   {key:'strength',title:'耦合强度',width:'calc(3 * var(--control))',tip:()=>'相对 D2 循环跃迁，含偏振权重',
-   markup:row=>`<span class="strength-track"><span style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
+   markup:row=>`<span class="meter"><span class="meter-fill" style="width:${Math.min(100,row.strength*100)}%"></span></span>${measuredNumber(row.strength,4)}`},
 ],row=>row.id);
-transitionTable$.root.classList.add('transition-table');
+transitionTable$.root.classList.add('transition-table','row-links');
 transitionTable$.data=row=>({transition:row.id,fromState:row.from,toState:row.to});
 // The arrows pick a row's pair as a click does (the click is the page's delegated one, by data-transition).
 transitionTable$.chosen=id=>{const row=transitionRows.find(row=>row.id===id);if(row)applyLabels({first:row.from,second:row.to});};
@@ -1372,7 +1378,7 @@ const populationTotals=element('span','population-data');populationTotals.id='po
  * place is always kept, as wide as the widest words it can say (an error ≥ the 5% tolerance has at most two digits and
  * one decimal, or 100%); empty while there is nothing to mark; while the next answer is pending its last words stay,
  * dimmed, until the answer comes. Nothing beside it ever moves. */
-const populationAccuracy=element('span','population-accuracy widest-words'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
+const populationAccuracy=element('span','population-accuracy warning-ink widest-words'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
 populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','widest-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
 $('population-toolbar').append(populationKind,meanHorizon.root,populationAccuracy,populationLegend,populationTotals);
 function populationToolbar():void{
@@ -1389,7 +1395,7 @@ function populationToolbar():void{
   // The mean of these inputs not here yet (no result, or a mean placeholder) and due (not refused, not failed): the last
   // words stay, dimmed. An answer that is here -- populations or none -- says its own words (none: the place empty).
   const mean=currentResult()?.mean,pending=(!mean||mean.status==='not-requested')&&!solveRefusal(scene)&&!currentSolverError();
-  populationAccuracy.classList.toggle('stale',pending);
+  populationAccuracy.classList.toggle('outdated',pending);
   if(pending)return;
   if(populationAccuracyWords.textContent!==words)populationAccuracyWords.textContent=words;
   populationAccuracy.title=!shown?'':`${snap.label} 的误差目标 ${errorPercent(tolerance)}`;
@@ -1669,7 +1675,7 @@ function showScopeMark(regime:string):void{
 function renderSpaceLegend(a:Analysis):void{
   const fields=scene.fields.filter(f=>f.enabled&&f.magnitudeG>0),zero=a.fieldMagnitudeG===0;
   // A reflection's swatch is dashed, as its beam is drawn.
-  const swatch=(colour:string,thick=false,dashed=false)=>`<span class="legend-swatch${thick?' thick':''}" style="background:${dashed?`repeating-linear-gradient(90deg, ${colour} 0 3px, transparent 3px 5px)`:colour}"></span>`;
+  const swatch=(colour:string,thick=false,dashed=false)=>`<span class="legend-swatch${thick?' thick':''}${dashed?' dashed':''}" style="--swatch-ink:${colour}"></span>`;
   const isSelected=(kind:'field'|'laser',id:string)=>kind==='laser'&&selection.kind==='tweezer'?scene.tweezer.beam.id===id:selection.kind===kind&&selection.id===id;
   const items=[`<span class="legend-item total">${swatch('var(--field-ink)',true)}<span>${fields.length>1?'合成 B':'B'} <b class="slot field">${zero?'0 G':withUnit(a.fieldMagnitudeG,'G',{digits:4})}</b></span></span>`];
   if(fields.length>1)for(const f of fields)items.push(`<button class="quiet legend-item${isSelected('field',f.id)?' active':''}" data-field-id="${esc(f.id)}">${swatch('var(--field-ink)')}<span>${esc(f.name)} <b class="slot field">${withUnit(f.magnitudeG,'G',{digits:4})}</b></span></button>`);
@@ -1783,7 +1789,7 @@ $<HTMLInputElement>('file-input').onchange=async event=>{
   catch(error){note(`无法导入：${error instanceof Error?error.message:'场景无效'}`,'error');}
   finally{input.value='';}
 };
-/** A name edited in place (inline-name.ts): the scene's, 1 to 100 characters. */
+/** A name edited in place (fluent inline_name.ts): the scene's, 1 to 100 characters. */
 function renameScene(name:string):string|void{
   if(!name||name.length>100){const problem='名称应为 1 至 100 个字符';note(problem,'warning');return problem;}
   scene.name=name;renderObjects();refreshStatus();
@@ -1803,7 +1809,8 @@ function syncLayout():void{
   if(mode!=='narrow')root.classList.remove('inspector-open');
   if(mode==='wide')root.classList.remove('scene-open');
   const compact=mode==='wide'?root.classList.contains('scene-collapsed'):!root.classList.contains('scene-open');
-  root.classList.toggle('scene-compact',compact);
+  root.classList.toggle('scene-compact',compact);toggleScene.root.classList.toggle('open',!compact);
+  for(const list of workspace.querySelectorAll('.scene-list'))list.classList.toggle('compact',compact);
   toggleScene.root.setAttribute('aria-expanded',String(!compact));toggleScene.title=compact?'展开场景':'收起场景';toggleScene.root.setAttribute('aria-label',compact?'展开场景':'收起场景');
   inspectorToggle.setActive(root.classList.contains('inspector-open'));inspectorToggle.root.setAttribute('aria-expanded',String(root.classList.contains('inspector-open')));
 }
