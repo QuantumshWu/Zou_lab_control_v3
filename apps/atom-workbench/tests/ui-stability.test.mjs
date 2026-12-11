@@ -29,12 +29,16 @@ async function closeEdge(browser,port,profile){
 
 test('no interaction moves what stands around it (headless Edge, 1920x1080)',{skip:!edge&&'Edge is not installed',timeout:180000},async()=>{
   assert.ok(existsSync(page),'build first: node scripts/build.mjs');
-  const profile=join(tmpdir(),`atom-ui-stability-${process.pid}`),port=9500+process.pid%400;
+  // Edge picks a free DevTools port itself and writes it into the profile: no clash with another run or a browser still up.
+  const profile=join(tmpdir(),`atom-ui-stability-${process.pid}`);let port=0;
+  rmSync(profile,{recursive:true,force:true});
   const browser=spawn(edge,['--headless=new','--screen-info={1920x1080}','--window-size=1920,1080','--force-device-scale-factor=1','--disable-gpu',
-    '--allow-file-access-from-files','--no-first-run',`--user-data-dir=${profile}`,`--remote-debugging-port=${port}`,'about:blank'],{stdio:'ignore'});
+    '--allow-file-access-from-files','--no-first-run',`--user-data-dir=${profile}`,'--remote-debugging-port=0','about:blank'],{stdio:'ignore'});
   try{
+    for(let i=0;i<300&&!port;i++){await sleep(100);try{port=Number(readFileSync(join(profile,'DevToolsActivePort'),'utf8').split('\n')[0])||0;}catch{}}
+    assert.ok(port,'Edge wrote no DevTools port in 30 s');
     let target;
-    for(let i=0;i<100&&!target;i++){try{target=(await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t=>t.type==='page');}catch{await sleep(100);}}
+    for(let i=0;i<100&&!target;i++){try{target=(await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t=>t.type==='page');}catch{}if(!target)await sleep(100);}
     assert.ok(target,'Edge did not answer');
     const socket=new WebSocket(target.webSocketDebuggerUrl);await new Promise(resolve=>socket.addEventListener('open',resolve));
     let id=0;const waiting=new Map();
