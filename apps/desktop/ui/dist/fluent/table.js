@@ -1,5 +1,5 @@
 import { element, keepPlace, setText, setTitle, token } from "./dom.js";
-import { fontOf, measurer, relayoutOnFormulaFonts, typesetWidth } from "./elide.js";
+import { fontOf, measurer, typesetWidth } from "./elide.js";
 import { hasMath, mathMarkup } from "./math.js";
 /** FluentTableView over rows the owner holds whole (a few hundred at most): a header row that stays at the top,
  * a hairline under each row, numbers set right in tabular digits, the columns as wide as they declare and the rows
@@ -88,15 +88,12 @@ export class TableView {
             return;
         this.measured = key;
         const semibold = (font) => font.replace(/^(\S+) (\S+)/, `$1 ${style.getPropertyValue("--heading-weight").trim() || "600"}`);
-        const body = measurer(font), heading = measurer(semibold(font));
-        // A formula is measured as the page lays it, in fonts that may come later: then the columns are laid out again.
-        if (this.columns.some(column => hasMath(column.title)))
-            relayoutOnFormulaFonts(this.root, () => { this.measured = ""; this.layout(); });
+        const headingFont = semibold(font), body = measurer(font), heading = measurer(headingFont);
         const chrome = `2 * var(--table-cell-pad)`;
         // The tree's column also holds the deepest indent and a disclosure before its words.
         const tree = this.tree ? `${this.tree.deepest} * var(--tree-indent) + var(--control) + var(--row-gap)` : "0px";
         const tracks = this.columns.map(column => {
-            const words = Math.ceil(Math.max(typesetWidth(column.title, heading, style.fontSize), column.fit ? body(column.fit) : 0));
+            const words = Math.ceil(Math.max(typesetWidth(column.title, heading, headingFont), column.fit ? body(column.fit) : 0));
             const room = column.key === this.tree?.column ? `${chrome} + ${tree}` : chrome;
             const least = column.width ? `max(${column.width}, calc(${words}px + ${room}))` : `calc(${words}px + ${room})`;
             return column.grow ? `minmax(${least}, ${column.grow}fr)` : least;
