@@ -90,6 +90,31 @@ class Capture(unittest.TestCase):
         self.assertEqual([data["frames"] for data in output], [(0, 1), (2, 3)])
         self.assertEqual([r.source_ordinal for r in capture._pending_records], [4])
 
+    def test_the_receive_buffer_is_the_memory_budget_or_the_frame_cap_whichever_is_fewer(self):
+        import numpy as np
+        from zlc_atom.devices.camera.contract import CameraWorkingPoint
+        from zlc_atom.nodes.camera import measurement
+
+        def count(shape, dtype, *, repeat=0, frames_per_cycle=1):
+            node = object.__new__(measurement.CameraMeasurementNode)
+            node._request = types.SimpleNamespace(repeat=repeat, frames_per_cycle=frames_per_cycle)
+            point = CameraWorkingPoint(
+                acquisition_mode="FREE_RUNNING", frame_shape_yx=shape, sensor_shape_yx=(4096, 4096),
+                roi_origin_yx=(0, 0), roi_shape_yx=shape, binning_yx=(1, 1), dtype=np.dtype(dtype),
+                count_unit="count", exposure_seconds=1e-3, required_external_trigger_interval_seconds=None,
+                external_trigger_integration_start_offset_seconds=None, gain=1.0, readout_mode="test")
+            return node._buffer_frame_count(point)
+
+        # The lab's 2x1 ROI: the frame cap, not 128 MiB of 2-byte frames (millions of buffers, a 76 s arm).
+        self.assertEqual(count((1, 2), "uint8"), 2000)
+        # A large frame meets the memory budget first: two 32 MiB frames per 128 MiB (ring and FIFO each).
+        self.assertEqual(count((4096, 4096), "uint16"), 2)
+        # At least one whole cycle, and no more than a finite run takes.
+        self.assertEqual(count((1, 2), "uint8", frames_per_cycle=2500), 2500)
+        self.assertEqual(count((1, 2), "uint8", repeat=3, frames_per_cycle=2), 6)
+        with self.assertRaisesRegex(ValueError, "cannot hold one 3-frame cycle"):
+            count((4096, 4096), "uint16", frames_per_cycle=3)
+
     def test_a_newest_only_monitor_publishes_the_last_complete_cycle_of_each_read(self):
         from zlc_atom.nodes.camera import measurement
         records = [types.SimpleNamespace(source_ordinal=i, frame_stamp=None, camera_stamp=None, timestamp_seconds=None,

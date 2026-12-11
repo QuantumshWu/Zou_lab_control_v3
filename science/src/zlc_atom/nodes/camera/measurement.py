@@ -81,7 +81,14 @@ def describe_camera_frames(values, output_name, source=None):
 #: its deadline -- but it waits in slices of this, which is the difference
 #: between a Stop that lands now and one that lands ten seconds from now.
 _CANCEL_RESPONSE_SECONDS = 0.05
+#: The memory the SDK ring and the accepted FIFO may each pin (MiB).
 _RECEIVE_BUFFER_MIB = 128
+#: The most frames the SDK ring and the accepted FIFO may each hold, however small a frame:
+#: a driver's cost (its arm time, its locked memory) grows with the number of buffers, not
+#: their bytes.  On a qCMOS 3292 small buffers took 0.2-0.47 s to arm and locked about
+#: 200 MB, and a byte budget alone gave a 2x1 ROI millions of them (a 76 s pylon arm);
+#: 2000 keeps the arm well under that, and holds 2 s of frames at 1 ms.
+_RECEIVE_BUFFER_FRAMES = 2000
 
 
 def _frame_point_axis(producer: str, frames: int) -> AxisSpec:
@@ -1033,15 +1040,20 @@ class CameraMeasurementNode:
         return point
 
     def _buffer_frame_count(self, point: CameraWorkingPoint) -> int:
-        # SDK ring and accepted FIFO each hold at most N raw frames. Scientific
-        # history and one-frame copy scratch are not receive-buffer storage.
+        """How many raw frames the SDK ring and the accepted FIFO each hold:
+        ``_RECEIVE_BUFFER_MIB`` of frames or ``_RECEIVE_BUFFER_FRAMES`` of them,
+        whichever is fewer, at least one cycle, no more than a finite run takes.
+        Scientific history and one-frame copy scratch are not receive buffers.
+        """
+
         frame_bytes = int(np.prod(point.frame_shape_yx)) * point.dtype.itemsize
-        count = _RECEIVE_BUFFER_MIB * 1024 * 1024 // (2 * frame_bytes)
-        if count < self.frames_per_cycle:
+        budget = _RECEIVE_BUFFER_MIB * 1024 * 1024 // (2 * frame_bytes)
+        if budget < self.frames_per_cycle:
             raise ValueError(
                 f"Internal receive buffer {_RECEIVE_BUFFER_MIB} MiB cannot hold "
                 f"one {self.frames_per_cycle}-frame cycle at {frame_bytes} bytes/frame"
             )
+        count = max(self.frames_per_cycle, min(budget, _RECEIVE_BUFFER_FRAMES))
         if self.repeat:
             count = min(count, self.repeat * self.frames_per_cycle)
         return count
