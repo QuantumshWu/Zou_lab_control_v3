@@ -48,6 +48,7 @@ test('a readout spells twelve significant digits in groups of three, ≈ when it
   assert.equal(readoutText(384230484.468562123,false),'≈ 384\u202F230\u202F484.469');
   assert.equal(readoutText(-12.25,true),'−12.25');
   assert.equal(readoutText(Number.NaN,false),'—');
+  assert.equal(readoutText(384.22807880421715,false,10),'≈ 384.228 078 8');
   near(inUnit(C_NM_MHZ/780.241,'nm'),780.241,1e-9);
   near(inUnit(C_NM_MHZ/780.241,'μm'),0.780241,1e-12);
   assert.ok(Number.isNaN(inUnit(-1,'nm')),'a relative reading has no wavelength');

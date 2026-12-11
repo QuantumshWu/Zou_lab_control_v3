@@ -22,8 +22,8 @@ import {frequencyBaseTree,stateTree} from './choice-trees.js';
 import {alignLevelReadouts} from './readout-alignment.js';
 import {keepSubscripts} from './subscript-label.js';
 import {expressionBase,followers,frequencyValue,frequencyValueSymbol,frequencyValueTip,naturalDetuningUnit,objectAnchor,objectKey,objectOf,releaseFollowers,setFrequencyBase,setFrequencyValue,type DefinedFrequency} from './laser-frequency.js';
-import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,baseName,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyValue} from './frequency-value.js';
-import {FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
+import {FREQUENCY_UNITS,WAVELENGTH_UNITS,anchorValue,baseKey,baseName,difference,gap,inUnit,isDetuningUnit,laserValue,parseBase,photon,readingHeading,readoutText,stateValue,zeroFieldStateValue,type FrequencyUnit,type FrequencyValue} from './frequency-value.js';
+import {FrequencyReading,FrequencyReadout,ReadoutPreferences,type ReadoutPreference} from './frequency-controls.js';
 import {analyze,dipoleBetweenStates,resolveSceneFrequencies,setPolarizationPreset,POLARIZATION_PRESETS,type PolarizationPreset} from './physics.js';
 import {AXIS_NAMES,axisWords,directionAxis,linkableFields,linkedTo,referenceAxis,releaseLinks,sameDirection,shortcutDirection,shortcutField,type DirectionShortcut} from './direction.js';
 import {DEFAULT_NUMERICAL_APERTURE,INTENSITY_UNITS,POWER_UNITS,WAIST_UNITS,intensityReading,normalizeLaserIntensity,powerReading,setLaserIntensityMode,setLaserNumericalAperture,waistReading,writeLaserIntensity,writeLaserPower,writeLaserWaist} from './laser-intensity.js';
@@ -572,13 +572,26 @@ function bindQuantity(registry:Map<string,BoundField>,parent:HTMLElement,prefix:
     }});
   return field;
 }
-/** A computed quantity in an input's place (强度 I from P and w₀, the output waist from NA): its
+/** A computed quantity in an input's place (强度 I from P and w₀, the output waist from NA, a laser's ν): its
  * box disabled (the tooltip says what it follows from), its unit picker live. A display converts:
- * another unit reads the same quantity. */
-function bindDerived(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:{name:string;label:string;description:string;from:string},reading:()=>Reading,units:NonNullable<FieldSpec['units']>,pick:(unit:string)=>void):Field{
-  const {from,...words}=spec;
-  return bindField(registry,parent,prefix,()=>{const r=reading();return {...words,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value:Number.isFinite(r.value)?r.value:null,unit:r.unit,units,unavailable_reason:from};},
-    ()=>{throw new Error(from);},{scope,computed:true,unit:pick,after:()=>{/* a display unit: the row re-reads itself */}});
+ * another unit reads the same quantity. A reading may spell itself (`text`: a frequency's digit groups);
+ * words that change with the state (`spec` a function) are read again with it. */
+type DerivedWords={name:string;label:string;description:string;from:string};
+function bindDerived(registry:Map<string,BoundField>,parent:HTMLElement,prefix:string,scope:string,spec:DerivedWords|(()=>DerivedWords),reading:()=>Reading&{text?:string},units:NonNullable<FieldSpec['units']>|(()=>NonNullable<FieldSpec['units']>),pick:(unit:string)=>void):Field{
+  const words=()=>typeof spec==='function'?spec():spec;
+  return bindField(registry,parent,prefix,()=>{const {from,...shown}=words(),r=reading(),value=Number.isFinite(r.value)?r.value:null;
+    return {...shown,kind:'number',spin:true,inexact:true,allow_none:true,placeholder:'—',value,...(value!==null&&r.text!==undefined?{text:r.text}:{}),unit:r.unit,units:typeof units==='function'?units():units,unavailable_reason:from};},
+    ()=>{throw new Error(words().from);},{scope,computed:true,unit:pick,after:()=>{/* a display unit: the row re-reads itself */}});
+}
+/** A reading's units as a Field offers them, under their families. */
+const readingUnits=(groups:readonly TreeGroup[]):NonNullable<FieldSpec['units']>=>groups.flatMap(g=>g.leaves.map(leaf=>({value:leaf.key,label:leaf.label,group:g.heading})));
+/** ν: the absolute frequency a definition gives (ui-design.md §1.3), greyed as 强度 I is -- always there, also when the
+ * definition is absolute (then it is the input again), so changing the base never adds or removes a row. Its tip
+ * says what it follows from, then the whole number. */
+function absoluteFrequencyRow(registry:Map<string,BoundField>,parent:HTMLElement,scope:string,object:DefinedFrequency,reading:FrequencyReading,from:()=>string):Field{
+  const shown=()=>{let value:FrequencyValue|undefined;try{value=anchorValue(objectAnchor(scene,object));}catch{value=undefined;}return reading.read(value,scene);};
+  return bindDerived(registry,parent,'inspector',scope,()=>{const now=shown(),why=now.tip?`${from()}；${now.tip}`:from();return {name:'frequency',label:'ν',description:why,from:why};},
+    ()=>{const now=shown();return {value:now.value,unit:now.unit,text:now.text};},()=>readingUnits(shown().units),u=>reading.setUnit(u as FrequencyUnit));
 }
 /** A reading that may not be computable now (a frequency not yet resolved): NaN in its unit. */
 const attempt=(reading:()=>Reading,unit:()=>string):Reading=>{try{return reading();}catch{return {value:NaN,unit:unit()};}};
@@ -656,7 +669,7 @@ function renderInspector():void{
   else if(selection.kind==='tweezer')tweezerInspector();
   else if(selection.kind==='reference'){
     const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(!r)return;
-    frequencySection(group('频率'),r,referenceReadout);
+    frequencySection(group('频率'),r,referenceReading);
   }else if(selection.kind==='level'){
     const r=scene.references.find(r=>r.id===selection.id);if(!r)return;levelSection(group('定义'),r);
   }else if(selection.kind==='field'){
@@ -667,7 +680,7 @@ function renderInspector():void{
   }else{
     const l=scene.lasers.find(l=>l.id===selection.id);if(!l)return;normalizeLaserIntensity(l);
     const f=group('频率');
-    frequencySection(f,l,laserReadout);
+    frequencySection(f,l,laserReading);
     const originPicker=selectControl(f,'参考态',l.referenceStateId??'',[['','跟随动力学初态'],...allLevels().map(state=>[state.id,stateText(state)] as [string,string]),...scene.references.map(ref=>[ref.id,ref.name+' · 参考能级'] as [string,string])],id=>{setLaserReferenceState(scene,l,id||undefined);renderInspector();renderResults(false);});originPicker.id='laser-reference-state';originPicker.setAttribute('aria-label','参考出发态');originPicker.title='能级图上这束光的箭头起点';
     if(scene.references.some(r=>r.id===l.referenceStateId))selectControl(f,'光子方向',l.referenceProcess??'absorption',[['absorption','吸收 ↑'],['emission','受激辐射 ↓']],v=>{l.referenceProcess=v as 'absorption'|'emission';update();});
     strengthRows(group('强度'),l,[['intensity','强度'],['power','功率 + 束腰'],['na','功率 + NA']]);
@@ -780,8 +793,7 @@ function reflectionInspector(l:Laser):void{
   // What the source gives it: greyed, each row's tip saying so.
   const d=group('随源'),from='随源';d.parentElement!.classList.add('derived-section');
   const derived=(name:string,label:string,value:()=>number,unit:string)=>bindField(fields,d,'inspector',()=>({...numberSpec(name,label,value(),unit),unavailable_reason:from}),()=>{throw new Error(from);});
-  d.append(fieldRow('频率 ν',laserReadout.readout.root));
-  try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}
+  absoluteFrequencyRow(fields,d,scope,l,laserReading,()=>from);
   d.append(fieldRow('方向',actualDirection));refreshDirection(l);
   const share='源 × R';
   if(l.intensityMode!=='intensity'){
@@ -802,7 +814,8 @@ function reflectionInspector(l:Laser):void{
 /** 频率 (ui-design.md §1.3–1.4): the definition -- "相对" a base and the value against it -- then
  * the absolute frequency it defines. */
 const readoutPrefs=new ReadoutPreferences(()=>((scene.display??={}).readouts??={}) as Record<string,ReadoutPreference>);
-const laserReadout=new FrequencyReadout('laser-frequency',readoutPrefs,{unitPicker:false,changed:()=>{}});
+// Ten significant digits (0.1 MHz at an optical frequency): twelve do not fit the inspector's box; the tip has every digit.
+const laserReading=new FrequencyReading('laser-frequency',readoutPrefs,{digits:10});
 const mixingWarning=element('p','note wrap mixing-warning','⚠ 离共振太近');
 /** A laser's |Ω/2Δ| and whether it is too close to resonance for a static light shift to
  * represent its effect: the levels chart draws one only while |Ω/2Δ| ≤ 1% and every virtual
@@ -822,7 +835,7 @@ function refreshMixing(l:Laser):void{
   mixingWarning.hidden=!(l.showLightShift===true&&m?.tooClose);
   mixingWarning.title=m&&Number.isFinite(m.ratio)?`能级图不画它的光移：|Ω/2Δ| ${populationValue(m.ratio)}，上限 1%`:'';
 }
-const referenceReadout=new FrequencyReadout('reference-frequency',readoutPrefs,{unitPicker:false,changed:()=>{}});
+const referenceReading=new FrequencyReading('reference-frequency',readoutPrefs,{digits:10});
 /** 参考能级 (§1.6): E = E(锚点) ± hν(光子) + hδ -- a linked photon follows its laser or reference frequency. */
 function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   const fields=inspectorFields,after=()=>{renderObjects();renderInspector();update();};
@@ -836,7 +849,7 @@ function levelSection(f:HTMLElement,r:ReferenceLevel):void{
   bindQuantity(fields,f,'inspector',`level:${r.id}`,()=>({name:'level-offset',label:'偏移 δ',spin:true,inexact:true}),
     {read:()=>offsetReading(r),write:(v,u)=>setReferenceOffset(r,v,u as DetuningUnit),units:()=>unitChoices(FREQUENCY_UNITS,'频率')},after);
 }
-function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:FrequencyReadout):void{
+function frequencySection(f:HTMLElement,object:DefinedFrequency,reading:FrequencyReading):void{
   const fields=inspectorFields,key=objectKey(scene,object),following=new Set([key,...followers(scene,key)]);
   // No base that is itself or follows it: no cycle can be chosen. No reflection: it has no frequency of its own (follow its source).
   const offered=<T extends {id:string}>(kind:'laser'|'reference',list:readonly T[])=>list.filter(o=>!following.has(`${kind}:${o.id}`));
@@ -852,9 +865,7 @@ function frequencySection(f:HTMLElement,object:DefinedFrequency,readout:Frequenc
     // A laser's frequency is a scan's knob; a reference frequency's is not (nothing is solved from it alone).
     key.startsWith('laser:')?`${key}:frequency-value`:undefined);
   keepSubscripts(value.label);
-  // The absolute frequency the definition gives, in its natural unit; an absolute definition is it already.
-  if(expressionBase(object.frequency!).kind!=='absolute')f.append(fieldRow('频率 ν',readout.readout.root));
-  readout.show(anchorValue(objectAnchor(scene,object)),scene);
+  absoluteFrequencyRow(fields,f,key,object,reading,()=>{const f=object.frequency!;return 'wavelengthNm' in f?'由 λ：ν = c/λ':expressionBase(f).kind==='absolute'?'即上面的 ν':'ν = ν_ref + (ν − ν_ref)';});
 }
 /** 初态 (ui-design.md §3): one description, edited here only -- a kind, then what that kind needs. */
 // Four kinds do not fit the scene panel side by side: a combo box.
@@ -1670,8 +1681,7 @@ function renderResults(allowSolve=true):void{
   manifoldFocus.setCurrent(spectral);root.dataset.view=view;
   if(view!=='space'&&spaceMount.isConnected)spaceMount.remove();
   if($('polarization-bars'))$('polarization-bars').innerHTML=polarizationBars(a,selectedLight()??laser);
-  {const l=selectedLight();if(l&&laserReadout.readout.root.isConnected){try{laserReadout.show(laserValue(l),scene);}catch{laserReadout.show(undefined,scene);}}if(l&&mixingWarning.isConnected)refreshMixing(l);}
-  if(selection.kind==='reference'){const r=scene.referenceFrequencies.find(r=>r.id===selection.id);if(r&&referenceReadout.readout.root.isConnected){try{referenceReadout.show(anchorValue(objectAnchor(scene,r)),scene);}catch{referenceReadout.show(undefined,scene);}}}
+  {const l=selectedLight();if(l&&mixingWarning.isConnected)refreshMixing(l);}
   const field=withUnit(a.fieldMagnitudeG,'G',{digits:4});
   // The header's summary: the field's magnitude last, so a value of another length moves nothing.
   const summary=(...parts:string[])=>setText('summary',parts.join(' · ')),fieldPart=`B ${field}`;

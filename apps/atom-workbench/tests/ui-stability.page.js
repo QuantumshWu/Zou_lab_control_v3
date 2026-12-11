@@ -42,8 +42,11 @@ async function treePick(select, index) {
   select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); await frames();
   const list = document.querySelector('.tree-combo-list:popover-open');
   if (!list) throw Error('no tree opened');
-  for (const heading of list.querySelectorAll('.tree-row.heading:not(.open)')) heading.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }));
-  await frames();
+  // Every group opened, those inside an opened one too.
+  for (let closed = list.querySelectorAll('.tree-row.heading:not(.open)'); closed.length; closed = list.querySelectorAll('.tree-row.heading:not(.open)')) {
+    for (const heading of closed) heading.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }));
+    await frames();
+  }
   const leaves = [...document.querySelectorAll('.tree-combo-list:popover-open .tree-row.leaf')];
   const leaf = leaves[index] ?? leaves.at(-1);
   if (!leaf) throw Error('no leaf');
@@ -118,6 +121,25 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 });
 // Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
+// The laser's frequency base switched to absolute, a transition and another laser: the same rows, none added or
+// removed (the computed ν stays a row of its own), and the frame standing still.
+const rows = () => [...document.querySelectorAll('.inspector-panel .field')].filter(node => visible(node.querySelector('.field-control') ?? node)).map(node => node.dataset.field ?? node.querySelector('.field-label')?.textContent.trim());
+const baseSelect = () => document.querySelector('.inspector-panel [data-field="frequency-base"] select');
+// A laser in the inspector: the first object with a frequency base.
+for (const object of document.querySelectorAll('.scene-object .object-select')) { if (baseSelect()) break; click(object); await frames(); }
+const rowsBefore = rows().join(' | ');
+if (!rows().includes('frequency')) failures.push(`the laser inspector: no computed ν row (${rowsBefore})`);
+for (const kind of ['absolute', 'transition', 'laser']) {
+  await check(`the frequency base switched (${kind})`, FRAME, async () => {
+    const at = [...baseSelect().querySelectorAll('option:not([value=""])')].findIndex(option => option.value === kind || option.value.startsWith(`${kind}:`));
+    if (at < 0) throw Error(`no ${kind} base`);
+    await treePick(baseSelect(), at);
+  });
+  await frames();
+  if (!(baseSelect()?.value ?? '').startsWith(kind)) failures.push(`the frequency base switched (${kind}): the base is ${baseSelect()?.value}`);
+  const now = rows().join(' | ');
+  if (now !== rowsBefore) failures.push(`the frequency base switched (${kind}): rows ${rowsBefore} -> ${now}`);
+}
 // What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
 // disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
 for (const words of ['能级与跃迁', '布居演化', '方向与偏振']) {

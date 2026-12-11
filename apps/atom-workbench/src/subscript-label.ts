@@ -3,10 +3,17 @@
 // by CSS (`content: attr(data-text)`), the words after it stay text. What its owner wrote stays its measure (a
 // Field's label column, a table's column widths are measured from the words given, never from the node), and the
 // node's own text is only what follows "ref" -- the unit of a header, which the shared checks read as the heading's
-// words. A node whose owner writes new words is typeset again.
+// words. Words its owner writes again (a refresh, which no longer finds its words there) are typeset again in the same
+// task, before anything is drawn; its aria-label says the whole words.
 const MARK='_ref';
 
 function drawn(className:string,text:string):HTMLElement{const span=document.createElement('span');span.className=className;span.dataset.text=text;return span;}
+
+/** What `node` says, its drawn words included ("ν − ν_ref / MHz"). */
+function words(node:Node):string{
+  if(node instanceof HTMLElement&&node.dataset.text!==undefined)return node.classList.contains('subscript')?`_${node.dataset.text}`:node.dataset.text;
+  return node.nodeType===Node.TEXT_NODE?(node as Text).data:[...node.childNodes].map(words).join('');
+}
 
 function typeset(node:HTMLElement):void{
   const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT),found:Text[]=[];
@@ -19,9 +26,11 @@ function typeset(node:HTMLElement):void{
       if(!last)pieces.push(drawn('subscript','ref'));
     });
     // One piece of its parent's layout (a flex cell spaces its children apart).
-    const words=document.createElement('span');words.className='typeset';words.append(...pieces);
-    text.replaceWith(words);
+    const typesetWords=document.createElement('span');typesetWords.className='typeset';typesetWords.append(...pieces);
+    text.replaceWith(typesetWords);
   }
+  // Its name for assistive technology, which does not read the drawn words.
+  if(found.length)node.setAttribute('aria-label',words(node));
 }
 
 /** `node` typeset now and whenever its words are written again. */

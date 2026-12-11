@@ -110,9 +110,9 @@ export function inUnit(mhz:number,unit:FrequencyUnit):number{
 /** A readout's words: twelve significant digits at most, grouped in threes on
  * both sides of the point (SI), "≈ " when the value had more; a plus sign on a
  * relative reading. */
-export function readoutText(reading:number,signed:boolean):string{
+export function readoutText(reading:number,signed:boolean,digits=12):string{
   if(!Number.isFinite(reading))return '—';
-  const twelve=Number(reading.toPrecision(12)),rounded=Math.abs(twelve-reading)>Math.abs(reading)*1e-14;
-  const text=formatNumber(twelve,{digits:12,signed}).replace(/\.(\d+)/,(_,digits:string)=>'.'+digits.replace(/(\d{3})(?=\d)/g,'$1 '));
+  const twelve=Number(reading.toPrecision(digits)),rounded=Math.abs(twelve-reading)>Math.abs(reading)*1e-14;
+  const text=formatNumber(twelve,{digits,signed}).replace(/\.(\d+)/,(_,digits:string)=>'.'+digits.replace(/(\d{3})(?=\d)/g,'$1 '));
   return `${rounded?'≈ ':''}${text}`;
 }
