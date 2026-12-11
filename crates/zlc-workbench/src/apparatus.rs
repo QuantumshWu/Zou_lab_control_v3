@@ -1325,7 +1325,7 @@ impl Workbench {
         if !protected.is_empty() { return Err(format!("Protected by {}", protected.join(", "))); }
         if claims.is_empty() { return Ok(()); }
         if !live_write { return Err("Stop the active Logic; this field is not live-writable".into()); }
-        if claims.iter().any(|claim| risk != Some(claim.run.as_str())) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
+        if !risk_covers(claims.iter().map(|claim| claim.run.as_str()), risk) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
         Ok(())
     }
 
@@ -1351,6 +1351,8 @@ impl Workbench {
     /// number with more than one spelling offers them (`units`, re-read by
     /// `read_device {units}`), and `status` is v2's word for the row at rest.
     pub(crate) fn tunable_rows(&self, id: &str, live: &Live, read: &Value) -> Value {
+        let mut owners: Vec<String> = self.claims_on(id).into_iter().map(|claim| claim.node_name).collect();
+        owners.dedup();
         Value::Array(read.as_array().into_iter().flatten().filter_map(|item| {
             let field: fields::Field = serde_json::from_value(item["field"].clone()).ok()?;
             let live_write = item["live_write"] == true;
@@ -1359,6 +1361,9 @@ impl Workbench {
             let mut row = fields::controls(std::slice::from_ref(&field), &values, "tunable", &[]).pop()?;
             // A derived field is a reading (a stage's state): shown, never tuned.
             let policy = if field.derived { Err(READ_FROM_DEVICE.to_owned()) } else { self.tune_policy(id, &field.name, live_write, live.risk.as_deref()) };
+            // Editable while a run holds the device: only the accepted risk lets it be, and the row says so where
+            // it said what to accept (the row keeps its height as the switch turns).
+            let note = if policy.is_ok() && !owners.is_empty() { format!("Editable at your risk while {} runs", owners.join(", ")) } else { String::new() };
             let unit = field.unit.as_deref().unwrap_or("");
             let picked = live.units.contains_key(&field.name);
             let (current_text, current_exact) = reading_text(current, unit, picked, field.step);
@@ -1376,7 +1381,7 @@ impl Workbench {
                 // Read in the unit the apparatus keeps for it: a window's default does not replace it.
                 ("unit_kept", json!(live.entry.units.contains_key(&field.name))),
                 ("status", json!(status)), ("severity", json!(severity)),
-                ("editable", json!(policy.is_ok())), ("reason", json!(policy.err().unwrap_or_default()))] { row[key] = value; }
+                ("editable", json!(policy.is_ok())), ("reason", json!(policy.err().unwrap_or_default())), ("note", json!(note))] { row[key] = value; }
             Some(row)
         }).collect())
     }
@@ -1543,7 +1548,8 @@ impl Workbench {
                     .map(|name| zlc_core::control::tool_name(id, name)).collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() },
                 "fields": live.and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(id, live, read))),
                 "control": live.filter(|live| live.fields.is_some()).map(|live| self.control_policy(id, live)),
-                "risk_accepted": live.is_some_and(|live| live.risk.is_some()),
+                // Accepted for the run that holds the device now: a risk taken for a run that has ended covers nothing.
+                "risk_accepted": live.is_some_and(|live| risk_covers(self.claims_on(id).iter().map(|claim| claim.run.as_str()), live.risk.as_deref())),
                 // Remote on (v2's switch); `remote`: where a device another computer publishes is.
                 "published": live.is_some_and(|live| live.published),
                 "publishable": live.is_some_and(|live| live.state == LiveState::Open && live.descriptor.is_none()),
@@ -1582,9 +1588,28 @@ impl Workbench {
     }
 }
 
+/// Whether the risk the operator accepted (`risk`: the run it was accepted for) covers the runs that hold a
+/// device now: there are some, and each is that run. A risk accepted for a run that has ended covers nothing.
+/// The one rule for both what may be tuned and what Device Control's switch shows.
+fn risk_covers<'a>(mut runs: impl Iterator<Item = &'a str>, risk: Option<&str>) -> bool {
+    let Some(risk) = risk else { return false };
+    let mut any = false;
+    runs.all(|run| { any = true; run == risk }) && any
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_risk_covers_only_the_run_it_was_accepted_for() {
+        assert!(risk_covers(["run-2"].into_iter(), Some("run-2")));
+        // Accepted for a run that has ended, the next run holding the device is not covered: the switch reads off.
+        assert!(!risk_covers(["run-2"].into_iter(), Some("run-1")));
+        assert!(!risk_covers(std::iter::empty(), Some("run-1")));
+        assert!(!risk_covers(["run-2"].into_iter(), None));
+        assert!(!risk_covers(["run-2", "run-3"].into_iter(), Some("run-2")));
+    }
 
     #[test]
     fn readings_read_as_v2_wrote_them_and_spellings_group_by_family() {

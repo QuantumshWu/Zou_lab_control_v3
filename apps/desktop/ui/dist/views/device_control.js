@@ -257,6 +257,7 @@ export class DeviceControlView {
         const reason = row.unitRequest !== null ? "Reading the new unit" : spec.editable ? "" : spec.reason || "Read only";
         // A reason the page says once (above the table) holds the row; one of its own is said under it.
         return { ...spec, value: row.draft !== undefined ? row.draft : spec.desired, ...(this.sharedReasons.has(reason) ? { held: reason } : { unavailable_reason: reason }),
+            note: spec.editable && row.unitRequest === null ? spec.note || "" : "",
             spin: true, inexact: true, pending: this.pending(row) };
     }
     /** Desired written and not yet the device's: differs from its reading, and no Apply has taken it since the edit. */
