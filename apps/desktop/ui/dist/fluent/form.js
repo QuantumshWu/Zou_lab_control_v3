@@ -294,7 +294,7 @@ export class Field {
         const reason = this.reason();
         // What the row must say: what is wrong with it, or why it alone cannot be edited (a
         // whole page held says so once, above its rows).
-        const message = spec.problem || spec.unavailable_reason || "";
+        const message = spec.problem || spec.unavailable_reason || spec.note || "";
         setText(this.problem, message);
         assign(this.problem, "hidden", !message);
         this.problem.classList.toggle("field-note", !spec.problem && Boolean(message));

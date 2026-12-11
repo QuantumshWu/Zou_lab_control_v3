@@ -62,6 +62,8 @@ export type TunableField = WorkbenchControl & {
   limits_exact?: string;
   editable: boolean;
   reason?: string;
+  /** Said under an editable row: it is editable only at the risk accepted while a run holds the device. */
+  note?: string;
   /** The row at rest: Ready, Protected, Stands outside its bounds. */
   status: string;
   severity: "idle" | "warning";

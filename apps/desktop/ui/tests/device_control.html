@@ -288,6 +288,18 @@ try {
    t.type('7');await wait();
    equal([t.row().querySelector('.control-status .status-text').textContent,t.row().querySelector('.field-control').classList.contains('pending')],['Not applied',true],'typed, not applied');
  });
+ await check('Accept risk turns a held row editable in place: its line under it says why either way, the row keeps its height',async()=>{
+   const t=setup({live:false,fields:[{editable:false,reason:'Accept risk to edit this unclaimed live-safe field',status:'Protected',severity:'warning'}]});
+   await fitted();
+   const line=()=>t.view.root.querySelector('.control-table .field-error:not([hidden])');
+   const height=()=>t.view.root.querySelector('.control-table').getBoundingClientRect().height;
+   const before=height();
+   assert(line()&&line().textContent.includes('Accept risk'),'the held row says what to accept');
+   t.project({frequency:{editable:true,reason:'',note:'Editable at your risk while Scan runs',status:'Ready',severity:'idle'}});await fitted();
+   assert(!t.input().disabled,'the row is editable once the risk is accepted');
+   equal(line()?.textContent,'Editable at your risk while Scan runs','the line now says it is editable at risk');
+   equal(height(),before,'the row keeps its height as the switch turns');
+ });
  await check('every column stands on its heading: a reading, a switch, a box, Live, Apply and Status (visual_invariants.js (x))',async()=>{
    const t=setup({live:false,fields:[{kind:'boolean',allow_none:false,current:false,desired:false,current_text:'Off',live_write:false,limits_text:''},{unit:'MHz',current:80,desired:80,current_text:'80'}]});
    t.row().querySelector('.field-control .switch').click();t.type('85',1);await fitted();

@@ -43,6 +43,8 @@ export type FieldSpec = {
   step?: number | null;
   /** Why this row alone cannot be edited: one sentence under it. */
   unavailable_reason?: string;
+  /** A sentence under an editable row about how it may be edited (in the place a reason takes). */
+  note?: string;
   /** Why the whole page cannot be edited now (a running task, a frozen panel): the row is
    * disabled and says it only in its tip; the page says it once (`heldNote`). */
   held?: string;
@@ -352,7 +354,7 @@ export class Field {
     const reason = this.reason();
     // What the row must say: what is wrong with it, or why it alone cannot be edited (a
     // whole page held says so once, above its rows).
-    const message = spec.problem || spec.unavailable_reason || "";
+    const message = spec.problem || spec.unavailable_reason || spec.note || "";
     setText(this.problem, message);
     assign(this.problem, "hidden", !message);
     this.problem.classList.toggle("field-note", !spec.problem && Boolean(message));
