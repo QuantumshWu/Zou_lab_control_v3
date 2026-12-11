@@ -68,8 +68,6 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .slot.percent { min-width: 7ch; }
 .slot.angle { min-width: 6.5ch; }
 .slot.field { min-width: 7ch; }
-.slot.dipole { min-width: 16ch; }
-.slot.rabi { min-width: 11ch; }
 .slot-label { color: var(--muted-ink); }
 .header > .inspector-toggle { display: none; }
 .workspace { position: relative; flex: 1; min-height: 0; display: grid; grid-template-columns: var(--atom-scene-w) minmax(0, 1fr) var(--atom-inspector-w); gap: var(--window-pad-half); }
@@ -239,9 +237,19 @@ input[aria-invalid=true], input.invalid { border-color: var(--red-dark); }
 .selection-index circle, .state-selection-number circle { fill: var(--orange-dark); }
 .selection-index text, .state-selection-number text { fill: var(--surface); }
 .state-selection-number { pointer-events: none; }
-.compact-readout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); color: var(--muted-ink); font-variant-numeric: tabular-nums;
-  /* One line high whatever font draws its marks (a fallback font's taller ⁻²⁹ never grows the row). */ line-height: var(--font-line); }
-.compact-readout:empty { display: none; }
+/* Two forms side by side, the left at the panel's left edge and the right at its right edge (as the pair row's ❶ and
+ * 清除, the actions' 设为初态 and 标记); each row label | value | unit, the columns shared down each form. */
+.pair-grid { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--row-gap) var(--section-gap); }
+.pair-form { grid-template-columns: max-content 20ch max-content; }
+.pair-form .field-control { display: grid; grid-column: 2 / -1; grid-template-columns: subgrid; }
+.pair-form .field-control::after { content: none; }
+/* A label is never cut: its column as wide as its whole words (ν₁₂ − ν_ref, its "ref" lowered). */
+.pair-form .field-label { min-width: calc(var(--whole-width) + var(--label-trail)); }
+.pair-form .spin { max-width: none; }
+.pair-form .spin input { font-variant-numeric: tabular-nums; }
+/* ν_ref spans the value and the unit columns. */
+.pair-form .field-control > select.tree-combo:not(.unit-picker) { grid-column: 1 / -1; }
+.transition-table .table-cell { font-variant-numeric: tabular-nums; }
 .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--row-gap); }
 .mark-editor { margin-left: auto; display: flex; align-items: center; gap: var(--row-gap); }
 .mark-editor input { width: var(--number-edit-min-w); }
@@ -408,16 +416,6 @@ button.legend-item { padding: 0 var(--field-text-inset) var(--cap-lift); color: 
 .field-control > .unit { padding-left: var(--field-text-inset); color: var(--muted-ink); white-space: nowrap; }
 .field-control > .segmented { min-width: 0; }
 .field-control > select.tree-combo:not(.unit-picker) { width: 100%; min-width: 0; }
-/* The frequency readout (ui-design.md §1.4): the reading and its unit -- display only. */
-.frequency-reading { flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
-/* The two-state readout: ν₁₂, then Δν against its base; a narrow page wraps between the two. */
-.pair-frequency { display: flex; flex-wrap: wrap; align-items: center; gap: var(--row-gap) var(--section-gap); min-width: 0; }
-.pair-part { display: flex; align-items: center; gap: var(--row-gap); min-width: 0; }
-.pair-part > .pair-label, .pair-part > .frequency-base-label { flex: none; color: var(--muted-ink); padding-bottom: var(--cap-lift); }
-/* Each reading in a slot as wide as twelve digits with their groups, right-aligned. */
-.pair-part > .frequency-reading { flex: none; width: 21ch; padding-left: 0; text-align: right; }
-.pair-part > .unit-picker { flex: none; width: calc(var(--combo-chrome) + 3em); min-width: calc(var(--combo-chrome) + 3em); }
-.pair-part > select.frequency-base { flex: 0 1 auto; width: auto; min-width: 0; }
 /* The one warning beside 显示光移: the light is too close for a static shift. */
 .mixing-warning { grid-column: 1 / -1; margin: 0; color: var(--orange-dark); }
 

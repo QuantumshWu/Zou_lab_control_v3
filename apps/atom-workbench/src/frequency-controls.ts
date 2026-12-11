@@ -1,10 +1,8 @@
 // How a computed frequency is read (ui-design.md §1.4): in a unit and against a base ν_ref. A reading is a display:
 // another unit or base converts it (the quantity stays); both are this reading position's display preference,
-// never physics. `FrequencyReading` is the reading itself, for a greyed box (app.ts bindDerived);
-// `FrequencyReadout` shows one as a v3 Readout with its unit picker and base beside it.
-import {Readout} from '../../desktop/ui/src/fluent/readout.js';
-import {TreeCombo,type TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
-import {element} from '../../desktop/ui/src/fluent/dom.js';
+// never physics. `FrequencyReading` is the reading itself; app.ts shows one as a greyed box (bindDerived) with its unit
+// picker, and its base as a choice beside it (the two-state panel's ν_ref).
+import type {TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
 import type {LightScene,Scene} from './types.js';
 import {FREQUENCY_UNITS,TEMPERATURE_EQUIVALENT_UNITS,WAVELENGTH_UNITS,baseName,baseValue,difference,inUnit,isTemperatureEquivalentUnit,isWavelengthUnit,parseBase,readoutText,
   type FrequencyBase,type FrequencyUnit,type FrequencyValue} from './frequency-value.js';
@@ -80,41 +78,5 @@ export class FrequencyReading{
     const text=!value||!Number.isFinite(shown)?'—':relative?differenceText(shown,unit):readoutText(shown,!absolute,this.options.digits);
     const tip=value&&Number.isFinite(shown)?`${shown} ${unit}${isTemperatureEquivalentUnit(unit)?'（ΔE/k_B）':absolute?'':`（ν_ref：${name}）`}`:'';
     return {value:shown,unit,text,tip,units:unitTree(absolute&&reading>0,this.options.temperature)};
-  }
-}
-
-/** "ν₁₂ − ν_ref  +2.099  [MHz ▾]  ν_ref [零场（同一对态） ▾]"; without bases "ν₁₂  6.834 682 610 9  [GHz ▾]". */
-export class FrequencyReadout{
-  readonly readout=new Readout('');
-  readonly unit:TreeCombo;
-  readonly base:TreeCombo|undefined;
-  readonly baseLabel=element('span','frequency-base-label','ν_ref');
-  readonly reading:FrequencyReading;
-  private last:{value:FrequencyValue|undefined;scene:FrequencyScene}|undefined;
-  private automaticWords:string|null=null;
-  constructor(key:string,prefs:ReadoutPreferences,private options:ReadingOptions&{changed:()=>void}){
-    this.reading=new FrequencyReading(key,prefs,options);
-    this.readout.root.classList.add('frequency-reading');
-    this.unit=new TreeCombo(unit=>{this.reading.setUnit(unit as FrequencyUnit);this.refresh();this.options.changed();});
-    this.unit.root.classList.add('unit-picker');this.unit.root.setAttribute('aria-label','读数单位');
-    this.base=options.bases?new TreeCombo(base=>{this.reading.setBase(base||undefined);this.refresh();this.options.changed();}):undefined;
-    this.base?.root.classList.add('frequency-base');this.base?.root.setAttribute('aria-label','读数基准');
-  }
-  chosenUnit():FrequencyUnit|undefined{return this.reading.chosenUnit();}
-  fixedBase(scene:FrequencyScene):{base:FrequencyBase;value:FrequencyValue}|undefined{return this.reading.fixedBase(scene);}
-  show(value:FrequencyValue|undefined,scene:FrequencyScene):void{this.last={value,scene};this.refresh();}
-  private refresh():void{
-    if(!this.last)return;
-    const {value,scene}=this.last,shown=this.reading.read(value,scene);
-    this.readout.text=shown.text;this.readout.root.title=shown.tip;
-    this.unit.setTree(shown.units,shown.unit);
-    if(!this.base)return;
-    const automatic=this.options.automatic?.(),automaticText=automatic?automatic.name:null;
-    const bases=this.options.bases!();
-    this.base.setTree(bases,this.reading.chosenBase()??(automaticText?'':this.options.defaultBase??'absolute'),automaticText);
-    // A WebView2 base-select keeps showing the old words of a picked option that is renamed:
-    // the automatic choice is picked again so the closed box says what it now resolves to.
-    if(automaticText!==this.automaticWords&&this.base.value===''){const leaf=bases[0]?.leaves[0]?.key;if(leaf){this.base.value=leaf;this.base.value='';}}
-    this.automaticWords=automaticText;
   }
 }

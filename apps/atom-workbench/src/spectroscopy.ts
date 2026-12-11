@@ -11,7 +11,9 @@ const polarizationOf=(analysis:Analysis,laser:Laser)=>{const p=analysis.polariza
 
 const angularValues=new Map<string,number>();
 function wigner3j(a:number,b:number,c:number,d:number,e:number,f:number):number{const key=[a,b,c,d,e,f].join(':');const old=angularValues.get(key);if(old!==undefined)return old;const value=rawWigner3j(a,b,c,d,e,f);angularValues.set(key,value);return value;}
-const H=6.62607015e-34,EPS=8.8541878128e-12,C=299792458,EA0=1.602176634e-19*5.29177210903e-11,EV_MHZ=1.602176634e-19/H/1e6,N=32;
+/** e·a₀, the atomic unit of a dipole moment, in C·m. */
+export const EA0=1.602176634e-19*5.29177210903e-11;
+const H=6.62607015e-34,EPS=8.8541878128e-12,C=299792458,EV_MHZ=1.602176634e-19/H/1e6,N=32;
 /** Atomic unit of polarizability, e^2 a0^2 / Eh, in C m^2 / V (CODATA 2018). */
 const POLARIZABILITY_AU=1.64877727436e-41;
 type Z={re:number;im:number};

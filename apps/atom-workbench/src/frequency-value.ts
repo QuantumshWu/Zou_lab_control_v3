@@ -110,6 +110,13 @@ export function inUnit(mhz:number,unit:FrequencyUnit):number{
 /** A readout's words: twelve significant digits at most, grouped in threes on
  * both sides of the point (SI), "≈ " when the value had more; a plus sign on a
  * relative reading. */
+/** A frequency difference in `unit` to 1 Hz, signed, its decimals in groups of three ("+33.070 771" MHz). */
+export function hertzText(reading:number,unit:FrequencyUnit):string{
+  if(!Number.isFinite(reading))return '—';
+  const places=Math.max(0,Math.round(Math.log10(inUnit(1,'MHz')/inUnit(1,unit)*1e6)));
+  const [whole,fraction='']=Math.abs(reading).toFixed(places).split('.');
+  return `${reading<0?'−':'+'}${whole}${fraction?'.'+fraction.replace(/(\d{3})(?=\d)/g,'$1\u202F'):''}`;
+}
 export function readoutText(reading:number,signed:boolean,digits=12):string{
   if(!Number.isFinite(reading))return '—';
   const twelve=Number(reading.toPrecision(digits)),rounded=Math.abs(twelve-reading)>Math.abs(reading)*1e-14;
