@@ -27,3 +27,5 @@ export * from "./popover.js";
 export * from "./lanes.js";
 export * from "./splitter.js";
 export * from "./table.js";
+export * from "./inline_name.js";
+export * from "./course.js";
