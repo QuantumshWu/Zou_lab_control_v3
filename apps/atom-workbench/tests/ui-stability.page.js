@@ -89,7 +89,11 @@ if (!document.querySelector('#label-first select')?.value) failures.push('a tran
       await check(`the accuracy warning ${what}`, TOOLBAR, async () => { words.textContent = text; });
     await check('the accuracy warning waits dimmed for the next answer', TOOLBAR, async () => warning.classList.add('stale'));
     if (getComputedStyle(words).opacity === '1') failures.push('the waiting accuracy warning is not dimmed');
-    await check('the accuracy warning goes', TOOLBAR, async () => { warning.classList.remove('stale'); words.textContent = ''; });
+    // An answer without populations to colour by (布居未定义): its own words, none -- the stale mark and the last words go.
+    await check('an answer without populations clears the waiting warning', TOOLBAR, async () => { warning.classList.remove('stale'); words.textContent = ''; });
+    if (warning.classList.contains('stale') || words.textContent) failures.push('an answer without populations: the warning still waits or speaks');
+    await check('the accuracy warning comes again', TOOLBAR, async () => { words.textContent = '⚠ 误差 5.2%'; });
+    await check('the accuracy warning goes', TOOLBAR, async () => { words.textContent = ''; });
     if (!(warning.getBoundingClientRect().width > 0)) failures.push('the accuracy warning keeps no place when empty');
     await check('the totals emptied', TOOLBAR, async () => totals().forEach(node => { node.textContent = '—'; }));
   }

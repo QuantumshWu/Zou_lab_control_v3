@@ -1335,8 +1335,10 @@ function populationToolbar():void{
   // Marked where p̄(T)'s error is above its tolerance, or unread (no number, never taken as within).
   const tolerance=p&&(snap.outside===true||snap.unread===true)?snap.tolerance:undefined,marked=tolerance!==undefined&&snap.outside===true,shown=tolerance!==undefined;
   const words=!shown?'':marked&&snap.error!=null?`⚠ 误差 ${errorPercent(snap.error)}`:`⚠ 误差${UNREAD}`;
-  // No populations yet while an answer is due (not refused, not failed): the last words stay, dimmed.
-  const pending=!p&&!solveRefusal(scene)&&!currentSolverError();populationAccuracy.classList.toggle('stale',pending);
+  // The mean of these inputs not here yet (no result, or a mean placeholder) and due (not refused, not failed): the last
+  // words stay, dimmed. An answer that is here -- populations or none -- says its own words (none: the place empty).
+  const mean=currentResult()?.mean,pending=(!mean||mean.status==='not-requested')&&!solveRefusal(scene)&&!currentSolverError();
+  populationAccuracy.classList.toggle('stale',pending);
   if(pending)return;
   if(populationAccuracyWords.textContent!==words)populationAccuracyWords.textContent=words;
   populationAccuracy.title=!shown?'':`${snap.label} 的误差目标 ${errorPercent(tolerance)}`;
