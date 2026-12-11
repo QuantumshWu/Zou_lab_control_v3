@@ -355,8 +355,11 @@ pub struct Workbench {
     /// A draft names a source its bundle was not built for: its bundle readers ask once the
     /// command or event that changed it is done and the host can build that bundle.
     pub(crate) bundles_stale: bool,
-    /// v2 `selection_restore`: (node, draft field) -> the panel whose region set it, and
-    /// what it held before.
+    /// v2 `selection_restore`: (node, draft field) -> the panel whose region set it last, and
+    /// the node's own value from before any region wrote it -- what removing that region (or
+    /// closing its panel) gives back. Only the operator's own edit of the field (`edit_node`,
+    /// Revert) replaces it: the edit releases the entry, its value being the node's own from
+    /// then on. A run start does not, nor another region's write.
     pub(crate) selection_restore: BTreeMap<(String, String), (String, Value)>,
     /// The region each panel last told its producer (a new read of the same region tells nothing).
     pub(crate) routed_selections: BTreeMap<String, Value>,

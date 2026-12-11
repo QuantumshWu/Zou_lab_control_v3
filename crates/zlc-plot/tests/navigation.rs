@@ -527,6 +527,34 @@ fn a_locked_series_moves_one_per_whole_notch() {
     assert_eq!(locked(&plot).as_ref(), Some(&middle), "the first notch back from the end moves");
 }
 
+/// A click on an image whose hand trembles a pixel or two is a click: it
+/// draws no Area, and on blank space it removes the Area there is.  Only a
+/// hand that leaves the click radius draws one (`within_click_radius`).
+#[test]
+fn a_trembling_click_draws_no_area_and_a_drag_beyond_the_click_radius_does() {
+    use zlc_plot::configuration::selectors::SelectorKind;
+    let mut plot = session(frame(40, 60, None), PlotKind::Image);
+    let (left, top, right, bottom) = plot_axes(&plot).bounds;
+    let (width, height) = plot.surface_plan().raster_size;
+    let radius = InteractionDefaults::default().click_radius(plot.surface_plan().device_pixel_ratio);
+    // One device pixel in fractions of the axes box.
+    let pixel = (1.0 / (width as f64 * (right - left)), 1.0 / (height as f64 * (bottom - top)));
+    let areas = |plot: &PlotSession| plot.configured_selectors().unwrap().into_iter().filter(|s| s.kind() == SelectorKind::Area).count();
+    let gesture = |plot: &mut PlotSession, at: (f64, f64), travel: (f64, f64)| {
+        let to = (at.0 + travel.0 * pixel.0, at.1 + travel.1 * pixel.1);
+        pointer(plot, PointerAction::Press, at, Some(1), 0.0);
+        pointer(plot, PointerAction::Move, to, Some(1), 0.0);
+        pointer(plot, PointerAction::Release, to, Some(1), 0.0);
+    };
+    gesture(&mut plot, (0.3, 0.3), (1.0, 1.0));
+    gesture(&mut plot, (0.4, 0.3), (-2.0, 0.0));
+    assert_eq!(areas(&plot), 0, "a click that trembles one or two pixels creates no selection");
+    gesture(&mut plot, (0.3, 0.3), (3.0 * radius, 3.0 * radius));
+    assert_eq!(areas(&plot), 1, "a drag beyond the click radius draws an Area");
+    gesture(&mut plot, (0.8, 0.8), (1.0, -1.0));
+    assert_eq!(areas(&plot), 0, "a trembling click on blank space is a blank click: the Area goes");
+}
+
 /// The colour rail of an image of small values (a current in A): the drag
 /// starts at an end only, narrows the limits and lets go changed.
 #[test]
@@ -561,8 +589,8 @@ fn input_timestamps_keep_middle_double_clicks_independent_of_render_latency() {
     let first=pointer_event(&json!({"event":"press","button":"middle","time":1.0}),Some(100.0)).unwrap();
     let second=pointer_event(&json!({"event":"press","button":"middle","time":1.2}),Some(103.0)).unwrap();
     let defaults=InteractionDefaults::default();
-    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),first.time.unwrap(),&defaults));
-    assert!(history.is_double_click(2,false,None,Some((20.,20.)),second.time.unwrap(),&defaults));
-    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),10.,&defaults));
-    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),1.,&defaults),"reloaded browser clock must not synthesize a double click");
+    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),first.time.unwrap(),&defaults,1.0));
+    assert!(history.is_double_click(2,false,None,Some((20.,20.)),second.time.unwrap(),&defaults,1.0));
+    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),10.,&defaults,1.0));
+    assert!(!history.is_double_click(2,false,None,Some((20.,20.)),1.,&defaults,1.0),"reloaded browser clock must not synthesize a double click");
 }

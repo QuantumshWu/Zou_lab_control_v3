@@ -145,7 +145,8 @@ impl AxesId {
 }
 
 /// A selector drag: armed by the press, started by the first move that
-/// leaves the press pixel.
+/// leaves the click radius around the press; a press let go inside it is a
+/// click.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectorGesture {
     pub axes: AxesId,
@@ -155,11 +156,14 @@ pub struct SelectorGesture {
     pub handle: DragHandle,
     pub origin: CrosshairPoint,
     pub origin_px: (f64, f64),
+    /// The click radius around `origin_px`, in device pixels
+    /// (`InteractionDefaults::click_radius` at the press).
+    pub click_radius: f64,
     /// Where the hand was last read, the press to begin with.  A coordinate
     /// it cannot read is taken from here.
     pub reading: CrosshairPoint,
     pub started: bool,
-    /// A move has left the press pixel.
+    /// A move has left the click radius: the press is a drag from here on.
     pub moved: bool,
 }
 
@@ -217,7 +221,8 @@ impl OrbitGesture {
     }
 }
 
-/// A left press on the 3D scene: a click picks a bar, a drag is inert.
+/// A left press on the 3D scene: a click (let go within the click radius)
+/// picks a bar, a drag is inert.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickGesture { pub axes: AxesId, pub transform: AxisTransform, pub origin_px: (f64, f64) }
 

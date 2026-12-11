@@ -2076,9 +2076,12 @@ mod tests {
                    (Value::Null, json!("device changes did not apply: device maintenance still waits for camera_measurement"), json!("apply")));
     }
 
-    /// v2: a region's draft fields are the run's own once it starts; closing the region keeps them.
+    /// A run started with what a region set does not make it the node's own: the region,
+    /// moved, is asked about the node's value from before any region wrote it, and removed
+    /// (or its panel closed), gives that back. The lab's 2x1 ROI from a trembling click
+    /// stood after its Area was deleted because the run start had dropped the value kept.
     #[test]
-    fn a_started_run_keeps_what_a_region_set() {
+    fn a_started_run_leaves_what_a_region_gives_back() {
         let mut catalog = catalog();
         for item in catalog["types"].as_array_mut().unwrap().iter_mut().filter(|item| item["type_id"] == "camera_measurement") {
             item["node"]["selection_mappings"] = json!([{"plot_kind": "image", "selector_kind": "area", "draft_fields": ["frames_per_cycle"]}]);
@@ -2087,11 +2090,24 @@ mod tests {
         add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
         let panel = host.add_panel("", "@logic/camera_measurement/frames", "image", 1, json!({})).unwrap();
         workbench.panel_added(&panel);
-        workbench.panel_selection(&panel, "@logic/camera_measurement/frames", Some(&json!({"plot_kind": "image", "selector_kind": "area"})), &json!({}));
-        event(&mut workbench,Event::Answered { ticket: asked(&calls, "selection_patch"), result: Ok(json!({"frames_per_cycle": 3})) }, &mut host);
+        let select = |wb: &mut Workbench, coordinate: Option<u32>| wb.panel_selection(&panel, "@logic/camera_measurement/frames",
+            coordinate.map(|coordinate| json!({"plot_kind": "image", "selector_kind": "area", "coordinate": coordinate})).as_ref(), &json!({}));
+        let frames = |wb: &Workbench| wb.node("camera_measurement").unwrap().draft.values["frames_per_cycle"].clone();
+        select(&mut workbench, Some(1));
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "selection_patch"), result: Ok(json!({"frames_per_cycle": 3})) }, &mut host);
         apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        assert_eq!(frames(&workbench), 3, "the run starts with what the region set");
+        select(&mut workbench, Some(2));
+        assert_eq!(calls.borrow().2.iter().rev().find(|(query, ..)| query == "selection_patch").unwrap().2["draft"]["frames_per_cycle"], 1,
+                   "asked about the node's own value, not the run's");
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "selection_patch"), result: Ok(json!({"frames_per_cycle": 4})) }, &mut host);
+        assert_eq!(frames(&workbench), 4);
+        select(&mut workbench, None);
+        assert_eq!(frames(&workbench), 1, "removing the region gives back the node's own value");
+        select(&mut workbench, Some(3));
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "selection_patch"), result: Ok(json!({"frames_per_cycle": 5})) }, &mut host);
         workbench.panel_closed(&panel);
-        assert_eq!(workbench.node("camera_measurement").unwrap().draft.values["frames_per_cycle"], 3);
+        assert_eq!(frames(&workbench), 1, "closing the region's panel gives it back too");
     }
 
     /// A region narrows the draft it was drawn over: moved, its producer is asked about

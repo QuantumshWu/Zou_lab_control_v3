@@ -33,7 +33,8 @@
 //!   [`begin_color_limit_drag`] / [`color_motion`] / [`color_release`],
 //!   [`update_pan`], [`wheel_viewport`] / [`wheel_camera_zoom`],
 //!   [`zoom_to_selection`], [`selector_bounds`], [`is_degenerate_selector`],
-//!   [`raster_pixel`], [`pointer_latch`], [`InteractionDefaults`].
+//!   [`raster_pixel`], [`pointer_latch`], [`InteractionDefaults`] and
+//!   [`within_click_radius`] (the one click-versus-drag rule).
 //! * [`scene`] — [`SelectorSceneOwner::build`]: every selector and the colour
 //!   limits as lines, markers and labels (with their formatted numbers and
 //!   stacked label slots), in data coordinates of the [`SelectorTarget`] axes.
@@ -68,7 +69,7 @@
 //!    gesture; [`SelectorStep`] → preview + UPDATED, or cancel); colour →
 //!    [`color_motion`] (preview the candidate).
 //! 4. Release: middle on a pan → [`update_pan`], clear, commit the candidate
-//!    viewport; pick → [`is_pick_click`]; colour → [`color_release`];
+//!    viewport; pick → [`within_click_radius`]; colour → [`color_release`];
 //!    selector → [`selector_release`] ([`SelectorRelease`]: blank click
 //!    removes, `Commit` goes through [`SelectorController::commit_finished`]
 //!    and is announced COMMITTED, `Degenerate` removes or repaints; on an
@@ -99,11 +100,11 @@ pub use drag::{clamp, clamp_range, drag_numeric_range, dragged_value, stored_sta
 pub use engine::{area_drag_handle, pan_rectangle, range_endpoint_hit, AxesId, CameraAngles, ColorGesture, ColorLimitDrag,
                  OrbitGesture, PanGesture, PickGesture, PointerGesture, SelectorGesture};
 pub use gesture::{begin_color_limit_drag, cancel_selector_gesture, color_motion, color_release, drawn_bounds, event_canonical, hit_selector,
-                  is_degenerate_selector, is_pick_click, new_area_draft, selector_motion, selector_press, selector_release, ColorRelease,
+                  is_degenerate_selector, new_area_draft, selector_motion, selector_press, selector_release, ColorRelease,
                   SelectorMotion, SelectorRelease, SelectorStep,
                   pointer_latch, raster_pixel, require_stable_selector, selector_bounds, session_area_hit, threshold_gesture_on_histogram,
                   update_pan, wheel_camera_zoom, wheel_ticks, wheel_viewport, wheel_zoom, zoom_to_selection, ClickHistory,
-                  InteractionDefaults, RasterAction, SelectionZoom};
+                  within_click_radius, InteractionDefaults, RasterAction, SelectionZoom};
 pub use labels::{selector_number, selector_precision, series_identity, series_identity_repr};
 pub use scene::{ColorLimitState, Rgba, SampleValue, SceneKind, SelectorItemContext, SelectorLine, SelectorMarkers, SelectorPrimitive,
                 SelectorScene, SelectorSceneOwner, SelectorSceneStyle, SelectorTarget, SelectorText};

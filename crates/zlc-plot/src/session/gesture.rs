@@ -13,9 +13,9 @@ use crate::configuration::selectors::{NumericRange, SelectorKind, SelectorState,
 use crate::configuration::value::{py_strip, Value, ValueMap};
 use crate::interaction::engine::{AxesId, CameraAngles, ColorGesture, OrbitGesture, PanGesture, PickGesture, PointerGesture};
 use crate::interaction::gesture::{begin_color_limit_drag, cancel_selector_gesture, color_motion, color_release, event_canonical, hit_selector,
-                                  is_pick_click, selector_motion, selector_press, selector_release, session_area_hit, update_pan,
-                                  wheel_camera_zoom, wheel_ticks, wheel_viewport, zoom_to_selection, ColorRelease, SelectionZoom, SelectorRelease,
-                                  SelectorStep};
+                                  selector_motion, selector_press, selector_release, session_area_hit, update_pan,
+                                  wheel_camera_zoom, wheel_ticks, wheel_viewport, within_click_radius, zoom_to_selection, ColorRelease,
+                                  SelectionZoom, SelectorRelease, SelectorStep};
 use crate::interaction::pymath::sorted2;
 use crate::interaction::transform::AxisTransform;
 use crate::kinds::PlotKind;
@@ -151,7 +151,8 @@ impl PlotSession {
         let Some(button) = button else { return Ok(()) };
         let Some(transform) = transform else { return Ok(()) };
         let event_axes = self.axis_for_transform(transform);
-        let is_double = self.click_history.is_double_click(button, double, None, Some(pixel), now, &self.services.interaction);
+        let is_double = self.click_history.is_double_click(button, double, None, Some(pixel), now, &self.services.interaction,
+                                                           self.renderer.plan().device_pixel_ratio);
         self.cancel_gesture()?;
         let active = self.primary_axes();
         let on_active = event_axes.as_ref() == Some(&active);
@@ -213,14 +214,16 @@ impl PlotSession {
         let states = self.resolved_selector_snapshot()?.states();
         let projected = self.projected();
         let focused = self.scene.focused_facet_index.map(|i| i as u64);
-        let handle_radius = self.services.interaction.selector_handle_radius_px * self.renderer.plan().device_pixel_ratio;
+        let device_pixel_ratio = self.renderer.plan().device_pixel_ratio;
+        let handle_radius = self.services.interaction.selector_handle_radius_px * device_pixel_ratio;
+        let click_radius = self.services.interaction.click_radius(device_pixel_ratio);
         let hit = hit_selector(point, &states, |state| self.selector_axes(state) == event_axes, focused, transform,
                                self.services.interaction.selector_hit_radius_fraction, self.histogram(), |state| {
                                    let displayed = projected.display_selector_state(state)?;
                                    let SelectorValue::Area(area) = displayed.value else { return Ok(None) };
                                    session_area_hit(area, Some(pixel), transform, canvas, handle_radius)
                                })?;
-        let gesture = selector_press(point, pixel, hit, on_active, focused, transform, |state| self.selector_axes(state))?;
+        let gesture = selector_press(point, pixel, hit, on_active, focused, transform, click_radius, |state| self.selector_axes(state))?;
         if let Some(gesture) = gesture { self.scene.gesture = Some(PointerGesture::Selector(gesture)); }
         Ok(())
     }
@@ -378,7 +381,8 @@ impl PlotSession {
             PointerGesture::Pan(_) => Ok(()),
             PointerGesture::Pick(pick) => {
                 self.clear_gesture()?;
-                if !is_pick_click(pick.origin_px, pixel, &self.services.interaction) { return Ok(()); }
+                let click_radius = self.services.interaction.click_radius(self.renderer.plan().device_pixel_ratio);
+                if !within_click_radius(pick.origin_px, pixel, click_radius) { return Ok(()); }
                 if let Some((x, y)) = self.renderer.height_bars_pick(pixel.0, pixel.1) {
                     self.set_crosshair_selector(x, y)?;
                 } else if self.projected().context().selector_state(SelectorKind::Crosshair).is_some() {

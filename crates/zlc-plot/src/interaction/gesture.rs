@@ -22,6 +22,11 @@ use super::transform::{Axis, AxisTransform, CanvasSize};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InteractionDefaults {
     pub double_click_interval_ms: i64,
+    /// The click radius, in logical pixels: how far a hand may wander and
+    /// still be where it was -- a press let go within it is a click, not a
+    /// drag, and two clicks within it are one place for a double click.
+    /// The plot engine's only click-versus-drag distance
+    /// ([`InteractionDefaults::click_radius`], [`within_click_radius`]).
     pub double_click_radius_px: f64,
     pub selector_hit_radius_fraction: f64,
     pub selector_handle_radius_px: f64,
@@ -34,6 +39,21 @@ impl Default for InteractionDefaults {
         Self { double_click_interval_ms: 500, double_click_radius_px: 6.0, selector_hit_radius_fraction: 0.035,
                selector_handle_radius_px: 10.0, wheel_zoom_factor: 1.1 }
     }
+}
+
+impl InteractionDefaults {
+    /// The click radius in the session's device pixels, at `device_pixel_ratio`.
+    pub fn click_radius(&self, device_pixel_ratio: f64) -> f64 { self.double_click_radius_px * device_pixel_ratio }
+}
+
+/// The plot engine's one click-versus-drag rule: a hand pressed at `origin`
+/// and now at `pixel` is still a click while it has gone no farther than
+/// `radius` (device pixels, [`InteractionDefaults::click_radius`]).  Every
+/// press that must tell a click from a drag asks this -- a selector press,
+/// a scene pick, a series or site lock, a timed double click -- so a hand's
+/// tremble is a click everywhere and a drag means the same everywhere.
+pub fn within_click_radius(origin: (f64, f64), pixel: (f64, f64), radius: f64) -> bool {
+    !(hypot(pixel.0 - origin.0, pixel.1 - origin.1) > radius)
 }
 
 /// The canonical extent a selector is held to, or `None` where the drawn
@@ -104,7 +124,10 @@ fn selector_point(gesture: &mut SelectorGesture, pixel: (f64, f64), canvas: Canv
 /// The selector gesture a left press arms once its point is read
 /// (`_on_button_press`): the selector `hit` holds, or, on the active axes
 /// only, a new Area from the press.  `selector_axes` resolves the axes a
-/// state is painted on (`_selector_axes`).
+/// state is painted on (`_selector_axes`).  `click_radius` is the click
+/// radius in device pixels ([`InteractionDefaults::click_radius`]): the
+/// press stays a click until the hand leaves it.
+#[allow(clippy::too_many_arguments)]
 pub fn selector_press(
     point: CrosshairPoint,
     pixel: (f64, f64),
@@ -112,6 +135,7 @@ pub fn selector_press(
     on_active_axes: bool,
     focused_facet: Option<u64>,
     transform: &AxisTransform,
+    click_radius: f64,
     selector_axes: impl FnOnce(&SelectorState) -> Option<AxesId>,
 ) -> Result<Option<SelectorGesture>> {
     let (state, handle) = match hit {
@@ -121,7 +145,7 @@ pub fn selector_press(
     };
     let Some(axes) = selector_axes(&state) else { return Ok(None) };
     Ok(Some(SelectorGesture { axes, transform: transform.clone(), kind: state.kind(), state, handle, origin: point, origin_px: pixel,
-                              reading: point, started: false, moved: false }))
+                              click_radius, reading: point, started: false, moved: false }))
 }
 
 /// What one move of a selector gesture asks of the session.
@@ -129,8 +153,9 @@ pub fn selector_press(
 pub enum SelectorStep {
     /// Nothing can be read under the hand: the candidate stays where it is.
     Unread,
-    /// Armed by the press, the hand still on the press pixel: no candidate,
-    /// no compose (a double click's first press must not flash an Area).
+    /// Armed by the press, the hand not yet out of the click radius: no
+    /// candidate, no compose (a click's tremble, or a double click's first
+    /// press, must not flash an Area).
     Armed,
     /// The controller no longer holds the drag: cancel the gesture.
     Cancel,
@@ -148,9 +173,10 @@ pub enum SelectorStep {
 pub struct SelectorMotion { pub started: bool, pub step: Result<SelectorStep> }
 
 /// Follow one move of a selector gesture (`_on_motion`'s selector path):
-/// the first move off the press pixel starts the controller's drag from the
-/// captured state, every move drags under the press transform's bounds and
-/// scales.
+/// the first move out of the click radius starts the controller's drag from
+/// the captured state (and from the press point, so the travel inside the
+/// radius is not lost), every move from then on drags under the press
+/// transform's bounds and scales, back inside the radius too.
 pub fn selector_motion(controller: &mut SelectorController, gesture: &mut SelectorGesture, pixel: (f64, f64), canvas: CanvasSize,
                        histogram: bool) -> SelectorMotion {
     if !gesture.moved { gesture.moved = gesture.leaves_press(pixel); }
@@ -180,11 +206,13 @@ fn drag_frame(gesture: &SelectorGesture, histogram: bool) -> DragFrame<'_> {
 /// (`_finish_selector_gesture`); the gesture is over in every case.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SelectorRelease {
-    /// A press let go on its own pixel on blank space without ever moving:
-    /// remove the committed selector of its kind, if any.  A click, not a
-    /// zero-size Area: no candidate, no preview.
+    /// A press on blank space let go without the hand ever leaving the
+    /// click radius: remove the committed selector of its kind, if any.  A
+    /// click, not a tiny Area: no candidate, no preview.
     BlankClick,
-    /// A press that never started, let go elsewhere: nothing.
+    /// A press that never started and is not a blank click -- a click on a
+    /// selector, or let go out of the click radius with no move between:
+    /// nothing.
     Abandoned,
     /// The controller no longer holds the drag: cancel the gesture.
     Cancel,
@@ -270,10 +298,12 @@ impl ClickHistory {
     /// Normalize native, browser-detail and timed middle/right double clicks
     /// (`_is_double_click`).  `browser_detail` is the browser click count
     /// (`None` where the event carries none or it is not a number);
-    /// `pixel` the event position (`None` where it has none); `now` the
-    /// monotonic clock in seconds.
+    /// `pixel` the event position in device pixels (`None` where it has
+    /// none), two clicks one place within the click radius at
+    /// `device_pixel_ratio`; `now` the monotonic clock in seconds.
+    #[allow(clippy::too_many_arguments)]
     pub fn is_double_click(&mut self, button: u8, explicit: bool, browser_detail: Option<i64>, pixel: Option<(f64, f64)>, now: f64,
-                           defaults: &InteractionDefaults) -> bool {
+                           defaults: &InteractionDefaults, device_pixel_ratio: f64) -> bool {
         if explicit || browser_detail.is_some_and(|detail| detail >= 2) {
             self.clicks.remove(&button);
             return true;
@@ -285,7 +315,7 @@ impl ClickHistory {
         };
         let interval = defaults.double_click_interval_ms as f64 / 1000.0;
         if let Some((then, previous_x, previous_y)) = self.clicks.get(&button).copied() {
-            if now >= then && now - then <= interval && hypot(x - previous_x, y - previous_y) <= defaults.double_click_radius_px {
+            if now >= then && now - then <= interval && within_click_radius((previous_x, previous_y), (x, y), defaults.click_radius(device_pixel_ratio)) {
                 self.clicks.remove(&button);
                 return true;
             }
@@ -388,19 +418,17 @@ pub fn begin_color_limit_drag(bounds: NumericRange, value: NumericRange, point_x
 fn reach(fraction: f64, span: f64) -> f64 { py_max(py_max(fraction * span, 1.0e-12 * span), f64::MIN_POSITIVE) }
 
 impl SelectorGesture {
-    /// Exact pixel inequality is the sole activation edge: no drag threshold.
-    pub fn leaves_press(&self, pixel: (f64, f64)) -> bool { pixel != self.origin_px }
+    /// The press becomes a drag once the hand leaves the click radius
+    /// ([`within_click_radius`]); until then it is a click and changes no
+    /// selector.  A tremble of a pixel or two is not a new Area.
+    pub fn leaves_press(&self, pixel: (f64, f64)) -> bool { !within_click_radius(self.origin_px, pixel, self.click_radius) }
 
-    /// A release that is a click on blank space: it removes the committed
-    /// selector of the same kind and creates nothing.
+    /// A release that is a click on blank space -- the hand never left the
+    /// click radius: it removes the committed selector of the same kind and
+    /// creates nothing.
     pub fn is_blank_click(&self, pixel: (f64, f64)) -> bool {
-        self.handle == DragHandle::New && !self.moved && pixel == self.origin_px
+        self.handle == DragHandle::New && !self.moved && !self.leaves_press(pixel)
     }
-}
-
-/// A scene press released within the double-click radius picks a bar.
-pub fn is_pick_click(origin_px: (f64, f64), pixel: (f64, f64), defaults: &InteractionDefaults) -> bool {
-    !(hypot(pixel.0 - origin_px.0, pixel.1 - origin_px.1) > defaults.double_click_radius_px)
 }
 
 /// An X range or Area without extent (`_is_degenerate_selector`).
