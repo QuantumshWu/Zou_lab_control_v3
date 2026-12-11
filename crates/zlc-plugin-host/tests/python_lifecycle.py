@@ -204,6 +204,7 @@ class Lifecycle(unittest.TestCase):
                     return {"count": 1}
                 run.prepared_node = types.SimpleNamespace(execute=execute)
                 run.context = RunContext(run)
+                run.stopper = host._Stopper(run)
                 run._main()
                 self.assertEqual([op for op, _ in calls], ["run.begin_terminal", *(["cleanup"] if writer else []), "run.finish"])
                 self.assertNotIn(run.run_id, instance.runs)
