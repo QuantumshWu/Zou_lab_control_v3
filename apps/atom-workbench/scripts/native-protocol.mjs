@@ -38,11 +38,6 @@ export function prepareNativeSolve(input){
   return {payload,respond};
 }
 
-/** The tweezer's trap of a scene, before any solve (src/solver-client.ts `trap`): the native payload of its solve
- * (prepareNativeSolve) asked for the worker's `trap` operation (main.rs), which the trap lane serves
- * (native-service-core.mjs `submit`). */
-export function prepareNativeTrap(input){return {...prepareNativeSolve(input).payload,op:'trap'};}
-
 /** A batch (a scan's points, each a solve's `{scene, options}`) mapped to the worker's `batch` operation: `payload`
  * its points' native payloads (prepareNativeSolve, each point's own); `refused` the points that map to none, with
  * why -- they end at once, the others run; `ended(k, outcome, request)` the stream's `point` event of the payload's

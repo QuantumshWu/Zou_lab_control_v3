@@ -165,6 +165,42 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 });
 // Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
+// The tweezer's inspector: under its beam's rows three greyed trap frequencies and 阱深, in that order, each a number
+// computed by the page (no solver here) with what it is in its tip, the depth's unit picker live (mK first, then μK);
+// its power and its waist edited and the depth's unit switched, nothing in the inspector moves.
+await check('the tweezer picked', FRAME, async () => click(document.querySelector('.scene-object .object-select[data-object-kind="tweezer"]')));
+const TRAP_ROWS = ['阱频 x', '阱频 y', '阱频 z', '阱深'];
+function trapRowsRead(when) {
+  const rows = TRAP_ROWS.map(words => field(words));
+  if (rows.some(row => !row)) { failures.push(`${when}: the trap rows are not ${TRAP_ROWS.join(', ')} (${rows.map(row => !!row)})`); return; }
+  if (rows.some((row, k) => k && !(rows[k - 1].compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) || row.parentElement !== rows[0].parentElement))
+    failures.push(`${when}: the trap rows are not in order in one section`);
+  for (const [k, row] of rows.entries()) {
+    const input = row.querySelector('input');
+    if (!input?.disabled) failures.push(`${when}: ${TRAP_ROWS[k]} is not greyed`);
+    if (!/^≈ \d/.test(input?.value ?? '')) failures.push(`${when}: ${TRAP_ROWS[k]} reads "${input?.value}", not a number`);
+    if (!input?.title) failures.push(`${when}: ${TRAP_ROWS[k]} has no tip`);
+  }
+  const unit = rows[3].querySelector('select.unit-picker');
+  if (!unit || unit.disabled || [...unit.options].map(option => option.value).filter(Boolean).join(',') !== 'mK,μK') failures.push(`${when}: 阱深's unit picker is not live with mK, μK`);
+}
+trapRowsRead('the tweezer picked');
+if (field('阱深')?.querySelector('select.unit-picker')?.value !== 'mK') failures.push('阱深 is not shown in mK first');
+const depthShown = () => field('阱深')?.querySelector('input')?.value;
+for (const [words, digits] of [['功率', '7.2512345'], ['束腰', '1.2345678']]) {
+  const before = depthShown();
+  await check(`the tweezer ${words} with more digits`, [...FRAME, ...INSPECTOR], async () => {
+    const input = field(words)?.querySelector('input');
+    input.focus(); input.value = digits; input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.blur();
+  });
+  if (depthShown() === before) failures.push(`阱深 did not follow the tweezer's ${words} (${before})`);
+  trapRowsRead(`the tweezer ${words} edited`);
+}
+for (const [index, unitName] of [[1, 'μK'], [0, 'mK']]) {
+  await check(`the trap depth unit switched to ${unitName}`, [...FRAME, ...INSPECTOR], async () => treePick(field('阱深')?.querySelector('select.unit-picker'), index));
+  if (field('阱深')?.querySelector('select.unit-picker')?.value !== unitName) failures.push(`阱深's unit did not switch to ${unitName}`);
+}
+trapRowsRead('the depth unit switched');
 // What looks right (desktop/ui/tests/visual_invariants.js, loaded before this page's checks): on every page, its
 // disclosures open, no texts overlap, every control's text and every editor centred, words side by side on one baseline.
 for (const words of ['能级与跃迁', '布居演化', '方向与偏振']) {

@@ -1,63 +1,75 @@
-// The tweezer's trap frequencies in its inspector, greyed under its beam's rows (ui-design.md §6.21), live as the scene is
-// edited: the engine's own trap search (rust-solver motion-solve setup.rs `tweezer_trap`) on the trap light alone, for
-// the reported trap's reference state -- the tweezer's trap, before any solve; the trap a solve reports adds the other
-// light's shift. Asked after a pause in the edits, one request at a time; an answer for inputs that have changed since is
-// never shown.
-import {solveRefusal} from './tweezer.js';
-import type {DynamicsSettings,Scene} from './types.js';
+// The tweezer's trap frequencies and depth in its inspector, greyed under its beam's rows (ui-design.md §6.21), computed
+// by the page from the scene as it stands: the tweezer alone at its focus. Its depth U0 is the static light shift the
+// levels chart draws for it (spectroscopy.ts: D1/D2 rotating and counter-rotating, the states outside the model and the
+// Rb+ core, all orders) of the chief initial ground state -- the one of largest initial population, the first of equal
+// ones in the model's order, as the motion engine takes the reference state of its trap (rust-solver motion-solve
+// setup.rs `chief_of`) --, at the scene's field. Its frequencies are the paraxial Gaussian beam's curvature at the focus
+// (the engine's beam, motion-atom field.rs): k = 4U0/w0^2 across the beam, 2U0/z_R^2 along it, z_R = k_l w0^2/2,
+// turned onto the lab axes, w_a = sqrt(K_aa/m). The trap the motion solve reports adds the other light's shift.
+import type {DynamicsSettings,Scene,TemperatureUnit} from './types.js';
+import {resolveInitialState} from './types.js';
+import {RB87,laserFrequencyMHz} from './physics.js';
+import {laserWaistUm} from './laser-intensity.js';
+import {directionVector} from './direction.js';
+import {MOTION_FRAME} from './motion.js';
+import {spectroscopyAnalysis,staticModelBackground} from './spectroscopy.js';
+import {initialPopulations} from './full-master-model.js';
+import {tweezerRefusal} from './tweezer.js';
+import {MHZ_PER_MK} from './frequency-value.js';
+import {TEMPERATURE_UK} from './temperature.js';
 
-/** The pause after the last edit before the trap is asked for (ms). */
-export const TRAP_PAUSE_MS=150;
-/** The tweezer's trap: ω/2π on the lab axes x, y, z (kHz), or why there is none. */
-export type TrapReading={kHz:readonly number[]}|{refusal:string};
+/** The tweezer's trap: w/2pi on the lab axes x, y, z (kHz) and its depth U0/k_B (uK). */
+export type Trap={kHz:readonly number[];depthUK:number};
+/** The trap, or why there is none. */
+export type TrapReading=Trap|{refusal:string};
 /** What the rows are: their tip. */
-export const TRAP_TIP='光镊单独的阱（不含其它光的光移）：参考态（初态中布居最大的基态）在阱底处的各轴阱频 ω/2π。求解后报告的阱含其它光。';
+export const TRAP_TIP='光镊单独（不含其它光）在焦点处的各轴阱频 ω/2π，参考态为初态中布居最大的基态。';
+/** What the depth's row is: its tip. */
+export const TRAP_DEPTH_TIP='光镊单独（不含其它光）在焦点处的阱深 U₀/k_B，参考态为初态中布居最大的基态。';
+/** The depth's units; the first is the one shown first. */
+export const TRAP_DEPTH_UNITS:readonly TemperatureUnit[]=['mK','μK'];
+const H=6.62607015e-34,C=299792458;
 
-/** One axis's frequency (kHz, `axis` 0, 1, 2 for x, y, z), or null where there is no trap or none yet. */
-export function trapKHz(reading:TrapReading|undefined,axis:number):number|null{
-  return reading&&'kHz' in reading?reading.kHz[axis]!:null;
+/** One axis's frequency (kHz, `axis` 0, 1, 2 for x, y, z), or null where there is no trap. */
+export function trapKHz(reading:TrapReading,axis:number):number|null{return 'kHz' in reading?reading.kHz[axis]!:null;}
+/** The depth in `unit`, or null where there is no trap. */
+export function trapDepth(reading:TrapReading,unit:TemperatureUnit):number|null{return 'depthUK' in reading?reading.depthUK/TEMPERATURE_UK[unit]:null;}
+/** Why there is no trap, or `tip` where there is one. */
+export function trapReason(reading:TrapReading,tip:string):string{return 'refusal' in reading?reading.refusal:tip;}
+
+/** The reference state of the trap: the ground state of largest initial population, the first of equal ones in the
+ * model's basis order (motion-solve setup.rs `chief_of`), its id. */
+export function chiefState(scene:Scene,settings:DynamicsSettings):string{
+  const levels=staticModelBackground(scene).levels,populations=initialPopulations(resolveInitialState(settings),levels);
+  let chief=-1;levels.forEach((level,i)=>{if(level.manifold==='ground'&&populations[i]!>0&&(chief<0||populations[i]!>populations[chief]!))chief=i;});
+  if(chief<0)throw new Error('初态不在基态上，光镊的阱没有参考态。');
+  return levels[chief]!.id;
 }
-
-export class TrapFrequencies {
-  /** What is shown: the last answer (none before the first) -- the frequencies, or why there is no trap. */
-  reading:TrapReading|undefined;
-  /** The inputs have changed since `reading`'s: shown dimmed until their own answer. */
-  pending=false;
-  /** The inputs as they stand: their key and what is asked with them. */
-  private wanted:{key:string;scene:Scene;settings:DynamicsSettings}|undefined;
-  /** The key of the request in flight, and of what is shown. */
-  private asking:string|undefined;private shown:string|undefined;
-  private timer=0;
-  /** `ask` the engine's trap of a scene (solver-client.ts `trap`): the frequencies, or a rejection with its reason.
-   * `changed`: `reading` or `pending` has changed (the rows re-read them). */
-  constructor(private readonly ask:(scene:Scene,settings:DynamicsSettings)=>Promise<readonly number[]>,private readonly changed:()=>void=()=>{}){}
-  /** The scene as it now stands, `key` what its trap depends on (dynamics-cache-key.ts `trapInputsKey`). A scene
-   * without a tweezer to hold the atom (tweezer.ts `solveRefusal`), or whose inputs cannot be read, asks for nothing
-   * and says why at once. */
-  update(scene:Scene,settings:DynamicsSettings,key:(scene:Scene,settings:DynamicsSettings)=>string):void{
-    let inputs:string,refusal='';
-    try{inputs=key(scene,settings);refusal=solveRefusal(scene);}catch(error){refusal=error instanceof Error?error.message:String(error);inputs=`refused:${refusal}`;}
-    if(inputs===this.wanted?.key)return;
-    clearTimeout(this.timer);this.timer=0;
-    this.wanted={key:inputs,scene:structuredClone(scene),settings:structuredClone(settings)};
-    if(refusal){this.show({refusal},inputs);return;}
-    // Back to the inputs shown (an edit undone before its pause ended): their reading stands.
-    const pending=inputs!==this.shown;
-    if(pending!==this.pending){this.pending=pending;this.changed();}
-    if(!pending)return;
-    this.timer=window.setTimeout(()=>{this.timer=0;void this.next();},TRAP_PAUSE_MS);
-  }
-  /** Asks for the inputs as they stand, unless asked already or a request is in flight (its end asks again). */
-  private async next():Promise<void>{
-    const wanted=this.wanted;
-    if(!wanted||this.asking!==undefined||this.timer||wanted.key===this.shown)return;
-    this.asking=wanted.key;
-    let reading:TrapReading;
-    try{reading={kHz:await this.ask(wanted.scene,wanted.settings)};}catch(error){reading={refusal:error instanceof Error?error.message:String(error)};}
-    this.asking=undefined;
-    if(this.wanted?.key===wanted.key)this.show(reading,wanted.key);else void this.next();
-  }
-  private show(reading:TrapReading,key:string):void{
-    this.shown=key;this.pending=false;this.reading=reading;this.changed();
-  }
+/** The last trap computed and what it was computed from: the inspector's four rows read one computation. */
+let last:{key:string;reading:TrapReading}|undefined;
+/** The tweezer's trap of a scene (see the head of this file), or why there is none: the tweezer off or dark
+ * (tweezer.ts `tweezerRefusal`), too near a resonance for a static shift (the levels chart's rule, spectroscopy.ts
+ * `STATIC_MIXING_LIMIT`, `OUTSIDE_GAP_MHZ`), or repulsive. Kept for the inputs it depends on: the field, the light (the
+ * other lasers set the model basis the chief state is read in) with what their frequencies follow, and the initial
+ * state. */
+export function tweezerTrap(scene:Scene,settings:DynamicsSettings):TrapReading{
+  const key=JSON.stringify([scene.fields,scene.tweezer,scene.lasers,scene.referenceFrequencies,scene.references,settings.initialStateId,settings.initialState]);
+  if(last?.key!==key)last={key,reading:computedTrap(scene,settings)};
+  return last.reading;
+}
+function computedTrap(scene:Scene,settings:DynamicsSettings):TrapReading{
+  try{
+    const refusal=tweezerRefusal(scene);if(refusal)return {refusal};
+    const beam=scene.tweezer.beam,chief=chiefState(scene,settings);
+    // The tweezer alone: its static shift is the only one the analysis draws.
+    const alone:Scene={...scene,lasers:scene.lasers.map(l=>({...l,showLightShift:false})),tweezer:{...scene.tweezer,beam:{...beam,showLightShift:true}}};
+    const analysis=spectroscopyAnalysis(alone,undefined,false),spectroscopy=analysis.spectroscopy!;
+    if(spectroscopy.status==='unresolved')return {refusal:`光镊的静态光移不成立：${spectroscopy.warnings?.[0]??''}`};
+    const depthMHz=-(analysis.ground.find(level=>level.id===chief)!.starkShiftMHz!);
+    if(!(depthMHz>0))return {refusal:'光镊不约束原子：参考态在焦点处的光移是排斥的。'};
+    const waist=laserWaistUm(beam)*1e-6,rayleigh=Math.PI*laserFrequencyMHz(beam)*1e6*waist*waist/C,depthJ=depthMHz*1e6*H;
+    const across=4*depthJ/(waist*waist),along=2*depthJ/(rayleigh*rayleigh),k=directionVector(scene.fields,beam.direction);
+    const n=MOTION_FRAME.map(axis=>axis[0]*k[0]+axis[1]*k[1]+axis[2]*k[2]);
+    return {kHz:n.map(c=>Math.sqrt((across*(1-c*c)+along*c*c)/RB87.massKg)/(2*Math.PI)/1e3),depthUK:depthMHz/MHZ_PER_MK*1e3};
+  }catch(error){return {refusal:error instanceof Error?error.message:String(error)};}
 }

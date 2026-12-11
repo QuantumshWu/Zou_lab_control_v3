@@ -23,10 +23,5 @@ export function trajectoryInputsKey(scene:Scene,settings:DynamicsSettings):strin
   return JSON.stringify({mean:meanInputsKey(scene,settings),durationUs:settings.durationUs,samples:settings.samples,
     ...(motion?{motion,waists:waists(scene)}:{})});
 }
-/** What the tweezer's trap depends on (trap-frequency.ts): a trajectory's inputs and every beam's waist, with the motion
- * on or off -- the trap is the tweezer's Gaussian beam either way. */
-export function trapInputsKey(scene:Scene,settings:DynamicsSettings):string {
-  return JSON.stringify({trajectory:trajectoryInputsKey(scene,settings),waists:waists(scene)});
-}
 /** Each beam's waist (a Gaussian beam's profile; none for a plane wave). */
 function waists(scene:Scene):(number|null)[]{return lights(scene).filter(l=>l.enabled).map(l=>l.intensityMode==='intensity'?null:laserWaistUm(l));}
