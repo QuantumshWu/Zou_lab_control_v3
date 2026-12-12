@@ -274,9 +274,11 @@ export class SpinBox {
     this.refresh();
   }
 
-  // The chips and digits are fitted together, a frame after what changed
-  // them: every box read first, then every box written, so a form of number
-  // boxes costs one layout however many it holds. A box resized is fitted in
+  // The chips and digits are fitted together once what changed them has run,
+  // before the frame paints (a microtask: a box written is never painted with
+  // its raw digits first -- "2.7120002302858968", then "≈ 2.712" a frame
+  // later, read as a jump): every box read first, then every box written, so a
+  // form of number boxes costs one layout however many it holds. A box resized is fitted in
   // the frame that resized it (the observer runs after that frame's layout,
   // which then lays the chips out again), not a frame later.
   private static owners = new WeakMap<Element, SpinBox>();
@@ -287,7 +289,7 @@ export class SpinBox {
   private static pending = new Set<SpinBox>();
   private static measure: CanvasRenderingContext2D | null = null;
   private static queue(spin: SpinBox): void {
-    if (!SpinBox.pending.size) requestAnimationFrame(() => SpinBox.fit());
+    if (!SpinBox.pending.size) queueMicrotask(() => SpinBox.fit());
     SpinBox.pending.add(spin);
   }
   private static fit(): void {
