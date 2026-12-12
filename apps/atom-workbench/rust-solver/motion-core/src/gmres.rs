@@ -35,6 +35,17 @@ pub trait Vector: Clone {
     fn zero(&self) -> Self;
     /// The complex numbers held (the work's count).
     fn size(&self) -> usize;
+    /// self made orthogonal to the orthonormal `basis`; returns its components along each, ⟨q_i, self⟩ before
+    /// (modified Gram–Schmidt, one sweep).
+    fn orthogonalize(&mut self, basis: &[Self]) -> Vec<C64> {
+        let mut h = Vec::with_capacity(basis.len());
+        for q in basis {
+            let c = q.dot(self);
+            self.axpy(-c, q);
+            h.push(c);
+        }
+        h
+    }
 }
 
 impl Vector for Vec<C64> {
@@ -106,6 +117,57 @@ impl Vector for Vec<Vec<C64>> {
     fn size(&self) -> usize {
         self.iter().map(Vec::len).sum()
     }
+    /// Classical Gram–Schmidt twice (as orthogonal as modified Gram–Schmidt to the rounding, Giraud et al. 2005),
+    /// each sweep over the blocks in parallel: the components of every basis vector at once, then the update, each
+    /// block of every basis vector read once a sweep.
+    fn orthogonalize(&mut self, basis: &[Self]) -> Vec<C64> {
+        use rayon::prelude::*;
+        let m = basis.len();
+        let mut h = vec![C64::ZERO; m];
+        let len = basis.iter().map(Vec::len).max().unwrap_or(0).max(self.len());
+        self.resize(len, Vec::new());
+        for _ in 0..2 {
+            let me = &*self;
+            let c = (0..len)
+                .into_par_iter()
+                .filter(|&b| !me[b].is_empty())
+                .fold(
+                    || vec![C64::ZERO; m],
+                    |mut c, b| {
+                        for (ci, q) in c.iter_mut().zip(basis) {
+                            if let Some(qb) = q.get(b).filter(|x| !x.is_empty()) {
+                                *ci = qb.iter().zip(&me[b]).fold(*ci, |s, (p, x)| s.mul_add(p.conj(), *x));
+                            }
+                        }
+                        c
+                    },
+                )
+                .reduce(|| vec![C64::ZERO; m], |mut a, b| {
+                    a.iter_mut().zip(&b).for_each(|(x, y)| *x = *x + *y);
+                    a
+                });
+            self.par_iter_mut().enumerate().for_each(|(b, w)| {
+                for (ci, q) in c.iter().zip(basis) {
+                    let Some(qb) = q.get(b).filter(|x| !x.is_empty()) else { continue };
+                    if *ci == C64::ZERO {
+                        continue;
+                    }
+                    if w.is_empty() {
+                        w.resize(qb.len(), C64::ZERO);
+                    }
+                    let a = -*ci;
+                    for (p, x) in w.iter_mut().zip(qb) {
+                        *p = p.mul_add(a, *x);
+                    }
+                }
+            });
+            h.iter_mut().zip(&c).for_each(|(x, y)| *x = *x + *y);
+        }
+        while self.last().is_some_and(|b| b.is_empty()) {
+            self.pop();
+        }
+        h
+    }
 }
 
 /// Where GMRES stops (module documentation).
@@ -154,12 +216,8 @@ pub fn gmres<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, V, Work), String>
         let (z, mut w, w_op) = step(&basis[j])?;
         work += w_op;
         solved.push(z);
-        let mut column = vec![C64::ZERO; j + 2];
-        for i in 0..=j {
-            let h = basis[i].dot(&w);
-            column[i] = h;
-            w.axpy(-h, &basis[i]);
-        }
+        let mut column = w.orthogonalize(&basis[..=j]);
+        column.push(C64::ZERO);
         let below = w.norm();
         column[j + 1] = C64::real(below);
         work += Work(2.0 * (j + 1) as f64 * len as f64 * COMPLEX + len as f64 * (COMPLEX + 1.0) + DIVISION);

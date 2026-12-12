@@ -53,3 +53,40 @@ fn gmres_stops_at_a_breakdown_exactly() {
     assert_eq!(g.x[0], C64::real(4.0) / C64::new(2.0, 1.0));
     assert!(g.x[1..].iter().all(|x| *x == C64::ZERO));
 }
+
+/// The blocked vectors' orthogonalization (classical Gram–Schmidt twice, in parallel over the blocks) against the
+/// one-sweep modified Gram–Schmidt on the same numbers laid out flat: the same components and the same remainder to
+/// rounding, the remainder orthogonal to the basis, blocks the vector lacks made where a basis vector has them, and
+/// trailing empty blocks let go.
+#[test]
+fn blocked_orthogonalization_matches_modified_gram_schmidt() {
+    let (blocks, size, m) = (7, 5, 4);
+    let entry = |seed: usize, i: usize| C64::new(((seed * 31 + i * 7) as f64).sin(), ((seed * 17 + i * 3) as f64).cos());
+    // Basis vectors with some empty blocks; orthonormalized flat by modified Gram–Schmidt.
+    let mut flat: Vec<Vec<C64>> = Vec::new();
+    for k in 0..m {
+        let mut v: Vec<C64> = (0..blocks * size).map(|i| if (i / size + k) % 3 == 0 { C64::ZERO } else { entry(k, i) }).collect();
+        v.orthogonalize(&flat);
+        let norm = v.norm();
+        v.scale(1.0 / norm);
+        flat.push(v);
+    }
+    let block = |v: &Vec<C64>| -> Vec<Vec<C64>> { (0..blocks).map(|b| v[b * size..(b + 1) * size].to_vec()).map(|x| if x.iter().all(|z| *z == C64::ZERO) { Vec::new() } else { x }).collect() };
+    let basis: Vec<Vec<Vec<C64>>> = flat.iter().map(block).collect();
+    // The vector: nonzero only on the first two blocks.
+    let x: Vec<C64> = (0..blocks * size).map(|i| if i < 2 * size { entry(9, i) } else { C64::ZERO }).collect();
+    let (mut a, mut b) = (x.clone(), vec![x[..size].to_vec(), x[size..2 * size].to_vec()]);
+    let ha = a.orthogonalize(&flat);
+    let hb = b.orthogonalize(&basis);
+    let scale = x.norm();
+    for (p, q) in ha.iter().zip(&hb) {
+        assert!((*p - *q).norm_sqr().sqrt() <= 64.0 * UNIT_ROUNDOFF * scale, "component {p:?} against {q:?}");
+    }
+    let bf: Vec<C64> = (0..blocks).flat_map(|k| b.get(k).filter(|x| !x.is_empty()).cloned().unwrap_or_else(|| vec![C64::ZERO; size])).collect();
+    let err = a.iter().zip(&bf).map(|(p, q)| (*p - *q).norm_sqr()).sum::<f64>().sqrt();
+    assert!(err <= 64.0 * UNIT_ROUNDOFF * scale, "remainder differs by {err:e}");
+    for q in &basis {
+        assert!(q.dot(&b).norm_sqr().sqrt() <= 64.0 * UNIT_ROUNDOFF * scale);
+    }
+    assert!(b.len() > 2 && b.last().is_some_and(|x| !x.is_empty()));
+}

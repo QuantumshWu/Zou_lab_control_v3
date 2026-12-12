@@ -10,5 +10,7 @@ crate-type = ["rlib"]
 [dependencies]
 # float_roundtrip: numbers parse to the exact double JSON.stringify wrote.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# The blocked vectors' orthogonalization runs over the blocks in parallel.
+rayon = "=1.12.0"
 
 [dev-dependencies]
