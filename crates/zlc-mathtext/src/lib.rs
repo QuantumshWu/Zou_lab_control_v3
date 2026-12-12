@@ -1,5 +1,6 @@
 //! Byte-exact Rust port of Matplotlib 3.10.8's mathtext (`_mathtext.py`,
-//! `mathtext.py`) for the `dejavusans` fontset, over `zlc-text`'s FT2Font.
+//! `mathtext.py`) for the `dejavusans` fontset, over `zlc-text`'s FT2Font; and its
+//! `custom` fontset ([`Custom`]), whose faces may each ask fallback fonts for what they lack.
 //!
 //! [`MathText`] answers the three questions a renderer asks of a mathtext string:
 //!
@@ -14,7 +15,7 @@
 //! returns: it serves the `default`/`regular` faces and the text outside `$`), the
 //! size in points and the dpi. Matplotlib's rc state is fixed by [`Config`]:
 //! `mathtext.fontset` = `dejavusans` (whose fallback is STIX sans regardless of
-//! `mathtext.fallback`), `mathtext.default` = `it`, the raster load flags of
+//! `mathtext.fallback`) or `custom` ([`Config::custom`]), `mathtext.default` = `it`, the raster load flags of
 //! `text.hinting` and the font manager's `text.hinting_factor` / `text.kerning_factor`.
 //!
 //! Text that Matplotlib rejects is [`Error::Syntax`] / [`Error::UnknownSymbol`] (it raises
@@ -56,7 +57,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use fonts::{FontMetrics, MathFontFile};
+pub use fonts::{Custom, Fallback, FontMetrics, MathFontFile};
 use fonts::{FontCache, FontId, FontStore, Fontset};
 use node::{ListNode, Output, pymax, pymin, ship};
 
@@ -122,12 +123,14 @@ pub struct Config {
     pub cache_entries: usize,
     /// Loaded glyphs (all faces) beyond which every face is cleared.
     pub glyph_limit: usize,
+    /// `mathtext.fontset: custom` and its faces; None is `dejavusans`.
+    pub custom: Option<Custom>,
 }
 
 impl Config {
     pub fn new(math_fonts_dir: impl Into<PathBuf>) -> Self {
         Self { math_fonts_dir: math_fonts_dir.into(), hinting_factor: 8, kerning_factor: 0,
-            raster_load_flags: load_flags::FORCE_AUTOHINT, cache_entries: 512, glyph_limit: 20_000 }
+            raster_load_flags: load_flags::FORCE_AUTOHINT, cache_entries: 512, glyph_limit: 20_000, custom: None }
     }
 }
 
@@ -237,7 +240,8 @@ pub struct MathText {
 
 impl MathText {
     pub fn new(config: Config) -> Self {
-        let store = FontStore::new(config.math_fonts_dir.clone(), config.hinting_factor as std::ffi::c_long, config.kerning_factor);
+        let store = FontStore::new(config.math_fonts_dir.clone(), config.hinting_factor as std::ffi::c_long, config.kerning_factor,
+            config.custom.clone());
         let entries = config.cache_entries;
         Self { config, fonts: FontCache::new(store), parsed: Lru::new(entries), rasters: Lru::new(entries) }
     }

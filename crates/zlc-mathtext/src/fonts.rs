@@ -1,6 +1,7 @@
 //! Matplotlib's mathtext font classes for the `dejavusans` fontset: `DejaVuSansFonts`
 //! (a `UnicodeFonts`) with its `StixSansFonts` fallback, the `BakomaFonts` it borrows
-//! `\prime` from and that class's own `StixFonts` fallback. `_get_glyph`, `_get_info`,
+//! `\prime` from and that class's own `StixFonts` fallback; and for the `custom` fontset
+//! `UnicodeFonts` itself, its faces and fallback fontset given by [`Custom`]. `_get_glyph`, `_get_info`,
 //! `get_kern`, `get_xheight` and the sized alternatives follow `_mathtext.py` line by
 //! line, including which call sets a font's size: kerning reads the size a face was
 //! last set to, so the order of `set_size` calls is part of the result.
@@ -122,11 +123,46 @@ impl MathFontFile {
     }
 }
 
+/// `mathtext.fontset: custom`, Matplotlib's `UnicodeFonts`: the files `findfont` finds for
+/// `mathtext.rm` .. `bfit` and the fontset `mathtext.fallback` names.
+///
+/// zlc's one addition is `fallbacks`: the fonts asked, in order, for a character a face lacks
+/// (the non-math font's too) before the fallback fontset is, as a text's FT2Font asks its
+/// fallback fonts. Matplotlib's mathtext asks the face alone; with no `fallbacks` this is its
+/// `UnicodeFonts`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Custom {
+    /// A face no font directory holds is `None`: its characters come from the fallback
+    /// fontset, and a script on it is refused, as Matplotlib refuses one in a font its
+    /// fontset lacks.
+    pub rm: Option<PathBuf>,
+    pub it: Option<PathBuf>,
+    pub bf: Option<PathBuf>,
+    pub sf: Option<PathBuf>,
+    pub tt: Option<PathBuf>,
+    pub cal: Option<PathBuf>,
+    pub bfit: Option<PathBuf>,
+    pub fallbacks: Vec<PathBuf>,
+    /// `mathtext.fallback` (`None`: Matplotlib's `None`, a missing character is drawn as ¤).
+    pub fallback: Option<Fallback>,
+}
+
+/// The `mathtext.fallback` fontsets the port has (`cm`'s sized alternatives are not ported).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fallback {
+    /// `stix`: `StixFonts`.
+    Stix,
+    /// `stixsans`: `StixSansFonts`.
+    StixSans,
+}
+
 /// Which of Matplotlib's font classes a lookup runs in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
-    /// `DejaVuSansFonts`, the parser's fontset.
+    /// `DejaVuSansFonts`, the parser's fontset for `dejavusans`.
     DejaVuSans,
+    /// `UnicodeFonts`, the parser's fontset for `custom`.
+    Unicode,
     /// `StixSansFonts`, DejaVu's fallback.
     StixSans,
     /// `StixFonts`, BaKoMa's fallback.
@@ -162,11 +198,35 @@ pub(crate) struct FontStore {
     /// Paths as callers spelled them (canonicalizing touches the file system).
     by_request: HashMap<PathBuf, FontId>,
     math: HashMap<MathFontFile, FontId>,
+    /// The `custom` fontset's faces (None: `dejavusans`).
+    pub(crate) custom: Option<Custom>,
 }
 
 impl FontStore {
-    pub(crate) fn new(math_dir: PathBuf, hinting_factor: c_long, kerning_factor: i32) -> Self {
-        Self { math_dir, hinting_factor, kerning_factor, fonts: Vec::new(), by_path: HashMap::new(), by_request: HashMap::new(), math: HashMap::new() }
+    pub(crate) fn new(math_dir: PathBuf, hinting_factor: c_long, kerning_factor: i32, custom: Option<Custom>) -> Self {
+        Self { math_dir, hinting_factor, kerning_factor, fonts: Vec::new(), by_path: HashMap::new(), by_request: HashMap::new(),
+            math: HashMap::new(), custom }
+    }
+
+    /// `UnicodeFonts._get_font(name)` of a `mathtext.*` face: its file, if it has one.
+    fn custom_face(&mut self, name: FontName) -> Result<Option<FontId>, Error> {
+        let Some(custom) = &self.custom else { return Ok(None) };
+        let path = match name {
+            FontName::Rm => &custom.rm, FontName::It => &custom.it, FontName::Bf => &custom.bf, FontName::Sf => &custom.sf,
+            FontName::Tt => &custom.tt, FontName::Cal => &custom.cal, FontName::Bfit => &custom.bfit,
+            _ => return Ok(None),
+        };
+        match path.clone() { Some(path) => self.open(&path).map(Some), None => Ok(None) }
+    }
+
+    /// The first of the `custom` fontset's fallbacks that maps `code`.
+    fn custom_fallback_for(&mut self, code: u32) -> Result<Option<FontId>, Error> {
+        let paths = self.custom.as_ref().map(|custom| custom.fallbacks.clone()).unwrap_or_default();
+        for path in paths {
+            let id = self.open(&path)?;
+            if self.fonts[id].font.get_char_index(code as std::ffi::c_ulong, true)? != 0 { return Ok(Some(id)) }
+        }
+        Ok(None)
     }
 
     pub(crate) fn open(&mut self, path: &Path) -> Result<FontId, Error> {
@@ -351,11 +411,30 @@ impl<'a> Fontset<'a> {
         Self { cache, default_font, flags, seen: HashMap::new() }
     }
 
+    /// The parser's font class: `UnicodeFonts` for `custom`, else `DejaVuSansFonts`.
+    fn top(&self) -> Kind { if self.cache.store.custom.is_some() { Kind::Unicode } else { Kind::DejaVuSans } }
+
+    /// `UnicodeFonts._fallback_font` of the parser's font class.
+    fn fallback_kind(&self, kind: Kind) -> Option<Kind> {
+        match kind {
+            Kind::DejaVuSans => Some(Kind::StixSans),
+            Kind::Unicode => self.cache.store.custom.as_ref().and_then(|custom| custom.fallback).map(|fallback| match fallback {
+                Fallback::Stix => Kind::Stix,
+                Fallback::StixSans => Kind::StixSans,
+            }),
+            _ => None,
+        }
+    }
+
     /// `_get_font(name)` of the given font class (None where Matplotlib finds nothing).
     pub(crate) fn get_font(&mut self, kind: Kind, name: FontName) -> Result<Option<FontId>, Error> {
         use FontName::*;
         let file = match (kind, name) {
             (_, Default | Regular) => return Ok(Some(self.default_font)),
+            (Kind::Unicode, Rm | It | Bf | Sf | Tt | Cal | Bfit) => return self.cache.store.custom_face(name),
+            (Kind::Unicode, Ex) => MathFontFile::Cmex10,
+            // The STIX sized alternatives join the fontmap when the fallback is a StixFonts.
+            (Kind::Unicode, Size(size @ 0..=5)) if self.fallback_kind(Kind::Unicode).is_some() => MathFontFile::stix_size(size),
             (Kind::DejaVuSans, Rm | Sf | Size(0)) => MathFontFile::DejaVuSans,
             (Kind::DejaVuSans, It) => MathFontFile::DejaVuSansOblique,
             (Kind::DejaVuSans, Bf) => MathFontFile::DejaVuSansBold,
@@ -400,7 +479,7 @@ impl<'a> Fontset<'a> {
                 }
                 self.unicode_glyph(kind, name, class, sym)
             }
-            Kind::StixSans | Kind::Stix => self.unicode_glyph(kind, name, class, sym),
+            Kind::Unicode | Kind::StixSans | Kind::Stix => self.unicode_glyph(kind, name, class, sym),
             Kind::Bakoma => {
                 let in_fontmap = matches!(name, FontName::Cal | FontName::Rm | FontName::Tt | FontName::It
                     | FontName::Bf | FontName::Sf | FontName::Ex | FontName::Cm(_));
@@ -448,13 +527,15 @@ impl<'a> Fontset<'a> {
                 }
                 if self.char_index(id, code)? != 0 { found_symbol = true }
             }
+            // zlc's fallbacks: a face's missing character is asked of them before the fallback
+            // fontset (an absent face's characters are the fallback fontset's, as Matplotlib's).
+            if !found_symbol && kind == Kind::Unicode && font.is_some() && let Some(id) = self.cache.store.custom_fallback_for(code)? {
+                font = Some(id);
+                found_symbol = true;
+            }
         }
         if !found_symbol {
-            let fallback = match kind {
-                Kind::DejaVuSans => Some(Kind::StixSans),
-                _ => None,
-            };
-            if let Some(fallback) = fallback {
+            if let Some(fallback) = self.fallback_kind(kind) {
                 let fontname = if matches!(fontname, FontName::It | FontName::Regular) { FontName::Rm } else { fontname };
                 return self.get_glyph(fallback, fontname, class, sym);
             }
@@ -520,7 +601,7 @@ impl<'a> Fontset<'a> {
         -> Result<InfoId, Error> {
         let key = InfoKey { name, class, sym: sym.to_string(), fontsize: fontsize.to_bits(), dpi: dpi.to_bits() };
         if let Some(&id) = self.seen.get(&key) { return Ok(id) }
-        let (font, num, slanted) = self.get_glyph(Kind::DejaVuSans, name, class, sym)?;
+        let (font, num, slanted) = self.get_glyph(self.top(), name, class, sym)?;
         let stored = &mut self.cache.store.fonts[font];
         stored.font.set_size(fontsize, dpi)?;
         let load = LoadKey { font, num, fontsize: fontsize.to_bits(), dpi: dpi.to_bits(), flags: self.flags };
@@ -562,7 +643,7 @@ impl<'a> Fontset<'a> {
 
     /// `TruetypeFonts.get_xheight`.
     pub(crate) fn get_xheight(&mut self, name: FontName, fontsize: f64, dpi: f64) -> Result<f64, Error> {
-        let font = self.get_font(Kind::DejaVuSans, name)?
+        let font = self.get_font(self.top(), name)?
             .ok_or_else(|| Error::MatplotlibRaises(format!("AttributeError: get_xheight of font {name:?}, which the fontset lacks")))?;
         let stored = &mut self.cache.store.fonts[font];
         stored.font.set_size(fontsize, dpi)?;
@@ -592,13 +673,15 @@ impl<'a> Fontset<'a> {
 
     /// The family name `_get_font_constant_set` keys on.
     pub(crate) fn family_name(&mut self, name: FontName) -> Result<String, Error> {
-        let font = self.get_font(Kind::DejaVuSans, name)?
+        let font = self.get_font(self.top(), name)?
             .ok_or_else(|| Error::MatplotlibRaises(format!("AttributeError: font constants of font {name:?}, which the fontset lacks")))?;
         Ok(self.cache.store.fonts[font].family_name.clone())
     }
 
-    /// `get_sized_alternatives_for_symbol` (DejaVu defers to its StixSans fallback).
+    /// `get_sized_alternatives_for_symbol`: a fontset with a STIX fallback defers to it
+    /// (DejaVu always), one without has none.
     pub(crate) fn sized_alternatives(&mut self, name: FontName, sym: &str) -> Result<Vec<(FontName, String)>, Error> {
+        if self.fallback_kind(self.top()).is_none() { return Ok(vec![(name, sym.to_string())]) }
         let key = (name, sym.to_string());
         if let Some(found) = self.cache.alternatives.get(&key) { return Ok(found.clone()) }
         let fixed = match sym {
