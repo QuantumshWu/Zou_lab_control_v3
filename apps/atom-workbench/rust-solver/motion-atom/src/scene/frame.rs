@@ -23,6 +23,8 @@
 //! they are, the amplitudes being the same numbers in every candidate.
 //!
 //! # Settling
+//! The separation of the two ground frames supplies a fast axis only when closer to an inter-level
+//! transition than to zero. A slow beat remains explicit in the original frequency coordinates.
 //! Each state's θ is then moved, exactly, to the lattice point nearest its energy along φ (the ground levels' frames
 //! apart): by the whole number k_a = round((D_a − D_r)/φ) of φ's vector, D_a = E_a − θ_a its diagonal in the frame (E the
 //! request's H0), D_r the first ground state's. A level set from a laser of another line (a D1 pump beside a D2 repump)
@@ -424,10 +426,19 @@ impl Floquet {
             let v: Vec<i64> = high.2.iter().zip(&low.2).map(|(a, b)| a - b).collect();
             let p = splitter.primitive(&v);
             if p.iter().any(|x| x.num != 0) {
-                let phi: f64 = v.iter().zip(&values).map(|(&k, w)| k as f64 * w).sum();
-                assert!(phi.is_finite() && phi != 0.0, "the ground levels' frames apart by a nonzero frequency");
-                splitter.phi = Some((p, phi));
-                settle(&mut theta, &values, &scene.h0, &v, phi);
+                let phi = splitter.value(&p);
+                // Two drives on almost the same optical line can win the two levels separately.
+                // Their beat then represents a slow modulation, not the ground hyperfine splitting.
+                // A beat nearer zero than every inter-level gap stays explicit. Settling on such a
+                // beat can require billions of turns, beyond the integral coordinates of the fold.
+                let gap = (0..GROUND).flat_map(|a| (0..a).map(move |b| (a, b)))
+                    .filter(|&(a, b)| lev(&levels[a]) != lev(&levels[b]))
+                    .map(|(a, b)| (energies[a] - energies[b]).abs())
+                    .fold(f64::INFINITY, f64::min);
+                if gap > 0.0 && phi.abs() > 0.5 * gap {
+                    splitter.phi = Some((p, phi));
+                    settle(&mut theta, &values, &scene.h0, &v, phi);
+                }
             }
         }
         let state_fast = theta.iter().map(|t| splitter.split(t)).collect();

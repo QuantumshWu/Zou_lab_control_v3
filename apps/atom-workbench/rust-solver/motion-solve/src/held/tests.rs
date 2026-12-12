@@ -1,6 +1,6 @@
 use super::*;
 use crate::solve;
-use motion_atom::testing;
+use motion_atom::{testing, Beam, MEAN_HORIZONS_US};
 use motion_core::units::KERNEL_TOLERANCE;
 use motion_core::C64;
 use std::f64::consts::TAU;
@@ -9,14 +9,18 @@ fn index(r: &Request, label: &str) -> usize {
     r.states.iter().position(|l| l == label).expect("a state")
 }
 
+fn scale_field(beam: &mut Beam, strength: f64) {
+    for z in beam.coupling.data.iter_mut().chain(beam.counter_coupling.data.iter_mut()).chain(beam.field.iter_mut()) {
+        *z = z.scale(strength);
+    }
+}
+
 /// The scene `two-level-rest` held at the focus, its σ+ beam's field scaled by `strength`, the atom in `initial`.
 fn held(strength: f64, initial: &str) -> Request {
     let mut r = testing::scene("two-level-rest");
     r.temperature_uk = None;
     let probe = r.beams.iter_mut().find(|b| b.id == "probe").expect("the probe");
-    for z in probe.coupling.data.iter_mut().chain(probe.counter_coupling.data.iter_mut()).chain(probe.field.iter_mut()) {
-        *z = z.scale(strength);
-    }
+    scale_field(probe, strength);
     let start = index(&r, initial);
     r.initial_density.data.fill(C64::ZERO);
     r.initial_density[(start, start)] = C64::ONE;
@@ -114,6 +118,131 @@ fn held_long_time_mean_of_a_driven_closed_line_is_the_steady_state() {
     assert!((mean.populations[g] - (1.0 - closed)).abs() < 2.0 * KERNEL_TOLERANCE);
     assert!(mean.error < POPULATION_TARGET);
     assert!(s.populations.len() <= 1);
+}
+
+/// A π tweezer cannot couple D2 |3,+3⟩ to any ground state (|m| ≤ 2). Its population decays as exp(−ΓT),
+/// Γ the sum of the squared emission amplitudes to its only daughter |2,+2⟩. Give this test atom a lifetime of
+/// one second by scaling all emission amplitudes together so both standard means resolve the transient.
+#[test]
+fn held_means_keep_slow_decay_at_both_standard_horizons() {
+    let mut r = testing::scene("tweezer");
+    r.temperature_uk = None;
+    r.times_us.clear();
+    r.mean_horizons_us = MEAN_HORIZONS_US.to_vec();
+    let (g, e) = (index(&r, "ground-2-2"), index(&r, "D2-3-3"));
+    r.initial_density.data.fill(C64::ZERO);
+    r.initial_density[(e, e)] = C64::ONE;
+    let gamma: f64 = r.emission.iter().map(|c| c[(g, e)].norm_sqr()).sum();
+    let lifetime = 1e6;
+    let scale = 1.0 / (gamma * lifetime).sqrt();
+    for c in &mut r.emission {
+        for z in &mut c.data {
+            *z = z.scale(scale);
+        }
+    }
+    let s = solve(&r, &mut |_| {}).unwrap();
+    assert_eq!(s.means.len(), MEAN_HORIZONS_US.len());
+    for (mean, t) in s.means.iter().zip(MEAN_HORIZONS_US) {
+        let expected = (-t / lifetime).exp();
+        assert_eq!(mean.time_us, t);
+        assert!((mean.populations[e] - expected).abs() < 2.0 * KERNEL_TOLERANCE, "T {t}: {} against {expected}", mean.populations[e]);
+    }
+}
+
+fn second_tone(r: &mut Request, delta_mhz: f64) -> Beam {
+    r.frequencies_mhz.insert(2, r.frequencies_mhz[1] + delta_mhz);
+    for beam in &mut r.beams {
+        beam.frequency_index.insert(2, 0);
+    }
+    for form in &mut r.outside_forms {
+        form.frequency_index.insert(2, 0);
+    }
+    let mut copy = r.beams.iter().find(|b| b.id == "probe").unwrap().clone();
+    let mut form = r.outside_forms.iter().find(|f| f.frequency_index == copy.frequency_index).unwrap().clone();
+    copy.id = "other".into();
+    copy.frequency_index.swap(1, 2);
+    form.frequency_index = copy.frequency_index.clone();
+    r.outside_forms.push(form);
+    copy
+}
+
+/// A slow beat between two equal closed-line drives. At beat phase φ the squared Rabi frequency
+/// is 4 Ω² cos²(φ/2). The Bloch vector contracts at least at Γ/2, so the lag behind its frozen
+/// solution is at most 4 Ω |dφ/dt| / Γ² in vector norm (differentiate the steady equation).
+/// At 1 Hz this is negligible. Integrate the frozen excited share over a tenth and a full cycle.
+/// This checks the finite window as well as a nonzero beat that must remain a distinct axis.
+#[test]
+fn held_slow_beat_resolves_the_finite_window_at_both_horizons() {
+    let mut r = held(1.0, "ground-2-2");
+    // Suppress off-resonant depumping by the tweezer. At full power the atom leaks to
+    // F = 1 on this time scale and the closed-line formula does not apply.
+    scale_field(&mut r.beams[r.trap_beam], 1e-6);
+    let mut r = tuned(r, "ground-2-2", "D2-3-3", 0.0);
+    let e = index(&r, "D2-3-3");
+    let (omega, _, gamma) = transition(&r, "ground-2-2", "D2-3-3");
+    let beat = 1e-6;
+    let other = second_tone(&mut r, beat);
+    r.beams.push(other);
+    r.times_us.clear();
+    r.mean_horizons_us = MEAN_HORIZONS_US.to_vec();
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let a = (1.0 + 8.0 * (omega / gamma).powi(2)).sqrt();
+    let x = std::f64::consts::PI * beat * MEAN_HORIZONS_US[0];
+    let expected = [0.5 * (1.0 - (x.tan() / a).atan() / (a * x)), 0.5 * (1.0 - 1.0 / a)];
+    assert!(expected[0] - expected[1] > 0.001, "distinguishable means {expected:?}");
+    assert!(4.0 * omega * TAU * beat / gamma.powi(2) < KERNEL_TOLERANCE);
+    assert_eq!(s.means.len(), expected.len());
+    for (m, want) in s.means.iter().zip(expected) {
+        assert!((m.populations[e] - want).abs() < 2.0 * KERNEL_TOLERANCE, "T {}: {} against {want}", m.time_us, m.populations[e]);
+    }
+}
+
+/// At the normal tweezer power the ground F = 1 manifold is populated by off-resonant scattering.
+/// A one-hertz beat must stay explicit, and the trace pole must not swamp this slow transfer.
+#[test]
+fn held_slow_beat_with_tweezer_transfers_population_to_the_other_manifold() {
+    let mut r = tuned(held(1.0, "ground-2-2"), "ground-2-2", "D2-3-3", 0.0);
+    let other = second_tone(&mut r, 1e-6);
+    r.beams.push(other);
+    r.times_us.clear();
+    r.mean_horizons_us = MEAN_HORIZONS_US.to_vec();
+    let s = solve(&r, &mut |_| {}).unwrap();
+    let mut earlier = 0.0;
+    for mean in &s.means {
+        let pop = &mean.populations;
+        assert!(mean.error <= 1e-3, "T {}: error {}", mean.time_us, mean.error);
+        assert!((pop.iter().sum::<f64>() - 1.0).abs() < 1e-3);
+        assert!(pop.iter().all(|&p| p >= -1e-3 && p <= 1.0 + 1e-3));
+        let f1: f64 = r.states.iter().zip(pop).filter(|(s, _)| s.starts_with("ground-1-")).map(|(_, &p)| p).sum();
+        assert!(f1 > earlier + mean.error);
+        earlier = f1;
+    }
+}
+
+/// Two copies of the resonant σ+ drive on distinct axes of exactly the same frequency. At the focus their
+/// fields add or cancel. At the first peak of the doubled drive, both the trajectory and the mean must read
+/// Torrey's peak or zero according to their relative phase.
+#[test]
+fn held_equal_frequency_axes_preserve_interference_at_finite_time() {
+    let mut r = tuned(held(20.0, "ground-2-2"), "ground-2-2", "D2-3-3", 0.0);
+    let e = index(&r, "D2-3-3");
+    let (single, _, gamma) = transition(&r, "ground-2-2", "D2-3-3");
+    let omega = 2.0 * single;
+    let t = 0.5 * TAU / (omega * omega - gamma * gamma / 16.0).sqrt();
+    let peak = omega * omega / (2.0 * omega * omega + gamma * gamma) * (1.0 + (-0.75 * gamma * t).exp());
+    r.times_us = vec![0.0, t];
+    r.mean_horizons_us = vec![t];
+    let copy = second_tone(&mut r, 0.0);
+    for (sign, expected) in [(1.0, peak), (-1.0, 0.0)] {
+        let mut pair = r.clone();
+        let mut other = copy.clone();
+        scale_field(&mut other, sign);
+        pair.beams.push(other);
+        let s = solve(&pair, &mut |_| {}).unwrap();
+        for p in [s.populations[1][e], s.means[0].populations[e]] {
+            assert!((p - expected).abs() < 2.0 * KERNEL_TOLERANCE, "field sign {sign}: {p} against {expected}");
+        }
+    }
 }
 
 #[test]

@@ -8,16 +8,13 @@
 //! statistical error. The node, its slots and its channels are the step's own, and the rest generator is decomposed
 //! by the kernel's block eigen-decomposition (`motion_core::eig_blocks`).
 //!
-//! **The frame of the average.** A state's amplitude may be turned, ψ_s = e^{−if_s t}ψ′_s: the element b ← a of the
-//! slot Ω_k then oscillates at Ω_k − f_b + f_a and the rest diagonal loses f_s; the populations are the same. The
-//! turns are chosen so that the largest elements stand still: the elements between two states, of every slot,
-//! largest first, each put at rest where its two states are not yet tied (a largest spanning forest; a node of the
-//! rest slot alone keeps f = 0). What cannot be put at rest stays between the harmonics. It is a choice of how the
-//! same equation is split into its own part and the rest, made for the solve's cost only.
+//! **Frame.** Use the model frame throughout. All elements of a drive then share a displacement,
+//! and a pair of jump components has just one relative displacement. The states' frame rates
+//! enter only when an element is read in the laboratory.
 //!
 //! **The harmonics.** ρ(t) = Σ_v ρ_v(t)·e^{−iω_v t}, one ρ_v per frequency: v the integer vectors the displacements
 //! generate (a node whose elements all stand still has v = 0 alone), taken modulo the combinations whose frequency is
-//! exactly zero -- the quotient of the integer lattice by them. Two vectors apart by such a combination turn alike for
+//! exactly zero -- the quotient by the equal-axis relations described below. Two vectors apart by such a combination turn alike for
 //! all time, so they are one Fourier component of ρ(t): kept apart they would be the problem at every relative phase
 //! of the beams at once, where the scene has one. The combinations are read from the request's numbers exactly, never
 //! by comparing frequencies: two frequency axes with the same value bit for bit (`Model::same_frequency_axes`) make
@@ -27,48 +24,57 @@
 //!   (A X)_v = iω_v ρ_v − i(Ĝ₀ρ_v − ρ_vĜ₀†) + Σ_{d ≠ 0} [−iĜ_d ρ_{v − d} + iρ_{v + d}Ĝ_d†]
 //!             + Σ_c Σ_{e, e′} L_c⁽ᵉ⁾ ρ_{v − d_e + d_e′} L_c⁽ᵉ′⁾†,
 //! Ĝ_d the elements of displacement d in that frame, e the elements of a channel's components, each on its own
-//! displacement; X(0) = ρ(0) on v = 0. The populations are p_s(t) = Re Σ_v (ρ_v)_ss·e^{−iω_v t}. No harmonic is cut
-//! by a rule: a field holds the blocks that are not zero, a harmonic is registered when an element first reaches
-//! it, and a block below a solve's tolerance of its field is left out of a basis vector (a choice of the subspace,
-//! below).
+//! displacement; X(0) = ρ(0) on v = 0. The populations are p_s(t) = Re Σ_v (ρ_v)_ss·e^{−iω_v t}.
+//! A field stores its nonzero blocks. A shifted solve enlarges the trial support from its
+//! ground response and checks the leading solution at the edge (see `coarse`). The projection
+//! applies the original operator, including terms reaching outside that support.
 //!
 //! **The subspace and the reduced equation.** X(t) is taken in a subspace with the orthonormal basis Q: the reduced
 //! equation dy/dt = H·y, H = Q†AQ, y(0) = Q†X(0), with A applied to every basis vector exactly (the node's elements
 //! as they lie, in the model basis). Whatever the subspace, this is the Galerkin projection of the exact equation;
-//! the subspace decides only how fast it converges. Its vectors: X(0), then the resolvents (σ − A)⁻¹ of the last
-//! vector at the real shifts σ = 1/t, t on the decades from the shortest asked time to the longest, in turn (a
+//! the subspace decides only how fast it converges. Its vectors: X(0), then the resolvents (σ − A)⁻¹ at the real shifts
+//! σ = 1/t, on the decades from the longest asked time to the shortest, in turn (a
 //! rational Krylov space: each shift resolves the evolution at its own time scale). Where the outputs are read the
 //! trace's carrier (the identity on v = 0) joins the basis: A maps into the traceless fields, so H's carrier row is
 //! zero and the trace is conserved exactly.
 //!
-//! **The resolvent on the kernel's decomposition.** With Ĝ₀ = VΛW (W = V⁻¹) and ρ̃ = WρW†, the part of A without
+//! **Resolvents.** The first right hand side is the initial state. From each subsequent vector
+//! subtract its trace times that state. This leaves the conserved part in the subspace and
+//! avoids solving for another copy amplified by 1/σ. On coupled harmonics GMRES works on the
+//! left-preconditioned equations (`coarse`). The trace of block h in a solve with right hand
+//! side b is Tr(b_h)/(σ − iω_h). Adding a multiple of that identity to the system on both
+//! sides moves the trace pole out of the way without assuming a unique steady state.
+//!
+//! **An uncoupled block.** With Ĝ₀ = VΛW (W = V⁻¹) and ρ̃ = WρW†, the part of A without
 //! jumps is diagonal on each harmonic: (σ − A_free)_ab = σ − iω_v + i(λ_a − λ̄_b), its real part σ + (γ_a + γ_b)/2
 //! > 0. The jumps of one harmonic land on the rows R the channels land on (r of them): J = E·U, U the map of ρ̃ to
 //! the r × r landed block, E its embedding, so by the Woodbury identity (σ − A_free − J)⁻¹b = K b + K E M⁻¹ U K b,
-//! M = 1 − U K E an r² × r² matrix (K the diagonal inverse), factored once per shift and harmonic. The elements
-//! between harmonics are solved by GMRES preconditioned with that resolvent; a node whose elements all stand still
-//! needs none. A vector is solved to `KERNEL_TOLERANCE` of what it adds to the space (of the share the last vector
-//! added: a solve's error beyond that is all the next vector would be made of).
+//! M = 1 − U K E an r² × r² matrix (K the diagonal inverse), factored once per shift and harmonic.
 //!
 //! **The outputs.** H = SΘS⁻¹ (`motion_core::eig_no_kappa`): y(t) = S·e^{Θt}·S⁻¹y(0). A Ritz value with a positive
 //! real part is an artefact of the projection (the average is a contraction): it is reflected, Re θ → −Re θ, so
 //! that it cannot grow to a long time. The long-time mean p̄(T) is the state at T with each element's turning in
 //! the laboratory averaged over the run [0, T]: the element (s, s′) of the harmonic v turns at Ω = ω_v + f_s − f_s′
-//! (f the states' frame rates with the average's turns), and its weight is (1/T)∫₀ᵀ e^{−iΩt} dt =
+//! (f the states' frame rates in the model), and its weight is (1/T)∫₀ᵀ e^{−iΩt} dt =
 //! e^{−iΩT/2}·sinc(ΩT/2). An element that turns slowly against 1/T is read as it stands at T -- where beats are
 //! commensurate and a combination does not turn, its harmonics add at the scene's phases, as the trajectory sums
 //! them --, one that turns fast is averaged away, O(1/(ΩT)); between, the mean goes over continuously, with no
 //! judgement of which frequency is zero.
 //!
-//! **The error** of an output is its change between two consecutive readings (the readings' sizes grow by 2^{1/3},
+//! **The error** of a mean also includes the largest inner residual estimate (including the
+//! untrimmed check of the leading response, see `coarse`). The projection error is the change
+//! between two consecutive readings (the readings' sizes grow by 2^{1/3},
 //! each costing a decomposition of H): measured, per output. The run stops where every output's change is within
 //! `KERNEL_TOLERANCE`; where no shift adds a vector (the space is invariant: the reduced equation is exact); or
 //! where the change is no smaller than it was at half the space (more vectors do not lower it: the outputs stand
 //! with that change as their error). Beside it the reduced decomposition's rounding, per mode u times its condition
 //! ‖s_k‖‖l_k‖ times what the populations hold of it. Both are booked by the caller.
 
+mod band;
+mod coarse;
+
 use motion_core::units::{KERNEL_TOLERANCE, UNIT_ROUNDOFF};
-use motion_core::{eig_blocks, eig_no_kappa, gmres, larger, Lu, Mat, Stop, Vector, Work, C64};
+use motion_core::{eig_blocks, eig_no_kappa, larger, Lu, Mat, Vector, C64};
 use motion_model::Node;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -208,7 +214,7 @@ pub struct Mean {
     pub populations: Vec<f64>,
     /// The state at T without the laboratory frame's oscillations (n × n).
     pub density: Mat,
-    /// The populations' largest change between the last two passes.
+    /// Largest change over the last two readings plus the inner solve estimate.
     pub change: f64,
     /// The reduced decomposition's rounding at T.
     pub rounding: f64,
@@ -258,7 +264,7 @@ pub struct Average {
     lattice: Lattice,
     /// Per (shift, harmonic) the factored M.
     factors: HashMap<(usize, usize), Lu>,
-    /// The states' frame rates f_s with the average's turns (rad/µs).
+    /// The states' frame rates f_s with the model frame (rad/µs).
     rates: Vec<f64>,
     inner: usize,
 }
@@ -293,68 +299,20 @@ impl Average {
     /// The average of `node` (module documentation); `rates`: the states' frame rates (`Model::state_lab_rates`);
     /// `same`: per frequency axis the first axis of the same frequency (`Model::same_frequency_axes`), one entry per
     /// axis of the node's beats. Err where the rest generator's decomposition fails.
-    pub fn of(node: &Node, mut rates: Vec<f64>, same: &[usize]) -> Result<Average, String> {
+    pub fn of(node: &Node, rates: Vec<f64>, same: &[usize]) -> Result<Average, String> {
         let n = node.dimension();
         let nn = n * n;
         let beats = node.beats();
-        let axes = beats[0].coordinates.len();
-        // The states' turns (module documentation, "the frame of the average"): the elements between two states,
-        // largest first, each put at rest where its two states are not yet tied.
-        let mut edges: Vec<(f64, usize, usize, usize)> = Vec::new();
-        for k in 0..beats.len() {
-            let g = node.generator(k);
-            for b in 0..n {
-                for a in 0..n {
-                    if a != b && g[b * n + a] != C64::ZERO {
-                        edges.push((g[b * n + a].abs(), k, b, a));
-                    }
-                }
-            }
-        }
-        edges.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)).then(x.3.cmp(&y.3)));
-        let mut tied: Vec<usize> = (0..n).collect();
-        let mut turns: Vec<(Vec<i32>, f64)> = vec![(vec![0; axes], 0.0); n];
-        for &(_, k, b, a) in &edges {
-            if tied[b] == tied[a] {
-                continue;
-            }
-            // c_b − c_a = the element's beat: b's group turns by what is missing.
-            let shift: Vec<i32> = (0..axes).map(|i| beats[k].coordinates[i] + turns[a].0[i] - turns[b].0[i]).collect();
-            let rate = beats[k].value + turns[a].1 - turns[b].1;
-            let (from, to) = (tied[b], tied[a]);
-            for s in 0..n {
-                if tied[s] == from {
-                    turns[s].0.iter_mut().zip(&shift).for_each(|(c, d)| *c += d);
-                    turns[s].1 += rate;
-                    tied[s] = to;
-                }
-            }
-        }
-        for (f, turn) in rates.iter_mut().zip(&turns) {
-            *f += turn.1;
-        }
-        // The generator's elements by the displacement they make in that frame; the rest's diagonal less the turns.
         let mut lattice = Lattice::new(same);
         let mut parts: Vec<Vec<C64>> = vec![vec![C64::ZERO; nn]];
         for (k, beat) in beats.iter().enumerate() {
-            let g = node.generator(k);
-            for b in 0..n {
-                for a in 0..n {
-                    let x = g[b * n + a];
-                    if x == C64::ZERO {
-                        continue;
-                    }
-                    let vector: Vec<i32> = (0..axes).map(|i| beat.coordinates[i] - turns[b].0[i] + turns[a].0[i]).collect();
-                    let d = lattice.a_move(vector, beat.value - turns[b].1 + turns[a].1);
-                    if parts.len() <= d {
-                        parts.resize(d + 1, vec![C64::ZERO; nn]);
-                    }
-                    parts[d][b * n + a] += x;
-                }
+            let d = lattice.a_move(beat.coordinates.clone(), beat.value);
+            if parts.len() <= d {
+                parts.resize(d + 1, vec![C64::ZERO; nn]);
             }
-        }
-        for s in 0..n {
-            parts[0][s * n + s] = parts[0][s * n + s] - C64::real(turns[s].1);
+            for (out, &x) in parts[d].iter_mut().zip(node.generator(k)) {
+                *out += x;
+            }
         }
         let rest = Rows::of(n, &parts[0]);
         let mut slots = Vec::new();
@@ -371,30 +329,7 @@ impl Average {
         // own beat in that frame.
         let mut sums: Vec<HashMap<(u32, u32), C64>> = vec![HashMap::new()];
         let mut landed = vec![false; n];
-        let mut own: Vec<(Vec<i32>, f64)> = Vec::new();
-        let mut between: HashMap<(usize, usize), usize> = HashMap::new();
         for (ci, class) in node.classes().iter().enumerate() {
-            // Per component and element: its own beat's index in `own`.
-            let mut places: Vec<Vec<usize>> = Vec::with_capacity(class.components.len());
-            for a in &class.components {
-                let beat = &beats[a.slot as usize];
-                places.push(
-                    a.entries
-                        .iter()
-                        .map(|&(row, col)| {
-                            let (r, c) = (&turns[row as usize], &turns[col as usize]);
-                            let vector: Vec<i32> = (0..axes).map(|i| beat.coordinates[i] - r.0[i] + c.0[i]).collect();
-                            match own.iter().position(|o| o.0 == vector) {
-                                Some(at) => at,
-                                None => {
-                                    own.push((vector, beat.value - r.1 + c.1));
-                                    own.len() - 1
-                                }
-                            }
-                        })
-                        .collect(),
-                );
-            }
             for (ka, a) in class.components.iter().enumerate() {
                 let (_, la, _) = node.component(ci, ka);
                 for (kb, b) in class.components.iter().enumerate() {
@@ -402,26 +337,20 @@ impl Average {
                         continue;
                     }
                     let (_, lb, _) = node.component(ci, kb);
-                    for ((&(row_a, col_a), &x), &pa) in a.entries.iter().zip(la).zip(&places[ka]) {
+                    let (p, q) = (&beats[a.slot as usize], &beats[b.slot as usize]);
+                    let vector = p.coordinates.iter().zip(&q.coordinates).map(|(a, b)| a - b).collect();
+                    let d = lattice.a_move(vector, p.value - q.value);
+                    if sums.len() <= d {
+                        sums.resize(d + 1, HashMap::new());
+                    }
+                    for (&(row_a, col_a), &x) in a.entries.iter().zip(la) {
                         if x == C64::ZERO {
                             continue;
                         }
                         landed[row_a as usize] = true;
-                        for ((&(row_b, col_b), &y), &pb) in b.entries.iter().zip(lb).zip(&places[kb]) {
+                        for (&(row_b, col_b), &y) in b.entries.iter().zip(lb) {
                             if y == C64::ZERO {
                                 continue;
-                            }
-                            let d = match between.get(&(pa, pb)) {
-                                Some(&d) => d,
-                                None => {
-                                    let vector: Vec<i32> = own[pa].0.iter().zip(&own[pb].0).map(|(p, q)| p - q).collect();
-                                    let d = lattice.a_move(vector, own[pa].1 - own[pb].1);
-                                    between.insert((pa, pb), d);
-                                    d
-                                }
-                            };
-                            if sums.len() <= d {
-                                sums.resize(d + 1, HashMap::new());
                             }
                             let key = ((row_a as usize * n + row_b as usize) as u32, (col_a as usize * n + col_b as usize) as u32);
                             let at = sums[d].entry(key).or_insert(C64::ZERO);
@@ -490,6 +419,11 @@ impl Average {
     /// A·x (module documentation), every element as it lies; the harmonics reached are made one by one, each from
     /// the harmonics that reach it.
     fn apply(&mut self, x: &Field) -> Field {
+        self.action(x, false)
+    }
+
+    /// The optical leg of the preconditioner needs the generator terms only.
+    fn action(&mut self, x: &Field, optical: bool) -> Field {
         let n = self.n;
         let nn = n * n;
         // Per harmonic reached: (the harmonic it comes from, the term).
@@ -509,6 +443,9 @@ impl Average {
             for (k, (plus, minus, _)) in self.slots.iter().enumerate() {
                 reach(&mut self.lattice, h, *plus, Term::Left(k));
                 reach(&mut self.lattice, h, *minus, Term::Right(k));
+            }
+            if optical {
+                continue;
             }
             for (k, (d, _)) in self.jumps.iter().enumerate() {
                 reach(&mut self.lattice, h, *d, Term::Jump(k));
@@ -648,40 +585,6 @@ impl Average {
         Ok(b.par_iter().enumerate().map(|(h, bb)| if bb.is_empty() { Vec::new() } else { this.own_block(sigma, h, this.factors.get(&(pole, h)), bb) }).collect())
     }
 
-    /// (σ − A)⁻¹b to `tolerance` of ‖b‖ (module documentation): GMRES on (σ − A)·P, P the harmonics' own
-    /// resolvent; it stops there, or where it stalls (the solve is then as good as its vectors make it: the result is
-    /// one vector of a subspace, whose quality the outputs' change measures).
-    fn resolvent(&mut self, pole: usize, sigma: f64, b: &Field, tolerance: f64) -> Result<Field, String> {
-        if !self.slots.is_empty() || self.jumps.iter().any(|(d, _)| *d != 0) {
-            // Stalled: no lower than it was as many iterations ago as the node has displacements (each iteration
-            // carries the vector one displacement further: by then every element has acted).
-            let stop = Stop { tolerance, dimension: usize::MAX, stall: self.lattice.moves.len() };
-            let mut step = |v: &Field| {
-                let z = self.own_resolvent(pole, sigma, v)?;
-                self.inner += 1;
-                // An iteration is work done (`motion_core::alive`): the held average sends no checkpoint, and its
-                // GMRES can run past the app's wait between the stages it does send.
-                motion_core::alive::worked();
-                let mut w = self.apply(&z);
-                w.scale(-1.0);
-                w.axpy(C64::real(sigma), &z);
-                // A block below `KERNEL_TOLERANCE` of the solve's tolerance of the vector: its part in the residual
-                // is below the solve's own rounding, and carrying it would take every harmonic the weakest element
-                // reaches through the solve.
-                trim(&mut w, KERNEL_TOLERANCE * tolerance);
-                Ok((z, w, Work(0.0)))
-            };
-            Ok(gmres(&mut step, b, stop)?.0.x)
-        } else if b.norm() > 0.0 {
-            // P is the resolvent itself.
-            self.inner += 1;
-            motion_core::alive::worked();
-            self.own_resolvent(pole, sigma, b)
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
     /// The populations at `times` and the means at `horizons` of the state that starts as `rho0` (n × n row-major,
     /// the model basis) (module documentation). Err where a decomposition fails.
     pub fn run(&mut self, rho0: &[C64], times: &[f64], horizons: &[f64]) -> Result<Averaged, String> {
@@ -697,6 +600,13 @@ impl Average {
             }
             poles.push(1.0 / longest);
         }
+        let mut support = 0;
+        let coupled = !self.slots.is_empty() || self.jumps.iter().any(|(d, _)| *d != 0);
+        let links = coupled.then(|| coarse::Couplings::new(self));
+        poles.reverse();
+        let mut refined = false;
+        let mut count = 0;
+        let mut inner_error = 0.0_f64;
         let mut space = Space { basis: Vec::new(), images: Vec::new(), h: Vec::new() };
         let start: Field = vec![rho0.to_vec()];
         space.push(self, start.clone());
@@ -709,27 +619,57 @@ impl Average {
         let mut share = 1.0;
         // The readings that have a change: (the space's size, the outputs' largest change).
         let mut readings: Vec<(usize, f64)> = Vec::new();
-        let outputs = loop {
+        let mut outputs = loop {
             let mut grew = false;
-            for (pole, &sigma) in poles.iter().enumerate() {
-                let last = space.basis.last().expect("the start").clone();
+            // Two readings can first be compared once every time scale has been sampled.
+            let steps = if count == 0 { poles.len().saturating_sub(1).max(1) } else { 1 };
+            for (pole, &sigma) in poles.iter().enumerate().cycle().skip(count % poles.len().max(1)).take(poles.len()) {
+                count += 1;
+                let mut last = space.basis.last().expect("the start").clone();
+                if space.basis.len() > 1 && !last[0].is_empty() {
+                    let tr = (0..self.n).fold(C64::ZERO, |x, i| x + last[0][i * self.n + i]);
+                    last[0].axpy(-tr, &start[0]);
+                }
                 // A vector is solved to the tolerance of what it adds to the space: of the share the last one added
                 // (what a solve leaves wrong beyond that is all the next vector would be made of), no finer than
                 // the share `push` takes as rounding.
-                let tolerance = larger(KERNEL_TOLERANCE * share, UNIT_ROUNDOFF.sqrt());
-                let mut x = self.resolvent(pole, sigma, &last, tolerance)?;
-                trim(&mut x, tolerance);
+                // |Tr X| ≤ √n ‖X‖_F. Reserve this factor for the diagonal readout.
+                let floor = UNIT_ROUNDOFF.sqrt();
+                let tolerance = if refined { floor } else { larger(KERNEL_TOLERANCE * share / (self.n as f64).sqrt(), floor) };
+                let mut x = if let Some(links) = &links {
+                    let (solution, estimate) = links.solve(self, sigma, &last, tolerance, &mut support)?;
+                    inner_error = inner_error.max(estimate);
+                    solution
+                } else {
+                    self.inner += 1;
+                    motion_core::alive::worked();
+                    self.own_resolvent(pole, sigma, &last)?
+                };
+                // A traceless correction is preserved by the full operator. Restore the known trace
+                // before projection so that the reduced basis cannot mix scalar carriers from
+                // different harmonics, even at extremely small nonzero beats.
+                for (h, u) in x.iter_mut().enumerate().filter(|(_, u)| !u.is_empty()) {
+                    let known = if h == 0 && space.basis.len() == 1 {
+                        (0..self.n).fold(C64::ZERO, |a, i| a + last[0][i * self.n + i]).scale(1.0 / sigma)
+                    } else { C64::ZERO };
+                    let tr = (0..self.n).fold(C64::ZERO, |a, i| a + u[i * self.n + i]);
+                    u.axpy(known - tr, &start[0]);
+                }
+                trim(&mut x, KERNEL_TOLERANCE * tolerance);
                 let added = space.push(self, x);
                 if added > 0.0 {
                     grew = true;
                     share = added;
                 }
+                if grew && count >= steps {
+                    break;
+                }
             }
-            passes += 1;
             if grew && space.basis.len() < due {
                 continue;
             }
             due = ((space.basis.len() as f64) * 2f64.cbrt()).ceil() as usize;
+            passes += 1;
             let mut out = space.outputs(self, &start, times, horizons)?;
             if let Some(p) = &previous {
                 out.changes_from(p);
@@ -752,13 +692,31 @@ impl Average {
                 let change = out.changes.iter().chain(out.means.iter().map(|m| &m.change)).fold(0.0, |a, b| larger(a, *b));
                 let size = space.basis.len();
                 let stalled = readings.iter().rev().find(|r: &&(usize, f64)| 2 * r.0 <= size).is_some_and(|r| !(change < r.1));
-                if stalled {
+                if stalled && coupled && !refined {
+                    // A polluting direction from an inexact solve can persist in every larger
+                    // space. Rebuild at the resolution of the orthogonalization itself before
+                    // reporting stagnation. Keep the measured harmonic support.
+                    refined = true;
+                    count = 0;
+                    inner_error = 0.0;
+                    space = Space { basis: Vec::new(), images: Vec::new(), h: Vec::new() };
+                    space.push(self, start.clone());
+                    readings.clear();
+                    previous = None;
+                    due = 0;
+                    continue;
+                }
+                // Allow a refined space to represent at least the landed density block.
+                if stalled && (!refined || size >= self.landed.len().pow(2)) {
                     break out;
                 }
                 readings.push((size, change));
             }
             previous = Some(out);
         };
+        for mean in &mut outputs.means {
+            mean.change += inner_error;
+        }
         Ok(Averaged {
             rows: outputs.rows,
             changes: outputs.changes,
@@ -965,7 +923,7 @@ impl Space {
                         for s2 in 0..n {
                             let z = sum[s * n + s2];
                             if z != C64::ZERO {
-                                let turning = omega + average.rates[s] - average.rates[s2];
+                                let turning = omega + (average.rates[s] - average.rates[s2]);
                                 density.data[s * n + s2] = density.data[s * n + s2].mul_add(z, window(turning, t));
                             }
                         }
