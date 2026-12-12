@@ -65,8 +65,10 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     // A checkpoint, a motion solve's stage, a batch's point as it ended (scripts/native-service-core.mjs `submit`), the result or an error.
     const event=value.event;if(!event||!['checkpoint','stage','point','result','error'].includes(event.type))throw new Error('Unknown native Worker stream event.');
     if(value.done&&event.type!=='result'&&event.type!=='error')throw new Error('Native Worker ended a stream without a final result.');
-    // A motion solve, and a batch, run as long as their checkpoints, stages and points keep coming: each one restarts the deadline.
-    if(event.type!=='result'&&event.type!=='error'&&job.motion)arm(job);
+    // A solve runs as long as its checkpoints, stages and points keep coming: each one restarts the deadline. Every
+    // streamed request alike -- a levels mean sends checkpoints too, and one longer than the deadline was ended while it
+    // still reported (rb87-solver-failures, 2026-12-12: the 3D PGC scene's mean, at 120 s).
+    if(event.type!=='result'&&event.type!=='error')arm(job);
     if(!job.responded)streamResponse(job);
     job.controller.enqueue(encoder.encode(JSON.stringify(event)+'\n'));
     if(event.type==='result'||event.type==='error'){release(job);job.controller.close();}return;
@@ -95,7 +97,7 @@ export function installNativeFetch({worker,postNative,originalFetch=globalThis.f
     try{body=JSON.parse(text);}catch{
      release(job);resolve(new Response(JSON.stringify({error:'Invalid JSON solve request.',code:'invalid-request'}),{status:400,headers:{'Content-Type':'application/json'}}));return;
     }
-    job.dispatched=true;job.motion=!!body?.options?.motion||Array.isArray(body?.batch);worker.postMessage({kind:'solve',channel:job.channel,request:body});
+    job.dispatched=true;worker.postMessage({kind:'solve',channel:job.channel,request:body});
    }).catch(error=>fail(job,error instanceof Error?error:new Error(String(error))));
   });
  }
