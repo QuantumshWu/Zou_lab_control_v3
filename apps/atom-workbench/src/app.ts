@@ -36,7 +36,7 @@ import {COURSE_WORDS,addMark,clockChangesInMs,courseMark,courseView,currentStep,
 import {CourseStrip} from '../../desktop/ui/src/fluent/course.js';
 import {EA0,STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
-import {lightGroup,lights,newLaser,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
+import {lightGroup,lights,newLaser,newScene,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
@@ -151,11 +151,12 @@ const RENAME_WORDS:InlineNameWords={tip:name=>`${name}（点击重命名）`,spo
 const sceneName=new InlineName(name=>renameScene(name),'场景名称','heading document-name',RENAME_WORDS);sceneName.root.id='scene-name';
 const identity=element('div','identity');identity.append(sceneName.root);
 const summaryLine=element('span','summary');summaryLine.id='summary';
+const newCommand=command('新建',()=>void startNewScene());newCommand.root.id='new-button';
 const examplesCommand=command('示例…',()=>showExamples());examplesCommand.root.id='examples-button';
 const importCommand=command('导入…',()=>$<HTMLInputElement>('file-input').click());importCommand.root.id='import-button';
 const exportCommand=command('导出…',()=>exportScene());exportCommand.root.id='export-button';
 const inspectorToggle=command('参数',()=>toggleInspector(),{role:'quiet'});inspectorToggle.root.classList.add('inspector-toggle');inspectorToggle.root.setAttribute('aria-controls','inspector-controls');
-header.append(identity,summaryLine,inspectorToggle.root,examplesCommand.root,importCommand.root,exportCommand.root);
+header.append(identity,summaryLine,inspectorToggle.root,newCommand.root,examplesCommand.root,importCommand.root,exportCommand.root);
 
 // The status strip: the solver's state, Stop while a solve runs (v3 FluentStatusStrip).
 const strip=new StatusStrip({action:['停止',()=>scanBusy?scanSection.halt():stopSolve()]});strip.root.id='status';strip.text.id='status-text';
@@ -1775,6 +1776,11 @@ async function confirmReplace(action:string):Promise<boolean>{
 }
 function showExamples():void{
   new Menu(EXAMPLES.map(example=>({label:example.label,action:()=>void loadExample(example.key)}))).openBelow(examplesCommand.root);
+}
+/** 新建: an empty scene (types.ts newScene), after the same confirmation as an example or an import. */
+async function startNewScene():Promise<void>{
+  if(!await confirmReplace('新建'))return;
+  spectral='D2';replaceScene(newScene(),'已新建空白场景');
 }
 async function loadExample(key:string):Promise<void>{
   if(!await confirmReplace('加载示例'))return;

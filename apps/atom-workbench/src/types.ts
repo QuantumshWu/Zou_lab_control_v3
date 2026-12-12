@@ -324,6 +324,13 @@ export function defaultScene(): Scene {
   };
 }
 
+/** 新建 (the header's first command): an empty scene to build from -- the tweezer alone (every scene has one), no
+ * field, no other light, no scan, the default dynamics. */
+export function newScene(): Scene {
+  return {version:SCENE_VERSION,name:'新场景',tweezer:{beam:defaultTweezer()},marks:{},references:[],referenceFrequencies:[],
+    dynamics:defaultDynamics(),fields:[],lasers:[]};
+}
+
 /** A new laser (＋): a cooling or probe beam given by power and waist -- a Gaussian beam focused at
  * the atom, its waist on the millimetre scale of such beams: 50 μW in a 1 mm waist,
  * I = 2P/(πw₀²) ≈ 3.2 mW/cm² at the atom, about twice the saturation intensity of the D2 cycling

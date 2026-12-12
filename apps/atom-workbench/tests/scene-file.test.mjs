@@ -5,6 +5,7 @@ import {defaultScene,lights} from '../dist/js/atom-workbench/src/types.js';
 import {laserIntensityMWcm2} from '../dist/js/atom-workbench/src/laser-intensity.js';
 import {analyze,laserFrequencyMHz} from '../dist/js/atom-workbench/src/physics.js';
 import {startupScene,validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
+import {newScene} from '../dist/js/atom-workbench/src/types.js';
 import {STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
@@ -140,3 +141,12 @@ test('显示光移 is saved with the scene and is no part of the dynamics reques
   s.tweezer.beam.showLightShift='yes';assert.throws(()=>roundtrip(s),/showLightShift/);
 });
 
+
+test('新建: the tweezer alone, no field, no other light, no scan -- a valid scene that reads back as it was',()=>{
+  const blank=newScene();
+  assert.deepEqual([blank.fields.length,blank.lasers.length,blank.scan,blank.tweezer.beam.id],[0,0,undefined,'tweezer']);
+  // Read, it gains only what reading gives every scene (the tweezer's frequency and intensity anchors), and reads back as read.
+  const read=validateScene(JSON.parse(JSON.stringify(blank)));
+  assert.deepEqual([read.fields,read.lasers,read.scan],[[],[],undefined]);
+  assert.deepEqual(validateScene(JSON.parse(JSON.stringify(read))),read);
+});
