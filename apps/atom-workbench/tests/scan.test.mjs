@@ -14,7 +14,7 @@ const axis=(port,unit,extra={})=>({port,unit,mode:'range',values:[],value_text:'
 test('a knob is named by its object\'s symbol and its own, and written through the inspector\'s setter',()=>{
  const scene=exampleScene('pgc1d'),knobs=scanParameters(scene),knob=knobs.find(k=>k.port===DETUNING);
  // Its name typeset for the plots (mathtext), its words f − f_ref (ui-design.md §1.3).
- assert.deepEqual([knob.name,knob.unit,knob.owner,knob.leaf],['λ₂ $f - f_\\mathrm{ref}$','MHz','λ₂','f − f_ref']);
+ assert.deepEqual([knob.name,knob.unit,knob.owner,knob.leaf],['λ₂ · $f - f_\\mathrm{ref}$','MHz','λ₂','f − f_ref']);
  assert.deepEqual(knobs.filter(k=>['field:bias:magnitude','dynamics:duration','motion:temperature'].includes(k.port)).map(k=>k.name),['B₁','t','T₀']);
  assert.ok(knobs.some(k=>k.owner==='⊙'&&k.leaf==='λ'&&k.unit==='nm'));
  assert.ok(Math.abs(knob.read()-frequencyValue(scene.lasers.find(l=>l.id==='pgc')).value)<1e-12);
@@ -22,7 +22,7 @@ test('a knob is named by its object\'s symbol and its own, and written through t
  knob.write(3,'kHz');assert.ok(Math.abs(scene.lasers.find(l=>l.id==='pgc').frequency.offsetMHz-0.003)<1e-15);
  // A value the knob cannot take is refused with the reason, and nothing changes.
  const power=scanParameters(scene).find(k=>k.port===POWER),before=power.read();
- assert.throws(()=>power.write(-1,power.unit),/λ₂ P/);assert.throws(()=>power.write(1,'MHz'),/MHz/);assert.equal(power.read(),before);
+ assert.throws(()=>power.write(-1,power.unit),/λ₂ · P/);assert.throws(()=>power.write(1,'MHz'),/MHz/);assert.equal(power.read(),before);
  const field=scanParameters(scene).find(k=>k.port==='field:bias:magnitude');assert.throws(()=>field.write(21,'G'),/0 至 20 G/);
 });
 
@@ -78,7 +78,7 @@ test('a point is the scene with the plan\'s values written, solved for its end a
  // The scene itself is untouched.
  assert.notEqual(scene.lasers.find(l=>l.id==='pgc').frequency.offsetMHz,-25.5);assert.equal(scene.fields[0].magnitudeG,3);
  assert.deepEqual([endOnly(at.dynamics).samples,endOnly(at.dynamics).durationUs],[2,scene.dynamics.durationUs]);
- assert.throws(()=>sceneAtPoint(scene,[{port:POWER,unit:'μW'}],[-1]),/λ₂ P/);
+ assert.throws(()=>sceneAtPoint(scene,[{port:POWER,unit:'μW'}],[-1]),/λ₂ · P/);
  assert.throws(()=>sceneAtPoint(scene,[{port:'laser:tweezer:power',unit:'mW'}],[0]),/光镊/);
  assert.throws(()=>sceneAtPoint(scene,[{port:'laser:gone:power',unit:'mW'}],[1]),/不是场景的可扫描参数/);
 });
@@ -95,7 +95,7 @@ test('a scan solves its points in batches, each point taken as it ends in whatev
   {begun:(row,values)=>seen.push(['begun',row,values[0]]),stage:(row,stage)=>seen.push(['stage',row,stage.step]),checkpoint:(row,result)=>seen.push(['checkpoint',row,result.tag])});
  assert.deepEqual(seen,[['begun',0,50],['begun',2,150],['begun',3,200],['stage',2,'pilot'],['checkpoint',0,'so far']]);
  assert.deepEqual(batches,[[[.05,2],[.15,2],[.2,2]]]);
- assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ P/);
+ assert.equal(ended[0][0],1);assert.match(ended[0][2],/λ₂ · P/);
  assert.deepEqual(ended.slice(1),[[3,'c',undefined],[0,undefined,'no convergence'],[2,'b',undefined]]);
  // At most `most` points a batch; a batch that fails leaves its points that had not ended with its problem, and the next batch runs.
  const sizes=[],later=[];
@@ -126,7 +126,7 @@ test('a point whose result falls short says how -- beyond a target, unread -- an
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{
  const scene=exampleScene('pgc1d'),curves=scanCurves(scene.dynamics),knobs=scanParameters(scene);
  const axes=scanPlotAxes({axes:[{port:DETUNING,values:[-26,-25],unit:'MHz'},{port:POWER,values:[1,2],unit:'μW',coordinate_of:DETUNING}]},knobs);
- assert.deepEqual(axes.map(a=>[a.label,a.identity,a.coordinate_of]),[['λ₂ $f - f_\\mathrm{ref}$',DETUNING,undefined],['λ₂ P',POWER,DETUNING]]);
+ assert.deepEqual(axes.map(a=>[a.label,a.identity,a.coordinate_of]),[['λ₂ · $f - f_\\mathrm{ref}$',DETUNING,undefined],['λ₂ · P',POWER,DETUNING]]);
  const signals=scanSignals(axes,true,curves,{'F:ground:2':'F=2',loss:'Lost'});
  assert.deepEqual(signals.map(s=>s.signal),Object.values(SCAN_SIGNALS));
  assert.ok(signals.every(s=>s.storage==='finite'&&s.scan.axes===signals[0].scan.axes||s.scan.axes.length===2));

@@ -1,9 +1,10 @@
 // The numbers of a scene a scan can step (ui-design.md §6.25): each a knob with a port id, the symbol of the
 // object that owns it as the scene list shows it (λ₁, B₁, ⊙), its own symbol, the units it is written in and
 // where it stands. A knob is written through the setter its inspector row writes through, so a value the
-// inspector would refuse is refused here with the same words. A plot names a knob by its symbols alone
-// (`name`: "λ₂ P"; a frequency's typeset, as plots read their labels as mathtext: "λ₂ $f - f_\mathrm{ref}$"),
-// never by the object's name; words name it by `owner` and `leaf` ("λ₂ f − f_ref").
+// inspector would refuse is refused here with the same words. Away from its object's inspector a knob is named
+// "object · quantity" (the user's, 2026-12-12), by symbols alone, never by the object's name: a plot's `name`
+// ("λ₂ · P"; a frequency's typeset, as plots read their labels as mathtext: "λ₂ · $f - f_\mathrm{ref}$"), words by
+// `owner` and `leaf` ("λ₂ · f − f_ref"). Its inspector, where the object is plain, says the quantity alone.
 import type {Direction,Laser,Scene} from './types.js';
 import {MAXIMUM_DURATION_US} from './types.js';
 import {subscript} from './format.js';
@@ -32,9 +33,9 @@ function ladder<U extends string>(units:readonly U[],size:Readonly<Record<U,numb
 export function scanParameters(scene:Scene):ScanParameter[]{
   const list:ScanParameter[]=[];
   const add=(port:string,owner:string,leaf:string,family:string,unit:string,units:(readonly [string,number])[],lo:number,hi:number,read:()=>number,write:(value:number,unit:string)=>void,
-    name=owner?`${owner} ${leaf}`:leaf):void=>{
+    name=owner?`${owner} · ${leaf}`:leaf):void=>{
     // Words name it as text does (a plot's mathtext name is no words).
-    const words=name.includes('$')?`${owner} ${leaf}`:name;
+    const words=name.includes('$')?`${owner} · ${leaf}`:name;
     list.push({port,owner,leaf,name,family,unit,units,lo,hi,read,write:(value,spelling)=>{
       const decade=units.find(([symbol])=>symbol===spelling)?.[1];
       if(decade===undefined)throw new Error(`${words} 不能写成 ${spelling||'无单位'}`);
@@ -52,7 +53,7 @@ export function scanParameters(scene:Scene):ScanParameter[]{
   const beam=(l:Laser,owner:string):void=>{
     const key=`laser:${l.id}`,now=frequencyValue(l).unit;
     // Its name typeset as the inspector's label is (λ, f, f − f_ref), its words plain.
-    const symbol=frequencyValueSymbol(l),name=`${owner} ${symbol.tex}`;
+    const symbol=frequencyValueSymbol(l),name=`${owner} · ${symbol.tex}`;
     if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,symbol.words,'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
       ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as 'nm'|'μm'),name);
     else add(`${key}:frequency-value`,owner,symbol.words,'Frequency',now,ladder(DETUNING_UNITS,DETUNING_UNIT_MHZ,now),-MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],MAX_DETUNING_MHZ/DETUNING_UNIT_MHZ[now],
