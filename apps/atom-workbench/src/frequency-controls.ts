@@ -1,7 +1,7 @@
-// How a computed frequency is read (ui-design.md §1.4): in a unit and against a base ν_ref. A reading is a display:
+// How a computed frequency is read (ui-design.md §1.4): in a unit and against a base f_ref. A reading is a display:
 // another unit or base converts it (the quantity stays); both are this reading position's display preference,
 // never physics. `FrequencyReading` is the reading itself; app.ts shows one as a greyed box (bindDerived) with its unit
-// picker, and its base as a choice beside it (the two-state panel's ν_ref).
+// picker, and its base as a choice beside it (the two-state panel's f_ref).
 import type {TreeGroup} from '../../desktop/ui/src/fluent/tree_combo.js';
 import type {LightScene,Scene} from './types.js';
 import {FREQUENCY_UNITS,TEMPERATURE_EQUIVALENT_UNITS,WAVELENGTH_UNITS,baseName,baseValue,difference,inUnit,isTemperatureEquivalentUnit,isWavelengthUnit,parseBase,readoutText,
@@ -30,7 +30,7 @@ const leafKeys=(groups:readonly TreeGroup[]):string[]=>groups.flatMap(g=>[...g.l
 export type ReadingOptions={
   /** The bases offered, keyed as frequency-value.ts baseKey; none: the reading is absolute, with no base to choose. */
   bases?:()=>TreeGroup[];
-  /** What the reading is relative to until the operator chooses a base (the pair's zero-field ν₁₂): its name and frequency. */
+  /** What the reading is relative to until the operator chooses a base (the pair's zero-field f₁₂): its name and frequency. */
   automatic?:()=>{name:string;value:FrequencyValue|undefined};
   /** The fixed default base of a reading without an `automatic` one. */
   defaultBase?:string;
@@ -76,7 +76,7 @@ export class FrequencyReading{
     const reading=value&&reference?difference(value,reference):NaN,unit=this.unitFor(reading,absolute),shown=inUnit(reading,unit);
     const relative=!absolute&&!isWavelengthUnit(unit)&&!isTemperatureEquivalentUnit(unit);
     const text=!value||!Number.isFinite(shown)?'—':relative?differenceText(shown,unit):readoutText(shown,!absolute,this.options.digits);
-    const tip=value&&Number.isFinite(shown)?`${shown} ${unit}${isTemperatureEquivalentUnit(unit)?'（ΔE/k_B）':absolute?'':`（ν_ref：${name}）`}`:'';
+    const tip=value&&Number.isFinite(shown)?`${shown} ${unit}${isTemperatureEquivalentUnit(unit)?'（ΔE/k_B）':absolute?'':`（f_ref：${name}）`}`:'';
     return {value:shown,unit,text,tip,units:unitTree(absolute&&reading>0,this.options.temperature)};
   }
 }

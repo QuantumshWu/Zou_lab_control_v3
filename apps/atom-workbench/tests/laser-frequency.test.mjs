@@ -34,15 +34,15 @@ test('a base change keeps the actual frequency and the offset unit',()=>{
   for(const ref of zeroFieldTransitionOptions()){setFrequencyBase(s,beam,{kind:'transition',...ref});near(laserFrequencyMHz(beam),initial,1e-7);}
 });
 
-// ui-design.md §1.3: the value row says which minus which -- this light's frequency minus its base's, ν − ν_ref --
-// for every offset base; ν for an absolute frequency, λ for a wavelength. Only the words: the sign stays ν − ν_ref.
+// ui-design.md §1.3: the value row says which minus which -- this light's frequency minus its base's, f − f_ref --
+// for every offset base; f for an absolute frequency, λ for a wavelength. Only the words: the sign stays f − f_ref.
 // Typeset as the plots typeset it (the label, a scan's plot name), in plain words for a scan's knob.
-test('a definition\'s value is called ν − ν_ref against any base, ν when absolute, λ as a wavelength',()=>{
+test('a definition\'s value is called f − f_ref against any base, f when absolute, λ as a wavelength',()=>{
   const s=scene(),beam=s.lasers[0],probe=s.lasers.find(l=>l!==beam)??beam;
   setFrequencyBase(s,beam,{kind:'transition',line:'D2',Fg:2,Fe:3});setFrequencyValue(s,beam,-12,'MHz');
-  const OFFSET={tex:'$\\nu - \\nu_\\mathrm{ref}$',words:'ν − ν_ref'};
+  const OFFSET={tex:'$f - f_\\mathrm{ref}$',words:'f − f_ref'};
   assert.deepEqual(frequencyValueSymbol(beam),OFFSET);assert.deepEqual(frequencyValue(beam),{value:-12,unit:'MHz'});
-  setFrequencyBase(s,beam,{kind:'absolute'});assert.deepEqual(frequencyValueSymbol(beam),{tex:'$\\nu$',words:'ν'});
+  setFrequencyBase(s,beam,{kind:'absolute'});assert.deepEqual(frequencyValueSymbol(beam),{tex:'$f$',words:'f'});
   setFrequencyValue(s,beam,780.24,'nm');assert.deepEqual(frequencyValueSymbol(beam),{tex:'$\\lambda$',words:'λ'});
   if(probe!==beam){setFrequencyBase(s,probe,{kind:'laser',id:beam.id});assert.deepEqual(frequencyValueSymbol(probe),OFFSET);}
 });

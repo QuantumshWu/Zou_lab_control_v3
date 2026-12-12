@@ -16,7 +16,7 @@ export function transitionTree(compact=false):TreeGroup[]{
  return groups;
 }
 
-/** The bases a frequency can be read or defined relative to (ui-design.md §1.3–1.4), ν_ref:
+/** The bases a frequency can be read or defined relative to (ui-design.md §1.3–1.4), f_ref:
  * 绝对 (with its words, and what the closed box says for it), the zero-field transitions,
  * and the reference frequencies and lasers when offered, each by its name. */
 export function frequencyBaseTree(options:{absolute:string;absoluteText?:string;lasers?:readonly {id:string;name:string}[];references?:readonly {id:string;name:string}[];compact?:boolean}):TreeGroup[]{

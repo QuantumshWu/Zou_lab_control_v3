@@ -15,12 +15,12 @@ export function laserReferenceStateId(scene:Scene,laser?:Laser):string {
 /** A state's card with a laser selected (ui-design.md §1.5): how far the state lies above
  * its anchor, so +x MHz always means it lies higher. On the reference state's side the
  * anchor is the reference state, (E − E_ref)/h; on the photon's side it is the photon's
- * end, E_ref ± hν_L: for absorption ν(参考态→e) − ν_L, the number the "ν − ν(base)"
+ * end, E_ref ± hf_L: for absorption f(参考态→e) − f_L, the number the "f − f(base)"
  * readouts give relative to that laser. Energies within one manifold and carrier
  * offsets, never two optical frequencies subtracted. */
 export function levelReadoutMHz(reference:Level,target:Level,laser:Laser):number|undefined {
   if(reference.manifold!=='ground'){
-    // Stimulated emission: the ground state's height above the photon's end, E_ref − hν_L.
+    // Stimulated emission: the ground state's height above the photon's end, E_ref − hf_L.
     if(target.manifold==='ground')return targetDetuningMHz(reference,target,laser);
     return target.manifold===reference.manifold?target.energyMHz-reference.energyMHz:undefined;
   }
@@ -49,7 +49,7 @@ export function photonEndpoint(initial:Level,laser:Laser){
     energyMHz:initial.manifold==='ground'?absoluteEnergyMHz(initial)+laserFrequencyMHz(laser):initial.energyMHz-laserCarrierOffsetMHz(laser,initial.manifold)};
 }
 
-/** Δ = νL − νeg for both absorption and stimulated emission, independent of arrow
+/** Δ = f_L − f_eg for both absorption and stimulated emission, independent of arrow
  * direction; for emission it is also how far the ground state lies above the photon's
  * end. Carrier offsets, never two large absolute optical numbers subtracted. */
 export function targetDetuningMHz(initial:Level,target:Level,laser:Laser):number|undefined{

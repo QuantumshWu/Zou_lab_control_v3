@@ -120,14 +120,14 @@ export function setFrequencyValue(scene:FrequencyScene,object:DefinedFrequency,v
   const offset=value*DETUNING_UNIT_MHZ[unit];if(Math.abs(offset)>MAX_DETUNING_MHZ)throw new Error('频率超出 ±5000 THz。');
   writeExpression(scene,object,{base:'wavelengthNm' in f?{kind:'absolute'}:f.base,offsetMHz:offset},unit);
 }
-/** The definition's value as what it is (ui-design.md §1.3): a wavelength λ, an absolute frequency ν, or this
- * object's frequency minus its base's, ν − ν_ref (ν_ref is the row above it). */
+/** The definition's value as what it is (ui-design.md §1.3): a wavelength λ, an absolute frequency f, or this
+ * object's frequency minus its base's, f − f_ref (f_ref is the row above it). */
 export function frequencyValueSymbol(object:DefinedFrequency):FrequencySymbol {
   const f=object.frequency;return 'wavelengthNm' in f?FREQUENCY_SYMBOLS.wavelength:f.base.kind==='absolute'?FREQUENCY_SYMBOLS.absolute:FREQUENCY_SYMBOLS.offset;
 }
 /** What the value is, in its tip. */
 export function frequencyValueTip(object:DefinedFrequency):string {
-  const f=object.frequency;return 'wavelengthNm' in f?'真空波长':f.base.kind==='absolute'?'光频':'本光频率减 ν_ref；负值表示低于 ν_ref';
+  const f=object.frequency;return 'wavelengthNm' in f?'真空波长':f.base.kind==='absolute'?'光频':'本光频率减 f_ref；负值表示低于 f_ref';
 }
 /** The base at the end of an object's chain: a zero-field transition or absolute. */
 function rootBase(scene:FrequencyScene,object:DefinedFrequency):FrequencyBaseSpec {

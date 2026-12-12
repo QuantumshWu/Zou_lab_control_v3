@@ -2,8 +2,8 @@
 // object that owns it as the scene list shows it (λ₁, B₁, ⊙), its own symbol, the units it is written in and
 // where it stands. A knob is written through the setter its inspector row writes through, so a value the
 // inspector would refuse is refused here with the same words. A plot names a knob by its symbols alone
-// (`name`: "λ₂ P"; a frequency's typeset, as plots read their labels as mathtext: "λ₂ $\nu - \nu_\mathrm{ref}$"),
-// never by the object's name; words name it by `owner` and `leaf` ("λ₂ ν − ν_ref").
+// (`name`: "λ₂ P"; a frequency's typeset, as plots read their labels as mathtext: "λ₂ $f - f_\mathrm{ref}$"),
+// never by the object's name; words name it by `owner` and `leaf` ("λ₂ f − f_ref").
 import type {Direction,Laser,Scene} from './types.js';
 import {MAXIMUM_DURATION_US} from './types.js';
 import {subscript} from './format.js';
@@ -51,7 +51,7 @@ export function scanParameters(scene:Scene):ScanParameter[]{
   };
   const beam=(l:Laser,owner:string):void=>{
     const key=`laser:${l.id}`,now=frequencyValue(l).unit;
-    // Its name typeset as the inspector's label is (λ, ν, ν − ν_ref), its words plain.
+    // Its name typeset as the inspector's label is (λ, f, f − f_ref), its words plain.
     const symbol=frequencyValueSymbol(l),name=`${owner} ${symbol.tex}`;
     if(now==='nm'||now==='μm')add(`${key}:frequency-value`,owner,symbol.words,'Wavelength',now,ladder(['nm','μm'] as const,WAVELENGTH_NM,now),0,Number.MAX_VALUE,
       ()=>frequencyValue(l).value,(v,u)=>setFrequencyValue(scene,l,v,u as 'nm'|'μm'),name);

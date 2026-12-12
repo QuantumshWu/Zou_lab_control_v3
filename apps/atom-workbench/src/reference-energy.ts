@@ -23,7 +23,7 @@ export function zeroFieldLevel(level:Pick<Level,'id'|'manifold'>):Level|undefine
 }
 
 /** An annotation energy only; references never enter the dynamical basis:
- * E = E(anchor) ± hν(photon) + h·offset. */
+ * E = E(anchor) ± hf(photon) + h·offset. */
 export function referenceEnergyMHz(reference:ReferenceLevel,currentLevels:readonly Level[],scene?:LightScene&Pick<Scene,'referenceFrequencies'>):number|undefined {
   let anchor=currentLevels.find(level=>level.id===reference.anchorId);
   if(!anchor)return undefined;

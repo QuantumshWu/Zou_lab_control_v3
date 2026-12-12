@@ -108,7 +108,7 @@ test('a thermal temperature is an input with its unit saved; another initial sta
   setInitialSpec(s,{kind:'state',id:'ground-2-0'},all);assert.equal('temperatureUnit' in s.dynamics,false);
 });
 
-test('ν₁₂ reads as a temperature ΔE/k_B in mK, converted with the exact SI k_B/h',()=>{
+test('f₁₂ reads as a temperature ΔE/k_B in mK, converted with the exact SI k_B/h',()=>{
   assert.equal(MHZ_PER_MK,1.380649e-23/6.62607015e-34/1e9);assert.ok(Math.abs(MHZ_PER_MK-20.836619)<1e-6);
   assert.equal(inUnit(20.836619123632,'mK').toFixed(9),'1.000000000');
   const clock=6834.682610904;assert.ok(Math.abs(inUnit(clock,'mK')*MHZ_PER_MK-clock)<1e-9);assert.equal(inUnit(clock,'GHz'),clock/1e3);

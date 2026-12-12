@@ -13,8 +13,8 @@ const axis=(port,unit,extra={})=>({port,unit,mode:'range',values:[],value_text:'
 
 test('a knob is named by its object\'s symbol and its own, and written through the inspector\'s setter',()=>{
  const scene=exampleScene('pgc1d'),knobs=scanParameters(scene),knob=knobs.find(k=>k.port===DETUNING);
- // Its name typeset for the plots (mathtext), its words ν − ν_ref (ui-design.md §1.3).
- assert.deepEqual([knob.name,knob.unit,knob.owner,knob.leaf],['λ₂ $\\nu - \\nu_\\mathrm{ref}$','MHz','λ₂','ν − ν_ref']);
+ // Its name typeset for the plots (mathtext), its words f − f_ref (ui-design.md §1.3).
+ assert.deepEqual([knob.name,knob.unit,knob.owner,knob.leaf],['λ₂ $f - f_\\mathrm{ref}$','MHz','λ₂','f − f_ref']);
  assert.deepEqual(knobs.filter(k=>['field:bias:magnitude','dynamics:duration','motion:temperature'].includes(k.port)).map(k=>k.name),['B₁','t','T₀']);
  assert.ok(knobs.some(k=>k.owner==='⊙'&&k.leaf==='λ'&&k.unit==='nm'));
  assert.ok(Math.abs(knob.read()-frequencyValue(scene.lasers.find(l=>l.id==='pgc')).value)<1e-12);
@@ -126,7 +126,7 @@ test('a point whose result falls short says how -- beyond a target, unread -- an
 test('a point\'s events are the result\'s end: the total temperature with its error, absent where there is no result',()=>{
  const scene=exampleScene('pgc1d'),curves=scanCurves(scene.dynamics),knobs=scanParameters(scene);
  const axes=scanPlotAxes({axes:[{port:DETUNING,values:[-26,-25],unit:'MHz'},{port:POWER,values:[1,2],unit:'μW',coordinate_of:DETUNING}]},knobs);
- assert.deepEqual(axes.map(a=>[a.label,a.identity,a.coordinate_of]),[['λ₂ $\\nu - \\nu_\\mathrm{ref}$',DETUNING,undefined],['λ₂ P',POWER,DETUNING]]);
+ assert.deepEqual(axes.map(a=>[a.label,a.identity,a.coordinate_of]),[['λ₂ $f - f_\\mathrm{ref}$',DETUNING,undefined],['λ₂ P',POWER,DETUNING]]);
  const signals=scanSignals(axes,true,curves,{'F:ground:2':'F=2',loss:'Lost'});
  assert.deepEqual(signals.map(s=>s.signal),Object.values(SCAN_SIGNALS));
  assert.ok(signals.every(s=>s.storage==='finite'&&s.scan.axes===signals[0].scan.axes||s.scan.axes.length===2));

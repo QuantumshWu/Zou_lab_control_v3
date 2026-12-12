@@ -38,8 +38,8 @@ test('bases round-trip through their keys, and every offered base parses',()=>{
   assert.equal(offered.filter(key=>key.startsWith('transition:')).length,zeroFieldTransitionOptions().length);
   assert.ok(offered.includes(`laser:${scene.lasers[0].id}`)&&offered.includes('absolute'));
   assert.equal(baseValue({kind:'laser',id:'gone'},scene),undefined);
-  assert.equal(readingHeading(false,'MHz'),'$\\nu - \\nu_\\mathrm{ref}$ / MHz');
-  assert.equal(readingHeading(true,'THz'),'$\\nu$ / THz');
+  assert.equal(readingHeading(false,'MHz'),'$f - f_\\mathrm{ref}$ / MHz');
+  assert.equal(readingHeading(true,'THz'),'$f$ / THz');
 });
 
 // Digit groups are U+202F (narrow no-break space).
@@ -59,13 +59,13 @@ test('a readout spells twelve significant digits in groups of three, ≈ when it
 });
 
 // ui-design.md §1.8: the two-state readout's "自动" is the same two states with no field and no
-// light, so Δν = ν₁₂ − ν₁₂(零场) is what B and the lasers shown (显示光移) move the transition by.
+// light, so Δf = f₁₂ − f₁₂(零场) is what B and the lasers shown (显示光移) move the transition by.
 test('"自动" reads a pair against the same two states at zero field',()=>{
   const scene=defaultScene(),a=spectroscopyAnalysis(scene,undefined,false),levels=[...a.ground,...a.D1,...a.D2],get=id=>levels.find(s=>s.id===id);
   assert.equal(a.spectroscopy.status,'dispersive','3 G and the far tweezer shift the levels');
   const pair=(read,from,to)=>photon(gap(read(from,levels,scene),read(to,levels,scene)));
   const shift=(from,to)=>difference(pair(stateValue,from,to),pair(zeroFieldStateValue,from,to));
-  // Two ground states of different F: the zero-field ν₁₂ is the hyperfine splitting 2A.
+  // Two ground states of different F: the zero-field f₁₂ is the hyperfine splitting 2A.
   near(total(pair(zeroFieldStateValue,'ground-1-0','ground-2-1')),2*RB87.groundA,1e-9);
   near(shift('ground-1-0','ground-2-1'),get('ground-2-1').totalShiftMHz-get('ground-1-0').totalShiftMHz,1e-6);
   assert.ok(Math.abs(shift('ground-1-0','ground-2-1'))>1,'the Zeeman and light shifts are read, not hidden');
@@ -106,7 +106,7 @@ test('a state card reads its transition frequency minus the laser frequency: + i
   const ref=get('ground-2-0'),lower=get('ground-1-0'),excited=get('D2-3-0');
   near(levelReadoutMHz(ref,lower,laser),lower.energyMHz-ref.energyMHz,1e-9);
   assert.ok(levelReadoutMHz(ref,lower,laser)<-6800,'F=1 below the F=2 reference reads about −6.83 GHz');
-  // The excited card is the two-state readout relative to the laser: ν(参考态→e) − ν_L.
+  // The excited card is the two-state readout relative to the laser: f(参考态→e) − f_L.
   const card=levelReadoutMHz(ref,excited,laser),readout=difference(photon(gap(levelValue(ref),levelValue(excited))),laserValue(laser));
   near(card,readout,1e-6);
   // Stimulated emission from the excited state: the ground card is its height above the photon's end.

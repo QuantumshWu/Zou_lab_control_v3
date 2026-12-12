@@ -73,7 +73,7 @@ const transitionRows = () => [...document.querySelectorAll('.tab-page:not([hidde
 if (!transitionRows().length) failures.push('跃迁矩元: no rows');
 for (const at of [0, 2]) await check(`a transition picked (${at})`, [...ALL, '.tab-page:not([hidden]) .transition-table', '.tab-page:not([hidden]) .transition-table .table-row.head > *'], async () => click((transitionRows()[at] ?? transitionRows().at(-1)).firstElementChild));
 if (!document.querySelector('#label-first select')?.value) failures.push('a transition picked: its pair not labelled');
-// The two-state panel (ui-design.md §1.8): a light selected and none, ν_ref and each unit changed, the pair swapped --
+// The two-state panel (ui-design.md §1.8): a light selected and none, f_ref and each unit changed, the pair swapped --
 // nothing moves; its rows always there; its two forms' columns aligned (each label's left edge, each value box's and
 // unit picker's left and right edges the same down a form).
 const pairRow = name => document.querySelector(`#selection-readout [data-field="${name}"]`);
@@ -88,10 +88,10 @@ if (!/^[≈\d+−-]/.test(pairRow('pair-rabi')?.querySelector('input')?.value ??
 await check('another object selected (no light: Ω/2π a dash)', ALL, async () => click(document.querySelector('.scene-object .object-select[data-object-kind="field"]')));
 if (!pairRow('pair-rabi')?.querySelector('input')?.title) failures.push('no light selected: Ω/2π says no reason');
 await check('a light selected again', ALL, async () => click(laserObject()));
-for (const [what, select, index] of [['ν_ref absolute', () => pairRow('pair-base')?.querySelector('select'), 0], ['ν_ref a laser', () => pairRow('pair-base')?.querySelector('select'), 1000],
-  ['ν₁₂ − ν_ref in kHz', () => pairRow('pair-shift')?.querySelector('select.unit-picker'), 1], ['ν₁₂ in mK', () => pairRow('pair-frequency')?.querySelector('select.unit-picker'), 1000],
+for (const [what, select, index] of [['f_ref absolute', () => pairRow('pair-base')?.querySelector('select'), 0], ['f_ref a laser', () => pairRow('pair-base')?.querySelector('select'), 1000],
+  ['f₁₂ − f_ref in kHz', () => pairRow('pair-shift')?.querySelector('select.unit-picker'), 1], ['f₁₂ in mK', () => pairRow('pair-frequency')?.querySelector('select.unit-picker'), 1000],
   ['|d₁₂| in C·m', () => pairRow('pair-dipole')?.querySelector('select.unit-picker'), 1], ['Ω/2π in kHz', () => pairRow('pair-rabi')?.querySelector('select.unit-picker'), 0],
-  ['ν_ref the default again', () => pairRow('pair-base')?.querySelector('select'), -1]]) {
+  ['f_ref the default again', () => pairRow('pair-base')?.querySelector('select'), -1]]) {
   await check(`the pair panel: ${what}`, ALL, async () => {
     const node = select(); if (!node) throw Error('no box');
     if (index < 0) { node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); await frames(); document.querySelector('.tree-combo-list:popover-open .tree-row:not(.heading):not(.leaf)')?.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 })); }
@@ -114,7 +114,7 @@ for (const [k, side] of [...document.querySelectorAll('#selection-readout .pair-
   for (const selector of ['.selection-top', '.selection-actions']) { const row = box(selector); if (grid && row && (Math.abs(row.left - grid.left) > 0.5 || Math.abs(row.right - grid.right) > 0.5)) failures.push(`the pair panel: ${selector} not on the forms' edges`); }
 }
 { // What is drawn starts at one left edge down the panel (the user's, 2026-12-12: "nu_12 那几个字母左边缘感觉不对齐"):
-  // the ❶ badge's disc, each left-form label's first letter as its glyph is inked (an italic ν's ink starts right of its
+  // the ❶ badge's disc, each left-form label's first letter as its glyph is inked (an italic f's ink starts right of its
   // box: the canvas's measure of that glyph in that font), and the details card below -- ink, not boxes.
   const canvas = document.createElement('canvas').getContext('2d');
   const inkLeft = node => {
@@ -132,7 +132,7 @@ for (const [k, side] of [...document.querySelectorAll('#selection-readout .pair-
     ['详情卡', document.querySelector('.tab-page:not([hidden]) .details-card')?.getBoundingClientRect().left]]
     .filter(([, x]) => Number.isFinite(x));
   const xs = lefts.map(([, x]) => x);
-  // Within 1.5 px: an italic letter's slant takes its ink a pixel left of its box (measured 2026-12-12: ν 250, ❶ and the card 251).
+  // Within 1.5 px: an italic letter's slant takes its ink a pixel left of its box (measured 2026-12-12: f 250, ❶ and the card 251).
   if (Math.max(...xs) - Math.min(...xs) > 1.5) failures.push(`the pair panel: its left edges differ (${lefts.map(([what, x]) => `${what} ${x.toFixed(1)}`).join(', ')})`);
 }
 // The population controls.
@@ -337,13 +337,13 @@ await check('a power with more digits', [...FRAME, ...INSPECTOR], async () => {
 // Another object picked in the scene: the frame stands still (the inspector's content is the new object's).
 await check('another object picked', FRAME, async () => click(document.querySelectorAll('.scene-object .object-select')[1]));
 // The laser's frequency base switched to absolute, a transition and another laser: the same rows, none added or
-// removed (the computed ν stays a row of its own), and the frame standing still.
+// removed (the computed f stays a row of its own), and the frame standing still.
 const rows = () => [...document.querySelectorAll('.inspector-panel .field')].filter(node => visible(node.querySelector('.field-control') ?? node)).map(node => node.dataset.field ?? node.querySelector('.field-label')?.textContent.trim());
 const baseSelect = () => document.querySelector('.inspector-panel [data-field="frequency-base"] select');
 // A laser in the inspector: the first object with a frequency base.
 for (const object of document.querySelectorAll('.scene-object .object-select')) { if (baseSelect()) break; click(object); await frames(); }
 const rowsBefore = rows().join(' | ');
-if (!rows().includes('frequency')) failures.push(`the laser inspector: no computed ν row (${rowsBefore})`);
+if (!rows().includes('frequency')) failures.push(`the laser inspector: no computed f row (${rowsBefore})`);
 /** The first leaf under the group whose heading starts with `heading` (its groups opened on the way, one a pass). */
 async function treePickUnder(select, heading) {
   select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); await frames();

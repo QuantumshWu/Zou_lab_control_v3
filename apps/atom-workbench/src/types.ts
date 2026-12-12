@@ -149,7 +149,7 @@ export interface ReferenceLevel {
   offsetUnit: DetuningUnit;
   /** Follow the instantaneous anchor, or hold its zero-field energy fixed. */
   anchorMode: 'follow' | 'zero-field';
-  /** A linked photon (ui-design.md §1.6): E = E(anchor) ± hν(source) + h·offset, following
+  /** A linked photon (ui-design.md §1.6): E = E(anchor) ± hf(source) + h·offset, following
    * the laser or reference frequency when it changes. */
   photon?: {source:{kind:'laser'|'reference';id:string};direction:'absorb'|'emit'};
 }

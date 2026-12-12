@@ -18,7 +18,7 @@ export const WAVELENGTH_UNITS:readonly WavelengthUnit[]=['nm','μm'];
 export const TEMPERATURE_EQUIVALENT_UNITS:readonly TemperatureEquivalentUnit[]=['mK'];
 export const UNIT_MHZ:Readonly<Record<DetuningUnit,number>>={Hz:1e-6,kHz:1e-3,MHz:1,GHz:1e3,THz:1e6};
 export const UNIT_NM:Readonly<Record<WavelengthUnit,number>>={nm:1,'μm':1e3};
-/** c in nm·MHz: λ/nm = C_NM_MHZ / (ν/MHz). */
+/** c in nm·MHz: λ/nm = C_NM_MHZ / (f/MHz). */
 export const C_NM_MHZ=299792458000;
 /** k_B/h in MHz per mK, the ratio of the exact SI constants (k_B = 1.380 649 × 10⁻²³ J/K,
  * h = 6.626 070 15 × 10⁻³⁴ J·s): 1 mK ↔ 20.836 619 MHz. */
@@ -88,10 +88,10 @@ export function transitionName(t:ZeroFieldTransition):string{
 export function transitionShortName(t:ZeroFieldTransition):string{
   return `零场 ${fSymbol(t.fromManifold??'ground')}=${t.Fg} → ${fSymbol(t.line)}=${t.Fe}`;
 }
-/** A transition's photon frequency |ν| (an emission's gap read the other way). */
+/** A transition's photon frequency |f| (an emission's gap read the other way). */
 export function photon(v:FrequencyValue):FrequencyValue{return total(v)<0?value(-v.centroidMHz,-v.offsetMHz):v;}
-/** What a column reading against ν_ref in this unit says it is, typeset: "ν − ν_ref / MHz" (ν_ref is named where it
- * is chosen); read absolutely, "ν / THz". */
+/** What a column reading against f_ref in this unit says it is, typeset: "f − f_ref / MHz" (f_ref is named where it
+ * is chosen); read absolutely, "f / THz". */
 export function readingHeading(absolute:boolean,unit:FrequencyUnit):string{
   return `${(absolute?FREQUENCY_SYMBOLS.absolute:FREQUENCY_SYMBOLS.offset).tex} / ${unit}`;
 }
