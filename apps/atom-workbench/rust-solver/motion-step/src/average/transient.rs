@@ -85,11 +85,80 @@ impl Rule {
     }
 }
 
+/// Each jump reads the same density entries on every iteration of a panel.
+/// Pack the union of those entries once, then sum the different harmonics into
+/// their common coefficients once per time node. The stationary part is shared.
+struct JumpTable {
+    constant: Vec<C64>,
+    turns: Vec<(f64, Vec<(usize, C64)>)>,
+    columns: Vec<usize>,
+    rows: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl JumpTable {
+    fn new(nn: usize, jumps: Vec<(f64, Vec<(usize, usize, C64)>)>) -> Self {
+        // Allocate a map only for output rows that a channel lands on.
+        let mut ids = vec![Vec::new(); nn];
+        for (_, terms) in &jumps {
+            for &(o, i, _) in terms {
+                if ids[o].is_empty() {
+                    ids[o].resize(nn, usize::MAX);
+                }
+                ids[o][i] = 0;
+            }
+        }
+        let mut columns = Vec::new();
+        let mut rows = Vec::new();
+        for (o, row) in ids.iter_mut().enumerate().filter(|(_, r)| !r.is_empty()) {
+            let start = columns.len();
+            for (i, index) in row.iter_mut().enumerate() {
+                if *index != usize::MAX {
+                    *index = columns.len();
+                    columns.push(i);
+                }
+            }
+            rows.push((o, start..columns.len()));
+        }
+        let mut constant = vec![C64::ZERO; columns.len()];
+        let mut turns = Vec::new();
+        for (w, terms) in jumps {
+            if w == 0.0 {
+                for (o, i, z) in terms {
+                    constant[ids[o][i]] += z;
+                }
+            } else {
+                turns.push((w, terms.into_iter().map(|(o, i, z)| (ids[o][i], z)).collect()));
+            }
+        }
+        Self { constant, turns, columns, rows }
+    }
+
+    fn at(&self, t: f64, gains: &mut [C64]) {
+        gains.copy_from_slice(&self.constant);
+        for (w, terms) in &self.turns {
+            let phase = C64::cis(-w * t);
+            for &(index, z) in terms {
+                gains[index] += phase * z;
+            }
+        }
+    }
+
+    fn add(&self, x: &[C64], gains: &[C64], out: &mut [C64]) {
+        for (o, indices) in &self.rows {
+            let mut sum = out[*o];
+            for (&i, &z) in self.columns[indices.clone()].iter().zip(&gains[indices.clone()]) {
+                sum += z * x[i];
+            }
+            out[*o] = sum;
+        }
+    }
+}
+
 struct Light {
     n: usize,
     diagonal: Vec<C64>,
     drives: Vec<(f64, Vec<(usize, C64)>)>,
-    jumps: Vec<(f64, Vec<(usize, usize, C64)>)>,
+    jumps: JumpTable,
     dropped: f64,
     width: f64,
 }
@@ -148,8 +217,37 @@ impl Light {
                 jumps.push((av.lattice.moves[*d].1, terms));
             }
         }
+        let jumps = JumpTable::new(n * n, jumps);
         Self { n, diagonal, drives, jumps, dropped, width }
     }
+
+    /// N(t)y, packed by lower triangle in the beginning of v.data. The product
+    /// needs full matrices, but the Radau iteration only reads the lower half.
+    fn apply(&self, y: &Mat, field: &Mat, gains: &[C64], v: &mut Mat) {
+        let n = self.n;
+        Mat::mul_into(field, y, v);
+        let q = &mut v.data;
+        for i in 0..n {
+            for k in 0..=i {
+                let z = q[k * n + i].conj();
+                q[i * n + k] += z;
+            }
+        }
+        self.jumps.add(&y.data, gains, q);
+        for i in 1..n {
+            q.copy_within(i * n..=i * n + i, i * (i + 1) / 2);
+        }
+    }
+}
+
+/// Values private to a time node. The right hand sides shared by all nodes
+/// live on the panel and are exchanged once per sweep.
+struct Stage {
+    field: Mat,
+    gains: Vec<C64>,
+    base: Vec<C64>,
+    y: Mat,
+    change: f64,
 }
 
 /// For a stage vector y of one density element, let d be its free diagonal rate
@@ -159,25 +257,21 @@ struct Panel {
     rule: Rule,
     seed: Vec<C64>,
     coeff: Vec<C64>,
-    fields: Vec<Mat>,
-    gains: Vec<Vec<C64>>,
-    current: Vec<Mat>,
-    previous: Vec<Mat>,
+    stages: Vec<Stage>,
     rhs: Vec<Mat>,
-    base: Vec<Mat>,
-    differences: Vec<f64>,
+    next_rhs: Vec<Mat>,
     history: Vec<Vec<C64>>,
 }
 
 impl Panel {
     fn new(light: &Light, s: usize, h: f64) -> Result<Self, String> {
         let n = light.n;
-        let nn = n * n;
+        let nn = n * (n + 1) / 2;
         let rule = Rule::new(s)?;
         let mut seed = vec![C64::ZERO; s * nn];
         let mut coeff = vec![C64::ZERO; s * s * nn];
-        for i in 0..nn {
-            let d = -C64::I * (light.diagonal[i / n] - light.diagonal[i % n].conj());
+        for (i, (r, c)) in (0..n).flat_map(|r| (0..=r).map(move |c| (r, c))).enumerate() {
+            let d = -C64::I * (light.diagonal[r] - light.diagonal[c].conj());
             let mut m = Mat::identity(s);
             m.add_scaled(-d.scale(h), &rule.integrals);
             let (lu, _) = Lu::factor(&m).map_err(|_| "瞬态配点方程奇异")?;
@@ -190,10 +284,16 @@ impl Panel {
                 }
             }
         }
-        let matrices = || vec![Mat::zeros(n, n); s];
+        let stages = (0..s).map(|_| Stage {
+            field: Mat::zeros(n, n),
+            gains: vec![C64::ZERO; light.jumps.constant.len()],
+            y: Mat::zeros(n, n),
+            base: vec![C64::ZERO; nn],
+            change: 0.0,
+        }).collect();
         Ok(Self {
-            rule, seed, coeff, fields: matrices(), gains: vec![vec![C64::ZERO; light.jumps.len()]; s],
-            current: matrices(), previous: matrices(), rhs: matrices(), base: matrices(), differences: vec![0.0; s], history: Vec::new(),
+            rule, seed, coeff, stages, history: Vec::new(),
+            rhs: vec![Mat::zeros(n, n); s], next_rhs: vec![Mat::zeros(n, n); s],
         })
     }
 
@@ -202,7 +302,7 @@ impl Panel {
     // or request a shorter panel when whole sweeps cease to improve it.
     fn advance(&mut self, light: &Light, x: &[C64], t0: f64, h: f64, tolerance: f64, first: bool) -> Option<f64> {
         let n = light.n;
-        let nn = n * n;
+        let nn = n * (n + 1) / 2;
         let s = self.rule.nodes.len();
         // Newton backward differences on equal panels give a starting guess. Stop
         // the predictor at a growing difference or the degree of the polynomial.
@@ -230,12 +330,11 @@ impl Panel {
         self.history.truncate(order);
         self.history.push(delta);
         self.history.truncate(s);
-        self.fields.par_iter_mut().zip(&mut self.gains).zip(&mut self.current).zip(&mut self.base)
-            .enumerate().for_each(|(j, (((field, gains), y), base))| {
+        self.stages.par_iter_mut().zip(&mut self.next_rhs)
+            .enumerate().for_each(|(j, (stage, rhs))| {
+                let Stage { field, gains, y, base, .. } = stage;
                 let t = t0 + h * self.rule.nodes[j];
-                for (phase, (w, _)) in gains.iter_mut().zip(&light.jumps) {
-                    *phase = C64::cis(-w * t);
-                }
+                light.jumps.at(t, gains);
                 field.data.fill(C64::ZERO);
                 for (w, terms) in &light.drives {
                     let a = -C64::I * C64::cis(-w * t);
@@ -251,9 +350,14 @@ impl Panel {
                         *v += d.scale(factor);
                     }
                 }
-                for (i, b) in base.data.iter_mut().enumerate() {
-                    *b = self.seed[j * nn + i] * x[i];
+                let mut i = 0;
+                for r in 0..n {
+                    for &v in &x[r * n..=r * n + r] {
+                        base[i] = self.seed[j * nn + i] * v;
+                        i += 1;
+                    }
                 }
+                light.apply(y, field, gains, rhs);
             });
 
         let norm: f64 = x.iter().map(|z| z.norm_sqr()).sum();
@@ -261,35 +365,23 @@ impl Panel {
         let mut steps = 0;
         let mut pair = [0.0; 2];
         loop {
-            std::mem::swap(&mut self.previous, &mut self.current);
-            self.rhs.par_iter_mut().enumerate().for_each(|(j, v)| {
-                let y = &self.previous[j];
-                Mat::mul_into(&self.fields[j], y, v);
-                let q = &mut v.data;
-                // -i G X plus its adjoint. Only the lower triangle is needed.
-                for i in 0..n {
-                    for k in 0..=i {
-                        let z = q[k * n + i].conj();
-                        q[i * n + k] += z;
-                    }
-                }
-                for (&phase, (_, terms)) in self.gains[j].iter().zip(&light.jumps) {
-                    for &(o, i, z) in terms {
-                        q[o] += phase * (z * y.data[i]);
-                    }
-                }
-            });
-            self.current.par_iter_mut().zip(&mut self.differences).enumerate().for_each(|(j, (out, change))| {
-                let v = &mut out.data;
-                v.copy_from_slice(&self.base[j].data);
+            // Each task reads only the previous sweep's packed right hand sides.
+            // Use the next buffer as scratch for the new state, then evaluate
+            // its right hand side while the state and its coefficients are hot.
+            std::mem::swap(&mut self.rhs, &mut self.next_rhs);
+            self.stages.par_iter_mut().zip(&mut self.next_rhs).enumerate().for_each(|(j, (stage, work))| {
+                let v = &mut work.data;
+                v[..nn].copy_from_slice(&stage.base);
                 for (k, r) in self.rhs.iter().enumerate() {
-                    for i in 0..n {
-                        let p = i * n;
-                        let a = (j * s + k) * nn + p;
-                        for ((o, &q), &w) in v[p..=p + i].iter_mut().zip(&r.data[p..=p + i]).zip(&self.coeff[a..=a + i]) {
-                            *o += q * w;
-                        }
+                    let a = (j * s + k) * nn;
+                    for ((o, &q), &w) in v[..nn].iter_mut().zip(&r.data[..nn]).zip(&self.coeff[a..a + nn]) {
+                        *o += q * w;
                     }
+                }
+                // Unpack in reverse order so the source of the next row stays intact.
+                for i in (1..n).rev() {
+                    let at = i * (i + 1) / 2;
+                    v.copy_within(at..=at + i, i * n);
                 }
                 for i in 0..n {
                     v[i * n + i].im = 0.0;
@@ -297,12 +389,14 @@ impl Panel {
                         v[k * n + i] = v[i * n + k].conj();
                     }
                 }
-                *change = v.iter().zip(&self.previous[j].data).map(|(a, b)| (*a - *b).norm_sqr()).sum();
+                stage.change = v.iter().zip(&stage.y.data).map(|(a, b)| (*a - *b).norm_sqr()).sum();
+                std::mem::swap(&mut stage.y, work);
+                light.apply(&stage.y, &stage.field, &stage.gains, work);
             });
-            let delta = self.differences.iter().copied().fold(0.0, f64::max);
-            if !delta.is_finite() || self.differences.iter().any(|x| !x.is_finite()) {
+            if self.stages.iter().any(|stage| !stage.change.is_finite()) {
                 return None;
             }
+            let delta = self.stages.iter().map(|stage| stage.change).fold(0.0, f64::max);
             if delta == 0.0 {
                 return Some(0.0);
             }
@@ -328,7 +422,7 @@ impl Panel {
     }
 
     fn end(&self) -> &[C64] {
-        &self.current.last().expect("endpoint stage").data
+        &self.stages.last().expect("endpoint stage").y.data
     }
 
     fn populations(&self, x: &[C64], u: f64, p: &mut [f64]) {
@@ -336,7 +430,7 @@ impl Panel {
         p.fill(0.0);
         let mut sum = 0.0;
         for (k, &w) in self.rule.barycentric.iter().enumerate() {
-            let (node, y) = if k == 0 { (0.0, x) } else { (self.rule.nodes[k - 1], self.current[k - 1].data.as_slice()) };
+            let (node, y) = if k == 0 { (0.0, x) } else { (self.rule.nodes[k - 1], self.stages[k - 1].y.data.as_slice()) };
             if u == node {
                 for i in 0..n {
                     p[i] = y[i * n + i].re;
@@ -401,7 +495,7 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
     }
     // Use the largest drive column norm to propose the first width. Both
     // polynomial orders and both iteration errors must pass before acceptance.
-    let width = (UPPER as f64 / light.width).min(end);
+    let mut width = (UPPER as f64 / light.width).min(end);
     let mut t = 0.0;
     let mut carried = 0.0;
     let mut cached: Option<(f64, Panel, Panel)> = None;
@@ -480,6 +574,12 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
                 err[k..].fill(stopped);
                 return Ok(err);
             }
+            // The lower order interpolant has local error O(h^(LOWER+1)).
+            // Use that scale only to propose the next width. Grow at most as
+            // fast as the time window. Every new window is checked as before.
+            let observed = worst.max(diff) + iteration_error;
+            let growth = (target / observed).powf(1.0 / (LOWER + 1) as f64).min(2.0);
+            width = h * growth;
             t = boundary;
             boundary = (2.0 * t).min(end);
             break;
@@ -506,6 +606,34 @@ mod tests {
                     let integral = r.nodes[i].powi(degree as i32 + 1) / (degree + 1) as f64;
                     assert!((integral - moment).abs() < 1e-13, "order {order}, row {i}, degree {degree}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_jump_at_a_stage_matches_direct_harmonic_sum() {
+        let z = C64::new(-0.25, 0.8);
+        let jumps = vec![
+            (0.0, vec![(0, 0, z), (2, 1, C64::ONE)]),
+            (1.7, vec![(0, 0, z.conj()), (2, 1, z), (2, 3, C64::I)]),
+            (-1.7, vec![(0, 3, z), (2, 1, z.conj())]),
+        ];
+        let table = JumpTable::new(4, jumps.clone());
+        assert_eq!(table.columns.len(), 4);
+        let mut gains = table.constant.clone();
+        let x = [C64::ONE, z, z.conj(), C64::real(2.0)];
+        for t in [0.0, 0.53, 12.0] {
+            let mut expected = [z; 4];
+            let mut actual = expected;
+            for (w, terms) in &jumps {
+                for &(o, i, c) in terms {
+                    expected[o] += C64::cis(-w * t) * (c * x[i]);
+                }
+            }
+            table.at(t, &mut gains);
+            table.add(&x, &gains, &mut actual);
+            for (y, want) in actual.iter().zip(expected) {
+                assert!((*y - want).abs() <= 16.0 * UNIT_ROUNDOFF * (1.0 + want.abs()));
             }
         }
     }
