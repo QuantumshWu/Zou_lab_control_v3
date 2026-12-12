@@ -610,7 +610,8 @@ impl Average {
     fn own_resolvent(&mut self, pole: usize, sigma: f64, b: &Field) -> Result<Field, String> {
         if !self.landed.is_empty() {
             let missing: Vec<usize> = (0..b.len()).filter(|&h| !b[h].is_empty() && !self.factors.contains_key(&(pole, h))).collect();
-            let made: Vec<Result<Lu, String>> = missing.par_iter().map(|&h| self.factor(sigma, h)).collect();
+            // Each factor made is work done (`motion_core::alive`): a long average sends no message of its own.
+            let made: Vec<Result<Lu, String>> = missing.par_iter().map(|&h| { let lu = self.factor(sigma, h); motion_core::alive::worked(); lu }).collect();
             for (h, lu) in missing.into_iter().zip(made) {
                 self.factors.insert((pole, h), lu?);
             }
@@ -630,6 +631,9 @@ impl Average {
             let mut step = |v: &Field| {
                 let z = self.own_resolvent(pole, sigma, v)?;
                 self.inner += 1;
+                // An iteration is work done (`motion_core::alive`): the held average sends no checkpoint, and its
+                // GMRES can run past the app's wait between the stages it does send.
+                motion_core::alive::worked();
                 let mut w = self.apply(&z);
                 w.scale(-1.0);
                 w.axpy(C64::real(sigma), &z);
@@ -643,6 +647,7 @@ impl Average {
         } else if b.norm() > 0.0 {
             // P is the resolvent itself.
             self.inner += 1;
+            motion_core::alive::worked();
             self.own_resolvent(pole, sigma, b)
         } else {
             Ok(Vec::new())

@@ -29,8 +29,9 @@ return class NativeService {
     const lane=this.lanes[!payload.points&&payload.options.meanOnly?'mean':'trajectory'];
     let job,taken;const dispatched=new Promise(resolve=>{taken=resolve;});const promise=new Promise((resolve,reject)=>{
       const expire=()=>lane.cancel(job,failure('求解超时，已终止对应 Rust 进程；可修改参数后重试。',504,'solver-timeout'));
-      // A motion solve runs as long as its checkpoints and stages keep coming: each one restarts its deadline.
-      const alive=report=>report&&(payload.points||payload.model?.motion)?(...values)=>{clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);report(...values);}:report;
+      // A solve runs as long as its checkpoints, stages and points keep coming: each one restarts its deadline -- every
+      // request alike, as the page's transport (desktop-native/ui/native-fetch.mjs): a levels mean sends its stages too.
+      const alive=report=>report?(...values)=>{clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);report(...values);}:report;
       job={token,nativeId:++this.sequence,payload,lane,resolve,reject,onProgress:alive(onProgress),onStage:alive(onStage),onPoint:alive(onPoint),settled:false,timer:null,
         begin:()=>{if(job.settled)return;clearTimeout(job.timer);job.timer=setTimeout(expire,this.solveTimeoutMs);taken();}};this.current.set(token.clientId,job);
       lane.enqueue(job);
