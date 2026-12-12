@@ -113,6 +113,28 @@ for (const [k, side] of [...document.querySelectorAll('#selection-readout .pair-
   if (grid && forms.length === 2 && (Math.abs(forms[0].left - grid.left) > 0.5 || Math.abs(forms[1].right - grid.right) > 0.5)) failures.push('the pair panel: its forms do not reach its edges');
   for (const selector of ['.selection-top', '.selection-actions']) { const row = box(selector); if (grid && row && (Math.abs(row.left - grid.left) > 0.5 || Math.abs(row.right - grid.right) > 0.5)) failures.push(`the pair panel: ${selector} not on the forms' edges`); }
 }
+{ // What is drawn starts at one left edge down the panel (the user's, 2026-12-12: "nu_12 那几个字母左边缘感觉不对齐"):
+  // the ❶ badge's disc, each left-form label's first letter as its glyph is inked (an italic ν's ink starts right of its
+  // box: the canvas's measure of that glyph in that font), and the details card below -- ink, not boxes.
+  const canvas = document.createElement('canvas').getContext('2d');
+  const inkLeft = node => {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT); let text;
+    while ((text = walker.nextNode()) && !text.data.trim());
+    if (!text) return NaN;
+    const at = text.data.search(/\S/), range = document.createRange(); range.setStart(text, at); range.setEnd(text, at + 1);
+    const style = getComputedStyle(text.parentElement);
+    canvas.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    return range.getBoundingClientRect().left - canvas.measureText(text.data[at]).actualBoundingBoxLeft;
+  };
+  const panel = document.querySelector('#selection-readout'), left = panel?.querySelector('.pair-form');
+  const lefts = [['❶', panel?.querySelector('.selection-index circle')?.getBoundingClientRect().left],
+    ...[...(left?.querySelectorAll('.field-label') ?? [])].filter(visible).map(node => [node.textContent.trim(), inkLeft(node)]),
+    ['详情卡', document.querySelector('.tab-page:not([hidden]) .details-card')?.getBoundingClientRect().left]]
+    .filter(([, x]) => Number.isFinite(x));
+  const xs = lefts.map(([, x]) => x);
+  // Within 1.5 px: an italic letter's slant takes its ink a pixel left of its box (measured 2026-12-12: ν 250, ❶ and the card 251).
+  if (Math.max(...xs) - Math.min(...xs) > 1.5) failures.push(`the pair panel: its left edges differ (${lefts.map(([what, x]) => `${what} ${x.toFixed(1)}`).join(', ')})`);
+}
 // The population controls.
 // The levels page shows the atom at rest only: its toolbar names it and has no mode chooser and no time slider.
 {
