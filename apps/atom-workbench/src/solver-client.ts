@@ -1,7 +1,7 @@
 import type {DynamicsResult,MeanResult,MeanStatus,MotionResult,PopulationAccuracy,SolveStage} from './solver-types.js';
 import {CONVERGED_MEAN_STATUSES,MEAN_STATUSES,readMotionResult,readPopulationAccuracy,readStage} from './solver-types.js';
 import type {DynamicsSettings,InitialStateSpec,Scene,Level} from './types.js';
-import {MEAN_HORIZONS_US,POPULATION_TOLERANCE,canonicalInitialState,resolveInitialState} from './types.js';
+import {MEAN_HORIZONS_US,MEAN_TOLERANCE,POPULATION_TOLERANCE,canonicalInitialState,resolveInitialState} from './types.js';
 import {initialPopulations} from './full-master-model.js';
 import {drivingLasers} from './physics.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from './solver-protocol.js';
@@ -253,8 +253,8 @@ export function normalizeDynamicsResult(data:any,scene:Scene,initial:string|Init
       const status=e.status as MeanStatus;
       if(!MEAN_STATUSES.includes(status)||status==='not-requested'||(e.reason!==undefined&&typeof e.reason!=='string'))bad('长期布居状态');
       const converged=(CONVERGED_MEAN_STATUSES as readonly MeanStatus[]).includes(status),error=e.estimatedError,within=e.withinTolerance;
-      // Within ε is its bound within ε; nothing computed is never within.
-      if(converged?!bounded(error)||within!==(error<=POPULATION_TOLERANCE):(error!=null&&!bounded(error))||(within!==undefined&&within!==false))bad('长期布居误差估计');
+      // Each mean has its own target even when the response also carries trajectory samples.
+      if(converged?!bounded(error)||within!==(error<=MEAN_TOLERANCE):(error!=null&&!bounded(error))||(within!==undefined&&within!==false))bad('长期布居误差估计');
       let populations:Record<string,number>|null=null,density;
       if(converged){
         if(!probabilities(e.populations,5e-6))bad('长期布居矩阵');

@@ -7,7 +7,7 @@ import {covers,delivers,horizonRecords,keptCheckpoint,plannedSolve,solveOptions}
 import {CurrentResults} from '../dist/js/atom-workbench/src/current-results.js';
 import {DynamicsClient} from '../dist/js/atom-workbench/src/solver-client.js';
 import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
-import {POPULATION_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
+import {MEAN_TOLERANCE,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {FULL_MODEL_SCHEMA,HTTP_PROTOCOL,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
 import {nativeResult} from './native-result.mjs';
@@ -36,7 +36,7 @@ test('a running request goes on while it brings what the page needs: a mean run 
   assert.deepEqual(delivers('trajectory',here,longer),{trajectory:false,mean:false});
 });
 
-const meanAt=(T,error)=>({converged:true,status:'time-average',populations:{},estimatedError:error,withinTolerance:error<=POPULATION_TOLERANCE,horizonUs:T});
+const meanAt=(T,error)=>({converged:true,status:'time-average',populations:{},estimatedError:error,withinTolerance:error<=MEAN_TOLERANCE,horizonUs:T});
 test('a result\'s means become one record per T; 停止 keeps a checkpoint\'s where no final mean is',()=>{
   const result={timesUs:[0,1,2],mean:meanAt(1e6,.001),horizonMeans:[meanAt(1e5,.002),meanAt(1e6,.001)]};
   const records=horizonRecords({result,wallMs:5,horizon:1e6});

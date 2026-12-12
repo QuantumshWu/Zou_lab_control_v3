@@ -237,9 +237,10 @@ export function lights(scene:LightScene):Laser[]{
 export type LightGroup='laser'|'tweezer'|'reference';
 /** A beam's group: the tweezer's, else the lasers'. */
 export function lightGroup(scene:LightScene,light:Laser):Exclude<LightGroup,'reference'>{return scene.tweezer?.beam.id===light.id?'tweezer':'laser';}
-/** The population accuracy of every solve: an absolute error of 0.05 in probability units (5%), the solver's own
- * target (rust-solver/motion-core units.rs `POPULATION_TARGET`); a result states the target it was run to. */
+/** Absolute population error for trajectory samples (rust-solver/motion-core units.rs `POPULATION_TARGET`). */
 export const POPULATION_TOLERANCE=.05;
+/** Absolute population error for each p̄(T) of the held atom (rust-solver/src/adapter.rs `MEAN_TARGET`). */
+export const MEAN_TOLERANCE=.001;
 /** The default trajectory: motion on, 100 μs -- the probe's optical pumping and several radial
  * periods of the default tweezer (about 13 μs each); its motion solves in about 0.4 s on the CPU. */
 export const DEFAULT_DURATION_US=100;

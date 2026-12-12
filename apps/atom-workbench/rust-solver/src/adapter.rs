@@ -14,7 +14,7 @@
 //!   solve's own rows, what its ledger books --, each row projected onto {P ≥ 0, ΣP = 1 − L} (`simplex_of`), so the
 //!   states and the loss add up to one; the app shows them as they are. An atom held at the focus has no loss: its
 //!   rows sum to one. A request for the long-time means alone has the single t = 0 row, the initial populations.
-//! - `populationAccuracy` against the engine's one target (`POPULATION_TARGET`): each sample's total estimated
+//! - `populationAccuracy` against the trajectory target (`POPULATION_TARGET`): each sample's total estimated
 //!   error, the solve's `estimated_errors` -- the whole account the stop takes, FINAL §2.8 --, grown by its row's
 //!   projection, null where it is unread; the samples whose error so grown exceeds the target `beyond`, those unread
 //!   `unread`, either making the state partial, with `reason`; the state is the whole run's (FINAL §2.5, §2.8), so an
@@ -47,7 +47,8 @@
 //! - `meanHorizons`, of an atom held at the focus whose request asks the long-time means: one entry per standard T
 //!   (100 ms and 1 s), `{horizonUs, status: "time-average", reason, estimatedError, withinTolerance, populations,
 //!   densityReal, densityImag}`: the state at T without the laboratory frame's oscillations (`motion_solve::LongMean`),
-//!   projected onto the density matrices (`density_of`), the projection's change added to its error; with them the
+//!   projected onto the density matrices (`density_of`), the projection's change added to its error before
+//!   comparison with `MEAN_TARGET`. With them the
 //!   diagnostics `meanMethod`, `meanTraceError` and `meanPositivityError` of the entry the request names
 //!   (`options.meanHorizonUs`, 1 s when absent) and `slowestRelaxationUs`, which the reader gates and shows.
 //! The ledger's totals (`motion_solve::Totals`) hold the populations' (absolute) and T's (relative to T), each null
@@ -159,6 +160,8 @@ fn density_of(raw: &Mat) -> Result<(Mat, f64), String> {
     Ok((density, (-again.values[0]).max(0.0)))
 }
 
+/// Absolute population error target for the held atom's long-time means (`MEAN_TOLERANCE` in src/types.ts).
+const MEAN_TARGET: f64 = 1e-3;
 /// What a long-time mean is, said with its entry.
 const MEAN_REASON: &str = "T 时刻的态，快振荡已平均掉";
 /// Said after it where its error is beyond the target.
@@ -172,7 +175,7 @@ fn mean_fields(means: &[LongMean], named: f64, groups: &[Vec<usize>], method: &s
         let (density, positivity) = density_of(&mean.density)?;
         let populations: Vec<f64> = (0..density.rows).map(|s| density[(s, s)].re).collect();
         let error = mean.error + metric(&mean.populations, &populations, groups);
-        let within = error <= POPULATION_TARGET;
+        let within = error <= MEAN_TARGET;
         entries.push(json!({"horizonUs": mean.time_us, "status": "time-average", "reason": if within { MEAN_REASON.to_string() } else { format!("{MEAN_REASON}{MEAN_OUTSIDE}") },
             "estimatedError": error, "withinTolerance": within, "populations": populations,
             "densityReal": density.data.iter().map(|z| z.re).collect::<Vec<_>>(), "densityImag": density.data.iter().map(|z| z.im).collect::<Vec<_>>()}));
@@ -532,9 +535,26 @@ mod tests {
         assert_eq!(simplex_of(&[1e-17, 0.0], 0.0), vec![0.0, 0.0]);
     }
 
+    /// A mean exactly on its 0.1% target is within. The second one's projection pushes the total past the
+    /// target even though both readings are well within the trajectory target.
+    #[test]
+    fn held_mean_target_includes_the_density_projection() {
+        let means = [(MEAN_HORIZONS_US[0], 0.0), (MEAN_HORIZONS_US[1], 0.0005)].map(|(time_us, excess)| {
+            let mut density = Mat::zeros(STATES, STATES);
+            density[(0, 0)] = C64::real(1.0 + excess);
+            density[(1, 1)] = C64::real(-excess);
+            let populations = (0..STATES).map(|s| density[(s, s)].re).collect();
+            LongMean { time_us, populations, density, error: 0.001 }
+        });
+        let (entries, _) = mean_fields(&means, MEAN_HORIZONS_US[1], &[], "test").unwrap();
+        assert_eq!(entries[0]["withinTolerance"], json!(true));
+        assert_eq!(entries[1]["withinTolerance"], json!(false));
+        assert!(entries[1]["estimatedError"].as_f64().unwrap() < POPULATION_TARGET);
+    }
+
     /// The testing scene two-level-rest with the atom held at the focus (2 µs, 3 outputs, then the means alone)
     /// through the protocol: the one contract without a motion block -- the rows summing to one, row 0 the initial
-    /// diagonal, the errors against the one target, no trajectory --; the means alone give the single t = 0 row, no
+    /// diagonal, the errors against the trajectory target --; the means alone give the single t = 0 row, no
     /// population accuracy, and one entry per standard T whose density is a density matrix.
     #[test]
     fn a_held_testing_scene_goes_through_the_protocol() {
@@ -570,7 +590,7 @@ mod tests {
             assert_eq!(m["status"], json!("time-average"));
             let p: Vec<f64> = m["populations"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
             assert!((p.iter().sum::<f64>() - 1.0).abs() <= 5e-6 && p.iter().all(|x| (0.0..=1.0).contains(x)), "{p:?}");
-            assert_eq!(m["withinTolerance"], json!(m["estimatedError"].as_f64().unwrap() <= POPULATION_TARGET));
+            assert_eq!(m["withinTolerance"], json!(m["estimatedError"].as_f64().unwrap() <= MEAN_TARGET));
             assert_eq!(m["densityReal"].as_array().unwrap().len(), STATES * STATES);
         }
         let diagnostics = &out["diagnostics"];

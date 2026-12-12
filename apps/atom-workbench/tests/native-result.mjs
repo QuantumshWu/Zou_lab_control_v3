@@ -2,7 +2,7 @@
 import {readFileSync} from 'node:fs';
 import {POPULATION_GROUPS} from '../dist/js/atom-workbench/src/population-selection.js';
 import {FULL_MODEL_SCHEMA,NATIVE_PROTOCOL} from '../dist/js/atom-workbench/src/solver-protocol.js';
-import {POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
+import {MEAN_TOLERANCE,POPULATION_TOLERANCE} from '../dist/js/atom-workbench/src/types.js';
 
 /** The standard times T of a mean run, in the order the reader returns them. */
 export const HORIZONS=[1e5,1e6];
@@ -15,7 +15,7 @@ export function nativeResult({states,initialIndex,timesUs,tolerance=POPULATION_T
   const row=Array.from({length:32},(_,i)=>+(i===initialIndex)),real=Array(32*32).fill(0),finite=timesUs.length>1;
   real[initialIndex*33]=1;
   const entry=T=>{const e=T===horizonUs?meanError:horizonErrors[String(T)]??meanError;
-    return {horizonUs:T,status:'time-average',reason:'test mean',populations:row.slice(),densityReal:real.slice(),densityImag:Array(32*32).fill(0),estimatedError:e,withinTolerance:e<=tolerance};};
+    return {horizonUs:T,status:'time-average',reason:'test mean',populations:row.slice(),densityReal:real.slice(),densityImag:Array(32*32).fill(0),estimatedError:e,withinTolerance:e<=MEAN_TOLERANCE};};
   return {protocol:NATIVE_PROTOCOL,modelSchema:FULL_MODEL_SCHEMA,states,timesUs,populations:timesUs.map(()=>row.slice()),
     ...(finite?{populationAccuracy:{status:Math.max(...sampleErrors)>tolerance?'estimated-partial':'estimated-converged',requestedTolerance:tolerance,estimatedMaximumError:Math.max(...sampleErrors),
       sampleErrors:sampleErrors.slice(),...(Math.max(...sampleErrors)>tolerance?{beyond:sampleErrors.flatMap((e,i)=>e>tolerance?[i]:[]),reason:'test budget'}:{}),

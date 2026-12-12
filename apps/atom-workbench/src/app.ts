@@ -36,7 +36,7 @@ import {COURSE_WORDS,addMark,clockChangesInMs,courseMark,courseView,currentStep,
 import {CourseStrip} from '../../desktop/ui/src/fluent/course.js';
 import {EA0,STATIC_MIXING_LIMIT,displayMixing,modelScope,spectroscopyAnalysis,spectroscopyCoupling,projectSpectroscopyPopulations} from './spectroscopy.js';
 import type {ScopeNote} from './spectroscopy.js';
-import {lightGroup,lights,newLaser,newScene,MAXIMUM_LASERS,MAXIMUM_SAMPLES,POPULATION_TOLERANCE,type LightGroup} from './types.js';
+import {lightGroup,lights,newLaser,newScene,MAXIMUM_LASERS,MAXIMUM_SAMPLES,MEAN_TOLERANCE,type LightGroup} from './types.js';
 import {addReflection,detachReflection,reflectionOf,sourceOf} from './reflection.js';
 import type {Analysis,AxisName,Direction,DynamicsSettings,ScanData,DetuningUnit,FrequencyDisplayUnit,InitialStateSpec,IntensityMode,IntensityUnit,MagneticField,PowerUnit,ReferenceAxis,ReferenceFrequency,ReferenceLevel,Laser,Level,Scene,SpectralLine,TemperatureUnit,Transition,WaistUnit} from './types.js';
 import type {ApproximationLedger,Distributions,DynamicsResult,SolveStage} from './solver-types.js';
@@ -329,8 +329,8 @@ function solverStatus():[string,StatusWord,string?]{
   return ['完成',beyondReasons(result).length||unreadReasons(result).length?'warning':'idle',elapsed];
 }
 /** Why the shown result wears the mark 误差超标, one line each: where its trajectory's error is a number above its
- * tolerance (ε, or a 3D motion's own target), what its ledger flags (any quantity above its target), and p̄(T)'s
- * error above ε. Empty: no error is a number above its target. */
+ * tolerance, what its ledger flags (any quantity above its target), and p̄(T)'s error above its own target.
+ * Empty: no error is a number above its target. */
 function beyondReasons(result:DynamicsResult):string[]{
   const trajectory=showsTrajectory()?[trajectorySentence(result),result.motion?.approximations.flagged??'']:[];
   return [...trajectory,...(result.motion?[]:[meanSentence(result)])].filter(Boolean);
@@ -359,7 +359,7 @@ function referenceSentence(result:DynamicsResult):string{
   return reference.every(Boolean)?`全程${below}`:`t ≥ ${durationText(result.timesUs[first]!,dynamics().durationUnit)} 起${below}`;
 }
 /** A computed p̄(T) whose error is a number above the tolerance: that error and ε (empty when within, or unread). */
-function meanSentence(result:DynamicsResult):string{const s=result.mean;return s.converged&&!s.withinTolerance&&s.estimatedError!==null?`${meanSymbol(result)} 误差 ${errorPercent(s.estimatedError)}，目标 ${errorPercent(POPULATION_TOLERANCE)}`:'';}
+function meanSentence(result:DynamicsResult):string{const s=result.mean;return s.converged&&!s.withinTolerance&&s.estimatedError!==null?`${meanSymbol(result)} 误差 ${errorPercent(s.estimatedError)}，目标 ${errorPercent(MEAN_TOLERANCE)}`:'';}
 /** The running solve's remaining time: its latest checkpoint's estimate, counted down since it
  * arrived; none before the first estimate. */
 function remainingTime():ReturnType<typeof remainingWords>|undefined{
@@ -1164,7 +1164,7 @@ function paintLevelPopulations(snapshot:ReturnType<typeof populationSnapshot>):v
   const result=currentResult();
   patchLevelPopulations($('levels-chart'),{populations:snapshot.populations,mean:meanPopulationsInView(),label:snapshot.label,meanLabel:meanSymbol(),initialId:singleInitialId(),
     note:snapshot.outside&&snapshot.tolerance!==undefined&&snapshot.error!=null?exceedsNote(snapshot.error,snapshot.tolerance):snapshot.unread?UNREAD_NOTE:'',
-    meanNote:result?.mean.converged&&!result.mean.withinTolerance?(result.mean.estimatedError===null?UNREAD_NOTE:exceedsNote(result.mean.estimatedError,POPULATION_TOLERANCE)):''});
+    meanNote:result?.mean.converged&&!result.mean.withinTolerance?(result.mean.estimatedError===null?UNREAD_NOTE:exceedsNote(result.mean.estimatedError,MEAN_TOLERANCE)):''});
 }
 function refreshPopulationOnly():void{
   if(analysisError){refreshStatus();return;}
@@ -1287,7 +1287,7 @@ function populationSnapshot():{populations?:Record<string,number>;label:string;e
   const result=currentResult();
   if(!result)return {label:currentSolverBusy()?'计算中':'待计算'};
   // p̄(T) not within: beyond where its error is a number, unread where it has none.
-  const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:POPULATION_TOLERANCE}:{label:'长期布居未解析'};
+  const populations=meanPopulationsInView(),s=result.mean;return s?.converged&&s.populations?{populations,label:populations?meanSymbol(result):'布居未定义',error:s.estimatedError,outside:!s.withinTolerance&&s.estimatedError!==null,unread:!s.withinTolerance&&s.estimatedError===null,tolerance:MEAN_TOLERANCE}:{label:'长期布居未解析'};
 }
 /** 详情 (ui-design.md §7): the shown result's numbers -- a label and a value each --, its notes, one line each (a
  * failure's reason, what lies outside the model's scope, each error beyond its target, the engine's hints), and a
@@ -1307,7 +1307,7 @@ function resultDetailsMarkup():string{
     // The engine's worst among the outputs with a number; no number where an output with a temperature has its error
     // unread (accuracy.ts temperatureUnread) -- outputs without a temperature (fewer than two atoms held) do not count.
     ...(motion&&temperatureUnread(motion).some(Boolean)?[row('温度误差 / 目标',UNREAD)]:temperature?[row('温度误差 / 目标',against(temperature.error,temperature.target))]:[]),
-    ...(mean?.converged&&mean.estimatedError!==null?[row(`${meanSymbol(result)} 误差 / 目标`,against(mean.estimatedError,POPULATION_TOLERANCE))]:[]),
+    ...(mean?.converged&&mean.estimatedError!==null?[row(`${meanSymbol(result)} 误差 / 目标`,against(mean.estimatedError,MEAN_TOLERANCE))]:[]),
     // p̄(T) at a T shorter than this is still relaxing.
     ...(mean?.slowestRelaxationUs!=null?[row('最慢弛豫',(()=>{const unit=timeDisplayUnit(mean.slowestRelaxationUs!);return withUnit(mean.slowestRelaxationUs!*unit.factor,unit.name,{digits:3});})())]:[]),
   ];
@@ -1376,8 +1376,8 @@ const populationLegend=element('span','population-scale');populationLegend.setAt
 populationLegend.append(element('span','scale-end','0'),element('span','scale-bar'),element('span','scale-end','100%'));
 const populationTotals=element('span','population-data');populationTotals.id='population-data';
 /** The coloured populations' estimated error when it exceeds the tolerance (or is unread): they are shown, marked. Its
- * place is always kept, as wide as the widest words it can say (an error ≥ the 5% tolerance has at most two digits and
- * one decimal, or 100%); empty while there is nothing to mark; while the next answer is pending its last words stay,
+ * place is always kept, allowing for two significant digits down to 0.1% (e.g. 0.11%), or 100%.
+ * It is empty while there is nothing to mark. While the next answer is pending its last words stay,
  * dimmed, until the answer comes. Nothing beside it ever moves. */
 const populationAccuracy=element('span','population-accuracy warning-ink widest-words'),populationAccuracyWords=element('span','population-accuracy-words');populationAccuracy.id='population-accuracy';
 populationAccuracy.append(...[`⚠ 误差 00.0%`,`⚠ 误差 100%`,`⚠ 误差${UNREAD}`].map(words=>{const sizer=element('span','widest-sizer',words);sizer.setAttribute('aria-hidden','true');return sizer;}),populationAccuracyWords);
@@ -1637,7 +1637,7 @@ function renderDynamics(a:Analysis):void{
   // p̄(T) beside the populations' plot: the long-time populations of the curves drawn (the phase average at T, not an instant's).
   const mean=result!.mean.converged&&result!.mean.populations?result!.mean:undefined,symbol=meanSymbol(raw);
   const long=mean?`<div class="form solver-readouts" id="population-mean" aria-label="${esc(symbol)}" title="时刻 T 的相位平均布居，不是瞬时布居">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}${id===singleInitialId()?'<span class="initial-tag">初态</span>':''}</span><span class="readout-edit">${populationValue(mean.populations![id]??NaN)}</span>`).join('')}</div>`+
-    (mean.withinTolerance?'':note(mean.estimatedError===null?`${esc(symbol)} 误差${UNREAD}`:`${esc(symbol)} 误差 ${esc(errorPercent(mean.estimatedError))} &gt; ${esc(errorPercent(POPULATION_TOLERANCE))}`)):'';
+    (mean.withinTolerance?'':note(mean.estimatedError===null?`${esc(symbol)} 误差${UNREAD}`:`${esc(symbol)} 误差超标，目标 ${esc(errorPercent(MEAN_TOLERANCE))}`)):'';
   const tolerance=resultTolerance(raw!),beyond=outsideRuns(sampleBeyond(raw!)).length>0&&!!sampleErrors(raw!),unread=sampleUnread(raw!).some(Boolean);
   caption(long+accuracy(outside,beyond?`误差 &gt; ${errorPercent(tolerance)}`:'',unread?`误差${UNREAD}`:''));
 }

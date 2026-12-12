@@ -383,9 +383,10 @@ test('a motion trajectory is tested against its own target, 5 %: above it marked
   // A trajectory of the population core is tested against ε.
   assert.equal(resultTolerance({populationAccuracy:{requestedTolerance:POPULATION_TOLERANCE}}),POPULATION_TOLERANCE);
   // The app's own sentences (app.ts: the status line, a checkpoint's words, the levels chart's notes) take a trajectory's
-  // tolerance from the result: ε is written only in what is said of p̄(T), the population core's mean.
+  // tolerance from the result. The fixed target shown for p̄(T) applies only to the mean.
   const app=readFileSync(new URL('../src/app.ts',import.meta.url),'utf8');
-  const naming=app.split('\n').filter(line=>/(errorPercent|small)\(POPULATION_TOLERANCE\)/.test(line));
+  assert.doesNotMatch(app,/(errorPercent|small)\(POPULATION_TOLERANCE\)/);
+  const naming=app.split('\n').filter(line=>/(errorPercent|small)\(MEAN_TOLERANCE\)/.test(line));
   assert.ok(naming.length>0&&naming.every(line=>/mean/.test(line)),naming.join('\n'));
   // No sentence of the app says an estimate above its target is within it.
   assert.doesNotMatch(app,/统计证据|WITHIN_BY_EVIDENCE/);

@@ -3,13 +3,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
-import {POPULATION_TOLERANCE as E,defaultScene} from '../dist/js/atom-workbench/src/types.js';
+import {MEAN_TOLERANCE as M,POPULATION_TOLERANCE as E,defaultScene} from '../dist/js/atom-workbench/src/types.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {errorPercent,outsideRuns,partialSentence,unreadSentence} from '../dist/js/atom-workbench/src/accuracy.js';
 import {remainingWords} from '../dist/js/atom-workbench/src/format.js';
 import {HORIZONS,entryAt,nativeResult} from './native-result.mjs';
 
-// Every error is written relative to the tolerance E.
+// E is the trajectory target, M the target for each mean.
 const P=errorPercent;
 
 const scene=defaultScene(),states=buildFullMasterModel(scene,scene.dynamics).states,initialIndex=states.findIndex(s=>s.id===scene.dynamics.initialStateId);
@@ -48,9 +48,9 @@ test('converged and within ε are the bounds within ε, exactly: a status that d
   const data=result({timesUs:times(5),sampleErrors:[0,.2*E,.4*E,.2*E,.2*E]});
   Object.assign(data.populationAccuracy,{status:'estimated-partial',reason:'stopped'});assert.throws(()=>read(data),/布居精度元数据/);
   // The mean: not within for a bound within ε, within for one above it, or said other than true or false.
-  const unclaimed=result({timesUs:[0],meanError:.14*E});entryAt(unclaimed).withinTolerance=false;assert.throws(()=>read(unclaimed),/长期布居误差估计/);
-  const claimed=result({timesUs:[0],meanError:1.44*E});entryAt(claimed).withinTolerance=true;assert.throws(()=>read(claimed),/长期布居误差估计/);
-  const vague=result({timesUs:[0],meanError:.14*E});delete entryAt(vague).withinTolerance;assert.throws(()=>read(vague),/长期布居误差估计/);
+  const unclaimed=result({timesUs:[0],meanError:.14*M});entryAt(unclaimed).withinTolerance=false;assert.throws(()=>read(unclaimed),/长期布居误差估计/);
+  const claimed=result({timesUs:[0],meanError:1.44*M});entryAt(claimed).withinTolerance=true;assert.throws(()=>read(claimed),/长期布居误差估计/);
+  const vague=result({timesUs:[0],meanError:.14*M});delete entryAt(vague).withinTolerance;assert.throws(()=>read(vague),/长期布居误差估计/);
 });
 
 test('the old format, with no per-sample errors or mean error, is no longer read',()=>{
@@ -58,12 +58,20 @@ test('the old format, with no per-sample errors or mean error, is no longer read
   const mean=result({timesUs:[0]});delete entryAt(mean).estimatedError;delete entryAt(mean).withinTolerance;assert.throws(()=>read(mean),/长期布居误差估计/);
 });
 
+test('a trajectory and its two means have separate targets in one response',()=>{
+  const r=read(result({timesUs:times(3),error:.0011,meanError:.0011,horizonErrors:{'100000':.001}}));
+  assert.equal(r.populationAccuracy.requestedTolerance,.05);
+  assert.equal(r.populationAccuracy.status,'estimated-converged');
+  assert.deepEqual(r.horizonMeans.map(m=>m.withinTolerance),[true,false]);
+  assert.equal(P(M),'0.1%');
+});
+
 test('a p̄(T) outside the tolerance is computed and shown, with its estimated error',()=>{
-  const r=read(result({timesUs:[0],meanError:1.44*E}));
-  assert.equal(r.mean.converged,true);assert.equal(r.mean.withinTolerance,false);assert.equal(r.mean.estimatedError,1.44*E);assert.ok(r.mean.populations);
-  const within=read(result({timesUs:[0],meanError:.2*E}));assert.equal(within.mean.withinTolerance,true);
+  const r=read(result({timesUs:[0],meanError:1.44*M}));
+  assert.equal(r.mean.converged,true);assert.equal(r.mean.withinTolerance,false);assert.equal(r.mean.estimatedError,1.44*M);assert.ok(r.mean.populations);
+  const within=read(result({timesUs:[0],meanError:.2*M}));assert.equal(within.mean.withinTolerance,true);
   for(const change of [e=>{e.withinTolerance=true;},e=>{e.estimatedError=NaN;},e=>{e.withinTolerance='no';}]){
-    const bad=result({timesUs:[0],meanError:1.44*E});change(entryAt(bad));assert.throws(()=>read(bad),/长期布居误差估计/);
+    const bad=result({timesUs:[0],meanError:1.44*M});change(entryAt(bad));assert.throws(()=>read(bad),/长期布居误差估计/);
   }
   // 'not-converged': nothing usable computed -- no populations, never within the tolerance.
   const none=result({timesUs:[0],mean:false});none.meanHorizons=HORIZONS.map(horizonUs=>({horizonUs,status:'not-converged',withinTolerance:false}));
