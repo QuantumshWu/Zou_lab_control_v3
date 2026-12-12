@@ -478,7 +478,7 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
 });
 
 test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
-  assert.deepEqual(EXAMPLES.map(e=>e.key),['mot','probe','pgc1d','pgc3d']);assert.equal(STARTUP_EXAMPLE,'mot');
+  assert.deepEqual(EXAMPLES.map(e=>e.key),['mot','probe','pgc1d','pgc3d']);assert.equal(STARTUP_EXAMPLE,'pgc3d');
   assert.throws(()=>exampleScene('three'),/没有示例/);
   const scenes=Object.fromEntries(EXAMPLES.map(e=>[e.key,roundtrip(exampleScene(e.key))]));
   for(const {key,label} of EXAMPLES){

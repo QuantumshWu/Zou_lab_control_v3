@@ -31,8 +31,8 @@ export const EXAMPLES:readonly {key:string;label:string}[]=[
   {key:'pgc1d',label:`光镊 + 探测光 + 1D PGC · ${PGC1D.fieldG} G`},
   {key:'pgc3d',label:`光镊 + 探测光 + 3D PGC · ${PGC1D.fieldG} G`},
 ];
-/** The scene the app starts with: the MOT, the first example (its startup solve the lightest of the four). */
-export const STARTUP_EXAMPLE='mot';
+/** The scene the app starts with (the user's, 2026-12-12): the 3D PGC, with its cooling-frequency scan. */
+export const STARTUP_EXAMPLE='pgc3d';
 /** Every example's initial motion temperature (μK), duration (μs, written in ms) and samples. */
 export const EXAMPLE_TEMPERATURE_UK=100,EXAMPLE_DURATION_US=1e3,EXAMPLE_SAMPLES=1001;
 
@@ -155,6 +155,9 @@ function pgc3dInField():Scene{
   scene.lasers.push(x,y);
   resolveSceneFrequencies(scene);
   for(const source of [x,y])addReflection(scene,source).reflection!.quarterWave=true;
+  // Its scan (the user's, 2026-12-12): the cooling beams' frequency (the +x beam's; the +y beam follows it) from −27 to
+  // −17 MHz against the zero-field F=2 → F′=3 line, 50 points -- across the three Raman resonances above.
+  scene.scan={axes:[{port:`laser:${x.id}:frequency-value`,unit:'MHz',mode:'range',values:[],value_text:'',range:{start:-27,stop:-17,count:50}}]};
   return scene;
 }
 
