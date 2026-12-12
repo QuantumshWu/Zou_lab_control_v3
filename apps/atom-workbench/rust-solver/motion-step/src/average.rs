@@ -637,7 +637,7 @@ impl Average {
                 let floor = UNIT_ROUNDOFF.sqrt();
                 let tolerance = if refined { floor } else { larger(KERNEL_TOLERANCE * share / (self.n as f64).sqrt(), floor) };
                 let mut x = if let Some(links) = &links {
-                    let (solution, estimate) = links.solve(self, sigma, &last, tolerance, &mut support)?;
+                    let (solution, estimate) = links.solve(self, sigma, &last, tolerance, &mut support, space.basis.len() == 1)?;
                     inner_error = inner_error.max(estimate);
                     solution
                 } else {

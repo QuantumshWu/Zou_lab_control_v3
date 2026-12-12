@@ -267,15 +267,17 @@ impl Couplings {
         let mut rhs: Vec<_> = coarse.slow.iter().map(|a| v.get(a.h).and_then(|row| row.get(a.k)).copied().unwrap_or(C64::ZERO)).collect();
         coarse.lu.solve(&mut rhs);
         for (a, u) in coarse.slow.iter().zip(rhs) {
-            if u != C64::ZERO {
-                if a.h >= z.len() {
-                    z.resize_with(a.h + 1, Vec::new);
-                }
-                if z[a.h].is_empty() {
-                    z[a.h].resize(n * n, C64::ZERO);
-                }
-                z[a.h][a.k] = u;
+            // A zero from the coupled solve supersedes the diagonal estimate, too.
+            if u == C64::ZERO && z.get(a.h).is_none_or(Vec::is_empty) {
+                continue;
             }
+            if a.h >= z.len() {
+                z.resize_with(a.h + 1, Vec::new);
+            }
+            if z[a.h].is_empty() {
+                z[a.h].resize(n * n, C64::ZERO);
+            }
+            z[a.h][a.k] = u;
         }
         z
     }
@@ -305,11 +307,11 @@ impl Couplings {
     /// beyond that. Check the resulting field on that stencil and reapply the original operator
     /// without the trial support restriction. Later shifts refine the evolution on the same support.
     /// The preconditioned defect is a numerical estimate, not a bound on the output error.
-    pub(super) fn solve(&self, av: &mut Average, sigma: f64, b: &Field, tolerance: f64, support: &mut usize) -> Result<(Field, f64), String> {
+    pub(super) fn solve(&self, av: &mut Average, sigma: f64, b: &Field, tolerance: f64, support: &mut usize, leading: bool) -> Result<(Field, f64), String> {
         let mut init = b.clone();
         self.lift(av, &mut init, b, Some(sigma));
         let mut radius = (*support).max(self.reach);
-        let mut estimate = *support == 0;
+        let mut estimate_support = *support == 0;
         let trim = |lattice: &Lattice, z: &mut Field, radius| {
             for (i, u) in z.iter_mut().enumerate() {
                 if !u.is_empty() && degree(&lattice.coordinates[i]) > radius {
@@ -335,7 +337,7 @@ impl Couplings {
                 }
                 if sum > 0.0 { (edge / sum).sqrt() } else { 0.0 }
             };
-            if estimate {
+            if estimate_support {
                 let norm = rhs.norm();
                 let mut shells = vec![0.0; radius + self.reach + 1];
                 for (h, row) in rhs.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
@@ -356,7 +358,7 @@ impl Couplings {
                     radius = radius.checked_mul(2).ok_or("谐波编号超出范围")?;
                     continue;
                 }
-                estimate = false;
+                estimate_support = false;
                 if keep + self.reach < radius {
                     radius = keep + self.reach;
                     continue;
@@ -378,7 +380,7 @@ impl Couplings {
             let (g, _) = motion_core::gmres_left(&mut step, &rhs, stop)?;
             let edge = edge_share(av, &g.x);
             let mut estimate = g.residual;
-            if *support == 0 {
+            if leading {
                 let mut residual = av.apply(&g.x);
                 residual.scale(-1.0);
                 residual.axpy(C64::real(sigma), &g.x);
