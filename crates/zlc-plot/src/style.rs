@@ -6,8 +6,12 @@
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontStyle {
     pub family: &'static str,
+    /// The families asked, in order, for the characters `family` lacks: Segoe UI Light
+    /// (Windows') draws the Greek letters and subscript digits in the face's weight.
     pub fallbacks: &'static [&'static str],
     pub weight: &'static str,
+    /// The face of mathtext's italic letters (`mathtext.it`): `family` has no italic.
+    pub math_italic: &'static str,
     pub figure_title_pt: f64,
     pub axis_label_pt: f64,
     pub tick_pt: f64,
@@ -26,7 +30,8 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
-            family: "Helvetica Light", fallbacks: &["Arial"], weight: "normal",
+            family: "Helvetica Light", fallbacks: &["Segoe UI Light", "Arial"], weight: "normal",
+            math_italic: "Segoe UI Light:italic",
             figure_title_pt: 7.5, axis_label_pt: 7.5, tick_pt: 6.5, legend_pt: 6.5, annotation_pt: 6.5,
             fit_annotation_pt: 3.25, facet_fit_annotation_pt: 3.5, facet_normal_scale: 1.0,
             facet_compact_scale: 0.5, facet_title_min_pt: 3.25, pulse_repeat_pt: 5.7,
@@ -366,7 +371,7 @@ impl Default for PlotStyle {
                 ("ytick.major.pad", Number(1.5)), ("axes.labelpad", Number(1.5)), ("grid.linestyle", Text("--")),
                 ("axes.grid", Flag(false)), ("axes.facecolor", Text("white")), ("figure.facecolor", Text("white")),
                 ("figure.autolayout", Flag(false)), ("figure.constrained_layout.use", Flag(false)),
-                ("text.usetex", Flag(false)), ("mathtext.fontset", Text("dejavusans")), ("mathtext.fallback", Text("cm")),
+                ("text.usetex", Flag(false)), ("mathtext.fontset", Text("custom")), ("mathtext.fallback", Text("stixsans")),
                 ("xtick.top", Flag(false)), ("ytick.right", Flag(false)), ("xtick.minor.top", Flag(false)),
                 ("ytick.minor.right", Flag(false)), ("xtick.minor.bottom", Flag(false)), ("ytick.minor.left", Flag(false)),
                 ("xtick.direction", Text("in")), ("ytick.direction", Text("in")), ("legend.frameon", Flag(false)),
@@ -398,6 +403,11 @@ impl PlotStyle {
             ("lines.linestyle", Text(curve.linestyle)), ("lines.marker", Text(curve.marker.unwrap_or("None"))),
             ("lines.markersize", Number(self.artists.curve_marker_size_pt)),
             ("image.cmap", Text(render.image_default_colormap)), ("image.origin", Text(render.image_origin)),
+            // The custom fontset's faces: upright letters the family's, italic ones `math_italic`'s;
+            // bold and monospace stay the DejaVu faces of matplotlib's default fontset.
+            ("mathtext.rm", Text(fonts.family)), ("mathtext.sf", Text(fonts.family)), ("mathtext.it", Text(fonts.math_italic)),
+            ("mathtext.bf", Text("DejaVu Sans:bold")), ("mathtext.bfit", Text("DejaVu Sans:bold:italic")),
+            ("mathtext.tt", Text("DejaVu Sans Mono")),
         ]
     }
 }

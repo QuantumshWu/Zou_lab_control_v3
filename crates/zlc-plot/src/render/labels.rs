@@ -29,8 +29,8 @@ fn label_text(text: &str, math: bool) -> String { if math { text.to_owned() } el
 
 /// A unit symbol as a label shows it: literal, or where labels are mathtext
 /// each factor's power raised and the factors joined by a centred dot
-/// (`s*m^-1`: s·m⁻¹). The dot is the math font's `\cdot`: text outside `$`
-/// is the plot font's alone, which has no U+00B7.
+/// (`s*m^-1`: s·m⁻¹). The dot is mathtext's `\cdot`, spaced as the binary
+/// operator it is.
 fn unit_text(symbol: &str, math: bool) -> String {
     if !math || !symbol.contains(['^', '*']) { return literal_text(symbol); }
     symbol.split('*').map(|factor| match factor.split_once('^') {

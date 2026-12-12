@@ -196,6 +196,13 @@ impl Rc {
             "lines.markersize" => self.lines_markersize = number(),
             "mathtext.fontset" => { self.math_fontfamily = text(); self.ir.mathtext_fontset = text(); }
             "mathtext.fallback" => self.ir.mathtext_fallback = Some(text()),
+            "mathtext.rm" => self.ir.mathtext_rm = text(),
+            "mathtext.it" => self.ir.mathtext_it = text(),
+            "mathtext.bf" => self.ir.mathtext_bf = text(),
+            "mathtext.sf" => self.ir.mathtext_sf = text(),
+            "mathtext.tt" => self.ir.mathtext_tt = text(),
+            "mathtext.cal" => self.ir.mathtext_cal = text(),
+            "mathtext.bfit" => self.ir.mathtext_bfit = text(),
             "hatch.color" => self.ir.hatch_color = super::color::rgba(&text()),
             // Params no artist of this renderer reads.
             "scatter.edgecolors" | "legend.numpoints" | "legend.fontsize" | "legend.title_fontsize" | "legend.frameon"

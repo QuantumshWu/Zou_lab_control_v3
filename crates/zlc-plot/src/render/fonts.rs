@@ -11,26 +11,56 @@ use zlc_figure::backend::GrayImage;
 use zlc_figure::fonts::{FontId, Fonts};
 use zlc_text::FT2Font;
 
-/// The font file matplotlib's font manager finds for one family name (the
-/// families zlc's style and matplotlib's defaults name).
+/// The font file matplotlib's font manager finds for one family name, or a
+/// family's style (`family:italic`, as `mathtext.*` name faces): the names
+/// zlc's style and matplotlib's defaults use. Segoe UI Light is Windows'.
 pub fn family_file(family: &str) -> Option<&'static str> {
     Some(match family {
         "Helvetica Light" => "helvetica-light-587ebe5a59211.ttf",
+        "Segoe UI Light" => "segoeuil.ttf",
+        "Segoe UI Light:italic" => "seguili.ttf",
         "Arial" => "arial.ttf",
         "DejaVu Sans" => "DejaVuSans.ttf",
+        "DejaVu Sans:italic" => "DejaVuSans-Oblique.ttf",
+        "DejaVu Sans:bold" => "DejaVuSans-Bold.ttf",
+        "DejaVu Sans:bold:italic" => "DejaVuSans-BoldOblique.ttf",
+        "DejaVu Sans Mono" => "DejaVuSansMono.ttf",
         _ => return None,
     })
 }
 
+/// The path of a font file in the font directories (answered once per file).
+fn locate(file: &str) -> Option<PathBuf> {
+    static FOUND: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let found = FOUND.get_or_init(Default::default);
+    if let Some(path) = found.lock().unwrap().get(file) { return path.clone(); }
+    let path = font_dirs().iter().map(|dir| dir.join(file)).find(|path| zlc_text::files::is_file(path));
+    found.lock().unwrap().insert(file.to_owned(), path.clone());
+    path
+}
+
 /// `_find_fonts_by_props(prop)` for a family list: the file of every family
-/// found, in order (the first is the FT2Font, the rest its fallbacks).
+/// found, in order (the first is the FT2Font, the rest its fallbacks); a
+/// family the font directories lack is left out (Segoe UI off Windows).
 pub fn font_files(families: &[String]) -> Vec<String> {
-    families.iter().filter_map(|family| family_file(family)).map(str::to_owned).collect()
+    families.iter().filter_map(|family| family_file(family)).filter(|file| locate(file).is_some()).map(str::to_owned).collect()
+}
+
+/// `findfont(name)` for a family (or `family:style`) or a font file: its file's path; a
+/// family the font directories lack resolves to DejaVu Sans of the same style, as
+/// `findfont` falls back on the default family. A name no file stands for finds nothing.
+pub fn find_font(name: &str) -> Option<PathBuf> {
+    let Some(file) = family_file(name) else { return locate(name) };
+    locate(file).or_else(|| {
+        let style = name.find(':').map_or("", |at| &name[at..]);
+        family_file(&format!("DejaVu Sans{style}")).and_then(locate)
+    })
 }
 
 /// The shipped font asked for the characters none of a text's own fonts has: DejaVu Sans, for the
-/// subscript digits, arrows and brackets the style's faces lack ("5S₁/₂" was drawn "5S/"). It is the
-/// last fallback of every font, so a text its own fonts cover is laid out and drawn as without it.
+/// subscript digits, arrows and brackets the style's faces lack ("5S₁/₂" was drawn "5S/" before the
+/// style asked Segoe UI Light, and still is where Windows' fonts are not). It is the last fallback of
+/// every font, its mathtext faces too, so a text its own fonts cover is laid out and drawn as without it.
 const LAST_FALLBACK: &str = "DejaVuSans.ttf";
 
 /// The fonts this crate ships (`fonts/`: matplotlib's DejaVu, STIX and
@@ -70,22 +100,23 @@ pub fn math_fonts_dir() -> Option<&'static PathBuf> {
 
 thread_local! {
     static MATH: std::cell::RefCell<Option<zlc_figure::mathtext::NativeMathText>> = const { std::cell::RefCell::new(None) };
-    static CHECK: std::cell::RefCell<Option<zlc_mathtext::MathText>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `_drawable_text(text)`: the text, unless Matplotlib's mathtext parser
 /// refuses one of its lines -- then it is shown as the characters it is
-/// made of (its dollars escaped). The parse uses the style's font.
+/// made of (its dollars escaped). The parse is the draw's: the style's rc and font.
 pub fn drawable_text(text: &str) -> String {
     if !text.contains('$') { return text.to_owned(); }
-    let (Some(dir), Some(file)) = (math_fonts_dir(), family_file("Helvetica Light")) else { return text.to_owned() };
-    let Some(font) = font_dirs().iter().map(|d| d.join(file)).find(|p| zlc_text::files::is_file(p)) else { return text.to_owned() };
-    let refused = CHECK.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let engine = slot.get_or_insert_with(|| zlc_mathtext::MathText::new(zlc_mathtext::Config::new(dir.clone())));
-        text.split('\n').any(|line| engine.check(line, &font).is_err_and(|e| e.is_matplotlib_failure()))
+    static STYLE: OnceLock<(zlc_figure::ir::Rc, zlc_figure::ir::Font)> = OnceLock::new();
+    let (rc, font) = STYLE.get_or_init(|| {
+        let rc = super::mpl::rc::Rc::new(&crate::style::PlotStyle::default());
+        let font = super::mpl::artist::font(&rc, rc.font_size);
+        (rc.ir, font)
     });
-    if refused { super::labels::literal_text(text) } else { text.to_owned() }
+    let refused = Math.with(text, |math| {
+        Ok(text.split('\n').any(|line| math.check(rc, line, font).is_ok_and(|parse| parse.is_err_and(|e| e.is_matplotlib_failure()))))
+    });
+    if refused.unwrap_or(false) { super::labels::literal_text(text) } else { text.to_owned() }
 }
 
 /// Mathtext for the renderer's draws: zlc-figure's [`NativeMathText`]
@@ -104,9 +135,9 @@ impl Math {
         };
         MATH.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let math = slot.get_or_insert_with(|| zlc_figure::mathtext::NativeMathText::new(dir.clone(), Box::new(|name: &str| {
-                font_dirs().iter().map(|d| d.join(name)).find(|p| zlc_text::files::is_file(p))
-            })));
+            let math = slot.get_or_insert_with(|| {
+                zlc_figure::mathtext::NativeMathText::new(dir.clone(), Box::new(find_font)).with_last_fallbacks(&[LAST_FALLBACK])
+            });
             run(math)
         })
     }
@@ -405,5 +436,49 @@ mod tests {
         }
         let (subscripts, dropped) = (drawn(&mut with, "5S₁/₂"), drawn(&mut without, "5S₁/₂"));
         assert!(subscripts.0.0 > dropped.0.0, "the subscript digits take room: {:?} against {:?}", subscripts.0, dropped.0);
+    }
+
+    /// The style's families as the renderer resolves them, where Windows' Segoe UI Light is installed.
+    fn style_files_with_segoe() -> Option<Vec<String>> {
+        let style = crate::style::PlotStyle::default();
+        let families: Vec<String> = std::iter::once(style.fonts.family).chain(style.fonts.fallbacks.iter().copied()).map(str::to_owned).collect();
+        locate("segoeuil.ttf")?;
+        Some(font_files(&families))
+    }
+
+    /// The Greek letters and subscript digits Helvetica Light lacks are Segoe UI Light's (not Arial's
+    /// regular weight); what the face has, µ among it, stays the face's.
+    #[test]
+    fn the_style_draws_greek_letters_and_subscripts_in_segoe_ui_light() {
+        let Some(files) = style_files_with_segoe() else { return };
+        assert_eq!(files, ["helvetica-light-587ebe5a59211.ttf", "segoeuil.ttf", "arial.ttf"]);
+        let alone = |file: &str| FT2Font::shared(font_data(file).unwrap(), 8, Vec::new(), 0).unwrap();
+        let mut style = new_font(&files, 8, 0).unwrap();
+        let (mut segoe, mut face) = (alone("segoeuil.ttf"), alone(&files[0]));
+        for text in ["ν", "λ₂", "δΩ₀"] { assert_eq!(drawn(&mut style, text), drawn(&mut segoe, text), "{text}"); }
+        for text in ["µK", "time (ms)"] { assert_eq!(drawn(&mut style, text), drawn(&mut face, text), "{text}"); }
+    }
+
+    /// A mathtext label is set in the text's faces: the words outside `$` and the upright letters
+    /// in the style's face, what it lacks (λ, ₂, ·) in Segoe UI Light, italic letters in Segoe UI
+    /// Light Italic -- no glyph from DejaVu, none the ¤ of a missing character.
+    #[test]
+    fn mathtext_labels_are_set_in_the_text_faces() {
+        if style_files_with_segoe().is_none() || math_fonts_dir().is_none() { return }
+        let rc = super::super::mpl::rc::Rc::new(&crate::style::PlotStyle::default());
+        let font = super::super::mpl::artist::font(&rc, rc.axes_labelsize);
+        let label = r"λ₂ · $f - f_\mathrm{ref}$ (MHz)";
+        assert_eq!(drawable_text(label), label, "the parser takes it");
+        let parse = zlc_figure::fonts::MathText::vector(&mut Math, &rc.ir, label, &font).unwrap();
+        let from = |glyph: &zlc_figure::fonts::VectorGlyph| {
+            let file = glyph.font_file.file_name().unwrap().to_string_lossy().to_lowercase();
+            (char::from_u32(glyph.num).unwrap(), file)
+        };
+        let glyphs: Vec<(char, String)> = parse.glyphs.iter().map(from).collect();
+        let (face, light, italic) = ("helvetica-light-587ebe5a59211.ttf", "segoeuil.ttf", "seguili.ttf");
+        let expected: Vec<(char, String)> = [('λ', light), ('₂', light), (' ', face), ('·', light), (' ', face), ('f', italic),
+            ('\u{2212}', face), ('f', italic), ('r', face), ('e', face), ('f', face), (' ', face), ('(', face), ('M', face),
+            ('H', face), ('z', face), (')', face)].into_iter().map(|(c, file)| (c, file.to_owned())).collect();
+        assert_eq!(glyphs, expected);
     }
 }
