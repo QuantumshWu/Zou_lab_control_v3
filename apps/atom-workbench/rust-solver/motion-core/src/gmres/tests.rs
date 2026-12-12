@@ -54,6 +54,44 @@ fn gmres_stops_at_a_breakdown_exactly() {
     assert!(g.x[1..].iter().all(|x| *x == C64::ZERO));
 }
 
+/// A lower bidiagonal operator with i on the subdiagonal reaches one more block at each step.
+/// The left solve must give the same vectors, residual, calls and work as the identity right preconditioner.
+#[test]
+fn gmres_left_uses_the_basis_as_the_solution_directions() {
+    let b = vec![vec![C64::ONE]];
+    let stop = Stop { tolerance: 0.0, dimension: 3, stall: 3 };
+    let apply = |v: &Vec<Vec<C64>>| {
+        let mut w = v.clone();
+        w.resize((v.len() + 1).min(3), vec![C64::ZERO]);
+        for i in 1..w.len() {
+            w[i][0] += C64::I * v[i - 1][0];
+        }
+        w
+    };
+    let left = crate::gmres_left(&mut |v: &Vec<Vec<C64>>| Ok((apply(v), Work(1.0))), &b, stop).unwrap();
+    let right = gmres(&mut |v: &Vec<Vec<C64>>| Ok((v.clone(), apply(v), Work(1.0))), &b, stop).unwrap();
+    assert_eq!(left, right);
+    assert_eq!(left.0.calls, 3);
+    assert_eq!(left.0.x.len(), 3);
+    for (row, x) in left.0.x.iter().zip([C64::ONE, -C64::I, -C64::ONE]) {
+        assert!((row[0] - x).abs() < 32.0 * UNIT_ROUNDOFF);
+    }
+}
+
+/// A = ½I, P = 2I. The right solve must combine the returned P·v, even when A·P·v is just v.
+#[test]
+fn gmres_right_uses_the_returned_solution_directions() {
+    let b = vec![C64::real(4.0), C64::ZERO];
+    let mut step = |v: &Vec<C64>| {
+        let mut z = v.clone();
+        z.scale(2.0);
+        Ok((z, v.clone(), Work(0.0)))
+    };
+    let (g, _) = gmres(&mut step, &b, Stop { tolerance: 0.0, dimension: 2, stall: 2 }).unwrap();
+    assert_eq!(g.calls, 1);
+    assert_eq!(g.x, vec![C64::real(8.0), C64::ZERO]);
+}
+
 /// The blocked vectors' orthogonalization (classical Gram–Schmidt twice, in parallel over the blocks) against the
 /// one-sweep modified Gram–Schmidt on the same numbers laid out flat: the same components and the same remainder to
 /// rounding, the remainder orthogonal to the basis, blocks the vector lacks made where a basis vector has them, and

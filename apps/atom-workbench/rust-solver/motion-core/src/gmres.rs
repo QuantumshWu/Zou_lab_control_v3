@@ -6,8 +6,9 @@
 //! - **The vectors** are anything with a norm, an inner product, y += α·x and a real scaling ([`Vector`]): a flat
 //!   vector, or a vector in blocks where an absent or empty block is zero (it may grow as the operator reaches
 //!   further).
-//! - **Arnoldi** by modified Gram–Schmidt: v₁ = b/‖b‖, each A·P·v_j orthogonalized against v₁..v_j in turn, the
-//!   Hessenberg column h_{1..j+1, j} kept. The caller's `step` gives both z_j = P·v_j and A·z_j (P = 1: z_j = v_j).
+//! - **Arnoldi**: v₁ = b/‖b‖, each A·P·v_j orthogonalized against v₁..v_j, the Hessenberg column h_{1..j+1, j}
+//!   kept. In [`gmres`] the caller gives both z_j = P·v_j and A·z_j. In [`gmres_left`] A and b already include
+//!   the left preconditioner. The caller gives A·v_j alone and the basis itself supplies z_j = v_j.
 //! - **The least squares** min ‖βe₁ − H̄_j y‖ by complex Givens rotations applied to each new column as it comes: the
 //!   rotation of (x, y) is c = |x|/r, s = (x/|x|)·ȳ/r, r = √(|x|² + |y|²), so that [c, s; −s̄, c]·(x, y) = ((x/|x|)·r, 0)
 //!   (x = 0: c = 0, s = 1; x = y = 0: the identity). The rotated right-hand side's last element is the residual's
@@ -196,6 +197,22 @@ pub struct Gmres<V> {
 /// caller judges it). Work: the steps', the orthogonalization's (per column j about 2(j + 1)·size `COMPLEX`), the
 /// rotations' and the back substitution's.
 pub fn gmres<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, V, Work), String>, b: &V, stop: Stop) -> Result<(Gmres<V>, Work), String> {
+    solve(Operator::Right { step, solved: Vec::new() }, b, stop)
+}
+
+/// GMRES on the system after left preconditioning: for M·x = f and a fixed left preconditioner L, supply
+/// `step(v)` = (L·M·v, its work) and `b` = L·f. The residual used for stopping and returned is relative to this
+/// system, ‖L·(f − M·x)‖/‖L·f‖. The solution uses the Arnoldi vectors directly, keeping only one set of vectors.
+pub fn gmres_left<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, Work), String>, b: &V, stop: Stop) -> Result<(Gmres<V>, Work), String> {
+    solve(Operator::Left(step), b, stop)
+}
+
+enum Operator<'a, V> {
+    Right { step: &'a mut dyn FnMut(&V) -> Result<(V, V, Work), String>, solved: Vec<V> },
+    Left(&'a mut dyn FnMut(&V) -> Result<(V, Work), String>),
+}
+
+fn solve<V: Vector>(mut op: Operator<'_, V>, b: &V, stop: Stop) -> Result<(Gmres<V>, Work), String> {
     let len = b.size();
     let mut work = Work(len as f64 * (COMPLEX + 1.0) + DIVISION);
     let beta = b.norm();
@@ -205,16 +222,21 @@ pub fn gmres<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, V, Work), String>
     let mut first = b.clone();
     first.scale(1.0 / beta);
     let mut basis: Vec<V> = vec![first];
-    let mut solved: Vec<V> = Vec::new();
     let mut columns: Vec<Vec<C64>> = Vec::new();
     let (mut cs, mut sn): (Vec<f64>, Vec<C64>) = (Vec::new(), Vec::new());
     let mut g = vec![C64::real(beta)];
     let mut history: Vec<f64> = Vec::new();
     loop {
-        let j = solved.len();
-        let (z, mut w, w_op) = step(&basis[j])?;
+        let j = columns.len();
+        let (mut w, w_op) = match &mut op {
+            Operator::Right { step, solved } => {
+                let (z, w, work) = step(&basis[j])?;
+                solved.push(z);
+                (w, work)
+            }
+            Operator::Left(step) => step(&basis[j])?,
+        };
         work += w_op;
-        solved.push(z);
         let mut column = w.orthogonalize(&basis[..=j]);
         column.push(C64::ZERO);
         let below = w.norm();
@@ -257,7 +279,11 @@ pub fn gmres<V: Vector>(step: &mut dyn FnMut(&V) -> Result<(V, V, Work), String>
                 y[i] = if columns[i][i] == C64::ZERO { C64::ZERO } else { acc / columns[i][i] };
             }
             let mut x = b.zero();
-            for (yl, z) in y.iter().zip(&solved) {
+            let directions = match &op {
+                Operator::Right { solved, .. } => solved,
+                Operator::Left(_) => &basis,
+            };
+            for (yl, z) in y.iter().zip(directions) {
                 x.axpy(*yl, z);
             }
             work += Work((k * k) as f64 * COMPLEX + k as f64 * (DIVISION + 2.0 * COMPLEX) + (k * len) as f64 * COMPLEX + len as f64 * MOVED);
