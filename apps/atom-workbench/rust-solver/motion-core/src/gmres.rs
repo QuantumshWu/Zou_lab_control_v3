@@ -119,7 +119,8 @@ impl Vector for Vec<Vec<C64>> {
     }
     /// Classical Gram–Schmidt twice (as orthogonal as modified Gram–Schmidt to the rounding, Giraud et al. 2005),
     /// each sweep over the blocks in parallel: the components of every basis vector at once, then the update, each
-    /// block of every basis vector read once a sweep.
+    /// block of every basis vector read once a sweep. Each block's share of the components is made on its own and
+    /// the shares are summed in block order, so the result is the same bit for bit whatever the threads do.
     fn orthogonalize(&mut self, basis: &[Self]) -> Vec<C64> {
         use rayon::prelude::*;
         let m = basis.len();
@@ -128,24 +129,22 @@ impl Vector for Vec<Vec<C64>> {
         self.resize(len, Vec::new());
         for _ in 0..2 {
             let me = &*self;
-            let c = (0..len)
+            let shares: Vec<Vec<C64>> = (0..len)
                 .into_par_iter()
-                .filter(|&b| !me[b].is_empty())
-                .fold(
-                    || vec![C64::ZERO; m],
-                    |mut c, b| {
-                        for (ci, q) in c.iter_mut().zip(basis) {
-                            if let Some(qb) = q.get(b).filter(|x| !x.is_empty()) {
-                                *ci = qb.iter().zip(&me[b]).fold(*ci, |s, (p, x)| s.mul_add(p.conj(), *x));
-                            }
-                        }
-                        c
-                    },
-                )
-                .reduce(|| vec![C64::ZERO; m], |mut a, b| {
-                    a.iter_mut().zip(&b).for_each(|(x, y)| *x = *x + *y);
-                    a
-                });
+                .map(|b| {
+                    if me[b].is_empty() {
+                        return Vec::new();
+                    }
+                    basis
+                        .iter()
+                        .map(|q| q.get(b).filter(|x| !x.is_empty()).map_or(C64::ZERO, |qb| qb.iter().zip(&me[b]).fold(C64::ZERO, |s, (p, x)| s.mul_add(p.conj(), *x))))
+                        .collect()
+                })
+                .collect();
+            let mut c = vec![C64::ZERO; m];
+            for share in shares.iter().filter(|s| !s.is_empty()) {
+                c.iter_mut().zip(share).for_each(|(x, y)| *x = *x + *y);
+            }
             self.par_iter_mut().enumerate().for_each(|(b, w)| {
                 for (ci, q) in c.iter().zip(basis) {
                     let Some(qb) = q.get(b).filter(|x| !x.is_empty()) else { continue };
