@@ -33,7 +33,7 @@
 //! equation dy/dt = H·y, H = Q†AQ, y(0) = Q†X(0), with A applied to every basis vector exactly (the node's elements
 //! as they lie, in the model basis). Whatever the subspace, this is the Galerkin projection of the exact equation;
 //! the subspace decides only how fast it converges. Its vectors: X(0), then the resolvents (σ − A)⁻¹ at the real shifts
-//! σ = 1/t, on the decades from the longest asked time to the shortest, in turn (a
+//! σ = 1/T, on the decades from the longest mean horizon to the shortest, in turn (a
 //! rational Krylov space: each shift resolves the evolution at its own time scale). Where the outputs are read the
 //! trace's carrier (the identity on v = 0) joins the basis: A maps into the traceless fields, so H's carrier row is
 //! zero and the trace is conserved exactly.
@@ -61,10 +61,18 @@
 //! them --, one that turns fast is averaged away, O(1/(ΩT)); between, the mean goes over continuously, with no
 //! judgement of which frequency is zero.
 //!
-//! **The error** of a mean also includes the largest inner residual estimate (including the
+//! **One response for all requested outputs.** The same horizons determine the subspace even
+//! when the caller has already cached the means. The window above reads every mode. For
+//! pointwise samples, split the projected initial condition with the same longest-horizon
+//! resolvent, B = σ(σ − H)⁻¹ y(0). In the full equation this is an exponential average of the
+//! lifted state and keeps the conserved modes. Read Q exp(Ht) B with all phases intact, then
+//! propagate the missing initial density at the scene's phase (see `transient`). The split is
+//! linear and does not assume that any nonzero beat or relaxation rate vanishes.
+//!
+//! **The error** of a mean includes the largest inner residual estimate (including the
 //! untrimmed check of the leading response, see `coarse`). The projection error is the change
 //! between two consecutive readings (the readings' sizes grow by 2^{1/3},
-//! each costing a decomposition of H): measured, per output. The run stops where every output's change is within
+//! each costing a decomposition of H). The means and the initial filtered density jointly set convergence within
 //! `KERNEL_TOLERANCE`; where no shift adds a vector (the space is invariant: the reduced equation is exact); or
 //! where the change is no smaller than it was at half the space (more vectors do not lower it: the outputs stand
 //! with that change as their error). Beside it the reduced decomposition's rounding, per mode u times its condition
@@ -72,6 +80,7 @@
 
 mod band;
 mod coarse;
+mod transient;
 
 use motion_core::units::{KERNEL_TOLERANCE, UNIT_ROUNDOFF};
 use motion_core::{eig_blocks, eig_no_kappa, larger, Lu, Mat, Vector, C64};
@@ -225,8 +234,7 @@ pub struct Mean {
 pub struct Averaged {
     /// Per output time the populations p_s(t).
     pub rows: Vec<Vec<f64>>,
-    /// Per output time the populations' largest change between the last two passes (zero where the space is
-    /// invariant).
+    /// Per output time the harmonic solution and transient error estimates before rounding.
     pub changes: Vec<f64>,
     /// Per output time the reduced decomposition's rounding.
     pub roundings: Vec<f64>,
@@ -588,18 +596,18 @@ impl Average {
     /// The populations at `times` and the means at `horizons` of the state that starts as `rho0` (n × n row-major,
     /// the model basis) (module documentation). Err where a decomposition fails.
     pub fn run(&mut self, rho0: &[C64], times: &[f64], horizons: &[f64]) -> Result<Averaged, String> {
-        // The shifts: 1/t on the decades from the shortest asked time to the longest.
-        let asked = || times.iter().chain(horizons).copied().filter(|&t| t > 0.0);
-        let (shortest, longest) = (asked().fold(f64::INFINITY, f64::min), asked().fold(0.0, f64::max));
+        // A cached mean suppresses its output only. Every request from the app
+        // resolves the same pair of horizons, regardless of trajectory duration.
+        let anchors = if horizons.is_empty() { &motion_atom::MEAN_HORIZONS_US[..] } else { horizons };
+        let shortest = anchors.iter().copied().fold(f64::INFINITY, f64::min);
+        let longest = anchors.iter().copied().fold(0.0, f64::max);
         let mut poles = Vec::new();
-        if longest > 0.0 {
-            let mut t = shortest;
-            while t < longest {
-                poles.push(1.0 / t);
-                t *= 10.0;
-            }
-            poles.push(1.0 / longest);
+        let mut t = shortest;
+        while t < longest {
+            poles.push(1.0 / t);
+            t *= 10.0;
         }
+        poles.push(1.0 / longest);
         let mut support = 0;
         let coupled = !self.slots.is_empty() || self.jumps.iter().any(|(d, _)| *d != 0);
         let links = coupled.then(|| coarse::Couplings::new(self));
@@ -670,11 +678,11 @@ impl Average {
             }
             due = ((space.basis.len() as f64) * 2f64.cbrt()).ceil() as usize;
             passes += 1;
-            let mut out = space.outputs(self, &start, times, horizons)?;
+            let mut out = space.outputs(self, &start, times, anchors)?;
             if let Some(p) = &previous {
-                out.changes_from(p);
+                out.changes_from(p, self.n);
             }
-            let settled = previous.is_some() && out.changes.iter().chain(out.means.iter().map(|m| &m.change)).all(|&c| c <= KERNEL_TOLERANCE);
+            let settled = previous.is_some() && out.initial_change <= KERNEL_TOLERANCE && out.means.iter().all(|m| m.change <= KERNEL_TOLERANCE);
             if !grew {
                 // No shift adds a vector: the space is invariant, the reduced equation exact.
                 invariant = true;
@@ -689,7 +697,7 @@ impl Average {
             // it; where it does not, what is left is what the solves leave wrong, and more vectors do not remove
             // it. The outputs stand with that change as their error.
             if previous.is_some() {
-                let change = out.changes.iter().chain(out.means.iter().map(|m| &m.change)).fold(0.0, |a, b| larger(a, *b));
+                let change = out.means.iter().fold(out.initial_change, |a, b| larger(a, b.change));
                 let size = space.basis.len();
                 let stalled = readings.iter().rev().find(|r: &&(usize, f64)| 2 * r.0 <= size).is_some_and(|r| !(change < r.1));
                 if stalled && coupled && !refined {
@@ -717,6 +725,24 @@ impl Average {
         for mean in &mut outputs.means {
             mean.change += inner_error;
         }
+        if horizons.is_empty() {
+            outputs.means.clear();
+        }
+        if !times.is_empty() {
+            let mut remainder = rho0.to_vec();
+            remainder.axpy(-C64::ONE, &outputs.filtered);
+            let error = transient::correct(self, &remainder, times, &mut outputs.rows)?;
+            for (change, extra) in outputs.changes.iter_mut().zip(error) {
+                *change += inner_error + extra;
+            }
+            for (i, &t) in times.iter().enumerate() {
+                if t == 0.0 {
+                    outputs.rows[i] = (0..self.n).map(|s| rho0[s * (self.n + 1)].re).collect();
+                    outputs.changes[i] = 0.0;
+                    outputs.roundings[i] = 0.0;
+                }
+            }
+        }
         Ok(Averaged {
             rows: outputs.rows,
             changes: outputs.changes,
@@ -741,6 +767,8 @@ struct Space {
 
 /// One pass's outputs.
 struct Outputs {
+    filtered: Vec<C64>,
+    initial_change: f64,
     rows: Vec<Vec<f64>>,
     changes: Vec<f64>,
     roundings: Vec<f64>,
@@ -750,10 +778,16 @@ struct Outputs {
 
 impl Outputs {
     /// Sets the changes from the pass before.
-    fn changes_from(&mut self, before: &Outputs) {
+    fn changes_from(&mut self, before: &Outputs, n: usize) {
         let change = |a: &[f64], b: &[f64]| a.iter().zip(b).fold(0.0, |m, (x, y)| larger(m, (x - y).abs()));
+        // A change in B also changes the initial value of the transient. Its
+        // contribution to every later observation is bounded by contraction.
+        let mut delta = self.filtered.clone();
+        delta.axpy(-C64::ONE, &before.filtered);
+        let allowance = transient::tail(&delta, n);
+        self.initial_change = allowance;
         for ((c, row), old) in self.changes.iter_mut().zip(&self.rows).zip(&before.rows) {
-            *c = change(row, old);
+            *c = change(row, old) + allowance;
         }
         for (m, old) in self.means.iter_mut().zip(&before.means) {
             m.change = change(&m.populations, &old.populations);
@@ -866,10 +900,27 @@ impl Space {
             }
         }
         let weights = |t: f64| -> Vec<C64> { theta.iter().map(|z| z.scale(t).exp()).collect() };
+        // The low-pass factor is sigma/(sigma-theta). Its complement has zero trace
+        // and is the only part whose pointwise transient needs resolving.
+        let sigma = 1.0 / horizons.iter().copied().fold(0.0, f64::max);
+        let low: Vec<_> = theta.iter().map(|&z| C64::real(sigma) / (C64::real(sigma) - z)).collect();
+        let mut filtered = vec![C64::ZERO; n * n];
+        {
+            let modes: Vec<_> = low.iter().zip(&c).map(|(&x, &y)| x * y).collect();
+            let (state, _) = e.right.apply(&modes);
+            for (q, &z) in basis.iter().zip(&state) {
+                for block in q.iter().filter(|v| !v.is_empty()) {
+                    filtered.axpy(z, block);
+                }
+            }
+        }
         let rows: Vec<Vec<f64>> = times
             .par_iter()
             .map(|&t| {
-                let w = weights(t);
+                let mut w = weights(t);
+                for (y, &u) in w.iter_mut().zip(&low) {
+                    *y = *y * u;
+                }
                 let mut p = vec![0.0; n];
                 for (omega, b) in &readouts {
                     let phase = C64::cis(-omega * t);
@@ -935,7 +986,7 @@ impl Space {
             .collect();
         // The slowest decay among the modes the populations hold above the tolerance; a mode whose decay over the
         // longest asked time moves no population by the tolerance is conserved over the run, not a relaxation.
-        let longest = times.iter().chain(horizons).copied().fold(0.0, larger);
+        let longest = horizons.iter().copied().fold(0.0, larger);
         let own = readouts.iter().find(|(omega, _)| *omega == 0.0).map(|(_, b)| b);
         let slowest = own.and_then(|b| {
             (0..m)
@@ -943,6 +994,6 @@ impl Space {
                 .map(|k| -theta[k].re)
                 .min_by(f64::total_cmp)
         });
-        Ok(Outputs { changes: vec![0.0; rows.len()], roundings: times.iter().map(|&t| rounding(t)).collect(), rows, means, slowest })
+        Ok(Outputs { filtered, initial_change: 0., changes: vec![0.0; rows.len()], roundings: times.iter().map(|&t| rounding(t)).collect(), rows, means, slowest })
     }
 }

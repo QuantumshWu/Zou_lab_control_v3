@@ -166,6 +166,62 @@ fn second_tone(r: &mut Request, delta_mhz: f64) -> Beam {
     copy
 }
 
+/// The same weak closed line, read as a trajectory, as both means, and together. Two positive
+/// times a beat period apart distinguish the initial transient from the periodic response even
+/// when the solver returns the initial state explicitly at t = 0.
+#[test]
+fn held_two_tone_response_is_independent_of_requested_outputs() {
+    let mut r = held(1.0, "ground-2-2");
+    scale_field(&mut r.beams[r.trap_beam], 1e-6);
+    let mut r = tuned(r, "ground-2-2", "D2-3-3", 0.0);
+    let e = index(&r, "D2-3-3");
+    let (omega, _, _) = transition(&r, "ground-2-2", "D2-3-3");
+    let other = second_tone(&mut r, 1.0);
+    r.beams.push(other);
+    let grid = |duration: usize, per_us: usize| (0..=duration * per_us).map(|k| k as f64 / per_us as f64).collect::<Vec<_>>();
+    r.times_us = grid(2, 8);
+    r.mean_horizons_us = MEAN_HORIZONS_US.to_vec();
+    let joint = solve(&r, &mut |_| {}).unwrap();
+    assert_eq!(joint.populations.len(), r.times_us.len());
+    assert_eq!(joint.means.len(), MEAN_HORIZONS_US.len());
+
+    // With two drives of Rabi frequency Ω the excitation amplitude grows at most as Ωt.
+    // At 1/8 µs the excited share still obeys this short-time limit. One period later
+    // the response to the same drive phase has grown past it.
+    let bound = (omega * r.times_us[1]).powi(2);
+    assert!(joint.populations[1][e] <= bound + 1e-3);
+    assert!(joint.populations[9][e] > bound + 1e-3);
+
+    let only_means = solve(&Request { times_us: Vec::new(), ..r.clone() }, &mut |_| {}).unwrap();
+    assert_eq!(only_means.means.len(), joint.means.len());
+    for (k, m) in only_means.means.iter().enumerate() {
+        assert_eq!(m.time_us, MEAN_HORIZONS_US[k]);
+        assert_eq!(joint.means[k].time_us, m.time_us);
+        assert_eq!(joint.means[k].populations, m.populations, "mean at {} µs", m.time_us);
+    }
+
+    r.mean_horizons_us.clear();
+    let trajectory = solve(&r, &mut |_| {}).unwrap();
+    assert!(trajectory.means.is_empty());
+    assert_eq!(trajectory.populations.len(), joint.populations.len());
+    for (k, row) in trajectory.populations.iter().enumerate() {
+        assert_eq!(row, &joint.populations[k], "trajectory at {} µs", r.times_us[k]);
+    }
+    // Vary only one of the grid spacing and the end time at a time.
+    for (duration, per_us) in [(2, 16), (3, 8)] {
+        r.times_us = grid(duration, per_us);
+        let changed = solve(&r, &mut |_| {}).unwrap();
+        assert_eq!(changed.populations.len(), r.times_us.len());
+        for (k, row) in trajectory.populations.iter().enumerate() {
+            let j = k * per_us / 8;
+            for s in 0..STATES {
+                let diff = (row[s] - changed.populations[j][s]).abs();
+                assert!(diff <= 1e-3, "{duration} µs, {per_us} samples/µs, t = {} µs, {}: {diff}", r.times_us[j], r.states[s]);
+            }
+        }
+    }
+}
+
 /// A slow beat between two equal closed-line drives. At beat phase φ the squared Rabi frequency
 /// is 4 Ω² cos²(φ/2). The Bloch vector contracts at least at Γ/2, so the lag behind its frozen
 /// solution is at most 4 Ω |dφ/dt| / Γ² in vector norm (differentiate the steady equation).

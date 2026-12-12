@@ -12,7 +12,8 @@
 //!   booked as it books it.
 //! - **The account** of each population at each output: A the model's strict bounds (the dropped beats' distance,
 //!   the node's deviation along the populations' path); c the average's own error (the outputs' change between two
-//!   consecutive readings, measured, plus the reduced decomposition's rounding); S = 0. The sampled
+//!   consecutive readings, the initial correction, the linear solve, the transient's
+//!   collocation and remaining tail, and the reduced decomposition's rounding); S = 0. The sampled
 //!   trajectory uses `POPULATION_TARGET`.
 //! - **The long-time means** p̄(T) (`Request::mean_horizons_us`): the state at T without the laboratory frame's
 //!   oscillations, on the same operators, in the same run. Their numerical estimate includes the
@@ -25,7 +26,7 @@ use crate::messages::{Outbox, Stage};
 use crate::result::{totals, LongMean, RunRecord, Solution};
 use crate::setup::light;
 use motion_atom::{Request, STATES};
-use motion_core::units::POPULATION_TARGET;
+use motion_core::units::{LONGEST_TIME_US, POPULATION_TARGET};
 use motion_core::larger;
 use motion_model::{Making, Model, Retained};
 use motion_stats::{Account, Item, Ledger, Look, Quantity, Read};
@@ -45,7 +46,10 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
     let horizons = &request.mean_horizons_us;
     let end = times.iter().chain(horizons).copied().fold(0.0, larger);
     let all = Retained { states: (0..STATES).collect() };
-    let (model, _) = Model::build_whole(scene, atom, tweezer, all, end)?;
+    // A held model may be reused at any supported output time. Price dropping terms
+    // for the full supported interval so that even a cached mean and a longer trajectory
+    // use identical operators. The account still reads the bound at each actual time.
+    let (model, _) = Model::build_whole(scene, atom, tweezer, all, LONGEST_TIME_US)?;
     let focus = [0.0; 3];
     let node = model.point_node(focus, focus, 0.0, Making::default())?;
     record.stage_times_ms.push(("建模".into(), started.elapsed().as_secs_f64() * 1e3));
@@ -107,7 +111,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
     }
     ledger.items = vec![
         Item { label: "模型误差".into(), estimate: Some(most(&|a| a.model)), action: "32 态；删去与折叠的界".into() },
-        Item { label: "数值误差".into(), estimate: Some(most(&|a| a.step)), action: "相邻两次读数之差，加舍入".into() },
+        Item { label: "数值误差".into(), estimate: Some(most(&|a| a.step)), action: "谐波读数变化、求解残差、瞬态修正与舍入".into() },
         Item { label: "统计误差".into(), estimate: Some(0.0), action: "不抽样".into() },
     ];
     ledger.flag(&|q| match q {
@@ -117,7 +121,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
         Quantity::Group(_) => "布居之和",
     });
     let method = format!(
-        "原子固定在焦点；32 态系综平均；子空间 {} 维，{} 个拍频分量，{} 次读数{}",
+        "原子固定在焦点；32 态系综平均；谐波子空间 {} 维，{} 个拍频分量，{} 次读数{}",
         averaged.columns,
         averaged.harmonics,
         averaged.passes,
