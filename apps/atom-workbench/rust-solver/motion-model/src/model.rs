@@ -560,13 +560,13 @@ impl Model {
     pub fn state_frames(&self) -> &[Vec<i64>] {
         &self.state_frames
     }
-    /// P's states' frame vectors on the beats' axes (`Beat::coordinates`, the slots' lab map `fold::Slots::lab_of`),
-    /// in P's order: the element (s, s′) of a density matrix turns in the laboratory at the frequency of
-    /// lab(θ_s) − lab(θ_s′) plus its own beat's. Reader: the long-time mean of an atom held at the focus
-    /// (`motion_step::Average`), which keeps the elements that do not turn. Work: none counted (once per run).
-    pub fn state_lab_frames(&self) -> Vec<Vec<i32>> {
+    /// P's states' frame rates f(θ_s) (rad/µs), in P's order: ψ_s = e^{−if(θ_s)t}·x_s, so the element (s, s′) of a
+    /// density matrix turns in the laboratory at f_s − f_s′ plus its own beat's frequency. Reader: the long-time mean
+    /// of an atom held at the focus (`motion_step::Average`), which averages each element's turning over the run.
+    /// Work: none counted (once per run).
+    pub fn state_lab_rates(&self) -> Vec<f64> {
         let slots = crate::fold::Slots::of(&self.scene, &self.frame);
-        self.state_frames.iter().map(|theta| slots.lab_of(theta)).collect()
+        self.state_frames.iter().map(|theta| slots.value_of(theta)).collect()
     }
     /// P's states' frame wave vectors K_s = Σ_g θ_s,g·k_g (rad/µm), in P's order: the step's Doppler frame reads
     /// K_s·v, the one place it is made.

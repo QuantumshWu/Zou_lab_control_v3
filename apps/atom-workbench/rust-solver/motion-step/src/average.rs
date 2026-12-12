@@ -45,9 +45,13 @@
 //!
 //! **The outputs.** H = SΘS⁻¹ (`motion_core::eig_no_kappa`): y(t) = S·e^{Θt}·S⁻¹y(0). A Ritz value with a positive
 //! real part is an artefact of the projection (the average is a contraction): it is reflected, Re θ → −Re θ, so
-//! that it cannot grow to a long time. The long-time mean p̄(T) is the state at T without the oscillations of the
-//! laboratory frame: the element (s, s′) of the harmonic v = θ_s′ − θ_s (θ the states' frame vectors with the
-//! average's turns), the populations those of v = 0.
+//! that it cannot grow to a long time. The long-time mean p̄(T) is the state at T with each element's turning in
+//! the laboratory averaged over the run [0, T]: the element (s, s′) of the harmonic v turns at Ω = ω_v + f_s − f_s′
+//! (f the states' frame rates with the average's turns), and its weight is (1/T)∫₀ᵀ e^{−iΩt} dt =
+//! e^{−iΩT/2}·sinc(ΩT/2). An element that turns slowly against 1/T is read as it stands at T -- where beats are
+//! commensurate and a combination does not turn, its harmonics add at the scene's phases, as the trajectory sums
+//! them --, one that turns fast is averaged away, O(1/(ΩT)); between, the mean goes over continuously, with no
+//! judgement of which frequency is zero.
 //!
 //! **The error** of an output is its change between two consecutive readings (the readings' sizes grow by 2^{1/3},
 //! each costing a decomposition of H): measured, per output. The run stops where every output's change is within
@@ -78,6 +82,14 @@ fn trim(x: &mut Field, share: f64) {
     while x.last().is_some_and(|b| b.is_empty()) {
         x.pop();
     }
+}
+
+/// The run's average of a turning e^{−iΩt} read at T (module documentation, "the outputs"): (1/T)∫₀ᵀ e^{−iΩt} dt =
+/// e^{−iΩT/2}·sinc(ΩT/2); 1 where it does not turn.
+fn window(omega: f64, t: f64) -> C64 {
+    let x = 0.5 * omega * t;
+    let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+    C64::cis(-x).scale(sinc)
 }
 
 /// An n × n matrix by its nonzero elements, row by row.
@@ -231,8 +243,8 @@ pub struct Average {
     lattice: Lattice,
     /// Per (shift, harmonic) the factored M.
     factors: HashMap<(usize, usize), Lu>,
-    /// The states' frame vectors θ_s.
-    frames: Vec<Vec<i32>>,
+    /// The states' frame rates f_s with the average's turns (rad/µs).
+    rates: Vec<f64>,
     inner: usize,
 }
 
@@ -263,9 +275,9 @@ fn product(n: usize, a: &[C64], b: &[C64], out: &mut [C64]) {
 }
 
 impl Average {
-    /// The average of `node` (module documentation); `frames`: the states' frame vectors on the beats' axes
-    /// (`Model::state_lab_frames`). Err where the rest generator's decomposition fails.
-    pub fn of(node: &Node, mut frames: Vec<Vec<i32>>) -> Result<Average, String> {
+    /// The average of `node` (module documentation); `rates`: the states' frame rates (`Model::state_lab_rates`).
+    /// Err where the rest generator's decomposition fails.
+    pub fn of(node: &Node, mut rates: Vec<f64>) -> Result<Average, String> {
         let n = node.dimension();
         let nn = n * n;
         let beats = node.beats();
@@ -302,8 +314,8 @@ impl Average {
                 }
             }
         }
-        for (frame, turn) in frames.iter_mut().zip(&turns) {
-            frame.iter_mut().zip(&turn.0).for_each(|(f, c)| *f += c);
+        for (f, turn) in rates.iter_mut().zip(&turns) {
+            *f += turn.1;
         }
         // The generator's elements by the displacement they make in that frame; the rest's diagonal less the turns.
         let mut lattice = Lattice::new(axes);
@@ -456,7 +468,7 @@ impl Average {
                 product(n, &half, &v_conj, &mut u[j * nn..(j + 1) * nn]);
             }
         }
-        Ok(Average { n, rest, slots, jumps, landed, lambda, v_adjoint: v.adjoint(), w_adjoint: w.adjoint(), v, w, u, lattice, factors: HashMap::new(), frames, inner: 0 })
+        Ok(Average { n, rest, slots, jumps, landed, lambda, v_adjoint: v.adjoint(), w_adjoint: w.adjoint(), v, w, u, lattice, factors: HashMap::new(), rates, inner: 0 })
     }
 
     /// A·x (module documentation), every element as it lies; the harmonics reached are made one by one, each from
@@ -906,7 +918,7 @@ impl Space {
             .collect();
         let held: Vec<f64> = (0..m).map(|k| readouts.iter().map(|(_, b)| (0..n).fold(0.0, |a, s| larger(a, b[s * m + k].abs()))).fold(0.0, larger)).collect();
         let rounding = |t: f64| UNIT_ROUNDOFF * (0..m).map(|k| condition[k] * held[k] * (1.0 + h_norm * t) * (theta[k].re * t).exp()).sum::<f64>();
-        // The means: element (s, s′) of the harmonic θ_s′ − θ_s at T.
+        // The means: the state at T, each element's laboratory turning averaged over the run.
         let means = horizons
             .iter()
             .map(|&t| {
@@ -914,19 +926,33 @@ impl Space {
                 // The basis' coefficients at T: y = S·(e^{θT}∘c).
                 let scaled: Vec<C64> = w.iter().zip(&c).map(|(a, b)| *a * *b).collect();
                 let (y, _) = e.right.apply(&scaled);
+                // Every harmonic's element (s, s′) at T, its turning in the laboratory, ω_h + f_s − f_s′, averaged
+                // over the run (module documentation, "the outputs").
                 let mut density = Mat::zeros(n, n);
-                for s in 0..n {
-                    for s2 in 0..n {
-                        // ρ_lab[s, s′] = ρ[s, s′]·e^{−i(f_s − f_s′)t}: the harmonic that stands still is v = θ_s′ − θ_s.
-                        let v: Vec<i32> = average.frames[s2].iter().zip(&average.frames[s]).map(|(a, b)| a - b).collect();
-                        let Some(&hv) = average.lattice.index.get(&v) else { continue };
-                        let mut sum = C64::ZERO;
-                        for (q, yj) in basis.iter().zip(&y) {
-                            if let Some(block) = q.get(hv).filter(|b| !b.is_empty()) {
-                                sum = sum.mul_add(block[s * n + s2], *yj);
+                let blocks = basis.iter().map(|q| q.len()).max().unwrap_or(0);
+                for hb in 0..blocks {
+                    let mut sum = vec![C64::ZERO; n * n];
+                    let mut any = false;
+                    for (q, yj) in basis.iter().zip(&y) {
+                        if let Some(block) = q.get(hb).filter(|b| !b.is_empty()) {
+                            any = true;
+                            for (x, z) in sum.iter_mut().zip(block) {
+                                *x = x.mul_add(*z, *yj);
                             }
                         }
-                        density.data[s * n + s2] = sum;
+                    }
+                    if !any {
+                        continue;
+                    }
+                    let omega = average.lattice.omega[hb];
+                    for s in 0..n {
+                        for s2 in 0..n {
+                            let z = sum[s * n + s2];
+                            if z != C64::ZERO {
+                                let turning = omega + average.rates[s] - average.rates[s2];
+                                density.data[s * n + s2] = density.data[s * n + s2].mul_add(z, window(turning, t));
+                            }
+                        }
                     }
                 }
                 let populations = (0..n).map(|s| density.data[s * n + s].re).collect();
