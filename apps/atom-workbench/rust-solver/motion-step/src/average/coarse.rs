@@ -12,7 +12,7 @@
 //! entries to precondition together. It never identifies two nearby frequencies as equal.
 
 use super::band::Band;
-use super::{Average, Field, Lattice, Mat, C64, KERNEL_TOLERANCE};
+use super::{Action, Average, Field, Jump, Lattice, Mat, C64, KERNEL_TOLERANCE};
 use motion_core::Vector;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -37,6 +37,8 @@ pub(super) struct Couplings {
     width: f64,
     scale: f64,
     reach: usize,
+    /// Stationary jump terms from excited pairs to the landed block.
+    excited: Vec<Jump>,
 }
 
 pub(super) struct Coarse {
@@ -150,7 +152,10 @@ impl Couplings {
             }
         }
         let reach = av.lattice.moves.iter().map(|(v, _)| degree(v)).max().unwrap_or(0).max(1);
-        Self { kernel, energies, ground, position, width, scale, reach }
+        let excited = av.jumps.iter().position(|(d, _)| *d == 0).map_or_else(Vec::new, |i| {
+            av.search_jumps[i].iter().copied().filter(|&(_, k, _)| !ground[k as usize / n] && !ground[k as usize % n]).collect()
+        });
+        Self { kernel, energies, ground, position, width, scale, reach, excited }
     }
 
     fn denominator(&self, i: usize, j: usize, omega: f64, sigma: f64) -> C64 {
@@ -234,11 +239,18 @@ impl Couplings {
             }
             x
         }).collect();
-        let mut v = av.action(&z, true);
-        v.axpy(C64::ONE, b);
+        let mut v = av.action(&z, Action::Optical);
+        if v.len() < b.len() {
+            v.resize_with(b.len(), Vec::new);
+        }
         z.resize_with(v.len(), Vec::new);
-        let own = av.jumps.iter().find(|(d, _)| *d == 0);
         z.par_iter_mut().zip(v.par_iter_mut()).enumerate().for_each(|(h, (x, row))| {
+            if let Some(src) = b.get(h).filter(|src| !src.is_empty()) {
+                if row.is_empty() {
+                    row.resize(n * n, C64::ZERO);
+                }
+                row.axpy(C64::ONE, src);
+            }
             if row.is_empty() {
                 return;
             }
@@ -250,13 +262,8 @@ impl Couplings {
                     x[k] = u / self.denominator(k / n, k % n, av.lattice.omega[h], sigma);
                 }
             }
-            if let Some((_, jump)) = own {
-                for &(o, i, z) in jump {
-                    let t = i as usize;
-                    if !ground[t / n] && !ground[t % n] {
-                        row[o as usize] += z * x[t];
-                    }
-                }
+            for &(o, i, z) in &self.excited {
+                row[o as usize] += z * x[i as usize];
             }
             for &a in &av.landed {
                 for &b in &av.landed {
@@ -368,9 +375,16 @@ impl Couplings {
             let mut step = |v: &Field| {
                 av.inner += 1;
                 motion_core::alive::worked();
-                let mut w = av.apply(v);
-                w.scale(-1.0);
-                w.axpy(C64::real(sigma), v);
+                let mut w = av.action(v, Action::Search);
+                w.par_iter_mut().enumerate().for_each(|(h, row)| {
+                    if let Some(src) = v.get(h).filter(|src| !src.is_empty()) {
+                        for (y, z) in row.iter_mut().zip(src) {
+                            *y = z.scale(sigma) - *y;
+                        }
+                    } else {
+                        row.scale(-1.0);
+                    }
+                });
                 self.lift(av, &mut w, v, None);
                 super::trim(&mut w, KERNEL_TOLERANCE * tolerance);
                 let mut z = self.pre(av, sigma, &c, &w);

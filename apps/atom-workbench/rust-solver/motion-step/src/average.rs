@@ -94,11 +94,12 @@ type Field = Vec<Vec<C64>>;
 
 /// The blocks below `share` of the field's norm made zero, the trailing zero blocks let go.
 fn trim(x: &mut Field, share: f64) {
-    let total: f64 = x.iter().flatten().map(|z| z.norm_sqr()).sum();
-    let floor = share * share * total;
-    for b in x.iter_mut() {
-        if !b.is_empty() && b.iter().map(|z| z.norm_sqr()).sum::<f64>() <= floor {
-            b.clear();
+    // Sum block norms in index order so thread scheduling cannot change support.
+    let norms: Vec<f64> = x.par_iter().map(|row| row.iter().map(|z| z.norm_sqr()).sum()).collect();
+    let floor = share * share * norms.iter().sum::<f64>();
+    for (b, norm) in x.iter_mut().zip(norms) {
+        if !b.is_empty() && norm <= floor {
+            *b = Vec::new();
         }
     }
     while x.last().is_some_and(|b| b.is_empty()) {
@@ -114,41 +115,131 @@ fn window(omega: f64, t: f64) -> C64 {
     C64::cis(-x).scale(sinc)
 }
 
-/// An n × n matrix by its nonzero elements, row by row.
+/// One row of −iG and the ranges of the other index that contribute. The same
+/// coefficients conjugated give the column of iG† for the right product.
+struct ProductRow {
+    index: usize,
+    coefficients: Vec<(usize, C64)>,
+    spans: Vec<std::ops::Range<usize>>,
+}
+
+/// G as read by the preconditioner and transient, and the products used in A.
 struct Rows {
     n: usize,
     rows: Vec<Vec<(usize, C64)>>,
+    full: Vec<ProductRow>,
+    optical: Vec<ProductRow>,
 }
 
 impl Rows {
-    fn of(n: usize, data: &[C64]) -> Rows {
-        Rows { n, rows: (0..n).map(|i| (0..n).filter(|&j| data[i * n + j] != C64::ZERO).map(|j| (j, data[i * n + j])).collect()).collect() }
+    fn of(data: &[C64], ground: &[bool]) -> Rows {
+        let n = ground.len();
+        let rows: Vec<Vec<_>> = data.chunks_exact(n).map(|row| row.iter().copied().enumerate().filter(|&(_, z)| z != C64::ZERO).collect()).collect();
+        // The optical leg of the Schur preconditioner supplies only GE and EG
+        // and reads only GG and EE. Thus G must cross between sets, and the
+        // free index must belong to the same set as the output row of G.
+        let products = |optical: bool| {
+            let mut products = Vec::new();
+            for (index, row) in rows.iter().enumerate() {
+                let coefficients: Vec<_> = row.iter()
+                    .filter(|&&(k, _)| !optical || ground[k] != ground[index])
+                    .map(|&(k, z)| (k, -C64::I * z))
+                    .collect();
+                if coefficients.is_empty() {
+                    continue;
+                }
+                let mut spans = Vec::new();
+                let mut start = 0;
+                for group in ground.chunk_by(|a, b| !optical || a == b) {
+                    let end = start + group.len();
+                    if !optical || group[0] == ground[index] {
+                        spans.push(start..end);
+                    }
+                    start = end;
+                }
+                products.push(ProductRow { index, coefficients, spans });
+            }
+            products
+        };
+        Rows { n, full: products(false), optical: products(true), rows }
     }
-    fn is_zero(&self) -> bool {
-        self.rows.iter().all(|r| r.is_empty())
-    }
-    /// out += α·(G·X).
-    fn left(&self, alpha: C64, x: &[C64], out: &mut [C64]) {
+    /// out += −i·G·X.
+    fn left(&self, optical: bool, x: &[C64], out: &mut [C64]) {
         let n = self.n;
-        for (i, row) in self.rows.iter().enumerate() {
-            for &(k, g) in row {
-                let a = alpha * g;
-                for j in 0..n {
-                    out[i * n + j] = out[i * n + j].mul_add(a, x[k * n + j]);
+        for row in if optical { &self.optical } else { &self.full } {
+            for span in &row.spans {
+                let at = row.index * n + span.start;
+                let dst = &mut out[at..at + span.len()];
+                for &(k, a) in &row.coefficients {
+                    let src = k * n + span.start;
+                    for (y, &v) in dst.iter_mut().zip(&x[src..src + span.len()]) {
+                        *y = y.mul_add(a, v);
+                    }
                 }
             }
         }
     }
-    /// out += α·(X·G†).
-    fn right_adjoint(&self, alpha: C64, x: &[C64], out: &mut [C64]) {
+    /// out += i·X·G†. Visit X a row at a time, accumulating each output in
+    /// source-index order before writing it back.
+    fn right_adjoint(&self, optical: bool, x: &[C64], out: &mut [C64]) {
         let n = self.n;
-        for (j, row) in self.rows.iter().enumerate() {
-            for &(k, g) in row {
-                let a = alpha * g.conj();
-                for i in 0..n {
-                    out[i * n + j] = out[i * n + j].mul_add(a, x[i * n + k]);
+        for row in if optical { &self.optical } else { &self.full } {
+            for span in &row.spans {
+                let cols = span.start * n..span.end * n;
+                for (src, dst) in x[cols.clone()].chunks_exact(n).zip(out[cols].chunks_exact_mut(n)) {
+                    let mut sum = dst[row.index];
+                    for &(k, a) in &row.coefficients {
+                        sum = sum.mul_add(a.conj(), src[k]);
+                    }
+                    dst[row.index] = sum;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+
+    #[test]
+    fn search_preserves_the_jump_matrix_to_roundoff_in_norm() {
+        let tiny = C64::real(UNIT_ROUNDOFF / 4.0);
+        let entries = [(0, 0, C64::ONE), (1, 1, tiny), (1, 2, C64::I), (1, 3, tiny)];
+        let kept = search_terms(&entries);
+        assert_eq!(kept, vec![entries[0], entries[2]]);
+        // Scale matters. The same small terms stay if the whole matrix is weak.
+        assert_eq!(search_terms(&entries[1..2]), &entries[1..2]);
+    }
+
+    #[test]
+    fn projected_optical_products_match_the_full_generator_on_both_diagonal_blocks() {
+        // Multiple spans of each kind, complex coefficients, zeros and a non-Hermitian source.
+        let ground = [false, true, true, false, true, false, false];
+        let n = ground.len();
+        let value = |k: usize| C64::new((k % 7) as f64 / 3.0, (k % 11) as f64 / 5.0);
+        let g: Vec<_> = (0..n * n).map(|k| if k % 3 == 0 { C64::ZERO } else { value(k) }).collect();
+        let rows = Rows::of(&g, &ground);
+        for optical in [false, true] {
+            let keep = |k: usize| ground[k / n] == ground[k % n];
+            let x: Vec<_> = (0..n * n).map(|k| if optical && keep(k) { C64::ZERO } else { value(k + 13) }).collect();
+            let mut actual: Vec<_> = (0..n * n).map(|k| value(k + 19)).collect();
+            let mut expected = actual.clone();
+            rows.left(optical, &x, &mut actual);
+            rows.right_adjoint(optical, &x, &mut actual);
+            for (o, y) in expected.iter_mut().enumerate() {
+                if optical && !keep(o) {
+                    continue;
+                }
+                let (i, j) = (o / n, o % n);
+                for k in 0..n {
+                    *y = y.mul_add(-C64::I * g[i * n + k], x[k * n + j]);
+                }
+                for k in 0..n {
+                    *y = y.mul_add(C64::I * g[j * n + k].conj(), x[i * n + k]);
+                }
+            }
+            assert_eq!(actual, expected);
         }
     }
 }
@@ -259,7 +350,9 @@ pub struct Average {
     /// Per slot k ≥ 1 with an element: the displacements +c_k and −c_k, Ĝ_k.
     slots: Vec<(usize, usize, Rows)>,
     /// Per displacement the jumps' elements (target element, source element, Σ L·L̄).
-    jumps: Vec<(usize, Vec<(u32, u32, C64)>)>,
+    jumps: Vec<(usize, Vec<Jump>)>,
+    /// Per displacement, the terms used only to generate search directions.
+    search_jumps: Vec<Vec<Jump>>,
     /// R, the rows the channels land on.
     landed: Vec<usize>,
     lambda: Vec<C64>,
@@ -275,6 +368,31 @@ pub struct Average {
     /// The states' frame rates f_s with the model frame (rad/µs).
     rates: Vec<f64>,
     inner: usize,
+}
+
+type Jump = (u32, u32, C64);
+
+/// Keep the aggregate Frobenius norm of omitted coefficients at or below one
+/// unit roundoff of this displacement's jump matrix. The matrix has one entry
+/// per (output, input) after summing channels. The untrimmed defect check and
+/// every Galerkin projection still use the complete operator.
+fn search_terms(terms: &[Jump]) -> Vec<Jump> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let sum = terms.iter().map(|entry| entry.2.norm_sqr()).sum::<f64>();
+    if !sum.is_finite() {
+        return terms.to_vec();
+    }
+    let floor = sum / terms.len() as f64 * UNIT_ROUNDOFF.powi(2);
+    terms.iter().copied().filter(|entry| entry.2.norm_sqr() >= floor).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Full,
+    Search,
+    Optical,
 }
 
 /// One term of A between two harmonics: the rest's own action, a slot's left or right action, a displacement's
@@ -322,16 +440,14 @@ impl Average {
                 *out += x;
             }
         }
-        let rest = Rows::of(n, &parts[0]);
-        let mut slots = Vec::new();
+        let mut slot_moves = Vec::new();
         for (d, part) in parts.iter().enumerate().skip(1) {
-            let g = Rows::of(n, part);
-            if g.is_zero() {
+            if part.iter().all(|&z| z == C64::ZERO) {
                 continue;
             }
             let (vector, rate) = lattice.moves[d].clone();
             let minus = lattice.a_move(vector.iter().map(|c| -c).collect(), -rate);
-            slots.push((d, minus, g));
+            slot_moves.push((d, minus));
         }
         // The jumps: per channel (class, emission axis) every pair of its components' elements, each element on its
         // own beat in that frame.
@@ -368,7 +484,7 @@ impl Average {
                 }
             }
         }
-        let mut jumps: Vec<(usize, Vec<(u32, u32, C64)>)> = Vec::new();
+        let mut jumps: Vec<(usize, Vec<Jump>)> = Vec::new();
         for (d, sum) in sums.into_iter().enumerate() {
             let mut list: Vec<(u32, u32, C64)> = sum.into_iter().filter(|(_, z)| *z != C64::ZERO).map(|((o, i), z)| (o, i, z)).collect();
             list.sort_unstable_by_key(|e| (e.0, e.1));
@@ -376,6 +492,9 @@ impl Average {
                 jumps.push((d, list));
             }
         }
+        let search_jumps = jumps.iter().map(|(_, list)| search_terms(list)).collect();
+        let rest = Rows::of(&parts[0], &landed);
+        let slots = slot_moves.into_iter().map(|(d, minus)| (d, minus, Rows::of(&parts[d], &landed))).collect();
         let landed: Vec<usize> = (0..n).filter(|&s| landed[s]).collect();
         let r = landed.len();
         // The kernel's decomposition of the rest generator, block by block: the blocks are the states its elements
@@ -421,17 +540,19 @@ impl Average {
                 product(n, &half, &v_conj, &mut u[j * nn..(j + 1) * nn]);
             }
         }
-        Ok(Average { n, rest, slots, jumps, landed, lambda, v_adjoint: v.adjoint(), w_adjoint: w.adjoint(), v, w, u, lattice, factors: HashMap::new(), rates, inner: 0 })
+        Ok(Average { n, rest, slots, jumps, search_jumps, landed, lambda, v_adjoint: v.adjoint(), w_adjoint: w.adjoint(), v, w, u, lattice, factors: HashMap::new(), rates, inner: 0 })
     }
 
     /// A·x (module documentation), every element as it lies; the harmonics reached are made one by one, each from
     /// the harmonics that reach it.
     fn apply(&mut self, x: &Field) -> Field {
-        self.action(x, false)
+        self.action(x, Action::Full)
     }
 
-    /// The optical leg of the preconditioner needs the generator terms only.
-    fn action(&mut self, x: &Field, optical: bool) -> Field {
+    /// In optical mode the caller supplies GE/EG and only needs the GG/EE
+    /// response to the generator. The diagonal harmonic rotation stays in GE/EG.
+    fn action(&mut self, x: &Field, mode: Action) -> Field {
+        let optical = mode == Action::Optical;
         let n = self.n;
         let nn = n * n;
         // Per harmonic reached: (the harmonic it comes from, the term).
@@ -471,17 +592,20 @@ impl Average {
                     let xb = &x[h];
                     match term {
                         Term::Rest => {
-                            let turn = C64::new(0.0, this.lattice.omega[h]);
-                            for (o, i) in out.iter_mut().zip(xb) {
-                                *o = o.mul_add(turn, *i);
+                            if !optical {
+                                let turn = C64::new(0.0, this.lattice.omega[h]);
+                                for (o, i) in out.iter_mut().zip(xb) {
+                                    *o = o.mul_add(turn, *i);
+                                }
                             }
-                            this.rest.left(-C64::I, xb, &mut out);
-                            this.rest.right_adjoint(C64::I, xb, &mut out);
+                            this.rest.left(optical, xb, &mut out);
+                            this.rest.right_adjoint(optical, xb, &mut out);
                         }
-                        Term::Left(k) => this.slots[k].2.left(-C64::I, xb, &mut out),
-                        Term::Right(k) => this.slots[k].2.right_adjoint(C64::I, xb, &mut out),
+                        Term::Left(k) => this.slots[k].2.left(optical, xb, &mut out),
+                        Term::Right(k) => this.slots[k].2.right_adjoint(optical, xb, &mut out),
                         Term::Jump(k) => {
-                            for &(o, i, z) in &this.jumps[k].1 {
+                            let terms = if mode == Action::Search { &this.search_jumps[k] } else { &this.jumps[k].1 };
+                            for &(o, i, z) in terms {
                                 out[o as usize] = out[o as usize].mul_add(z, xb[i as usize]);
                             }
                         }
