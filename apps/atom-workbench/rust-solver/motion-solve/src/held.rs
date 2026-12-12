@@ -52,7 +52,7 @@ pub(crate) fn pipeline(request: &Request, mut outbox: Outbox) -> Result<Solution
     record.class_spreads = model.classes().iter().map(|c| c.spread).collect();
 
     let t1 = Instant::now();
-    let mut average = Average::of(&node, model.state_lab_rates())?;
+    let mut average = Average::of(&node, model.state_lab_rates(), &model.same_frequency_axes())?;
     let averaged = crate::threads::par(|| average.run(&request.initial_density.data, times, horizons))?;
     record.stage_times_ms.push(("系综平均".into(), t1.elapsed().as_secs_f64() * 1e3));
 

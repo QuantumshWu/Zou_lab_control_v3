@@ -15,8 +15,15 @@
 //! rest slot alone keeps f = 0). What cannot be put at rest stays between the harmonics. It is a choice of how the
 //! same equation is split into its own part and the rest, made for the solve's cost only.
 //!
-//! **The harmonics.** ρ(t) = Σ_v ρ_v(t)·e^{−iω_v t}, v the integer vectors the displacements generate (a node whose
-//! elements all stand still has v = 0 alone). The field X = (ρ_v) obeys a constant equation dX/dt = A·X:
+//! **The harmonics.** ρ(t) = Σ_v ρ_v(t)·e^{−iω_v t}, one ρ_v per frequency: v the integer vectors the displacements
+//! generate (a node whose elements all stand still has v = 0 alone), taken modulo the combinations whose frequency is
+//! exactly zero -- the quotient of the integer lattice by them. Two vectors apart by such a combination turn alike for
+//! all time, so they are one Fourier component of ρ(t): kept apart they would be the problem at every relative phase
+//! of the beams at once, where the scene has one. The combinations are read from the request's numbers exactly, never
+//! by comparing frequencies: two frequency axes with the same value bit for bit (`Model::same_frequency_axes`) make
+//! e_i − e_j, and a vector is written with each such group's sum on its first axis. Every element keeps its complex
+//! value, which holds the beam's phase at the focus, so the elements that meet on one harmonic add at the scene's
+//! phases. The field X = (ρ_v) obeys a constant equation dX/dt = A·X:
 //!   (A X)_v = iω_v ρ_v − i(Ĝ₀ρ_v − ρ_vĜ₀†) + Σ_{d ≠ 0} [−iĜ_d ρ_{v − d} + iρ_{v + d}Ĝ_d†]
 //!             + Σ_c Σ_{e, e′} L_c⁽ᵉ⁾ ρ_{v − d_e + d_e′} L_c⁽ᵉ′⁾†,
 //! Ĝ_d the elements of displacement d in that frame, e the elements of a channel's components, each on its own
@@ -141,15 +148,23 @@ struct Lattice {
     moves: Vec<(Vec<i32>, f64)>,
     /// Per harmonic and displacement the harmonic it reaches, once asked.
     next: Vec<Vec<Option<usize>>>,
+    /// Per axis the first axis of the same frequency (`Model::same_frequency_axes`).
+    same: Vec<usize>,
 }
 
 impl Lattice {
-    fn new(axes: usize) -> Lattice {
-        let zero = vec![0; axes];
-        Lattice { index: HashMap::from([(zero.clone(), 0)]), coordinates: vec![zero.clone()], omega: vec![0.0], moves: vec![(zero, 0.0)], next: vec![vec![Some(0)]] }
+    fn new(same: &[usize]) -> Lattice {
+        let zero = vec![0; same.len()];
+        Lattice { index: HashMap::from([(zero.clone(), 0)]), coordinates: vec![zero.clone()], omega: vec![0.0], moves: vec![(zero, 0.0)], next: vec![vec![Some(0)]], same: same.to_vec() }
     }
-    /// The displacement's index, registered where new.
-    fn a_move(&mut self, vector: Vec<i32>, frequency: f64) -> usize {
+    /// The displacement's index, registered where new; the vector taken modulo the zero-frequency combinations (each
+    /// group of axes of one frequency summed on its first axis: a linear map, so every harmonic reached from v = 0 by
+    /// such moves is written the same way).
+    fn a_move(&mut self, raw: Vec<i32>, frequency: f64) -> usize {
+        let mut vector = vec![0; raw.len()];
+        for (i, c) in raw.into_iter().enumerate() {
+            vector[self.same[i]] += c;
+        }
         match self.moves.iter().position(|m| m.0 == vector) {
             Some(d) => d,
             None => {
@@ -275,9 +290,10 @@ fn product(n: usize, a: &[C64], b: &[C64], out: &mut [C64]) {
 }
 
 impl Average {
-    /// The average of `node` (module documentation); `rates`: the states' frame rates (`Model::state_lab_rates`).
-    /// Err where the rest generator's decomposition fails.
-    pub fn of(node: &Node, mut rates: Vec<f64>) -> Result<Average, String> {
+    /// The average of `node` (module documentation); `rates`: the states' frame rates (`Model::state_lab_rates`);
+    /// `same`: per frequency axis the first axis of the same frequency (`Model::same_frequency_axes`), one entry per
+    /// axis of the node's beats. Err where the rest generator's decomposition fails.
+    pub fn of(node: &Node, mut rates: Vec<f64>, same: &[usize]) -> Result<Average, String> {
         let n = node.dimension();
         let nn = n * n;
         let beats = node.beats();
@@ -318,7 +334,7 @@ impl Average {
             *f += turn.1;
         }
         // The generator's elements by the displacement they make in that frame; the rest's diagonal less the turns.
-        let mut lattice = Lattice::new(axes);
+        let mut lattice = Lattice::new(same);
         let mut parts: Vec<Vec<C64>> = vec![vec![C64::ZERO; nn]];
         for (k, beat) in beats.iter().enumerate() {
             let g = node.generator(k);

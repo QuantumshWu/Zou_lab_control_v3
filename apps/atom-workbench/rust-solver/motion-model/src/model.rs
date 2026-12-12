@@ -568,6 +568,14 @@ impl Model {
         let slots = crate::fold::Slots::of(&self.scene, &self.frame);
         self.state_frames.iter().map(|theta| slots.value_of(theta)).collect()
     }
+    /// Per frequency axis of the request the first axis of the same frequency, bit for bit (`Scene::frequency_axes`):
+    /// beats on two such axes differ by e_i − e_j, a combination whose frequency is exactly zero by the request's own
+    /// numbers. Reader: the held average (`motion_step::Average`), which numbers its harmonics by frequency, so that two
+    /// vectors apart by such a combination are one harmonic. Work: none counted (once per run).
+    pub fn same_frequency_axes(&self) -> Vec<usize> {
+        let axes = self.scene.frequency_axes();
+        (0..axes.len()).map(|i| (0..=i).find(|&j| axes[j].to_bits() == axes[i].to_bits()).expect("the axis itself")).collect()
+    }
     /// P's states' frame wave vectors K_s = Σ_g θ_s,g·k_g (rad/µm), in P's order: the step's Doppler frame reads
     /// K_s·v, the one place it is made.
     pub fn state_waves(&self) -> &[Vec3] {

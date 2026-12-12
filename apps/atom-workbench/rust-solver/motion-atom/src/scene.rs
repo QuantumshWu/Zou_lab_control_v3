@@ -247,6 +247,10 @@ impl Scene {
             })
             .sum()
     }
+    /// The request's frequency axes (rad/µs, the carrier last), on which every beam's frequency is an integer vector.
+    pub fn frequency_axes(&self) -> &[f64] {
+        &self.axes
+    }
     /// The light (fields and tweezer).
     pub fn light(&self) -> &Light {
         &self.light
