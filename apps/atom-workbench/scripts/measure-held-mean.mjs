@@ -2,6 +2,7 @@
 //   node scripts/measure-held-mean.mjs --out <scratch-directory> [case ...]
 //   node scripts/measure-held-mean.mjs --exe <candidate> [--released <release>] --seconds 120 pgc3d pgc3d_p1k
 //   node scripts/measure-held-mean.mjs --exe <candidate> --seconds 600 pgc3d_m21 pgc3d_m21_trajectory pgc3d_m21_full
+//   node scripts/measure-held-mean.mjs --exe <candidate> --seconds 120 pgc3d_phase pgc3d_m21_phase
 // Request the separate and joint outputs in any order to compare them within each build.
 // Each executable receives one JSONL request per process.
 // --worker supports both native and packaged builds. Measurements (JSONL on stdout) include
@@ -44,7 +45,17 @@ const cases=new Map([...scenes.keys()].map(scene=>[scene,{scene,kind:'mean'}]));
 cases.set('pgc3dtraj',{scene:'pgc3d',kind:'full'});
 cases.set('pgc3d_trajectory',{scene:'pgc3d',kind:'trajectory'});
 cases.set('pgc3d_m21_trajectory',{scene:'pgc3d_m21',kind:'trajectory'});
-cases.set('pgc3d_m21_full',{scene:'pgc3d_m21',kind:'full'});
+for(const scene of ['pgc3d_m21','mot','pgc1d','probe','pgc3d_p1k','pgc3d_p10k','pgc3d_p100k'])
+  cases.set(scene+'_full',{scene,kind:'full'});
+// Resolve fractional beat phases as well. Keep these grids separate when comparing requests.
+for(const key of ['pgc3d','pgc3d_m21']){
+  const scene=key+'_phase';
+  scenes.set(scene,()=>{
+    const source=scenes.get(key)();
+    return {...source,dynamics:{...source.dynamics,durationUs:200,samples:1601}};
+  });
+  cases.set(scene,{scene,kind:'full'});
+}
 const selected=positionals.length?[...new Set(positionals)]:[...cases.keys()];
 for(const key of selected)if(!cases.has(key))throw Error(`Unknown case ${key}. Available: ${[...cases.keys()].join(', ')}`);
 
@@ -107,10 +118,11 @@ function compareDirect(input,timesUs,populations){
   const modelSha256=createHash('sha256').update(JSON.stringify(input.model)).digest('hex');
   const rows=directRows.get(modelSha256);
   if(input.modelSchema!=='rb87-full/2'||!rows)return {unavailable:'No direct reference for this model',modelSha256};
-  if(timesUs.length!==1001||timesUs.some((t,i)=>t!==i))return {unavailable:'No direct reference for this time grid'};
+  const indices=new Map(timesUs.map((t,i)=>[t,i]));
+  if(rows.some(([t])=>!indices.has(t)))return {unavailable:'No direct reference for this time grid'};
   const columns=directStates.map(id=>input.model.states.indexOf(id));
   const times=rows.map(([t])=>t),expected=rows.map(row=>row.slice(1));
-  const actual=times.map(t=>columns.map(i=>populations[t][i]));
+  const actual=times.map(t=>columns.map(i=>populations[indices.get(t)][i]));
   return {samples:times.length,...difference(actual,expected,times,directStates)};
 }
 

@@ -556,6 +556,18 @@ pub(super) fn tail(x: &[C64], n: usize) -> f64 {
     0.5 * (nuclear + trace.abs())
 }
 
+/// A short first output interval can require tiny panels to resolve optical
+/// coherences at its endpoint. Their decay can leave a much smoother state in
+/// the next window. Retry the drive scale if it would save more than one
+/// refinement level. Keep at least one panel per lower-order node on a restart,
+/// so an early retry stays local. Only the starting guess changes: failed
+/// trials still double the count without this limit.
+fn trial_panels(span: f64, width: f64, drive_width: f64) -> usize {
+    let restart = drive_width.min(span / LOWER as f64);
+    let trial = if restart > 2.0 * width { restart } else { width };
+    (span / trial).ceil().max(1.0) as usize
+}
+
 /// Compare two independently converged polynomial orders from the same left endpoint.
 /// Each doubling of the time span owns an equal part of the tolerance. Differences
 /// in a requested row affect that row. The endpoint discrepancy can affect every
@@ -594,7 +606,8 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     }
     // Use the largest drive column norm to propose the first width. Both
     // polynomial orders and both iteration errors must pass before acceptance.
-    let mut width = (UPPER as f64 / light.width).min(end);
+    let drive_width = (UPPER as f64 / light.width).min(end);
+    let mut width = drive_width;
     let mut t = 0.0;
     let mut carried = 0.0;
     let mut cached: Option<(f64, Panel, Panel)> = None;
@@ -604,7 +617,7 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     let mut mode: Option<Mode> = None;
     let mut attempted = false;
     while k < times.len() {
-        let mut steps = ((boundary - t) / width).ceil().max(1.0) as usize;
+        let mut steps = trial_panels(boundary - t, width, drive_width);
         'refine: loop {
             let (count, lag) = light.spacing(boundary - t, steps, harmonics);
             steps = count;
@@ -723,6 +736,18 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_first_window_does_not_lock_in_the_optical_step() {
+        let drive = 0.125;
+        // Recovery stays local in a short window, then reaches the drive scale.
+        assert_eq!(trial_panels(0.25, 0.005, drive), LOWER);
+        assert_eq!(trial_panels(4.0, 0.005, drive), 32);
+        // Trust the adaptive prediction within one refinement, and beyond the drive scale.
+        assert_eq!(trial_panels(4.0, drive / 2.0, drive), 64);
+        assert_eq!(trial_panels(4.0, 0.25, drive), 16);
+        assert_eq!(trial_panels(0.001, drive, drive), 1);
+    }
 
     #[test]
     fn radau_integrates_the_cardinal_polynomials_and_endpoint_moments() {
