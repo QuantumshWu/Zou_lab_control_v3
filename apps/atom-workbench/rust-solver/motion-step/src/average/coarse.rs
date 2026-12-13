@@ -327,7 +327,11 @@ impl Couplings {
             }
             super::trim(z, KERNEL_TOLERANCE * tolerance);
         };
-        let stop = motion_core::Stop { tolerance, dimension: usize::MAX, stall: av.lattice.moves.len() };
+        // A negative shift is used only for a trial relaxation mode. Do not spend
+        // more GMRES iterations on it than on building the response itself. Its
+        // quality is judged separately by applying the full generator.
+        let dimension = if sigma < 0.0 { av.inner.max(1) } else { usize::MAX };
+        let stop = motion_core::Stop { tolerance, dimension, stall: av.lattice.moves.len() };
         loop {
             motion_core::alive::worked();
             let c = self.factor(&mut av.lattice, &av.landed, sigma, radius)?;

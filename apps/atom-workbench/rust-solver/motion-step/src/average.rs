@@ -68,6 +68,8 @@
 //! lifted state and keeps the conserved modes. Read Q exp(Ht) B with all phases intact, then
 //! propagate the missing initial density at the scene's phase (see `transient`). The split is
 //! linear and does not assume that any nonzero beat or relaxation rate vanishes.
+//! A decaying harmonic mode can finish the transient only when its full matrix
+//! mismatch and integrated defect fit the same tail allowance (see `modes`).
 //!
 //! **The error** of a mean includes the largest inner residual estimate (including the
 //! untrimmed check of the leading response, see `coarse`). The projection error is the change
@@ -81,6 +83,7 @@
 mod band;
 mod coarse;
 mod transient;
+mod modes;
 
 use motion_core::units::{KERNEL_TOLERANCE, UNIT_ROUNDOFF};
 use motion_core::{eig_blocks, eig_no_kappa, larger, Lu, Mat, Vector, C64};
@@ -852,10 +855,13 @@ impl Average {
         if horizons.is_empty() {
             outputs.means.clear();
         }
+        // A trial mode may touch further neighbours in its defect check. Keep
+        // the response statistics independent of the requested readouts.
+        let harmonics = self.lattice.coordinates.len();
         if !times.is_empty() {
             let mut remainder = rho0.to_vec();
             remainder.axpy(-C64::ONE, &outputs.filtered);
-            let error = transient::correct(self, &remainder, times, &mut outputs.rows)?;
+            let error = transient::correct(self, &remainder, times, &mut outputs.rows, links.as_ref(), support)?;
             for (change, extra) in outputs.changes.iter_mut().zip(error) {
                 *change += inner_error + extra;
             }
@@ -874,7 +880,7 @@ impl Average {
             means: outputs.means,
             slowest: outputs.slowest,
             columns: space.basis.len(),
-            harmonics: self.lattice.coordinates.len(),
+            harmonics,
             passes,
             inner: self.inner,
             invariant,

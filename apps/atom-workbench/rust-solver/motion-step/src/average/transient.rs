@@ -18,6 +18,8 @@
 //! frequency difference. Optical detunings can be much faster than the population dynamics.
 //! All columns of one correction are advanced together, independently of the samples read.
 
+use super::coarse::Couplings;
+use super::modes::{Mode, Observation};
 use super::{Average, Lu, Mat, C64, KERNEL_TOLERANCE, UNIT_ROUNDOFF};
 use motion_core::Vector;
 use rayon::prelude::*;
@@ -240,6 +242,84 @@ impl Light {
     }
 }
 
+/// Equal panels share a Newton predictor. For a repeated drive phase, interpolate
+/// the stage increment relative to the current initial value. Otherwise interpolate
+/// the initial values at consecutive panels. Discard growing differences. These
+/// predictions are guesses only: each stage still solves the original equation.
+#[derive(Default)]
+struct Differences {
+    terms: Vec<Vec<C64>>,
+}
+
+impl Differences {
+    fn push(&mut self, mut delta: Vec<C64>, degree: usize) {
+        let mut size = delta.norm();
+        for (i, old) in self.terms.iter_mut().enumerate() {
+            for (v, y) in delta.iter_mut().zip(old) {
+                let diff = *v - *y;
+                *y = *v;
+                *v = diff;
+            }
+            let next = delta.norm();
+            if next >= size {
+                self.terms.truncate(i + 1);
+                return;
+            }
+            size = next;
+        }
+        if self.terms.len() < degree {
+            self.terms.push(delta);
+        }
+    }
+}
+
+impl Light {
+    /// On a uniform grid a lag l multiplies a harmonic by exp(−iωlh).
+    /// Consider the proposed grid and finer grids returning a drive to its
+    /// phase at this lag. Score their panel count times one plus the relative
+    /// Frobenius norm of the first drive difference. A difference that does
+    /// not contract cannot improve the default score. Retain at most one
+    /// harmonic field of history per stage, with room for a full polynomial
+    /// at each phase. None of these choices determine acceptance.
+    fn spacing(&self, span: f64, steps: usize, harmonics: usize) -> (usize, usize) {
+        let weights: Vec<_> = self.drives.iter().filter(|(w, _)| *w != 0.0).map(|(w, entries)| {
+            (w.abs() * span, entries.iter().map(|(_, z)| z.norm_sqr()).sum::<f64>())
+        }).collect();
+        let total: f64 = weights.iter().map(|w| w.1).sum();
+        // A first difference as large as the drive itself has relative size
+        // one. This gives the score of the unmodified grid without reuse.
+        let mut best = 2.0 * steps as f64;
+        let mut grid = (steps, 1);
+        if !(total > 0.0) {
+            return grid;
+        }
+        for lag in 2..=steps.min(harmonics) / UPPER {
+            let mut test = |panels: usize| {
+                if panels < steps || panels as f64 >= best {
+                    return;
+                }
+                let distance: f64 = weights.iter().map(|&(phase, weight)| {
+                    2.0 * weight * (1.0 - (phase * lag as f64 / panels as f64).cos())
+                }).sum();
+                let score = (panels as f64) * (1.0 + (distance / total).sqrt());
+                if score < best {
+                    best = score;
+                    grid = (panels, lag);
+                }
+            };
+            test(steps);
+            for &(phase, _) in &weights {
+                let cycles = phase * lag as f64 / (2.0 * PI);
+                let turns = (cycles / steps as f64).floor();
+                if turns > 0.0 {
+                    test((cycles / turns).round() as usize);
+                }
+            }
+        }
+        grid
+    }
+}
+
 /// Values private to a time node. The right hand sides shared by all nodes
 /// live on the panel and are exchanged once per sweep.
 struct Stage {
@@ -248,6 +328,7 @@ struct Stage {
     base: Vec<C64>,
     y: Mat,
     change: f64,
+    history: Vec<Differences>,
 }
 
 /// For a stage vector y of one density element, let d be its free diagonal rate
@@ -260,7 +341,7 @@ struct Panel {
     stages: Vec<Stage>,
     rhs: Vec<Mat>,
     next_rhs: Vec<Mat>,
-    history: Vec<Vec<C64>>,
+    history: Differences,
 }
 
 impl Panel {
@@ -290,9 +371,10 @@ impl Panel {
             y: Mat::zeros(n, n),
             base: vec![C64::ZERO; nn],
             change: 0.0,
+            history: Vec::new(),
         }).collect();
         Ok(Self {
-            rule, seed, coeff, stages, history: Vec::new(),
+            rule, seed, coeff, stages, history: Differences::default(),
             rhs: vec![Mat::zeros(n, n); s], next_rhs: vec![Mat::zeros(n, n); s],
         })
     }
@@ -300,36 +382,17 @@ impl Panel {
     // The increment over a pair of iterations estimates the contraction of the
     // optical/ground feedback loop. Return the extrapolated remaining increment,
     // or request a shorter panel when whole sweeps cease to improve it.
-    fn advance(&mut self, light: &Light, x: &[C64], t0: f64, h: f64, tolerance: f64, first: bool) -> Option<f64> {
+    fn advance(&mut self, light: &Light, x: &[C64], t0: f64, h: f64, tolerance: f64, step: usize, lag: usize) -> Option<f64> {
         let n = light.n;
         let nn = n * (n + 1) / 2;
         let s = self.rule.nodes.len();
-        // Newton backward differences on equal panels give a starting guess. Stop
-        // the predictor at a growing difference or the degree of the polynomial.
-        // It has no role in accepting a step.
-        if first {
-            self.history.clear();
+        let phase = step % lag;
+        if step == 0 {
+            self.history.terms.clear();
         }
-        let mut delta = x.to_vec();
-        let mut prev_norm = delta.norm();
-        let mut order = 0;
-        for old in &mut self.history {
-            for (v, y) in delta.iter_mut().zip(old.iter_mut()) {
-                let diff = *v - *y;
-                *y = *v;
-                *v = diff;
-            }
-            let norm = delta.norm();
-            if norm >= prev_norm {
-                delta.copy_from_slice(old);
-                break;
-            }
-            prev_norm = norm;
-            order += 1;
+        if lag == 1 {
+            self.history.push(x.to_vec(), s);
         }
-        self.history.truncate(order);
-        self.history.push(delta);
-        self.history.truncate(s);
         self.stages.par_iter_mut().zip(&mut self.next_rhs)
             .enumerate().for_each(|(j, (stage, rhs))| {
                 let Stage { field, gains, y, base, .. } = stage;
@@ -342,9 +405,15 @@ impl Panel {
                         field.data[i] += a * z;
                     }
                 }
+                if step == 0 {
+                    stage.history.clear();
+                }
+                if lag > 1 && phase == stage.history.len() {
+                    stage.history.push(Differences::default());
+                }
                 y.data.copy_from_slice(x);
                 let mut factor = 1.0;
-                for (degree, differences) in self.history.iter().enumerate().skip(1) {
+                for (degree, differences) in self.history.terms.iter().enumerate().skip(1) {
                     factor *= (self.rule.nodes[j] + (degree - 1) as f64) / degree as f64;
                     for (v, &d) in y.data.iter_mut().zip(differences) {
                         *v += d.scale(factor);
@@ -355,6 +424,24 @@ impl Panel {
                     for &v in &x[r * n..=r * n + r] {
                         base[i] = self.seed[j * nn + i] * v;
                         i += 1;
+                    }
+                }
+                if lag > 1 {
+                    // The stored increments are Hermitian. Their Newton polynomial
+                    // evaluated one lag ahead is the sum of the backward differences.
+                    for term in &stage.history[phase].terms {
+                        let mut k = 0;
+                        for i in 0..n {
+                            for v in &mut y.data[i * n..=i * n + i] {
+                                *v += term[k];
+                                k += 1;
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        for j in 0..i {
+                            y.data[j * n + i] = y.data[i * n + j].conj();
+                        }
                     }
                 }
                 light.apply(y, field, gains, rhs);
@@ -397,17 +484,29 @@ impl Panel {
                 return None;
             }
             let delta = self.stages.iter().map(|stage| stage.change).fold(0.0, f64::max);
-            if delta == 0.0 {
-                return Some(0.0);
-            }
             let previous = pair[steps % 2];
             pair[steps % 2] = delta;
-            if delta < previous {
+            let remainder = if delta == 0.0 {
+                0.0
+            } else if delta < previous {
                 let ratio = (delta / previous).sqrt().sqrt();
-                let remainder = (n as f64 * delta).sqrt() * ratio / (1.0 - ratio);
-                if remainder <= tolerance && delta <= UNIT_ROUNDOFF * norm.max(1.0) {
-                    return Some(remainder);
+                (n as f64 * delta).sqrt() * ratio / (1.0 - ratio)
+            } else {
+                f64::INFINITY
+            };
+            if remainder <= tolerance && delta <= UNIT_ROUNDOFF * norm.max(1.0) {
+                if lag > 1 {
+                    self.stages.par_iter_mut().for_each(|stage| {
+                        let mut increment = Vec::with_capacity(nn);
+                        for i in 0..n {
+                            for j in i * n..=i * n + i {
+                                increment.push(stage.y.data[j] - x[j]);
+                            }
+                        }
+                        stage.history[phase].push(increment, s);
+                    });
                 }
+                return Some(remainder);
             }
             // Compare successive full sweeps over the polynomial degree, allowing
             // alternating optical and ground corrections to contract together.
@@ -463,7 +562,7 @@ pub(super) fn tail(x: &[C64], n: usize) -> f64 {
 /// later row, so carry its trace-mass estimate forward. These differences estimate
 /// integration error, whereas the bound for dropping the remaining tail follows
 /// from contraction. An unsuccessful trial never changes an accepted row.
-pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [Vec<f64>]) -> Result<Vec<f64>, String> {
+pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &mut [Vec<f64>], links: Option<&Couplings>, support: usize) -> Result<Vec<f64>, String> {
     let n = av.n;
     let mut x = initial.to_vec();
     for i in 0..n {
@@ -500,9 +599,15 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
     let mut carried = 0.0;
     let mut cached: Option<(f64, Panel, Panel)> = None;
     let mut boundary = first;
+    // A rejected mode must not change the panel schedule by registering neighbours.
+    let harmonics = av.lattice.coordinates.len();
+    let mut mode: Option<Mode> = None;
+    let mut attempted = false;
     while k < times.len() {
         let mut steps = ((boundary - t) / width).ceil().max(1.0) as usize;
         'refine: loop {
+            let (count, lag) = light.spacing(boundary - t, steps, harmonics);
+            steps = count;
             let h = (boundary - t) / steps as f64;
             if !(t + h > t) || !h.is_finite() {
                 return Err("瞬态修正在时间舍入精度内没有收敛".into());
@@ -513,6 +618,8 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
             }
             let (_, lower, upper) = cached.as_mut().expect("the current integration panel");
             let (mut a, mut b) = (x.clone(), x.clone());
+            let mut sample = Observation::new(n);
+            let mut matched = None;
             let mut pos = k;
             let mut step = 0usize;
             let mut worst = 0.0_f64;
@@ -525,8 +632,8 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
                 motion_core::alive::worked();
 
                 let (lo, hi) = rayon::join(
-                    || lower.advance(&light, &a, t0, h, tolerance, step == 0),
-                    || upper.advance(&light, &b, t0, h, tolerance, step == 0),
+                    || lower.advance(&light, &a, t0, h, tolerance, step, lag),
+                    || upper.advance(&light, &b, t0, h, tolerance, step, lag),
                 );
                 let (Some(coarse), Some(fine)) = (lo, hi) else {
                     steps = steps.checked_mul(2).ok_or("瞬态区间数超出范围")?;
@@ -554,6 +661,14 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
                 if bound <= target {
                     break;
                 }
+                if let Some(candidate) = &mode {
+                    matched = candidate.check(t1, &b, n, target);
+                    if matched.is_some() {
+                        break;
+                    }
+                } else if !attempted {
+                    sample.observe(t1 - t, &b);
+                }
             }
             a.axpy(-C64::ONE, &b);
             let diff = tail(&a, n);
@@ -580,6 +695,23 @@ pub(super) fn correct(av: &Average, initial: &[C64], times: &[f64], rows: &mut [
             let observed = worst.max(diff) + iteration_error;
             let growth = (target / observed).powf(1.0 / (LOWER + 1) as f64).min(2.0);
             width = h * growth;
+            // Schedule one inverse iteration after crossing the midpoint of the
+            // log decay to the cutoff. The estimated rate and work only decide
+            // whether to try. Acceptance uses the full equation, never the fit.
+            if !attempted && k < times.len() && bound * bound <= remaining * target {
+                let stages = (LOWER * LOWER + UPPER * UPPER) as f64 / h;
+                if sample.propose(av, bound, target, end - boundary, stages) {
+                    attempted = true;
+                    mode = sample.extract(av, links, support);
+                    matched = mode.as_ref().and_then(|m| m.check(boundary, &x, n, target));
+                }
+            }
+            if let (Some(mode), Some(fit)) = (&mode, matched) {
+                mode.add(&fit, &times[k..], &mut rows[k..]);
+                let prior = carried + (light.dropped * fit.time).exp_m1() * mass;
+                err[k..].fill(prior + fit.error);
+                return Ok(err);
+            }
             t = boundary;
             boundary = (2.0 * t).min(end);
             break;
@@ -636,6 +768,32 @@ mod tests {
                 assert!((*y - want).abs() <= 16.0 * UNIT_ROUNDOFF * (1.0 + want.abs()));
             }
         }
+    }
+
+
+    #[test]
+    fn phase_prediction_selects_a_return_without_coarsening_the_trial() {
+        let mut light = Light {
+            n: 2, diagonal: vec![C64::ZERO; 2], drives: vec![],
+            jumps: JumpTable::new(4, vec![]), dropped: 0.0, width: 0.0,
+        };
+        assert_eq!(light.spacing(10.0, 39, 40), (39, 1));
+        light.drives.push((2.0 * PI, vec![(1, C64::ONE)]));
+        assert_eq!(light.spacing(10.0, 40, 40), (40, 4));
+        let (steps, lag) = light.spacing(10.0, 39, 40);
+        assert!(steps >= 39 && lag <= steps / UPPER);
+    }
+
+    #[test]
+    fn phase_history_discards_growing_differences() {
+        let mut data = Differences::default();
+        for x in [1.0, 1.25, 1.5] {
+            data.push(vec![C64::real(x)], UPPER);
+        }
+        let predicted: f64 = data.terms.iter().map(|v| v[0].re).sum();
+        assert_eq!(predicted, 1.75);
+        data.push(vec![C64::real(-1.0)], UPPER);
+        assert_eq!(data.terms, vec![vec![C64::real(-1.0)]]);
     }
 
     #[test]
