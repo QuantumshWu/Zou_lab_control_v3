@@ -118,56 +118,105 @@ impl Vector for Vec<Vec<C64>> {
     fn size(&self) -> usize {
         self.iter().map(Vec::len).sum()
     }
-    /// Classical Gram–Schmidt twice (as orthogonal as modified Gram–Schmidt to the rounding, Giraud et al. 2005),
-    /// each sweep over the blocks in parallel: the components of every basis vector at once, then the update, each
-    /// block of every basis vector read once a sweep. Each block's share of the components is made on its own and
-    /// the shares are summed in block order, so the result is the same bit for bit whatever the threads do.
     fn orthogonalize(&mut self, basis: &[Self]) -> Vec<C64> {
-        use rayon::prelude::*;
-        let m = basis.len();
-        let mut h = vec![C64::ZERO; m];
-        let len = basis.iter().map(Vec::len).max().unwrap_or(0).max(self.len());
-        self.resize(len, Vec::new());
-        for _ in 0..2 {
-            let me = &*self;
-            let shares: Vec<Vec<C64>> = (0..len)
-                .into_par_iter()
-                .map(|b| {
-                    if me[b].is_empty() {
-                        return Vec::new();
-                    }
-                    basis
-                        .iter()
-                        .map(|q| q.get(b).filter(|x| !x.is_empty()).map_or(C64::ZERO, |qb| qb.iter().zip(&me[b]).fold(C64::ZERO, |s, (p, x)| s.mul_add(p.conj(), *x))))
-                        .collect()
-                })
-                .collect();
-            let mut c = vec![C64::ZERO; m];
-            for share in shares.iter().filter(|s| !s.is_empty()) {
-                c.iter_mut().zip(share).for_each(|(x, y)| *x = *x + *y);
-            }
-            self.par_iter_mut().enumerate().for_each(|(b, w)| {
-                for (ci, q) in c.iter().zip(basis) {
-                    let Some(qb) = q.get(b).filter(|x| !x.is_empty()) else { continue };
-                    if *ci == C64::ZERO {
-                        continue;
-                    }
-                    if w.is_empty() {
-                        w.resize(qb.len(), C64::ZERO);
-                    }
-                    let a = -*ci;
-                    for (p, x) in w.iter_mut().zip(qb) {
-                        *p = p.mul_add(a, *x);
-                    }
-                }
-            });
-            h.iter_mut().zip(&c).for_each(|(x, y)| *x = *x + *y);
-        }
-        while self.last().is_some_and(|b| b.is_empty()) {
-            self.pop();
-        }
-        h
+        orthogonalize_blocks::<false>(self, basis)
     }
+}
+
+/// Complex entries treated as pairs of real coordinates. Use for real-linear
+/// operators, such as a harmonic field folded by conjugate symmetry. Dot products
+/// and hence all Arnoldi and solution coefficients are real. The caller applies
+/// any multiplicity weights when packing the coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealBlocks(pub Vec<Vec<C64>>);
+
+impl AsRef<[Vec<C64>]> for RealBlocks {
+    fn as_ref(&self) -> &[Vec<C64>] {
+        &self.0
+    }
+}
+
+impl Vector for RealBlocks {
+    fn norm(&self) -> f64 {
+        self.0.norm()
+    }
+    fn dot(&self, other: &Self) -> C64 {
+        C64::real(self.0.dot(&other.0).re)
+    }
+    fn axpy(&mut self, alpha: C64, x: &Self) {
+        debug_assert_eq!(alpha.im, 0.0);
+        self.0.axpy(alpha, &x.0)
+    }
+    fn scale(&mut self, alpha: f64) {
+        self.0.scale(alpha)
+    }
+    fn zero(&self) -> Self {
+        Self(Vec::new())
+    }
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+    fn orthogonalize(&mut self, basis: &[Self]) -> Vec<C64> {
+        orthogonalize_blocks::<true>(&mut self.0, basis)
+    }
+}
+
+/// Classical Gram–Schmidt twice (as orthogonal as modified Gram–Schmidt to the rounding, Giraud et al. 2005),
+/// each sweep over the blocks in parallel: the components of every basis vector at once, then the update, each
+/// block of every basis vector read once a sweep. Each block's share of the components is made on its own and
+/// the shares are summed in block order, so the result is the same bit for bit whatever the threads do.
+fn orthogonalize_blocks<const REAL: bool>(v: &mut Vec<Vec<C64>>, basis: &[impl AsRef<[Vec<C64>]> + Sync]) -> Vec<C64> {
+    use rayon::prelude::*;
+    let m = basis.len();
+    let mut h = vec![C64::ZERO; m];
+    let len = basis.iter().map(|q| q.as_ref().len()).max().unwrap_or(0).max(v.len());
+    v.resize(len, Vec::new());
+    for _ in 0..2 {
+        let me = &*v;
+        let shares: Vec<Vec<C64>> = (0..len)
+            .into_par_iter()
+            .map(|b| {
+                if me[b].is_empty() {
+                    return Vec::new();
+                }
+                basis
+                    .iter()
+                    .map(|q| {
+                        let Some(qb) = q.as_ref().get(b).filter(|x| !x.is_empty()) else { return C64::ZERO };
+                        if REAL {
+                            C64::real(qb.iter().zip(&me[b]).map(|(p, x)| p.re * x.re + p.im * x.im).sum())
+                        } else {
+                            qb.iter().zip(&me[b]).fold(C64::ZERO, |s, (p, x)| s.mul_add(p.conj(), *x))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut c = vec![C64::ZERO; m];
+        for share in shares.iter().filter(|s| !s.is_empty()) {
+            c.iter_mut().zip(share).for_each(|(x, y)| *x = *x + *y);
+        }
+        v.par_iter_mut().enumerate().for_each(|(b, w)| {
+            for (ci, q) in c.iter().zip(basis) {
+                let Some(qb) = q.as_ref().get(b).filter(|x| !x.is_empty()) else { continue };
+                if *ci == C64::ZERO {
+                    continue;
+                }
+                if w.is_empty() {
+                    w.resize(qb.len(), C64::ZERO);
+                }
+                let a = -*ci;
+                for (p, x) in w.iter_mut().zip(qb) {
+                    *p = if REAL { *p + x.scale(a.re) } else { p.mul_add(a, *x) };
+                }
+            }
+        });
+        h.iter_mut().zip(&c).for_each(|(x, y)| *x = *x + *y);
+    }
+    while v.last().is_some_and(|b| b.is_empty()) {
+        v.pop();
+    }
+    h
 }
 
 /// Where GMRES stops (module documentation).

@@ -78,6 +78,30 @@ fn gmres_left_uses_the_basis_as_the_solution_directions() {
     }
 }
 
+#[test]
+fn real_blocks_keep_the_imaginary_quadrature_orthogonal() {
+    let q = RealBlocks(vec![vec![C64::ONE]]);
+    let mut v = RealBlocks(vec![vec![C64::new(2.0, 3.0)]]);
+    assert_eq!(q.0.dot(&v.0), C64::new(2.0, 3.0));
+    assert_eq!(q.dot(&v), C64::real(2.0));
+    assert_eq!(v.orthogonalize(&[q]), vec![C64::real(2.0)]);
+    assert_eq!(v.0[0][0], C64::new(0.0, 3.0));
+}
+
+/// A(z) = 3z + conj(z) scales the two real coordinates by 4 and 2.
+#[test]
+fn real_blocks_solve_a_real_linear_equation_in_two_directions() {
+    let b = RealBlocks(vec![Vec::new(), vec![C64::new(4.0, 6.0)]]);
+    let mut step = |v: &RealBlocks| {
+        let z = v.0[1][0];
+        Ok((RealBlocks(vec![Vec::new(), vec![z.scale(3.0) + z.conj()]]), Work(0.0)))
+    };
+    let (g, _) = gmres_left(&mut step, &b, Stop { tolerance: 1e-12, dimension: 2, stall: 2 }).unwrap();
+    assert_eq!(g.calls, 2);
+    assert!(g.residual <= 1e-12);
+    assert!((g.x.0[1][0] - C64::new(1.0, 3.0)).abs() < 64.0 * UNIT_ROUNDOFF);
+}
+
 /// A = ½I, P = 2I. The right solve must combine the returned P·v, even when A·P·v is just v.
 #[test]
 fn gmres_right_uses_the_returned_solution_directions() {
