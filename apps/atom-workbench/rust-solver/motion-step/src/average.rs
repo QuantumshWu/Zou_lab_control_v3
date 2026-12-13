@@ -26,8 +26,11 @@
 //! Ĝ_d the elements of displacement d in that frame, e the elements of a channel's components, each on its own
 //! displacement; X(0) = ρ(0) on v = 0. The populations are p_s(t) = Re Σ_v (ρ_v)_ss·e^{−iω_v t}.
 //! A field stores its nonzero blocks. A shifted solve enlarges the trial support from its
-//! ground response and checks the leading solution at the edge (see `coarse`). The projection
-//! applies the original operator, including terms reaching outside that support.
+//! ground response. For a real positive shift and a physical density the opposite
+//! harmonics are adjoints, so the inner iteration stores one block per pair over
+//! the reals. Its first two images identify the trial support (see `paired`).
+//! Every positive solve checks the defect on both signs, including outside the
+//! trial support. The Galerkin projection always applies the original operator.
 //!
 //! **The subspace and the reduced equation.** X(t) is taken in a subspace with the orthonormal basis Q: the reduced
 //! equation dy/dt = H·y, H = Q†AQ, y(0) = Q†X(0), with A applied to every basis vector exactly (the node's elements
@@ -72,7 +75,7 @@
 //! mismatch and integrated defect fit the same tail allowance (see `modes`).
 //!
 //! **The error** of a mean includes the largest inner residual estimate (including the
-//! untrimmed check of the leading response, see `coarse`). The projection error is the change
+//! untrimmed check of every positive resolvent, see `coarse`). The projection error is the change
 //! between two consecutive readings (the readings' sizes grow by 2^{1/3},
 //! each costing a decomposition of H). The means and the initial filtered density jointly set convergence within
 //! `KERNEL_TOLERANCE`; where no shift adds a vector (the space is invariant: the reduced equation is exact); or
@@ -82,6 +85,7 @@
 
 mod band;
 mod coarse;
+mod paired;
 mod transient;
 mod modes;
 
@@ -96,10 +100,12 @@ use std::collections::HashMap;
 type Field = Vec<Vec<C64>>;
 
 /// The blocks below `share` of the field's norm made zero, the trailing zero blocks let go.
-fn trim(x: &mut Field, share: f64) {
+fn trim(x: &mut Field, share: f64, folded: bool) {
     // Sum block norms in index order so thread scheduling cannot change support.
     let norms: Vec<f64> = x.par_iter().map(|row| row.iter().map(|z| z.norm_sqr()).sum()).collect();
-    let floor = share * share * norms.iter().sum::<f64>();
+    let total: f64 = norms.iter().sum();
+    let mass = if folded { total + norms.iter().skip(1).sum::<f64>() } else { total };
+    let floor = share * share * mass;
     for (b, norm) in x.iter_mut().zip(norms) {
         if !b.is_empty() && norm <= floor {
             *b = Vec::new();
@@ -253,6 +259,8 @@ struct Lattice {
     coordinates: Vec<Vec<i32>>,
     /// ω_v (rad/µs): exactly 0 for v = 0.
     omega: Vec<f64>,
+    /// Register ±h together. The earlier of the two represents the pair.
+    opposite: Vec<usize>,
     /// The displacements (vector, frequency); the first is zero.
     moves: Vec<(Vec<i32>, f64)>,
     /// Per harmonic and displacement the harmonic it reaches, once asked.
@@ -262,9 +270,13 @@ struct Lattice {
 }
 
 impl Lattice {
+    fn representative(&self, h: usize) -> bool {
+        h <= self.opposite[h]
+    }
+
     fn new(same: &[usize]) -> Lattice {
         let zero = vec![0; same.len()];
-        Lattice { index: HashMap::from([(zero.clone(), 0)]), coordinates: vec![zero.clone()], omega: vec![0.0], moves: vec![(zero, 0.0)], next: vec![vec![Some(0)]], same: same.to_vec() }
+        Lattice { index: HashMap::from([(zero.clone(), 0)]), coordinates: vec![zero.clone()], omega: vec![0.0], opposite: vec![0], moves: vec![(zero, 0.0)], next: vec![vec![Some(0)]], same: same.to_vec() }
     }
     /// The displacement's index, registered where new; the vector taken modulo the zero-frequency combinations (each
     /// group of axes of one frequency summed on its first axis: a linear map, so every harmonic reached from v = 0 by
@@ -282,8 +294,8 @@ impl Lattice {
             }
         }
     }
-    /// The harmonic `d` reaches from `h`, registered where new (its frequency the sum along the way it was first
-    /// reached by).
+    /// Register both signs on first encounter. Use opposite frequencies exactly,
+    /// even when later paths would add their increments in a different order.
     fn reach(&mut self, h: usize, d: usize) -> usize {
         if self.next[h].len() < self.moves.len() {
             self.next[h].resize(self.moves.len(), None);
@@ -296,10 +308,14 @@ impl Lattice {
             Some(&t) => t,
             None => {
                 let t = self.coordinates.len();
+                let minus = vector.iter().map(|x| -x).collect::<Vec<_>>();
+                let omega = self.omega[h] + self.moves[d].1;
                 self.index.insert(vector.clone(), t);
-                self.coordinates.push(vector);
-                self.omega.push(self.omega[h] + self.moves[d].1);
-                self.next.push(Vec::new());
+                self.index.insert(minus.clone(), t + 1);
+                self.coordinates.extend([vector, minus]);
+                self.omega.extend([omega, -omega]);
+                self.opposite.extend([t + 1, t]);
+                self.next.extend([Vec::new(), Vec::new()]);
                 t
             }
         };
@@ -549,12 +565,12 @@ impl Average {
     /// A·x (module documentation), every element as it lies; the harmonics reached are made one by one, each from
     /// the harmonics that reach it.
     fn apply(&mut self, x: &Field) -> Field {
-        self.action(x, Action::Full)
+        self.action(x, Action::Full, false)
     }
 
     /// In optical mode the caller supplies GE/EG and only needs the GG/EE
     /// response to the generator. The diagonal harmonic rotation stays in GE/EG.
-    fn action(&mut self, x: &Field, mode: Action) -> Field {
+    fn action(&mut self, x: &[impl AsRef<[C64]> + Sync], mode: Action, folded: bool) -> Field {
         let optical = mode == Action::Optical;
         let n = self.n;
         let nn = n * n;
@@ -568,7 +584,7 @@ impl Average {
             reached[t].push((h, term));
         };
         for (h, xb) in x.iter().enumerate() {
-            if xb.is_empty() {
+            if xb.as_ref().is_empty() {
                 continue;
             }
             reach(&mut self.lattice, h, 0, Term::Rest);
@@ -586,13 +602,14 @@ impl Average {
         let this = &*self;
         reached
             .par_iter()
-            .map(|terms| {
-                if terms.is_empty() {
+            .enumerate()
+            .map(|(h, terms)| {
+                if terms.is_empty() || folded && !this.lattice.representative(h) {
                     return Vec::new();
                 }
                 let mut out = vec![C64::ZERO; nn];
                 for &(h, term) in terms {
-                    let xb = &x[h];
+                    let xb = x[h].as_ref();
                     match term {
                         Term::Rest => {
                             if !optical {
@@ -790,7 +807,7 @@ impl Average {
                     let tr = (0..self.n).fold(C64::ZERO, |a, i| a + u[i * self.n + i]);
                     u.axpy(known - tr, &start[0]);
                 }
-                trim(&mut x, KERNEL_TOLERANCE * tolerance);
+                trim(&mut x, KERNEL_TOLERANCE * tolerance, false);
                 let added = space.push(self, x);
                 if added > 0.0 {
                     grew = true;

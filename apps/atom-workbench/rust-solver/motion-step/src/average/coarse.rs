@@ -12,8 +12,9 @@
 //! entries to precondition together. It never identifies two nearby frequencies as equal.
 
 use super::band::Band;
+use super::paired::{self, Layout};
 use super::{Action, Average, Field, Jump, Lattice, Mat, C64, KERNEL_TOLERANCE};
-use motion_core::Vector;
+use motion_core::{RealBlocks, Vector};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
@@ -48,6 +49,19 @@ pub(super) struct Coarse {
 
 fn degree(v: &[i32]) -> usize {
     v.iter().map(|c| c.unsigned_abs() as usize).sum()
+}
+
+/// Measure holes inside the radius independently of leakage across its edge.
+/// Either sign can contribute after evaluating the full, unprojected residual.
+fn omitted_norm(defect: &Field, lattice: &Lattice, active: &paired::Support, radius: usize) -> f64 {
+    let mut sum = 0.0;
+    for (h, row) in defect.iter().enumerate().filter(|(_, row)| !row.is_empty()) {
+        let representative = h.min(lattice.opposite[h]);
+        if !active.contains(representative) && degree(&lattice.coordinates[h]) <= radius {
+            sum += row.iter().map(|z| z.norm_sqr()).sum::<f64>();
+        }
+    }
+    sum.sqrt()
 }
 
 impl Couplings {
@@ -224,7 +238,7 @@ impl Couplings {
 
     /// Eliminate the optical coherences from the right hand side, then the excited dyads which
     /// feed the jumps. This triangular operation is part of the left preconditioner only.
-    fn pre(&self, av: &mut Average, sigma: f64, coarse: &Coarse, b: &Field) -> Field {
+    fn pre(&self, av: &mut Average, sigma: f64, coarse: &Coarse, b: &Field, folded: bool) -> Field {
         let n = av.n;
         let ground = &self.ground;
         let mut z: Field = b.par_iter().enumerate().map(|(h, row)| {
@@ -239,7 +253,8 @@ impl Couplings {
             }
             x
         }).collect();
-        let mut v = av.action(&z, Action::Optical);
+        let layout = if folded { Layout::Half } else { Layout::Full };
+        let mut v = av.action(&paired::sources(&av.lattice, n, &z, layout), Action::Optical, folded);
         if v.len() < b.len() {
             v.resize_with(b.len(), Vec::new);
         }
@@ -271,9 +286,21 @@ impl Couplings {
                 }
             }
         });
-        let mut rhs: Vec<_> = coarse.slow.iter().map(|a| v.get(a.h).and_then(|row| row.get(a.k)).copied().unwrap_or(C64::ZERO)).collect();
+        // The band solve still couples both signs, including resonances across
+        // the centre. Supply the missing right-hand sides by adjunction.
+        let value = |h: usize, k: usize| v.get(h).and_then(|row| row.get(k)).copied().unwrap_or(C64::ZERO);
+        let mut rhs: Vec<_> = coarse.slow.iter().map(|a| {
+            if folded && !av.lattice.representative(a.h) {
+                value(av.lattice.opposite[a.h], a.k % n * n + a.k / n).conj()
+            } else {
+                value(a.h, a.k)
+            }
+        }).collect();
         coarse.lu.solve(&mut rhs);
         for (a, u) in coarse.slow.iter().zip(rhs) {
+            if folded && !av.lattice.representative(a.h) {
+                continue;
+            }
             // A zero from the coupled solve supersedes the diagonal estimate, too.
             if u == C64::ZERO && z.get(a.h).is_none_or(Vec::is_empty) {
                 continue;
@@ -292,10 +319,11 @@ impl Couplings {
     /// The trace of every block is known in a shifted system. Add the same multiple of its
     /// trace equation to the landed diagonal on both sides. This lifts the trace pole without
     /// projecting out any dark state. The scale cancels for an exact solution.
-    fn lift(&self, av: &Average, out: &mut Field, b: &Field, shift: Option<f64>) {
+    fn lift(&self, av: &Average, out: &mut Field, b: &[impl AsRef<[C64]>], shift: Option<f64>) {
         let n = av.n;
         for (h, (o, v)) in out.iter_mut().zip(b).enumerate() {
-            if v.is_empty() || av.landed.is_empty() {
+            let v = v.as_ref();
+            if o.is_empty() || v.is_empty() || av.landed.is_empty() {
                 continue;
             }
             let mut t = (0..n).fold(C64::ZERO, |a, i| a + v[i * n + i]);
@@ -309,23 +337,25 @@ impl Couplings {
         }
     }
 
-    /// The leading resolvent carries the initial condition. Estimate its Fourier support cheaply
-    /// by the preconditioned forcing, keeping all but KERNEL_TOLERANCE in norm and a full stencil
-    /// beyond that. Check the resulting field on that stencil and reapply the original operator
-    /// without the trial support restriction. Later shifts refine the evolution on the same support.
-    /// The preconditioned defect is a numerical estimate, not a bound on the output error.
+    /// Estimate the radius from the preconditioned forcing at each positive
+    /// shift. A later forcing may reach further than the initial density.
+    /// Within that radius a harmonic pair participates only if the Krylov
+    /// images need it. Verify the result against the unprojected equation;
+    /// on a failed cut, retry the full radius with complex coefficients.
+    /// The preconditioned defect is an estimate, not an output error bound.
     pub(super) fn solve(&self, av: &mut Average, sigma: f64, b: &Field, tolerance: f64, support: &mut usize, leading: bool) -> Result<(Field, f64), String> {
         let mut init = b.clone();
         self.lift(av, &mut init, b, Some(sigma));
         let mut radius = (*support).max(self.reach);
-        let mut estimate_support = *support == 0;
-        let trim = |lattice: &Lattice, z: &mut Field, radius| {
+        let mut estimate_support = sigma > 0.0;
+        let mut folded = sigma > 0.0 && paired::symmetric(&av.lattice, av.n, b);
+        let trim = |lattice: &Lattice, z: &mut Field, radius, half| {
             for (i, u) in z.iter_mut().enumerate() {
                 if !u.is_empty() && degree(&lattice.coordinates[i]) > radius {
                     *u = Vec::new();
                 }
             }
-            super::trim(z, KERNEL_TOLERANCE * tolerance);
+            super::trim(z, KERNEL_TOLERANCE * tolerance, half);
         };
         // A negative shift is used only for a trial relaxation mode. Do not spend
         // more GMRES iterations on it than on building the response itself. Its
@@ -335,7 +365,7 @@ impl Couplings {
         loop {
             motion_core::alive::worked();
             let c = self.factor(&mut av.lattice, &av.landed, sigma, radius)?;
-            let mut rhs = self.pre(av, sigma, &c, &init);
+            let mut rhs = self.pre(av, sigma, &c, &init, false);
             let edge_share = |a: &Average, x: &Field| {
                 let mut sum = 0.0;
                 let mut edge = 0.0;
@@ -370,46 +400,88 @@ impl Couplings {
                     continue;
                 }
                 estimate_support = false;
-                if keep + self.reach < radius {
-                    radius = keep + self.reach;
+                if (keep + self.reach).max(*support) < radius {
+                    radius = (keep + self.reach).max(*support);
                     continue;
                 }
             }
-            trim(&av.lattice, &mut rhs, radius);
-            let mut step = |v: &Field| {
+            // A trace pole or the band solve can amplify small asymmetries.
+            folded = folded && paired::symmetric(&av.lattice, av.n, &rhs);
+            trim(&av.lattice, &mut rhs, radius, false);
+            if folded {
+                paired::pack(&av.lattice, av.n, &mut rhs);
+            }
+            let mut active = paired::Support::new(&rhs);
+            let layout = if folded { Layout::Packed } else { Layout::Full };
+            let mut step = |input: &Field| -> Result<_, String> {
+                let v = paired::sources(&av.lattice, av.n, input, layout);
                 av.inner += 1;
                 motion_core::alive::worked();
-                let mut w = av.action(v, Action::Search);
+                let mut w = av.action(&v, Action::Search, folded);
                 w.par_iter_mut().enumerate().for_each(|(h, row)| {
+                    if row.is_empty() {
+                        return;
+                    }
                     if let Some(src) = v.get(h).filter(|src| !src.is_empty()) {
-                        for (y, z) in row.iter_mut().zip(src) {
+                        for (y, z) in row.iter_mut().zip(src.iter()) {
                             *y = z.scale(sigma) - *y;
                         }
                     } else {
                         row.scale(-1.0);
                     }
                 });
-                self.lift(av, &mut w, v, None);
-                super::trim(&mut w, KERNEL_TOLERANCE * tolerance);
-                let mut z = self.pre(av, sigma, &c, &w);
-                trim(&av.lattice, &mut z, radius);
+                self.lift(av, &mut w, &v, None);
+                super::trim(&mut w, KERNEL_TOLERANCE * tolerance, folded);
+                let mut z = self.pre(av, sigma, &c, &w, folded);
+                trim(&av.lattice, &mut z, radius, folded);
+                if folded {
+                    paired::pack(&av.lattice, av.n, &mut z);
+                    active.project(&mut z, tolerance);
+                }
                 Ok((z, motion_core::Work(0.0)))
             };
-            let (g, _) = motion_core::gmres_left(&mut step, &rhs, stop)?;
+            let g = if folded {
+                let mut real = |x: &RealBlocks| {
+                    let (field, work) = step(&x.0)?;
+                    Ok((RealBlocks(field), work))
+                };
+                let (g, _) = motion_core::gmres_left(&mut real, &RealBlocks(rhs), stop)?;
+                let x = paired::sources(&av.lattice, av.n, &g.x.0, Layout::Packed).into_iter().map(|row| row.into_owned()).collect();
+                motion_core::Gmres { x, calls: g.calls, residual: g.residual }
+            } else {
+                motion_core::gmres_left(&mut step, &rhs, stop)?.0
+            };
             let edge = edge_share(av, &g.x);
             let mut estimate = g.residual;
-            if leading {
+            if sigma > 0.0 {
                 let mut residual = av.apply(&g.x);
                 residual.scale(-1.0);
                 residual.axpy(C64::real(sigma), &g.x);
                 self.lift(av, &mut residual, &g.x, None);
                 residual.axpy(-C64::ONE, &init);
-                let defect = self.pre(av, sigma, &c, &residual);
+                let defect = self.pre(av, sigma, &c, &residual, false);
                 let norm = g.x.norm();
-                if norm > 0.0 {
-                    estimate = estimate.max(defect.norm() / norm);
+                let error = defect.norm();
+                if !norm.is_finite() || !error.is_finite() || !estimate.is_finite() || norm == 0.0 && error != 0.0 {
+                    if folded {
+                        folded = false;
+                        continue;
+                    }
+                    return Err("谐波方程无法得到有效的相对残差".into());
                 }
-                if edge > KERNEL_TOLERANCE {
+                if norm > 0.0 {
+                    estimate = estimate.max(error / norm);
+                }
+                // The radius test alone cannot see a missing interior pair.
+                // Inspect both signs after the full optical return and band solve.
+                if folded {
+                    let missing = omitted_norm(&defect, &av.lattice, &active, radius);
+                    if missing > tolerance * norm || (estimate > KERNEL_TOLERANCE && edge <= KERNEL_TOLERANCE) {
+                        folded = false;
+                        continue;
+                    }
+                }
+                if edge > KERNEL_TOLERANCE && (leading || estimate > KERNEL_TOLERANCE) {
                     radius = radius.checked_mul(2).ok_or("谐波编号超出范围")?;
                     continue;
                 }
@@ -417,5 +489,26 @@ impl Couplings {
             *support = radius;
             return Ok((g.x, estimate));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_interior_pairs_are_distinct_from_radius_leakage() {
+        let mut l = Lattice::new(&[0]);
+        let d = l.a_move(vec![1], 1.0);
+        let first = l.reach(0, d);
+        let second = l.reach(first, d);
+        let outside = l.reach(second, d);
+        let active = paired::Support::new(&vec![vec![C64::ONE], vec![C64::ONE]]);
+        let mut defect = vec![Vec::new(); l.opposite.len()];
+        defect[l.opposite[first]] = vec![C64::real(50.0)];
+        defect[second] = vec![C64::real(3.0)];
+        defect[l.opposite[second]] = vec![C64::I.scale(4.0)];
+        defect[outside] = vec![C64::real(100.0)];
+        assert_eq!(omitted_norm(&defect, &l, &active, 2), 5.0);
     }
 }
