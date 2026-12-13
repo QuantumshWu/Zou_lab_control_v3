@@ -74,46 +74,51 @@ impl Brownian {
 
     /// A tree node's values, from the kept branch or made down from its cell. Work: counted into `work`.
     fn node(&mut self, id: u64, work: &mut f64) -> [Vec3; 2] {
-        if let Some((_, v)) = self.branch.nodes.iter().find(|(n, _)| *n == id) {
-            return *v;
-        }
         let heap = id & ((1 << CELL_SHIFT) - 1);
-        let level = 63 - heap.leading_zeros();
-        let values = if heap == 1 {
+        let level = heap.ilog2() as usize;
+        // Slot zero holds the cell. Each deeper level holds both children
+        // of the last split at that level, indexed by their low bit.
+        let slot = if level == 0 { 0 } else { 2 * level - 1 + (heap & 1) as usize };
+        if let Some(&(n, values)) = self.branch.nodes.get(slot) {
+            if n == id {
+                return values;
+            }
+        }
+        if heap == 1 {
             let mut stream = Stream::new(self.seed, Purpose::Brownian(id), self.trajectory);
             let (w, cube) = (self.lattice.sqrt(), (self.lattice.powi(3) / 12.0).sqrt());
             *work += 6.0 * NORMAL;
             let dw: Vec3 = std::array::from_fn(|_| w * stream.normal());
             let dz: Vec3 = std::array::from_fn(|_| cube * stream.normal());
-            [dw, dz]
-        } else {
-            let parent_id = id - heap + (heap >> 1);
-            let parent = self.node(parent_id, work);
-            let width = self.lattice / (1u64 << (level - 1)) as f64;
-            let mut stream = Stream::new(self.seed, Purpose::Brownian(parent_id), self.trajectory);
-            // A cell's stream drew the cell's own six values first; its halves continue from there.
-            if parent_id & ((1 << CELL_SHIFT) - 1) == 1 {
-                for _ in 0..6 {
-                    stream.normal();
-                }
-            }
-            let (a, b) = split(width, 0.5 * width, &parent, &mut stream);
-            *work += 9.0 * NORMAL + 60.0;
-            if heap & 1 == 0 {
-                a
+            if self.branch.nodes.is_empty() {
+                self.branch.nodes.push((id, [dw, dz]));
             } else {
-                b
+                self.branch.nodes[0] = (id, [dw, dz]);
             }
-        };
-        // Keep the branch: at most two nodes a level (a stretch reads two boundaries), the older dropped.
-        let of_level = |n: u64| 63 - (n & ((1 << CELL_SHIFT) - 1)).leading_zeros();
-        let keep = &mut self.branch.nodes;
-        if keep.iter().filter(|(n, _)| of_level(*n) == level).count() >= 2 {
-            let oldest = keep.iter().position(|(n, _)| of_level(*n) == level).expect("a node of the level");
-            keep.remove(oldest);
+            return [dw, dz];
         }
-        keep.push((id, values));
-        values
+
+        let parent_id = id - heap + (heap >> 1);
+        let parent = self.node(parent_id, work);
+        let width = self.lattice / (1u64 << (level - 1)) as f64;
+        let mut stream = Stream::new(self.seed, Purpose::Brownian(parent_id), self.trajectory);
+        // A cell's stream drew the cell's own six values first; its halves continue from there.
+        if level == 1 {
+            for _ in 0..6 {
+                stream.normal();
+            }
+        }
+        let (a, b) = split(width, 0.5 * width, &parent, &mut stream);
+        *work += 9.0 * NORMAL + 60.0;
+        let children = [(id & !1, a), (id | 1, b)];
+        let start = 2 * level - 1;
+        let nodes = &mut self.branch.nodes;
+        if start == nodes.len() {
+            nodes.extend(children);
+        } else {
+            nodes[start..start + 2].copy_from_slice(&children);
+        }
+        nodes[slot].1
     }
 
     /// (ΔW, ΔZ) of [t0, t1] inside the node `id` of [lo, hi] with values `v`: the node itself where it lies inside,

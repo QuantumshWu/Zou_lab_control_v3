@@ -52,3 +52,19 @@ fn the_increments_have_the_brownian_variances() {
     assert!(rho.abs() < 5.0 / m.sqrt(), "{rho}");
 }
 
+#[test]
+fn a_split_serves_both_children_in_either_order() {
+    for first in [2u64, 3, 6, 7, 48, 49] {
+        let mut b = Brownian::new(1, 7, 0.8);
+        let id = (13 << CELL_SHIFT) | first;
+        let mut work = 0.0;
+        b.node(id, &mut work);
+        let before = work;
+        let sibling = b.node(id ^ 1, &mut work);
+        assert_eq!(before, work);
+        b.node(id + (1 << CELL_SHIFT), &mut work);
+        assert_eq!(sibling, b.node(id ^ 1, &mut work));
+        assert_eq!(b.branch.nodes.len(), 1 + 2 * first.ilog2() as usize);
+    }
+}
+
