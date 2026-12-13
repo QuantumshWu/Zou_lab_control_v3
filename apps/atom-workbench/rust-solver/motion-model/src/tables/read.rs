@@ -135,8 +135,9 @@ pub(crate) struct TableScratch {
     lean_acc: Vec<f64>,
     /// The tables `lean_segs` were read from (a model's clones share its scratch, each its own tables).
     lean_of: usize,
-    /// The lean node's term ranges laid ([from], [to] per kind), `node_into`'s list kept from node to node.
-    lean_ranges: Vec<([usize; 2], [usize; 2])>,
+    /// Per non-lift segment, the value and gradient bounds accumulated from the
+    /// terms of this node, including any increment requested by the tail check.
+    lean_bounds: Vec<[f64; 2]>,
     /// Per (piece, segment, j0, j) its place in `lean_segs` (u32::MAX: not made yet), (held + 1)² a segment
     /// (`lean_slot`): the lay and its error bound take a segment by index, not by a search of `lean_segs`.
     lean_index: Vec<u32>,
@@ -874,9 +875,9 @@ fn kind_most(cells: &[u32], node: &Node, kind: usize) -> [f64; 2] {
     let sn2 = node.slots() * node.dimension() * node.dimension();
     let sq = match kind {
         0 => {
-            let (values, grads) = node.elements.split_at(sn2);
-            let at = |base: usize| largest_sq_at(&grads[base..], cells);
-            [largest_sq_at(values, cells), at(0).max(at(sn2)).max(at(2 * sn2))]
+            let rows: [&[C64]; 4] = std::array::from_fn(|i| &node.elements[i * sn2..(i + 1) * sn2]);
+            let [value, x, y, z] = largest_sq_at(rows, cells);
+            [value, x.max(y).max(z)]
         }
         1 => {
             let jumps = node.jump.len().min(node.jump_grad.len());
@@ -915,25 +916,29 @@ fn largest_sq(z: &[C64]) -> f64 {
     m
 }
 
-/// `largest_sq` over z at the given places (`cells`, each < z.len()): the places four at a time, two complex numbers
-/// gathered into each vector.
+/// The same cells in every row. Validate the indices once and reuse each group of
+/// four in all rows, retaining each row's reduction order and NaN handling.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-fn largest_sq_at(z: &[C64], cells: &[u32]) -> f64 {
+fn largest_sq_at<const N: usize>(rows: [&[C64]; N], cells: &[u32]) -> [f64; N] {
     use std::arch::x86_64::{_mm256_loadu2_m128d, _mm256_setzero_pd};
-    assert!(cells.iter().all(|&c| (c as usize) < z.len()));
+    let len = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    assert!(cells.iter().all(|&c| (c as usize) < len));
     let whole = cells.len() - cells.len() % 4;
-    let p = z.as_ptr() as *const f64;
-    // SAFETY: every place within z (asserted above); C64 is two f64, re first; AVX2 in the build.
+    // SAFETY: every index fits even the shortest row; C64 is two f64, re first; AVX2 in the build.
     let mut m = unsafe {
-        let at = |i: usize| p.add(2 * *cells.get_unchecked(i) as usize);
-        let mut acc = [_mm256_setzero_pd()];
-        for i in (0..whole).step_by(4) {
-            acc[0] = four_sq_onto(_mm256_loadu2_m128d(at(i + 1), at(i)), _mm256_loadu2_m128d(at(i + 3), at(i + 2)), acc[0]);
+        let mut acc = [_mm256_setzero_pd(); N];
+        for c in cells[..whole].chunks_exact(4) {
+            for (row, a) in rows.iter().zip(&mut acc) {
+                let at = |i: usize| row.as_ptr().add(c[i] as usize) as *const f64;
+                *a = four_sq_onto(_mm256_loadu2_m128d(at(1), at(0)), _mm256_loadu2_m128d(at(3), at(2)), *a);
+            }
         }
-        lanes_largest(acc)
+        acc.map(|v| lanes_largest([v]))
     };
     for &c in &cells[whole..] {
-        m = m.max(z[c as usize].norm_sqr());
+        for (row, a) in rows.iter().zip(&mut m) {
+            *a = a.max(row[c as usize].norm_sqr());
+        }
     }
     m
 }
@@ -1322,6 +1327,8 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
             work += coords(fold, point, sc, reached, j, tables.held);
             reached = j;
         }
+        sc.lean_bounds.clear();
+        sc.lean_bounds.resize(fold.segments.len(), [0.0; 2]);
         work += lean_lay(fold, tables, piece, [0; 2], lean_j, &point.grad_s, sc, node);
     } else if j > reached {
         work += coords(fold, point, sc, reached, j, tables.held);
@@ -1341,11 +1348,7 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     // takes a term more there)
     let mut lean_tails = [[0.0f64; 2]; 2];
     let mut lean_most = [[0.0f64; 2]; KINDS];
-    // the scratch's list, taken and given back (no allocation once grown; no number carries over)
-    let mut lean_ranges = std::mem::take(&mut sc.lean_ranges);
-    lean_ranges.clear();
     if lean_piece {
-        lean_ranges.push(([0; 2], lean_j));
         let share = tables.share;
         let within = |x: [f64; 2]| x[0] <= share[0] && x[1] <= share[1];
         let mut laid = lean_j;
@@ -1369,7 +1372,6 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                 // no lean terms bring it within the share: the full node (its D11 goes on to the held terms, beyond)
                 let again = node.start(point.r, point.kappa, point.t, making);
                 motion_core::parts::count(motion_core::parts::Part::LeanFellBack);
-                sc.lean_ranges = lean_ranges;
                 let made = crate::lean::full(|| node_into(fold, tables, point, making, rule, inputs, split, sc, node));
                 // the lean try's work and the restart's are spent too
                 node.work += work + again;
@@ -1383,7 +1385,6 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
                 reached = top;
             }
             work += lean_lay(fold, tables, piece, laid, need, &point.grad_s, sc, node);
-            lean_ranges.push((laid, need));
             // a kind laid on top is read again; one with no term laid (its own elements untouched: a segment writes its
             // own kind only, `lean_write`) and the lift keep theirs
             for kind in (0..2).filter(|&k| need[k] != laid[k]) {
@@ -1482,10 +1483,9 @@ pub(crate) fn node_into(fold: &FoldPlan, tables: &Tables, point: &Point, making:
     node.deviation = [tail[0] + interpolation[0] + whole, tail[1] + interpolation[1] + whole];
     if lean_piece {
         // the Chebyshev degrees cut (m' < m) and the single-precision table, bounded per term (`LeanSeg::err`)
-        let b = lean_err(fold, tables, piece, sc, &lean_ranges, &point.grad_s, &most);
+        let b = lean_err(fold, sc, &most);
         node.deviation = [node.deviation[0] + b[0], node.deviation[1] + b[1]];
     }
-    sc.lean_ranges = lean_ranges;
     if making.kind_terms {
         if let TermsRule::Share(share) = rule {
             kind_terms = kinds_own_terms(sc, &most0, share, tables.held, j);
@@ -1776,6 +1776,37 @@ mod direct_tests {
         }
     }
 
+    /// The bound iterates coordinate pairs first, the contraction J first. A second
+    /// range must add to the same running sum without changing its rounding.
+    #[test]
+    fn read_lean_bound_keeps_pair_major_order_across_increments() {
+        let mut actual = [0.0_f64; 2];
+        let mut expected = [0.0_f64; 2];
+        let gs = 0.125;
+        for (stride, nj) in [(6, 3), (6, 1)] {
+            let mut terms = Vec::new();
+            let mut errors = vec![[0.0; 2]; stride * nj];
+            for j in 0..nj {
+                for k in 0..stride {
+                    let index = k * nj + j;
+                    let c = C64::new((k + 1) as f64, (j + 1) as f64);
+                    let grad = [c, c.conj(), c.scale((1 + index) as f64)];
+                    terms.push(Term { index, c, grad });
+                    errors[index] = [1.0 / (1 + index) as f64, 1.0 / (3 + 2 * index) as f64];
+                }
+            }
+            lean_bound(&mut actual, &errors, &terms, stride, nj, gs);
+            terms.sort_by_key(|t| t.index);
+            for (t, [e0, e2]) in terms.iter().zip(errors) {
+                let c = t.c.abs();
+                let gc = (0..3).map(|i| t.grad[i].norm_sqr()).sum::<f64>().sqrt();
+                expected[0] += c * e0;
+                expected[1] += gc * e0 + c * gs * e2;
+            }
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
+
     /// `largest_sq` and `largest_sq_at` give `widest`'s number with `f64::max` to the bit, at every length about the
     /// vector widths, a NaN skipped and zeros of either sign among the numbers.
     #[test]
@@ -1790,8 +1821,10 @@ mod direct_tests {
             let want = widest(n, |i| v[i].norm_sqr(), f64::max);
             assert_eq!(largest_sq(&v).to_bits(), want.to_bits(), "n {n}");
             let cells: Vec<u32> = (0..n as u32).filter(|c| c % 3 != 1).collect();
-            let want_at = widest(cells.len(), |i| v[cells[i] as usize].norm_sqr(), f64::max);
-            assert_eq!(largest_sq_at(&v, &cells).to_bits(), want_at.to_bits(), "n {n} at");
+            let rows: [Vec<C64>; 4] = std::array::from_fn(|j| (0..n).map(|i| z(i + 3 * j)).collect());
+            let expected = rows.each_ref().map(|v| widest(cells.len(), |i| v[cells[i] as usize].norm_sqr(), f64::max));
+            let actual = largest_sq_at(rows.each_ref().map(Vec::as_slice), &cells);
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "n {n} at");
         }
     }
 }
@@ -1899,6 +1932,7 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
 fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], jk: [usize; 2], grad_s: &[f64; 3], sc: &mut TableScratch, node: &mut Node) -> Work {
     let mut counted = 0.0f64;
     let (n2, slots) = (node.dimension() * node.dimension(), node.slots());
+    let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
     let mut acc = std::mem::take(&mut sc.lean_acc);
     for (k, seg) in fold.segments.iter().enumerate() {
         if seg.target == TableTarget::Lift {
@@ -1924,10 +1958,7 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
         let ls = &sc.lean_segs[at].1;
         let (kp, m) = (ls.padded, ls.m);
         counted += (m as f64 + 5.0) * COMPLEX * (kp * ls.terms) as f64 + 4.0 * ls.terms as f64 + (3.0 + 8.0 * MOVED) * ls.kept as f64;
-        if ls.kept == 0 {
-            continue;
-        }
-        // The kernel writes all ten rows, including the padded lanes.
+        // The lane kernel overwrites all ten rows, including the padding.
         if acc.len() < 10 * kp {
             acc.resize(10 * kp, 0.0);
         }
@@ -1946,6 +1977,13 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
                     terms.push(Term { index: (kpp * rz + kz) * nterm + jj - j0, c, grad });
                 }
             }
+        }
+        // Book the same terms used for the node, even if all destinations
+        // vanished on truncating the table. The bounds include the cut degrees.
+        lean_bound(&mut sc.lean_bounds[k], &ls.err, &terms, rw * rz, nterm, gs);
+        if ls.kept == 0 {
+            sc.terms = terms;
+            continue;
         }
         assert_eq!(terms.len(), ls.terms);
         assert!(kp % 4 == 0 && ls.coef.len() == ls.terms * m * 2 * kp && sc.t.len() >= m && sc.dt.len() >= m && acc.len() >= 10 * kp);
@@ -2218,13 +2256,27 @@ fn lean_key(j0: usize, j: usize) -> usize {
     j0 * 1000 + j
 }
 
+/// Coefficients and gradients for the lay are J-major. Read them in the
+/// bound's original (leg, amplitude, J) order, continuing the same sum if a
+/// later pass adds terms to the segment. No coefficient is reused across nodes.
+fn lean_bound(acc: &mut [f64; 2], errors: &[[f64; 2]], terms: &[Term], stride: usize, nj: usize, gs: f64) {
+    for (k, row) in errors.chunks_exact(nj).enumerate() {
+        for (j, &[e0, e2]) in row.iter().enumerate() {
+            let term = &terms[j * stride + k];
+            let c = term.c.abs();
+            let gc = term.grad.iter().map(|g| g.norm_sqr()).sum::<f64>().sqrt();
+            acc[0] += c * e0;
+            acc[1] += gc * e0 + c * gs * e2;
+        }
+    }
+}
+
 /// The lean node's error beside the full node's [values, gradients], relative to each kind's largest
 /// value (the tails' unit): per term (`LeanSeg::err`) the Chebyshev degrees m'..m cut and the single-precision table's
 /// rounding, times the term's coefficient |φψ| (values) and |∇(φψ)| plus |φψ|·|∇s| (gradients, the slope's degree
 /// weight d² with the piece's 2/(b − a)), on the jump kind times the segment's largest W_g (the node's jump
 /// elements carry W_e). Σ over terms of the largest element's bound ≥ the largest element's sum.
-fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, ranges: &[([usize; 2], [usize; 2])], grad_s: &[f64; 3], most: &[[f64; 2]; KINDS]) -> [f64; 2] {
-    let gs = (grad_s[0] * grad_s[0] + grad_s[1] * grad_s[1] + grad_s[2] * grad_s[2]).sqrt();
+fn lean_err(fold: &FoldPlan, sc: &TableScratch, most: &[[f64; 2]; KINDS]) -> [f64; 2] {
     let mut acc = [[0.0f64; 2]; 2];
     for (k, seg) in fold.segments.iter().enumerate() {
         let kind = match seg.target {
@@ -2238,36 +2290,9 @@ fn lean_err(fold: &FoldPlan, tables: &Tables, piece: usize, sc: &TableScratch, r
             0 => 1.0,
             _ => seg.tables.iter().map(|&t| sc.weights[fold.tables[t as usize].group as usize]).fold(0.0, larger),
         };
-        let mut seg_acc = [0.0f64; 2];
-        for &(jfrom, jto) in ranges {
-        let (j0, j) = (jfrom[kind], jto[kind]);
-        if j0 >= j {
-            continue;
-        }
-        let nj = j - j0;
-        let Some(ls) = sc.lean_index.get(lean_slot(fold, tables, piece, k, j0, j)).filter(|&&i| i != u32::MAX).map(|&i| &sc.lean_segs[i as usize].1) else { continue };
-        let (rw, rz) = ranks(fold, k);
-        let zf = seg.amplitude_family as usize;
-        for kp in 0..rw {
-            let (phi, dphi) = match seg.leg_family {
-                Some(wf) => sc.phi[wf as usize][kp],
-                None => (C64::ONE, [C64::ZERO; 3]),
-            };
-            for kz in 0..rz {
-                for jj in j0..j {
-                    let (psi, dpsi) = sc.phi[zf][jj * rz + kz];
-                    let c = (phi * psi).abs();
-                    let gc = (0..3).map(|i| (dphi[i] * psi + phi * dpsi[i]).norm_sqr()).sum::<f64>().sqrt();
-                    let [e0, e2] = ls.err[(kp * rz + kz) * nj + jj - j0];
-                    seg_acc[0] += c * e0;
-                    seg_acc[1] += gc * e0 + c * gs * e2;
-                }
-            }
-        }
-        }
+        let seg_acc = sc.lean_bounds[k];
         acc[kind] = [acc[kind][0] + w * seg_acc[0], acc[kind][1] + w * seg_acc[1]];
     }
-    let _ = tables;
     let mut out = [0.0f64; 2];
     for kind in 0..2 {
         if most[kind][0] > 0.0 {
