@@ -60,7 +60,8 @@ pub(crate) fn stop_count(looks: &[Look], read_on: usize, start: usize) -> Option
     if looks.iter().any(roomless) {
         return None;
     }
-    drawn_count(looks, None, read_on, start)
+    let fixed: Vec<_> = looks.iter().filter(|l| chaseable(l)).collect();
+    drawn_count(&fixed, &[], 0.0, read_on, start, &[])
 }
 
 /// A look's room ε² − A² − c².
@@ -99,78 +100,96 @@ pub(crate) struct Drift {
     pub held: f64,
 }
 
-/// The count on one draw (z, w) of the reads' own distribution (§11.1 item 3), or on the read itself (none): at N,
-/// with f = n/N, the estimate x̂ + z·(se/√w)·√(1 − f), the target by its aim there, the SE se·√(f·(f + (1 − f)/w)).
-/// None where a chased look's room is gone at some N read, or the stop is not reached by `MOST_TRAJECTORIES`.
-fn drawn_count(looks: &[Look], draw: Option<(&[Drift], f64, f64)>, read_on: usize, start: usize) -> Option<usize> {
-    // The looks a count can bring within (`ledger`'s chased looks).
-    let chased: Vec<(usize, &Look)> = looks.iter().enumerate().filter(|(_, l)| chaseable(l)).collect();
-    let at = |n: usize| -> Option<(Verdict, Vec<f64>)> {
+/// A projected product batch needs only the maximum requested count and the
+/// conjunction of the ledger's per-account tests. No projected observations
+/// are ever booked in the result.
+#[derive(Clone, Copy)]
+struct Demand {
+    within: bool,
+    need: f64,
+}
+
+impl Demand {
+    fn add(&mut self, l: &Look, target: f64, n: usize, spread: f64, unit: f64) -> Option<()> {
+        let mut account = Account { target, ..l.account };
+        let room = target * target - account.model * account.model - account.step * account.step;
+        if !(room > 0.0) {
+            return None;
+        }
+        let se = l.read.se * spread;
+        account.statistics = if n / GROUP < 2 || !l.read.nu.is_finite() {
+            f64::INFINITY
+        } else if se == 0.0 {
+            0.0
+        } else {
+            unit * se
+        };
+        if let Some(need) = need_on(n, account.statistics, room).filter(|x| x.is_finite()) {
+            self.need = larger(self.need, need);
+        }
+        self.within &= account.within();
+        Some(())
+    }
+}
+
+/// Project a product run from the same observations. All 41 draws use w=1,
+/// so at a given count only the temperature target varies with the drift z.
+/// A cached entry lives for this pricing decision only.
+fn drawn_count(fixed: &[&Look], moving: &[(&Look, Drift)], z: f64, read_on: usize, start: usize,
+               cache: &[std::sync::OnceLock<Option<Demand>>]) -> Option<usize> {
+    let at = |n: usize| -> Option<Demand> {
         let f = read_on as f64 / n as f64;
         let groups = n / GROUP;
-        // The one-look quantile at these groups, taken once: a look's own interval is it times its SE
-        // (`own_interval`, the same product), not a quantile solved per look.
         let unit = own_interval(&motion_stats::Estimate { value: 0.0, se: Some(1.0), groups });
-        let mut needs = vec![unseen_count()];
-        let mut scaled = Vec::with_capacity(chased.len());
-        for &(i, l) in &chased {
-            let (spread, target) = match draw {
-                None => (f.sqrt(), l.account.target),
-                Some((drifts, z, w)) => {
-                    let d = drifts[i];
-                    let shift = if l.read.se.is_finite() { z * l.read.se / w.sqrt() * (1.0 - f).max(0.0).sqrt() } else { 0.0 };
-                    let held = |x: f64| held_target(x, d.held).unwrap_or(l.account.target);
-                    let target = match d.aim {
-                        Aim::Fixed => l.account.target,
-                        Aim::Temperature(t_sc) => held(temperature_target(d.value + shift, t_sc)),
-                    };
-                    ((f * (f + (1.0 - f) / w)).sqrt(), target)
+        // Keep the original evaluation order for the z grid (w = 1).
+        let spread = if cache.is_empty() { f.sqrt() } else { (f * (f + (1.0 - f))).sqrt() };
+        let common = || {
+            let mut d = Demand { within: true, need: unseen_count() };
+            for l in fixed {
+                d.add(l, l.account.target, n, spread, unit)?;
+            }
+            Some(d)
+        };
+        let mut d = match cache.get(groups).filter(|_| n % GROUP == 0) {
+            Some(cell) => *cell.get_or_init(common),
+            None => common(),
+        }?;
+        let shift = (1.0 - f).max(0.0).sqrt();
+        for &(l, drift) in moving {
+            let target = match drift.aim {
+                Aim::Fixed => l.account.target,
+                Aim::Temperature(t_sc) => {
+                    let value = drift.value + z * l.read.se * shift;
+                    held_target(temperature_target(value, t_sc), drift.held).unwrap_or(l.account.target)
                 }
             };
-            let account = Account { target, ..l.account };
-            let room = target * target - account.model * account.model - account.step * account.step;
-            if !(room > 0.0) {
-                return None;
-            }
-            let se = if l.read.se.is_finite() && l.read.nu.is_finite() { Some(l.read.se * spread) } else { None };
-            let e = motion_stats::Estimate { value: 0.0, se, groups };
-            // `own_interval(&e)`: none (unbounded) below two groups or with no SE, zero at a zero SE.
-            let s = match se {
-                Some(x) if groups >= 2 => {
-                    if x == 0.0 { 0.0 } else { unit * x }
-                }
-                _ => f64::INFINITY,
-            };
-            if let Some(need) = need_on(n, s, room).filter(|x| x.is_finite()) {
-                needs.push(need);
-            }
-            scaled.push(Look { account: Account { statistics: s, ..account }, read: read_of(account.model, account.step, &e), ..*l });
+            d.add(l, target, n, spread, unit)?;
         }
-        Some((Ledger::new(scaled).stop(), needs))
+        Some(d)
     };
     let mut n = start;
     loop {
-        let (stop, needs) = at(n)?;
-        if stop == Verdict::Within {
+        let demand = at(n)?;
+        if demand.within {
             return Some(n);
         }
         if n as u64 >= MOST_TRAJECTORIES {
             return None;
         }
-        let size = batch_size(n, &needs);
+        let size = batch_size(n, &[demand.need]);
         if size == 0 {
             return None;
         }
-        if size == GROUP && needs.iter().copied().fold(0.0_f64, larger) <= n as f64 {
+        if size == GROUP && demand.need <= n as f64 {
             // From here one group a batch: the stop is monotone in N, so the least within by halving.
             let top = MOST_TRAJECTORIES as usize;
-            if at(top).map(|x| x.0) != Some(Verdict::Within) {
+            if !at(top).is_some_and(|d| d.within) {
                 return None;
             }
             let (mut lo, mut hi) = (n / GROUP, top / GROUP);
             while hi - lo > 1 {
                 let mid = (lo + hi) / 2;
-                if at(mid * GROUP).map(|x| x.0) == Some(Verdict::Within) { hi = mid } else { lo = mid }
+                if at(mid * GROUP).is_some_and(|d| d.within) { hi = mid } else { lo = mid }
             }
             return Some(hi * GROUP);
         }
@@ -200,7 +219,20 @@ pub(crate) fn expected_count(looks: &[Look], drifts: &[Drift], read_on: usize, s
         .collect();
     let norm: f64 = zs.iter().map(|x| x.1).sum::<f64>();
     let cap = MOST_TRAJECTORIES as f64;
-    let counts: Vec<f64> = crate::threads::par(|| zs.par_iter().map(|&(z, _)| drawn_count(looks, Some((drifts, z, 1.0)), read_on, start).map_or(cap, |c| (c as f64).min(cap))).collect());
+    let mut fixed = Vec::new();
+    let mut moving = Vec::new();
+    for (l, &drift) in looks.iter().zip(drifts) {
+        if chaseable(l) {
+            match drift.aim {
+                Aim::Fixed => fixed.push(l),
+                Aim::Temperature(_) => moving.push((l, drift)),
+            }
+        }
+    }
+    let cache: Vec<_> = (0..=MOST_TRAJECTORIES as usize / GROUP).map(|_| std::sync::OnceLock::new()).collect();
+    let counts: Vec<f64> = crate::threads::par(|| zs.par_iter().map(|&(z, _)| {
+        drawn_count(&fixed, &moving, z, read_on, start, &cache).map_or(cap, |c| (c as f64).min(cap))
+    }).collect());
     let mean = zs.iter().zip(&counts).map(|(x, c)| x.1 * c).sum::<f64>() / norm;
     Some((mean, point))
 }

@@ -100,6 +100,11 @@ pub struct Ledger {
 }
 
 impl Account {
+    /// The stop's test of a single account, also used by the pilot's projected counts.
+    /// An unread total or target does not pass.
+    pub fn within(&self) -> bool {
+        self.total() <= self.target
+    }
     /// √(A² + c² + S²), the parts' whole: no number where a part is unread. Work: 5 + `DIVISION`.
     pub fn parts(&self) -> f64 {
         (self.model * self.model + self.step * self.step + self.statistics * self.statistics).sqrt()
@@ -227,7 +232,7 @@ impl Ledger {
     /// every look's whole account is within its target; Beyond when some look's is above it or no number (the caller
     /// chases only the looks a count can bring within). Work: a few per look.
     pub fn stop(&self) -> Verdict {
-        if self.looks.iter().any(|l| !(l.account.total() <= l.account.target)) {
+        if self.looks.iter().any(|l| !l.account.within()) {
             Verdict::Beyond
         } else {
             Verdict::Within

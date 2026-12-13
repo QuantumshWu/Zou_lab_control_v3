@@ -89,3 +89,44 @@ fn a_rebooked_ledger_sets_the_rows_a_alone() {
     assert_eq!(got[1], rebook.looks[1], "not a row: as built");
     assert!(got[2].account.model.is_nan() && got[2].read.x.is_nan(), "a row not read: no number");
 }
+
+#[test]
+fn priced_counts_reuse_only_the_fixed_targets() {
+    let make = |i: usize, quantity, se, target| Look {
+        output: i, quantity,
+        account: Account { model: 0.002, step: 0.003, statistics: 0.0, target, range: f64::INFINITY },
+        read: motion_stats::Read { x: 0.0, se, nu: 9.0 },
+    };
+    let rows: Vec<_> = (0..32).map(|i| make(i, Quantity::Row(i), 0.003 * (i % 12) as f64, 0.05)).collect();
+    let t = make(1, Quantity::Temperature, 6.0, 10.0);
+    let moving = [(&t, Drift { aim: Aim::Temperature(1.0), held: 0.95, value: 100.0 })];
+    let fixed: Vec<_> = rows.iter().collect();
+    let all: Vec<_> = rows.iter().map(|l| (l, Drift { aim: Aim::Fixed, held: 1., value: 0. })).chain(moving).collect();
+    let cache: Vec<_> = (0..=MOST_TRAJECTORIES as usize / GROUP).map(|_| std::sync::OnceLock::new()).collect();
+    for z in [0., -5., 2.5, -1., 5.] {
+        let expected = drawn_count(&[], &all, z, 80, 80, &[]);
+        assert_eq!(drawn_count(&fixed, &moving, z, 80, 80, &cache), expected);
+    }
+    assert!(cache[10].get().is_some());
+}
+
+#[test]
+fn the_projected_stop_matches_a_materialized_ledger() {
+    let target = 0.05;
+    for se in [0.0, 0.01, 0.05, f64::INFINITY] {
+        for groups in [1, 2, 15, 150] {
+            let e = motion_stats::Estimate { value: 0.0, se: Some(se), groups };
+            let mut l = Look {
+                output: 1, quantity: Quantity::Row(0), read: read_of(0.0, 0.0, &e),
+                account: Account { model: 0.0, step: 0.0, statistics: own_interval(&e), target, range: f64::INFINITY },
+            };
+            let expected = Ledger::new(vec![l]).stop();
+            let mut demand = Demand { within: true, need: 0.0 };
+            let unit = own_interval(&motion_stats::Estimate { se: Some(1.0), ..e });
+            demand.add(&l, target, groups * GROUP, 1.0, unit).unwrap();
+            assert_eq!(demand.within, expected == Verdict::Within);
+            l.account.step = target;
+            assert!(demand.add(&l, target, groups * GROUP, 1.0, unit).is_none());
+        }
+    }
+}
