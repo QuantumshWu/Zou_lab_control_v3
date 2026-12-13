@@ -103,3 +103,15 @@ fn the_kept_momenta_are_their_integral() {
         assert!((value / integral - 1.0).abs() < 1e-5, "{s} {y} {k}: {value} {integral}");
     }
 }
+
+#[test]
+fn stratification_keeps_endpoint_bins_inside_their_own_stratum() {
+    for i in 0..GROUP {
+        for u in [2f64.powi(-54), 0.5, 1.0f64.next_down()] {
+            let draw = stratified(i, u);
+            assert!(draw > i as f64 / GROUP as f64 && draw < (i + 1) as f64 / GROUP as f64);
+            assert!((1.0 - draw).powf(-0.5).is_finite());
+        }
+        assert_eq!(stratified(i, 0.5), (i as f64 + 0.5) / GROUP as f64);
+    }
+}

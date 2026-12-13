@@ -339,6 +339,15 @@ fn prepare<'a>(components: &[Component<'a>], kt: f64, hbar_over_mass: f64) -> Ve
         .collect()
 }
 
+/// Scale the open uniform into its own stratum. The addition can round
+/// onto either endpoint, even when the draw is strictly inside (0, 1).
+/// In particular a radial coordinate of 1 would make the tail infinite.
+fn stratified(stratum: usize, u: f64) -> f64 {
+    let lower = stratum as f64 / GROUP as f64;
+    let upper = (stratum + 1) as f64 / GROUP as f64;
+    ((stratum as f64 + u) / GROUP as f64).clamp(lower.next_up(), upper.next_down())
+}
+
 /// The GROUP trajectories of group `group` (spec §1). Owner: "初态".
 ///
 /// The draw: the position's weight is w(y(r)) = kept(3/2, y, y), y = −V(r)/k_BT the depth in k_BT, the momenta below
@@ -387,7 +396,7 @@ pub fn draw_group(
     work += (DEVIATES * GROUP) as f64 * 4.0;
     let starts = (0..GROUP)
         .map(|member| {
-            let deviates: [f64; DEVIATES] = std::array::from_fn(|v| (orders[v][member] as f64 + stream.uniform()) / GROUP as f64);
+            let deviates: [f64; DEVIATES] = std::array::from_fn(|v| stratified(orders[v][member], stream.uniform()));
             let mut pick = deviates[0];
             let c = prepared
                 .iter()
