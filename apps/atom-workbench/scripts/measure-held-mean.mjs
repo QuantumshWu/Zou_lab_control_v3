@@ -63,7 +63,9 @@ function request(key){
 // eight decimal places. Step-halving differences measure convergence, not error bounds.
 const directStates=['ground-2-2','ground-2-1','ground-1-0'];
 const directRows=new Map([
-  // pgc3dtraj-compact.json, default. h = 1/8192 µs, checked against 1/4096 (max Δ 6.71e-8).
+  // Default. h = 1/8192 µs through 10 µs, 1/4096 µs thereafter.
+  // Checked against twice each step, max Δ 1.03e-6. Include late times on both sides
+  // of the point at which the observed slow mode first passed the defect check.
   ['e9cb3bdd134fc39806e3c704c0a71ef044964039f5a4f04c4a5d86aaec5f2fc8',[
     [1, 0.03037517, 0.13580460, 0.00365570],
     [2, 0.02137299, 0.06589453, 0.00612027],
@@ -71,9 +73,15 @@ const directRows=new Map([
     [4, 0.24646025, 0.22546485, 0.01276197],
     [5, 0.08572021, 0.11711049, 0.01549842],
     [10, 0.17264168, 0.17021637, 0.02896761],
+    [80, 0.12776961, 0.14709378, 0.10370616],
+    [100, 0.12574732, 0.14565626, 0.10767864],
+    [128, 0.11046264, 0.15983741, 0.11028806],
+    [129, 0.11735794, 0.15108870, 0.11028458],
+    [160, 0.12099691, 0.14658060, 0.11126284],
+    [200, 0.11780029, 0.14976931, 0.11168393],
   ]],
   // m21_full-compact.json, −21 MHz. h = 1/8192 µs through 20 µs, 1/4096 µs thereafter.
-  // Each segment was checked against twice its step (max Δ across both 1.83e-6).
+  // Each segment was checked against twice its step (max Δ across both 1.95e-6).
   ['f8814c0ef36c12b44d2429b172c57e21de123280fd333882f4a8776a5716097a',[
     [1, 0.55819128, 0.28142816, 0.00213096],
     [2, 0.21267572, 0.38495735, 0.00615756],
@@ -85,6 +93,12 @@ const directRows=new Map([
     [20, 0.07846635, 0.17927813, 0.06826077],
     [40, 0.07061469, 0.16648369, 0.10743738],
     [60, 0.06823708, 0.16030950, 0.12692354],
+    [80, 0.06922394, 0.15681317, 0.13619628],
+    [100, 0.07243558, 0.15423764, 0.14054074],
+    [128, 0.09937519, 0.14343720, 0.14311891],
+    [129, 0.09971263, 0.14418832, 0.14313456],
+    [160, 0.08821038, 0.14763430, 0.14397107],
+    [200, 0.09788205, 0.14436196, 0.14429865],
   ]],
 ]);
 function compareDirect(input,timesUs,populations){
