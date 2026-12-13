@@ -88,12 +88,15 @@ impl Stream {
         self.used += 1;
         self.buffer[self.used - 1]
     }
-    /// A uniform draw in the open interval (0, 1), 53 bits: (m + ½)·2⁻⁵³ of the 53-bit m. Work: two `next_u32`.
+    /// A uniform draw in (0, 1) from the midpoint of a 53-bit bin. Work: two `next_u32`.
     #[inline]
     pub fn uniform(&mut self) -> f64 {
         let high = self.next_u32() as u64;
         let bits = ((high << 32) | self.next_u32() as u64) >> 11;
-        (bits as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
+        // The last midpoint rounds to 1.0 (ties to even). A jump uses
+        // ln(u) as a strictly negative threshold, so keep that bin open.
+        let u = (bits as f64 + 0.5) * (1.0 / (1u64 << 53) as f64);
+        u.min(f64::from_bits(1.0_f64.to_bits() - 1))
     }
     /// A standard normal draw: Box–Muller's √(−2 ln u₁)·cos 2πu₂ (the sine's partner is not kept, so a draw depends on
     /// its own two uniforms alone). Work: two `uniform` + `ELEMENTARY`s of the transform.

@@ -59,3 +59,14 @@ fn random_uniform_and_normal_moments() {
     let (mean, var) = (n1 / count as f64, n2 / count as f64);
     assert!(mean.abs() <= 5.0 / (count as f64).sqrt() && (var - 1.0).abs() <= 5.0 * (2.0 / count as f64).sqrt(), "{mean} {var}");
 }
+
+#[test]
+fn both_extreme_uniform_bins_are_open() {
+    let mut stream = Stream::new(0, Purpose::Initial, 0);
+    stream.buffer = [0, 0, u32::MAX, u32::MAX];
+    stream.used = 0;
+    assert_eq!(stream.uniform(), 2f64.powi(-54));
+    let last = stream.uniform();
+    assert_eq!(last.to_bits(), 1.0_f64.to_bits() - 1);
+    assert!(last.ln() < 0.0);
+}
