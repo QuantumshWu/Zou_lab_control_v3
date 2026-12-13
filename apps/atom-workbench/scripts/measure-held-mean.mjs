@@ -48,11 +48,11 @@ cases.set('pgc3d_m21_trajectory',{scene:'pgc3d_m21',kind:'trajectory'});
 for(const scene of ['pgc3d_m21','mot','pgc1d','probe','pgc3d_p1k','pgc3d_p10k','pgc3d_p100k'])
   cases.set(scene+'_full',{scene,kind:'full'});
 // Resolve fractional beat phases as well. Keep these grids separate when comparing requests.
-for(const key of ['pgc3d','pgc3d_m21']){
+for(const [key,durationUs] of [['pgc3d',200],['pgc3d_m21',200],['pgc3d_p1k',120],['pgc3d_p10k',120]]){
   const scene=key+'_phase';
   scenes.set(scene,()=>{
     const source=scenes.get(key)();
-    return {...source,dynamics:{...source.dynamics,durationUs:200,samples:1601}};
+    return {...source,dynamics:{...source.dynamics,durationUs,samples:8*durationUs+1}};
   });
   cases.set(scene,{scene,kind:'full'});
 }
@@ -110,6 +110,32 @@ const directRows=new Map([
     [129, 0.09971263, 0.14418832, 0.14313456],
     [160, 0.08821038, 0.14763430, 0.14397107],
     [200, 0.09788205, 0.14436196, 0.14429865],
+  ]],
+  // +1 kHz. h = 1/4096 µs through 120 µs. Maximum change on halving h: 2.204e-6.
+  ['cc9fde5ba54e6aeff33155dd4c54bb21460c69ff63e310bb34923dd5a2c35bfc',[
+    [1, 0.03058509, 0.13673669, 0.00365903],
+    [2, 0.02151133, 0.06662185, 0.00613403],
+    [5, 0.08746617, 0.12208856, 0.01555182],
+    [10, 0.15323525, 0.15942578, 0.02894971],
+    [20, 0.14843660, 0.16526124, 0.05165179],
+    [40, 0.14321300, 0.15009800, 0.08104044],
+    [60, 0.14067524, 0.14151550, 0.09689446],
+    [80, 0.13779912, 0.13687399, 0.10545762],
+    [100, 0.13378759, 0.13646568, 0.11025218],
+    [120, 0.12728723, 0.13855324, 0.11315276],
+  ]],
+  // +10 kHz. h = 1/4096 µs through 120 µs. Maximum change on halving h: 2.665e-6.
+  ['ee8f550f5278aa485100628e12f70d7a730fec744d956dcb2d2f4a4edcf179b8',[
+    [1, 0.03257265, 0.14569919, 0.00368976],
+    [2, 0.02404223, 0.07531936, 0.00627473],
+    [5, 0.12722923, 0.18382850, 0.01600964],
+    [10, 0.17715835, 0.17372454, 0.02877502],
+    [20, 0.13737914, 0.16939644, 0.05193137],
+    [40, 0.09765999, 0.19113311, 0.08190519],
+    [60, 0.11892114, 0.15737633, 0.09520498],
+    [80, 0.12124726, 0.14960274, 0.10497728],
+    [100, 0.12005947, 0.14805503, 0.10772169],
+    [120, 0.11173864, 0.15667727, 0.10943487],
   ]],
 ]);
 function compareDirect(input,timesUs,populations){
