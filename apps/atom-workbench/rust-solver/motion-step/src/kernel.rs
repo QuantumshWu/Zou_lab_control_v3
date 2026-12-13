@@ -1393,22 +1393,27 @@ fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) ->
 fn form_rank1(t: &mut [C64], td: &mut [C64], v: &[C64], mb: usize, pi: usize, qi: usize, x: C64) {
     let (tp, tq) = (&mut t[pi * mb..(pi + 1) * mb], &mut td[qi * mb..(qi + 1) * mb]);
     let (vq, vp) = (&v[qi * mb..(qi + 1) * mb], &v[pi * mb..(pi + 1) * mb]);
+    row_axpy(tp, vq, x);
+    row_axpy(tq, vp, x.conj());
+}
+
+/// One row update used by both the gradient forms and W·G_k·V.
+#[inline(always)]
+fn row_axpy(y: &mut [C64], v: &[C64], x: C64) {
+    assert_eq!(y.len(), v.len());
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    // SAFETY: the four rows hold mb numbers each (sliced above); C64 is two f64, re first (`repr(C)`); AVX in the build.
-    unsafe {
-        form_axpy(tp.as_mut_ptr(), vq.as_ptr(), mb, x);
-        form_axpy(tq.as_mut_ptr(), vp.as_ptr(), mb, x.conj());
-    }
+    // SAFETY: equal lengths above, C64 is two f64, re first; AVX in the build.
+    unsafe { form_axpy(y.as_mut_ptr(), v.as_ptr(), y.len(), x) };
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
-    for ((a, b), (c, d)) in tp.iter_mut().zip(tq.iter_mut()).zip(vq.iter().zip(vp)) {
-        *a = a.mul_add(x, *c);
-        *b = b.mul_add(x.conj(), *d);
+    for (a, &c) in y.iter_mut().zip(v) {
+        *a = a.mul_add(x, c);
     }
 }
 
+
 /// y_i += x·v_i, i < n, as `C64::mul_add`: two complex numbers a register (`form_rank1`).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-#[inline]
+#[inline(always)]
 unsafe fn form_axpy(y: *mut C64, v: *const C64, n: usize, x: C64) {
     use core::arch::x86_64::*;
     let (y, v) = (y as *mut f64, v as *const f64);
@@ -1497,6 +1502,17 @@ fn total_key(x: f64) -> u64 {
     } else {
         b | (1 << 63)
     }
+}
+
+/// One-based rank in the stable ordering of kick bounds. Earlier equal
+/// entries count, later equal entries do not. Preserve total_cmp even at
+/// signed zero. The Fenwick sums then have exactly the same addition order.
+#[inline]
+fn kick_rank(values: &[f64], i: usize) -> usize {
+    let x = total_key(values[i]);
+    let before = values[..i].iter().map(|&v| (total_key(v) <= x) as usize).sum::<usize>();
+    let after = values[i + 1..].iter().map(|&v| (total_key(v) < x) as usize).sum::<usize>();
+    1 + before + after
 }
 
 /// The most entries of `order`, smallest `sig` first, whose sum fits `left`: moved to the front of `order`, their
@@ -1726,7 +1742,6 @@ pub(crate) struct Kernel {
     /// A slot's factors at the Gauss nodes, w_i·1/N_s·H_k P_k (`node_sums`).
     cw_r: Vec<f64>,
     cw_i: Vec<f64>,
-    tmp: Vec<C64>,
     y: Vec<C64>,
     /// Per pair its bound off the kick per unit time over the force scale (`allocate`), and the pairs' order, smallest
     /// first.
@@ -1879,6 +1894,106 @@ impl Kernel {
         }
     }
 
+    /// All kick frequencies in one sorted table. Its zero slot yields the
+    /// pair rates. The first entry of each pair yields the fastest slot,
+    /// ordered by pair index on ties. For a full set of couplings, reversing
+    /// a pair gives |Re(λ_b − λ_a) + ν_k| = |Re(λ_a − λ_b) − ν_k|.
+    /// Subtraction under a common sign change is exact in round-to-nearest
+    /// up to the sign of zero, removed by abs. Preserve the old tord tie
+    /// order too, since its weighted prefix sums determine the budget.
+    /// Return the work of ranking the entries, including the tie runs.
+    fn frequency_orders(&mut self, slots: usize, couplings: usize) -> f64 {
+        fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
+        let np = self.pairs.len();
+        self.pkey.clear();
+        if couplings + 1 != slots || self.terms.len() != np * couplings || !self.kfreq.iter().all(|f| f.is_finite()) {
+            fastest_first(self.terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
+            fastest_first(self.rate.iter().copied(), &mut self.keyed, &mut self.pord);
+            self.pkey.extend(self.kfreq.chunks_exact(slots).map(|fr| fr.iter().fold(0.0f64, |a, f| a.max(f.abs()))));
+            fastest_first(self.pkey.iter().copied(), &mut self.keyed, &mut self.pkord);
+            return 2.0 * (sorted(self.terms.len()) + 2.0 * sorted(np) + sorted(self.kfreq.len()));
+        }
+        let mut work = 2.0 * sorted(self.kfreq.len()) + 3.0 * self.kfreq.len() as f64;
+        self.tord.clear();
+        self.pord.clear();
+        self.pkord.clear();
+        self.pkey.resize(np, -1.0);
+        let (mut first, mut previous) = (0, -1.0);
+        for &index in &self.kord {
+            let (e, k) = (index / slots, index % slots);
+            let key = self.kfreq[index].abs();
+            if self.pkey[e] < 0.0 {
+                self.pkey[e] = key;
+                self.pkord.push(e);
+            }
+            if k == 0 {
+                self.pord.push(e);
+            } else {
+                if key != previous {
+                    if self.tord.len() - first > 1 {
+                        work += 2.0 * sorted(self.tord.len() - first);
+                        self.tord[first..].sort_unstable();
+                    }
+                    first = self.tord.len();
+                    previous = key;
+                }
+                // pidx is column-major in each block. In the row-major
+                // pair list this is exactly the index of (b, a).
+                self.tord.push((k - 1) * np + self.lay.pidx[e]);
+            }
+        }
+        self.tord[first..].sort_unstable();
+        work + 2.0 * sorted(self.tord.len() - first)
+    }
+
+    /// W·(G_k·V) within a block. Each row update handles all columns b
+    /// together. The order of q in G_k·V, of p in the return, and of the
+    /// emitted (slot, a, b) terms stays the scalar order. M=0 takes any size.
+    fn coupling_block<const M: usize>(&mut self, inp: &StepIn, block: &[usize], at: usize, ki: usize) {
+        let (gk, nu, ph) = inp.gk[ki];
+        let n = inp.n;
+        let m = if M == 0 { block.len() } else { M };
+        assert_eq!(m, block.len());
+        let nn = m * m;
+        let v = &self.form_v[at..at + nn];
+        self.form_t.resize(nn + m, C64::ZERO);
+        let (t, sums) = self.form_t.split_at_mut(nn);
+        let reached = &mut self.reached[..m];
+        for (pi, &p) in block.iter().enumerate() {
+            let row = &mut t[pi * m..(pi + 1) * m];
+            let mut any = false;
+            for (qi, &q) in block.iter().enumerate() {
+                let g = gk[p * n + q];
+                if g != C64::ZERO {
+                    if !any {
+                        row.fill(C64::ZERO);
+                        any = true;
+                    }
+                    row_axpy(row, &v[qi * m..(qi + 1) * m], g);
+                }
+            }
+            reached[pi] = any;
+        }
+        for (ai, &a) in block.iter().enumerate() {
+            sums.fill(C64::ZERO);
+            for (pi, &p) in block.iter().enumerate() {
+                if reached[pi] {
+                    row_axpy(sums, &t[pi * m..(pi + 1) * m], self.w[a * n + p]);
+                }
+            }
+            for (bi, &b) in block.iter().enumerate() {
+                let s = sums[bi];
+                if s == C64::ZERO {
+                    continue;
+                }
+                let e = at + ai * m + bi;
+                let omega = self.lam[a] - self.lam[b] - C64::real(nu);
+                let g = C64::new(0.0, -1.0) * s * ph;
+                self.terms.push(Term { e, a, b, ki, g, gabs: g.abs(), omega });
+            }
+        }
+    }
+
     /// The term table of a decomposed step (`decompose`; module documentation step 4): the walk's layout; every
     /// coupling entry (a, b, k) with its g and ω (`Term`), the terms by |Re ω| and the pairs by their rate, fastest
     /// first; per pair its form F_ab = max_i Σ_k |(V†∂_iG_kV)_ba| (off the kick) and its ring |(V†V)_ab| (in ‖x‖²);
@@ -1888,52 +2003,24 @@ impl Kernel {
     pub fn terms(&mut self, inp: &StepIn) {
         self.layout(inp);
         let n = inp.n;
-        let nn = n * n;
         let blocks = inp.blocks;
         let slots = inp.grads.len();
-        let mut tmp = std::mem::take(&mut self.tmp);
-        tmp.clear();
-        tmp.resize(nn, C64::ZERO);
+        self.form_v.clear();
+        self.form_v.extend(self.pairs.iter().map(|&(q, a)| self.v[q * n + a]));
+        self.reached.resize(n, false);
         self.terms.clear();
-        let mut reached = std::mem::take(&mut self.reached);
-        for (ki, &(gk, nu, ph)) in inp.gk.iter().enumerate() {
-            // G_k·V over G_k's nonzero entries alone (the pairs (p, q) in their order: per row p, q ascending, the same
-            // sums), then W·(G_k·V) over the rows it reaches: a zero entry or row adds an exact zero, so the numbers
-            // are the dense products', at the slot's own entries' cost
-            reached.clear();
-            reached.resize(n, false);
-            for &(p, b) in &self.pairs {
-                tmp[p * n + b] = C64::ZERO;
-            }
-            for &(p, q) in &self.pairs {
-                let g = gk[p * n + q];
-                if g == C64::ZERO {
-                    continue;
+        for ki in 0..inp.gk.len() {
+            let mut at = 0;
+            for block in blocks {
+                match block.len() {
+                    3 => self.coupling_block::<3>(inp, block, at, ki),
+                    5 => self.coupling_block::<5>(inp, block, at, ki),
+                    _ => self.coupling_block::<0>(inp, block, at, ki),
                 }
-                reached[p] = true;
-                for &b in &blocks[self.block_of[p]] {
-                    tmp[p * n + b] = tmp[p * n + b].mul_add(g, self.v[q * n + b]);
-                }
-            }
-            for (e, &(a, b)) in self.pairs.iter().enumerate() {
-                let mut s = C64::ZERO;
-                for &p in &blocks[self.block_of[a]] {
-                    if reached[p] {
-                        s = s.mul_add(self.w[a * n + p], tmp[p * n + b]);
-                    }
-                }
-                if s == C64::ZERO {
-                    continue;
-                }
-                let omega = self.lam[a] - self.lam[b] - C64::real(nu);
-                let g = C64::new(0.0, -1.0) * s * ph;
-                self.terms.push(Term { e, a, b, ki, g, gabs: g.abs(), omega });
+                at += block.len() * block.len();
             }
         }
-        self.tmp = tmp;
-        self.reached = reached;
-        let terms = &self.terms;
-        fastest_first(terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
+
         self.rate.clear();
         self.mab.clear();
         self.metric.clear();
@@ -1944,7 +2031,6 @@ impl Kernel {
             self.mab.push(m);
             self.metric.push(m.abs());
         }
-        fastest_first(self.rate.iter().copied(), &mut self.keyed, &mut self.pord);
         // the kick entries' forms block by block (the pairs: per block, a then b over the block), T = ∂G·V then V†T,
         // and the columns ‖∂G v_a‖ (T's) and ‖∂G† v_a‖: 3·m_b³ per slot and axis
         let np = self.pairs.len();
@@ -1956,11 +2042,7 @@ impl Kernel {
         let mut at = 0;
         for block in blocks {
             let mb = block.len();
-            // V in the block, [q][a]
-            self.form_v.clear();
-            for &q in block {
-                self.form_v.extend(block.iter().map(|&a| self.v[q * n + a]));
-            }
+            let v = &self.form_v[at..at + mb * mb];
             for ax in 0..3 {
                 for (si, gr) in inp.grads.iter().enumerate() {
                     let g = &gr[ax];
@@ -1977,7 +2059,7 @@ impl Kernel {
                             }
                             any = true;
                             // (∂G V)_pa += G_pq V_qa; (∂G† V)_qa += conj(G_pq) V_pa
-                            form_rank1(t, td, &self.form_v, mb, pi, qi, x);
+                            form_rank1(t, td, v, mb, pi, qi, x);
                         }
                     }
                     if !any {
@@ -1990,7 +2072,7 @@ impl Kernel {
                             gdv += td[pi * mb + ai].norm_sqr();
                         }
                         self.colk[(si * n + a) * 3 + ax] = 0.5 * (gv.sqrt() + gdv.sqrt());
-                        form_column(&self.form_v, t, mb, ai, column);
+                        form_column(v, t, mb, ai, column);
                         for (bi, &mba) in column.iter().enumerate() {
                             self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
                             self.fk[(si * 3 + ax) * np + at + ai * mb + bi] = mba;
@@ -2009,10 +2091,7 @@ impl Kernel {
             self.kfreq.push(d);
             self.kfreq.extend(inp.gk[..slots - 1].iter().map(|g| d + g.1));
         }
-        fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
-        self.pkey.clear();
-        self.pkey.extend(self.kfreq.chunks_exact(slots).map(|fr| fr.iter().fold(0.0f64, |a, f| a.max(f.abs()))));
-        fastest_first(self.pkey.iter().copied(), &mut self.keyed, &mut self.pkord);
+        let ranking = self.frequency_orders(slots, inp.gk.len());
         fit(&mut self.colsum, self.lay.ns * 3);
         for (j, &p) in self.lay.perm.iter().enumerate() {
             for si in 0..slots {
@@ -2023,12 +2102,12 @@ impl Kernel {
         }
         self.force = force_scale(&inp.grads);
         // the couplings W·G_k·V (2·m_b³ per slot), the forms and columns (9·m_b³ per gradient slot) and the ring
-        // (m_b³); the terms made; the four lists sorted (a comparison and a move per entry and halving)
+        // (m_b³); the terms made; the frequency lists ranked (only equal-frequency runs sorted again)
         let cubes: usize = blocks.iter().map(|b| b.len().pow(3)).sum();
         let (nt, nk) = (self.terms.len(), self.kfreq.len());
         self.spent += COMPLEX * ((2 * inp.gk.len() + 9 * slots + 1) * cubes) as f64
             + (COMPLEX + DIVISION) * nt as f64
-            + 2.0 * (sorted(nt) + 2.0 * sorted(np) + sorted(nk))
+            + ranking
             + (nk + 3 * slots * self.lay.ns) as f64;
         if self.table.as_ref().map_or(true, |t| t.tol != inp.tol) {
             self.table = Some(RuleTable::shared(inp.tol));
@@ -2210,22 +2289,28 @@ impl Kernel {
                 *r = r.min(*c);
             }
         }
-        // the kick entries ranked by their bound, for the Fenwick sums
-        // (bound, index) packed into one integer: the stable order by bound, compared as integers
-        self.keyed.clear();
-        self.keyed.extend(self.sig[..nk].iter().enumerate().map(|(i, &s)| ((total_key(s) as u128) << 64) | i as u128));
-        self.keyed.sort_unstable();
-        self.krank.clear();
-        self.krank.resize(nk, 0);
-        for (r, &k) in self.keyed.iter().enumerate() {
-            self.krank[k as u64 as usize] = r + 1;
-        }
+        // Most caps close after a few frequencies. Resolve just the ranks
+        // queried by the Fenwick tree, falling back to a full stable ranking
+        // before linear scans would cost more than a sort.
+        let cutoff = (nk.max(1).ilog2() as usize + 1) * 2;
         fit(&mut self.fen_n, nk + 1);
         fit(&mut self.fen_s, nk + 1);
         let terms = &self.terms;
-        // the caps: every term's frequency, fastest first -- the three lists already in that order (`terms`), merged
+        // On every slot with a gradient the zero kick slot already gives
+        // all pair rates, and (b, a, k) has the absolute frequency of the
+        // walk term (a, b, k). With no gradient-free drives, the sorted
+        // kick entries alone thus contain the entire union, even for sparse
+        // walk slots. Keep the original three-way merge otherwise.
         self.cands.clear();
-        {
+        let combined = kc + 1 == slots && self.kfreq.iter().all(|v| v.is_finite());
+        if combined {
+            for &entry in &self.kord {
+                let v = self.kfreq[entry].abs();
+                if self.cands.last() != Some(&v) {
+                    self.cands.push(v);
+                }
+            }
+        } else {
             let (tf, rf, kf) = (|i: usize| terms[self.tord[i]].omega.re.abs(), |i: usize| self.rate[self.pord[i]], |i: usize| self.kfreq[self.kord[i]].abs());
             let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
             loop {
@@ -2276,8 +2361,23 @@ impl Kernel {
                 rsum += self.rw[self.pord[pi]];
                 pi += 1;
             }
+            if !(wsum + rsum <= room) {
+                break;
+            }
             while ki < nk && self.kfreq[self.kord[ki]].abs() > c {
-                let (r, v) = (self.krank[self.kord[ki]], self.sig[self.kord[ki]]);
+                if ki == cutoff {
+                    self.keyed.clear();
+                    self.keyed.extend(self.sig[..nk].iter().enumerate().map(|(i, &s)| ((total_key(s) as u128) << 64) | i as u128));
+                    self.keyed.sort_unstable();
+                    self.krank.clear();
+                    self.krank.resize(nk, 0);
+                    for (r, &k) in self.keyed.iter().enumerate() {
+                        self.krank[k as u64 as usize] = r + 1;
+                    }
+                }
+                let i = self.kord[ki];
+                let r = if ki >= cutoff { self.krank[i] } else { kick_rank(&self.sig[..nk], i) };
+                let v = self.sig[i];
                 let mut j = r;
                 while j <= nk {
                     self.fen_n[j] += 1.0;
@@ -2285,9 +2385,6 @@ impl Kernel {
                     j += j & j.wrapping_neg();
                 }
                 ki += 1;
-            }
-            if !(wsum + rsum <= room) {
-                break;
             }
             let w = if ti < nt { terms[self.tord[ti]].omega.re.abs() } else { 0.0 };
             let ck = if ki < nk { self.kfreq[self.kord[ki]].abs() } else { 0.0 };
@@ -2389,12 +2486,13 @@ impl Kernel {
         // against every kick entry), the kick entries ranked, the three lists merged, per cap its Fenwick sums and its
         // rule, the entries laid on the walk.
         let levels = ((nk + 1) as f64).log2().ceil();
+        let ranking = (ki.min(cutoff) * nk) as f64 + if ki > cutoff { 2.0 * sorted(nk) } else { 0.0 };
+        let merged = if combined { nk } else { nt + np + nk };
         self.spent += (2.0 + 2.0 * DIVISION) * nt as f64
             + 3.0 * nk as f64
             + if ring_all <= inp.tol { 0.0 } else { DIVISION * (np * nk) as f64 }
-            + 2.0 * sorted(nk)
-            + 2.0 * (nt + np + nk) as f64
-            + levels * (2.0 * nk as f64 + self.cands.len() as f64)
+            + ranking + 2.0 * merged as f64
+            + levels * (2.0 * ki as f64 + self.cands.len() as f64)
             + 2.0 * ELEMENTARY * self.cands.len() as f64
             + (4 * kc * npp) as f64;
         // the slots with an entry on the walk, their rows first in the same order: the walk's sums go over them alone

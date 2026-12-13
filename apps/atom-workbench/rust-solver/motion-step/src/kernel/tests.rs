@@ -900,3 +900,186 @@ fn short_gap_matches_general_advance_and_both_bookings() {
         }
     }
 }
+
+/// Kick frequencies include pair rates and all coupling turns on reversed
+/// pairs when every coupling has a slot. Compare all four lists, including
+/// their tie order, with independently sorting the original keys.
+#[test]
+fn frequency_orders_agree_with_four_stable_sorts() {
+    let n = 8;
+    let mut case = Gen {
+        n,
+        blocks: vec![vec![6, 0, 2], vec![5, 4, 7, 3, 1]],
+        g0: vec![C64::ZERO; n * n],
+        gk: [1.75, -1.75, 1.75, -0.0].into_iter()
+            .map(|nu| (vec![C64::ONE; n * n], nu, C64::ONE)).collect(),
+        grads: (0..5).map(|_| std::array::from_fn(|_| vec![C64::ONE; n * n])).collect(),
+        tau: 1.0,
+    };
+    let x0 = vec![C64::ONE; n];
+    let mut k = Kernel::default();
+    for i in 0..n {
+        case.g0[i * n + i] = c(i as f64 * 1.75, -0.25);
+    }
+    let ordered = |keys: &[f64]| {
+        let mut idx: Vec<_> = (0..keys.len()).collect();
+        idx.sort_by(|&a, &b| keys[b].abs().total_cmp(&keys[a].abs()));
+        idx
+    };
+    for pass in 0..4 {
+        match pass {
+            1 => case.gk[0].0[6 * n + 2] = C64::ZERO, // one coupling missing
+            2 => { case.gk[0].0.fill(C64::ONE); case.grads.pop(); case.gk[3].1 = 11.17; }, // slot without a gradient
+            3 => { case.gk.clear(); case.grads.truncate(1); },
+            _ => {}
+        }
+        let inp = case.input(&x0, motion_core::units::KERNEL_TOLERANCE);
+        k.decompose(&inp);
+        k.terms(&inp);
+        assert!(take_kernel_failure().is_none());
+        let full = k.terms.len() == k.pairs.len() * inp.gk.len() && inp.gk.len() + 1 == inp.grads.len();
+        assert_eq!(full, pass == 0 || pass == 3);
+        let fastest: Vec<_> = k.kfreq.chunks_exact(inp.grads.len())
+            .map(|fr| fr.iter().fold(0.0f64, |a, f| a.max(f.abs()))).collect();
+        assert_eq!(k.pkey, fastest);
+        assert_eq!(k.pkord, ordered(&fastest));
+        assert_eq!(k.pord, ordered(&k.rate));
+        assert_eq!(k.kord, ordered(&k.kfreq));
+        assert_eq!(k.tord, ordered(&k.terms.iter().map(|x| x.omega.re).collect::<Vec<_>>()));
+        let mut union: Vec<_> = k.kfreq.iter().chain(&k.rate).map(|v| v.abs())
+            .chain(k.terms.iter().map(|term| term.omega.re.abs())).collect();
+        union.push(0.0);
+        union.sort_by(|a, b| b.total_cmp(a));
+        union.dedup();
+        k.predict(&inp);
+        k.on_piece = k.terms.is_empty();
+        for floor in [f64::NEG_INFINITY, 1.75, f64::INFINITY] {
+            k.allocate(&inp, floor);
+            let mut want: Vec<_> = union.iter().copied().filter(|&key| key > floor).collect();
+            if want.is_empty() {
+                want.push(union[0]);
+            }
+            assert_eq!(k.cands, want);
+        }
+    }
+}
+
+
+/// Reordering blocks, leaving a state out, and reusing the same kernel on
+/// zero and sparse slots must not change the sums used by the kick account.
+#[test]
+fn couplings_and_kick_forms_match_scalar_sums_bit_for_bit() {
+    let n = 11;
+    let blocks = vec![vec![9, 2, 6], vec![4, 8, 1, 10, 7], vec![3, 0]];
+    let mut rnd = Lcg(1729);
+    let mut g = Gen {
+        n,
+        g0: blocked(n, &blocks, &mut rnd, 1.5, true, 0.2),
+        gk: (0..3).map(|k| (blocked(n, &blocks, &mut rnd, 0.12, false, 0.0), 0.4 + 0.7 * k as f64, C64::cis(0.37 * k as f64))).collect(),
+        grads: (0..4).map(|_| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, 0.3, false, 0.0))).collect(),
+        blocks,
+        tau: 1.0,
+    };
+    let x0 = vec![C64::ONE; n];
+    let mut kernel = Kernel::default();
+    for sparse in [false, true] {
+        if sparse {
+            g.grads[1][2].fill(C64::ZERO);
+            for v in &mut g.grads[2] {
+                for x in v.iter_mut().step_by(2) {
+                    *x = C64::ZERO;
+                }
+            }
+            g.gk[0].0.fill(C64::ZERO);
+            for x in g.gk[1].0.iter_mut().skip(2).step_by(3) {
+                *x = C64::ZERO;
+            }
+            for x in &mut g.gk[2].0[4*n..5*n] {
+                *x = C64::ZERO;
+            }
+            g.blocks.rotate_right(1);
+        }
+        let input = g.input(&x0, motion_core::units::KERNEL_TOLERANCE);
+        kernel.decompose(&input);
+        kernel.terms(&input);
+        assert!(take_kernel_failure().is_none());
+        let slots = input.grads.len();
+        let np = kernel.pairs.len();
+        let v = &kernel.v;
+        let bits = |z: C64| (z.re.to_bits(), z.im.to_bits());
+        let mut terms = kernel.terms.iter();
+        for (ki, &(gk, nu, ph)) in input.gk.iter().enumerate() {
+            for (e, &(a,b)) in kernel.pairs.iter().enumerate() {
+                let block = &g.blocks[kernel.block_of[a]];
+                let mut s = C64::ZERO;
+                for &p in block {
+                    let mut x = C64::ZERO;
+                    let mut any = false;
+                    for &q in block {
+                        let g = gk[p * n + q];
+                        if g != C64::ZERO {
+                            x = x.mul_add(g, v[q * n + b]);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        s = s.mul_add(kernel.w[a * n + p], x);
+                    }
+                }
+                if s != C64::ZERO {
+                    let term = terms.next().expect("missing coupling");
+                    let g = C64::new(0.0, -1.0) * s * ph;
+                    assert_eq!((term.e, term.a, term.b, term.ki), (e, a, b, ki));
+                    assert_eq!(bits(term.g), bits(g));
+                    assert_eq!(bits(term.omega), bits(kernel.lam[a] - kernel.lam[b] - C64::real(nu)));
+                }
+            }
+        }
+        assert!(terms.next().is_none());
+        for (j, &a) in kernel.lay.perm.iter().enumerate() {
+            let block = &g.blocks[kernel.block_of[a]];
+            for ax in 0..3 {
+                let mut sum = 0.0f64;
+                for gr in &input.grads {
+                    let grad = gr[ax];
+                    let mut gv = 0.0f64;
+                    let mut gdv = 0.0f64;
+                    for &p in block {
+                        let mul = |adj| block.iter().fold(C64::ZERO, |u, &q| {
+                            let x = if adj { grad[q * n + p].conj() } else { grad[p * n + q] };
+                            u.mul_add(x, v[q * n + a])
+                        });
+                        gv += mul(false).norm_sqr();
+                        gdv += mul(true).norm_sqr();
+                    }
+                    sum += 0.5 * (gv.sqrt() + gdv.sqrt());
+                }
+                assert_eq!(kernel.colsum[j * 3 + ax].to_bits(), sum.to_bits());
+            }
+        }
+        for (e, &(a, b)) in kernel.pairs.iter().enumerate() {
+            let block = &g.blocks[kernel.block_of[a]];
+            for (si, gr) in input.grads.iter().enumerate() {
+                let mut kf = 0.0;
+                for (ax, grad) in gr.iter().enumerate() {
+                    let mut f = C64::ZERO;
+                    for &p in block {
+                        let t = block.iter().fold(C64::ZERO, |u, &q| u.mul_add(grad[p * n + q], v[q * n + a]));
+                        f = f.mul_add(v[p * n + b].conj(), t);
+                    }
+                    assert_eq!(bits(kernel.fk[(si * 3 + ax) * np + e]), bits(f));
+                    kf += f.norm_sqr();
+                }
+                assert_eq!(kernel.kf[e * slots + si].to_bits(), kf.sqrt().to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn kick_ranks_match_full_order_for_ties_and_zero() {
+    let sig = [1.0, 0.0, f64::INFINITY, -0.0, 1.0, 0.0, 0.0, f64::NAN, 1.0];
+    let mut order: Vec<_> = (0..sig.len()).collect();
+    order.sort_by(|&a, &b| sig[a].total_cmp(&sig[b]));
+    for (r, &i) in order.iter().enumerate() { assert_eq!(kick_rank(&sig, i), r + 1); }
+}
