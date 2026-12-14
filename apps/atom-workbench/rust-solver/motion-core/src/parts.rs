@@ -282,7 +282,7 @@ fn clock() -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     {
         static BEGUN: OnceLock<std::time::Instant> = OnceLock::new();
-        BEGUN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+        (BEGUN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64).saturating_add(1)
     }
 }
 

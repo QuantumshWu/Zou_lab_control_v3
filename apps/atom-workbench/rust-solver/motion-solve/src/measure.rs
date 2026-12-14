@@ -443,7 +443,7 @@ fn fates() {
         let start = |n: u64| starts.iter().find(|(g, _)| *g == n / GROUP as u64).unwrap().1[(n % GROUP as u64) as usize];
         // The solve's own window table where `ZLC_WINDOWS=1` (the runs' as the pilot's), else none.
         let reads = if std::env::var("ZLC_WINDOWS").as_deref() == Ok("1") { schedule.reads.clone() } else { Reads::default() };
-        // The parts of these trajectories alone (the scout's emptied).
+        // Collect only the requested trajectories, starting after the scout.
         motion_core::parts::begin();
         let (rate, clock) = (motion_core::parts::ticks_per_us(), motion_core::parts::core_ghz());
         let (w0, c0) = (Instant::now(), cpu_seconds());
