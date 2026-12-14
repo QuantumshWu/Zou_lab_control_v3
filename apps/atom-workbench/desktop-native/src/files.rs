@@ -1,26 +1,30 @@
-//! The operator's files: this program's folder among the user's documents (`home`) and a path field's Browse…
-//! (`choose_folder`, `choose_file`, as the lab desktop answers them). Each asks the shell's file dialog
-//! (`zlc_shell::dialog`), owned by this window, on a thread of its own; its answer comes back to the window's event
-//! loop, which replies to the page's request (`Files::answered`).
+//! The operator's files: this program's folder among the user's documents (`home`), a path field's Browse…
+//! (`choose_folder`, `choose_file`, as the lab desktop answers them) and a scene exported where the operator
+//! chooses (`export_scene`). Each asks the shell's file dialog (`zlc_shell::dialog`), owned by this window, on a
+//! thread of its own; its answer comes back to the window's event loop, which replies to the page's request
+//! (`Files::answered`). The page never names a path to write: an export writes the scene it sent into the file the
+//! operator has just chosen in the dialog, and nowhere else.
 use std::path::{Path,PathBuf};
 use serde_json::{json,Value};
 use zlc_shell::dialog::{Answer,Choose,Dialogs,Spec};
 use zlc_workbench::workspace::dialog_start;
 
-/// Where this program's files go until the operator says otherwise (a figure's folder): its folder among
+/// Where this program's files go until the operator says otherwise (a figure's folder, a scene's): its folder among
 /// the user's documents, made by the first save into it.
 pub fn home()->Result<PathBuf,String>{
     std::env::var_os("USERPROFILE").map(|profile|PathBuf::from(profile).join("Documents").join("Atom Workbench")).ok_or_else(||"This account has no profile folder".into())
 }
 
 /// Whether `command` is one of the file dialogs' (not the plots').
-pub fn owns(command:&Value)->bool{matches!(command["action"].as_str(),Some("choose_folder"|"choose_file"))}
+pub fn owns(command:&Value)->bool{matches!(command["action"].as_str(),Some("choose_folder"|"choose_file"|"export_scene"))}
 
 /// The dialog `command` asks, opening at its start (a path the page shows; a relative one is in `home`), else in `home`.
 fn spec(command:&Value,home:&Path)->Spec{
     let start=command["start"].as_str().map(str::trim).filter(|path|!path.is_empty()).map_or_else(PathBuf::new,|path|home.join(path));
     let text=|key:&str|command[key].as_str().unwrap_or("").to_owned();
     match command["action"].as_str(){
+        // The scene's suggested name in this program's folder; the dialog asks before it replaces a file.
+        Some("export_scene")=>Spec{choose:Choose::Save("场景 (*.json)".into()),title:"导出场景".into(),start:home.join(text("name")),home:home.to_owned()},
         Some("choose_file")=>Spec{choose:if command["save"]==true{Choose::Save(text("filter"))}else{Choose::Open(text("filter"))},title:text("title"),start,home:home.to_owned()},
         _=>Spec{choose:Choose::Folder,title:text("title"),start,home:home.to_owned()},
     }
@@ -47,9 +51,17 @@ impl Files{
     pub fn answered(&mut self,command:&Value,answer:Answer)->Value{self.dialogs.release(&());done(command,answer)}
 }
 
-/// What a dialog's answer does for `command`: a path chosen is replied (`{path}`); a cancel replies a null result; a
-/// dialog that could not be shown says why.
-fn done(command:&Value,answer:Answer)->Value{reply(command,answer.map(|chosen|chosen.map_or(Value::Null,|path|json!({"path":path}))))}
+/// What a dialog's answer does for `command`: a path chosen is replied (`{path}`), after an export wrote the scene
+/// into it; a cancel replies a null result; a dialog that could not be shown says why.
+fn done(command:&Value,answer:Answer)->Value{
+    reply(command,answer.and_then(|chosen|match chosen{
+        None=>Ok(Value::Null),
+        Some(path)=>{
+            if command["action"]=="export_scene"{std::fs::write(&path,command["text"].as_str().unwrap_or("")).map_err(|error|format!("Cannot write {path}: {error}"))?;}
+            Ok(json!({"path":path}))
+        }
+    }))
+}
 
 #[cfg(test)]mod tests{
     use super::*;
@@ -62,19 +74,32 @@ fn done(command:&Value,answer:Answer)->Value{reply(command,answer.map(|chosen|ch
         assert_eq!(spec(&json!({"action":"choose_folder","start":"scans"}),&home).start,home.join("scans"));
         assert!(matches!(spec(&json!({"action":"choose_file","filter":"Images (*.png)","start":""}),&home).choose,Choose::Open(filter) if filter=="Images (*.png)"));
         assert!(matches!(spec(&json!({"action":"choose_file","filter":"Data (*.npz)","save":true,"start":""}),&home).choose,Choose::Save(filter) if filter=="Data (*.npz)"));
+        // An export offers its name in the program's folder, as JSON; a path the page names is not where it starts.
+        let export=spec(&json!({"action":"export_scene","name":"rb87-scene.json","path":r"C:\Windows\x.json","text":"{}"}),&home);
+        assert!(matches!(export.choose,Choose::Save(filter) if filter=="场景 (*.json)"));assert_eq!(export.start,home.join("rb87-scene.json"));
     }
-    #[test]fn an_answer_replies_to_its_request(){
+    #[test]fn an_answer_replies_to_its_request_and_only_an_export_writes(){
+        let folder=std::env::temp_dir().join(format!("atom-files-test-{}",std::process::id()));std::fs::create_dir_all(&folder).unwrap();
+        let chosen=folder.join("mine.json").display().to_string();
         let mut files=Files::default();files.dialogs.claim(()).unwrap();
-        // A cancel: a null result; the window may ask again.
+        // A cancel: a null result, nothing written; the window may ask again.
+        let export=json!({"id":7,"action":"export_scene","name":"mine.json","text":"{\"name\":\"mine\"}"});
+        assert_eq!(files.answered(&export,Ok(None)),json!({"type":"state","request":7,"error":null,"result":null}));
+        assert!(!Path::new(&chosen).exists());files.dialogs.claim(()).unwrap();
+        // A chosen file: the scene the page sent is written there, and its path replied.
+        assert_eq!(files.answered(&export,Ok(Some(chosen.clone()))),json!({"type":"state","request":7,"error":null,"result":{"path":chosen}}));
+        assert_eq!(std::fs::read_to_string(&chosen).unwrap(),"{\"name\":\"mine\"}");
+        // A Browse… answers the path alone; a dialog that failed says why.
         let browse=json!({"id":8,"action":"choose_folder","start":""});
-        assert_eq!(files.answered(&browse,Ok(None)),json!({"type":"state","request":8,"error":null,"result":null}));
-        files.dialogs.claim(()).unwrap();
-        // A chosen folder answers its path; a dialog that failed says why.
-        assert_eq!(files.answered(&browse,Ok(Some(r"D:\figures".into()))),json!({"type":"state","request":8,"error":null,"result":{"path":r"D:\figures"}}));
+        assert_eq!(done(&browse,Ok(Some(r"D:\figures".into()))),json!({"type":"state","request":8,"error":null,"result":{"path":r"D:\figures"}}));
         assert_eq!(done(&browse,Err("File dialog: no".into())),json!({"type":"state","request":8,"error":"File dialog: no","result":null}));
+        // A file that cannot be written is said, not replied as saved.
+        let refused=done(&export,Ok(Some(folder.join("missing").join("x.json").display().to_string())));
+        assert!(refused["error"].as_str().unwrap().starts_with("Cannot write"),"{refused}");assert_eq!(refused["result"],Value::Null);
+        let _=std::fs::remove_dir_all(&folder);
     }
     #[test]fn only_the_dialogs_commands_are_the_files(){
-        for action in ["choose_folder","choose_file"]{assert!(owns(&json!({"action":action})));}
+        for action in ["choose_folder","choose_file","export_scene"]{assert!(owns(&json!({"action":action})));}
         for action in ["figure_folder","save","scan_plan"]{assert!(!owns(&json!({"action":action})));}
     }
 }

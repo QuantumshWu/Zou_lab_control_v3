@@ -155,7 +155,7 @@ const summaryLine=element('span','summary');summaryLine.id='summary';
 const newCommand=command('新建',()=>void startNewScene());newCommand.root.id='new-button';
 const examplesCommand=command('示例…',()=>showExamples());examplesCommand.root.id='examples-button';
 const importCommand=command('导入…',()=>$<HTMLInputElement>('file-input').click());importCommand.root.id='import-button';
-const exportCommand=command('导出…',()=>exportScene());exportCommand.root.id='export-button';
+const exportCommand=command('导出…',()=>void exportScene());exportCommand.root.id='export-button';
 const inspectorToggle=command('参数',()=>toggleInspector(),{role:'quiet'});inspectorToggle.root.classList.add('inspector-toggle');inspectorToggle.root.setAttribute('aria-controls','inspector-controls');
 header.append(identity,summaryLine,inspectorToggle.root,newCommand.root,examplesCommand.root,importCommand.root,exportCommand.root);
 
@@ -1792,7 +1792,18 @@ async function loadExample(key:string):Promise<void>{
   const example=exampleScene(key);view='dynamics';spectral='D2';replaceScene(example,`已加载「${example.name}」`);
 }
 function download(text:string,name:string):void{const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-function exportScene():void{const name=`${scene.name.replace(/[\\/:*?"<>|]/g,'_').slice(0,100)||'rb87-scene'}.json`;download(JSON.stringify(scene,null,2),name);markBaseline();note(`已导出 ${name}`);}
+/** 导出…: the program writes the scene where the operator chooses in its Save dialog, which offers the scene's name in
+ * the program's folder and asks before it replaces a file (desktop-native/src/files.rs `export_scene`). Only a file
+ * written is said and becomes what later edits are compared with; a cancelled dialog changes nothing. */
+async function exportScene():Promise<void>{
+  if(!plots.connected){note('未连接程序窗口，无法导出场景','error');return;}
+  const name=`${scene.name.replace(/[\\/:*?"<>|]/g,'_').slice(0,100)||'rb87-scene'}.json`,exported=editKey();
+  try{
+    const written=(await plots.ask({action:'export_scene',name,text:JSON.stringify(scene,null,2)}) as {path?:string}|null)?.path;
+    if(!written)return;
+    baseline=exported;note(`已导出 ${written.split(/[\\/]/).pop()}`);
+  }catch(error){note(message(error),'error');}
+}
 $<HTMLInputElement>('file-input').onchange=async event=>{
   const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return;
   try{if(file.size>100_000)throw new Error('场景文件应小于 100 KB');const next=validateScene(JSON.parse(await file.text()));if(await confirmReplace('导入'))replaceScene(next,`已导入「${next.name}」`);}
