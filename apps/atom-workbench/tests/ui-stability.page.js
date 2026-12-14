@@ -479,4 +479,56 @@ for (const words of ['示例…']) {
   failures.push(...window.visualInvariants.check().map(failure => `${words}: ${failure}`));
   document.querySelectorAll(':popover-open').forEach(node => node.hidePopover()); await frames();
 }
+// The shared library's own promises, which this page's dialogs and forms are made of: a dialog keeps the width it
+// opened with whatever it holds; a read-only field never widens it; a path field always offers Browse…. Its entry is
+// not a plot card's Setting (this page has no solver here, so no card): Save figure is put together from the shared
+// Dialog and SaveFigure as plot-panels.ts `save` puts it together, with a transport that answers nothing.
+{
+  checks.push('Save figure keeps its edges while it is used; its Directory and a path field offer Browse…');
+  const shared = new URL('js/desktop/ui/src/', location.href).href;
+  const { Dialog } = await import(shared + 'fluent/dialog.js');
+  const { Field, form } = await import(shared + 'fluent/form.js');
+  const { SaveFigure } = await import(shared + 'views/save_figure.js');
+  const transport = { choosePath: async () => null, request: async () => null, note() {}, connected: true };
+  const dialog = new Dialog('Save figure'), rows = new SaveFigure(transport, 'populations');
+  // A folder long enough that the file's path is longer than the dialog is wide: a dialog sized by its text would
+  // move with every name.
+  rows.update('C:\\Users\\lab\\Documents\\Atom Workbench\\2026_12_14\\pgc_detuning_scan', 'populations', true);
+  dialog.content.append(rows.rows); dialog.actions.append(rows.command.root); dialog.addAction('Close', 'close');
+  const closed = dialog.open(); await frames();
+  const button = words => [...dialog.root.querySelectorAll('button')].find(node => node.textContent.trim() === words);
+  const autoName = () => [...dialog.root.querySelectorAll('button')].find(node => node.textContent.includes('Auto-name'));
+  const edges = () => { const r = dialog.root.getBoundingClientRect(); return [r.left, r.width]; };
+  const opened = edges();
+  const step = async (name, act) => {
+    await act(); await frames();
+    const now = edges();
+    ['left', 'width'].forEach((edge, k) => { if (Math.abs(now[k] - opened[k]) > 0.5) failures.push(`Save figure, ${name}: its ${edge} ${opened[k].toFixed(1)} -> ${now[k].toFixed(1)}`); });
+    const directory = [...dialog.root.querySelectorAll('.field-label')].find(node => node.textContent.trim().startsWith('Directory'));
+    const offered = directory && [...directory.nextElementSibling.querySelectorAll('button')].some(node => node.textContent.trim() === 'Browse…' && visible(node));
+    if (!offered) failures.push(`Save figure, ${name}: no Browse… on its Directory`);
+  };
+  await step('opened', async () => {});
+  await step('Auto-name off', async () => click(autoName()));
+  if (autoName()?.getAttribute('aria-checked') !== 'false') failures.push('Save figure: Auto-name did not turn off');
+  const name = dialog.root.querySelector('input[placeholder="File name"]');
+  for (const typed of ['p', 'pop', 'populations_scan_2']) await step(`"${typed}" typed`, async () => {
+    name.focus(); name.value = typed; name.dispatchEvent(new Event('input', { bubbles: true })); });
+  name.blur();
+  for (const format of ['PDF', 'SVG', 'PNG']) {
+    await step(`format ${format}`, async () => click(button(format)));
+    const file = dialog.root.querySelector('.readout-edit'), suffix = `.${format.toLowerCase()}`;
+    if (!(file?.title || file?.textContent || '').endsWith(suffix)) failures.push(`Save figure: format ${format} not taken`);
+  }
+  await step('Auto-name on again', async () => click(autoName()));
+  if (autoName()?.getAttribute('aria-checked') !== 'true') failures.push('Save figure: Auto-name did not turn on');
+  click(button('Close')); await closed; await frames();
+  if (dialog.root.isConnected && dialog.root.open) { failures.push('Save figure: Close left it open'); dialog.root.close(); }
+  dialog.root.remove();
+  // A path field whose owner gives no Browse… of its own: it offers the page's.
+  const grid = form(), path = new Field('stability', { name: 'folder', label: 'Folder', kind: 'path', value: '' }, { commit: () => 0 });
+  grid.append(path.root); document.body.append(grid); await frames();
+  if (![...grid.querySelectorAll('button')].some(node => node.textContent.trim() === 'Browse…' && visible(node))) failures.push('a path field without its owner\'s Browse…: none offered');
+  grid.remove(); await frames();
+}
 return { passed: failures.length === 0, checks, failures };
