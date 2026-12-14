@@ -1176,7 +1176,7 @@ fn stage(k: usize, clock: &mut std::time::Instant, work: Work, last: &mut f64) {
 #[cfg(not(test))]
 #[inline(always)]
 fn stage(k: usize, _clock: &mut std::time::Instant, _work: Work, _last: &mut f64) {
-    // The always-on parts (`motion_core::parts::STAGE_NAMES` names these numbers).
+    // The measurement rows (`motion_core::parts::STAGE_NAMES` names these numbers).
     motion_core::parts::node_stage(k);
 }
 

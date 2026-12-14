@@ -1,5 +1,5 @@
-//! The step's parts, timed (owner of "一步的分项计时"; TIME_app_pgc3d.md §2, §8): always on, no switch, no separate
-//! build.
+//! The step's parts, timed for a measurement between `begin` and `take`.
+//! The ordinary solver has no consumer of this table. Both use the same code.
 //!
 //! - **One table.** `Part` lists every row of a step, of the trajectory loop and of the node, with its name
 //!   (`Part::name`), its row its place in `Part::ALL`; the table node's stages follow, the lean node's and then the
@@ -252,9 +252,28 @@ thread_local! {
 /// The process's table: the classes merged and the trajectories merged.
 static TABLE: Mutex<Option<(Box<[Rows; CLASSES]>, u64)>> = Mutex::new(None);
 
-/// The time-stamp counter now.
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start measuring a set of runs. The measurement harness calls this
+/// before dispatching trajectories and takes the table after they join.
+/// The flag only gates timing. The table is protected by its own lock.
+pub fn begin() {
+    ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A zero mark skips the entire chain of timestamps when nobody is measuring.
 #[inline(always)]
 pub fn now() -> u64 {
+    if enabled() { clock() } else { 0 }
+}
+
+#[inline(always)]
+fn clock() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: rdtsc reads the time-stamp counter; no memory is touched.
@@ -270,7 +289,8 @@ pub fn now() -> u64 {
 /// The ticks since `since` to `part`, one call; returns now (the caller's next mark starts there).
 #[inline(always)]
 pub fn mark(part: Part, since: u64) -> u64 {
-    let t = now();
+    if since == 0 { return 0; }
+    let t = clock();
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         if l.on {
@@ -285,6 +305,7 @@ pub fn mark(part: Part, since: u64) -> u64 {
 /// One call to `part`, no time (the counts).
 #[inline(always)]
 pub fn count(part: Part) {
+    if !enabled() { return; }
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         if l.on {
@@ -296,14 +317,16 @@ pub fn count(part: Part) {
 /// A table node starts (`tables/read.rs` `node_into`): its stages are the lifted node's where `lift`.
 #[inline(always)]
 pub fn node_begin(lift: bool) {
-    let t = now();
+    if !enabled() { return; }
+    let t = clock();
     LOCAL.with(|l| l.borrow_mut().node = (t, lift));
 }
 
 /// The table node's stage k (`STAGE_NAMES`) ends now.
 #[inline(always)]
 pub fn node_stage(k: usize) {
-    let t = now();
+    if !enabled() { return; }
+    let t = clock();
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         let (since, lift) = l.node;
@@ -318,18 +341,21 @@ pub fn node_stage(k: usize) {
 
 /// A trajectory's run begins on this thread: the marks count from here.
 pub fn trajectory_begin() {
+    if !enabled() { return; }
     LOCAL.with(|l| l.borrow_mut().on = true);
 }
 
 /// A step begins; `reading` whether it reads an output.
 #[inline(always)]
 pub fn step_begin(reading: bool) {
+    if !enabled() { return; }
     LOCAL.with(|l| l.borrow_mut().reading = reading);
 }
 
 /// The step ends: its rows into its class.
 #[inline(always)]
 pub fn step_end() {
+    if !enabled() { return; }
     let kind = efficiency_class(processor()).min(KINDS - 1);
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
@@ -347,6 +373,7 @@ pub fn step_end() {
 /// The trajectory's run ends: its rows outside the steps into "outside", the thread's classes into the process's
 /// table, the marks off.
 pub fn trajectory_end() {
+    if !enabled() { return; }
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         let current = l.current;
@@ -364,8 +391,9 @@ pub fn trajectory_end() {
     });
 }
 
-/// The process's table since the last `take` (and empties it): per class its rows, and the trajectories.
+/// Stop measuring and empty the table after all trajectories have joined.
 pub fn take() -> Taken {
+    ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
     let (classes, trajectories) = TABLE.lock().expect("the parts' table").take().unwrap_or_else(|| (Box::new([Rows::EMPTY; CLASSES]), 0));
     Taken { classes, trajectories }
 }
@@ -415,9 +443,9 @@ impl Taken {
 pub fn ticks_per_us() -> f64 {
     static RATE: OnceLock<f64> = OnceLock::new();
     *RATE.get_or_init(|| {
-        let (i0, t0) = (std::time::Instant::now(), now());
+        let (i0, t0) = (std::time::Instant::now(), clock());
         while i0.elapsed().as_secs_f64() < 0.05 {}
-        let (i1, t1) = (std::time::Instant::now(), now());
+        let (i1, t1) = (std::time::Instant::now(), clock());
         t1.wrapping_sub(t0) as f64 / ((i1 - i0).as_secs_f64() * 1e6)
     })
 }
@@ -429,7 +457,7 @@ pub fn core_ghz() -> f64 {
     let turns = 1_000_000u64;
     let c = std::hint::black_box(0x9E37_79B9_7F4A_7C15u64);
     let mut x = std::hint::black_box(12345u64);
-    let t0 = now();
+    let t0 = clock();
     for _ in 0..turns {
         // SAFETY: register-only multiplies.
         unsafe {
@@ -440,7 +468,7 @@ pub fn core_ghz() -> f64 {
             );
         }
     }
-    let t1 = now();
+    let t1 = clock();
     std::hint::black_box(x);
     30.0 * turns as f64 / (t1.wrapping_sub(t0) as f64 / ticks_per_us() * 1e3)
 }
@@ -554,7 +582,17 @@ mod tests {
     /// Marks count inside a trajectory's run alone, into the step's class; the rest of the run into "outside".
     #[test]
     fn marks_count_inside_a_run_alone() {
-        let _ = take();
+        assert_eq!(now(), 0);
+        trajectory_begin();
+        step_begin(true);
+        assert_eq!(mark(Part::Brownian, now()), 0);
+        node_begin(false);
+        node_stage(3);
+        step_end();
+        trajectory_end();
+        assert_eq!(take().trajectories, 0);
+
+        begin();
         mark(Part::Brownian, now());
         trajectory_begin();
         step_begin(true);
@@ -567,6 +605,7 @@ mod tests {
         trajectory_end();
         mark(Part::Brownian, now());
         let taken = take();
+        assert_eq!(now(), 0);
         assert_eq!(taken.trajectories, 1);
         let reading: u64 = (KINDS..2 * KINDS).map(|c| taken.classes[c].steps).sum();
         let calls = |c: usize, r: usize| taken.classes[c].calls[r];
@@ -587,7 +626,7 @@ mod tests {
     #[ignore]
     fn a_mark_s_cost() {
         const TURNS: u64 = 10_000_000;
-        let _ = take();
+        begin();
         trajectory_begin();
         let t0 = now();
         let mut t = t0;

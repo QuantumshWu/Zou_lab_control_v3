@@ -6,7 +6,7 @@
 //! - `ZLC_DUMP` a file the result's shown numbers and accounts are written to (JSON, `dump`).
 //! - `ZLC_TRACE=0` the stage log off (the summary's `digest` shows it changes no result).
 //!
-//! **The step's parts** (`motion_core::parts`, always on in the product, no switch): after the solve, `[parts]` lines
+//! **The step's parts** (`motion_core::parts`, collected during this measurement): after the solve, `[parts]` lines
 //! on standard error -- the main thread's core clock at the start and the end, then per class of step (reading or
 //! not × the efficiency class of the core it ended on; the head line names each class's logical processors) its
 //! steps and per part `calls  calls/step  µs/step  ticks/step` (the time-stamp counter's ticks), a part's rows its
@@ -257,8 +257,8 @@ fn measure() {
     summary.count("length_us", request.times_us.last().unwrap());
     summary.count("seed", seed);
 
-    // The step's parts (`motion_core::parts`): the table emptied, the counter's rate and the main thread's clock.
-    let _ = motion_core::parts::take();
+    // The step's parts (`motion_core::parts`): collection starts, the counter's rate and the main thread's clock.
+    motion_core::parts::begin();
     let (rate, clock) = (motion_core::parts::ticks_per_us(), motion_core::parts::core_ghz());
     let cpu = cpu_seconds();
     // Each stage's wall and process CPU, summed over its stretches.
@@ -444,7 +444,7 @@ fn fates() {
         // The solve's own window table where `ZLC_WINDOWS=1` (the runs' as the pilot's), else none.
         let reads = if std::env::var("ZLC_WINDOWS").as_deref() == Ok("1") { schedule.reads.clone() } else { Reads::default() };
         // The parts of these trajectories alone (the scout's emptied).
-        let _ = motion_core::parts::take();
+        motion_core::parts::begin();
         let (rate, clock) = (motion_core::parts::ticks_per_us(), motion_core::parts::core_ghz());
         let (w0, c0) = (Instant::now(), cpu_seconds());
         let threads = std::env::var("ZLC_FATES_THREADS").ok().map(|x| x.parse::<usize>().expect("ZLC_FATES_THREADS a count"));
