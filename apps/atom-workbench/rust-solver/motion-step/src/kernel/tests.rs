@@ -854,3 +854,49 @@ fn the_upward_bessel_values_match_millers() {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[test]
+fn short_gap_matches_general_advance_and_both_bookings() {
+    let mut rnd = Lcg(46127);
+    for n in [3, 5] {
+        let block: Vec<usize> = (0..n).rev().collect();
+        let mut single = Lay::default();
+        single.set(std::slice::from_ref(&block), n);
+        // A trailing empty block forces the general loop without changing
+        // the row order, the contributing blocks or the matrix strides.
+        let mut general = Lay::default();
+        general.set(&[block, vec![]], n);
+        for sign in [-1.0, 1.0] {
+            let mut random = |len: usize| (0..len).map(|_| rnd.next()).collect::<Vec<_>>();
+            let (mut x, mut y) = (random(n + LANES), random(n + LANES));
+            x[n..].fill(f64::NAN);
+            y[n..].fill(f64::NAN);
+            let (mut xr, mut yi) = (x.clone(), y.clone());
+            let mut a = AdvScratch::default();
+            a.fit(n);
+            a.acc_r = random(n + LANES);
+            a.acc_i = random(n + LANES);
+            let mut b = a.clone();
+            for j in 0..20 {
+                // Inactive lanes may read padding but must never feed an active lane.
+                let [mr, mi, ar, ai, br, bi]: [Vec<f64>; 6] = std::array::from_fn(|_| {
+                    let mut m = random(single.npp + LANES);
+                    m[n * n..].fill(f64::NAN);
+                    m
+                });
+                let step = |lay: &Lay, r: &mut [f64], i: &mut [f64], sc: &mut AdvScratch| {
+                    advance(lay, r, i, (&mr, &mi), sign, Some((&ar, &ai, &br, &bi, 0.012 * j as f64)), true, sc)
+                };
+                step(&single, &mut x, &mut y, &mut a);
+                step(&general, &mut xr, &mut yi, &mut b);
+                for (v, w) in [(&x, &xr), (&y, &yi), (&a.acc_r, &b.acc_r), (&a.acc_i, &b.acc_i), (&a.w2r, &b.w2r), (&a.w2i, &b.w2i)] {
+                    for q in 0..n {
+                        assert!(v[q].is_finite());
+                        assert_eq!(v[q].to_bits(), w[q].to_bits(), "n={n}, sign={sign}, gap={j}, row={q}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -175,6 +175,21 @@ mod lanes {
             unsafe { F4(_mm256_mul_pd(self.0, b.0)) }
         }
         #[inline(always)]
+        pub fn add(self, b: F4) -> F4 {
+            unsafe { F4(_mm256_add_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
+        pub fn broadcast(self, lane: usize) -> F4 {
+            unsafe {
+                F4(match lane {
+                    0 => _mm256_permute4x64_pd::<0x00>(self.0),
+                    1 => _mm256_permute4x64_pd::<0x55>(self.0),
+                    2 => _mm256_permute4x64_pd::<0xaa>(self.0),
+                    _ => _mm256_permute4x64_pd::<0xff>(self.0),
+                })
+            }
+        }
+        #[inline(always)]
         pub fn sub(self, b: F4) -> F4 {
             unsafe { F4(_mm256_sub_pd(self.0, b.0)) }
         }
@@ -706,6 +721,102 @@ fn small_series(omega: C64, dt: f64) -> C64 {
     phi.scale(dt)
 }
 
+/// The occupied 3- and 5-state blocks, packed in one or two groups of four.
+/// During a gap the intermediate vectors stay in this layout: a column
+/// broadcasts its input directly from the preceding product. Columns and
+/// multiply-adds follow bmv exactly. No inactive lane feeds a live row.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+mod short_gap {
+    use super::{AdvScratch, F4, LANES, TAYLOR};
+
+    #[derive(Clone, Copy)]
+    struct V<const M: usize> {
+        r: [F4; 2],
+        i: [F4; 2],
+    }
+
+    impl<const M: usize> V<M> {
+        const ROWS: usize = M.div_ceil(LANES);
+
+        #[inline(always)]
+        fn read(r: &[f64], i: &[f64]) -> Self {
+            let mut y = Self { r: [F4::zero(); 2], i: [F4::zero(); 2] };
+            for q in 0..Self::ROWS {
+                let off = q * LANES;
+                let n = (M - off).min(LANES);
+                y.r[q] = F4::load_n(r, off, n);
+                y.i[q] = F4::load_n(i, off, n);
+            }
+            y
+        }
+
+        #[inline(always)]
+        fn write(self, r: &mut [f64], i: &mut [f64]) {
+            for q in 0..Self::ROWS {
+                let off = q * LANES;
+                let n = (M - off).min(LANES);
+                self.r[q].store_n(r, off, n);
+                self.i[q].store_n(i, off, n);
+            }
+        }
+
+        #[inline(always)]
+        fn map(mut self, b: Self, op: impl Fn(F4, F4) -> F4) -> Self {
+            for q in 0..Self::ROWS {
+                self.r[q] = op(self.r[q], b.r[q]);
+                self.i[q] = op(self.i[q], b.i[q]);
+            }
+            self
+        }
+
+        #[inline(always)]
+        fn scale(self, f: f64) -> Self {
+            self.map(self, |a, _| a.mul(F4::splat(f)))
+        }
+
+        #[inline(always)]
+        fn product(self, m: (&[f64], &[f64])) -> Self {
+            // The last vector load of the last column may read only padding.
+            let len = M * M + Self::ROWS * LANES - M;
+            let (r, i) = (&m.0[..len], &m.1[..len]);
+            let mut z = Self { r: [F4::zero(); 2], i: [F4::zero(); 2] };
+            for c in 0..M {
+                let x = self.r[c / LANES].broadcast(c % LANES);
+                let y = self.i[c / LANES].broadcast(c % LANES);
+                for q in 0..Self::ROWS {
+                    let off = c * M + q * LANES;
+                    let a = F4::load(r, off);
+                    let b = F4::load(i, off);
+                    z.r[q] = b.fnma(y, a.fma(x, z.r[q]));
+                    z.i[q] = b.fma(x, a.fma(y, z.i[q]));
+                }
+            }
+            z
+        }
+    }
+
+    /// A full gap with both Taylor and Magnus remainders booked. Keep
+    /// scale and addition separate, just as in the generic path.
+    pub(super) fn apply<const M: usize>(yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64,
+            a: (&[f64], &[f64]), b: (&[f64], &[f64]), h: f64, sc: &mut AdvScratch) {
+        let y = V::<M>::read(yr, yi);
+        let ab = y.product(a).product(b);
+        let ba = y.product(b).product(a);
+        let w2 = ab.map(ba, F4::sub).scale(sign * h * h / 12.0);
+        w2.write(&mut sc.w2r, &mut sc.w2i);
+        let mut term = y;
+        let mut sum = y;
+        for order in 1..=TAYLOR {
+            term = term.product(om).scale(sign / order as f64);
+            sum = sum.map(term, F4::add);
+        }
+        sum.map(w2, F4::add).write(yr, yi);
+        let tail = term.product(om).scale(sign / (TAYLOR + 1) as f64);
+        let acc = V::<M>::read(&sc.acc_r, &sc.acc_i);
+        acc.map(tail, F4::add).map(w2, F4::add).write(&mut sc.acc_r, &mut sc.acc_i);
+    }
+}
+
 /// One gap from y: y ← (1 + sΩ + Ω²/2 + sΩ³/6)y [+ Ω₂y, Ω₂y = s·(h²/12)(A_b(A_a y) − A_a(A_b y)) from the start y],
 /// s = `sign` (+1 forward, −1 backward). With `book`, the gap's rests by the two-layer estimate (`TAYLOR`) added with
 /// their signs to the scratch's sum: the Magnus layer Ω₂y (the second term against the first) and the Taylor layer
@@ -713,6 +824,16 @@ fn small_series(omega: C64, dt: f64) -> C64 {
 #[allow(clippy::type_complexity)]
 fn advance(l: &Lay, yr: &mut [f64], yi: &mut [f64], om: (&[f64], &[f64]), sign: f64, a2: Option<(&[f64], &[f64], &[f64], &[f64], f64)>, book: bool, sc: &mut AdvScratch) {
     let ns = l.ns;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    if l.nb == 1 && book {
+        if let Some((ar, ai, br, bi, h)) = a2 {
+            match ns {
+                3 => return short_gap::apply::<3>(yr, yi, om, sign, (ar, ai), (br, bi), h, sc),
+                5 => return short_gap::apply::<5>(yr, yi, om, sign, (ar, ai), (br, bi), h, sc),
+                _ => {}
+            }
+        }
+    }
     let (yr, yi) = (&mut yr[..ns], &mut yi[..ns]);
     if let Some((aar, aai, abr, abi, h)) = a2 {
         second_term(l, (aar, aai), (abr, abi), sign * h * h / 12.0, yr, yi, sc);
