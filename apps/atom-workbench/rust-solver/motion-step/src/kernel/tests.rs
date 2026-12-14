@@ -1156,3 +1156,44 @@ fn a_gauss_midpoint_also_supplies_the_state_for_diffusion() {
         assert!((law - (norm / kern.norm0).ln()).abs() < 1e-13);
     }
 }
+
+#[test]
+fn matching_gradients_share_only_the_exact_adjoint_products() {
+    let n = 8;
+    let blocks = vec![vec![7, 0, 5], vec![3, 6, 1, 4, 2]];
+    let mut rnd = Lcg(751);
+    let mut g = Gen {
+        n,
+        g0: blocked(n, &blocks, &mut rnd, 1.5, true, 0.2),
+        gk: [2.0, 1.0, -2.0].into_iter()
+            .map(|nu| (blocked(n, &blocks, &mut rnd, 0.12, false, 0.0), nu, C64::cis(nu))).collect(),
+        grads: (0..4).map(|_| std::array::from_fn(|_| blocked(n, &blocks, &mut rnd, 0.3, false, 0.0))).collect(),
+        blocks, tau: 1.0,
+    };
+    for axis in 0..3 {
+        for i in 0..n {
+            for j in 0..n {
+                g.grads[3][axis][j*n+i] = g.grads[1][axis][i*n+j].conj();
+            }
+        }
+    }
+    let x0 = vec![C64::ONE; n];
+    let input = g.input(&x0, motion_core::units::KERNEL_TOLERANCE);
+    let mut kern = Kernel::default();
+    kern.decompose(&input);
+    kern.terms(&input);
+    assert_eq!(kern.adjoint, [0, 3, 2, 1]);
+    let bits = |k: &Kernel| k.fk.iter().flat_map(|v| [v.re.to_bits(), v.im.to_bits()])
+        .chain(k.kf.iter().chain(&k.colk).map(|x| x.to_bits())).collect::<Vec<_>>();
+    let shared = bits(&kern);
+    // Frequency itself does not enter the forms. Disable pairing and
+    // recompute both directions independently on the same decomposition.
+    g.gk[2].1 = -3.0;
+    kern.terms(&g.input(&x0, motion_core::units::KERNEL_TOLERANCE));
+    assert_eq!(kern.adjoint, [0, 1, 2, 3]);
+    assert_eq!(bits(&kern), shared);
+    g.gk[2].1 = -2.0;
+    g.grads[3][2][3*n+6].im = g.grads[3][2][3*n+6].im.next_up();
+    kern.terms(&g.input(&x0, motion_core::units::KERNEL_TOLERANCE));
+    assert_eq!(kern.adjoint, [0, 1, 2, 3]);
+}

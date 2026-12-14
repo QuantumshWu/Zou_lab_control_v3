@@ -1387,6 +1387,38 @@ fn term_bound(g: f64, re_omega: f64, im_la: f64, zb: f64, db: f64, span: f64) ->
     g * (span * zb).min((2.0 * zb + db + span * im_la * zb) / re_omega)
 }
 
+/// Opposite rates identify candidates. Sharing requires exact conjugate
+/// entries in all three gradients on every occupied block. Both signs of
+/// complex zero are skipped by form_rank1's caller. No approximate test.
+fn pair_gradients(inp: &StepIn, pairs: &[(usize, usize)], adjoint: &mut Vec<usize>) -> usize {
+    let n = inp.n;
+    let slots = inp.grads.len();
+    adjoint.clear();
+    adjoint.extend(0..slots);
+    let mut shared = 0;
+    for i in 1..slots {
+        if adjoint[i] != i {
+            continue;
+        }
+        let other = (i + 1..slots).find(|&j| {
+            adjoint[j] == j && inp.gk[i - 1].1 == -inp.gk[j - 1].1 &&
+                inp.grads[i].iter().zip(&inp.grads[j]).all(|(g, h)| {
+                    pairs.iter().all(|&(p, q)| {
+                        let (x, y) = (g[p * n + q], h[q * n + p]);
+                        (x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == (-y.im).to_bits())
+                            || (x == C64::ZERO && y == C64::ZERO)
+                    })
+                })
+        });
+        if let Some(j) = other {
+            adjoint[i] = j;
+            adjoint[j] = i;
+            shared += 1;
+        }
+    }
+    shared
+}
+
 /// The term table's forms (`Kernel::terms`), one entry x = ∂G_pq of a block of size mb: row p of T = ∂G·V takes
 /// x·(row q of V) and row q of T_d = ∂G†·V takes x̄·(row p of V), each element `t.mul_add(x, v)` -- with AVX two
 /// complex numbers a register, the product's four multiplies, its subtraction and addition (`addsub`) and the sum in
@@ -1784,6 +1816,8 @@ pub(crate) struct Kernel {
     wnorm: Vec<f64>,
     /// A block's ∂G·V and ∂G†·V, and V in the block (`terms`).
     form_t: Vec<C64>,
+    /// Matching adjoint gradients among the occupied blocks, self otherwise.
+    adjoint: Vec<usize>,
     form_v: Vec<C64>,
     cands: Vec<f64>,
     keyed: Vec<usize>,
@@ -2048,6 +2082,7 @@ impl Kernel {
         fit(&mut self.colk, slots * n * 3);
         self.fk.clear();
         self.fk.resize(slots * 3 * np, C64::ZERO);
+        let shared = pair_gradients(inp, &self.pairs, &mut self.adjoint);
         // over ∂G's nonzero entries only (a block, slot or axis without one adds nothing)
         let mut at = 0;
         for block in blocks {
@@ -2055,6 +2090,10 @@ impl Kernel {
             let v = &self.form_v[at..at + mb * mb];
             for ax in 0..3 {
                 for (si, gr) in inp.grads.iter().enumerate() {
+                    let other = self.adjoint[si];
+                    if other < si {
+                        continue;
+                    }
                     let g = &gr[ax];
                     self.form_t.clear();
                     self.form_t.resize(2 * mb * mb + mb, C64::ZERO);
@@ -2081,11 +2120,21 @@ impl Kernel {
                             gv += t[pi * mb + ai].norm_sqr();
                             gdv += td[pi * mb + ai].norm_sqr();
                         }
-                        self.colk[(si * n + a) * 3 + ax] = 0.5 * (gv.sqrt() + gdv.sqrt());
-                        form_column(v, t, mb, ai, column);
-                        for (bi, &mba) in column.iter().enumerate() {
-                            self.kf[(at + ai * mb + bi) * slots + si] += mba.norm_sqr();
-                            self.fk[(si * 3 + ax) * np + at + ai * mb + bi] = mba;
+                        let bound = 0.5 * (gv.sqrt() + gdv.sqrt());
+                        let mut fill = |slot: usize, product: &[C64]| {
+                            self.colk[(slot * n + a) * 3 + ax] = bound;
+                            form_column(v, product, mb, ai, column);
+                            for (bi, &mba) in column.iter().enumerate() {
+                                self.kf[(at + ai * mb + bi) * slots + slot] += mba.norm_sqr();
+                                self.fk[(slot * 3 + ax) * np + at + ai * mb + bi] = mba;
+                            }
+                        };
+                        fill(si, t);
+                        if other != si {
+                            // td accumulates a row in p order, exactly as
+                            // the other slot's t. Its two norms swap roles.
+                            // Keep the final V† product in its original order.
+                            fill(other, td);
                         }
                     }
                 }
@@ -2112,10 +2161,11 @@ impl Kernel {
         }
         self.force = force_scale(&inp.grads);
         // the couplings W·G_k·V (2·m_b³ per slot), the forms and columns (9·m_b³ per gradient slot) and the ring
-        // (m_b³); the terms made; the frequency lists ranked (only equal-frequency runs sorted again)
+        // (m_b³). A matched pair saves two products for each axis. The
+        // terms and the frequency lists are still made for every slot.
         let cubes: usize = blocks.iter().map(|b| b.len().pow(3)).sum();
         let (nt, nk) = (self.terms.len(), self.kfreq.len());
-        self.spent += COMPLEX * ((2 * inp.gk.len() + 9 * slots + 1) * cubes) as f64
+        self.spent += COMPLEX * ((2 * inp.gk.len() + 9 * slots - 6 * shared + 1) * cubes) as f64
             + (COMPLEX + DIVISION) * nt as f64
             + ranking
             + (nk + 3 * slots * self.lay.ns) as f64;
