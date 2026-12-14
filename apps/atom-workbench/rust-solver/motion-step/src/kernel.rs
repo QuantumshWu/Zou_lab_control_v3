@@ -1481,15 +1481,23 @@ fn sorted(k: usize) -> f64 {
     k as f64 * (k.max(1) as f64).log2().ceil()
 }
 
-/// The indices of `keys` into `order`, largest key first, equal keys by index (the stable order), sorted on the
-/// keys copied beside them (`keyed`, contiguous) rather than through the index: key and index packed into one integer
-/// (`total_key`, inverted for largest first, the index below it), so the sort compares integers.
-fn fastest_first(keys: impl Iterator<Item = f64>, keyed: &mut Vec<u128>, order: &mut Vec<usize>) {
-    keyed.clear();
-    keyed.extend(keys.enumerate().map(|(i, k)| ((!total_key(k) as u128) << 64) | i as u128));
-    keyed.sort_unstable();
+/// Order a table by the exact key and then the entry index. Put the
+/// leading key bits and the index together in one machine word. Only
+/// equal prefixes can need a full comparison. Equal full keys already
+/// have their original order from the low bits of the word.
+fn ordered(n: usize, key: impl Fn(usize) -> u64, order: &mut Vec<usize>) {
+    let mask = n.next_power_of_two() - 1;
     order.clear();
-    order.extend(keyed.iter().map(|&k| k as u64 as usize));
+    order.extend((0..n).map(|i| ((key(i) >> (64 - usize::BITS)) as usize & !mask) | i));
+    order.sort_unstable();
+    for group in order.chunk_by_mut(|a, b| (a ^ b) & !mask == 0) {
+        for i in &mut *group {
+            *i &= mask;
+        }
+        if group.len() > 1 && !group.is_sorted_by_key(|&i| key(i)) {
+            group.sort_unstable_by_key(|&i| (key(i), i));
+        }
+    }
 }
 
 /// The key of f64 as an unsigned integer in `f64::total_cmp`'s order: negatives (sign set) inverted whole, the rest
@@ -1776,7 +1784,7 @@ pub(crate) struct Kernel {
     form_t: Vec<C64>,
     form_v: Vec<C64>,
     cands: Vec<f64>,
-    keyed: Vec<u128>,
+    keyed: Vec<usize>,
     /// Per Filon pair the earlier pair turning the other way (its envelope the conjugate), else usize::MAX; `fpos` a
     /// pair place's Filon pair while it is made (`allocate`).
     filon_opp: Vec<usize>,
@@ -1903,14 +1911,14 @@ impl Kernel {
     /// order too, since its weighted prefix sums determine the budget.
     /// Return the work of ranking the entries, including the tie runs.
     fn frequency_orders(&mut self, slots: usize, couplings: usize) -> f64 {
-        fastest_first(self.kfreq.iter().map(|f| f.abs()), &mut self.keyed, &mut self.kord);
+        ordered(self.kfreq.len(), |i| !total_key(self.kfreq[i].abs()), &mut self.kord);
         let np = self.pairs.len();
         self.pkey.clear();
         if couplings + 1 != slots || self.terms.len() != np * couplings || !self.kfreq.iter().all(|f| f.is_finite()) {
-            fastest_first(self.terms.iter().map(|t| t.omega.re.abs()), &mut self.keyed, &mut self.tord);
-            fastest_first(self.rate.iter().copied(), &mut self.keyed, &mut self.pord);
+            ordered(self.terms.len(), |i| !total_key(self.terms[i].omega.re.abs()), &mut self.tord);
+            ordered(self.rate.len(), |i| !total_key(self.rate[i]), &mut self.pord);
             self.pkey.extend(self.kfreq.chunks_exact(slots).map(|fr| fr.iter().fold(0.0f64, |a, f| a.max(f.abs()))));
-            fastest_first(self.pkey.iter().copied(), &mut self.keyed, &mut self.pkord);
+            ordered(self.pkey.len(), |i| !total_key(self.pkey[i]), &mut self.pkord);
             return 2.0 * (sorted(self.terms.len()) + 2.0 * sorted(np) + sorted(self.kfreq.len()));
         }
         let mut work = 2.0 * sorted(self.kfreq.len()) + 3.0 * self.kfreq.len() as f64;
@@ -2366,13 +2374,11 @@ impl Kernel {
             }
             while ki < nk && self.kfreq[self.kord[ki]].abs() > c {
                 if ki == cutoff {
-                    self.keyed.clear();
-                    self.keyed.extend(self.sig[..nk].iter().enumerate().map(|(i, &s)| ((total_key(s) as u128) << 64) | i as u128));
-                    self.keyed.sort_unstable();
+                    ordered(nk, |i| total_key(self.sig[i]), &mut self.keyed);
                     self.krank.clear();
                     self.krank.resize(nk, 0);
                     for (r, &k) in self.keyed.iter().enumerate() {
-                        self.krank[k as u64 as usize] = r + 1;
+                        self.krank[k] = r + 1;
                     }
                 }
                 let i = self.kord[ki];

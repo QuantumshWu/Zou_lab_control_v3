@@ -1083,3 +1083,31 @@ fn kick_ranks_match_full_order_for_ties_and_zero() {
     order.sort_by(|&a, &b| sig[a].total_cmp(&sig[b]));
     for (r, &i) in order.iter().enumerate() { assert_eq!(kick_rank(&sig, i), r + 1); }
 }
+
+#[test]
+fn packed_ranks_keep_every_bit_and_the_input_order_on_ties() {
+    // Include distinct values with the same leading bits, reverse their
+    // low bits, and interleave ties, signed zeroes and non-finite keys.
+    let mut order = Vec::new();
+    for len in [0usize, 1, 3, 4, 5, 17, 256, 257, 1025] {
+        let values: Vec<_> = (0..len).map(|i| match i % 13 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => f64::INFINITY,
+            3 => f64::from_bits(f64::NAN.to_bits() + (i % 4) as u64),
+            4 => -f64::INFINITY,
+            5 => 1.0,
+            _ => f64::from_bits(1.0_f64.to_bits() + ((len - i) % 127) as u64),
+        }).collect();
+        for descending in [false, true] {
+            let mut want: Vec<_> = (0..len).collect();
+            want.sort_by(|&a, &b| {
+                let cmp = values[a].total_cmp(&values[b]);
+                if descending { cmp.reverse() } else { cmp }
+            });
+            let flip = if descending { u64::MAX } else { 0 };
+            ordered(len, |i| total_key(values[i]) ^ flip, &mut order);
+            assert_eq!(order, want);
+        }
+    }
+}
