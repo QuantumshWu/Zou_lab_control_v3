@@ -133,9 +133,11 @@ export class PanelEditView {
     assign(this.producerError, "hidden", !problem);
     this.producerDrawn.hidden = editors.length === 0;
     // One label column down the page (v2 _share_label_column), measured when its words change: the forms'
-    // labels, and the room the producer's editors keep in it.
+    // labels, and the room the producer's editors keep in it. Measured now, before the labels are fitted to it
+    // (elide.ts, after this update): fitted to the column of the rows before, a new label would stand cut until
+    // the next frame laid it out again.
     const floor = this.producerEditors.labelFloor();
     const labels = [floor, ...[...this.body.querySelectorAll<HTMLElement>(".form .field-label, .label-column")].map(wholeText)].join("|");
-    if (labels !== this.labels) { this.labels = labels; requestAnimationFrame(() => shareLabelColumn(this.body, floor)); }
+    if (labels !== this.labels) { this.labels = labels; shareLabelColumn(this.body, floor); }
   }
 }

@@ -251,19 +251,12 @@ export class LogicEditorView {
         new ResizeObserver(() => { if (this.editors.length)
             this.fitLabels(); }).observe(this.body);
     }
-    /** The label column, measured in the frame this update is drawn in (the browser lays the
-     * page out for it anyway), never right after this update wrote the DOM. */
-    shareLabels() {
-        if (this.labelsQueued)
-            return;
-        this.labelsQueued = true;
-        requestAnimationFrame(() => this.fitLabels());
-    }
+    /** The label column: measured when an update changed the editors, before their labels and the
+     * form's are fitted to it (elide.ts, after the update) -- fitted to the column before, a label
+     * would stand cut until the next frame laid it out again -- and when the page is laid out anew. */
     fitLabels() {
-        this.labelsQueued = false;
         shareLabelColumn(this.body, this.editors.labelFloor());
     }
-    labelsQueued = false;
     /** Only a successful explicit replacement discards per-axis editor memory. */
     resetLocalState() { this.editors.reset(); }
     /** The node's page from its workbench row; `projection` is the row's
@@ -431,7 +424,7 @@ export class LogicEditorView {
         assign(this.editorError, "hidden", !problem);
         if (this.editors.length) {
             if (this.editors.update(row, locked || (model.kept ? KEPT_LOCK : ""), model.kept))
-                this.shareLabels();
+                this.fitLabels();
         }
         else
             this.body.style.removeProperty("--label-width");
