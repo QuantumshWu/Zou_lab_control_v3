@@ -1455,7 +1455,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let shown = match &from { Some(windows::Kind::FigureViewer(number)) => viewers.get(number).and_then(|viewer| viewer.state["document"]["path"].as_str()), _ => None };
                         let home = viewer_folder(workbench.workspace());
                         let start = shown.filter(|path| !path.is_empty()).map_or_else(|| home.clone(), PathBuf::from);
-                        let spec = dialog::Spec { choose: dialog::Choose::Figure, title: "Open figure — choose data or its image preview".into(), start, home };
+                        let spec = dialog::Spec { choose: dialog::Choose::Figure(crate::figure_file::FILTER.into()), title: "Open figure — choose data or its image preview".into(), start, home };
                         return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
                     }
                     // Coalesce only unsent pointer movement from the same panel.
