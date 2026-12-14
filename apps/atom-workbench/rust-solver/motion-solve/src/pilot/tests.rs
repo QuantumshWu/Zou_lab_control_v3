@@ -427,3 +427,26 @@ fn paths_already_run_as_companions_count_towards_the_product() {
     levels.insert(key, level(6));
     assert_eq!(available(&mut candidates, true, &levels), 0.0);
 }
+
+#[test]
+fn forecasting_changes_only_the_step_column_and_the_corresponding_norm() {
+    let r = |q, target, model| motion_stats::Look {
+        output: 1, quantity: q,
+        account: motion_stats::Account { target, model, step: 0.0, statistics: 0.01, range: f64::INFINITY },
+        read: Read { x: model, se: 0.006, nu: 19.0 },
+    };
+    let initial = vec![r(Quantity::Row(0), 0.05, 0.004), r(Quantity::Temperature, 10.0, 0.1), r(Quantity::Row(1), 0.05, 0.002)];
+    let mut projected = initial.clone();
+    let slots = [Some(1), Some(0), None];
+    for far in [[9.0, 0.25], [0.0, 1.0]] {
+        project_steps(&mut projected, &slots, &far);
+        for j in 0..2 {
+            let mut expected = initial[j];
+            expected.account.step = far[1-j].sqrt() * STEP_SHARE * expected.account.target;
+            expected.read.x = expected.account.model.hypot(expected.account.step);
+            assert_eq!(projected[j], expected);
+        }
+        assert!(projected[2].account.step.is_nan() && projected[2].read.x.is_nan());
+        assert_eq!(projected[2].read.se, initial[2].read.se);
+    }
+}

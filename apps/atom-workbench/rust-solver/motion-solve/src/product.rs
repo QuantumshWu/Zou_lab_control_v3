@@ -363,7 +363,7 @@ pub(crate) fn reported(schedule: &Schedule, accounting: &Accounting, tally: &Tal
 /// of one level: one ledger built, not one per account. Guarantee: `with(errors)` is `ledger(…, errors, …).4` bit for
 /// bit (the same operations on the same numbers).
 pub(crate) struct Rebook {
-    looks: Vec<Look>,
+    pub(super) looks: Vec<Look>,
     /// Per row look: its index, its output's time and its strict bound.
     rows: Vec<(usize, f64, f64)>,
 }

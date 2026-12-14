@@ -156,11 +156,6 @@ impl PairRead {
     pub fn far(&self, i: usize) -> f64 {
         far_of(&self.reads[i])
     }
-    /// `share_at` with each look's far end given (`far`, relative to the share's square): what a level would book on
-    /// other reads of the same looks.
-    pub fn share_with(&self, t: f64, q: Quantity, far: &[f64]) -> Option<f64> {
-        self.position(t, q).map(|i| far[i].sqrt() * STEP_SHARE)
-    }
     /// A quantity's step error at the output t as a share of its target there; none where the pair has no look of it
     /// there (the ledger shows such a look unread).
     pub fn share_at(&self, t: f64, q: Quantity) -> Option<f64> {
@@ -186,6 +181,16 @@ fn far_of(r: &Read) -> f64 {
         return f64::NAN;
     }
     r.x.max(0.0) + quantile(r.nu, 1) * r.se
+}
+
+/// Apply one forecast to a level's booked looks. A missing comparison
+/// stays unread. Only the step and the norm that contains it can change.
+fn project_steps(looks: &mut [motion_stats::Look], slots: &[Option<usize>], far: &[f64]) {
+    assert_eq!(looks.len(), slots.len());
+    for (l, &slot) in looks.iter_mut().zip(slots) {
+        l.account.step = slot.map_or(f64::NAN, |j| far[j].sqrt() * STEP_SHARE * l.account.target);
+        l.read.x = l.account.model.hypot(l.account.step);
+    }
 }
 
 /// The step's verdict on a family of reads (the old engine's, solve.rs l.1474–1476 `within`, l.1394–1397 `screen`,
@@ -710,27 +715,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 )
             });
         }
-        // The ledger this level would book with each look's far end and the model's account given
-        // (`PairRead::share_with`).
-        let held_on = |far: &[f64]| -> Settled {
-            let step_errors = outputs
-                .iter()
-                .map(|o| {
-                    if o.t == 0.0 {
-                        return Vec::new();
-                    }
-                    quantities(o, &scales).into_iter().filter_map(|(q, _, target)| read.share_with(o.t, q, far).map(|c| (q, c * target))).collect()
-                })
-                .collect();
-            Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }
-        };
-        // The level's looks made once (`Pendings`): each ledger below sets its step errors alone.
         let pendings = crate::product::Pendings::new(schedule, model, fine, &outputs, setup.hbar_over_mass);
-        let ledger_on = |far: &[f64], errors: &ModelAccount| -> Vec<motion_stats::Look> {
-            let held = held_on(far);
-            let accounting = Accounting { model, errors: Some(errors), settled: Some(&held) };
-            pendings.ledger(&accounting, fine, &outputs).4
-        };
         // Standing's count in expectation over the reads' own distribution: each look's estimate and how its target
         // follows it, in the ledger's order (the outputs after t = 0).
         let drifts: Vec<crate::product::Drift> = {
@@ -760,6 +745,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         let w_t = per_us * schedule.end;
         let w_2t = work_per_us(&coarse.runs) * schedule.end;
         let w_h = if w_2t > 0.0 { w_t * w_t / w_2t } else { 2.0 * w_t };
+        // The observations, targets and strict terms are the same for
+        // every way. Only the step column depends on the projection.
+        let mut rebook = pendings.rebook(&Accounting { model, errors: None, settled: None }, fine);
+        let slots: Vec<_> = rebook.looks.iter().map(|l| read.position(outputs[l.output].t, l.quantity)).collect();
+        project_steps(&mut rebook.looks, &slots, &ahead.now);
         // The rows' model error (FINAL §2.6, §2.7) on this level's trajectories, its groups priced on this level's
         // ledger; what this level's decision books.
         {
@@ -768,8 +758,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             work += reading.on(model, tau, paths, &mut || outbox.beat());
             let r = &mut reading;
             // One ledger for every account priced (`Rebook`): only the rows' A differs between them.
-            let held = held_on(&ahead.now);
-            let rebook = pendings.rebook(&Accounting { model, errors: None, settled: Some(&held) }, fine);
             let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), n, n);
             work += r.more(model, &price, w_t, &mut || outbox.beat());
             let account = r.account();
@@ -785,10 +773,16 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // pricing beats before and after (`Outbox::beat`): no long silence (S10).
         let booked = errors.borrow();
         let booked: &ModelAccount = &booked;
-        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(&ledger_on(far, booked), n, start) };
+        let current = rebook.with(booked);
+        let ledger_on = |far: &[f64]| {
+            let mut looks = current.clone();
+            project_steps(&mut looks, &slots, far);
+            looks
+        };
+        let count = |far: &[f64], start: usize| -> Option<usize> { crate::product::stop_count(&ledger_on(far), n, start) };
         let point = std::sync::Mutex::new(None);
-        let stand = |far: &[f64], start: usize| -> Option<f64> {
-            let e = crate::product::expected_count(&ledger_on(far, booked), &drifts, n, start);
+        let stand = |_: &[f64], start: usize| -> Option<f64> {
+            let e = crate::product::expected_count(&current, &drifts, n, start);
             *point.lock().expect("the point's lock") = e.map(|x| x.1);
             e.map(|x| x.0)
         };
@@ -823,8 +817,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             // Where standing has no count: the look whose room is gone (A < ε, A² + c² ≥ ε²; as `product::stop_count`
             // reads it, an unread look's no-number room never), else the cap.
             let blocked = if priced.counts[0].is_none() {
-                let ledger = ledger_on(&ahead.now, booked);
-                let gone = ledger.iter().filter(|l| crate::product::roomless(l)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
+                let gone = current.iter().filter(|l| crate::product::roomless(l)).max_by(|a, b| (a.account.step / a.account.target).total_cmp(&(b.account.step / b.account.target)));
                 gone.map_or("; standing: no room-less look, the stop beyond the cap".to_string(), |l| {
                     format!("; standing: no room at {:?} output {} (A {:.3e}, c {:.3e}, ε {:.3e})", l.quantity, l.output, l.account.model, l.account.step, l.account.target)
                 })
@@ -868,8 +861,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             }
             Some(decide::Way::Finer) => {
                 expect = Some((decide::Way::Finer, read.looks.iter().cloned().zip(ahead.finer.iter().copied()).collect()));
-                previous = sized.then_some(read);
                 rung = next.expect("a rung below");
+                previous = (sized && 2.0 * ladder.rungs[rung] == tau).then_some(read);
             }
             Some(decide::Way::Stand) | None => break,
         }
