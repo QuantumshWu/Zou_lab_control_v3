@@ -344,6 +344,50 @@ struct Panel {
     history: Differences,
 }
 
+/// Keep eight packed density entries in registers for one collocation row.
+/// The k order and both rounded products of q * w match C64::mul exactly.
+fn stage_sum(out: &mut [C64], base: &[C64], rhs: &[Mat], coeff: &[C64]) {
+    let nn = out.len();
+    debug_assert_eq!(base.len(), nn);
+    debug_assert_eq!(coeff.len(), nn * rhs.len());
+    let mut start = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    for dst in out.chunks_exact_mut(8) {
+        use std::arch::x86_64::*;
+        // SAFETY: each sliced panel has eight interleaved C64 values. Each
+        // vector touches only the two complex entries starting at 2*j.
+        unsafe {
+            let src = base[start..start + 8].as_ptr().cast::<f64>();
+            let mut sums: [__m256d; 4] = std::array::from_fn(|j| _mm256_loadu_pd(src.add(4 * j)));
+            for (k, r) in rhs.iter().enumerate() {
+                let at = k * nn + start;
+                let q = r.data[start..start + 8].as_ptr().cast::<f64>();
+                let w = coeff[at..at + 8].as_ptr().cast::<f64>();
+                for (j, s) in sums.iter_mut().enumerate() {
+                    let a = _mm256_loadu_pd(q.add(4 * j));
+                    let b = _mm256_loadu_pd(w.add(4 * j));
+                    let direct = _mm256_mul_pd(_mm256_movedup_pd(a), b);
+                    let cross = _mm256_mul_pd(_mm256_permute_pd::<15>(a), _mm256_permute_pd::<5>(b));
+                    *s = _mm256_add_pd(*s, _mm256_addsub_pd(direct, cross));
+                }
+            }
+            let out = dst.as_mut_ptr().cast::<f64>();
+            for (j, s) in sums.into_iter().enumerate() {
+                _mm256_storeu_pd(out.add(4 * j), s);
+            }
+        }
+        start += 8;
+    }
+    if start < nn {
+        out[start..].copy_from_slice(&base[start..]);
+        for (k, r) in rhs.iter().enumerate() {
+            for ((o, &q), &w) in out[start..].iter_mut().zip(&r.data[start..nn]).zip(&coeff[k * nn + start..(k+1) * nn]) {
+                *o += q * w;
+            }
+        }
+    }
+}
+
 impl Panel {
     fn new(light: &Light, s: usize, h: f64) -> Result<Self, String> {
         let n = light.n;
@@ -458,13 +502,7 @@ impl Panel {
             std::mem::swap(&mut self.rhs, &mut self.next_rhs);
             self.stages.par_iter_mut().zip(&mut self.next_rhs).enumerate().for_each(|(j, (stage, work))| {
                 let v = &mut work.data;
-                v[..nn].copy_from_slice(&stage.base);
-                for (k, r) in self.rhs.iter().enumerate() {
-                    let a = (j * s + k) * nn;
-                    for ((o, &q), &w) in v[..nn].iter_mut().zip(&r.data[..nn]).zip(&self.coeff[a..a + nn]) {
-                        *o += q * w;
-                    }
-                }
+                stage_sum(&mut v[..nn], &stage.base, &self.rhs, &self.coeff[j * s * nn..(j + 1) * s * nn]);
                 // Unpack in reverse order so the source of the next row stays intact.
                 for i in (1..n).rev() {
                     let at = i * (i + 1) / 2;
@@ -736,6 +774,29 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_collocation_sum_matches_every_rounded_product() {
+        let z = |i: usize| C64::new((i * 17 % 119) as f64 / 19.0 - 2.1, (i * 29 % 79) as f64 / 27.0 - 0.9);
+        for n in [1, 2, 4, 5, 7, 32] {
+            let nn = n * (n + 1) / 2;
+            for s in [LOWER, UPPER] {
+                let mut rhs = vec![Mat::zeros(n, n);s];
+                for (k, m) in rhs.iter_mut().enumerate() {
+                    for (i, y) in m.data.iter_mut().enumerate() { *y = z(k * 23 + i); }
+                }
+                let base: Vec<_> = (0..nn).map(|i| z(i + 3)).collect();
+                let coeff: Vec<_> = (0..s * nn).map(|i| z(i + 31)).collect();
+                let mut got = vec![C64::ZERO; nn];
+                stage_sum(&mut got, &base, &rhs, &coeff);
+                for i in 0..nn {
+                    let mut sum = base[i];
+                    for k in 0..s { sum += rhs[k].data[i] * coeff[k * nn + i]; }
+                    assert_eq!([got[i].re.to_bits(), got[i].im.to_bits()], [sum.re.to_bits(), sum.im.to_bits()]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_short_first_window_does_not_lock_in_the_optical_step() {

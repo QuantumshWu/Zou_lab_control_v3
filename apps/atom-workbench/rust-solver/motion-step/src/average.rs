@@ -179,10 +179,40 @@ impl Rows {
             for span in &row.spans {
                 let at = row.index * n + span.start;
                 let dst = &mut out[at..at + span.len()];
-                for &(k, a) in &row.coefficients {
-                    let src = k * n + span.start;
-                    for (y, &v) in dst.iter_mut().zip(&x[src..src + span.len()]) {
-                        *y = y.mul_add(a, v);
+                let mut first = 0;
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                for panel in dst.chunks_exact_mut(8) {
+                    use std::arch::x86_64::*;
+                    // Accumulate eight consecutive columns in four registers,
+                    // loading and storing each output once. Products and sums
+                    // follow the scalar row's source order without fusion.
+                    // SAFETY: panel and input each contain eight C64 values,
+                    // each laid out as two f64. No pointer accesses an odd tail.
+                    unsafe {
+                        let out = panel.as_mut_ptr().cast::<f64>();
+                        let mut acc: [__m256d; 4] = std::array::from_fn(|j| _mm256_loadu_pd(out.add(j * 4)));
+                        for &(k, a) in &row.coefficients {
+                            let at = k * n + span.start + first;
+                            let input = x[at..at + 8].as_ptr().cast::<f64>();
+                            let (re, im) = (_mm256_set1_pd(a.re), _mm256_set1_pd(a.im));
+                            for (j, y) in acc.iter_mut().enumerate() {
+                                let src = _mm256_loadu_pd(input.add(j * 4));
+                                let product = _mm256_addsub_pd(_mm256_mul_pd(re, src), _mm256_mul_pd(im, _mm256_permute_pd::<5>(src)));
+                                *y = _mm256_add_pd(*y, product);
+                            }
+                        }
+                        for (j, y) in acc.into_iter().enumerate() {
+                            _mm256_storeu_pd(out.add(j * 4), y);
+                        }
+                    }
+                    first += 8;
+                }
+                if first < dst.len() {
+                    for &(k, a) in &row.coefficients {
+                        let src = k * n + span.start;
+                        for (y, &v) in dst[first..].iter_mut().zip(&x[src + first..src + span.len()]) {
+                            *y = y.mul_add(a, v);
+                        }
                     }
                 }
             }
@@ -195,7 +225,35 @@ impl Rows {
         for row in if optical { &self.optical } else { &self.full } {
             for span in &row.spans {
                 let cols = span.start * n..span.end * n;
-                for (src, dst) in x[cols.clone()].chunks_exact(n).zip(out[cols].chunks_exact_mut(n)) {
+                let mut src = x[cols.clone()].chunks_exact(n);
+                let mut dst = out[cols].chunks_exact_mut(n);
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                while src.len() >= 4 {
+                    use std::arch::x86_64::*;
+                    let [a, b, c, d] = std::array::from_fn(|_| src.next().unwrap());
+                    let [u, v, w, z] = std::array::from_fn(|_| dst.next().unwrap());
+                    let j = row.index;
+                    // SAFETY: every load/store is one complete C64 (two f64, re
+                    // first) at a checked index in a row. Output rows are disjoint.
+                    // Four independent sums share the coefficient broadcasts.
+                    unsafe {
+                        let mut uv = _mm256_loadu2_m128d((&v[j] as *const C64).cast(), (&u[j] as *const C64).cast());
+                        let mut wz = _mm256_loadu2_m128d((&z[j] as *const C64).cast(), (&w[j] as *const C64).cast());
+                        for &(k, t) in &row.coefficients {
+                            let re = _mm256_set1_pd(t.re);
+                            let im = _mm256_set1_pd(-t.im);
+                            let ab = _mm256_loadu2_m128d((&b[k] as *const C64).cast(), (&a[k] as *const C64).cast());
+                            let cd = _mm256_loadu2_m128d((&d[k] as *const C64).cast(), (&c[k] as *const C64).cast());
+                            // Keep C64::mul_add's separate products and additions.
+                            let mul = |x| _mm256_addsub_pd(_mm256_mul_pd(re, x), _mm256_mul_pd(im, _mm256_permute_pd::<5>(x)));
+                            uv = _mm256_add_pd(uv, mul(ab));
+                            wz = _mm256_add_pd(wz, mul(cd));
+                        }
+                        _mm256_storeu2_m128d((&mut v[j] as *mut C64).cast(), (&mut u[j] as *mut C64).cast(), uv);
+                        _mm256_storeu2_m128d((&mut z[j] as *mut C64).cast(), (&mut w[j] as *mut C64).cast(), wz);
+                    }
+                }
+                for (src, dst) in src.zip(dst) {
                     let mut sum = dst[row.index];
                     for &(k, a) in &row.coefficients {
                         sum = sum.mul_add(a.conj(), src[k]);
@@ -210,6 +268,46 @@ impl Rows {
 #[cfg(test)]
 mod product_tests {
     use super::*;
+
+    /// The adjoint gather and left updates retain the original source order
+    /// in full rows, optical spans, unaligned starts and short tails.
+    #[test]
+    fn harmonic_rows_match_scalar_products_bit_for_bit() {
+        for n in [1, 3, 4, 5, 8, 9, 17, 32] {
+            let ground: Vec<_> = (0..n).map(|i| (2..7).contains(&i) || i >= 16).collect();
+            let value = |i: usize| C64::new((i * 23 % 47) as f64 / 11. - 1.3, (i * 13 % 29) as f64 / 9. - 2.1);
+            let g: Vec<_> = (0..n * n).map(|i| if i % 3 == 1 { C64::ZERO } else { value(i) }).collect();
+            let x: Vec<_> = (0..n * n).map(|i| value(i + 23)).collect();
+            let rows = Rows::of(&g, &ground);
+            for optical in [false, true] {
+                let mut got: Vec<_> = (0..n * n).map(|i| value(i + 51)).collect();
+                let mut want = got.clone();
+                rows.left(optical, &x, &mut got);
+                rows.right_adjoint(optical, &x, &mut got);
+                for row in if optical { &rows.optical } else { &rows.full } {
+                    for span in &row.spans {
+                        for i in span.clone() {
+                            for &(k, a) in &row.coefficients {
+                                want[row.index * n + i] += a * x[k * n + i];
+                            }
+                        }
+                    }
+                }
+                for row in if optical { &rows.optical } else { &rows.full } {
+                    for span in &row.spans {
+                        for i in span.clone() {
+                            for &(k, a) in &row.coefficients {
+                                want[i * n + row.index] += a.conj() * x[i * n + k];
+                            }
+                        }
+                    }
+                }
+                for (a, b) in got.iter().zip(&want) {
+                    assert_eq!([a.re.to_bits(), a.im.to_bits()], [b.re.to_bits(), b.im.to_bits()], "n={n}, optical={optical}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn search_preserves_the_jump_matrix_to_roundoff_in_norm() {
