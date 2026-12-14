@@ -591,7 +591,15 @@ impl Node {
                 // the 4-cycle FMA latency is hidden; the cell's sum joined once at the end
                 // SAFETY: the products' indices are jump elements of this layout (built from it above), the
                 // runs' cells decay cells of it; SSE2/AVX in the build.
-                unsafe { decay_runs(runs, pairs, &self.jump, &mut self.decay, &mut self.elements) };
+                unsafe {
+                    decay_runs(runs, pairs, &self.jump, &mut self.decay, |at, d| {
+                        // Only the undivided generator receives this decay
+                        // directly. Split models dress it first.
+                        let cell = &mut self.elements[at];
+                        cell.re += 0.5 * d.im;
+                        cell.im -= 0.5 * d.re;
+                    })
+                };
                 fused = true;
                 count += pairs.len();
             });
@@ -702,7 +710,7 @@ impl Node {
 /// The step's node's decay: decay[cell] += Σ conj(jump[a])·jump[b] over each run's products (see `finish_decay`). Safety:
 /// every index within `jump`, every cell within `decay`.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump: &[C64], decay: &mut [C64], elements: &mut [C64]) {
+pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump: &[C64], decay: &mut [C64], mut emit: impl FnMut(usize, C64)) {
     use std::arch::x86_64::*;
     let jp = jump.as_ptr() as *const f64;
     for k in 0..runs.len() - 1 {
@@ -738,16 +746,11 @@ pub(crate) unsafe fn decay_runs(runs: &[(u32, u32)], pairs: &[(u32, u32)], jump:
         _mm_storeu_pd(pv.as_mut_ptr(), p);
         _mm_storeu_pd(qv.as_mut_ptr(), qq);
         // conj(x)·y = (x.re y.re + x.im y.im) + i(x.re y.im − x.im y.re)
-        // and Ĝ's −(i/2)Γ on this cell only (decay cell slot·n² + k is element slot·n² + k, `elements_of`)
         let at = runs[k].0 as usize;
-        assert!(at < decay.len() && at < elements.len());
-        let cell = decay.get_unchecked_mut(at);
+        let cell = &mut decay[at];
         cell.re += pv[0] + pv[1];
         cell.im += qv[0] - qv[1];
-        let d = *cell;
-        let el = elements.get_unchecked_mut(at);
-        el.re += 0.5 * d.im;
-        el.im -= 0.5 * d.re;
+        emit(at, *cell);
     }
 }
 

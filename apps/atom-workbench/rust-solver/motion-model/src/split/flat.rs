@@ -170,9 +170,8 @@ pub fn lay_split(split: &mut Split, plan: &mut FoldPlan, folded: &[usize], gone:
 }
 
 thread_local! {
-    /// The split's per-node scratch: the decay's G and N (`MatrixDecay`) and the cells `decay_runs` writes beside G
-    /// (its −(i/2)Γ, not read here).
-    static SCRATCH: RefCell<(Vec<C64>, Vec<C64>, Vec<C64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// The split's per-node scratch: the decay's G and N (MatrixDecay).
+    static SCRATCH: RefCell<(Vec<C64>, Vec<C64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 /// One product term onto its sum: sum += sign·(∂S·V + S·(V, ∂V)), V and ∂_iV at `elements[i·sn2 + v]` -- the
 /// scalar products and sums in their order, four numbers a vector where the build has AVX2. Safety: v < sn2,
@@ -390,11 +389,13 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
             let mut sums = sums.borrow_mut();
             sums.clear();
             sums.resize(lay.product_adds.iter().filter(|a| !a.2).count(), [C64::ZERO; 4]);
-            assert!(lay.product_terms.iter().all(|t| (t.0 as usize) < sums.len() && (t.1 as usize) < s.len() && (t.2 as usize) < sn2) && node.elements.len() >= 4 * sn2 && ds.len() == s.len());
+            assert!(node.elements.len() >= 4 * sn2);
             for &(t, si, v, sign) in &lay.product_terms {
                 let (si, v) = (si as usize, v as usize);
-                // SAFETY: every index within its array (asserted above for every term).
-                unsafe { product_term(sums.get_unchecked_mut(t as usize), *s.get_unchecked(si), ds.get_unchecked(si), &node.elements, v, sn2, sign) };
+                assert!(v < sn2);
+                // SAFETY: v names an element in all four planes. The
+                // other inputs are checked by ordinary slice indexing.
+                unsafe { product_term(&mut sums[t as usize], s[si], &ds[si], &node.elements, v, sn2, sign) };
             }
             for &(cell, sum, turned) in &lay.product_adds {
                 for (i, &x) in sums[sum as usize].iter().enumerate() {
@@ -412,16 +413,14 @@ pub fn split_into_flat(split: &Split, layout: &NodeLayout, node: &mut Node, most
     // The decay by whole matrices (`MatrixDecay`): G of the undressed elements, N = G·A, Γ′ = A†·N on the parts.
     let m = &lay.matrix;
     SCRATCH.with(|area| {
-        let (g, nn, beside) = &mut *area.borrow_mut();
-        for v in [&mut *g, &mut *beside] {
-            v.clear();
-            v.resize(m.g_len, C64::ZERO);
-        }
+        let (g, nn) = &mut *area.borrow_mut();
+        g.clear();
+        g.resize(m.g_len, C64::ZERO);
         nn.clear();
         nn.resize(m.n_len, C64::ZERO);
         if !m.g_pairs.is_empty() {
             // SAFETY: the pairs are jump elements of this model's plan, the runs' cells below g_len (`lay_matrix`).
-            unsafe { crate::node::flat::decay_runs(&m.g_runs, &m.g_pairs, &node.jump, g, beside) };
+            unsafe { crate::node::flat::decay_runs(&m.g_runs, &m.g_pairs, &node.jump, g, |_, _| {}) };
         }
         for &(to, from) in &m.g_mirrors {
             g[to as usize] = g[from as usize].conj();
