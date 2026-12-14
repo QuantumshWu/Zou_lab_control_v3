@@ -547,7 +547,8 @@ fn ledger_of(accounting: &Accounting, tally: &Tally, outputs: &[Outputs], pendin
         flag(format!("{unresolved} 条轨迹（{:.1} %）的散射率超过物理上限，此后不计数", 100.0 * unresolved as f64 / runs.len() as f64));
     }
     if let Some(s) = accounting.settled.filter(|s| s.short) {
-        flag(format!("{STEP_SHORT}：取误差最小的一级（τ = {} µs）", s.tau));
+        let why = if s.step_errors.is_empty() { "没有可用的粗细步长对照，误差未知" } else { "取误差最小的一级" };
+        flag(format!("{STEP_SHORT}：{why}（τ = {} µs）", s.tau));
     }
     // Every atom lost from some output on: said once, from the first such output. The rows (the held share times a row) are 0 there,
     // a number; the held atoms' quantities have no estimate (their looks unread, `Ledger::flag`).
@@ -625,7 +626,6 @@ pub(crate) fn product(
     let tau = settled.tau;
     let accounting = Accounting { model, errors: Some(errors), settled: Some(settled) };
     let mut work = Work::default();
-    let mut next_group = settled.groups;
     let mut progress = Progress::default();
     let started = Instant::now();
     let pilot_n = tally.runs.len();
@@ -667,8 +667,9 @@ pub(crate) fn product(
         if let Some(s) = progress.next(solution, groups) {
             outbox.checkpoint(s, remaining);
         }
-        let numbers = numbers_of_groups(next_group, next_group + size / GROUP);
-        next_group += size / GROUP;
+        // A level may have run beyond its paired sample as another
+        // level's companion. Continue after the complete ordered prefix.
+        let numbers = numbers_of_groups(groups, groups + size / GROUP);
         // Read at the outputs as they run (`Tally::add`).
         work += runner.run_chunked(model, &numbers, tau, &mut |chunk| {
             tally.add(chunk);

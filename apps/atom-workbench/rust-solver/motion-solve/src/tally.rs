@@ -20,8 +20,8 @@
 //!   coefficients and their squares (at most 14 each: the degree p ≤ 13 at a window of one period, `shape_degree`)
 //!   -- 122 numbers, about 1.3 kB with the vectors' headers. A level of g groups read at m outputs holds
 //!   about 1.3 kB·g·m: the reference scenes (≤ 201 outputs, ≤ 103 groups) under 30 MB; the contract's worst (2000
-//!   outputs, 2048 groups at `MOST_TRAJECTORIES`) about 5 GB. The pilot keeps each level it ran and a copy of each
-//!   level that may stand (`Settled::tally`), so its peak is a few such levels at its own, smaller, counts. Besides:
+//!   outputs, 2048 groups at `MOST_TRAJECTORIES`) about 5 GB. Each level owns one ordered tally throughout the pilot.
+//!   The chosen level gives that tally to the product without copying or repeating runs. Besides:
 //!   per run its outcome without readings (a few hundred bytes), and per listed output the held atoms' (r, κ).
 
 use crate::model_error::Path;

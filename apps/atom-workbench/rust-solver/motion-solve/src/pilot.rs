@@ -75,10 +75,38 @@ pub struct Settled {
     pub step_errors: Vec<Vec<(Quantity, f64)>>,
     /// The run level's tally (its trajectories kept in the result).
     pub(crate) tally: Tally,
-    /// The groups the pilot ran.
+    /// Groups used to estimate the step error. The level may already have
+    /// more paths from serving as a companion on the next rung.
     pub groups: usize,
     /// No level read may stand: this one has the least step error, not within its targets (flagged in the ledger).
     pub short: bool,
+}
+
+/// Only the final comparison at each visited step can stand. Continuing
+/// a comparison supersedes its smaller sample, never its integrated paths.
+/// As a companion this same level can acquire more paths afterwards.
+struct Candidate {
+    step: Settled,
+    expected: Option<f64>,
+    on_read: Option<usize>,
+    per_run: f64,
+    worst: f64,
+}
+
+impl Candidate {
+    fn remaining(&self, levels: &HashMap<u64, Tally>) -> f64 {
+        let n = levels[&self.step.tau.to_bits()].runs.len();
+        self.expected.map_or(f64::INFINITY, |count| (count - n as f64).max(0.0) * self.per_run)
+    }
+}
+
+/// An invalid comparison rules out this rung and all coarser ones. The
+/// pilot visits rungs in increasing order, so all previous offers expire.
+fn available(candidates: &mut Vec<Candidate>, sized: bool, levels: &HashMap<u64, Tally>) -> f64 {
+    if !sized {
+        candidates.clear();
+    }
+    candidates.iter().map(|c| c.remaining(levels)).fold(f64::INFINITY, smaller)
 }
 
 /// One look of a pair (spec intro): a quantity at an output.
@@ -611,28 +639,11 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
 
     let scout_sized = !outside(&fates_of(scouted.runs.iter().map(|r| (r.0.start.trajectory, &r.1)), scouted.runs.iter().zip(&scouted.companions).map(|(r, o)| (r.0.start.trajectory, o))));
     let mut rung = first_rung(ladder, scouted.tau, &scouted.step_reads, scout_sized);
-    // The levels whose read against their companion was no size (`outside`), by τ.
-    let mut unsized_at: Vec<u64> = Vec::new();
     let mut groups = scout_groups();
-    // The level that may stand with the least price (N − n)⁺·w so far, the first of equals: the only one the pilot can
-    // still stand on (a price never changes once read). Its tally the level's own in `levels` until that level is run
-    // on (`snapshot`), so a level standing where it was read last is never copied.
-    let mut settled: Option<(f64, Settled)> = None;
-    let mut read_at: HashMap<u64, PairRead> = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut previous: Option<PairRead> = None;
     let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
-    let mut counted: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
-    // Before any level may stand, the level read with the least largest step error (the fallback, FINAL §2.6).
-    let mut least_step: Option<(f64, Settled)> = None;
-    // The last level read, (τ, groups), with its outputs and its looks: the stood level's own where it is that one.
     let mut last: Option<((f64, usize), Vec<Outputs>, crate::product::Pendings)>;
-    // A kept level's tally copied before its level runs on to more groups (`levels` then no longer holds it as read).
-    let snapshot = |kept: &mut Option<(f64, Settled)>, levels: &HashMap<u64, Tally>, taus: &[f64], groups: usize| {
-        if let Some((_, s)) = kept.as_mut() {
-            if s.tally.runs.is_empty() && s.groups < groups && taus.contains(&s.tau) {
-                s.tally = levels[&s.tau.to_bits()].clone();
-            }
-        }
-    };
     loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
@@ -640,15 +651,13 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // The level's paths, for the model error's reading on its trajectories (FINAL §2.7, step 13).
         levels.entry(tau.to_bits()).or_insert_with(|| Tally::of_schedule(schedule, setup.initial())).keep_paths();
         let folded_before = folded.get();
-        snapshot(&mut settled, &levels, &[tau, 2.0 * tau], groups);
-        snapshot(&mut least_step, &levels, &[tau, 2.0 * tau], groups);
         level_runs(&[tau, 2.0 * tau], groups, &mut work, &mut levels, outbox);
         let ran = clock.map(|c| c.elapsed().as_secs_f64());
         let fold_s = folded.get() - folded_before;
         let n = groups * motion_core::units::GROUP;
         let (fine, coarse) = (&levels[&tau.to_bits()], &levels[&(2.0 * tau).to_bits()]);
         // The third level where it holds the same trajectories (a level above read on as many groups): the prediction's.
-        let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| t.runs.len() == n);
+        let coarsest = levels.get(&(4.0 * tau).to_bits()).filter(|t| previous.is_some() && t.runs.len() == n);
         let read_from = clock.map(|c| c.elapsed().as_secs_f64());
         let read = pair(schedule, fine, coarse, coarsest);
         // Whether the read is a size: the pair in the range by its own fates (`outside`) and by its looks -- none the
@@ -741,11 +750,10 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         };
         // Per look the level above's read (each found by itself, on the pool, gathered in the looks' order); none
         // where that read was no size.
-        let above_sized = !unsized_at.contains(&(2.0 * tau).to_bits());
         let above: Vec<Option<Read>> = crate::threads::par(|| {
             (0..read.reads.len())
                 .into_par_iter()
-                .map(|i| read.upper.get(i).copied().flatten().or_else(|| read_at.get(&(2.0 * tau).to_bits()).and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))).filter(|_| above_sized))
+                .map(|i| read.upper.get(i).copied().flatten().or_else(|| previous.as_ref().and_then(|r| r.position(read.looks[i].at, read.looks[i].quantity).map(|j| r.reads[j]))))
                 .collect()
         });
         let ahead = decide::ahead(&read, &above);
@@ -769,8 +777,8 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             *errors.borrow_mut() = account;
         }
         let next = ladder.below(rung);
-        let doubled =(2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
-        let stood = settled.iter().map(|s| s.0).fold(f64::INFINITY, smaller);
+        let doubled = (2 * groups * motion_core::units::GROUP) as u64 <= MOST_TRAJECTORIES;
+        let stood = available(&mut candidates, sized, &levels);
         let refusals = refused_steps(&fine.runs);
         let pricing = trace::on().then(std::time::Instant::now);
         // The three ways' counts on the pool at once (`decide::price`), on the model account this level booked; the
@@ -839,52 +847,43 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 priced.way.map_or("the end".to_string(), |w| format!("{w:?}"))
             ) + &blocked
         });
-        // The level's largest step error read as a share of its target: what the fallback takes the least of.
-        let largest = (0..read.reads.len()).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger);
-        if let Some(c) = priced.counts[0] {
-            let here = (c - n as f64).max(0.0) * w_t;
-            let step_errors = step_errors_at(&read, &outputs, &scales);
-            counted.push((here, c, point.unwrap_or(0), rung, n));
-            if settled.as_ref().is_none_or(|(least, _)| here.total_cmp(least).is_lt()) {
-                settled = Some((here, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: false }));
-            }
-        } else if settled.is_none() {
-            // A read that is no size has no largest step error: it is the fallback only until a level is read whose
-            // read is one, or a finer level's is no size either.
-            let largest = if sized { largest } else { f64::INFINITY };
-            if least_step.as_ref().is_none_or(|(l, _): &(f64, Settled)| largest.total_cmp(l).is_lt() || !sized && *l == f64::INFINITY) {
-                let step_errors = step_errors_at(&read, &outputs, &scales);
-                least_step = Some((largest, Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: true }));
-            }
-        }
-        if !sized {
-            unsized_at.push(tau.to_bits());
+        if priced.way != Some(decide::Way::Double) && (sized || next.is_none()) {
+            // The only possible fallback without a usable pair is the
+            // bottom rung. There is no finite step estimate in that case.
+            let step_errors = if sized { step_errors_at(&read, &outputs, &scales) } else { Vec::new() };
+            let worst = if sized {
+                (0..read.reads.len()).map(|i| read.step_share(i)).filter(|x| !x.is_nan()).fold(0.0, larger)
+            } else {
+                f64::INFINITY
+            };
+            let expected = priced.counts[0];
+            let step = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: expected.is_none() };
+            candidates.push(Candidate { step, expected, on_read: point, per_run: w_t, worst });
         }
         last = Some(((tau, groups), outputs, pendings));
         match priced.way {
             Some(decide::Way::Double) => {
                 expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
-                read_at.insert(tau.to_bits(), read);
                 groups *= 2;
             }
             Some(decide::Way::Finer) => {
                 expect = Some((decide::Way::Finer, read.looks.iter().cloned().zip(ahead.finer.iter().copied()).collect()));
-                read_at.insert(tau.to_bits(), read);
+                previous = sized.then_some(read);
                 rung = next.expect("a rung below");
             }
             Some(decide::Way::Stand) | None => break,
         }
     }
-    let least = counted.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
-    let (mut chosen, largest) = match (settled.take(), least_step.take()) {
-        (Some((_, s)), _) => (s, None),
-        (None, Some((largest, s))) => (s, Some(largest)),
-        (None, None) => unreachable!("the pilot reads one level at least"),
-    };
-    // Its tally: the level's as read, still in `levels` where it was not run on (else copied before, `snapshot`).
-    if chosen.tally.runs.is_empty() {
-        chosen.tally = levels.remove(&chosen.tau.to_bits()).expect("the stood level's tally");
-    }
+    // Each rung owns exactly one tally. Use the whole computed prefix,
+    // including paths since used as a finer rung's companion. The product
+    // starts by rechecking every account on those actual observations.
+    let best = candidates.into_iter().min_by(|a, b| {
+        let (x, y) = (a.remaining(&levels), b.remaining(&levels));
+        x.total_cmp(&y).then_with(|| if x.is_infinite() { a.worst.total_cmp(&b.worst) } else { std::cmp::Ordering::Equal })
+    }).expect("the pilot ends with a comparison");
+    let remaining = best.remaining(&levels);
+    let Candidate { step: mut chosen, expected, on_read, worst, .. } = best;
+    chosen.tally = levels.remove(&chosen.tau.to_bits()).expect("the chosen level's tally");
     // Stood: the model error is read on the stood level's trajectories, the result's (`Reading::on`: it keeps what is
     // read among them, else reads them anew), and goes on where the stood level's ledger prices another group
     // (`Reading::more`).
@@ -897,7 +896,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         // The stood level's outputs and looks: the last level's made already where it is that one (its tally the same
         // runs); handed to the product's first ledger.
         let looked = match last.take() {
-            Some((at, outputs, pendings)) if at == (chosen.tau, chosen.groups) => crate::product::Looked { outputs, pendings },
+            Some((at, outputs, pendings)) if at == (chosen.tau, chosen.tally.groups()) => crate::product::Looked { outputs, pendings },
             _ => {
                 let (outputs, w) = chosen.tally.outputs(schedule);
                 work += w;
@@ -913,14 +912,14 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
         *errors.borrow_mut() = account;
         looked
     };
-    trace::line("pilot", || match (least, largest) {
-        (Some((r, c, p, at, n)), _) => format!("stood at rung {at} on {n} pairs: R {r:.3e}, the product's count {c:.0} in expectation ({p} on the read)"),
-        (None, largest) => format!("no level read may stand: rung {} on {} groups taken, its largest step error {:.3} of its target", chosen.rung, chosen.groups, largest.unwrap_or(f64::NAN)),
+    trace::line("pilot", || match (expected, on_read) {
+        (Some(c), Some(p)) => format!("stood at rung {} on {} pairs: R {remaining:.3e}, the product's count {c:.0} in expectation ({p} on the read)", chosen.rung, chosen.groups * motion_core::units::GROUP),
+        _ => format!("no level read may stand: rung {} on {} groups taken, its largest step error {worst:.3} of its target", chosen.rung, chosen.groups),
     });
     // What the pilot read and does not hand on -- the levels' tallies and paths, the levels that did not stand, the
     // reads, the reading -- let go on a thread of its own: its memory freed beside the product's first batch, not
     // before it. Nothing reads it again.
-    std::thread::spawn(move || drop((levels, settled, read_at, reading, reusable)));
+    std::thread::spawn(move || drop((levels, previous, reading, reusable)));
     Ok((chosen, errors.into_inner(), looked, work))
 }
 

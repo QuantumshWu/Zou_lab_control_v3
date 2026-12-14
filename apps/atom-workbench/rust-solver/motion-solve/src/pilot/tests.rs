@@ -394,3 +394,36 @@ fn a_pair_is_outside_the_range_where_its_loss_extrapolates_below_zero() {
     let (a, b) = (outcome(Fate::Held, Vec::new(), 0.0, 0), outcome(Fate::Lost { t: 1.0 }, Vec::new(), 0.0, 0));
     assert_eq!(fates_of([(0, &a), (8, &a), (16, &b)].into_iter(), [(8, &b), (0, &a)].into_iter()), vec![(0, false, false), (8, false, true)]);
 }
+
+#[test]
+fn a_larger_sample_overrules_a_formerly_standable_pair() {
+    // Four coarse-only losses in separate groups. The previous, smaller
+    // comparison had none. Its low price cannot keep the invalid level.
+    let fates: Vec<_> = (0..320).map(|n| (n, false, [163, 243, 299, 313].contains(&n))).collect();
+    assert!(!outside(&fates[..160]));
+    assert!(outside(&fates));
+    let step = Settled { tau: 0.25, rung: 2, groups: 20, tally: Tally::default(), step_errors: vec![vec![]], short: false };
+    let mut kept = vec![Candidate { step, expected: Some(616.0), on_read: Some(616), per_run: 1.0, worst: 0.86 }];
+    let previous = available(&mut kept, !outside(&fates), &HashMap::new());
+    assert!(kept.is_empty() && previous.is_infinite());
+    let ahead = decide::Ahead { now: vec![0.1], double: vec![0.1], finer: vec![0.1] };
+    let p = decide::price(&ahead, 320, [1.0, 0.5, 2.0], previous, false, true, true, &|_, n| Some(n), &|_, n| Some(n as f64));
+    assert_eq!(p.way, Some(decide::Way::Finer));
+    assert_eq!(p.counts[0], None);
+}
+
+#[test]
+fn paths_already_run_as_companions_count_towards_the_product() {
+    let level = |groups| tally((0..(groups * motion_core::units::GROUP) as u64)
+        .map(|n| (trajectory(n, 1.0), outcome(Fate::Held, vec![], 1.0, 0))).collect(), &[]);
+    let step = Settled { tau: 0.5, rung: 1, groups: 2, tally: Tally::default(), step_errors: vec![vec![]], short: false };
+    let key = step.tau.to_bits();
+    let mut candidates = vec![Candidate { step, expected: Some(40.0), on_read: Some(40), per_run: 2.0, worst: 0.4 }];
+    let mut levels = HashMap::from([(key, level(2))]);
+    assert_eq!(available(&mut candidates, true, &levels), 48.0);
+    levels.insert(key, level(4));
+    assert_eq!(available(&mut candidates, true, &levels), 16.0);
+    assert_eq!(numbers_of_groups(levels[&key].groups(), 5), (32..40).collect::<Vec<u64>>());
+    levels.insert(key, level(6));
+    assert_eq!(available(&mut candidates, true, &levels), 0.0);
+}

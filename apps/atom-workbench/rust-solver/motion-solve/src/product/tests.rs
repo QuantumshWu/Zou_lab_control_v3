@@ -130,3 +130,11 @@ fn the_projected_stop_matches_a_materialized_ledger() {
         }
     }
 }
+
+#[test]
+fn a_level_without_a_usable_pair_has_no_step_error_estimate() {
+    let short = Settled { tau: 0.25, rung: 2, groups: 20, tally: Tally::default(), step_errors: Vec::new(), short: true };
+    for q in [Quantity::Row(0), Quantity::Temperature, Quantity::Loss] {
+        assert!(step_of(Some(&short), 1, q).is_nan());
+    }
+}
