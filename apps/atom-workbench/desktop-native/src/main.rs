@@ -5,6 +5,7 @@ mod app_icon;
 mod chrome_probe;
 mod plots;
 mod scan;
+mod files;
 fn main(){
     if std::env::args().any(|argument|argument=="--backend-info"){
         #[cfg(feature="embedded-solver")]

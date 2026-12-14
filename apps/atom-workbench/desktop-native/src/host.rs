@@ -4,11 +4,13 @@ use sha2::{Sha256,Digest};
 use tao::{dpi::LogicalSize,event::{Event,WindowEvent},event_loop::{ControlFlow,EventLoopBuilder,EventLoopProxy},window::WindowBuilder};
 use windows_sys::Win32::{Foundation::{CloseHandle,HANDLE},System::JobObjects::{AssignProcessToJobObject,CreateJobObjectW,SetInformationJobObject,JobObjectExtendedLimitInformation,JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,JOBOBJECT_EXTENDED_LIMIT_INFORMATION},UI::WindowsAndMessaging::{MessageBoxW,MB_ICONERROR,MB_OK}};
 use wry::{WebViewBuilder,WebContext,WebViewBuilderExtWindows};
-use tao::platform::windows::WindowBuilderExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows,WindowExtWindows};
 
 enum UiEvent{Native(Value),Caption(Value),CaptionReady,ChromeProbe,Title(String),Report(Value),
     /// A command of the page's plots (plots.rs), and the plots' answer to one.
-    Plot(Value),Plotted(Box<zlc_plot::host::service::Answer>)}
+    Plot(Value),Plotted(Box<zlc_plot::host::service::Answer>),
+    /// A file dialog's answer to the command that asked it (files.rs).
+    Answered{command:Value,answer:zlc_shell::dialog::Answer}}
 enum HostMessage{Ipc(Value),Line{lane:String,instance:u64,line:String},Eof{lane:String,instance:u64,error:Option<String>},Stop}
 #[derive(Default)]struct Sessions{current:Option<String>,next_instance:u64}
 impl Sessions{
@@ -178,6 +180,8 @@ fn run()->Result<(),String>{
     // The plots draw on their own thread; their pixels reach the page from this one (the window's).
     let mut pixels=zlc_shell::pixels::Pixels::new(&webview)?;
     let plotted=event_loop.create_proxy();let plots=crate::plots::spawn(move|answer|{let _=plotted.send_event(UiEvent::Plotted(Box::new(answer)));});
+    // A path's Browse…: this window's own file dialog, its answer back on this thread.
+    let mut files=crate::files::Files::default();let answers=event_loop.create_proxy();
     zlc_shell::frame::raise(&window);window.set_visible(!test_mode);
     if test_mode{let timeout=event_loop.create_proxy();std::thread::spawn(move||{std::thread::sleep(std::time::Duration::from_secs(45));let _=timeout.send_event(UiEvent::Report(json!({"ok":false,"error":"Hidden full-app test timed out"})));});}
     event_loop.run(move|event,_,flow|{*flow=ControlFlow::Wait;match event{
@@ -186,6 +190,11 @@ fn run()->Result<(),String>{
         Event::UserEvent(UiEvent::CaptionReady)=>{zlc_shell::frame::raise(&window);if let Some(value)=zlc_shell::frame::caption(&window){let _=webview.evaluate_script(&format!("window.__atomCaptionReceive&&window.__atomCaptionReceive({value});"));}},
         Event::UserEvent(UiEvent::ChromeProbe)=>{let value=crate::chrome_probe::inspect(&window);let _=webview.evaluate_script(&format!("window.__atomChromeProbeReceive&&window.__atomChromeProbeReceive({value});"));},
         Event::UserEvent(UiEvent::Title(title))=>window.set_title(&title),
+        Event::UserEvent(UiEvent::Plot(command)) if crate::files::owns(&command)=>{
+            let answers=answers.clone();
+            if let Some(reply)=files.ask(window.hwnd(),command,move|command,answer|{let _=answers.send_event(UiEvent::Answered{command,answer});}){let _=pixels.send_state(&reply,|_|true,|_|true,|_|{});}
+        },
+        Event::UserEvent(UiEvent::Answered{command,answer})=>{let reply=files.answered(&command,answer);let _=pixels.send_state(&reply,|_|true,|_|true,|_|{});},
         Event::UserEvent(UiEvent::Plot(command))=>{
             let done=if crate::plots::acknowledges(&command){pixels.acknowledge(&command)}else if crate::plots::page_error(&command){Ok(())}else{
                 // A page that says it is ready is a new one: it holds no state and no pixel mapping.

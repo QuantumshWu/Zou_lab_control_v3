@@ -43,8 +43,8 @@ fn select(command:&Value)->Result<Value,String>{
 /// `figure_folder`. None: not one of them.
 pub fn query(command:&Value)->Option<Result<Value,String>>{
     match command["action"].as_str(){
-        // Where a figure is saved until the operator says otherwise: this program's folder among the user's documents.
-        Some("figure_folder")=>Some(std::env::var("USERPROFILE").map(|home|json!({"path":format!(r"{home}\Documents\Atom Workbench")})).map_err(|_|"This account has no profile folder".into())),
+        // Where a figure is saved until the operator says otherwise (files.rs `home`).
+        Some("figure_folder")=>Some(crate::files::home().map(|folder|json!({"path":folder.display().to_string()}))),
         Some("scan_plan")=>Some(preview(&command["document"])),
         Some("scan_select")=>Some(select(command)),
         _=>None,
