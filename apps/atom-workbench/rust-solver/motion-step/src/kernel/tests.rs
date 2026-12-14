@@ -1125,3 +1125,34 @@ fn the_force_scale_keeps_tail_entries_and_propagates_nan() {
         assert!(force_scale(&[[&x, &v, &v]]).is_nan());
     }
 }
+
+#[test]
+fn a_gauss_midpoint_also_supplies_the_state_for_diffusion() {
+    let k = case();
+    let inp = input(&k, &k.x0, k.tau, k.p, motion_core::units::KERNEL_TOLERANCE);
+    let mut kern = Kernel::default();
+    kern.run(&inp);
+    assert!(!kern.on_piece);
+    let mid = k.tau * 0.5;
+    for n in [5, 6, 11, 12] {
+        kern.points = n;
+        kern.from_start(&inp);
+        kern.take_spent();
+        kern.walk_nodes(&inp, 0.0, k.tau);
+        let per_node = (kern.walked.len() + 2) * kern.lay.npp + kern.lay.ns;
+        assert_eq!(kern.take_spent(), COMPLEX * (per_node * (kern.node_s.len() - 1)) as f64);
+        assert_eq!(kern.node_s.iter().filter(|&&s| s == mid).count(), 1);
+        assert!(kern.node_s.windows(2).all(|s| s[0] < s[1]));
+        let rule = crate::quadrature::rule(n);
+        assert_eq!(kern.gnode.len(), n);
+        for (j, &i) in kern.gnode.iter().enumerate() {
+            assert_eq!(kern.gauss_of[i], j);
+            assert_eq!(kern.node_s[i], mid * (rule.nodes[j] + 1.0));
+            assert_eq!(kern.weights[i - 1], mid * rule.weights[j]);
+        }
+        let mut state = Vec::new();
+        let law = kern.x_at(&inp, mid, &mut state);
+        let norm: f64 = state.iter().map(|v| v.norm_sqr()).sum();
+        assert!((law - (norm / kern.norm0).ln()).abs() < 1e-13);
+    }
+}

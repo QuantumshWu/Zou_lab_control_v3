@@ -2637,7 +2637,6 @@ impl Kernel {
         let (ns, npp) = (self.lay.ns, self.lay.npp);
         let m = self.points;
         // every node laid: the rule's points, the middle and the end; a node's rests one pass over the states
-        self.spent += COMPLEX * ((m + 2) * ((self.walked.len() + 2) * npp + ns)) as f64;
         {
             let rule = crate::quadrature::rule(m);
             self.g_t.clear();
@@ -2653,12 +2652,17 @@ impl Kernel {
         }
         if s0 < 0.5 * tau && 0.5 * tau < s1 {
             let mid_at = self.times.partition_point(|&t| t < 0.5 * tau);
-            self.times.insert(mid_at, 0.5 * tau);
-            self.weights.insert(mid_at, -1.0);
+            // An odd Gauss rule often samples the exact midpoint. Keep its
+            // quadrature weight and take the state there from the same node.
+            if self.times.get(mid_at) != Some(&(0.5 * tau)) {
+                self.times.insert(mid_at, 0.5 * tau);
+                self.weights.insert(mid_at, -1.0);
+            }
         }
         self.times.push(s1);
         self.weights.push(-2.0);
         let nt = self.times.len();
+        self.spent += COMPLEX * (nt * ((self.walked.len() + 2) * npp + ns)) as f64;
         self.gauss_of.clear();
         self.gauss_of.push(usize::MAX);
         self.gnode.clear();
@@ -3007,7 +3011,7 @@ impl Kernel {
                     self.walk_nodes(inp, 0.0, inp.tau);
                 }
                 self.carry(inp, sa, x);
-                self.spent += COMPLEX * (9 * (self.points + 2) * self.lay.npp) as f64;
+                self.spent += COMPLEX * (9 * (self.node_s.len() - 1) * self.lay.npp) as f64;
                 self.restart_units = carry;
             }
             if self.settle(inp, inp.tau - sa, &mut floor) {
