@@ -4,7 +4,8 @@ import { element } from "./dom.js";
 /** FluentCardDialog: THE chrome every modal wears -- a white rounded card
  * with the DIVIDER edge, no platform frame, centred on the window and kept
  * on it, dragged by its own body.  The page behind is not dimmed (Qt's
- * modal dims nothing); it only stops taking clicks. */
+ * modal dims nothing); it only stops taking clicks.  Its width is decided
+ * once, as it first stands, and kept (`open`). */
 export class Dialog {
   readonly root = element("dialog", "dialog");
   readonly content = element("div", "dialog-content");
@@ -28,6 +29,11 @@ export class Dialog {
   open(): Promise<string> {
     document.body.append(this.root);
     this.root.showModal();
+    // As wide as it first stands -- once the library's own fitting of what it holds is done (number boxes, elided
+    // words, reserved readouts: microtasks and resize observers, all run before its first frame is painted) -- and
+    // kept: what it holds changing afterwards (a value typed, a longer name, a note) never moves its edges. Its height
+    // follows what it holds; the window's edge still bounds it (max-width).
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (this.root.open) this.root.style.width = getComputedStyle(this.root).width; }));
     return new Promise(resolve => { this.answer = resolve; });
   }
 
