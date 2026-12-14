@@ -1791,18 +1791,22 @@ async function loadExample(key:string):Promise<void>{
   // Every example is on D2 and opens on the dynamics page.
   const example=exampleScene(key);view='dynamics';spectral='D2';replaceScene(example,`已加载「${example.name}」`);
 }
-function download(text:string,name:string):void{const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-/** 导出…: the program writes the scene where the operator chooses in its Save dialog, which offers the scene's name in
- * the program's folder and asks before it replaces a file (desktop-native/src/files.rs `export_scene`). Only a file
- * written is said and becomes what later edits are compared with; a cancelled dialog changes nothing. */
-async function exportScene():Promise<void>{
-  if(!plots.connected){note('未连接程序窗口，无法导出场景','error');return;}
-  const name=`${scene.name.replace(/[\\/:*?"<>|]/g,'_').slice(0,100)||'rb87-scene'}.json`,exported=editKey();
+/** A JSON document the page exports (the scene, the solver's failure records), written by the program where the
+ * operator chooses in its Save dialog, `title` its caption: it offers `name` in the program's folder and asks before it
+ * replaces a file (desktop-native/src/files.rs `save_json`). The file written is said, a cancelled dialog says nothing,
+ * what failed is said; true once written. Without the program's window nothing can be saved, and that is said. */
+async function saveJson(title:string,name:string,text:string):Promise<boolean>{
+  if(!plots.connected){note(`未连接程序窗口，无法${title}`,'error');return false;}
   try{
-    const written=(await plots.ask({action:'export_scene',name,text:JSON.stringify(scene,null,2)}) as {path?:string}|null)?.path;
-    if(!written)return;
-    baseline=exported;note(`已导出 ${written.split(/[\\/]/).pop()}`);
-  }catch(error){note(message(error),'error');}
+    const written=(await plots.ask({action:'save_json',title,name,text}) as {path?:string}|null)?.path;
+    if(!written)return false;
+    note(`已导出 ${written.split(/[\\/]/).pop()}`);return true;
+  }catch(error){note(message(error),'error');return false;}
+}
+/** 导出…: the scene, saved as the operator chooses (`saveJson`); once written it is what later edits are compared with. */
+async function exportScene():Promise<void>{
+  const name=`${scene.name.replace(/[\\/:*?"<>|]/g,'_').slice(0,100)||'rb87-scene'}.json`,exported=editKey();
+  if(await saveJson('导出场景',name,JSON.stringify(scene,null,2)))baseline=exported;
 }
 $<HTMLInputElement>('file-input').onchange=async event=>{
   const input=event.target as HTMLInputElement,file=input.files?.[0];if(!file)return;
@@ -1852,7 +1856,7 @@ function emptySpace(target:Element):boolean{
 }
 root.addEventListener('click',event=>{
   const target=event.target as Element;
-  if(target.closest('[data-export-solver-failures]')){download(JSON.stringify(failureRecords,null,2),'rb87-solver-failures.json');return;}
+  if(target.closest('[data-export-solver-failures]')){void saveJson('导出失败记录','rb87-solver-failures.json',JSON.stringify(failureRecords,null,2));return;}
   if(root.classList.contains('scene-open')&&!target.closest('.scene-panel')){root.classList.remove('scene-open');syncLayout();}
   const badge=target.closest<HTMLElement>('[data-clear-label]');if(badge){applyLabels(withLabel(stateLabels,badge.dataset.clearLabel as LabelSlot,undefined));return;}
   const beam=target.closest<HTMLElement>('[data-laser-id]');if(beam){pickLight(beam.dataset.laserId!);return;}
