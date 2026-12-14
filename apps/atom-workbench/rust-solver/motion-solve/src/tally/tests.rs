@@ -89,3 +89,23 @@ fn photons_are_per_counted_atom_a_lost_one_with_its_count_at_the_loss() {
     let none = tally(vec![(trajectory(0, 3.0), outcome(Fate::Failed { t: 0.5, reason: "x".into() }, vec![], 0.0, 0))], &[1.0]);
     assert_eq!(none.photons(1.0), None);
 }
+
+#[test]
+fn the_product_keeps_the_sums_but_stops_recording_pilot_paths() {
+    let run = |i| {
+        let sample = reading(1.0, vec![0.4, 0.6], [0.1, -0.2, 0.3]);
+        (trajectory(i, 2.0), outcome(Fate::Held, vec![sample], 0.0, 0))
+    };
+    let mut measured = Tally::new(vec![1.0], Vec::new(), vec![0.0; 2]);
+    measured.keep_paths();
+    measured.add((0..8).map(run).collect());
+    let snapshot = measured.paths().unwrap().to_vec();
+    measured.add((8..16).map(run).collect());
+    let paths = measured.take_paths().unwrap();
+    assert_eq!(paths.len(), 16);
+    assert!(std::sync::Arc::ptr_eq(&snapshot[0].points, &paths[0].points));
+    measured.add((16..24).map(run).collect());
+    assert!(measured.paths().is_none());
+    let all = tally((0..24).map(run).collect(), &[1.0]);
+    assert_eq!(measured.estimate(1.0, &context()), all.estimate(1.0, &context()));
+}

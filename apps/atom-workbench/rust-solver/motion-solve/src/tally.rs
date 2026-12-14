@@ -75,6 +75,12 @@ impl Tally {
         self.paths.as_deref()
     }
 
+    /// Hand the path samples to the pilot's last model comparison.
+    /// The product still needs all sums, but never records another path.
+    pub fn take_paths(&mut self) -> Option<Vec<Path>> {
+        self.paths.take()
+    }
+
     /// The tally of the schedule's outputs (t = 0 among them), the distributions' samples at the listed outputs.
     pub fn of_schedule(schedule: &Schedule, initial: Vec<f64>) -> Tally {
         let listed = crate::result::listed(schedule.times.len()).into_iter().map(|k| schedule.times[k]).collect();

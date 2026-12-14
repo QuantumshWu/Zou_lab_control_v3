@@ -648,8 +648,7 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let mut candidates = Vec::new();
     let mut previous: Option<PairRead> = None;
     let mut expect: Option<(decide::Way, Vec<(PairLook, f64)>)> = None;
-    let mut last: Option<((f64, usize), Vec<Outputs>, crate::product::Pendings)>;
-    loop {
+    let (last_tau, last_outputs, last_looks) = loop {
         outbox.stage(Stage::Pilot { rung, tau: ladder.rungs[rung] });
         let tau = ladder.rungs[rung];
         let clock = trace::on().then(std::time::Instant::now);
@@ -853,7 +852,6 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
             let step = Settled { tau, rung, step_errors, tally: Tally::default(), groups, short: expected.is_none() };
             candidates.push(Candidate { step, expected, on_read: point, per_run: w_t, worst });
         }
-        last = Some(((tau, groups), outputs, pendings));
         match priced.way {
             Some(decide::Way::Double) => {
                 expect = Some((decide::Way::Double, read.looks.iter().cloned().zip(ahead.double.iter().copied()).collect()));
@@ -863,10 +861,15 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
                 expect = Some((decide::Way::Finer, read.looks.iter().cloned().zip(ahead.finer.iter().copied()).collect()));
                 rung = next.expect("a rung below");
                 previous = (sized && 2.0 * ladder.rungs[rung] == tau).then_some(read);
+                if !sized {
+                    // Only this step can still serve as a companion. Its
+                    // invalid comparison and all coarser offers are gone.
+                    levels.retain(|&key, _| key == tau.to_bits());
+                }
             }
-            Some(decide::Way::Stand) | None => break,
+            Some(decide::Way::Stand) | None => break (tau, outputs, pendings),
         }
-    }
+    };
     // Each rung owns exactly one tally. Use the whole computed prefix,
     // including paths since used as a finer rung's companion. The product
     // starts by rechecking every account on those actual observations.
@@ -883,19 +886,19 @@ pub(crate) fn pilot(runner: &Runner, model: &Model, ladder: &Ladder, scouted: &S
     let looked = {
         let more = &mut reading;
         let clock = std::time::Instant::now();
-        work += more.on(model, chosen.tau, chosen.tally.paths().expect("each level keeps its paths"), &mut || outbox.beat());
+        let paths = chosen.tally.take_paths().expect("each level keeps its paths");
+        work += more.on(model, chosen.tau, &paths, &mut || outbox.beat());
         let stood = chosen.tally.runs.len();
         let accounting = Accounting { model, errors: None, settled: Some(&chosen) };
         // The stood level's outputs and looks: the last level's made already where it is that one (its tally the same
         // runs); handed to the product's first ledger.
-        let looked = match last.take() {
-            Some((at, outputs, pendings)) if at == (chosen.tau, chosen.tally.groups()) => crate::product::Looked { outputs, pendings },
-            _ => {
-                let (outputs, w) = chosen.tally.outputs(schedule);
-                work += w;
-                let pendings = crate::product::Pendings::new(schedule, model, &chosen.tally, &outputs, setup.hbar_over_mass);
-                crate::product::Looked { outputs, pendings }
-            }
+        let looked = if chosen.tau == last_tau {
+            crate::product::Looked { outputs: last_outputs, pendings: last_looks }
+        } else {
+            let (outputs, w) = chosen.tally.outputs(schedule);
+            work += w;
+            let pendings = crate::product::Pendings::new(schedule, model, &chosen.tally, &outputs, setup.hbar_over_mass);
+            crate::product::Looked { outputs, pendings }
         };
         let rebook = looked.pendings.rebook(&accounting, &chosen.tally);
         let price = |account: &ModelAccount| crate::product::stop_count(&rebook.with(account), stood, stood);

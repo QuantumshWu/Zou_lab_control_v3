@@ -104,7 +104,9 @@ fn tolerance() -> f64 {
 pub(crate) struct Path {
     pub number: u64,
     /// (t, r, κ) at each output after t = 0 it is held at: the first so many, ascending.
-    pub points: Vec<(f64, Vec3, Vec3)>,
+    /// The tally owns the same samples the error measurement reads.
+    /// Growing the ensemble or revisiting a rung only copies the handle.
+    pub points: std::sync::Arc<[(f64, Vec3, Vec3)]>,
     /// Where it was lost: it counts zero at the outputs from then on.
     pub lost: Option<f64>,
 }
@@ -730,7 +732,7 @@ impl Reading {
         let mut work = Work::default();
         let mut frozen = Vec::new();
         if let Some(f) = &f_model {
-            let paths: Vec<Path> = starts.iter().map(|&(r, kappa)| Path { number: 0, points: vec![(0.0, r, kappa)], lost: None }).collect();
+            let paths: Vec<Path> = starts.iter().map(|&(r, kappa)| Path { number: 0, points: [(0.0, r, kappa)].into(), lost: None }).collect();
             let made = read_paths(g_model, f, whole.as_ref(), setup.hbar_over_mass, &paths, 0);
             work += made.point_work;
             frozen.extend(made.read.into_iter().flatten().flatten().map(|(_, z)| z));
