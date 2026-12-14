@@ -87,7 +87,7 @@ export class Plots {
   /** Setting's Save figure…: the desktop's Save figure rows for `panel` -- its picture as shown and the archive of
    * its data, which the lab desktop's Figure Viewer opens. The folder starts as the program's (`figure_folder`). */
   private async save(panel:string):Promise<void>{
-    const dialog=new Dialog('Save figure'),rows=new SaveFigure(this.transport,panel,false);
+    const dialog=new Dialog('Save figure'),rows=new SaveFigure(this.transport,panel);
     const folder=await this.transport.request({action:'figure_folder'}).then(answer=>String((answer as {path?:string}|null)?.path??''),()=>'');
     rows.update(folder,panel,true);
     dialog.content.append(rows.rows);dialog.actions.append(rows.command.root);dialog.addAction('Close','close');

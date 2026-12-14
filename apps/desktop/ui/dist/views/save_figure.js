@@ -33,12 +33,11 @@ export class SaveFigure {
     stamp = stampNow();
     panelName = "";
     canSave = false;
-    /** `panel`: the panel the document saves. `browse`: whether the host has a folder dialog (Browse…). */
-    constructor(transport, panel, browse = true) {
+    /** `panel`: the panel the document saves. */
+    constructor(transport, panel) {
         this.transport = transport;
         this.panel = panel;
         this.directory = new PathEdit(() => this.updateSave(), () => void this.chooseDirectory());
-        this.directory.browse.hidden = !browse;
         this.autoName = switchButton(on => { setChecked(this.autoName, on); this.updateSave(); }, "Auto-name");
         setChecked(this.autoName, true);
         this.name.type = "text";

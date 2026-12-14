@@ -435,8 +435,7 @@ export class TaskConsoleView {
             const grid = element("div", "form");
             for (const spec of fields) {
                 answers[spec.name] = spec.value;
-                const field = new Field(`request-${row.node_id}`, spec, { commit: value => { answers[spec.name] = value; queueMicrotask(() => field.update({ ...spec, value })); return 0; },
-                    browse: ask => this.ctx.transport.choosePath(ask) });
+                const field = new Field(`request-${row.node_id}`, spec, { commit: value => { answers[spec.name] = value; queueMicrotask(() => field.update({ ...spec, value })); return 0; } });
                 grid.append(field.root);
             }
             dialog.content.append(grid);

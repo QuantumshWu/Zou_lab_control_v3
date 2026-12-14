@@ -119,7 +119,8 @@ export type FieldHandlers = {
   /** The operator picked another spelling of the unit: the request id the
    * re-projected row will carry, or nothing when the owner re-projects it itself. */
   unit?(unit: string, spec: FieldSpec): number | void;
-  /** A path's Browse…: the window's native dialog (Transport.choosePath); without it a path is typed. */
+  /** A path's Browse…, where the owner starts or answers it otherwise (a node's workspace folders); without it,
+   * the page's own dialog ([`choosePathsWith`]). */
   browse?(ask: PathAsk): Promise<string | null>;
   /** A path's Refresh: read its file again. */
   refresh?(spec: FieldSpec): void;
@@ -132,6 +133,12 @@ export type FieldHandlers = {
  * it) and whether it picks a folder. */
 /** `save`: a file to write (the Save dialog, which asks before it overwrites one). */
 export type PathAsk = { title: string; filter?: string; start: string; folder?: string; dir?: boolean; save?: boolean };
+
+/** The page's own file dialog: its host's (Transport.choosePath, one per page), set once the page has one. A path
+ * field always offers Browse…; its owner gives its own (FieldHandlers.browse) only to start or answer it otherwise.
+ * Until a host is set, Browse… answers nothing, as a cancelled dialog does. */
+let pageDialog: (ask: PathAsk) => Promise<string | null> = () => Promise.resolve(null);
+export function choosePathsWith(choose: (ask: PathAsk) => Promise<string | null>): void { pageDialog = choose; }
 
 /** One shape for both owners: a workbench field says `required` and
  * `blank_label` (v2 FormFieldProps), a panel control `allow_none` and
@@ -209,10 +216,9 @@ export class Field {
       this.input = this.buildSelect();
       this.cell.append(this.input);
     } else if (spec.kind === "path") {
-      // FluentPathEdit: a typed path, Browse… (the owner's dialog) and, for a file whose content is read, Refresh.
+      // FluentPathEdit: a typed path, Browse… (the owner's dialog, else the page's) and, for a file whose content is read, Refresh.
       const path = this.path = new PathEdit(text => this.submit(text === "" && this.spec.allow_none ? null : text), () => this.browse(),
         () => this.handlers.refresh?.(this.spec), Boolean(spec.refreshable));
-      path.browse.hidden = !handlers.browse;
       this.input = path.input;
       this.cell.append(path.root);
     } else {
@@ -514,10 +520,10 @@ export class Field {
     this.submit(value);
   }
 
-  /** Browse…: the owner's native dialog, starting at the path's text; a pick is the new value. */
+  /** Browse…: the owner's native dialog, else the page's, starting at the path's text; a pick is the new value. */
   private browse(): void {
     const spec = this.spec;
-    void this.handlers.browse?.({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path!.value, folder: spec.directory, dir: spec.mode === "dir" })
+    void (this.handlers.browse ?? pageDialog)({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path!.value, folder: spec.directory, dir: spec.mode === "dir" })
       .then(chosen => { if (chosen !== null) { this.path!.value = chosen; this.submit(chosen); } });
   }
 

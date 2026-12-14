@@ -5,7 +5,7 @@
 // Each window numbers its commands from its own base, and answers to
 // another window's commands are not this window's to show.
 import type { Command, Frame, MapInfo, State } from "./protocol.js";
-import type { PathAsk } from "./fluent/index.js";
+import { choosePathsWith, type PathAsk } from "./fluent/index.js";
 import type { CaptionState } from "./title_bar.js";
 
 export type SharedBuffer = { additionalData: MapInfo | string; getBuffer(): ArrayBuffer };
@@ -89,6 +89,8 @@ export class Transport {
 
   constructor(private readonly firstRequest = 1) {
     this.nextRequest = firstRequest;
+    // This page's path fields browse with this page's host (one transport a page).
+    choosePathsWith(ask => this.choosePath(ask));
     if (!this.connected) this.lastError = "Open this interface in the ZLC desktop application.";
   }
 

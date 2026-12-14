@@ -568,7 +568,6 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 .pulse-subpulse-row > .pulse-label > * { grid-area: 1 / 1; }
 .pulse-subpulse-row > .pulse-label > .sizer { visibility: hidden; height: 0; }
 .pulse-subpulse-row > select { flex: 1; min-width: var(--pulse-context-min-w); }
-.pulse-subpulse-row > input { flex: 1; min-width: 0; }
 .pulse-subpulse-head .pulse-inline > .row-line { flex: 1; min-width: 0; }
 .pulse-subpulse-toolbar { flex: none; }
 .pulse-subpulse-toolbar > select { flex: none; width: auto; min-width: var(--pulse-hidden-min-w); max-width: var(--pulse-hidden-max-w); }

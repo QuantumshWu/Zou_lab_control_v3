@@ -28,6 +28,11 @@ export function firstStep(spec) {
         : Number(Number(numberText(spec.value)).toPrecision(12));
     return Number.isFinite(shown) && shown !== 0 ? 10 ** -decimals(shown) : 1;
 }
+/** The page's own file dialog: its host's (Transport.choosePath, one per page), set once the page has one. A path
+ * field always offers Browse…; its owner gives its own (FieldHandlers.browse) only to start or answer it otherwise.
+ * Until a host is set, Browse… answers nothing, as a cancelled dialog does. */
+let pageDialog = () => Promise.resolve(null);
+export function choosePathsWith(choose) { pageDialog = choose; }
 /** One shape for both owners: a workbench field says `required` and
  * `blank_label` (v2 FormFieldProps), a panel control `allow_none` and
  * `placeholder`; each is read as the other. */
@@ -107,9 +112,8 @@ export class Field {
             this.cell.append(this.input);
         }
         else if (spec.kind === "path") {
-            // FluentPathEdit: a typed path, Browse… (the owner's dialog) and, for a file whose content is read, Refresh.
+            // FluentPathEdit: a typed path, Browse… (the owner's dialog, else the page's) and, for a file whose content is read, Refresh.
             const path = this.path = new PathEdit(text => this.submit(text === "" && this.spec.allow_none ? null : text), () => this.browse(), () => this.handlers.refresh?.(this.spec), Boolean(spec.refreshable));
-            path.browse.hidden = !handlers.browse;
             this.input = path.input;
             this.cell.append(path.root);
         }
@@ -486,10 +490,10 @@ export class Field {
         }
         this.submit(value);
     }
-    /** Browse…: the owner's native dialog, starting at the path's text; a pick is the new value. */
+    /** Browse…: the owner's native dialog, else the page's, starting at the path's text; a pick is the new value. */
     browse() {
         const spec = this.spec;
-        void this.handlers.browse?.({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path.value, folder: spec.directory, dir: spec.mode === "dir" })
+        void (this.handlers.browse ?? pageDialog)({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path.value, folder: spec.directory, dir: spec.mode === "dir" })
             .then(chosen => { if (chosen !== null) {
             this.path.value = chosen;
             this.submit(chosen);

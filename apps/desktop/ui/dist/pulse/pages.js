@@ -1,7 +1,7 @@
 // The Pulse Editor's other pages: Preview (the native pulse timeline),
 // Scan, Value Config, Subpulse Config and Target (v2 preview_view,
 // scan_view, config_view, component_view, target_view).
-import { ComboBox, EditableCombo, Menu, SpinBox, command, element, setChecked, setMiddle, setState, setText, setTitle, switchButton, token } from "../fluent/index.js";
+import { ComboBox, EditableCombo, Menu, PathEdit, SpinBox, command, element, setChecked, setMiddle, setState, setText, setTitle, switchButton, token } from "../fluent/index.js";
 import { Strip } from "./edit.js";
 import { CanvasPointer } from "../views/pointer.js";
 import { Drawn, RepeatsBox, TextBox, editCommand } from "./widgets.js";
@@ -535,7 +535,6 @@ export class SubpulsePage {
     commands;
     fileRow = element("div", "pulse-inline pulse-subpulse-row");
     sourcePath;
-    browse;
     pathLine = element("p", "row-line elided");
     scope = element("p", "row-line elided");
     status = element("span", "status-text ink");
@@ -569,18 +568,18 @@ export class SubpulsePage {
             return node;
         };
         top.append(label("Subpulse"), this.choose.root, ...Object.values(this.commands).map(button => button.root));
-        this.sourcePath = new TextBox(text => {
+        // FluentPathEdit: the typed path, or Browse…, whose dialog the host shows for this source (it starts at its file).
+        this.sourcePath = new PathEdit(text => {
             const record = this.record();
-            if (record && text.trim() !== record.path)
-                send({ action: "pulse_subpulse", op: "source", component_id: record.component_id, source: record.source, path: text.trim() }, "Choosing the Subpulse file…");
-        });
-        this.sourcePath.root.placeholder = "Choose a Subpulse file";
-        this.browse = command("Browse…", () => {
+            if (record && text !== record.path)
+                send({ action: "pulse_subpulse", op: "source", component_id: record.component_id, source: record.source, path: text }, "Choosing the Subpulse file…");
+        }, () => {
             const record = this.record();
             if (record)
                 send({ action: "pulse_subpulse", op: "source", component_id: record.component_id, source: record.source, browse: true }, "Choosing the Subpulse file…");
         });
-        this.fileRow.append(label("Subpulse file"), this.sourcePath.root, this.browse.root);
+        this.sourcePath.input.placeholder = "Choose a Subpulse file";
+        this.fileRow.append(label("Subpulse file"), this.sourcePath.root);
         this.hint.append(this.scope, this.status);
         head.append(top, this.fileRow, this.pathLine, this.hint);
         // The schedule's own commands stand above its scrolling body (embedded PulseScheduleView.toolbar).
@@ -617,10 +616,12 @@ export class SubpulsePage {
         const record = this.record();
         this.fileRow.hidden = !record;
         if (record) {
-            if (document.activeElement !== this.sourcePath.root)
-                this.sourcePath.show(record.path, !page.busy);
-            setTitle(this.sourcePath.root, record.path || "Choose a Subpulse file");
-            this.browse.disabled = page.busy;
+            if (document.activeElement !== this.sourcePath.input) {
+                this.sourcePath.value = record.path;
+                this.sourcePath.input.disabled = page.busy;
+            }
+            setTitle(this.sourcePath.input, record.path || "Choose a Subpulse file");
+            this.sourcePath.browse.disabled = page.busy;
             setText(this.status, record.status);
             setTitle(this.status, record.status);
             setState(this.status, record.word);

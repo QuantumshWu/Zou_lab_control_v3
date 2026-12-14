@@ -1,3 +1,4 @@
+import { choosePathsWith } from "./fluent/index.js";
 /** Words a shared view says when something would change the instrument. */
 const READ_ONLY = "This is a shared view: only the experiment computer changes anything.";
 const ENVELOPE = new Set(["type", "request", "error", "result", "changes"]);
@@ -59,6 +60,8 @@ export class Transport {
     constructor(firstRequest = 1) {
         this.firstRequest = firstRequest;
         this.nextRequest = firstRequest;
+        // This page's path fields browse with this page's host (one transport a page).
+        choosePathsWith(ask => this.choosePath(ask));
         if (!this.connected)
             this.lastError = "Open this interface in the ZLC desktop application.";
     }
