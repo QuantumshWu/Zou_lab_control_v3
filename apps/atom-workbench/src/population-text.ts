@@ -11,6 +11,8 @@ export function populationValue(p:number):string {
   const rounded=Math.round(p*10000)/100;
   return `${Object.is(rounded,-0)?'0.00':rounded.toFixed(2)}%`;
 }
+/** The widest a population reads (it lies between 0 and 1, or is not known): a population's readout keeps their room. */
+export const POPULATION_WIDEST=[populationValue(1),populationValue(NaN)];
 function digits(n:number):string{return String(Number(n.toPrecision(6)));}
 export function populationSamplingInfo(result:{timesUs:readonly number[]}):string {
   if(result.timesUs.length<2)return '没有时间演化采样。';

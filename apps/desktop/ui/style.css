@@ -285,6 +285,8 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .gallery-item { display: flex; flex-direction: column; align-items: flex-start; }
 .gallery-name { line-height: var(--font-line); }
 .gallery-elide { display: block; width: var(--kind-combo-w); }
+/* The Readout sample sits where the eliding label does: as wide, so it shows its middle elided (a readout's width is its place's). */
+.gallery-item > .readout-edit { width: var(--kind-combo-w); }
 .gallery-info { width: calc(var(--label-min) + var(--info-pane-extra)); height: var(--gallery-info-h); }
 .gallery-tabs { width: calc(2 * var(--signal-combo-w)); }
 .gallery-tabs .note { padding: var(--card-pad) var(--window-pad); }

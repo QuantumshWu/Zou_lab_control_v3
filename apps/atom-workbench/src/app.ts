@@ -12,6 +12,7 @@ import {StatusStrip,type StatusWord} from '../../desktop/ui/src/fluent/status.js
 import {TabWidget} from '../../desktop/ui/src/fluent/tabs.js';
 import {Menu} from '../../desktop/ui/src/fluent/menu.js';
 import {setMiddle} from '../../desktop/ui/src/fluent/elide.js';
+import {reserveReadout} from '../../desktop/ui/src/fluent/readout.js';
 import {formulaMarkup,readTextAsMath} from '../../desktop/ui/src/fluent/math.js';
 import {renderToString} from 'katex';
 import {drawBadges} from '../../desktop/ui/src/fluent/badge.js';
@@ -52,7 +53,7 @@ import {ScanSection} from './scan-section.js';
 import {SCAN_SIGNALS} from './scan.js';
 import {incidentTransitions,laserEmits,laserReferenceStateId,referenceBeam,setLaserReferenceState,transitionEndpoints} from './transition-view.js';
 import {escapeHtml as esc,levelsChart,number} from './charts.js';
-import {REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
+import {POPULATION_WIDEST,REFERENCE_WORDS,populationSamplingInfo,populationValue} from './population-text.js';
 import {renderSpace3D,type SpaceSelection,type SpaceViewName} from './space3d.js';
 import {laserColour} from './identity.js';
 import {LOSS_CURVE,PLOT_LABELS,POPULATION_GROUPS,populationDisplayIds,withPopulationGroups} from './population-selection.js';
@@ -1606,7 +1607,7 @@ function renderDynamics(a:Analysis):void{
   // Without a time evolution: the long-time populations where the result has them (the populations' view), else what is awaited.
   if(!evolved||(shown!=='populations'&&!motion)){
     plotPlace(shown==='populations'&&result?.mean.converged?`<div class="empty-state"><div><p>${esc(meanSymbol(raw))}</p><div class="form solver-readouts">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}</span><span class="readout-edit">${populationValue(result.mean.populations?.[id]??0)}</span>`).join('')}</div></div></div>`:waiting);
-    caption('');return;
+    reservePopulations($('population-chart'));caption('');return;
   }
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>');caption('');return;}
   // The result's Datasets, every one of them whatever the view; a distribution's are its last listed time and,
@@ -1639,8 +1640,11 @@ function renderDynamics(a:Analysis):void{
   const long=mean?`<div class="form solver-readouts" id="population-mean" aria-label="${esc(symbol)}" title="时刻 T 的相位平均布居，不是瞬时布居">${ids.map(id=>`<span class="field-label">${esc(labels[id]??id)}${id===singleInitialId()?'<span class="initial-tag">初态</span>':''}</span><span class="readout-edit">${populationValue(mean.populations![id]??NaN)}</span>`).join('')}</div>`+
     (mean.withinTolerance?'':note(mean.estimatedError===null?`${esc(symbol)} 误差${UNREAD}`:`${esc(symbol)} 误差超标，目标 ${esc(errorPercent(MEAN_TOLERANCE))}`)):'';
   const tolerance=resultTolerance(raw!),beyond=outsideRuns(sampleBeyond(raw!)).length>0&&!!sampleErrors(raw!),unread=sampleUnread(raw!).some(Boolean);
-  caption(long+accuracy(outside,beyond?`误差 &gt; ${errorPercent(tolerance)}`:'',unread?`误差${UNREAD}`:''));
+  caption(long+accuracy(outside,beyond?`误差 &gt; ${errorPercent(tolerance)}`:'',unread?`误差${UNREAD}`:''));reservePopulations($('population-caption'));
 }
+/** The long-time populations' readouts in `host` keep the room of the widest a population reads: their row is as wide
+ * as they are, and a readout's width is never its text's (fluent.css .readout-edit). */
+function reservePopulations(host:HTMLElement):void{for(const node of host.querySelectorAll<HTMLElement>('.solver-readouts .readout-edit'))reserveReadout(node,POPULATION_WIDEST);}
 /** The 沿 B shortcut the selected light's direction is now wears the active face. */
 function refreshDirectionStates():void{
   const current=selectedLight()??(selection.kind==='field'?scene.fields.find(f=>f.id===selection.id):undefined);if(!current)return;

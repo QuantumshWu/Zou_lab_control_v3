@@ -2,9 +2,12 @@ import { element } from "./dom.js";
 import { fontOf, measurer, setMiddle } from "./elide.js";
 
 /** FluentReadoutEdit: a read-only but selectable value -- plain TEXT ink on
- * the surface, no box, its text starting where a field's text starts.  A
- * value too long for its row is elided in the MIDDLE; the tooltip has it
- * all.  `flush` starts it at its own edge (a value that continues a line). */
+ * the surface, no box, its text starting where a field's text starts.  As a
+ * read-only QLineEdit, its width is its place's, never its text's: a value
+ * too long for it is elided in the MIDDLE (again whenever its width changes);
+ * the tooltip has it all.  Where its place is its own width (a toolbar, a
+ * row sized by what it holds) it keeps room for the widest value it can say
+ * (`reserve`).  `flush` starts it at its own edge (a value that continues a line). */
 export class Readout {
   readonly root = element("span", "readout-edit");
   private full = "";
@@ -24,23 +27,26 @@ export class Readout {
     setMiddle(this.root, text, "none");
   }
 
-  private samples: readonly string[] = [];
-  private sizing: ResizeObserver | null = null;
-  /** As wide as the widest of `samples` (the widest values it can show: "4096 / 4096"), so a value with fewer
-   * digits, or another unit, never moves what stands after it; measured in its own font once it is laid out. */
-  reserve(samples: readonly string[]): this {
-    this.samples = samples;
-    this.sizing ??= new ResizeObserver(() => this.fit());
-    this.sizing.observe(this.root);
-    return this;
-  }
-  private fit(): void {
-    if (!this.samples.length || !this.root.isConnected) return;
-    const style = getComputedStyle(this.root), measure = measurer(fontOf(style));
-    const inset = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
-    const width = `${Math.ceil(Math.max(...this.samples.map(measure)) + inset)}px`;
-    if (this.root.style.minWidth !== width) this.root.style.minWidth = width;
-  }
+  /** As wide as the widest of `samples` ([`reserveReadout`]). */
+  reserve(samples: readonly string[]): this { reserveReadout(this.root, samples); return this; }
+}
+
+const reserved = new WeakMap<HTMLElement, readonly string[]>();
+const sizing = new ResizeObserver(entries => { for (const entry of entries) fitReserved(entry.target as HTMLElement); });
+/** A readout (`.readout-edit`, a Readout's root or one a page wrote) as wide as the widest of `samples` (the widest
+ * values it can show: "4096 / 4096"), so a value with fewer digits, or another unit, never moves what stands after
+ * it; measured in its own font once it is laid out, and again when its box changes. */
+export function reserveReadout(node: HTMLElement, samples: readonly string[]): void {
+  if (!reserved.has(node)) sizing.observe(node);
+  reserved.set(node, samples);
+}
+function fitReserved(node: HTMLElement): void {
+  const samples = reserved.get(node);
+  if (!samples?.length || !node.isConnected) return;
+  const style = getComputedStyle(node), measure = measurer(fontOf(style));
+  const inset = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  const width = `${Math.ceil(Math.max(...samples.map(measure)) + inset)}px`;
+  if (node.style.minWidth !== width) node.style.minWidth = width;
 }
 
 /** A multi-line readout: wraps anywhere (a path, a traceback), selectable. */

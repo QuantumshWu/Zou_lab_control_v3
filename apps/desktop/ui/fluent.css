@@ -601,12 +601,16 @@ dialog.dialog::backdrop { background: transparent; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: var(--dialog-gap); }
 
 /* ---------- FluentReadoutEdit / FluentReadoutMultiline ------------------ */
+/* A read-only QLineEdit: its width is its place's (a form's column, a flex share, or what reserve() keeps for the
+ * widest value it can say), never its text's -- a longer value gives up its middle (readout.ts), it widens nothing. */
 .readout-edit {
-  display: flex; align-items: center; min-width: 0; height: var(--control);
+  display: flex; align-items: center; min-width: 0; height: var(--control); contain: inline-size;
   padding: 0 var(--field-text-inset) var(--cap-lift); overflow: hidden; white-space: nowrap;
   color: var(--text); -webkit-user-select: text; user-select: text; cursor: text;
 }
 .readout-edit.flush { padding-left: 0; }
+/* In a form's row it takes the field column, as a QLineEdit does in a QFormLayout. */
+.field-control > .readout-edit { flex: 1 1 0; }
 /* FluentReadoutMultiline: its document margin (PADDING_V) above and below the lines. */
 .readout-text { white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; cursor: text; padding: var(--q) 0; }
 
