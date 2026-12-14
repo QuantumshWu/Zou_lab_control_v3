@@ -979,21 +979,23 @@ fn inverse(ns: usize, wk: &mut Work) {
 /// maximum is the same value in any order, and NaN where any entry is NaN, as `larger` gives.
 pub(crate) fn force_scale(grads: &[[&[C64]; 3]]) -> f64 {
     let mut top = [0.0f64; LANES];
-    let mut nan = false;
+    let mut flags = [0u64; LANES];
     for m in grads.iter().flat_map(|g| g.iter()) {
-        for c in m.chunks(LANES) {
-            for (t, z) in top.iter_mut().zip(c) {
-                let q = z.norm_sqr();
-                nan |= q.is_nan();
-                *t = t.max(q);
+        let mut chunks = m.chunks_exact(LANES);
+        for c in &mut chunks {
+            for i in 0..LANES {
+                let q = c[i].norm_sqr();
+                flags[i] |= q.is_nan() as u64;
+                top[i] = top[i].max(q);
             }
         }
+        for (i,z) in chunks.remainder().iter().enumerate() {
+            let q = z.norm_sqr();
+            flags[i] |= q.is_nan() as u64;
+            top[i] = top[i].max(q);
+        }
     }
-    if nan {
-        f64::NAN
-    } else {
-        top.into_iter().fold(0.0, larger).sqrt()
-    }
+    if flags.into_iter().any(|f| f != 0) { f64::NAN } else { top.into_iter().fold(0.0, larger).sqrt() }
 }
 
 /// The smallest Legendre degree L with Σ_{l ≥ L}(2l + 1)|j_l(κ)| ≤ tol (`quadrature::tail`): how far e^{iκt} on

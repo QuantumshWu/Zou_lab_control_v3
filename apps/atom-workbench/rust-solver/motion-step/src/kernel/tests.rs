@@ -1111,3 +1111,17 @@ fn packed_ranks_keep_every_bit_and_the_input_order_on_ties() {
         }
     }
 }
+
+#[test]
+fn the_force_scale_keeps_tail_entries_and_propagates_nan() {
+    let v = [C64::ONE, c(0.0, -3.0), c(1.0, -2.0), c(3.0, 4.0), c(-5.0, 12.0), c(15.0, 8.0)];
+    for n in 0..=v.len() {
+        let expected = v[..n].iter().map(|z| z.norm_sqr()).fold(0.0, larger).sqrt();
+        assert_eq!(force_scale(&[[&[], &v[..n], &[]]]), expected);
+    }
+    for i in 0..v.len() {
+        let mut x = v;
+        x[i].re = f64::NAN;
+        assert!(force_scale(&[[&x, &v, &v]]).is_nan());
+    }
+}
