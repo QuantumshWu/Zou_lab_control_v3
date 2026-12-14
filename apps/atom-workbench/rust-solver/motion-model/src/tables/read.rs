@@ -1585,6 +1585,39 @@ mod tests {
         Point { r: [0.0; 3], kappa: [0.0; 3], t: 0.0, s, grad_s: [0.1, 0.0, 0.0], factors: vec![(x, [C64::new(0.2, 0.0), C64::ZERO, C64::ZERO])], coefficients: vec![1.0], members: vec![vec![0.0], vec![0.0]], tweezer_delta: 0.0, tweezer_terms: 0 }
     }
 
+    #[test]
+    fn an_extra_lean_range_packs_the_matching_terms_and_preserves_the_tail_bounds() {
+        let (mut fold, mut tables) = bought(4);
+        fold.families[0].rank = 3;
+        fold.families[1].rank = 2;
+        let (rw, rz) = ranks(&fold, 0);
+        assert_eq!((rw, rz), (2, 3));
+        let m = tables.pieces[0].m;
+        let p = tables.segments[0].padded;
+        let len = rw * rz * tables.held * m * 2 * p;
+        tables.segments[0].offset = vec![0, len];
+        tables.segments[0].coef = (0..len).map(|i| i as f64 + 0.25).collect();
+        let full = lean_build(&fold, &tables, 0, 0, 0, 4);
+        let extra = lean_build(&fold, &tables, 0, 0, 1, 3);
+        assert_eq!((extra.kept, extra.padded, extra.terms), (1, 4, 12));
+        for j in 1..3 {
+            for pair in 0..rw * rz {
+                // Coefficients are consumed by order then pair, error bounds by pair then order.
+                let term = (j - 1) * rw * rz + pair;
+                let original = pair * tables.held + j;
+                assert_eq!(extra.err[pair * 2 + (j - 1)], full.err[original]);
+                for d in 0..extra.m {
+                    for part in 0..2 {
+                        let dst = ((term * extra.m + d) * 2 + part) * extra.padded;
+                        let src = ((original * m + d) * 2 + part) * p;
+                        assert_eq!(extra.coef[dst], tables.segments[0].coef[src] as f32);
+                        assert_eq!(&extra.coef[dst + 1..dst + 4], &[0.0; 3]);
+                    }
+                }
+            }
+        }
+    }
+
     /// The table node's generator equals the exact fold's value Re(φ·ψ·L R(z₀ − shift) U) within its deviation (times
     /// its most), at exactly J and at the share; below the tables it is refused.
     #[test]
@@ -1660,6 +1693,62 @@ pub(crate) fn tails_at(fold: &FoldPlan, point: &Point, sc: &TableScratch, j: usi
 mod direct_tests {
     use super::*;
 
+    /// Evaluate the same ten real sums with scalar FMA in J-major order.
+    /// Include several tiles, a partially populated tail and reused output.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    fn tiled_f32_matches_the_scalar_chebyshev_and_gradient_sums() {
+        let z = |i: usize| C64::new((i * 19 % 17) as f64 / 7.0 - 1.1, (i * 43 % 23) as f64 / 9.0 - 1.2);
+        let (t, dt) = ([1.0, -0.375, -0.71875], [0.0, 3.0, -4.5]);
+        for (m, kept, nj, pairs) in [(1, 1, 1, 1), (2, 15, 2, 3), (3, 34, 2, 9), (3, 64, 3, 3)] {
+            let p = (kept + 3) / 4 * 4;
+            let count = nj * pairs;
+            let mut table = vec![0.0f32; 2 * m * p * count];
+            let mut expected = vec![0.0f64; 10 * p];
+            let mut terms = Vec::new();
+            for j in 0..nj {
+                for k in 0..pairs {
+                    let index = k * nj + j;
+                    let term = Term { index, c: z(index), grad: std::array::from_fn(|i| z(7 * i + index + 1)) };
+                    for e in 0..kept {
+                        let (mut x, mut y) = (C64::ZERO, C64::ZERO);
+                        for d in 0..m {
+                            let v = z(index * 13 + e * 31 + d);
+                            let re = if e == 0 { -0.0 } else { v.re as f32 };
+                            let im = v.im as f32;
+                            let at = ((e / 4 * count + terms.len()) * m + d) * 8 + e % 4;
+                            table[at] = re;
+                            table[at + 4] = im;
+                            for (a, f) in [(&mut x, t[d]), (&mut y, dt[d])] {
+                                a.re = (re as f64).mul_add(f, a.re);
+                                a.im = (im as f64).mul_add(f, a.im);
+                            }
+                        }
+                        for (row, c) in [term.c, term.c, term.grad[0], term.grad[1], term.grad[2]].into_iter().enumerate() {
+                            let a = if row == 1 { y } else { x };
+                            let q = 2 * row * p + e;
+                            expected[q] = c.re.mul_add(a.re, (-c.im).mul_add(a.im, expected[q]));
+                            expected[q + p] = c.re.mul_add(a.im, c.im.mul_add(a.re, expected[q + p]));
+                        }
+                    }
+                    terms.push(term);
+                }
+            }
+            let mut got = vec![f64::NAN; 10 * p];
+            // SAFETY: table, terms, basis and output sizes are constructed above.
+            unsafe {
+                if m == 3 {
+                    lean_f32_lanes::<3>(&table, m, p, &t, &dt, &terms, &mut got);
+                } else {
+                    lean_f32_lanes::<0>(&table, m, p, &t, &dt, &terms, &mut got);
+                }
+            }
+            for (i, (v, w)) in got.iter().zip(&expected).enumerate() {
+                assert_eq!(v.to_bits(), w.to_bits(), "m={m}, element {i}");
+            }
+        }
+    }
+
     /// D6's vector sums against the plain sums element by element: on odd and even counts, one basis vector and more
     /// than a block of them, equal to rounding (relative 1e-14 of the largest).
     #[test]
@@ -1708,7 +1797,7 @@ mod direct_tests {
 }
 
 /// The lean node's table (`crate::lean`) of one segment for one piece at the terms j0..j: the elements that have a place and a nonzero
-/// coefficient, contiguous, single precision, `[term][d][re | im][kept_padded]`, term = (k′·r_z + k)·J + j; per kept
+/// coefficient, contiguous, single precision, `[tile][term][d][re | im][4]` in the same J-major order as lean_lay; per kept
 /// element its target, place and conjugate place.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LeanSeg {
@@ -1717,6 +1806,7 @@ pub(crate) struct LeanSeg {
     terms: usize,
     m: usize,
     coef: Vec<f32>,
+    finite: bool,
     dest: Vec<(u8, u32, u32)>,
     /// Per term [value, slope] the largest over the segment's placed elements of Σ_{d ≥ m'} |a_d| and
     /// Σ_{d ≥ m'} d²|a_d|·2/(b − a) (the degrees cut) plus u·Σ_{d < m'} the same (the f32 table, u = 2⁻²⁴).
@@ -1762,11 +1852,15 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
     let mut coef = vec![0.0f32; terms * m * 2 * kp];
     for kk in 0..rw * rz {
         for jj in j0..j {
-            let (src, dst) = (old_term(kk, jj) * term_span, (kk * nj + jj - j0) * m * 2 * kp);
+            let src = old_term(kk, jj) * term_span;
+            // Pack in evaluation order. Only the coefficient table changes
+            // layout. The error bounds below retain their pair-major order.
+            let term = (jj - j0) * rw * rz + kk;
             for d in 0..m {
                 for (i, &e) in keep.iter().enumerate() {
-                    coef[dst + d * 2 * kp + i] = table[src + d * 2 * padded + e] as f32;
-                    coef[dst + d * 2 * kp + kp + i] = table[src + d * 2 * padded + padded + e] as f32;
+                    let at = (((i / 4) * terms + term) * m + d) * 8 + i % 4;
+                    coef[at] = table[src + d * 2 * padded + e] as f32;
+                    coef[at + 4] = table[src + d * 2 * padded + padded + e] as f32;
                 }
             }
         }
@@ -1793,7 +1887,8 @@ fn lean_build(fold: &FoldPlan, tables: &Tables, piece: usize, k: usize, j0: usiz
             err[kk * nj + jj - j0] = top;
         }
     }
-    LeanSeg { kept, padded: kp, terms, m, coef, dest, err }
+    let finite = coef.iter().all(|v| v.is_finite());
+    LeanSeg { kept, padded: kp, terms, m, coef, dest, err, finite }
 }
 
 /// The lean node's D7 and D10 (`crate::lean`): the terms jfrom..jk per kind [generator, jump] of every non-lift segment
@@ -1832,8 +1927,10 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
         if ls.kept == 0 {
             continue;
         }
-        acc.clear();
-        acc.resize(10 * kp, 0.0);
+        // The kernel writes all ten rows, including the padded lanes.
+        if acc.len() < 10 * kp {
+            acc.resize(10 * kp, 0.0);
+        }
         let mut terms = std::mem::take(&mut sc.terms);
         terms.clear();
         for jj in j0..j {
@@ -1850,9 +1947,16 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
                 }
             }
         }
-        assert!(terms.iter().all(|t| (t.index + 1) * m * 2 * kp <= ls.coef.len()) && sc.t.len() >= m && sc.dt.len() >= m && acc.len() >= 10 * kp);
+        assert_eq!(terms.len(), ls.terms);
+        assert!(kp % 4 == 0 && ls.coef.len() == ls.terms * m * 2 * kp && sc.t.len() >= m && sc.dt.len() >= m && acc.len() >= 10 * kp);
         // SAFETY: the bounds asserted above; AVX2 and FMA in the build.
-        unsafe { lean_f32_lanes(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc, 0) };
+        unsafe {
+            if m == 3 && ls.finite && sc.t[0] == 1.0 && sc.dt[0] == 0.0 && !terms.is_empty() {
+                lean_f32_lanes::<3>(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc);
+            } else {
+                lean_f32_lanes::<0>(&ls.coef, m, kp, &sc.t, &sc.dt, &terms, &mut acc);
+            }
+        }
         sc.terms = terms;
         // SAFETY: every destination within the node (asserted inside), `acc` holds the ten rows of `kp`.
         unsafe { lean_write(&ls.dest, &acc, kp, grad_s, &sc.we, slots * n2, node) };
@@ -1861,10 +1965,15 @@ fn lean_lay(fold: &FoldPlan, tables: &Tables, piece: usize, jfrom: [usize; 2], j
     Work(counted)
 }
 
-/// The lean node's D7 on a single-precision table `[term][d][re | im][padded]`: four elements a step, the ten sums in
-/// registers over all terms, each table number loaded as f32 and widened (half the bytes of the f64 table).
+/// The lean node's D7 on a single-precision table `[tile][term][d][re | im][4]`: four elements a step, the ten sums in
+/// registers over all terms, each table number loaded as f32 and widened.
+/// M=0 uses the runtime degree count. M=3 requires finite coefficients
+/// and the standard constant basis term. Safety: padded is a multiple of
+/// four, table covers padded × terms.len() × 2m floats, t and dt cover m,
+/// and sums holds at least ten rows of padded doubles.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-unsafe fn lean_f32_lanes(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], sums: &mut [f64], e_start: usize) {
+#[inline(never)]
+unsafe fn lean_f32_lanes<const M: usize>(table: &[f32], m: usize, padded: usize, t: &[f64], dt: &[f64], terms: &[Term], sums: &mut [f64]) {
     use std::arch::x86_64::*;
     #[inline(always)]
     unsafe fn onto(y: &mut (__m256d, __m256d), c: C64, x: (__m256d, __m256d)) {
@@ -1872,19 +1981,28 @@ unsafe fn lean_f32_lanes(table: &[f32], m: usize, padded: usize, t: &[f64], dt: 
         y.0 = _mm256_fmadd_pd(cr, x.0, _mm256_fmadd_pd(nci, x.1, y.0));
         y.1 = _mm256_fmadd_pd(cr, x.1, _mm256_fmadd_pd(ci, x.0, y.1));
     }
-    let term_span = m * 2 * padded;
-    let tp = table.as_ptr();
+    let m = if M == 0 { m } else { M };
+    let mut tp = table.as_ptr();
     let ap = sums.as_mut_ptr();
-    let mut e0 = e_start;
+    let mut e0 = 0;
     while e0 < padded {
         let at = |k: usize| ap.add(k * padded + e0);
-        let mut acc: [(__m256d, __m256d); 5] = std::array::from_fn(|k| (_mm256_loadu_pd(at(2 * k)), _mm256_loadu_pd(at(2 * k + 1))));
+        let zero = _mm256_setzero_pd();
+        let mut acc = [(zero, zero); 5];
         for term in terms {
-            let base = tp.add(term.index * term_span + e0);
+            let base = tp;
+            tp = tp.add(m * 8);
             let (mut xr, mut xi, mut yr, mut yi) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
-            for d in 0..m {
-                let re = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 2 * padded)));
-                let im = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 2 * padded + padded)));
+            // T₀ = 1 and T′₀ = 0. For finite coefficients, adding +0
+            // reproduces the sign of the initial FMA even for −0 inputs.
+            let start = if M == 3 {
+                xr = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(base)));
+                xi = _mm256_add_pd(zero, _mm256_cvtps_pd(_mm_loadu_ps(base.add(4))));
+                1
+            } else { 0 };
+            for d in start..m {
+                let re = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 8)));
+                let im = _mm256_cvtps_pd(_mm_loadu_ps(base.add(d * 8 + 4)));
                 let (td, tdd) = (_mm256_set1_pd(*t.get_unchecked(d)), _mm256_set1_pd(*dt.get_unchecked(d)));
                 xr = _mm256_fmadd_pd(td, re, xr);
                 xi = _mm256_fmadd_pd(td, im, xi);
