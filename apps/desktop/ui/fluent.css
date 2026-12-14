@@ -597,6 +597,9 @@ dialog.dialog::backdrop { background: transparent; }
 .dialog-text { width: var(--dialog-body-w); max-height: var(--dialog-body-max-h); overflow: auto; line-height: var(--font-line); }
 .dialog-field { display: flex; align-items: center; gap: var(--row-gap); width: var(--dialog-body-w); }
 .dialog-field input { flex: 1; }
+/* A path in a dialog: its field wants a dialog body's width, so a path shows whole where the dialog decides its width
+ * (once, as it first stands: dialog.ts open); it still gives way to its row, as anywhere (.path-edit input). */
+dialog.dialog .path-edit input { flex-basis: auto; width: var(--dialog-body-w); }
 /* The buttons' row inherits the card layout's spacing (Qt: a sub-layout's spacing is its parent's). */
 .dialog-actions { display: flex; justify-content: flex-end; gap: var(--dialog-gap); }
 
