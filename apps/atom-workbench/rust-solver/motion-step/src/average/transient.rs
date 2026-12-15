@@ -19,7 +19,7 @@
 //! All columns of one correction are advanced together, independently of the samples read.
 
 use super::coarse::Couplings;
-use super::modes::{Mode, Observation};
+use super::modes::{Continuation, Observation, Search};
 use super::{Average, Lu, Mat, C64, KERNEL_TOLERANCE, UNIT_ROUNDOFF};
 use motion_core::Vector;
 use rayon::prelude::*;
@@ -223,6 +223,27 @@ impl Light {
         Self { n, diagonal, drives, jumps, dropped, width }
     }
 
+    /// Propose a first window on a physical time scale, independent of the first requested reading.
+    /// At that time the fastest free optical coherence would have fallen to √u. When a drive turns
+    /// within a natural panel, use whole cycles in the window and two panels per turn. The impulse
+    /// estimate chooses the grid only: all terms remain in both collocation orders.
+    fn grid(&self, end: f64, mass: f64) -> (f64, f64) {
+        let decay = self.diagonal.iter().map(|z| -z.im).fold(0.0, f64::max);
+        let optical = -UNIT_ROUNDOFF.sqrt().ln() / decay;
+        let width = (UPPER as f64 / self.width).min(end);
+        let frequency = self.drives.iter().filter(|(omega, g)| {
+            let norm = g.iter().map(|(_, z)| z.norm_sqr()).sum::<f64>().sqrt();
+            norm * mass > KERNEL_TOLERANCE * omega.abs()
+        }).map(|(omega, _)| omega.abs()).fold(0.0, f64::max);
+        let period = 2.0 * PI / frequency;
+        if period < width && optical.is_finite() {
+            let window = (optical / period).ceil() * period;
+            (window.min(end), 0.5 * period)
+        } else {
+            (optical.min(end), width)
+        }
+    }
+
     /// N(t)y, packed by lower triangle in the beginning of v.data. The product
     /// needs full matrices, but the Radau iteration only reads the lower half.
     fn apply(&self, y: &Mat, field: &Mat, gains: &[C64], v: &mut Mat) {
@@ -278,9 +299,8 @@ impl Light {
     /// Consider the proposed grid and finer grids returning a drive to its
     /// phase at this lag. Score their panel count times one plus the relative
     /// Frobenius norm of the first drive difference. A difference that does
-    /// not contract cannot improve the default score. Retain at most one
-    /// harmonic field of history per stage, with room for a full polynomial
-    /// at each phase. None of these choices determine acceptance.
+    /// not contract cannot improve the default score. Allow a two-panel return even for a
+    /// single beat. Additional history is charged to the harmonic field size. None of these choices determine acceptance.
     fn spacing(&self, span: f64, steps: usize, harmonics: usize) -> (usize, usize) {
         let weights: Vec<_> = self.drives.iter().filter(|(w, _)| *w != 0.0).map(|(w, entries)| {
             (w.abs() * span, entries.iter().map(|(_, z)| z.norm_sqr()).sum::<f64>())
@@ -293,7 +313,7 @@ impl Light {
         if !(total > 0.0) {
             return grid;
         }
-        for lag in 2..=steps.min(harmonics) / UPPER {
+        for lag in 2..=steps.min(harmonics.max(2 * UPPER)) / UPPER {
             let mut test = |panels: usize| {
                 if panels < steps || panels as f64 >= best {
                     return;
@@ -310,7 +330,7 @@ impl Light {
             test(steps);
             for &(phase, _) in &weights {
                 let cycles = phase * lag as f64 / (2.0 * PI);
-                let turns = (cycles / steps as f64).floor();
+                let turns = (cycles / steps as f64).floor().max(1.0);
                 if turns > 0.0 {
                     test((cycles / turns).round() as usize);
                 }
@@ -603,7 +623,10 @@ pub(super) fn tail(x: &[C64], n: usize) -> f64 {
 fn trial_panels(span: f64, width: f64, drive_width: f64) -> usize {
     let restart = drive_width.min(span / LOWER as f64);
     let trial = if restart > 2.0 * width { restart } else { width };
-    (span / trial).ceil().max(1.0) as usize
+    let count = span / trial;
+    let rounded = count.round();
+    let panels = if (count - rounded).abs() <= motion_core::units::rounding(4) * count { rounded } else { count.ceil() };
+    panels.max(1.0) as usize
 }
 
 /// Compare two independently converged polynomial orders from the same left endpoint.
@@ -627,14 +650,17 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     let Some(first) = times.iter().copied().find(|&t| t > 0.0) else {
         return Ok(vec![0.0; times.len()]);
     };
-    let windows = 1.0 + (end / first).log2().ceil();
+    let mass = (n as f64).sqrt() * x.norm();
+    let light = Light::new(av, mass);
+    let (mut boundary, drive_width) = light.grid(end, mass);
+    // Preserve the old allowance for dense grids, and cover every internal
+    // doubling even if the user has requested just the two endpoints.
+    let windows = 1.0 + (end / first.min(boundary)).log2().ceil();
     // One additional share of the budget is reserved for the discarded tail.
     let target = KERNEL_TOLERANCE / (windows + 1.0);
     if remaining <= target {
         return Ok(vec![remaining; times.len()]);
     }
-    let mass = (n as f64).sqrt() * x.norm();
-    let light = Light::new(av, mass);
     let mut err = vec![0.0; times.len()];
     let mut pending = vec![vec![0.0; n]; times.len()];
     let mut p = vec![0.0; n];
@@ -642,18 +668,22 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     while k < times.len() && times[k] == 0.0 {
         k += 1;
     }
-    // Use the largest drive column norm to propose the first width. Both
-    // polynomial orders and both iteration errors must pass before acceptance.
-    let drive_width = (UPPER as f64 / light.width).min(end);
+    // Both polynomial orders and both iteration errors must pass before acceptance.
     let mut width = drive_width;
     let mut t = 0.0;
     let mut carried = 0.0;
     let mut cached: Option<(f64, Panel, Panel)> = None;
-    let mut boundary = first;
     // A rejected mode must not change the panel schedule by registering neighbours.
     let harmonics = av.lattice.coordinates.len();
-    let mut mode: Option<Mode> = None;
+    // The cost of the response will not grow when a trial fails.
+    let response_work = av.inner;
+    let mut continuation = Continuation::default();
     let mut attempted = false;
+    // Price only the landed block on each cell when the beat limits the
+    // panels. The search will quote the actual two-way support before LU.
+    let resolving = 2.0 * drive_width * light.width < UPPER as f64;
+    let block = if resolving { av.landed.len() } else { n };
+    let mut quote = Some(harmonics.saturating_mul(block * block));
     while k < times.len() {
         let mut steps = trial_panels(boundary - t, width, drive_width);
         'refine: loop {
@@ -712,12 +742,17 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                 if bound <= target {
                     break;
                 }
-                if let Some(candidate) = &mode {
-                    matched = candidate.check(t1, &b, n, target);
+                // A fit's Gram matrix is quadratic in the number of modes.
+                // Space the checks by that number to keep the cost per step
+                // linear. Always check at an accepted window boundary below.
+                let stride = continuation.modes.len();
+                if stride > 0 && step < steps && step.is_multiple_of(stride) {
+                    matched = continuation.check(t1, &b, n, target);
                     if matched.is_some() {
                         break;
                     }
-                } else if !attempted {
+                }
+                if !attempted {
                     sample.observe(t1 - t, &b);
                 }
             }
@@ -746,19 +781,37 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
             let observed = worst.max(diff) + iteration_error;
             let growth = (target / observed).powf(1.0 / (LOWER + 1) as f64).min(2.0);
             width = h * growth;
-            // Schedule one inverse iteration after crossing the midpoint of the
-            // log decay to the cutoff. The estimated rate and work only decide
-            // whether to try. Acceptance uses the full equation, never the fit.
-            if !attempted && k < times.len() && bound * bound <= remaining * target {
-                let stages = (LOWER * LOWER + UPPER * UPPER) as f64 / h;
-                if sample.propose(av, bound, target, end - boundary, stages) {
-                    attempted = true;
-                    mode = sample.extract(av, links, support);
-                    matched = mode.as_ref().and_then(|m| m.check(boundary, &x, n, target));
+            if matched.is_none() && k < times.len() {
+                let duration = end - boundary;
+                let span = sample.span(boundary, bound, target, duration);
+                let stages = span * (LOWER * LOWER + UPPER * UPPER) as f64 / h;
+                let sweeps = 2.0 * (av.slots.len() + 1) as f64;
+                if bound * bound <= remaining * target {
+                    // Past the midpoint of the logarithmic decay a single inverse
+                    // iteration may be enough, even if the earlier space was incomplete.
+                    let price = sweeps * harmonics as f64 * response_work as f64;
+                    if !attempted && stages > price {
+                        attempted = true;
+                        if let Some(wave) = sample.extract(av, links, support, duration) {
+                            continuation.modes.push(wave);
+                        }
+                    }
+                } else if let Some(minimum) = quote.filter(|_| !av.landed.is_empty()) {
+                    // Price one block of landed dyads. Repeated applications at
+                    // the same shift share their factors. A past near-singular
+                    // mean solve must not set the price of these applications.
+                    let refinements = -target.log2();
+                    let per_cell = sweeps * refinements * av.landed.len().pow(2) as f64;
+                    let capacity = (stages / per_cell * (n * n) as f64) as usize;
+                    if capacity >= minimum {
+                        let search = Search { width: light.width, budget: target, support, duration, capacity };
+                        quote = search.extend(&mut continuation, av, &x, boundary);
+                    }
                 }
+                matched = continuation.check(boundary, &x, n, target);
             }
-            if let (Some(mode), Some(fit)) = (&mode, matched) {
-                mode.add(&fit, &times[k..], &mut rows[k..]);
+            if let Some(fit) = matched {
+                continuation.add(&fit, &times[k..], &mut rows[k..]);
                 let prior = carried + (light.dropped * fit.time).exp_m1() * mass;
                 err[k..].fill(prior + fit.error);
                 return Ok(err);
@@ -888,5 +941,25 @@ mod tests {
         assert_eq!(tail(&x, 2), 1.0);
         let y = [C64::real(-1.0), C64::ZERO, C64::ZERO, C64::real(0.5)];
         assert_eq!(tail(&y, 2), 1.0);
+    }
+
+    #[test]
+    fn a_long_first_gap_still_checks_the_optical_transient_early() {
+        let mut light = Light {
+            n: 2, diagonal: vec![C64::ZERO, C64::new(2.0, -19.0)],
+            drives: vec![(2.0 * PI * 180.0, vec![(1, C64::ONE)])],
+            jumps: JumpTable::new(4, vec![]), dropped: 0.0, width: 10.0,
+        };
+        let (first, width) = light.grid(1e6, 1.0);
+        assert!(first > 0.9 && first < 1.0);
+        assert_eq!(light.grid(1000.0, 1.0), (first, width));
+        assert!(light.grid(0.05, 1.0).0 <= 0.05);
+        let steps = trial_panels(first, width, width);
+        assert_eq!(steps, 350);
+        assert_eq!(light.spacing(first, steps, 3), (steps, 2));
+        // A fast drive with negligible impulse must not force
+        // the trial grid to follow its period. Its drive is still present.
+        light.drives.push((1e8, vec![(1, C64::real(1e-9))]));
+        assert_eq!(light.grid(1000.0, 1.0), (first, width));
     }
 }

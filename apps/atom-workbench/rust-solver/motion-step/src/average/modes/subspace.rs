@@ -1,0 +1,163 @@
+//! Shift-and-invert Arnoldi proposes decaying modes, not physical readings.
+//! If Q is its basis, Y the inexact responses at z, and Q†Y s = μs,
+//! the proposal is Y s with rate z − 1/μ. Only the defect after recovery
+//! of the full field and the entry mismatch can authorize continuation.
+
+use super::graph::Graph;
+use super::shift::Shift;
+use super::{traceless, Continuation, Mode, Roundoff};
+use super::super::{Average, Mat, C64, UNIT_ROUNDOFF};
+use motion_core::{eig_no_kappa, Vector};
+use rayon::prelude::*;
+
+pub(in crate::average) struct Search {
+    pub width: f64,
+    pub budget: f64,
+    pub duration: f64,
+    pub support: usize,
+    /// Trial state elements paid for by the forecast of remaining panel work.
+    pub capacity: usize,
+}
+
+impl Search {
+    /// Start at zero, then recenter on the strongest unexplained ground
+    /// coherence. If the first band exceeds the work forecast, return its
+    /// size so the caller can defer the search until it would pay off.
+    pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) -> Option<usize> {
+        let n = av.n;
+        let graph = Graph::new(av, self.support);
+        let frequencies: Vec<_> = av.landed.iter().flat_map(|&i| av.landed.iter().map(move |&j| (i, j)))
+            .map(|(i, j)| (i * n + j, (graph.energy[i].re - graph.energy[j].re).abs())).collect();
+        let mut visited = Vec::<f64>::new();
+        let mut frequency = 0.0;
+        let mut seed = x.to_vec();
+        let mut credit = self.capacity;
+        loop {
+            let pole = C64::new(t.recip(), -frequency);
+            // One half-doubling of headroom beyond the landed dyads in the
+            // drive bandwidth. Count another direction for a dyad that also
+            // has a resonant copy on a displaced cell within one pole width.
+            let mut rank = 0;
+            let mut copies = 0;
+            for &(_, f) in &frequencies {
+                let gap = (f - frequency).abs();
+                if gap <= self.width {
+                    rank += 1;
+                    if gap > pole.re && graph.omega.iter().any(|&w| (gap - w).abs() <= pole.re) {
+                        copies += 1;
+                    }
+                }
+            }
+            let count = (std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies;
+            traceless(&mut seed, n);
+            let size = seed.norm();
+            if !(size > 0.0 && size.is_finite()) {
+                return None;
+            }
+            let relative = (self.budget / size).min(1.0);
+            if rank != 0 {
+                match Shift::new(&graph, &av.landed, pole, self, relative, credit) {
+                    Ok(op) => {
+                        credit -= op.len();
+                        if let Some(modes) = self.expand(av, pole, &op, &seed, count, t, relative) {
+                            result.modes.extend(modes);
+                        }
+                    }
+                    Err(needed) if needed > credit && credit == self.capacity => return Some(needed),
+                    Err(needed) if needed > credit => return None,
+                    Err(_) => {}
+                }
+            }
+            if let Some(fit) = result.fit(t, x, n) {
+                if fit.error <= self.budget {
+                    return None;
+                }
+                seed = fit.missed;
+            }
+            // An empty first band can be physical, e.g. a purely rotating
+            // coherence. It must not prevent a shift at its own frequency.
+            visited.push(frequency);
+            let next = frequencies.iter().filter(|(_, f)| visited.iter().all(|w| (f - w).abs() > self.width))
+                .max_by(|(i, _), (j, _)| seed[*i].norm_sqr().total_cmp(&seed[*j].norm_sqr()));
+            let &(i, f) = next?;
+            if n as f64 * seed[i].abs() < self.budget {
+                return None;
+            }
+            frequency = f;
+        }
+    }
+
+    fn expand(&self, av: &mut Average, pole: C64, op: &Shift, seed: &[C64], count: usize, t: f64, relative: f64) -> Option<Vec<Mode>> {
+        let mut basis = vec![op.seed(seed)?];
+        let mut responses = Vec::new();
+        let mut h = Mat::zeros(count, count);
+        let mut beta = 0.0;
+        for j in 0..count {
+            let Some(mut q) = op.solve(av, &basis[j]) else { break };
+            responses.push(q.clone());
+            for (i, c) in q.orthogonalize(&basis).into_iter().enumerate() {
+                h[(i, j)] = c;
+            }
+            beta = q.norm();
+            if j + 1 == count || !(beta > UNIT_ROUNDOFF.sqrt() * responses[j].norm()) {
+                break;
+            }
+            h[(j + 1, j)] = C64::real(beta);
+            q.scale(beta.recip());
+            basis.push(q);
+        }
+        let m = responses.len();
+        if m == 0 {
+            return None;
+        }
+        if m < count {
+            let mut small = Mat::zeros(m, m);
+            for i in 0..m {
+                small.data[i * m..(i + 1) * m].copy_from_slice(&h.data[i * count..i * count + m]);
+            }
+            h = small;
+        }
+        let eig = eig_no_kappa(&h).ok()?.0;
+        let mut proposals: Vec<_> = (0..m).into_par_iter().filter_map(|i| {
+            let mu = eig.values[i];
+            let rate = pole - C64::ONE / mu;
+            // For a real shift a conjugate pair gives the same two real
+            // directions. Keep both near the real axis. The last Arnoldi
+            // coefficient screens poor Ritz vectors before expensive recovery.
+            if pole.im == 0.0 && rate.im < -UNIT_ROUNDOFF.sqrt() * (1.0 + rate.abs()) {
+                return None;
+            }
+            let predicted = beta * eig.right[(m - 1, i)].abs() / mu.norm_sqr();
+            if !(predicted <= (-rate.re).max(self.duration.recip())) {
+                return None;
+            }
+            let mut v = vec![C64::ZERO; responses[0].len()];
+            for (j, y) in responses.iter().enumerate() {
+                v.axpy(eig.right[(j, i)], y);
+            }
+            Some((predicted, rate, v))
+        }).collect();
+        // A shift of a harmonic eigenvector changes its eigenvalue by
+        // iω, without adding a new physical trajectory. Prefer the lower
+        // predicted residual, then look for a new matrix direction. Even
+        // nearly equal frequencies are never identified in the equation.
+        proposals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let phases: Vec<_> = av.lattice.omega.iter().map(|f| C64::cis(-f * t)).collect();
+        let mut span = Vec::new();
+        proposals.retain(|(_, _, v)| {
+            let mut sig = op.signature(v, &phases);
+            let norm = sig.norm();
+            sig.orthogonalize(&span);
+            let add = sig.norm();
+            if !(add > relative.sqrt() * norm) {
+                return false;
+            }
+            sig.scale(add.recip());
+            span.push(sig);
+            true
+        });
+        let fields: Vec<_> = proposals.par_iter().map(|(_, rate, v)| op.lift(v, *rate)).collect();
+        let roundoff = Roundoff::of(av);
+        Some(fields.into_iter().filter_map(|v| Mode::new(av, v, false, self.duration, &roundoff)).collect())
+    }
+}

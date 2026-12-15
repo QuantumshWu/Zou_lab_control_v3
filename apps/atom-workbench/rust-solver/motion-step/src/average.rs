@@ -71,7 +71,7 @@
 //! lifted state and keeps the conserved modes. Read Q exp(Ht) B with all phases intact, then
 //! propagate the missing initial density at the scene's phase (see `transient`). The split is
 //! linear and does not assume that any nonzero beat or relaxation rate vanishes.
-//! A decaying harmonic mode can finish the transient only when its full matrix
+//! A sum of decaying harmonic modes can finish the transient only when its full matrix
 //! mismatch and integrated defect fit the same tail allowance (see `modes`).
 //!
 //! **The error** of a mean includes the largest inner residual estimate (including the
@@ -658,6 +658,11 @@ impl Average {
             }
         }
         Ok(Average { n, rest, slots, jumps, search_jumps, landed, lambda, v_adjoint: v.adjoint(), w_adjoint: w.adjoint(), v, w, u, lattice, factors: HashMap::new(), rates, inner: 0 })
+    }
+
+    /// Diagonal of the constant drive in the model frame, including optical decay.
+    fn diagonal(&self) -> Vec<C64> {
+        self.rest.rows.iter().enumerate().map(|(i, row)| row.iter().find(|e| e.0 == i).map_or(C64::ZERO, |e| e.1)).collect()
     }
 
     /// A·x (module documentation), every element as it lies; the harmonics reached are made one by one, each from

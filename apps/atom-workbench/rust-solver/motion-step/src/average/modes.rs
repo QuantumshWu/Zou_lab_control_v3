@@ -1,22 +1,24 @@
-//! A verified continuation of the held transient by a decaying harmonic mode.
+//! Verified continuation of a held transient in the original harmonic equation.
 //!
-//! A window of accepted density matrices suggests a *shift*, never a population.
-//! One inverse iteration of the lifted generator at this shift supplies a trial
-//! field V. The check uses A on the whole field, including the harmonics reached
-//! outside the trial support. No spectral gap, normality or uniqueness is needed.
-//!
-//! For λ < 0 let D = A V − λ V. The physical continuation from time t₀ is
-//! Herm(a exp(λs) E_{t₀+s} V), where E_t multiplies each block by its phase and
-//! sums. Its defect in the original equation is −a exp(λs) Herm(E_{t₀+s} D).
-//! By variation of constants, positivity and trace preservation, any population
-//! error is bounded by the initial mismatch plus
-//! |a| Σ_h tail(D_h) ∫₀ˢ exp(λu) du. A phase cannot change a block's row norms,
-//! so use the modulus of its complex trace as well. Charge the infinite-time
-//! integral to every later sample, plus a rounding estimate. If it exceeds the tail
-//! allowance, keep resolving the transient with the same collocation equations.
+//! A window proposes one or more modes. For each proposal compute D = A V − λ V,
+//! including the neighbours beyond the trial support. At time t₀+s its contribution
+//! is Herm(a exp(λs) E_{t₀+s} V), with defect −Herm(a exp(λs) E_{t₀+s} D).
+//! For Re λ ≤ 0 and remaining duration L, ∫₀ᴸ |exp(λs)| ds ≤ min(L, 1/−Re λ).
+//! Variation of constants and trace-norm contraction therefore bound the error of
+//! every population by the full initial mismatch plus the sum of |a| times these
+//! integrals times Σ_h tail(D_h), and rounding. Use a complex trace modulus before
+//! evaluation at the scene's phase. This argument needs neither a spectral gap nor
+//! an assumption about the number of stationary states.
 
-use super::{coarse::Couplings, transient::tail, Average, C64, KERNEL_TOLERANCE};
+mod graph;
+mod shift;
+mod subspace;
+
+pub(super) use subspace::Search;
+
+use super::{coarse::Couplings, transient::tail, Average, Field, Lu, Mat, C64, KERNEL_TOLERANCE, UNIT_ROUNDOFF};
 use motion_core::Vector;
+use rayon::prelude::*;
 
 /// A running least-squares fit to the log norm of the diagonal of the
 /// correction, and the corresponding average of the normalized full matrices.
@@ -52,179 +54,294 @@ impl Observation {
         self.covariance += dt * (log - self.mean_log);
     }
 
-    /// Decide whether to spend work on a candidate. Compare an estimate of the
-    /// remaining stage evaluations with a full field solve at the work observed
-    /// earlier. Count each registered block, each drive and both the generator
-    /// and preconditioner sweeps. These counts only schedule an attempt.
-    pub(super) fn propose(&self, av: &Average, bound: f64, target: f64, duration: f64, stages_per_us: f64) -> bool {
-        if self.spread <= 0.0 {
-            return false;
-        }
+    /// Forecast only. A coherence can rotate with an almost constant diagonal.
+    /// A missing or steep slope must not veto trying a continuation after the
+    /// integrator has already spent comparable work on the accepted path.
+    pub(super) fn span(&self, elapsed: f64, bound: f64, target: f64, remaining: f64) -> f64 {
         let rate = -self.covariance / self.spread;
-        if !(rate > 0.0 && rate.is_finite()) {
-            return false;
-        }
-        let span = duration.min((bound / target).ln() / rate);
-        let work = 2.0 * av.lattice.coordinates.len() as f64 * av.inner as f64 * (av.slots.len() + 1) as f64;
-        span * stages_per_us > work
+        let forecast = if rate > 0.0 && rate.is_finite() { (bound / target).ln() / rate } else { 0.0 };
+        remaining.min(elapsed.max(forecast))
     }
 
-    pub(super) fn extract(mut self, av: &mut Average, links: Option<&Couplings>, support: usize) -> Option<Mode> {
+    /// When only one solve is worthwhile, the observed decay itself supplies
+    /// the shift. A resonant or otherwise bad solve discards just the proposal.
+    pub(super) fn extract(mut self, av: &mut Average, links: Option<&Couplings>, support: usize, duration: f64) -> Option<Mode> {
         let shift = self.covariance / self.spread;
         if !(shift < 0.0 && shift.is_finite()) {
             return None;
         }
-        // The conserved scalar part must not seed a relaxation mode.
-        let n = self.n;
-        let tr = (0..n).fold(C64::ZERO, |s, i| s + self.sum[i * n + i]).scale(1.0 / n as f64);
-        for i in 0..n {
-            self.sum[i * n + i] -= tr;
-        }
+        traceless(&mut self.sum, self.n);
         let norm = self.sum.norm();
         if !(norm > 0.0 && norm.is_finite()) {
             return None;
         }
         self.sum.scale(1.0 / norm);
-        let mut v = if let Some(links) = links {
+        let v = if let Some(links) = links {
             let mut radius = support;
-            // The negative shift may hit a pole. In that case abandon just this trial.
-            let seed = vec![self.sum];
-            links.solve(av, shift, &seed, KERNEL_TOLERANCE.powi(2), &mut radius, false).ok()?.0
+            links.solve(av, shift, &vec![self.sum], KERNEL_TOLERANCE.powi(2), &mut radius, false).ok()?.0
         } else {
             let lu = if av.landed.is_empty() { None } else { Some(av.factor(shift, 0).ok()?) };
             vec![av.own_block(shift, 0, lu.as_ref(), &self.sum)]
         };
+        let round = Roundoff::of(av);
+        Mode::new(av, v, true, duration, &round)
+    }
+}
+
+/// Keep the conserved scalar out of the search. Any part needed at a readout
+/// still has to pass the full matrix mismatch check.
+fn traceless(x: &mut [C64], n: usize) {
+    let tr = (0..n).fold(C64::ZERO, |s, i| s + x[i * (n + 1)]).scale(1.0 / n as f64);
+    for i in 0..n {
+        x[i * (n + 1)] -= tr;
+    }
+}
+
+fn hermitian(x: &mut [C64], n: usize) {
+    for i in 0..n {
+        for j in 0..=i {
+            let z = (x[i * n + j] + x[j * n + i].conj()).scale(0.5);
+            x[i * n + j] = z;
+            x[j * n + i] = z.conj();
+        }
+    }
+}
+
+pub(super) struct Mode {
+    harmonics: Vec<(f64, Vec<C64>)>,
+    lambda: C64,
+    debt: f64,
+    slope: f64,
+    scale: f64,
+}
+
+impl Mode {
+    /// Choose a non-growing rate, then check the actual proposal, including
+    /// any projection of its rate. Duration covers every later matching time.
+    fn new(av: &mut Average, mut v: Field, real: bool, duration: f64, roundoff: &Roundoff) -> Option<Self> {
+        let n = av.n;
         let norm = v.norm();
         if !(norm > 0.0 && norm.is_finite()) {
             return None;
         }
         v.scale(1.0 / norm);
         let mut residual = av.apply(&v);
-        let lambda = v.dot(&residual).re;
-        if !(lambda < 0.0 && lambda.is_finite()) {
+        let rate = v.dot(&residual);
+        if !(rate.re.is_finite() && rate.im.is_finite()) {
             return None;
         }
-        residual.axpy(C64::real(-lambda), &v);
+        let lambda = C64::new(rate.re.min(0.0), if real { 0.0 } else { rate.im });
+        residual.axpy(-lambda, &v);
         let mass = |b: &[C64]| {
-            let tr = (0..n).fold(C64::ZERO, |s, i| s + b[i * n + i]);
+            let tr = (0..n).fold(C64::ZERO, |s, i| s + b[i * (n + 1)]);
             tail(b, n) + 0.5 * (tr.abs() - tr.re.abs())
         };
         let defect: f64 = residual.iter().filter(|b| !b.is_empty()).map(|b| mass(b)).sum();
-        let scale: f64 = v.iter().filter(|b| !b.is_empty()).map(|b| mass(b)).sum();
-        let (fixed, slope) = rounding_debt(av, &v, -lambda);
-        let debt = defect / -lambda + fixed;
+        // The entry screen must also cover the adjoint when V is complex.
+        let scale: f64 = v.iter().filter(|b| !b.is_empty()).map(|b| (n as f64).sqrt() * b.norm()).sum();
+        let gamma = (-lambda.re).max(duration.recip());
+        let (fixed, slope) = roundoff.debt(av, &v, lambda, gamma);
+        let debt = defect / gamma + fixed;
         if !debt.is_finite() || !slope.is_finite() || !(debt < scale) {
             return None;
         }
         let harmonics = av.lattice.omega.iter().copied().zip(v).filter(|(_, b)| !b.is_empty()).collect();
-        Some(Mode { harmonics, lambda, debt, slope, scale })
+        Some(Self { harmonics, lambda, debt, slope, scale })
     }
-}
 
-/// Account for floating-point evaluation in addition to the exact-arithmetic
-/// defect bound. A newly reached frequency is stored on its first lattice path.
-/// Another path can differ by a rounding error δ. Bound its phase slip by
-/// |δ| (t + s), whose mean under the exponential envelope is |δ| (t + 1/γ).
-/// The returned pair is a constant and the coefficient of the start time.
-fn rounding_debt(av: &Average, field: &[Vec<C64>], gamma: f64) -> (f64, f64) {
-    use super::Rows;
-    use motion_core::units::rounding;
-    let lattice = &av.lattice;
-    let n = av.n;
-    let norm = |m: &Rows| m.rows.iter().flatten().map(|(_, z)| z.norm_sqr()).sum::<f64>().sqrt();
-    let mut weights = vec![0.0; lattice.moves.len()];
-    weights[0] = 2.0 * norm(&av.rest);
-    for (plus, minus, g) in &av.slots {
-        let w = norm(g);
-        weights[*plus] += w;
-        weights[*minus] += w;
-    }
-    let mut products = 2 * n * (1 + av.slots.len());
-    for (move_id, terms) in &av.jumps {
-        weights[*move_id] += terms.iter().map(|t| t.2.norm_sqr()).sum::<f64>().sqrt();
-        products += terms.chunk_by(|a, b| a.0 == b.0).map(|r| r.len()).max().unwrap_or(0);
-    }
-    let scale = weights.iter().sum::<f64>();
-    let mut fixed = 0.0;
-    let mut slope = 0.0;
-    let mut mass = 0.0;
-    for (i, block) in field.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
-        let w = lattice.omega[i];
-        let size = (n as f64).sqrt() * block.norm();
-        mass += size;
-        // Eight real operations per complex multiply-add, plus the
-        // diagonal frequency and the final residual subtraction.
-        fixed += size * rounding(8 * (products + 2)) * (scale + w.abs() + gamma) / gamma;
-        let mut slip = 0.0;
-        for (d, &weight) in weights.iter().enumerate().skip(1).filter(|(_, z)| **z != 0.0) {
-            let j = lattice.next[i][d].expect("the full generator reached this neighbour");
-            let sum = w + lattice.moves[d].1;
-            let delta = (sum - lattice.omega[j]).abs() + rounding(1) * sum.abs();
-            slip += weight * delta;
+    fn at(&self, t: f64, n: usize) -> Vec<C64> {
+        let mut v = vec![C64::ZERO; n * n];
+        for (omega, block) in &self.harmonics {
+            v.axpy(C64::cis(-omega * t), block);
         }
-        slope += size * (slip / gamma + rounding(2) * w.abs());
+        v
     }
-    // Reconstruct the state at entry and its populations at the samples.
-    fixed += 2.0 * mass * rounding(8 * (field.len() + 1)) + slope / gamma;
-    (fixed, slope)
 }
 
-pub(super) struct Mode {
-    harmonics: Vec<(f64, Vec<C64>)>,
-    lambda: f64,
-    debt: f64,
-    slope: f64,
-    scale: f64,
+/// Operator weights common to every mode proposed by one shift.
+struct Roundoff {
+    moves: Vec<f64>,
+    columns: Vec<f64>,
+    all: f64,
+}
+
+impl Roundoff {
+    fn of(av: &Average) -> Self {
+        use super::Rows;
+        use motion_core::units::rounding;
+        let n = av.n;
+        let norm = |m: &Rows| m.rows.iter().flatten().map(|(_, z)| z.norm_sqr()).sum::<f64>().sqrt();
+        let mut weights = vec![0.0; av.lattice.moves.len()];
+        for (plus, minus, g) in &av.slots {
+            let w = norm(g);
+            weights[*plus] += w;
+            weights[*minus] += w;
+        }
+        let mut products = 2 * n * (1 + av.slots.len());
+        let mut jump = vec![0.0; n * n];
+        for (move_id, terms) in &av.jumps {
+            let mut norm = 0.0;
+            for &(_, j, c) in terms {
+                let size = c.abs();
+                jump[j as usize] += size;
+                norm += size * size;
+            }
+            weights[*move_id] += norm.sqrt();
+            products += terms.chunk_by(|a, b| a.0 == b.0).map(|r| r.len()).max().unwrap_or(0);
+        }
+        // Bound the residual calculation by columns. A large common energy
+        // cancels inside the consecutive left and right products of Term::Rest.
+        // Its two diagonal products see at most 2n additions before they meet.
+        // After that the remaining additions see only the energy difference.
+        // Charge the full diagonals for that local interval, including propagation
+        // of its roundoff through the other terms. The entrywise 1-norm bounds
+        // both the trace and the sum of Euclidean row norms used in tail().
+        let mut column = vec![0.0; n];
+        for (_, _, g) in &av.slots {
+            for &(j, z) in g.rows.iter().flatten() {
+                column[j] += z.abs();
+            }
+        }
+        for (i, row) in av.rest.rows.iter().enumerate() {
+            for &(j, z) in row {
+                if i != j {
+                    column[j] += z.abs();
+                }
+            }
+        }
+        let free = av.diagonal();
+        let all = rounding(8 * (products + 2));
+        let local = rounding(8 * (2 * n + 2)) * (1.0 + all);
+        let weight: Vec<_> = (0..n * n).map(|p| {
+            let (i, j) = (p / n, p % n);
+            let size = jump[p] + column[i] + column[j] + (free[i] - free[j].conj()).abs();
+            all * size + local * (free[i].abs() + free[j].abs())
+        }).collect();
+        Self { moves: weights, columns: weight, all }
+    }
+
+    /// Account for floating-point evaluation in addition to the exact-arithmetic
+    /// defect bound. A newly reached frequency is stored on its first lattice path.
+    /// Another path can differ by a rounding error δ. Bound its phase slip by
+    /// |δ| (t + s), whose weighted mean is at most |δ| (t + 1/γ).
+    /// The returned pair is a constant and the coefficient of the start time.
+    fn debt(&self, av: &Average, field: &[Vec<C64>], rate: C64, gamma: f64) -> (f64, f64) {
+        use motion_core::units::rounding;
+        let (lattice, n) = (&av.lattice, av.n);
+        let mut fixed = 0.0;
+        let mut slope = 0.0;
+        let mut mass = 0.0;
+        for (i, block) in field.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
+            let w = lattice.omega[i];
+            let size = (n as f64).sqrt() * block.norm();
+            mass += size;
+            // Eight real operations per complex multiply-add, plus the
+            // diagonal frequency and the final residual subtraction.
+            let diagonal = self.all * (w.abs() + rate.abs());
+            fixed += block.iter().zip(&self.columns).map(|(z, &v)| z.norm_sqr().sqrt() * (v + diagonal)).sum::<f64>() / gamma;
+            let mut slip = 0.0;
+            for (d, &weight) in self.moves.iter().enumerate().skip(1).filter(|(_, z)| **z != 0.0) {
+                let j = lattice.next[i][d].expect("the full generator reached this neighbour");
+                let sum = w + lattice.moves[d].1;
+                let delta = (sum - lattice.omega[j]).abs() + rounding(1) * sum.abs();
+                slip += weight * delta;
+            }
+            slope += size * (slip / gamma + rounding(2) * w.abs());
+        }
+        // Reconstruct the state at entry and its populations at the samples.
+        fixed += 2.0 * mass * rounding(8 * (field.len() + 1)) + (slope + mass * rounding(3) * rate.abs()) / gamma;
+        (fixed, slope)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Continuation {
+    pub(super) modes: Vec<Mode>,
 }
 
 pub(super) struct Match {
-    amplitude: f64,
+    amplitudes: Vec<C64>,
+    missed: Vec<C64>,
     pub(super) time: f64,
     pub(super) error: f64,
 }
 
-impl Mode {
-    /// Fit a single real amplitude to the current density. Validate the full
-    /// Hermitian matrix, including every coherence, before accepting the fit.
-    pub(super) fn check(&self, t: f64, x: &[C64], n: usize, budget: f64) -> Option<Match> {
-        // The triangle inequality rules out every amplitude when the
-        // budget cannot cover even the least possible mismatch plus debt.
-        let debt = self.debt + self.slope * t;
-        if tail(x, n) * debt.min(self.scale) > budget * self.scale {
+impl Continuation {
+    /// Real least squares on the Hermitian matrices. Penalising a column by
+    /// its debt keeps expensive modes out of the fit. Neither this objective
+    /// nor an eigenvalue estimate is an acceptance criterion.
+    fn fit(&self, t: f64, x: &[C64], n: usize) -> Option<Match> {
+        let dot = |a: &[C64], b: &[C64]| a.iter().zip(b).map(|(u, v)| u.re * v.re + u.im * v.im).sum::<f64>();
+        let m = self.modes.len();
+        if m == 0 {
             return None;
         }
-        let mut direction = vec![C64::ZERO; x.len()];
-        for (omega, block) in &self.harmonics {
-            direction.axpy(C64::cis(-omega * t), block);
-        }
-        for i in 0..n {
-            for j in 0..=i {
-                let z = (direction[i * n + j] + direction[j * n + i].conj()).scale(0.5);
-                direction[i * n + j] = z;
-                direction[j * n + i] = z.conj();
+        let directions: Vec<_> = self.modes.par_iter().map(|wave| {
+            let mut a = wave.at(t, n);
+            let mut b: Vec<_> = a.iter().map(|&z| C64::I * z).collect();
+            hermitian(&mut a, n);
+            hermitian(&mut b, n);
+            [a, b]
+        }).collect();
+        let cols: Vec<_> = directions.iter().flatten().collect();
+        let k = cols.len();
+        let mut gram = Mat::zeros(k, k);
+        let mut rhs = Mat::zeros(k, 1);
+        gram.data.par_chunks_mut(k).enumerate().for_each(|(i, row)| {
+            for (z, v) in row[..=i].iter_mut().zip(&cols) {
+                *z = C64::real(dot(cols[i], v));
             }
+            let wave = &self.modes[i / 2];
+            row[i] += C64::real((wave.debt + wave.slope * t).powi(2) + UNIT_ROUNDOFF * k as f64);
+        });
+        for i in 0..k {
+            for j in 0..i {
+                gram[(j, i)] = gram[(i, j)];
+            }
+            rhs[(i, 0)] = C64::real(dot(cols[i], x));
         }
-        let mut residue = x.to_vec();
-        let amplitude = direction.dot(&residue).re / direction.dot(&direction).re;
-        if !amplitude.is_finite() {
+        let c = Lu::factor(&gram).ok()?.0.solve(&rhs).0;
+        let mut amplitudes = Vec::with_capacity(m);
+        let mut missed = x.to_vec();
+        let mut cost = 0.0;
+        for (i, mode) in self.modes.iter().enumerate() {
+            let a = C64::new(c[(2 * i, 0)].re, c[(2 * i + 1, 0)].re);
+            amplitudes.push(a);
+            cost += a.abs() * (mode.debt + mode.slope * t);
+            missed.axpy(C64::real(-a.re), &directions[i][0]);
+            missed.axpy(C64::real(-a.im), &directions[i][1]);
+        }
+        // The coefficients may be ill-conditioned. Recheck the actual
+        // linear combination and include the additions across modes at
+        // entry and at readout, even when large terms cancel.
+        let magnitude: f64 = self.modes.iter().zip(&amplitudes).map(|(w, a)| w.scale * a.abs()).sum();
+        let terms: usize = self.modes.iter().map(|w| w.harmonics.len()).sum();
+        let round = motion_core::units::rounding(8 * (m + terms)) * (1.0 + magnitude);
+        let error = tail(&missed, n) + cost + round;
+        error.is_finite().then_some(Match { amplitudes, time: t, error, missed })
+    }
+
+    pub(super) fn check(&self, t: f64, x: &[C64], n: usize, budget: f64) -> Option<Match> {
+        let least = self.modes.iter().map(|w| (w.debt + w.slope * t) / w.scale).fold(1.0, f64::min);
+        if self.modes.is_empty() || tail(x, n) * least > budget {
             return None;
         }
-        residue.axpy(C64::real(-amplitude), &direction);
-        let error = tail(&residue, n) + amplitude.abs() * debt;
-        (error <= budget).then_some(Match { time: t, amplitude, error })
+        self.fit(t, x, n).filter(|fit| fit.error <= budget)
     }
 
     pub(super) fn add(&self, fit: &Match, times: &[f64], rows: &mut [Vec<f64>]) {
-        for (&t, row) in times.iter().zip(rows) {
-            let a = fit.amplitude * (self.lambda * (t - fit.time)).exp();
+        rows.par_iter_mut().zip(times).for_each(|(row, &t)| {
             let n = row.len();
-            for (omega, block) in &self.harmonics {
-                let z = C64::cis(-omega * t).scale(a);
-                for (i, p) in row.iter_mut().enumerate() {
-                    *p += (z * block[i * (n + 1)]).re;
+            for (mode, &a) in self.modes.iter().zip(&fit.amplitudes) {
+                let amplitude = a * mode.lambda.scale(t - fit.time).exp();
+                for (omega, block) in &mode.harmonics {
+                    let z = amplitude * C64::cis(-omega * t);
+                    for (i, p) in row.iter_mut().enumerate() {
+                        *p += (z * block[i * (n + 1)]).re;
+                    }
                 }
             }
-        }
+        });
     }
 }
 
@@ -232,9 +349,9 @@ impl Mode {
 mod tests {
     use super::*;
 
-    fn example() -> Mode {
+    fn example() -> Continuation {
         let v = vec![C64::real(0.5), C64::ZERO, C64::ZERO, C64::real(-0.5)];
-        Mode { harmonics: vec![(1.0, v)], lambda: -0.5, debt: 0.0, slope: 0.0, scale: 0.5 }
+        Continuation { modes: vec![Mode { harmonics: vec![(1.0, v)], lambda: C64::real(-0.5), debt: 0.0, slope: 0.0, scale: 0.5 }] }
     }
 
 
@@ -252,8 +369,9 @@ mod tests {
     #[test]
     fn cancellation_does_not_validate_a_zero_profile() {
         let mut mode = example();
-        mode.harmonics.push((0.0, mode.harmonics[0].1.iter().map(|v| -*v).collect()));
-        assert!(mode.check(0.0, &mode.harmonics[0].1, 2, KERNEL_TOLERANCE).is_none());
+        let opposite = mode.modes[0].harmonics[0].1.iter().map(|v| -*v).collect();
+        mode.modes[0].harmonics.push((0.0, opposite));
+        assert!(mode.check(0.0, &mode.modes[0].harmonics[0].1, 2, KERNEL_TOLERANCE).is_none());
     }
 
     #[test]
@@ -273,14 +391,116 @@ mod tests {
     #[test]
     fn matched_populations_do_not_excuse_coherence_or_continuation_defect() {
         let mut mode = example();
-        let mut x = mode.harmonics[0].1.clone();
+        let mut x = mode.modes[0].harmonics[0].1.clone();
         let budget = KERNEL_TOLERANCE;
         assert!(mode.check(0.0, &x, 2, budget).is_some());
-        mode.debt = 2.0 * budget;
+        mode.modes[0].debt = 2.0 * budget;
         assert!(mode.check(0.0, &x, 2, budget).is_none());
-        mode.debt = 0.0;
+        mode.modes[0].debt = 0.0;
         x[1] = C64::I.scale(2.0 * budget);
         x[2] = x[1].conj();
         assert!(mode.check(0.0, &x, 2, budget).is_none());
+    }
+
+    fn driven() -> Average {
+        use super::super::{Lattice, Rows};
+        let mut lattice = Lattice::new(&[0]);
+        let plus = lattice.a_move(vec![1], 7.0);
+        let minus = lattice.a_move(vec![-1], -7.0);
+        let rows = |data: [C64; 4]| Rows::of(&data, &[true, false]);
+        let zero = C64::ZERO;
+        let z = C64::new(0.6, 0.8);
+        let jumps = vec![(0, vec![(0, 3, C64::ONE)])];
+        // A rotating Hermitian drive and one decay from state 1 to 0.
+        Average {
+            n: 2, lattice, rest: rows([zero, zero, zero, C64::new(2.0, -0.5)]),
+            slots: vec![(plus, minus, rows([zero, z, zero, zero])), (minus, plus, rows([zero, zero, z.conj(), zero]))],
+            search_jumps: vec![jumps[0].1.clone()], jumps, landed: vec![0],
+            rates: vec![], lambda: vec![], u: vec![], v: Mat::identity(2), w: Mat::identity(2),
+            v_adjoint: Mat::identity(2), w_adjoint: Mat::identity(2), factors: Default::default(), inner: 0,
+        }
+    }
+
+    #[test]
+    fn trial_coordinates_follow_the_full_operator_in_both_directions() {
+        let mut av = driven();
+        let graph = graph::Graph::new(&mut av, 0);
+        assert_eq!(graph.omega.len(), 3);
+        let pole = C64::new(0.7, -1.1);
+        let free = graph.diagonal(pole);
+        let v: Vec<_> = (0..free.len()).map(|i| C64::new(i as f64 / 9.0, (i % 3) as f64 - 0.5)).collect();
+        let field = v.chunks_exact(4).map(<[C64]>::to_vec).collect();
+        let image = av.apply(&field);
+        for i in 0..v.len() {
+            let value = graph.incoming(i).fold(free[i] * v[i], |s, (j, z, _)| s + z * v[j]);
+            let expected = pole * v[i] - image[i / 4][i % 4];
+            assert!((value - expected).abs() <= 1.0e-13, "component {i}");
+        }
+        let gain: Vec<_> = free.iter().map(|z| z.abs().recip()).collect();
+        let from = graph.weights(&[0], &gain, true, 0.0);
+        let to = graph.weights(&[0], &gain, false, 0.0);
+        assert!(from.iter().skip(4).any(|&a| a > 0.0));
+        assert!(to[3] > 0.0, "the jump returns to the observed state");
+    }
+
+    #[test]
+    fn unresolved_rotation_is_charged_even_when_its_population_derivative_is_zero() {
+        let mut av = driven();
+        let x = vec![C64::ONE, C64::ZERO, C64::ZERO, C64::ZERO];
+        // The zero cell has zero derivative. Its two neighbours have
+        // off-diagonal derivatives of modulus 1. Together they cost L.
+        let round = Roundoff::of(&av);
+        let trial = |av: &mut Average, t| Mode::new(av, vec![x.clone()], false, t, &round).unwrap();
+        let short = trial(&mut av, 1e-6);
+        assert_eq!(short.lambda, C64::ZERO);
+        assert!((1e-6..1.01e-6).contains(&short.debt));
+        let long = trial(&mut av, 0.1);
+        assert!(long.debt >= 0.1);
+        let mode = Continuation { modes: vec![long] };
+        assert!(mode.check(0.0, &x, 2, KERNEL_TOLERANCE).is_none());
+    }
+
+    #[test]
+    fn a_rotating_coherence_is_observed_without_a_population_slope() {
+        let mut sample = Observation::new(2);
+        let x = vec![C64::ZERO, C64::I, -C64::I, C64::ZERO];
+        sample.observe(0.1, &x);
+        assert_eq!(sample.span(2.0, 1.0, KERNEL_TOLERANCE, 8.0), 2.0);
+        let mut family = example();
+        family.modes.push(Mode {
+            harmonics: vec![(2.0, vec![C64::ZERO, C64::ONE, C64::ZERO, C64::ZERO])],
+            lambda: C64::new(-0.25, 1.0), debt: 0.0, slope: 0.0, scale: 1.0,
+        });
+        let fit = family.check(0.0, &x, 2, 1e-12).unwrap();
+        assert!((fit.amplitudes[1] - C64::I.scale(2.0)).abs() < 1e-12);
+        family.modes[1].debt = KERNEL_TOLERANCE;
+        assert!(family.check(0.0, &x, 2, KERNEL_TOLERANCE).is_none());
+    }
+
+    #[test]
+    fn a_trial_over_its_work_estimate_leaves_the_observation_untouched() {
+        let mut av = driven();
+        let mut candidate = Continuation::default();
+        let plan = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0 };
+        let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
+        assert!(plan.extend(&mut candidate, &mut av, &x, 1.0).is_some_and(|needed| needed > 0));
+        assert!(candidate.modes.is_empty());
+        assert!(candidate.check(1.0, &x, 2, plan.budget).is_none());
+    }
+
+    #[test]
+    fn a_shared_energy_cancels_in_the_equation_but_not_its_roundoff() {
+        let mut av = driven();
+        let x = vec![C64::real(0.6), C64::new(0.1, 0.2), C64::new(0.1, -0.2), C64::real(0.4)];
+        let field = vec![x];
+        let reference = av.apply(&field);
+        let before = Roundoff::of(&av).debt(&av, &field, C64::ZERO, 1.0).0;
+        let offset = (1u64 << 38) as f64;
+        av.rest = super::super::Rows::of(&[C64::real(offset), C64::ZERO, C64::ZERO, C64::new(offset + 2.0, -0.5)], &[true, false]);
+        let mut shifted = av.apply(&field);
+        shifted.axpy(-C64::ONE, &reference);
+        let after = Roundoff::of(&av).debt(&av, &field, C64::ZERO, 1.0).0;
+        assert!(after > before);
+        assert!(shifted.iter().filter(|b| !b.is_empty()).map(|b| tail(b, 2)).sum::<f64>() <= before + after);
     }
 }
