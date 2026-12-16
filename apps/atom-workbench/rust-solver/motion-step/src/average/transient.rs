@@ -630,11 +630,14 @@ fn trial_panels(span: f64, width: f64, drive_width: f64) -> usize {
 }
 
 /// Compare two independently converged polynomial orders from the same left endpoint.
-/// Each doubling of the time span owns an equal part of the tolerance. Differences
+/// Each doubling reserves one share while further integration remains possible. Differences
 /// in a requested row affect that row. The endpoint discrepancy can affect every
 /// later row, so carry its trace-mass estimate forward. These differences estimate
 /// integration error, whereas the bound for dropping the remaining tail follows
-/// from contraction. An unsuccessful trial never changes an accepted row.
+/// from contraction. A verified continuation replaces *all* subsequent windows:
+/// its defect is already integrated over the whole remaining time. Give it the
+/// unspent tolerance once, including the cost of reaching the matching time.
+/// An unsuccessful trial never changes an accepted row.
 pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &mut [Vec<f64>], links: Option<&Couplings>, support: usize) -> Result<Vec<f64>, String> {
     let n = av.n;
     let mut x = initial.to_vec();
@@ -661,6 +664,7 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     if remaining <= target {
         return Ok(vec![remaining; times.len()]);
     }
+    let omitted = |t: f64| (light.dropped * t).exp_m1() * mass;
     let mut err = vec![0.0; times.len()];
     let mut pending = vec![vec![0.0; n]; times.len()];
     let mut p = vec![0.0; n];
@@ -728,7 +732,7 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                     for (l, y) in p.iter().zip(&pending[pos]) {
                         worst = worst.max((l - y).abs());
                     }
-                    err[pos] = carried + iteration_error + worst + (light.dropped * times[pos]).exp_m1() * mass;
+                    err[pos] = carried + iteration_error + worst + omitted(times[pos]);
                     pos += 1;
                 }
                 if worst + iteration_error > target {
@@ -747,7 +751,9 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                 // linear. Always check at an accepted window boundary below.
                 let stride = continuation.modes.len();
                 if stride > 0 && step < steps && step.is_multiple_of(stride) {
-                    matched = continuation.check(t1, &b, n, target);
+                    // The current window has not passed its endpoint check yet.
+                    // Reserve that entire share until the two orders agree.
+                    matched = continuation.check(t1, &b, n, carried + target + omitted(t1));
                     if matched.is_some() {
                         break;
                     }
@@ -771,7 +777,7 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
             x = b;
             k = pos;
             if bound <= target {
-                let stopped = carried + bound + (light.dropped * (t + h * step as f64)).exp_m1() * mass;
+                let stopped = carried + bound + omitted(t + h * step as f64);
                 err[k..].fill(stopped);
                 return Ok(err);
             }
@@ -808,11 +814,11 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                         quote = search.extend(&mut continuation, av, &x, boundary);
                     }
                 }
-                matched = continuation.check(boundary, &x, n, target);
+                matched = continuation.check(boundary, &x, n, carried + omitted(boundary));
             }
             if let Some(fit) = matched {
                 continuation.add(&fit, &times[k..], &mut rows[k..]);
-                let prior = carried + (light.dropped * fit.time).exp_m1() * mass;
+                let prior = carried + omitted(fit.time);
                 err[k..].fill(prior + fit.error);
                 return Ok(err);
             }

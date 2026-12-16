@@ -72,15 +72,14 @@
 //! propagate the missing initial density at the scene's phase (see `transient`). The split is
 //! linear and does not assume that any nonzero beat or relaxation rate vanishes.
 //! A sum of decaying harmonic modes can finish the transient only when its full matrix
-//! mismatch and integrated defect fit the same tail allowance (see `modes`).
+//! mismatch and integrated defect fit the unspent transient tolerance (see `modes`).
 //!
 //! **The error** of a mean includes the largest inner residual estimate (including the
-//! untrimmed check of every positive resolvent, see `coarse`). The projection error is the change
-//! between two consecutive readings (the readings' sizes grow by 2^{1/3},
-//! each costing a decomposition of H). The means and the initial filtered density jointly set convergence within
-//! `KERNEL_TOLERANCE`; where no shift adds a vector (the space is invariant: the reduced equation is exact); or
-//! where the change is no smaller than it was at half the space (more vectors do not lower it: the outputs stand
-//! with that change as their error). Beside it the reduced decomposition's rounding, per mode u times its condition
+//! untrimmed check of every positive resolvent, see `coarse`). Estimate projection error from the
+//! larger of two successive changes of the full mean density, including its coherences. Changes
+//! of the filtered initial density also participate in the decision. Compare the same statistic at
+//! half the space to detect stagnation (see `projection_trend`). An invariant space needs no estimate.
+//! The reduced decomposition adds rounding, per mode u times its condition
 //! ‖s_k‖‖l_k‖ times what the populations hold of it. Both are booked by the caller.
 
 mod band;
@@ -136,6 +135,9 @@ struct ProductRow {
 struct Rows {
     n: usize,
     rows: Vec<Vec<(usize, C64)>>,
+    /// On the stationary part only, −i(G_ii − G_jj*) in place of the two
+    /// diagonal products. The original rows remain available to the solvers.
+    free: Vec<C64>,
     full: Vec<ProductRow>,
     optical: Vec<ProductRow>,
 }
@@ -170,9 +172,24 @@ impl Rows {
             }
             products
         };
-        Rows { n, full: products(false), optical: products(true), rows }
+        Rows { n, full: products(false), optical: products(true), rows, free: Vec::new() }
     }
-    /// out += −i·G·X.
+    /// In the stationary part, combine the diagonal left and right products
+    /// before multiplication. Equal real energies cancel even for a large
+    /// common offset. Both decay rates add. A displaced drive cannot do this:
+    /// its two products arrive at different harmonics.
+    fn rest(data: &[C64], ground: &[bool]) -> Self {
+        let mut r = Self::of(data, ground);
+        for row in &mut r.full {
+            row.coefficients.retain(|&(k, _)| k != row.index);
+        }
+        r.full.retain(|row| !row.coefficients.is_empty());
+        let diagonal = data.iter().step_by(r.n + 1);
+        r.free = diagonal.clone().flat_map(|&a| diagonal.clone().map(move |&b| -C64::I * (a - b.conj()))).collect();
+        r
+    }
+
+    /// out += −i·G·X, excluding the diagonal when stored in `free`.
     fn left(&self, optical: bool, x: &[C64], out: &mut [C64]) {
         let n = self.n;
         for row in if optical { &self.optical } else { &self.full } {
@@ -218,7 +235,7 @@ impl Rows {
             }
         }
     }
-    /// out += i·X·G†. Visit X a row at a time, accumulating each output in
+    /// out += i·X·G†, with the same diagonal convention. Visit X a row at a time, accumulating each output in
     /// source-index order before writing it back.
     fn right_adjoint(&self, optical: bool, x: &[C64], out: &mut [C64]) {
         let n = self.n;
@@ -431,7 +448,7 @@ pub struct Mean {
     pub populations: Vec<f64>,
     /// The state at T without the laboratory frame's oscillations (n × n).
     pub density: Mat,
-    /// Largest change over the last two readings plus the inner solve estimate.
+    /// Larger of the last two density changes plus the inner solve estimate.
     pub change: f64,
     /// The reduced decomposition's rounding at T.
     pub rounding: f64,
@@ -610,7 +627,7 @@ impl Average {
             }
         }
         let search_jumps = jumps.iter().map(|(_, list)| search_terms(list)).collect();
-        let rest = Rows::of(&parts[0], &landed);
+        let rest = Rows::rest(&parts[0], &landed);
         let slots = slot_moves.into_iter().map(|(d, minus)| (d, minus, Rows::of(&parts[d], &landed))).collect();
         let landed: Vec<usize> = (0..n).filter(|&s| landed[s]).collect();
         let r = landed.len();
@@ -717,8 +734,9 @@ impl Average {
                         Term::Rest => {
                             if !optical {
                                 let turn = C64::new(0.0, this.lattice.omega[h]);
-                                for (o, i) in out.iter_mut().zip(xb) {
-                                    *o = o.mul_add(turn, *i);
+                                debug_assert_eq!(this.rest.free.len(), nn);
+                                for ((o, i), &z) in out.iter_mut().zip(xb).zip(&this.rest.free) {
+                                    *o = o.mul_add(turn + z, *i);
                                 }
                             }
                             this.rest.left(optical, xb, &mut out);
@@ -926,28 +944,18 @@ impl Average {
             due = ((space.basis.len() as f64) * 2f64.cbrt()).ceil() as usize;
             passes += 1;
             let mut out = space.outputs(self, &start, times, anchors)?;
+            if !grew {
+                // No shift adds a vector: the space is invariant.
+                invariant = true;
+                break out;
+            }
             if let Some(p) = &previous {
                 out.changes_from(p, self.n);
-            }
-            let settled = previous.is_some() && out.initial_change <= KERNEL_TOLERANCE && out.means.iter().all(|m| m.change <= KERNEL_TOLERANCE);
-            if !grew {
-                // No shift adds a vector: the space is invariant, the reduced equation exact.
-                invariant = true;
-                out.changes.fill(0.0);
-                out.means.iter_mut().for_each(|m| m.change = 0.0);
-                break out;
-            }
-            if settled {
-                break out;
-            }
-            // Stalled: the change no smaller than it was at half the space. Where the space works a doubling lowers
-            // it; where it does not, what is left is what the solves leave wrong, and more vectors do not remove
-            // it. The outputs stand with that change as their error.
-            if previous.is_some() {
                 let change = out.means.iter().fold(out.initial_change, |a, b| larger(a, b.change));
                 let size = space.basis.len();
-                let stalled = readings.iter().rev().find(|r: &&(usize, f64)| 2 * r.0 <= size).is_some_and(|r| !(change < r.1));
-                if stalled && coupled && !refined {
+                readings.push((size, change));
+                let trend = projection_trend(&readings);
+                if trend == Trend::Stalled && coupled && !refined {
                     // A polluting direction from an inexact solve can persist in every larger
                     // space. Rebuild at the resolution of the orthogonalization itself before
                     // reporting stagnation. Keep the measured harmonic support.
@@ -962,10 +970,10 @@ impl Average {
                     continue;
                 }
                 // Allow a refined space to represent at least the landed density block.
-                if stalled && (!refined || size >= self.landed.len().pow(2)) {
+                if trend == Trend::Settled || (trend == Trend::Stalled && (!refined || size >= self.landed.len().pow(2))) {
+                    out.cover_previous(p);
                     break out;
                 }
-                readings.push((size, change));
             }
             previous = Some(out);
         };
@@ -1008,6 +1016,26 @@ impl Average {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Trend { Continue, Settled, Stalled }
+
+/// Two projections can agree at a crossing while a slowly rotating coherence
+/// is still unresolved. Require confirmation and compare like with like at
+/// half the dimension. An isolated small change is neither convergence nor a
+/// baseline against which to declare the next change a stall.
+fn projection_trend(readings: &[(usize, f64)]) -> Trend {
+    let [.., (_, previous), (size, current)] = readings else { return Trend::Continue };
+    let peak = larger(*previous, *current);
+    if peak <= KERNEL_TOLERANCE {
+        return Trend::Settled;
+    }
+    let half = readings.windows(2).rev().find(|pair| 2 * pair[1].0 <= *size);
+    if *current > KERNEL_TOLERANCE && half.is_some_and(|pair| peak >= larger(pair[0].1, pair[1].1)) {
+        return Trend::Stalled;
+    }
+    Trend::Continue
+}
+
 /// The subspace: its orthonormal basis, A's images of it and H = Q†AQ (row-major over the basis, grown with it).
 struct Space {
     basis: Vec<Field>,
@@ -1040,7 +1068,22 @@ impl Outputs {
             *c = change(row, old) + allowance;
         }
         for (m, old) in self.means.iter_mut().zip(&before.means) {
-            m.change = change(&m.populations, &old.populations);
+            // The diagonal alone misses changing coherences. This also
+            // covers the population change in a rotated readout basis.
+            let mut delta = m.density.data.clone();
+            delta.axpy(-C64::ONE, &old.density.data);
+            m.change = transient::tail(&delta, n);
+        }
+    }
+
+    /// Report the same two changes that decided the projection, separately
+    /// for each requested quantity. Keep raw changes until the final read.
+    fn cover_previous(&mut self, before: &Outputs) {
+        for (m, old) in self.means.iter_mut().zip(&before.means) {
+            m.change = larger(m.change, old.change);
+        }
+        for (c, &old) in self.changes.iter_mut().zip(&before.changes) {
+            *c = larger(*c, old);
         }
     }
 }
@@ -1245,5 +1288,50 @@ impl Space {
                 .min_by(f64::total_cmp)
         });
         Ok(Outputs { filtered, initial_change: 0., changes: vec![0.0; rows.len()], roundings: times.iter().map(|&t| rounding(t)).collect(), rows, means, slowest })
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn slow_coherences_cannot_settle_at_one_population_crossing() {
+        let make = |off: f64| {
+            let mut density = Mat::zeros(2, 2);
+            density[(0, 0)] = C64::real(0.5);
+            density[(1, 1)] = C64::real(0.5);
+            density[(0, 1)] = C64::I.scale(off);
+            density[(1, 0)] = density[(0, 1)].conj();
+            let mean = Mean { time: 1e5, populations: vec![0.5; 2], density, change: 0.0, rounding: 0.0 };
+            Outputs {
+                filtered: vec![C64::ZERO; 4], initial_change: 0.0, means: vec![mean], slowest: None,
+                rows: Vec::new(), changes: Vec::new(), roundings: Vec::new(),
+            }
+        };
+        let first = make(0.0);
+        let mut second = make(2.0 * KERNEL_TOLERANCE);
+        let mut last = make(2.0 * KERNEL_TOLERANCE);
+        second.changes_from(&first, 2);
+        last.changes_from(&second, 2);
+        assert_eq!(second.means[0].change, 2.0 * KERNEL_TOLERANCE);
+        assert_eq!(last.means[0].change, 0.0);
+        last.cover_previous(&second);
+        assert_eq!(last.means[0].change, second.means[0].change);
+    }
+
+    #[test]
+    fn projection_needs_confirmation_for_convergence_and_stagnation() {
+        let k = KERNEL_TOLERANCE;
+        let mut history = vec![(3, 8.0 * k), (4, 0.1 * k)];
+        assert_eq!(projection_trend(&history), Trend::Continue);
+        // A newly resolved direction is larger than the isolated dip at half size.
+        history.extend([(6, 2.0 * k), (8, 3.0 * k)]);
+        assert_eq!(projection_trend(&history), Trend::Continue);
+        history.push((11, k / 3.0));
+        assert_eq!(projection_trend(&history), Trend::Continue);
+        history.push((14, k / 2.0));
+        assert_eq!(projection_trend(&history), Trend::Settled);
+        assert_eq!(projection_trend(&[(3, 2.0 * k), (4, 3.0 * k), (6, 2.0 * k), (8, 3.0 * k)]), Trend::Stalled);
     }
 }
