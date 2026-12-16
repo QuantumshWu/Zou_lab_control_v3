@@ -12,7 +12,7 @@ import {MOTION_FRAME,motionRequest,motionTemperatureReading,readMotionRequest,se
 import {solveRefusal,tweezerOf,tweezerRefusal} from '../dist/js/atom-workbench/src/tweezer.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {validateScene} from '../dist/js/atom-workbench/src/scene-file.js';
-import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,MOT,PGC1D,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
+import {EXAMPLES,EXAMPLE_DURATION_US,EXAMPLE_SAMPLES,EXAMPLE_TEMPERATURE_UK,F2_LARMOR_MHZ_PER_G,LAB,MOT,PGC1D,PROBE,PUSHOUT_DURATION_US,STARTUP_EXAMPLE,exampleScene} from '../dist/js/atom-workbench/src/examples.js';
 import {meanInputsKey,trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
 import {plannedSolve} from '../dist/js/atom-workbench/src/solve-plan.js';
 import {DynamicsClient,normalizeDynamicsResult} from '../dist/js/atom-workbench/src/solver-client.js';
@@ -478,14 +478,16 @@ test('the photons: a panel between T and n̄ where the result carries them, 780 
   assert.throws(()=>readMotion(d=>{d.motion.photonsPerAtom={D2:[0,1,2]};}),/运动结果/);
 });
 
-test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ at 100 μK on D2; a retro-reflection is the app\'s mirror',()=>{
-  assert.deepEqual(EXAMPLES.map(e=>e.key),['mot','probe','pgc1d','pgc3d']);assert.equal(STARTUP_EXAMPLE,'pgc3d');
+test('the examples: five scenes in the tweezer on D2, four moving from |2,+2⟩ at 100 μK, the fifth held from F=1; a retro-reflection is the app\'s mirror',()=>{
+  assert.deepEqual(EXAMPLES.map(e=>[e.key,e.label]),[['mot','MOT'],['pgc1d','1D PGC'],['pgc3d','3D PGC'],['probe','Probe with reflection'],['pushout','Pushout depump']]);
+  assert.equal(STARTUP_EXAMPLE,'pgc3d');
   assert.throws(()=>exampleScene('three'),/没有示例/);
   const scenes=Object.fromEntries(EXAMPLES.map(e=>[e.key,roundtrip(exampleScene(e.key))]));
   for(const {key,label} of EXAMPLES){
-    const s=scenes[key];assert.equal(s.name,label);assert.equal(s.tweezer.beam.id,'tweezer',key);assert.ok(!s.lasers.some(l=>l.id==='tweezer'),key);assert.equal(solveRefusal(s),'',key);
-    assert.deepEqual(s.dynamics.motion,{...defaultMotion(),temperatureUK:EXAMPLE_TEMPERATURE_UK},key);
-    assert.deepEqual([s.dynamics.initialStateId,s.dynamics.durationUs,s.dynamics.durationUnit,s.dynamics.samples],['ground-2-2',EXAMPLE_DURATION_US,'ms',EXAMPLE_SAMPLES],key);
+    const s=scenes[key],held=key==='pushout';assert.equal(s.name,label);assert.equal(s.tweezer.beam.id,'tweezer',key);assert.ok(!s.lasers.some(l=>l.id==='tweezer'),key);assert.equal(solveRefusal(s),'',key);
+    assert.deepEqual(s.dynamics.motion,{...defaultMotion(),enabled:!held,temperatureUK:EXAMPLE_TEMPERATURE_UK},key);
+    assert.deepEqual([s.dynamics.initialStateId,s.dynamics.initialState,s.dynamics.durationUs,s.dynamics.durationUnit,s.dynamics.samples],
+      ['ground-2-2',held?{kind:'unpolarized',manifold:'F1'}:undefined,held?PUSHOUT_DURATION_US:EXAMPLE_DURATION_US,'ms',EXAMPLE_SAMPLES],key);
     assert.ok(s.lasers.every(l=>l.line==='D2'),key);assert.equal(buildFullMasterModel(s,s.dynamics,request(s)).motion.trapBeamId,'tweezer',key);
   }
   const laser=(s,id)=>lights(s).find(l=>l.id===id),round=x=>Math.round(x*1e9)/1e9+0;
@@ -502,34 +504,38 @@ test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ 
   assert.deepEqual(cooling.map(l=>vector(mot,l.id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]);
   assert.deepEqual(cooling.map(l=>l.ellipticityDeg),[45,45,45,45,-45,-45]);assert.deepEqual([weights(mot,'cool-x'),weights(mot,'cool-x-reflection')],[[0,0,1],[1,0,0]]);
   assert.deepEqual([laser(mot,'repump').frequency,laser(mot,'repump').intensityMWcm2],[D2(1,2,0),MOT.repumpMWcm2]);
-  // 光镊 + 探测光 + 回泵光 at zero field: the probe along the field's axis +z tilted 4° toward the tweezer's +x, circular
-  // about its own k (σ+ on z but for the tilt's share), 1 mW in a 1 mm waist, 20 MHz red; its reflection through the λ/4
-  // plate keeps the handedness about its own k (σ− on z); the tweezer at 1.5 mK.
+  // Probe with reflection, at zero field: the probe along the field's axis +z tilted 4° toward the tweezer's +x, circular
+  // about its own k (σ+ on z but for the tilt's share), 100 μW (typed in μW) in a 1 mm waist, 40 MHz red; its reflection
+  // through the λ/4 plate keeps the handedness about its own k (σ− on z); the tweezer at 1.5 mK.
   const probe=scenes.probe,p=laser(probe,'probe');assert.equal(probe.fields[0].magnitudeG,0);
+  assert.deepEqual([LAB.probeMW,LAB.probeWaistUm,PROBE.offsetMHz,PROBE.tiltDeg],[.1,1000,-40,4]);
   assert.deepEqual(mirrors(probe),[['tweezer',null,null],['probe',null,null],['probe-reflection','probe',true],['repump',null,null]]);
-  assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.waistUm],[D2(2,3,LAB.probeOffsetMHz),'power',LAB.probeMW,LAB.probeWaistUm]);
-  const lean=LAB.probeTiltDeg*Math.PI/180,turning=[(1-Math.cos(lean))**2/4,Math.sin(lean)**2/2,(1+Math.cos(lean))**2/4].map(round);
+  assert.deepEqual([p.frequency,p.intensityMode,p.powerMW,p.powerUnit,p.waistUm],[D2(2,3,PROBE.offsetMHz),'power',LAB.probeMW,'μW',LAB.probeWaistUm]);
+  const lean=PROBE.tiltDeg*Math.PI/180,turning=[(1-Math.cos(lean))**2/4,Math.sin(lean)**2/2,(1+Math.cos(lean))**2/4].map(round);
   assert.deepEqual([vector(probe,'probe'),vector(probe,'probe-reflection')],[[Math.sin(lean),0,Math.cos(lean)],[-Math.sin(lean),0,-Math.cos(lean)]].map(v=>v.map(round)));
   assert.deepEqual([weights(probe,'probe'),weights(probe,'probe-reflection'),weights(probe,'tweezer'),laser(probe,'tweezer').powerMW],[turning,[...turning].reverse(),[0,1,0],LAB.tweezerMW]);
   assert.deepEqual(laser(probe,'repump').frequency,D2(1,2,0));
   // Its repump across the tweezer (x) and the field's axis (z): along +y, π -- the lab's, as in the 1D PGC scene.
   assert.deepEqual([vector(probe,'repump'),weights(probe,'repump')],[[0,1,0],[0,1,0]]);
+  // Pushout depump: that probe alone -- no reflection, no repump -- on the atom in F=1, held at the focus.
+  const pushout=scenes.pushout;assert.deepEqual(mirrors(pushout),[['tweezer',null,null],['probe',null,null]]);
+  assert.deepEqual([pushout.fields,laser(pushout,'probe'),laser(pushout,'tweezer')],[probe.fields,p,laser(probe,'tweezer')]);
   // 1D PGC in the field, the lab's: B along +z; the probe at 100 μW (typed in μW), along +z tilted 5° toward the tweezer's
   // axis +x -- shown and edited as θ′ = 5°, φ′ = 0 from +z --, circular about its own k (σ+ on B but for the tilt's
   // share), and the PGC beam against it, circular of the probe's handedness about its own k (σ− on B but for the tilt's),
   // of the probe's power and waist, red of it by the |2,m⟩ → |2,m+2⟩ splitting -- the Raman resonance of the pair for
   // the atom at rest. A circular beam at θ from B: σ± (1 ± cos θ)²/4, π sin²θ/2.
   const field=scenes.pgc1d,[f,g]=['probe','pgc'].map(id=>laser(field,id)),tilt=PGC1D.tiltDeg*Math.PI/180;
-  assert.deepEqual([PGC1D.powerMW,PGC1D.tiltDeg],[.1,5]);
+  assert.deepEqual([PGC1D.probeOffsetMHz,PGC1D.tiltDeg],[-20,5]);
   assert.deepEqual([field.fields[0].magnitudeG,directionVector(field.fields,field.fields[0].direction)],[PGC1D.fieldG,[0,0,1]]);
   assert.deepEqual(mirrors(field).map(([id,of])=>[id,of]),[['tweezer',null],['probe',null],['pgc',null],['repump',null]]);
-  assert.deepEqual([f.direction,f.powerMW,f.powerUnit,f.waistUm],[{reference:{kind:'axis',axis:'+z'},thetaDeg:5,phiDeg:0},PGC1D.powerMW,'μW',LAB.probeWaistUm]);
-  assert.ok(Math.abs(laserIntensityMWcm2(f)-2*PGC1D.powerMW/(Math.PI*(LAB.probeWaistUm*1e-4)**2))<1e-9&&Math.abs(laserIntensityMWcm2(f)-6.366)<1e-3,`${laserIntensityMWcm2(f)} mW/cm²`);
+  assert.deepEqual([f.direction,f.powerMW,f.powerUnit,f.waistUm],[{reference:{kind:'axis',axis:'+z'},thetaDeg:5,phiDeg:0},LAB.probeMW,'μW',LAB.probeWaistUm]);
+  assert.ok(Math.abs(laserIntensityMWcm2(f)-2*LAB.probeMW/(Math.PI*(LAB.probeWaistUm*1e-4)**2))<1e-9&&Math.abs(laserIntensityMWcm2(f)-6.366)<1e-3,`${laserIntensityMWcm2(f)} mW/cm²`);
   assert.deepEqual([vector(field,'probe'),vector(field,'pgc')],[[Math.sin(tilt),0,Math.cos(tilt)],[-Math.sin(tilt),0,-Math.cos(tilt)]].map(v=>v.map(round)));
   const circular=[(1-Math.cos(tilt))**2/4,Math.sin(tilt)**2/2,(1+Math.cos(tilt))**2/4];
   for(const [id,expected] of [['probe',circular],['pgc',circular.slice().reverse()]])weights(field,id).forEach((w,q)=>assert.ok(Math.abs(w-expected[q])<1e-8,`${id}: ${weights(field,id)} against ${expected}`));
   assert.deepEqual(weights(field,'tweezer'),[0,1,0]);
-  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm,laserIntensityMWcm2(g)],[D2(2,3,LAB.probeOffsetMHz),D2(2,3,LAB.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm,laserIntensityMWcm2(f)]);
+  assert.deepEqual([f.frequency,g.frequency,g.powerMW,g.waistUm,laserIntensityMWcm2(g)],[D2(2,3,PGC1D.probeOffsetMHz),D2(2,3,PGC1D.probeOffsetMHz-2*F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),f.powerMW,f.waistUm,laserIntensityMWcm2(f)]);
   // The repump across the tweezer (x) and the cooling pair (z): along +y, π.
   assert.deepEqual([vector(field,'tweezer'),vector(field,'repump'),weights(field,'repump'),laser(field,'repump').frequency],[[1,0,0],[0,1,0],[0,1,0],D2(1,2,0)]);
   const E=Object.fromEntries(analyze(field).ground.map(l=>[l.id,l.energyMHz])),raman=laserFrequencyMHz(f)-laserFrequencyMHz(g);
@@ -546,10 +552,10 @@ test('the examples: four scenes of the atom moving in its tweezer from |2,+2⟩ 
   for(const id of ['probe','pgc'])assert.deepEqual({...laser(cube,id),direction:null},{...laser(field,id),direction:null},id);
   assert.deepEqual([laser(cube,'probe').direction,laser(cube,'pgc').direction],[{reference:{kind:'axis',axis:'+z'},thetaDeg:0,phiDeg:0},{reference:{kind:'axis',axis:'+z'},thetaDeg:180,phiDeg:180}]);
   assert.deepEqual([vector(cube,'probe'),vector(cube,'pgc'),weights(cube,'probe'),weights(cube,'pgc')],[[0,0,1],[0,0,-1],[0,0,1],[1,0,0]]);
-  assert.deepEqual([cx.frequency,cy.frequency],[D2(2,3,LAB.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),{base:{kind:'laser',id:'cool-x'},offsetMHz:0}]);
+  assert.deepEqual([cx.frequency,cy.frequency],[D2(2,3,PGC1D.probeOffsetMHz-F2_LARMOR_MHZ_PER_G*PGC1D.fieldG),{base:{kind:'laser',id:'cool-x'},offsetMHz:0}]);
   const mean=(laserFrequencyMHz(f)+laserFrequencyMHz(g))/2;for(const l of [cx,cy])assert.ok(Math.abs(laserFrequencyMHz(l)-mean)<1e-6,`${l.id}: ${laserFrequencyMHz(l)} MHz against ${mean}`);
   assert.deepEqual(side.map(id=>vector(cube,id)),[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0]]);
-  for(const l of [cx,cy])assert.deepEqual([l.ellipticityDeg,l.powerMW,l.powerUnit,l.waistUm],[45,PGC1D.powerMW,'μW',LAB.probeWaistUm],l.id);
+  for(const l of [cx,cy])assert.deepEqual([l.ellipticityDeg,l.powerMW,l.powerUnit,l.waistUm],[45,LAB.probeMW,'μW',LAB.probeWaistUm],l.id);
   for(const id of side)assert.deepEqual(weights(cube,id),[.25,.5,.25],id);
 });
 
