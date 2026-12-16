@@ -393,6 +393,12 @@ select.unit-picker { flex: none; width: auto; field-sizing: content; }
  * leaves, up to the number edge -- the stretch's half would cut its digits beside a wide picker (kW/cm²). */
 .form.narrow .field-control.capped:has(> select.unit-picker) > :is(.spin, input.number) { flex: 1 1 auto; }
 .form.narrow .field-control.capped:has(> select.unit-picker)::after { content: none; }
+/* One number column (opt-in: alignUnitPickers(host, { numberColumn: true }), the lab program does not use it): a capped
+ * row without a unit picker keeps the pickers' room (--unit-column) empty after its box, so its box gets what a box
+ * beside a picker gets -- every number box of a form one width, its left and right edges in line. */
+.number-column .field-control.capped:not(:has(> select.unit-picker)) { padding-right: calc(var(--unit-column) + var(--row-gap)); }
+.number-column .form.narrow .field-control.capped > :is(.spin, input.number), .form.narrow.number-column .field-control.capped > :is(.spin, input.number) { flex: 1 1 auto; }
+.number-column .form.narrow .field-control.capped::after, .form.narrow.number-column .field-control.capped::after { content: none; }
 /* ... and a choice there is cut in its face where its words are wider than the column, never widening the form. */
 .form.narrow .field-control > select:not(.unit-picker) { min-width: 0; }
 /* A form's number edge is its widest box's (share_label_column number_edge_hint):

@@ -158,8 +158,11 @@ h3, h4 { margin: 0; }
 
 /* ---------- 布居演化 ------------------------------------------------------ */
 .dynamics-controls { flex: none; display: flex; flex-wrap: wrap; align-items: start; gap: var(--row-gap) var(--section-gap); }
-/* Each settings form as wide as a number with its unit picker needs: forms that do not fit side by side wrap. */
-.dynamics-config.form { flex: 1 1 calc(12 * var(--control)); min-width: 0; max-width: calc(14 * var(--control)); }
+/* Each settings form (narrow) as wide as its labels, a number's edge and its unit column: each box the number's width,
+ * whatever unit its row has or lacks. 时长 and 采样点数 have 开始计算 on their right, centred on the two rows, right after
+ * the unit column; one place and one size whatever the page is doing. Forms that do not fit side by side wrap. */
+.dynamics-config.form { flex: none; min-width: 0; width: calc(var(--label-width, var(--label-min)) + 2 * var(--row-gap) + var(--number-cap) + var(--unit-column, 0px)); }
+.dynamics-time { flex: none; display: flex; align-items: center; gap: var(--section-gap); min-width: 0; }
 .monitor-controls { flex: 1 1 100%; border-top: var(--edge) solid var(--divider); }
 .monitor-controls > summary .monitor-count { color: var(--muted-ink); }
 /* 扫描 (ui-design.md §6.25): the run in a line, the lab's scan plan editor, then Start or Stop and how far the scan is. */
@@ -193,8 +196,6 @@ h3, h4 { margin: 0; }
  * does -- the two take turns in it, each over the other, and neither moves anything. */
 .scan-commands { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: var(--row-gap) var(--section-gap); }
 .scan-commands[hidden] { display: none; }
-/* 开始计算 is not shown while its solve runs (its stop is the status line's): its row stays. */
-#dynamics-run { min-height: var(--control); }
 .scan-commands > .scan-course, .scan-commands > .scan-progress { grid-area: 1 / 3; }
 /* The count at the room's end once a scan is over: "5/5" growing to "5/5 · 无效 1 · 超出目标 2" moves nothing (what does
  * not fit is in its tooltip, as which and why are). While a scan runs it says nothing: its flags are the course's remark. */
