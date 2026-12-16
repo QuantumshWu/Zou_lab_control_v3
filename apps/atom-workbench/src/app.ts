@@ -1252,7 +1252,7 @@ function stopSolve(whatever=false):void{
   if(view==='dynamics')renderDynamics(latestAnalysis);else refreshPopulationOnly();
   refreshStatus();if(showsResult())requestSolve();
 }
-/** 开始计算, on the 布居演化 page, right of 时长 and 采样点数: the time evolution of the scene as it is. Always there, one
+/** 开始计算, on the 布居演化 page, in the 时长 row right of its unit: the time evolution of the scene as it is. Always there, one
  * size in one place; on (the primary blue) while it would start something: a value typed in a box and not yet sent
  * (it is sent first, as leaving the box sends it), or inputs whose result is not here and not being computed. Off (the
  * light face), with why in its tip, while a scan runs, for a scene that is not solved, while these very inputs are
@@ -1437,7 +1437,7 @@ function renderDynamicsControls(a:Analysis):void{
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
-  // 时长 and 采样点数 with 开始计算 on their right, then the motion's settings: each form as wide as its labels, a number and
+  // 时长 and 采样点数 with 开始计算 in the 时长 row, then the motion's settings: each form as wide as its labels, a number and
   // its unit column (narrow: each box the number's width), so the button stands right after the duration's unit.
   const time=form('dynamics-config narrow'),motion=form('dynamics-config narrow'),timeRow=element('div','dynamics-time');
   timeRow.append(time,evolveStart.root);parent.append(timeRow,motion);
