@@ -2,7 +2,7 @@
 // status strip, the scene list (fields, lasers, the tweezer, references, the initial state), a tab
 // widget of the three analysis pages, and the inspector of the selected object. What stands in the
 // window is labels, values and units; what a control needs said is in its hover tip (ui-design.md §7).
-import {Field,alignUnitPickers,form,row as fieldRow,sectionTitle,shareLabelColumn,type FieldSpec} from '../../desktop/ui/src/fluent/form.js';
+import {Field,alignNumberColumns,alignUnitPickers,form,row as fieldRow,sectionTitle,shareLabelColumn,type FieldSpec} from '../../desktop/ui/src/fluent/form.js';
 import {Dialog,confirm} from '../../desktop/ui/src/fluent/dialog.js';
 import {command,type Command} from '../../desktop/ui/src/fluent/button.js';
 import {element,keepPlace,reconcileChildren,type Value} from '../../desktop/ui/src/fluent/dom.js';
@@ -706,8 +706,9 @@ function renderInspector():void{
     polarizationSection(l);
     lightShiftField(group('能级图'),l);
   }
-  // One label column; within a section one unit width, so its number boxes share a right edge.
-  requestAnimationFrame(()=>{shareLabelColumn(host);host.querySelectorAll<HTMLElement>('.control-section').forEach(alignUnitPickers);panel.scrollTop=scroll;});
+  // One label column; one number column per section (相位 too): one unit width, and every number box one width, its left
+  // and right edges in line, with a unit or without; a section with no unit ends its boxes where the widest unit's do.
+  requestAnimationFrame(()=>{shareLabelColumn(host);alignNumberColumns(host,'.control-section, .advanced-controls');panel.scrollTop=scroll;});
 }
 /** 强度 (laser-intensity.ts): how the beam's local intensity is given -- one of `modes`: itself, or power with a
  * waist or with the NA the beam fills --, that mode's inputs in units the operator picks, and what follows from
@@ -1021,7 +1022,7 @@ function buildSelectionPanel():SelectionPanel{
   const populationWhy=()=>!pairState.pair?NO_PAIR:pairState.reference?'态 2 是参考能级，没有布居':pairPopulation===undefined?'布居待计算':undefined;
   bindDerived(pairFields,right,'pair','',()=>{const why=populationWhy()??'态 2 的长期平均布居 p̄';return {name:'pair-population',label:'$\\bar{p}_2$',description:why,from:why};},
     ()=>{const p=populationWhy()?NaN:pairPopulation!;return {value:p*100,unit:'%',text:populationValue(p).replace(/%$/,'')};},[{value:'%',label:'%'}],()=>{});
-  requestAnimationFrame(()=>alignUnitPickers(grid));
+  requestAnimationFrame(()=>alignUnitPickers(grid,{numberColumn:true}));
   return panel;
 }
 /** The pair panel's population row from `snapshot` (or unknown while the shown result is obsolete). */
@@ -1448,10 +1449,11 @@ function renderDynamicsControls(a:Analysis):void{
   }
   fitDynamicsForms(parent);
 }
-/** The settings forms' label columns and unit pickers, measured at the window's scale now: a window
- * that grows across a scale step widens its labels' words. */
+/** The settings forms' label columns and number columns (each form one unit width, every number box in it one width,
+ * with a unit or without), measured at the window's scale now: a window that grows across a scale step widens its
+ * labels' words. Each form its own: the motion's rows coming or going never move the duration's. */
 function fitDynamicsForms(parent:HTMLElement):void{
-  requestAnimationFrame(()=>{for(const settings of parent.querySelectorAll<HTMLElement>('.dynamics-config')){shareLabelColumn(settings);alignUnitPickers(settings);}});
+  requestAnimationFrame(()=>{for(const settings of parent.querySelectorAll<HTMLElement>('.dynamics-config')){shareLabelColumn(settings);alignUnitPickers(settings,{numberColumn:true});}});
 }
 const monitorAll=command('全选',()=>{const d=dynamics();d.monitoredStateIds=allLevels().map(state=>state.id);update();},{role:'quiet'});monitorAll.root.id='monitor-all';
 const monitorNone=command('清空',()=>{const d=dynamics();d.monitoredStateIds=[];d.monitoredGroupIds=[];update();},{role:'quiet'});monitorNone.root.id='monitor-none';

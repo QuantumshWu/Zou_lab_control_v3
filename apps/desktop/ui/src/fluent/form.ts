@@ -688,9 +688,17 @@ let measure: CanvasRenderingContext2D | null = null;
 
 /** Every unit picker under `host` as wide as the widest spelling any of them
  * offers (FluentUnitPicker is as wide as its widest spelling; DeviceControlView
- * gives its pickers one width so the number boxes share one right edge). */
-export function alignUnitPickers(host: HTMLElement): void {
+ * gives its pickers one width so the number boxes share one right edge).
+ * `numberColumn` (opt-in, `.number-column`): the number boxes under `host` stand in one column as well -- a row
+ * without a picker keeps the pickers' room empty after its box, so its box is as wide as one beside a picker and
+ * every box of a form has the same left and right edge. Without it each row sizes its box by its own cells. */
+export function alignUnitPickers(host: HTMLElement, options: { numberColumn?: boolean } = {}): void {
   const pickers = [...host.querySelectorAll<HTMLSelectElement>("select.unit-picker")].filter(picker => picker.offsetParent && !picker.hidden);
+  if (options.numberColumn) {
+    // The pickers' column, measured below; none: the boxes are one column already (every row the same cells).
+    host.classList.toggle("number-column", pickers.length > 0);
+    if (!pickers.length) host.style.removeProperty("--unit-column");
+  }
   if (!pickers.length) return;
   measure ??= document.createElement("canvas").getContext("2d");
   if (!measure) return;
@@ -705,6 +713,18 @@ export function alignUnitPickers(host: HTMLElement): void {
   }
   const width = `${Math.ceil(widest * devicePixelRatio) / devicePixelRatio}px`;
   for (const picker of pickers) picker.style.minWidth = width;
+  if (options.numberColumn && host.style.getPropertyValue("--unit-column") !== width) host.style.setProperty("--unit-column", width);
+}
+
+/** A number column for each part of `host` matching `parts` (opt-in, as `alignUnitPickers(part, { numberColumn: true })`):
+ * each part's pickers one width and its boxes one width; a part with no unit picker keeps the widest part's unit room
+ * empty, so its boxes end where the boxes beside the widest pickers do (an inspector's sections in one column). */
+export function alignNumberColumns(host: HTMLElement, parts: string): void {
+  const all = [...host.querySelectorAll<HTMLElement>(parts)];
+  for (const part of all) alignUnitPickers(part, { numberColumn: true });
+  const widest = Math.max(0, ...all.map(part => parseFloat(part.style.getPropertyValue("--unit-column")) || 0));
+  if (!widest) return;
+  for (const part of all) if (!part.classList.contains("number-column")) { part.classList.add("number-column"); part.style.setProperty("--unit-column", `${widest}px`); }
 }
 
 /** One label column for several forms (share_label_column): as wide as the
