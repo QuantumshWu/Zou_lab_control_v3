@@ -185,6 +185,8 @@ export class Field {
   private dirty = false;
   private authoredValue: Value;
   private pending: { id: number; version: number } | null = null;
+  /** The text the box was last given for the value it shows (showValue): what typing is compared with. */
+  private shownText = "";
 
   /** `marked`: a required row says so with ` *` (zlc_ui required_label). */
   constructor(id: string, spec: FieldSpec, private handlers: FieldHandlers, private marked = true) {
@@ -487,6 +489,7 @@ export class Field {
       const text = rows ? `${rows.length} row${rows.length === 1 ? "" : "s"}` : shown === null ? "" : this.spec.text !== undefined && shown === this.spec.value ? this.spec.text
         : Array.isArray(shown) ? (shown as unknown[]).join(", ") : typeof shown === "number" ? numberText(shown) : String(shown);
       assign(this.input, "readOnly", this.spec.kind === "rows");
+      this.shownText = text;
       if ((this.spin ? this.spin.text : this.input.value) !== text) this.input.value = text;
       // v2 qt_form: a blank-or-number box says its blank label, else "(required)" / "(optional)";
       // a text box its description (cut at 48).
@@ -526,6 +529,16 @@ export class Field {
     void (this.handlers.browse ?? pageDialog)({ title: `Choose ${mathPlain(spec.label)}`, filter: spec.filter, start: this.path!.value, folder: spec.directory, dir: spec.mode === "dir" })
       .then(chosen => { if (chosen !== null) { this.path!.value = chosen; this.submit(chosen); } });
   }
+
+  /** Text typed into the box and not yet sent (its box not left, Enter not pressed), and other than what the box
+   * showed: a draft the owner's value does not have yet. Typed back to what it showed, it is none. */
+  get typed(): boolean {
+    if (!(this.input instanceof HTMLInputElement) || this.path || !this.dirty || this.pending) return false;
+    return (this.spin ? this.spin.text : this.input.value).trim() !== this.shownText.trim();
+  }
+
+  /** Send the typed draft as leaving the box does (a refused one shows why, as there). */
+  commitTyped(): void { if (this.typed) this.commitText(this.input as HTMLInputElement); }
 
   /** The owner has accepted this exact draft, or replaced its unit. */
   acceptEdit(): void { this.dirty = false; this.pending = null; this.root.classList.remove("pending"); }

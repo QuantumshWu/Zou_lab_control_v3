@@ -189,7 +189,7 @@ const levelsPage=page('levels',`<div class="title-row page-title"><span class="c
 <div class="population-toolbar" id="population-toolbar"></div><div class="chart-surface" id="levels-chart"></div>
 <div id="selection-readout" class="state-selection-panel"></div><section class="details-card" id="levels-details"></section>`);
 const dynamicsPage=page('dynamics',`<div class="title-row page-title"><span class="spacer"></span><span id="dynamics-commands"></span></div>
-<div id="dynamics-controls" class="dynamics-controls"></div><div class="scan-commands" id="dynamics-run"></div><div class="population-toolbar" id="motion-toolbar" style="visibility: hidden" inert></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
+<div id="dynamics-controls" class="dynamics-controls"></div><div class="population-toolbar" id="motion-toolbar" style="visibility: hidden" inert></div><div class="chart-surface" id="population-chart"></div><div class="chart-caption" id="population-caption"></div>`);
 const spacePage=page('space',`<div class="title-row page-title space-title"><span id="space-commands"></span></div><div class="chart-surface space-surface" id="space-chart"><div class="empty-state error space-error">参数无效</div></div><div class="space-legend" id="space-legend"></div>`);
 // 扫描 (ui-design.md §6.25): the run a point is solved for, said in a line (its settings are the 布居演化 page's); the plan and
 // its commands; what the panel shows; the scan's panel.
@@ -564,7 +564,9 @@ function bindField(registry:Map<string,BoundField>,parent:HTMLElement,prefix:str
       try{options.unit!(unit);fieldProblems.delete(key);}catch(error){failed=true;fieldProblems.set(key,message(error));}
       queueMicrotask(()=>show(id,failed));after();return id;
     }:undefined,
-    cancel:()=>{options.cancel?.();fieldProblems.delete(key);show();},
+    cancel:()=>{options.cancel?.();fieldProblems.delete(key);show();refreshEvolveStart();},
+    // Typing a value the scene does not have yet is a change 开始计算 can start (it sends what is typed first).
+    edited:()=>refreshEvolveStart(),
     ...(port?{scan:()=>scanSection.toggle(port)}:{}),
   },false);
   parent.append(field.root);registry.set(key,{field,refresh:()=>show()});show();return field;
@@ -1250,13 +1252,29 @@ function stopSolve(whatever=false):void{
   if(view==='dynamics')renderDynamics(latestAnalysis);else refreshPopulationOnly();
   refreshStatus();if(showsResult())requestSolve();
 }
-/** 开始计算, on the 布居演化 page: the time evolution of the scene as it is. Shown while none runs; off, with why in its
- * hint, while a scan runs, for a scene that is not solved, and when the result shown is already this scene's. */
-const evolveStart=command('开始计算',()=>requestSolve(true),{role:'primary'});evolveStart.root.id='evolve-start';$('dynamics-run').append(evolveStart.root);
+/** 开始计算, on the 布居演化 page, right of 时长 and 采样点数: the time evolution of the scene as it is. Always there, one
+ * size in one place; on (the primary blue) while it would start something: a value typed in a box and not yet sent
+ * (it is sent first, as leaving the box sends it), or inputs whose result is not here and not being computed. Off (the
+ * light face), with why in its tip, while a scan runs, for a scene that is not solved, while these very inputs are
+ * being computed, and when the result shown is already theirs. */
+const evolveStart=command('开始计算',()=>startEvolve(),{role:'primary'});evolveStart.root.id='evolve-start';
+/** Every solve input with a value typed and not yet sent: the dynamics settings, the inspector's rows and 初态's. */
+function typedFields():{key:string;field:Field}[]{
+  const typed:{key:string;field:Field}[]=[];
+  for(const registry of [dynamicsFields,inspectorFields,initialFields])for(const [key,{field}] of registry)if(field.typed&&field.root.isConnected)typed.push({key,field});
+  return typed;
+}
+function startEvolve():void{
+  // What is typed goes first, the way leaving its box sends it; a value refused shows why there and nothing starts.
+  const typed=typedFields();
+  for(const {field} of typed)field.commitTyped();
+  if(typed.some(({key,field})=>field.typed||fieldProblems.has(key))){refreshEvolveStart();return;}
+  requestSolve(true);
+}
 function refreshEvolveStart():void{
-  const refusal=solveRefusal(scene),kind=neededSolve();
-  evolveStart.hidden=solverBusy&&!!running&&running.kind!=='mean';evolveStart.disabled=scanBusy||!kind;
-  const why=scanBusy?'扫描运行中：停止后再计算':refusal?refusal:kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
+  const refusal=solveRefusal(scene),kind=neededSolve(),typed=typedFields().length>0,computing=currentSolverBusy();
+  evolveStart.disabled=scanBusy||!typed&&(!kind||computing);
+  const why=scanBusy?'扫描运行中：停止后再计算':typed?'':refusal?refusal:computing?'正在计算当前参数':kind?'':'已是当前参数的结果';if(evolveStart.root.title!==why)evolveStart.root.title=why;
 }
 /** What the page shows: the mean at T alone on the levels' page, else the trajectory
  * with the mean at T (or none yet). */
@@ -1419,7 +1437,10 @@ function renderDynamicsControls(a:Analysis):void{
     return;
   }
   controlsKey=key;const monitorsWereOpen=parent.querySelector<HTMLDetailsElement>('.monitor-controls')?.open??false;disposeTrees(parent);parent.replaceChildren();dynamicsFields.clear();
-  const time=form('dynamics-config'),motion=form('dynamics-config');parent.append(time,motion);
+  // 时长 and 采样点数 with 开始计算 on their right, then the motion's settings: each form as wide as its labels, a number and
+  // its unit column (narrow: each box the number's width), so the button stands right after the duration's unit.
+  const time=form('dynamics-config narrow'),motion=form('dynamics-config narrow'),timeRow=element('div','dynamics-time');
+  timeRow.append(time,evolveStart.root);parent.append(timeRow,motion);
   const after=()=>update();
   bindQuantity(dynamicsFields,time,'dynamics','dynamics',()=>({name:'duration',label:'时长',spin:true,inexact:true}),
     {read:()=>durationReading(d),write:(v,u)=>setDuration(d,v,u as DurationUnit),units:()=>unitChoices(DURATION_UNITS,'时间')},after,'dynamics:duration');
