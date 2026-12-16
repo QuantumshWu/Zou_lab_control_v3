@@ -18,6 +18,7 @@ pub(super) struct Shift {
     entries: Vec<(usize, C64)>,
     recovery: Vec<Recovery>,
     relative: f64,
+    solve_tolerance: f64,
 }
 
 /// The fastest free elements are eliminated first. A row owns [start, middle)
@@ -78,9 +79,16 @@ impl Shift {
         // Form the scaled off-diagonal rows once. The incomplete factors
         // are common to all the right hand sides at this pole.
         let threshold = keep / n as f64;
+        // A row with a large detuning has a small inverse gain. A term
+        // negligible in that scaled equation can still dominate the unscaled
+        // defect over the remaining time. Retain either kind of contribution.
+        // Share a trial rate error across the active rows and a row's n
+        // couplings. The actual defect always uses every term.
+        let rate_share = relative / plan.duration / order.len().max(1) as f64 / n as f64;
         let matrix: Vec<Vec<_>> = order.par_iter().map(|&i| {
+            let limit = (threshold / (gain[i] * to[i])).min(rate_share);
             graph.incoming(i).filter_map(|(k, z, size)| {
-                (index[k] != usize::MAX && size * gain[i] * from[k] * to[i] >= threshold)
+                (index[k] != usize::MAX && size * from[k] >= limit)
                     .then(|| (index[k], z / free[i]))
             }).collect()
         }).collect();
@@ -102,12 +110,19 @@ impl Shift {
             if from[i] * to[i] >= drop || p < matrix.len() && free[i].norm_sqr() < (2.0 * pole.re).powi(2) {
                 return None;
             }
+            let limit = (cutoff / gain[i]).min(rate_share);
             let incoming = graph.incoming(i).filter_map(|(k, z, size)| {
-                (index[k] != usize::MAX && size * gain[i] * from[k] >= cutoff).then_some((index[k], -z))
+                (index[k] != usize::MAX && size * from[k] >= limit).then_some((index[k], -z))
             }).collect();
             Some(Recovery { element: p, diagonal: free[i] - pole, incoming })
         }).collect();
-        Ok(Self { nn, order, matrix, factors, entries, recovery, relative })
+        // Resolving a mode near the shift to relative error e in the
+        // inverse can leave a rate error of order Re(pole)·e. Price that
+        // error over the continuation, keeping the old geometric margin
+        // between the requested accuracy and floating-point resolution.
+        let accuracy = relative / (plan.duration * pole.re).max(1.0);
+        let solve_tolerance = (UNIT_ROUNDOFF * accuracy.max(UNIT_ROUNDOFF)).sqrt();
+        Ok(Self { nn, order, matrix, factors, entries, recovery, relative, solve_tolerance })
     }
 
     pub(super) fn len(&self) -> usize {
@@ -148,7 +163,7 @@ impl Shift {
     pub(super) fn solve(&self, av: &mut Average, b: &[C64]) -> Option<Vec<C64>> {
         let mut rhs: Vec<_> = self.factors.iter().zip(b).map(|(row, &v)| row.scale * v).collect();
         self.precondition(&mut rhs);
-        let tolerance = (UNIT_ROUNDOFF * self.relative).sqrt();
+        let tolerance = self.solve_tolerance;
         let stop = motion_core::Stop {
             tolerance,
             dimension: ((-tolerance.log2()).ceil() as usize).min(b.len()),

@@ -189,13 +189,9 @@ impl Roundoff {
             weights[*move_id] += norm.sqrt();
             products += terms.chunk_by(|a, b| a.0 == b.0).map(|r| r.len()).max().unwrap_or(0);
         }
-        // Bound the residual calculation by columns. A large common energy
-        // cancels inside the consecutive left and right products of Term::Rest.
-        // Its two diagonal products see at most 2n additions before they meet.
-        // After that the remaining additions see only the energy difference.
-        // Charge the full diagonals for that local interval, including propagation
-        // of its roundoff through the other terms. The entrywise 1-norm bounds
-        // both the trace and the sum of Euclidean row norms used in tail().
+        // The stationary products use the diagonal energy difference, so
+        // the column bound charges that difference, never a common carrier.
+        // The entrywise 1-norm bounds the trace and row-norm sum in tail().
         let mut column = vec![0.0; n];
         for (_, _, g) in &av.slots {
             for &(j, z) in g.rows.iter().flatten() {
@@ -209,13 +205,11 @@ impl Roundoff {
                 }
             }
         }
-        let free = av.diagonal();
-        let all = rounding(8 * (products + 2));
-        let local = rounding(8 * (2 * n + 2)) * (1.0 + all);
+        // Include the two sums forming the diagonal gap and its harmonic shift.
+        let all = rounding(8 * (products + 3));
         let weight: Vec<_> = (0..n * n).map(|p| {
             let (i, j) = (p / n, p % n);
-            let size = jump[p] + column[i] + column[j] + (free[i] - free[j].conj()).abs();
-            all * size + local * (free[i].abs() + free[j].abs())
+            all * (jump[p] + column[i] + column[j] + av.rest.free[p].abs())
         }).collect();
         Self { moves: weights, columns: weight, all }
     }
@@ -321,7 +315,10 @@ impl Continuation {
         error.is_finite().then_some(Match { amplitudes, time: t, error, missed })
     }
 
-    pub(super) fn check(&self, t: f64, x: &[C64], n: usize, budget: f64) -> Option<Match> {
+    /// A match covers the entire remaining propagation. Its bound is charged
+    /// once on top of the already integrated prefix, including omitted terms.
+    pub(super) fn check(&self, t: f64, x: &[C64], n: usize, spent: f64) -> Option<Match> {
+        let budget = KERNEL_TOLERANCE - spent;
         let least = self.modes.iter().map(|w| (w.debt + w.slope * t) / w.scale).fold(1.0, f64::min);
         if self.modes.is_empty() || tail(x, n) * least > budget {
             return None;
@@ -371,7 +368,7 @@ mod tests {
         let mut mode = example();
         let opposite = mode.modes[0].harmonics[0].1.iter().map(|v| -*v).collect();
         mode.modes[0].harmonics.push((0.0, opposite));
-        assert!(mode.check(0.0, &mode.modes[0].harmonics[0].1, 2, KERNEL_TOLERANCE).is_none());
+        assert!(mode.check(0.0, &mode.modes[0].harmonics[0].1, 2, 0.0).is_none());
     }
 
     #[test]
@@ -379,7 +376,7 @@ mod tests {
         let mode = example();
         let t = std::f64::consts::PI;
         let x = [C64::real(-0.25), C64::ZERO, C64::ZERO, C64::real(0.25)];
-        let fit = mode.check(t, &x, 2, 1e-12).unwrap();
+        let fit = mode.check(t, &x, 2, KERNEL_TOLERANCE - 1e-12).unwrap();
         let mut rows = vec![vec![0.5, 0.5]; 3];
         mode.add(&fit, &[t, t * 1.5, t * 2.0], &mut rows);
         for (row, correction) in rows.iter().zip([-0.25, 0.0, 0.25 * (-0.5 * t).exp()]) {
@@ -389,17 +386,31 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_tail_spends_the_unused_tolerance_only_once() {
+        let mut family = example();
+        let x = family.modes[0].harmonics[0].1.clone();
+        // More than a single window, but affordable at an early match.
+        let window = KERNEL_TOLERANCE / 22.0;
+        family.modes[0].debt = 2.0 * window;
+        let fit = family.check(0.0, &x, 2, window).unwrap();
+        assert!(fit.error > window && window + fit.error <= KERNEL_TOLERANCE);
+        // The very same proposal must fail after a more expensive prefix.
+        assert!(family.check(0.0, &x, 2, KERNEL_TOLERANCE - window).is_none());
+        assert!(family.check(0.0, &x, 2, KERNEL_TOLERANCE).is_none());
+    }
+
+    #[test]
     fn matched_populations_do_not_excuse_coherence_or_continuation_defect() {
         let mut mode = example();
         let mut x = mode.modes[0].harmonics[0].1.clone();
         let budget = KERNEL_TOLERANCE;
-        assert!(mode.check(0.0, &x, 2, budget).is_some());
+        assert!(mode.check(0.0, &x, 2, 0.0).is_some());
         mode.modes[0].debt = 2.0 * budget;
-        assert!(mode.check(0.0, &x, 2, budget).is_none());
+        assert!(mode.check(0.0, &x, 2, 0.0).is_none());
         mode.modes[0].debt = 0.0;
         x[1] = C64::I.scale(2.0 * budget);
         x[2] = x[1].conj();
-        assert!(mode.check(0.0, &x, 2, budget).is_none());
+        assert!(mode.check(0.0, &x, 2, 0.0).is_none());
     }
 
     fn driven() -> Average {
@@ -413,7 +424,7 @@ mod tests {
         let jumps = vec![(0, vec![(0, 3, C64::ONE)])];
         // A rotating Hermitian drive and one decay from state 1 to 0.
         Average {
-            n: 2, lattice, rest: rows([zero, zero, zero, C64::new(2.0, -0.5)]),
+            n: 2, lattice, rest: Rows::rest(&[zero, zero, zero, C64::new(2.0, -0.5)], &[true, false]),
             slots: vec![(plus, minus, rows([zero, z, zero, zero])), (minus, plus, rows([zero, zero, z.conj(), zero]))],
             search_jumps: vec![jumps[0].1.clone()], jumps, landed: vec![0],
             rates: vec![], lambda: vec![], u: vec![], v: Mat::identity(2), w: Mat::identity(2),
@@ -457,7 +468,7 @@ mod tests {
         let long = trial(&mut av, 0.1);
         assert!(long.debt >= 0.1);
         let mode = Continuation { modes: vec![long] };
-        assert!(mode.check(0.0, &x, 2, KERNEL_TOLERANCE).is_none());
+        assert!(mode.check(0.0, &x, 2, 0.0).is_none());
     }
 
     #[test]
@@ -471,10 +482,10 @@ mod tests {
             harmonics: vec![(2.0, vec![C64::ZERO, C64::ONE, C64::ZERO, C64::ZERO])],
             lambda: C64::new(-0.25, 1.0), debt: 0.0, slope: 0.0, scale: 1.0,
         });
-        let fit = family.check(0.0, &x, 2, 1e-12).unwrap();
+        let fit = family.check(0.0, &x, 2, KERNEL_TOLERANCE - 1e-12).unwrap();
         assert!((fit.amplitudes[1] - C64::I.scale(2.0)).abs() < 1e-12);
         family.modes[1].debt = KERNEL_TOLERANCE;
-        assert!(family.check(0.0, &x, 2, KERNEL_TOLERANCE).is_none());
+        assert!(family.check(0.0, &x, 2, 0.0).is_none());
     }
 
     #[test]
@@ -485,22 +496,22 @@ mod tests {
         let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
         assert!(plan.extend(&mut candidate, &mut av, &x, 1.0).is_some_and(|needed| needed > 0));
         assert!(candidate.modes.is_empty());
-        assert!(candidate.check(1.0, &x, 2, plan.budget).is_none());
+        assert!(candidate.check(1.0, &x, 2, 0.0).is_none());
     }
 
     #[test]
-    fn a_shared_energy_cancels_in_the_equation_but_not_its_roundoff() {
+    fn a_shared_energy_cancels_before_multiplication_and_in_the_roundoff_bound() {
         let mut av = driven();
         let x = vec![C64::real(0.6), C64::new(0.1, 0.2), C64::new(0.1, -0.2), C64::real(0.4)];
         let field = vec![x];
         let reference = av.apply(&field);
         let before = Roundoff::of(&av).debt(&av, &field, C64::ZERO, 1.0).0;
         let offset = (1u64 << 38) as f64;
-        av.rest = super::super::Rows::of(&[C64::real(offset), C64::ZERO, C64::ZERO, C64::new(offset + 2.0, -0.5)], &[true, false]);
+        av.rest = super::super::Rows::rest(&[C64::real(offset), C64::ZERO, C64::ZERO, C64::new(offset + 2.0, -0.5)], &[true, false]);
         let mut shifted = av.apply(&field);
         shifted.axpy(-C64::ONE, &reference);
         let after = Roundoff::of(&av).debt(&av, &field, C64::ZERO, 1.0).0;
-        assert!(after > before);
-        assert!(shifted.iter().filter(|b| !b.is_empty()).map(|b| tail(b, 2)).sum::<f64>() <= before + after);
+        assert_eq!(after, before);
+        assert_eq!(shifted.iter().filter(|b| !b.is_empty()).map(|b| tail(b, 2)).sum::<f64>(), 0.0);
     }
 }
