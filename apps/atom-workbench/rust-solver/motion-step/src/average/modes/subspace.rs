@@ -17,73 +17,90 @@ pub(in crate::average) struct Search {
     pub support: usize,
     /// Trial state elements paid for by the forecast of remaining panel work.
     pub capacity: usize,
+    /// The unspent tolerance the caller checks a match against.
+    pub accept: f64,
 }
 
 impl Search {
     /// Start at zero, then recenter on the strongest unexplained ground
     /// coherence. If the first band exceeds the work forecast, return its
     /// size so the caller can defer the search until it would pay off.
+    /// A shift places a rate only to Re(pole) times the relative error of its
+    /// solves and its Arnoldi step, and a mode carries that error over the
+    /// whole remaining window: rates far slower than the shift crowd at its
+    /// origin. Where the modes of the matching time do not fit within the
+    /// unspent tolerance, search again on the slower time scales, a decade at
+    /// a time, up to that window.
     pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) -> Option<usize> {
         let n = av.n;
         let graph = Graph::new(av, self.support);
         let frequencies: Vec<_> = av.landed.iter().flat_map(|&i| av.landed.iter().map(move |&j| (i, j)))
             .map(|(i, j)| (i * n + j, (graph.energy[i].re - graph.energy[j].re).abs())).collect();
-        let mut visited = Vec::<f64>::new();
-        let mut frequency = 0.0;
-        let mut seed = x.to_vec();
         let mut credit = self.capacity;
+        let mut scale = t;
+        let mut error = f64::INFINITY;
         loop {
-            let pole = C64::new(t.recip(), -frequency);
-            // One half-doubling of headroom beyond the landed dyads in the
-            // drive bandwidth. Count another direction for a dyad that also
-            // has a resonant copy on a displaced cell within one pole width.
-            let mut rank = 0;
-            let mut copies = 0;
-            for &(_, f) in &frequencies {
-                let gap = (f - frequency).abs();
-                if gap <= self.width {
-                    rank += 1;
-                    if gap > pole.re && graph.omega.iter().any(|&w| (gap - w).abs() <= pole.re) {
-                        copies += 1;
-                    }
-                }
-            }
-            let count = (std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies;
-            traceless(&mut seed, n);
-            let size = seed.norm();
-            if !(size > 0.0 && size.is_finite()) {
-                return None;
-            }
-            let relative = (self.budget / size).min(1.0);
-            if rank != 0 {
-                match Shift::new(&graph, &av.landed, pole, self, relative, credit) {
-                    Ok(op) => {
-                        credit -= op.len();
-                        if let Some(modes) = self.expand(av, pole, &op, &seed, count, t, relative) {
-                            result.modes.extend(modes);
+            let mut visited = Vec::<f64>::new();
+            let mut frequency = 0.0;
+            let mut seed = x.to_vec();
+            loop {
+                let pole = C64::new(scale.recip(), -frequency);
+                // One half-doubling of headroom beyond the landed dyads in the
+                // drive bandwidth. Count another direction for a dyad that also
+                // has a resonant copy on a displaced cell within one pole width.
+                let mut rank = 0;
+                let mut copies = 0;
+                for &(_, f) in &frequencies {
+                    let gap = (f - frequency).abs();
+                    if gap <= self.width {
+                        rank += 1;
+                        if gap > pole.re && graph.omega.iter().any(|&w| (gap - w).abs() <= pole.re) {
+                            copies += 1;
                         }
                     }
-                    Err(needed) if needed > credit && credit == self.capacity => return Some(needed),
-                    Err(needed) if needed > credit => return None,
-                    Err(_) => {}
                 }
-            }
-            if let Some(fit) = result.fit(t, x, n) {
-                if fit.error <= self.budget {
+                let count = (std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies;
+                traceless(&mut seed, n);
+                let size = seed.norm();
+                if !(size > 0.0 && size.is_finite()) {
                     return None;
                 }
-                seed = fit.missed;
+                let relative = (self.budget / size).min(1.0);
+                if rank != 0 {
+                    match Shift::new(&graph, &av.landed, pole, self, relative, credit) {
+                        Ok(op) => {
+                            credit -= op.len();
+                            if let Some(modes) = self.expand(av, pole, &op, &seed, count, t, relative) {
+                                result.modes.extend(modes);
+                            }
+                        }
+                        Err(needed) if needed > credit && credit == self.capacity => return Some(needed),
+                        Err(needed) if needed > credit => return None,
+                        Err(_) => {}
+                    }
+                }
+                if let Some(fit) = result.fit(t, x, n) {
+                    if fit.error <= self.budget {
+                        return None;
+                    }
+                    error = fit.error;
+                    seed = fit.missed;
+                }
+                // An empty first band can be physical, e.g. a purely rotating
+                // coherence. It must not prevent a shift at its own frequency.
+                visited.push(frequency);
+                let next = frequencies.iter().filter(|(_, f)| visited.iter().all(|w| (f - w).abs() > self.width))
+                    .max_by(|(i, _), (j, _)| seed[*i].norm_sqr().total_cmp(&seed[*j].norm_sqr()));
+                let Some(&(i, f)) = next else { break };
+                if n as f64 * seed[i].abs() < self.budget {
+                    break;
+                }
+                frequency = f;
             }
-            // An empty first band can be physical, e.g. a purely rotating
-            // coherence. It must not prevent a shift at its own frequency.
-            visited.push(frequency);
-            let next = frequencies.iter().filter(|(_, f)| visited.iter().all(|w| (f - w).abs() > self.width))
-                .max_by(|(i, _), (j, _)| seed[*i].norm_sqr().total_cmp(&seed[*j].norm_sqr()));
-            let &(i, f) = next?;
-            if n as f64 * seed[i].abs() < self.budget {
+            if error <= self.accept || scale >= self.duration {
                 return None;
             }
-            frequency = f;
+            scale = (10.0 * scale).min(self.duration);
         }
     }
 

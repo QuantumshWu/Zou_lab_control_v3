@@ -810,7 +810,7 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                     let per_cell = sweeps * refinements * av.landed.len().pow(2) as f64;
                     let capacity = (stages / per_cell * (n * n) as f64) as usize;
                     if capacity >= minimum {
-                        let search = Search { width: light.width, budget: target, support, duration, capacity };
+                        let search = Search { width: light.width, budget: target, support, duration, capacity, accept: KERNEL_TOLERANCE - (carried + omitted(boundary)) };
                         quote = search.extend(&mut continuation, av, &x, boundary);
                     }
                 }

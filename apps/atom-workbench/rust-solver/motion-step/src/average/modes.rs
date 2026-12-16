@@ -492,7 +492,7 @@ mod tests {
     fn a_trial_over_its_work_estimate_leaves_the_observation_untouched() {
         let mut av = driven();
         let mut candidate = Continuation::default();
-        let plan = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0 };
+        let plan = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0, accept: 1e-5 };
         let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
         assert!(plan.extend(&mut candidate, &mut av, &x, 1.0).is_some_and(|needed| needed > 0));
         assert!(candidate.modes.is_empty());
