@@ -59,7 +59,16 @@ impl Observation {
     /// integrator has already spent comparable work on the accepted path.
     pub(super) fn span(&self, elapsed: f64, bound: f64, target: f64, remaining: f64) -> f64 {
         let rate = -self.covariance / self.spread;
-        let forecast = if rate > 0.0 && rate.is_finite() { (bound / target).ln() / rate } else { 0.0 };
+        let forecast = if rate > 0.0 && rate.is_finite() {
+            (bound / target).ln() / rate
+        } else if rate.is_finite() {
+            // A measured slope that shows no decay forecasts the rest of the window: the forecast
+            // grows without bound as a measured rate falls to zero, and a flat or rising norm
+            // must not forecast less than the slowest decay does.
+            f64::INFINITY
+        } else {
+            0.0
+        };
         remaining.min(elapsed.max(forecast))
     }
 
@@ -361,6 +370,29 @@ mod tests {
             sample.observe(t, &[C64::real(a), z, z.conj(), C64::real(-a)]);
         }
         assert!((sample.covariance / sample.spread + 0.25).abs() < 1e-13);
+    }
+
+    #[test]
+    fn a_norm_that_does_not_decay_forecasts_the_rest_of_the_window() {
+        // A slow depump under a beat: the window sees no decay at all. The forecast must not fall below the one a
+        // slow decay gives, or the search that would continue the transient is priced as if it were nearly done.
+        let (elapsed, bound, target, remaining) = (1.0, 0.5, 1e-5, 1e5);
+        for slope in [0.0, 1e-3] {
+            let mut sample = Observation::new(1);
+            for t in [0.0, 0.25, 0.5, 1.0] {
+                sample.observe(t, &[C64::real(0.5 * f64::exp(slope * t))]);
+            }
+            assert_eq!(sample.span(elapsed, bound, target, remaining), remaining);
+        }
+        let mut slow = Observation::new(1);
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            slow.observe(t, &[C64::real(0.5 * f64::exp(-1e-6 * t))]);
+        }
+        assert_eq!(slow.span(elapsed, bound, target, remaining), remaining);
+        // One observation measures no slope: the forecast stays the work already spent.
+        let mut once = Observation::new(1);
+        once.observe(1.0, &[C64::real(0.5)]);
+        assert_eq!(once.span(elapsed, bound, target, remaining), elapsed);
     }
 
     #[test]
