@@ -169,33 +169,30 @@ impl Mode {
 
 /// Operator weights common to every mode proposed by one shift.
 struct Roundoff {
-    moves: Vec<f64>,
+    /// The lattice moves that carry a coupling.
+    active: Vec<bool>,
     columns: Vec<f64>,
     all: f64,
 }
 
 impl Roundoff {
     fn of(av: &Average) -> Self {
-        use super::Rows;
         use motion_core::units::rounding;
         let n = av.n;
-        let norm = |m: &Rows| m.rows.iter().flatten().map(|(_, z)| z.norm_sqr()).sum::<f64>().sqrt();
-        let mut weights = vec![0.0; av.lattice.moves.len()];
+        let mut active = vec![false; av.lattice.moves.len()];
         for (plus, minus, g) in &av.slots {
-            let w = norm(g);
-            weights[*plus] += w;
-            weights[*minus] += w;
+            if g.rows.iter().flatten().any(|(_, z)| z.norm_sqr() > 0.0) {
+                active[*plus] = true;
+                active[*minus] = true;
+            }
         }
         let mut products = 2 * n * (1 + av.slots.len());
         let mut jump = vec![0.0; n * n];
         for (move_id, terms) in &av.jumps {
-            let mut norm = 0.0;
             for &(_, j, c) in terms {
-                let size = c.abs();
-                jump[j as usize] += size;
-                norm += size * size;
+                jump[j as usize] += c.abs();
             }
-            weights[*move_id] += norm.sqrt();
+            active[*move_id] |= terms.iter().any(|t| t.2.norm_sqr() > 0.0);
             products += terms.chunk_by(|a, b| a.0 == b.0).map(|r| r.len()).max().unwrap_or(0);
         }
         // The stationary products use the diagonal energy difference, so
@@ -220,13 +217,17 @@ impl Roundoff {
             let (i, j) = (p / n, p % n);
             all * (jump[p] + column[i] + column[j] + av.rest.free[p].abs())
         }).collect();
-        Self { moves: weights, columns: weight, all }
+        Self { active, columns: weight, all }
     }
 
     /// Account for floating-point evaluation in addition to the exact-arithmetic
     /// defect bound. A newly reached frequency is stored on its first lattice path.
-    /// Another path can differ by a rounding error δ. Bound its phase slip by
-    /// |δ| (t + s), whose weighted mean is at most |δ| (t + 1/γ).
+    /// Another path can differ by a rounding error δ: an error δ in a frequency of
+    /// the lifted generator, which moves a mode's rate by at most |δ| to first
+    /// order. Its readout slips by |δ| (t + s), whose weighted mean is at most
+    /// |δ| (t + 1/γ). This is an estimate: bounding the mismatched coupling as a
+    /// defect over the mode's life charges the coupling over γ more, which is not
+    /// what the readout sees.
     /// The returned pair is a constant and the coefficient of the start time.
     fn debt(&self, av: &Average, field: &[Vec<C64>], rate: C64, gamma: f64) -> (f64, f64) {
         use motion_core::units::rounding;
@@ -242,14 +243,13 @@ impl Roundoff {
             // diagonal frequency and the final residual subtraction.
             let diagonal = self.all * (w.abs() + rate.abs());
             fixed += block.iter().zip(&self.columns).map(|(z, &v)| z.norm_sqr().sqrt() * (v + diagonal)).sum::<f64>() / gamma;
-            let mut slip = 0.0;
-            for (d, &weight) in self.moves.iter().enumerate().skip(1).filter(|(_, z)| **z != 0.0) {
+            let mut slip = 0.0_f64;
+            for d in (1..self.active.len()).filter(|&d| self.active[d]) {
                 let j = lattice.next[i][d].expect("the full generator reached this neighbour");
                 let sum = w + lattice.moves[d].1;
-                let delta = (sum - lattice.omega[j]).abs() + rounding(1) * sum.abs();
-                slip += weight * delta;
+                slip = slip.max((sum - lattice.omega[j]).abs() + rounding(1) * sum.abs());
             }
-            slope += size * (slip / gamma + rounding(2) * w.abs());
+            slope += size * (slip + rounding(2) * w.abs());
         }
         // Reconstruct the state at entry and its populations at the samples.
         fixed += 2.0 * mass * rounding(8 * (field.len() + 1)) + (slope + mass * rounding(3) * rate.abs()) / gamma;
