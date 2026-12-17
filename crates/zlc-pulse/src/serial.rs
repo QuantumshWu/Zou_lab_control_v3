@@ -203,6 +203,9 @@ impl ComPortLink {
         self.timeouts(10, remaining.as_millis().min(u128::from(u32::MAX)) as u32)?;
         let mut written = 0u32;
         let ok = unsafe { WriteFile(self.handle, payload.as_ptr(), payload.len() as u32, &mut written, std::ptr::null_mut()) };
+        // A write that times out still succeeds, short; one that fails is the handle's own error.
+        // ERROR_SEM_TIMEOUT (121) is a timeout however it is reported.
+        if ok == 0 && std::io::Error::last_os_error().raw_os_error() != Some(121) { return Err(last_error(&format!("UART write on {}", self.port))); }
         if ok == 0 || written as usize != payload.len() {
             return Err(Error::new(Kind::Timeout, format!("UART write timed out on {} at {} baud: {written} of {} byte(s) accepted",
                                                          self.port, self.baud, payload.len())));

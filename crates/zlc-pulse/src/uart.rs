@@ -6,12 +6,19 @@
 //! idempotent and are sent again until answered within their deadline; a
 //! command carries its own board-deduplicated identity, so resending a lost
 //! command reply cannot start a second shot.
+//!
+//! A link whose OS handle fails (a USB serial bridge dropped and enumerated again: `os error 5`
+//! on a port that was open) is closed and opened again by the next attempt, within the same
+//! deadline and in every later request until it opens. Once reopened, the board's layout word is
+//! read back and must still be the one the streamer opened with before any frame of the request
+//! is sent; the reconnection is one `UART RECONNECTED` server line.
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Kind, Result};
 use crate::transport::{DEFAULT_OBSERVER_INTERVAL, Event, RegisterTransport, aborted};
+use crate::wire::ctrl;
 
 pub const SYNC0: u8 = 0x5A;
 pub const SYNC1: u8 = 0xA5;
@@ -146,14 +153,21 @@ pub trait UartLink: Send {
     fn last_shortfall(&self) -> String { String::new() }
 }
 
-struct UartState { link: Box<dyn UartLink>, sequence: u8, closed: bool, resends: u64, last_retry_reason: String }
+/// The pause between two opens of a lost port: a USB bridge takes a second or two to come back.
+const REOPEN_PAUSE: Duration = Duration::from_millis(50);
+
+/// `lost`: why the link's handle failed, until it is open again. `expected_layout`: the layout
+/// word the streamer opened against, which a reopened link must still read back.
+struct UartState { link: Box<dyn UartLink>, sequence: u8, closed: bool, resends: u64, last_retry_reason: String,
+                   lost: Option<String>, expected_layout: Option<u32> }
 
 /// The UART register transport: frames, retries and deadlines over one link.
 pub struct UartRegisterTransport { state: Mutex<UartState>, action_timeout: Duration, round_trip_allowance: f64, retry_slack: f64, max_frame_words: usize }
 
 impl UartRegisterTransport {
     pub fn new(link: Box<dyn UartLink>, action_timeout: Duration) -> UartRegisterTransport {
-        UartRegisterTransport { state: Mutex::new(UartState { link, sequence: 0, closed: true, resends: 0, last_retry_reason: String::new() }),
+        UartRegisterTransport { state: Mutex::new(UartState { link, sequence: 0, closed: true, resends: 0, last_retry_reason: String::new(),
+                                                              lost: None, expected_layout: None }),
                                 action_timeout, round_trip_allowance: 0.05, retry_slack: 0.08, max_frame_words: MAX_FRAME_WORDS }
     }
 
@@ -185,6 +199,37 @@ impl UartRegisterTransport {
 
     fn next_sequence(state: &mut UartState) -> u8 { state.sequence = state.sequence.wrapping_add(1); state.sequence }
 
+    /// Open the lost link again and, when the streamer opened against a layout, read it back: a
+    /// different layout on the port is refused (and the link stays lost). An `Io` or `Timeout`
+    /// error means: not back yet, try again.
+    fn reconnect(&self, state: &mut UartState, absolute: Instant, stop: Option<&Event>) -> Result<()> {
+        let _ = state.link.close();
+        state.link.open()?;
+        if let Some(expected) = state.expected_layout {
+            let layout = self.read_back_layout(state, absolute, stop)?;
+            if layout != expected {
+                let _ = state.link.close();
+                return Err(Error::new(Kind::Runtime, format!("geometry/layout mismatch after the UART link was reopened: device=0x{layout:08X}, host=0x{expected:08X}")));
+            }
+        }
+        let reason = state.lost.take().unwrap_or_default();
+        crate::remote::server_log("UART RECONNECTED", None, &format!("port={} after={reason:?}", state.link.port()));
+        Ok(())
+    }
+
+    /// The layout word, read on the reopened link alone (no retry loop of its own beyond the deadline).
+    fn read_back_layout(&self, state: &mut UartState, absolute: Instant, stop: Option<&Event>) -> Result<u32> {
+        let baud = state.link.baud();
+        while Instant::now() < absolute {
+            let request = encode_read(ctrl::LAYOUT_ID, 1, Self::next_sequence(state))?;
+            let attempt = (Instant::now() + self.attempt_budget(std::slice::from_ref(&request), baud)).min(absolute);
+            for reply in state.link.write_batch(std::slice::from_ref(&request), attempt, stop)? {
+                if let Ok((sequence, ST_OK, words)) = decode_reply(&reply) && sequence == request[3] && words.len() == 1 { return Ok(words[0]); }
+            }
+        }
+        Err(Error::new(Kind::Timeout, "the reopened UART link did not read back the layout word"))
+    }
+
     /// Send `frames` until every one is answered (`classify` sorts each reply),
     /// or the deadline passes. Failed attempts keep their real error.
     fn until_answered(&self, state: &mut UartState, frames: Vec<Vec<u8>>, absolute: Instant, stop: Option<&Event>, what: &str,
@@ -197,6 +242,9 @@ impl UartRegisterTransport {
         let mut next_at = started;
         let mut refused_all = false;
         let baud = state.link.baud();
+        let note = |failures: &mut Vec<(usize, usize, String)>, attempts: usize, failure: String| {
+            match failures.last_mut() { Some(last) if last.2 == failure => last.1 = attempts, _ => failures.push((attempts, attempts, failure)) }
+        };
         loop {
             let now = Instant::now();
             if now >= absolute { break; }
@@ -204,6 +252,18 @@ impl UartRegisterTransport {
                 let pause = next_at.min(absolute) - now;
                 match stop { Some(stop) => if stop.wait(Some(pause)) { return Err(aborted("UART request")); }, None => std::thread::sleep(pause) }
                 continue;
+            }
+            if state.lost.is_some() {
+                match self.reconnect(state, absolute, stop) {
+                    Ok(()) => {}
+                    Err(error) if matches!(error.kind, Kind::Io | Kind::Timeout) => {
+                        attempts += 1;
+                        note(&mut failures, attempts, format!("UART link lost, reopening it: {}", error.message));
+                        next_at = Instant::now() + REOPEN_PAUSE;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if let Some(last) = failures.last() {
                 state.resends += outstanding.len() as u64;
@@ -214,6 +274,12 @@ impl UartRegisterTransport {
             refused_all = false;
             let failure = match state.link.write_batch(&outstanding, next_at.min(absolute), stop) {
                 Err(error) if error.kind == Kind::Timeout => Some(error.message),
+                // The OS handle failed: the next attempt opens the port again.
+                Err(error) if error.kind == Kind::Io => {
+                    state.lost = Some(error.message.clone());
+                    next_at = Instant::now();
+                    Some(format!("UART link lost: {}", error.message))
+                }
                 Err(error) => return Err(error),
                 Ok(replies) => {
                     let mut answered = BTreeSet::new();
@@ -234,9 +300,7 @@ impl UartRegisterTransport {
                                         Some(state.link.last_shortfall()).filter(|text| !text.is_empty()).unwrap_or_else(|| "no detail".into())) })
                 }
             };
-            if let Some(failure) = failure {
-                match failures.last_mut() { Some(last) if last.2 == failure => last.1 = attempts, _ => failures.push((attempts, attempts, failure)) }
-            }
+            if let Some(failure) = failure { note(&mut failures, attempts, failure); }
         }
         let record = format!("on {} at {} baud after {attempts} attempt(s) in {:.2}s ({what}): {}", state.link.port(), baud,
                              started.elapsed().as_secs_f64(), attempt_record(&failures));
@@ -334,6 +398,7 @@ impl RegisterTransport for UartRegisterTransport {
     fn resends(&self) -> u64 { self.state().resends }
     fn last_retry_reason(&self) -> String { self.state().last_retry_reason.clone() }
     fn describe_link(&self) -> String { let state = self.state(); format!("UART {} at {} baud", state.link.port(), state.link.baud()) }
+    fn expect_layout(&self, layout: u32) { self.state().expected_layout = Some(layout); }
 }
 
 // ------------------------------------------------------------------ a board behind a fake line

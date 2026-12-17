@@ -72,6 +72,9 @@ pub trait RegisterTransport: Send + Sync {
     fn resends(&self) -> u64 { 0 }
     fn last_retry_reason(&self) -> String { String::new() }
     fn describe_link(&self) -> String { String::new() }
+    /// The layout word the streamer opened against: a link that reconnects by itself reads it back
+    /// before sending anything more.
+    fn expect_layout(&self, _layout: u32) {}
 }
 
 // ------------------------------------------------------------------ memory twin

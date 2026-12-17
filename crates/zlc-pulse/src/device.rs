@@ -306,6 +306,7 @@ impl PulseStreamer {
             runtime_error(format!("geometry/layout mismatch: device=0x{layout:08X}, host=0x{expected:08X}"))
         });
         if let Err(error) = checked { let _ = self.0.transport.close(); return Err(error); }
+        self.0.transport.expect_layout(expected);
         inner.opened = true;
         inner.command_id = None;
         Ok(())

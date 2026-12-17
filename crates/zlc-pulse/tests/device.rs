@@ -125,6 +125,60 @@ fn the_uart_transport_recovers_lost_and_damaged_frames() {
     streamer.close().unwrap();
 }
 
+/// A loopback line whose OS handle can be lost (a USB bridge dropped) and whose port then refuses
+/// `refusals` opens before it is back.
+struct DroppingLink { inner: LoopbackLink, control: Arc<std::sync::Mutex<(bool, usize)>>, opens: Arc<std::sync::atomic::AtomicUsize> }
+
+impl zlc_pulse::uart::UartLink for DroppingLink {
+    fn open(&mut self) -> zlc_pulse::error::Result<()> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut control = self.control.lock().unwrap();
+        if control.1 > 0 {
+            control.1 -= 1;
+            return Err(zlc_pulse::error::Error::new(zlc_pulse::error::Kind::Io, "COM10 could not be opened: not present (os error 2)"));
+        }
+        control.0 = false;
+        self.inner.open()
+    }
+    fn close(&mut self) -> zlc_pulse::error::Result<()> { self.inner.close() }
+    fn port(&self) -> String { "COM10".into() }
+    fn baud(&self) -> u64 { self.inner.baud() }
+    fn write_batch(&mut self, requests: &[Vec<u8>], deadline: std::time::Instant, stop: Option<&zlc_pulse::transport::Event>)
+                   -> zlc_pulse::error::Result<Vec<Vec<u8>>> {
+        if self.control.lock().unwrap().0 {
+            return Err(zlc_pulse::error::Error::new(zlc_pulse::error::Kind::Io, "Cannot set UART timeouts: Access is denied. (os error 5)"));
+        }
+        self.inner.write_batch(requests, deadline, stop)
+    }
+}
+
+#[test]
+fn a_lost_uart_handle_is_reopened_and_the_layout_read_back() {
+    let board = Arc::new(MemoryRegisterTransport::new(&geometry(), true, true).unwrap());
+    let control = Arc::new(std::sync::Mutex::new((false, 0usize)));
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let link = DroppingLink { inner: LoopbackLink::new(board.clone()), control: control.clone(), opens: opens.clone() };
+    let transport: Arc<dyn RegisterTransport> = Arc::new(UartRegisterTransport::new(Box::new(link), Duration::from_secs(2)));
+    let streamer = PulseStreamer::new(transport.clone(), geometry(), 50e6, target()).unwrap();
+    streamer.open().unwrap();
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // The handle fails; the port is back after three refused opens, within the request's deadline.
+    *control.lock().unwrap() = (true, 3);
+    let reads_before = board.read_log().len();
+    assert!(streamer.safe().unwrap().stable());
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1 + 4, "three refused opens, then the one that worked");
+    assert_eq!(board.read_log()[reads_before], ctrl::LAYOUT_ID, "the layout word is read back before anything else is sent");
+
+    // Another board behind the port: refused, and refused again on the next request.
+    board.write_words(&[(ctrl::LAYOUT_ID, 0x5A00_0001)], None, None).unwrap();
+    *control.lock().unwrap() = (true, 0);
+    for _ in 0..2 {
+        let error = transport.read_word(ctrl::STATUS, None, None).unwrap_err();
+        assert!(error.message.starts_with("geometry/layout mismatch after the UART link was reopened: device=0x5A000001"), "{error}");
+    }
+}
+
 #[test]
 fn a_remote_client_owns_the_board_until_a_newcomer_takes_it_safe() {
     let board = Arc::new(MemoryRegisterTransport::new(&geometry(), false, false).unwrap());
