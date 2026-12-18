@@ -35,19 +35,22 @@ export interface PlotDataset {declaration:PlotSignal;event:PlotEvent}
 /** A curve against the Point axis: its name and a value per coordinate. */
 export interface PlotCurve {label:string;values:readonly (number|null)[]}
 
+/** The Cell axis every signal's curves are on. A `series` is told apart by its name alone: it is no `site`, whose
+ * coordinates are places of a calibrated array (and which the engine would offer to draw as a map of them). */
+export const curveAxis=(name:string,labels:string[]):PlotAxis=>({id:'curve',name,role:'series',labels});
 /** The engine's unit words for the time units shown here (it writes micro with the micro sign). */
 const ENGINE_TIME:Readonly<Record<DurationUnit,string>>={ns:'ns','μs':'µs',ms:'ms',s:'s'};
 /** The unit a time axis is shown in: the operator's, else the one that fits the span. */
 export function timeAxisUnit(timesUs:readonly number[],preferred?:DurationUnit):string{return ENGINE_TIME[timeDisplayUnit(timesUs.at(-1)??0,preferred).name];}
 
 /** Curves against one numeric axis as a Dataset, committed whole as one event: `x` the Point axis, the curves a Cell
- * axis of their names. */
-export function single(signal:string,x:PlotAxis,curveAxis:string,value:{name:string;unit?:string},curves:readonly PlotCurve[]):PlotDataset{
+ * axis of their names (`curvesAre`: what they are). */
+export function single(signal:string,x:PlotAxis,curvesAre:string,value:{name:string;unit?:string},curves:readonly PlotCurve[]):PlotDataset{
   const count=x.values!.length;
   if(curves.some(curve=>curve.values.length!==count))throw new Error(`${signal}: a curve does not match its axis`);
   const values:(number|null)[]=[];
   for(let i=0;i<count;i++)for(const curve of curves)values.push(curve.values[i]??null);
-  return {declaration:{signal,storage:'latest',repeat:[],point:[x],cell:[{id:'curve',name:curveAxis,role:'site',labels:curves.map(curve=>curve.label)}],value:{...value,validity:['curve']}},
+  return {declaration:{signal,storage:'latest',repeat:[],point:[x],cell:[curveAxis(curvesAre,curves.map(curve=>curve.label))],value:{...value,validity:['curve']}},
     event:{signal,ordinal:0,values}};
 }
 /** The time axis of a result's samples (μs). */

@@ -6,7 +6,7 @@
 // here reads a range, a list or a link formula.
 import type {DynamicsSettings,ScanAxisDocument,ScanData,ScanDocument,Scene} from './types.js';
 import type {DynamicsResult,SolveStage} from './solver-types.js';
-import {OCCUPATION_NAME} from './plot-data.js';
+import {OCCUPATION_NAME,curveAxis} from './plot-data.js';
 import type {PlotEvent,PlotSignal,ScanPlotAxis} from './plot-data.js';
 import {MOTION_AXES} from './motion.js';
 import {solveRefusal} from './tweezer.js';
@@ -49,8 +49,8 @@ export const SCAN_SIGNALS:Readonly<Record<ScanData,string>>={temperature:'scan/t
 const PHOTON_LINES=['780 nm (D2)','795 nm (D1)','Total'];
 export function scanSignals(axes:readonly ScanPlotAxis[],motion:boolean,curves:readonly string[],labels:Readonly<Record<string,string>>):PlotSignal[]{
   // Every signal has its curves as a Cell axis, as a single solve's have (plot-data.ts `single`): one panel placing draws any of them.
-  const scan={axes:[...axes]},signal=(name:string,value:{name:string;unit?:string},curveAxis:string,curveLabels:string[]):PlotSignal=>({signal:name,storage:'finite',repeat:[],point:[],
-    cell:[{id:'curve',name:curveAxis,role:'site',labels:curveLabels}],value:{...value,validity:['curve']},scan});
+  const scan={axes:[...axes]},signal=(name:string,value:{name:string;unit?:string},curvesAre:string,curveLabels:string[]):PlotSignal=>({signal:name,storage:'finite',repeat:[],point:[],
+    cell:[curveAxis(curvesAre,curveLabels)],value:{...value,validity:['curve']},scan});
   return [...(motion?[signal(SCAN_SIGNALS.temperature,{name:'T',unit:'uK'},'axis',['Total']),signal(SCAN_SIGNALS.axes,{name:'T',unit:'uK'},'axis',[...MOTION_AXES]),
     signal(SCAN_SIGNALS.occupation,{name:OCCUPATION_NAME},'axis',[...MOTION_AXES]),signal(SCAN_SIGNALS.photons,{name:'Photons'},'line',PHOTON_LINES)]:[]),
     signal(SCAN_SIGNALS.populations,{name:'Population'},'state',curves.map(id=>labels[id]??id))];
