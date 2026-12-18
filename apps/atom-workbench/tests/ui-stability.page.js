@@ -493,7 +493,7 @@ for (const words of ['示例…']) {
   const dialog = new Dialog('Save figure'), rows = new SaveFigure(transport, 'populations');
   // A folder long enough that the file's path is longer than the dialog is wide: a dialog sized by its text would
   // move with every name.
-  rows.update('C:\\Users\\lab\\Documents\\Atom Workbench\\2026_12_14\\pgc_detuning_scan', 'populations', true);
+  rows.update('C:\\Zou_lab_control_v3\\atom_workbench_files\\2026_12_14\\pgc_detuning_scan', 'populations', true);
   dialog.content.append(rows.rows); dialog.actions.append(rows.command.root); dialog.addAction('Close', 'close');
   const closed = dialog.open(); await frames();
   const button = words => [...dialog.root.querySelectorAll('button')].find(node => node.textContent.trim() === words);

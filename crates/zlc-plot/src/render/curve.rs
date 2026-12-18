@@ -748,9 +748,10 @@ impl Renderer {
         let id = match self.curve.annotations.get(&axes) {
             Some(&id) => id,
             None => {
+                // Top centre: the top right corner holds the crosshair's coordinates.
                 let text = TextArtist {
-                    visible: true, zorder: 12.0, x: 0.98, y: 0.98, text: String::new(), color: self.rc.text_color.clone(),
-                    size, ha: HAlign::Right, va: VAlign::Top, ma: None, clip_on: true, frame: TextFrame::Axes,
+                    visible: true, zorder: 12.0, x: 0.5, y: 0.98, text: String::new(), color: self.rc.text_color.clone(),
+                    size, ha: HAlign::Center, va: VAlign::Top, ma: None, clip_on: true, frame: TextFrame::Axes,
                     family: if self.in_style { None } else { Some(vec!["sans-serif".to_owned()]) },
                 };
                 let id = self.fig.axes[axes].add(Child::Text(text));
