@@ -15,7 +15,8 @@ pub(in crate::average) struct Search {
     pub budget: f64,
     pub duration: f64,
     pub support: usize,
-    /// Trial state elements paid for by the forecast of remaining panel work.
+    /// Trial state elements paid for by the forecast of remaining panel work. Every
+    /// search of the transient draws on it: what earlier searches spent is spent.
     pub capacity: usize,
     /// The unspent tolerance the caller checks a match against.
     pub accept: f64,
@@ -23,21 +24,43 @@ pub(in crate::average) struct Search {
 
 impl Search {
     /// Start at zero, then recenter on the strongest unexplained ground
-    /// coherence. If the first band exceeds the work forecast, return its
-    /// size so the caller can defer the search until it would pay off.
+    /// coherence. A band that exceeds the credit left stops the search where it
+    /// is, until the work forecast pays for it.
     /// A shift places a rate only to Re(pole) times the relative error of its
     /// solves and its Arnoldi step, and a mode carries that error over the
     /// whole remaining window: rates far slower than the shift crowd at its
     /// origin. Where the modes of the matching time do not fit within the
     /// unspent tolerance, search again on the slower time scales, a decade at
     /// a time, up to that window.
-    pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) -> Option<usize> {
+    /// A search that ends without a match leaves modes too inexact for the
+    /// tolerance or a part none of them explains. The next one starts over
+    /// from the state of its own matching time, with twice the Arnoldi steps
+    /// at every shift, and replaces the modes.
+    pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) {
+        if av.landed.is_empty() || result.spent.saturating_add(result.needed) > self.capacity {
+            return;
+        }
+        let start = match result.resume.take() {
+            Some(scale) => scale.max(t),
+            None => {
+                result.modes.clear();
+                t
+            }
+        };
+        result.resume = self.ladder(result, av, x, t, start);
+        if result.resume.is_none() {
+            result.rounds += 1;
+        }
+    }
+
+    /// The time scale to resume at, if the credit ran out.
+    fn ladder(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64, mut scale: f64) -> Option<f64> {
         let n = av.n;
         let graph = Graph::new(av, self.support);
         let frequencies: Vec<_> = av.landed.iter().flat_map(|&i| av.landed.iter().map(move |&j| (i, j)))
             .map(|(i, j)| (i * n + j, (graph.energy[i].re - graph.energy[j].re).abs())).collect();
-        let mut credit = self.capacity;
-        let mut scale = t;
+        // Each round prices its solves in multiples of a first round's.
+        let factor = 1usize.checked_shl(result.rounds).unwrap_or(usize::MAX);
         let mut error = f64::INFINITY;
         loop {
             let mut visited = Vec::<f64>::new();
@@ -59,7 +82,7 @@ impl Search {
                         }
                     }
                 }
-                let count = (std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies;
+                let count = ((std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies).saturating_mul(factor);
                 traceless(&mut seed, n);
                 let size = seed.norm();
                 if !(size > 0.0 && size.is_finite()) {
@@ -67,15 +90,20 @@ impl Search {
                 }
                 let relative = (self.budget / size).min(1.0);
                 if rank != 0 {
+                    let credit = (self.capacity - result.spent) / factor;
                     match Shift::new(&graph, &av.landed, pole, self, relative, credit) {
                         Ok(op) => {
-                            credit -= op.len();
-                            if let Some(modes) = self.expand(av, pole, &op, &seed, count, t, relative) {
+                            result.needed = op.len().saturating_mul(factor);
+                            result.spent += result.needed;
+                            // A Krylov space cannot exceed the trial space.
+                            if let Some(modes) = self.expand(av, pole, &op, &seed, count.min(op.len()), t, relative) {
                                 result.modes.extend(modes);
                             }
                         }
-                        Err(needed) if needed > credit && credit == self.capacity => return Some(needed),
-                        Err(needed) if needed > credit => return None,
+                        Err(needed) if needed > credit => {
+                            result.needed = needed.saturating_mul(factor);
+                            return Some(scale);
+                        }
                         Err(_) => {}
                     }
                 }
