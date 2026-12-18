@@ -106,10 +106,11 @@ export interface LaserReflection {
 export const DEFAULT_PLATE_ANGLE_DEG=45;
 /** The most lasers a scene's list holds; a reflection is one of them (the tweezer is not in the list). */
 export const MAXIMUM_LASERS=8;
-/** The one scene schema (scene-file.ts validates files strictly against it; a version 3, 4 or 5 file is migrated there).
+/** The one scene schema (scene-file.ts validates files strictly against it; a version 3 to 6 file is migrated there).
  * Version 5 (2026-12-08) may carry the scan plan (`scan`), which a version 4 reader refuses as an unknown field;
- * version 6 (2026-12-08) what the 扫描 page shows (`display.scan`), which a version 5 reader refuses likewise. */
-export const SCENE_VERSION=6;
+ * version 6 (2026-12-08) what the 扫描 page shows (`display.scan`), which a version 5 reader refuses likewise;
+ * version 7 (2026-12-18) the plot kinds chosen (`display.plots`), which a version 6 reader refuses likewise. */
+export const SCENE_VERSION=7;
 /** What the 扫描 page's panel shows of a scan with motion (scan.ts SCAN_SIGNALS): the total temperature (the
  * start), the temperature or n̄ on each axis, the photons, or the end populations. */
 export const SCAN_DATA=['temperature','axes','occupation','photons','populations'] as const;
@@ -127,8 +128,10 @@ export interface Scene {
   references: ReferenceLevel[];
   referenceFrequencies: ReferenceFrequency[];
   /** Display preferences, when any were chosen: never physics, never part of a request or a cache key. */
-  /** `scan`: what the 扫描 page shows when it is not the total temperature. */
-  display?: {readouts?: Record<string,{unit?:string;base?:string}>;scan?:Exclude<ScanData,'temperature'>};
+  /** `scan`: what the 扫描 page shows when it is not the total temperature. `plots`: the plot kind the operator chose
+   * for a panel, by the panel's name, where it is not the one its data's shape gives (plot-data.ts `drawnAs`); read
+   * when the panel is placed (plot-panels.ts `show`). */
+  display?: {readouts?: Record<string,{unit?:string;base?:string}>;scan?:Exclude<ScanData,'temperature'>;plots?:Record<string,string>};
   dynamics: DynamicsSettings;
   /** The scan plan (scan.ts), while it has an axis: which of the scene's numbers a scan steps, and through what.
    * Never part of a solve of the scene itself. */

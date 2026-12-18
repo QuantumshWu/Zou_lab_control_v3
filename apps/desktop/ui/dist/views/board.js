@@ -1001,7 +1001,8 @@ export class PanelView {
         }
     }
     updateSettings(panel, request, failed = false) {
-        // v2 _form_spec: no Plot kind row (a panel's kind is chosen when it is added). A Window
+        // v2 _form_spec: no Plot kind row (a panel's kind is chosen when it is added), but where the
+        // board's host has it (BoardHost.chooseKind). A Window
         // stands where the plot's own spec declares one (its `bound` display row: a curve, a
         // histogram, a rolling, and a grid of curve or histogram cells), and only there: which
         // kinds have one is the plotting owner's to say, never a list kept here.
@@ -1018,7 +1019,7 @@ export class PanelView {
                         : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || binding.signal)) }) },
             ] : []),
             // v2 PanelEditorView's Panel card has no Cell kind (the Setting frame's has).
-            ...(panel.controls || []).filter(control => control.section !== "semantic" || (control.name !== "kind" && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
+            ...(panel.controls || []).filter(control => control.section !== "semantic" || ((control.name !== "kind" || Boolean(this.board.host.chooseKind)) && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
                 if (control.bound)
                     return window ? [window] : [];
                 if (control.section !== "semantic" || control.name !== "cell_kind")
@@ -1117,6 +1118,9 @@ export class PanelView {
                 [spec.name]: value,
             };
             return this.board.send({ action: "configure", panel: this.subject, binding: draft }, `Updating ${spec.label}…`);
+        }
+        if (section === "semantic" && spec.name === "kind" && this.board.host.chooseKind) {
+            return this.board.send({ action: "configure", panel: this.id, semantic: this.board.host.chooseKind(this.id, String(value)) }, `Updating ${spec.label}…`);
         }
         const group = section === "display" ? "parameters" : section;
         return this.board.send({ action: "configure", panel: this.id, [group]: { [spec.name]: value } }, `Updating ${spec.label}…`);

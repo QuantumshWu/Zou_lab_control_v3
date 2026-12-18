@@ -6,6 +6,7 @@ import {SCAN_SIGNALS,endOnly,offeredPlan,pointShortfall,runScan,scanCurves,scanE
 import {frequencyValue} from '../dist/js/atom-workbench/src/laser-frequency.js';
 import {buildFullMasterModel} from '../dist/js/atom-workbench/src/full-master-model.js';
 import {trajectoryInputsKey} from '../dist/js/atom-workbench/src/dynamics-cache-key.js';
+import {drawnAs,populationData} from '../dist/js/atom-workbench/src/plot-data.js';
 
 const DETUNING='laser:pgc:frequency-value',POWER='laser:pgc:power';
 const sweep=()=>({unit:'MHz',values:[],range:{start:-26.2,stop:-21.7,count:10}});
@@ -52,7 +53,7 @@ test('the plan is saved in the scene file, strictly; it is no input of the scene
  assert.throws(()=>validateScene(bad(s=>{s.axes=[];})),/scan\.axes/);
  assert.throws(()=>validateScene(bad(s=>{s.axes[0].extra=1;})),/未知字段 extra/);
  // A version 4 file is the same scene without a plan; it never had one.
- const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,6);assert.equal(validateScene(old).scan,undefined);
+ const old={...JSON.parse(JSON.stringify(exampleScene('pgc1d'))),version:4};assert.equal(validateScene(old).version,7);assert.equal(validateScene(old).scan,undefined);
  assert.throws(()=>validateScene({...file,version:4}),/version 4 的文件没有扫描计划/);
 });
 
@@ -67,8 +68,32 @@ test('what the scan page shows is kept in the scene file, the total temperature 
  assert.throws(()=>validateScene({...file,scanControl:['temperature']}),/scanControl/);
  // A version 5 file is the same scene, its plan with it; it never said what the page shows.
  const five={...file,version:5,display:{readouts:{}}},read=validateScene(five);
- assert.equal(read.version,6);assert.deepEqual(read.scan,scene.scan);assert.equal(read.display.scan,undefined);
+ assert.equal(read.version,7);assert.deepEqual(read.scan,scene.scan);assert.equal(read.display.scan,undefined);
  assert.throws(()=>validateScene({...file,version:5}),/version 5 的文件没有扫描页显示的量/);
+ // The plot kinds chosen (version 7), by panel: no input of the solve; a version 6 file keeps what its page shows and has none.
+ scene.display.plots={Populations:'facet_grid'};assert.equal(trajectoryInputsKey(scene,scene.dynamics),key);
+ const seven=JSON.parse(JSON.stringify(scene));assert.deepEqual(validateScene(seven).display.plots,{Populations:'facet_grid'});
+ for(const plots of [{},[],{Populations:3}])assert.throws(()=>validateScene({...seven,display:{...seven.display,plots}}),/display.plots/);
+ assert.equal(validateScene({...file,version:6}).display.scan,'populations');assert.throws(()=>validateScene({...seven,version:6}),/version 6 的文件没有图的画法/);
+});
+
+test('a signal is drawn as its shape makes it, and as the kind asked for with every axis in a role',()=>{
+ const x='fate:point:scan.a',y='fate:point:scan.b',curves='fate:cell_data:curve';
+ const axis=(port,values,coordinate_of)=>({port,identity:port,label:port,unit:'MHz',values,...(coordinate_of?{coordinate_of}:{})}),a=axis('a',[1,2,3]),b=axis('b',[4,5]);
+ const drawn=(axes,signal,kind)=>drawnAs(scanSignals(axes,true,['one','two'],{}).find(s=>s.signal===SCAN_SIGNALS[signal]),kind);
+ // One axis: a curve along it. An axis that follows another, and one with a single value, is none to draw along.
+ for(const axes of [[a],[a,axis('c',[7,8,9],'a')],[axis('c',[7]),a]])assert.deepEqual(drawn(axes,'temperature'),{kind:'curve',[x]:'x',[curves]:'group'});
+ // Two: an image, x the first; with several curves an image of each.
+ assert.deepEqual(drawn([a,b],'temperature'),{kind:'image',[x]:'x',[y]:'y'});
+ assert.deepEqual(drawn([a,b],'populations'),{kind:'facet_grid',cell_kind:'image',[x]:'x',[y]:'y',[curves]:'facet'});
+ // The kind asked for.
+ assert.deepEqual(drawn([a,b],'temperature','curve'),{kind:'curve',[x]:'x',[y]:'group'});
+ assert.deepEqual(drawn([a],'populations','facet_grid'),{kind:'facet_grid',cell_kind:'curve',[x]:'x',[curves]:'facet'});
+ assert.deepEqual(drawn([a],'populations','histogram'),{kind:'histogram'});
+ // An image of data with one axis to draw: its shape says until there are two again.
+ assert.equal(drawn([a],'temperature','image').kind,'curve');
+ // A result's own Datasets: curves over their axis.
+ assert.deepEqual(drawnAs(populationData([0,1],{one:[1,0]},['one'],{}).declaration),{kind:'curve','fate:point:time':'x',[curves]:'group'});
 });
 
 test('a point is the scene with the plan\'s values written, solved for its end alone',()=>{
