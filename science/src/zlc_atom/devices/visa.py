@@ -81,7 +81,7 @@ def visa_resources() -> VisaResources:
 class VisaScpiLink:
     """A pyvisa resource behind the three-verb link."""
 
-    def __init__(self, resource: str, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(self, resource: str, *, timeout_seconds: float = 5.0, termination: str | None = None) -> None:
         if not isinstance(resource, str) or not resource.strip():
             raise ValueError("VISA resource name is required")
         manager = visa_resources()
@@ -101,6 +101,10 @@ class VisaScpiLink:
             raise
         self._held: str | None = held
         self._resource.timeout = int(float(timeout_seconds) * 1000.0)
+        if termination is not None:
+            # PyVISA ends a command with CR LF and expects no end of an answer but the bus's own.
+            self._resource.write_termination = termination
+            self._resource.read_termination = termination
 
     def write(self, command: str) -> None:
         self._resource.write(command)

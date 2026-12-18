@@ -4,52 +4,18 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_atom.devices import discovered, underscored
-from zlc_atom.devices.rf.contract import (
-    WINDOW_AUTHORING_FIELDS,
-    validate_window_values,
-)
+from zlc_atom.devices.rf.scpi_generator import SCPI_GENERATOR_SCHEMA
 from zlc_plugin import DeviceType, PhysicalOutput
 
 from .source import RigolDg4000Config, RigolDg4000RfSource
 
 
-#: Bounds are optional bench policy, not instrument facts.  Omitting an edge
-#: means no policy limit on that side; it can still be set or cleared later in
-#: Device Control through the same shared RF contract.
-RIGOL_DG4000_SCHEMA = AuthoringSchema(
-    (
-        AuthoringField(
-            "resource",
-            "str",
-            "VISA resource",
-            "",
-            required=True,
-        ),
-        AuthoringField(
-            "timeout_seconds",
-            "float",
-            "VISA timeout (s)",
-            5.0,
-            minimum=0.1,
-            unit="s",
-        ),
-        *WINDOW_AUTHORING_FIELDS,
-    ),
-    validator=validate_window_values,
-)
+RIGOL_DG4000_SCHEMA = SCPI_GENERATOR_SCHEMA
 
 
 def _rigol_factory(key: str, values: Mapping[str, Any]) -> RigolDg4000RfSource:
-    return RigolDg4000RfSource(RigolDg4000Config(
-        resource=str(values["resource"]),
-        timeout_seconds=float(values["timeout_seconds"]),
-        frequency_low_hz=values["frequency_low_hz"],
-        frequency_high_hz=values["frequency_high_hz"],
-        power_low_dbm=values["power_low_dbm"],
-        power_high_dbm=values["power_high_dbm"],
-    ))
+    return RigolDg4000RfSource(RigolDg4000Config.from_values(values))
 
 
 def _discover_rigol(excluded: frozenset[str] = frozenset()) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
