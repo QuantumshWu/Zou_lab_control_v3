@@ -35,9 +35,34 @@ export interface PlotDataset {declaration:PlotSignal;event:PlotEvent}
 /** A curve against the Point axis: its name and a value per coordinate. */
 export interface PlotCurve {label:string;values:readonly (number|null)[]}
 
+/** What a plot says of each axis to the engine (zlc-plot semantics.rs): the plot kind, and the role an axis has in it. */
+export type PlotSemantic=Readonly<Record<string,string>>;
 /** The Cell axis every signal's curves are on. A `series` is told apart by its name alone: it is no `site`, whose
  * coordinates are places of a calibrated array (and which the engine would offer to draw as a map of them). */
 export const curveAxis=(name:string,labels:string[]):PlotAxis=>({id:'curve',name,role:'series',labels});
+const CURVES='fate:cell_data:curve';
+/** How a signal is drawn as `kind`, or with none asked for as what its own shape makes it, from its declaration alone.
+ *
+ * Its axes are the Point axes with more than one value (a scan's: the plan's independent ones, the first outermost) and
+ * then its curves, where it has several. Along one Point axis it is a curve, the curves its groups; over two or more an
+ * image of the first two -- for several curves a grid of them, an image each. An axis is given its role here and not
+ * left to the engine, which would take the last axis for x and average the others.
+ *
+ * Which kinds there are, and which of them a signal can be drawn as, is the engine's to say (the kind row's choices): a
+ * kind that is none of these is asked for by its name and arranged by the engine. An image chosen of data that has two
+ * axes no longer (对比时刻 off, a scan of one axis) waits for data that has: meanwhile its shape says. */
+export function drawnAs(declaration:PlotSignal,kind?:string):PlotSemantic{
+  const points=declaration.scan?declaration.scan.axes.filter(axis=>axis.coordinate_of===undefined).map(axis=>({id:`scan.${axis.identity}`,size:axis.values.length}))
+    :declaration.point.map(axis=>({id:axis.id,size:(axis.values??axis.labels)!.length}));
+  const along=points.filter(axis=>axis.size>1),drawn=(along.length?along:points.slice(0,1)).map(axis=>`fate:point:${axis.id}`);
+  const several=declaration.cell.some(axis=>axis.id==='curve'&&axis.labels!.length>1),axes=several?[...drawn,CURVES]:drawn;
+  const [x,y]=axes,facet=axes.at(-1)!,own=drawn.length<2?'curve':several?'facet_grid':'image',asked=kind===undefined||kind==='image'&&!y?own:kind;
+  if(asked==='curve')return {kind:asked,[x!]:'x',[several?CURVES:y??CURVES]:'group'};
+  if(asked==='image')return {kind:asked,[x!]:'x',[y!]:'y'};
+  if(asked==='facet_grid'&&y)return axes.length>2?{kind:asked,cell_kind:'image',[x!]:'x',[y]:'y',[facet]:'facet'}:{kind:asked,cell_kind:'curve',[x!]:'x',[facet]:'facet'};
+  return {kind:asked};
+}
+
 /** The engine's unit words for the time units shown here (it writes micro with the micro sign). */
 const ENGINE_TIME:Readonly<Record<DurationUnit,string>>={ns:'ns','μs':'µs',ms:'ms',s:'s'};
 /** The unit a time axis is shown in: the operator's, else the one that fits the span. */

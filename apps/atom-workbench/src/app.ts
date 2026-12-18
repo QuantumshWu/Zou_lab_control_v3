@@ -1496,8 +1496,13 @@ photonModeControl.root.id='photon-mode';photonModeControl.root.setAttribute('ari
 $('motion-toolbar').append(distributionAxisControl.root,distributionCompare,distributionTime,distributionTimeValue,photonModeControl.root);
 /** The data plots: the plot engine's panels (plot-panels.ts), standing in the chart's place while a result with a time evolution is shown. */
 const plots=new Plots();
+/** A panel's plot kind is the scene's (`display.plots`), as what the 扫描 page shows is; one its data's shape gives is not written. */
+plots.kindChosen=(panel,kind)=>{
+  const {[panel]:_,...others}=scene.display?.plots??{},kept=kind===undefined?others:{...others,[panel]:kind},display=scene.display??={readouts:{}};
+  if(Object.keys(kept).length)display.plots=kept;else delete display.plots;
+};
 /** The 扫描 page: the run its points are solved for, the plan with its commands, and the scan's panel -- one of its
- * Datasets against its first axis; the rest is the panel's own Setting. */
+ * Datasets over the plan's axes; the rest is the panel's own Setting. */
 function renderScan():void{
   const d=dynamics(),time=durationReading(d),scan=scanSection.state,host=$('scan-chart');
   setText('scan-run',`${time.value} ${time.unit} · 运动 ${motionOn()?'开':'关'}`);$('scan-run').title='扫描每个点的演化；在「布居演化」页设定';
@@ -1507,7 +1512,7 @@ function renderScan():void{
   if(!scan){plotPlace('',host);return;}
   if(!plots.connected){plotPlace('<div class="empty-state error" role="alert">绘图引擎未连接</div>',host);return;}
   const data:ScanData=scan.motion?scanData:'populations';
-  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,title:SCAN_TITLES[data],x:`scan.${scan.axes[0]!.identity}`}]);
+  plotPlace(undefined,host);plots.show(undefined,[{id:SCAN_PANELS[data],signal:SCAN_SIGNALS[data],size:PLOT_SIZE,title:SCAN_TITLES[data]}],scene.display?.plots);
 }
 /** The names a plot shows for the population curves: the states', the F groups', 丢失's. */
 function curveLabels(a?:Analysis):Record<string,string>{
@@ -1642,7 +1647,7 @@ function renderDynamics(a:Analysis):void{
   const xUnit=timeAxisUnit(times,d.durationUnit),series=(id:string,signal:string,title:string):PlotPanel=>({id,signal,size:PLOT_SIZE,title,xUnit});
   const panels:PlotPanel[]=shown==='temperature'?[series('Temperature','atom/temperature',PANEL_TITLES.temperature),...(photons?[series('Photons','atom/photons',PANEL_TITLES.photons)]:[]),series('Occupation','atom/occupation',PANEL_TITLES.occupation)]
     :distribution?[{id:distribution==='momentum'?'Velocity':'Position',signal:distributionSignal(distribution,distributionAxis),size:PLOT_SIZE,title:PANEL_TITLES[distribution]}]:[series('Populations','atom/populations',PANEL_TITLES.populations)];
-  plotPlace();plots.show(datasets,panels);
+  plotPlace();plots.show(datasets,panels,scene.display?.plots);
   // Under the plots, in words: what each panel reads and, in #plot-accuracy, where the result is outside its validated
   // regime or short of its targets. The plots themselves carry no accuracy mark (the user, 2026-12-10: say it in words
   // elsewhere, never in the plot).
