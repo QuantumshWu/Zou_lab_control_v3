@@ -43,8 +43,7 @@ DEVICE_TYPES = (
         description=(
             "SUIN TFG2934A four-channel 300 MHz generator as an RF source over VISA SCPI: per channel "
             "frequency, power (dBm, Vpp, Vrms, W through its load), output and FSK hop "
-            "frequency, each written then read back, inside the bench's policy window. Set every "
-            "channel's Load to 50 ohm on the instrument: a High-Z load has no power."
+            "frequency, each written then read back, inside the bench's policy window."
         ),
         # Stop all turns each channel's output off (RfSourceBase.make_safe).
         physical_outputs=(PhysicalOutput("rf"),),
