@@ -1,0 +1,77 @@
+"""SUIN TFG2934A (300 MHz, four channels) as an RF source (``..scpi_generator``), and how to find one.
+
+Where the commands come from: the TFG2900A user's guide leaves remote control
+to the instrument's CD.  The spellings here are those of the PeakTech P 4046
+Programmer's Guide (05/2023), a SUIN generator under another name -- its manual
+lists the same built-in waveforms down to the misspellings (WiNaPulse,
+SiPhaselCut, Tripagoda).  That guide is for two channels: ``:SOURce3``/``4`` and
+``:OUTPut3``/``4`` continue its numbering.
+
+Two of its rules shape this driver.  A frequency is always sent in plain hertz:
+the instrument reads ``MHz`` as MILLIhertz (megahertz is ``MAHz``).  And every
+command ends in a line feed alone.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from zlc_atom.devices import visa
+from zlc_atom.devices.rf.scpi_generator import ScpiGeneratorConfig, ScpiGeneratorRfSource
+from zlc_atom.devices.visa import PROBE_TIMEOUT_SECONDS, VisaResources
+
+_LOG = logging.getLogger(__name__)
+_MODEL = "TFG2934"
+
+
+class SuinTfg2934aConfig(ScpiGeneratorConfig):
+    """Where one TFG2934A is, and this bench's window on it."""
+
+
+def is_tfg2934a(identity: str) -> bool:
+    """Whether this ``*IDN?`` answer names the instrument this driver drives."""
+
+    return _MODEL in str(identity).upper()
+
+
+def discover_tfg2934a(
+    resources: VisaResources | None = None,
+    *,
+    timeout_seconds: float = PROBE_TIMEOUT_SECONDS,
+    excluded: frozenset[str] = frozenset(),
+) -> tuple[tuple[str, str], ...]:
+    """(resource, ``*IDN?`` answer) of every TFG2934A attached to this machine and not bound (``excluded``)."""
+
+    return tuple(
+        (name, identity)
+        for name, identity in visa.identify_resources(resources, timeout_seconds=timeout_seconds, excluded=excluded)
+        if is_tfg2934a(identity)
+    )
+
+
+class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
+    CHANNELS = ("ch1", "ch2", "ch3", "ch4")
+    FSK_NODE = "FSKey"
+    LOAD_NODE = "LOAD"
+    TERMINATION = "\n"
+
+    def _ask_identity(self) -> str:
+        """Its ``*IDN?``, or the address it was reached at: the guide does not list ``*IDN?``.
+
+        An instrument that is not there at all fails on the first real query right after.
+        """
+
+        try:
+            identity = self._link.query("*IDN?").strip()
+        except Exception as error:  # noqa: BLE001 -- an unanswered question, not a failed open
+            _LOG.info("%s does not answer *IDN?: %s", self.config.resource, error)
+            identity = ""
+        return identity or self.config.resource
+
+    def device_info(self) -> dict[str, str]:
+        if self.identity == self.config.resource:
+            return {"resource": self.config.resource}
+        return super().device_info()
+
+
+__all__ = ["SuinTfg2934aConfig", "SuinTfg2934aRfSource", "discover_tfg2934a", "is_tfg2934a"]

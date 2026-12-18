@@ -649,6 +649,13 @@ def _rigol(values):
     return source, source.close
 
 
+def _suin(values):
+    from python_suin_tfg2934a import opened
+
+    source, _ = opened()
+    return source, source.close
+
+
 def _vaunix(values):
     from zlc_atom.devices.rf.vaunix_lms import VaunixLmsConfig, VaunixLmsRfSource
     from zlc_atom.devices.simulation.rf import InMemoryLmsLibrary
@@ -689,6 +696,7 @@ HANDLES = {
     "camera.pylon": _pylon,
     "motion.newport_smc100": _smc100,
     "rf.rigol_dg4000": _rigol,
+    "rf.suin_tfg2934a": _suin,
     "rf.vaunix_lms": _vaunix,
     "waveform.tek_scope": _tek,
     "waveform.witmotion_hwt3100": _hwt3100,
