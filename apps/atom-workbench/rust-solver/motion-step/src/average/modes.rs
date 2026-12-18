@@ -263,10 +263,9 @@ impl Roundoff {
 #[derive(Default)]
 pub(super) struct Continuation {
     pub(super) modes: Vec<Mode>,
-    /// Solves on a trial element spent by every search so far.
+    /// Trial elements spent by every search so far, each counted once per round of Arnoldi steps.
     spent: usize,
-    /// Solves on a trial element the next search needs at least: the last shift it made or could not
-    /// afford. Zero until a search has priced its first band.
+    /// Trial elements the next search needs at least: the last trial space it built or could not afford.
     needed: usize,
     /// The time scale a search stopped at for want of credit.
     resume: Option<f64>,
@@ -282,6 +281,11 @@ pub(super) struct Match {
 }
 
 impl Continuation {
+    /// No search until the forecast pays for `needed` trial elements.
+    pub(super) fn priced(needed: usize) -> Self {
+        Self { needed, ..Self::default() }
+    }
+
     /// Real least squares on the Hermitian matrices. Penalising a column by
     /// its debt keeps expensive modes out of the fit. Neither this objective
     /// nor an eigenvalue estimate is an acceptance criterion.
@@ -539,8 +543,12 @@ mod tests {
         let plan = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0, accept: 1e-5 };
         let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
         plan.extend(&mut candidate, &mut av, &x, 1.0);
-        // The first band is priced before any trial space is built.
-        assert!(candidate.needed > 0 && candidate.spent == 0 && candidate.resume.is_none());
+        // The first band quotes its trial space and the search stops there.
+        assert!(candidate.needed > 0 && candidate.spent == 0 && candidate.resume == Some(1.0));
+        // A price the forecast cannot pay builds nothing.
+        let mut priced = Continuation::priced(1);
+        plan.extend(&mut priced, &mut av, &x, 1.0);
+        assert!(priced.needed == 1 && priced.resume.is_none());
         assert!(candidate.modes.is_empty());
         assert!(candidate.check(1.0, &x, 2, 0.0).is_none());
     }

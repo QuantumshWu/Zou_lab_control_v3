@@ -681,8 +681,12 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     let harmonics = av.lattice.coordinates.len();
     // The cost of the response will not grow when a trial fails.
     let response_work = av.inner;
-    let mut continuation = Continuation::default();
     let mut attempted = false;
+    // Price only the landed block on each cell when the beat limits the
+    // panels. The search will quote the actual two-way support before LU.
+    let resolving = 2.0 * drive_width * light.width < UPPER as f64;
+    let block = if resolving { av.landed.len() } else { n };
+    let mut continuation = Continuation::priced(harmonics.saturating_mul(block * block));
     while k < times.len() {
         let mut steps = trial_panels(boundary - t, width, drive_width);
         'refine: loop {
