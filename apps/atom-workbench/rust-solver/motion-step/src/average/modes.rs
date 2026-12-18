@@ -257,9 +257,20 @@ impl Roundoff {
     }
 }
 
+/// The proposed modes and the state of their search. A search that runs out of
+/// credit stops where it is and resumes there in a later window; one that ends
+/// without a match starts over at the next matching time.
 #[derive(Default)]
 pub(super) struct Continuation {
     pub(super) modes: Vec<Mode>,
+    /// Trial elements spent by every search so far, each counted once per round of Arnoldi steps.
+    spent: usize,
+    /// Trial elements the next search needs at least: the last trial space it built or could not afford.
+    needed: usize,
+    /// The time scale a search stopped at for want of credit.
+    resume: Option<f64>,
+    /// Searches that ended without a match.
+    rounds: u32,
 }
 
 pub(super) struct Match {
@@ -270,6 +281,11 @@ pub(super) struct Match {
 }
 
 impl Continuation {
+    /// No search until the forecast pays for `needed` trial elements.
+    pub(super) fn priced(needed: usize) -> Self {
+        Self { needed, ..Self::default() }
+    }
+
     /// Real least squares on the Hermitian matrices. Penalising a column by
     /// its debt keeps expensive modes out of the fit. Neither this objective
     /// nor an eigenvalue estimate is an acceptance criterion.
@@ -357,7 +373,7 @@ mod tests {
 
     fn example() -> Continuation {
         let v = vec![C64::real(0.5), C64::ZERO, C64::ZERO, C64::real(-0.5)];
-        Continuation { modes: vec![Mode { harmonics: vec![(1.0, v)], lambda: C64::real(-0.5), debt: 0.0, slope: 0.0, scale: 0.5 }] }
+        Continuation { modes: vec![Mode { harmonics: vec![(1.0, v)], lambda: C64::real(-0.5), debt: 0.0, slope: 0.0, scale: 0.5 }], ..Default::default() }
     }
 
 
@@ -499,7 +515,7 @@ mod tests {
         assert!((1e-6..1.01e-6).contains(&short.debt));
         let long = trial(&mut av, 0.1);
         assert!(long.debt >= 0.1);
-        let mode = Continuation { modes: vec![long] };
+        let mode = Continuation { modes: vec![long], ..Default::default() };
         assert!(mode.check(0.0, &x, 2, 0.0).is_none());
     }
 
@@ -526,9 +542,31 @@ mod tests {
         let mut candidate = Continuation::default();
         let plan = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0, accept: 1e-5 };
         let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
-        assert!(plan.extend(&mut candidate, &mut av, &x, 1.0).is_some_and(|needed| needed > 0));
+        plan.extend(&mut candidate, &mut av, &x, 1.0);
+        // The first band quotes its trial space and the search stops there.
+        assert!(candidate.needed > 0 && candidate.spent == 0 && candidate.resume == Some(1.0));
+        // A price the forecast cannot pay builds nothing.
+        let mut priced = Continuation::priced(1);
+        plan.extend(&mut priced, &mut av, &x, 1.0);
+        assert!(priced.needed == 1 && priced.resume.is_none());
         assert!(candidate.modes.is_empty());
         assert!(candidate.check(1.0, &x, 2, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_deferred_search_resumes_once_the_forecast_pays_for_it() {
+        let mut av = driven();
+        let mut candidate = Continuation::default();
+        let x = vec![C64::ONE, C64::ZERO, C64::ZERO, -C64::ONE];
+        let short = Search { width: 1.0, budget: 1e-5, duration: 10.0, support: 0, capacity: 0, accept: 1e-5 };
+        short.extend(&mut candidate, &mut av, &x, 1.0);
+        let needed = candidate.needed;
+        // The same forecast does not repeat the trial.
+        short.extend(&mut candidate, &mut av, &x, 2.0);
+        assert_eq!((candidate.needed, candidate.spent), (needed, 0));
+        let long = Search { capacity: usize::MAX, ..short };
+        long.extend(&mut candidate, &mut av, &x, 2.0);
+        assert!(candidate.spent > 0);
     }
 
     #[test]
