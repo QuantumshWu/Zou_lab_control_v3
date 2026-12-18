@@ -956,8 +956,9 @@ impl Average {
                 readings.push((size, change));
                 let trend = projection_trend(&readings);
                 if trend == Trend::Stalled && coupled && !refined {
-                    // A polluting direction from an inexact solve can persist in every larger
-                    // space. Rebuild at the resolution of the orthogonalization itself before
+                    // A solve's error joins the basis as a direction of its own and moves the slow
+                    // Ritz values, which a long mean multiplies by its horizon; no larger space
+                    // removes it. Rebuild at the resolution of the orthogonalization itself before
                     // reporting stagnation. Keep the measured harmonic support.
                     refined = true;
                     count = 0;
@@ -969,8 +970,8 @@ impl Average {
                     due = 0;
                     continue;
                 }
-                // Allow a refined space to represent at least the landed density block.
-                if trend == Trend::Settled || (trend == Trend::Stalled && (!refined || size >= self.landed.len().pow(2))) {
+                // Solved at the space's resolution, a stall is the projection's own: return it with its change.
+                if trend != Trend::Continue {
                     out.cover_previous(p);
                     break out;
                 }
