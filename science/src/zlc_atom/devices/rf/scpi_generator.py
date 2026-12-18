@@ -36,6 +36,7 @@ from typing import Any, Mapping
 from zlc_atom.devices.rf.contract import (
     FREQUENCY_FIELD,
     POWER_FIELD,
+    PowerUndefined,
     WINDOW_AUTHORING_FIELDS,
     WINDOW_FIELDS,
     RfSourceBase,
@@ -121,6 +122,9 @@ _SINE = "SIN"
 _SINE_VPP_PER_VRMS = 2.0 * math.sqrt(2.0)
 #: The instrument spells high-Z as this out-of-range ohm count.
 _HIGH_Z_OHMS = 1e6
+#: The output impedance of these generators. Set to high-Z they state the open-circuit
+#: voltage, twice what this same setting puts on a matched load.
+_OUTPUT_OHMS = 50.0
 
 
 class ScpiGeneratorRfSource(RfSourceBase):
@@ -537,7 +541,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
             low, high = (policy if limits is None else
                          self._effective_range(policy, limits, name=str(name), unit=target))
             if raw is not None:
-                self._current_values[str(name)] = self._convert_amplitude(channel, raw, standing_unit, "dBm")
+                self._current_values[str(name)] = self._power_or_none(channel, raw, native or _DBM)
             return TunableField(
                 AuthoringField(str(name), "float", f"{self._channel_label(channel)}Power", None,
                                minimum=low, maximum=high, unit=target, display_unit=self.POWER_DISPLAY_UNIT),
@@ -561,9 +565,11 @@ class ScpiGeneratorRfSource(RfSourceBase):
 
     def _write_power_in_unit(self, channel: str, value: float, unit: str) -> float:
         native, _ = self._amplitude_unit_parts(unit)
-        if native is None:
-            # W/mW are no display mode of these generators. Keep its mode and use the
-            # existing canonical boundary, with this driver's load conversion.
+        standing = self._amplitude_state(channel)
+        if native is None or (native == _DBM != standing["unit"] and math.isinf(float(standing["load"]))):
+            # W/mW are no display mode of these generators, nor is dBm at a
+            # high-Z load. Keep its mode and use the existing canonical
+            # boundary, with this driver's load conversion.
             actual = self._write_power(channel, float(DEFAULT_UNITS.convert(value, unit, "dBm")))
             return float(DEFAULT_UNITS.convert(actual, "dBm", unit))
         source = self._source(channel)
@@ -644,7 +650,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
             float(self._link.query(f"{source}:FREQuency? MAXimum")),
         )
 
-    def _read_power_limits(self, channel: str) -> tuple[float, float]:
+    def _read_power_limits(self, channel: str) -> tuple[float, float] | None:
         """The instrument's amplitude range, in dBm through the channel's own
         unit and load -- the same arithmetic every power read goes through."""
 
@@ -652,23 +658,30 @@ class ScpiGeneratorRfSource(RfSourceBase):
         unit = held["unit"]
         edges = []
         for extreme in ("minimum", "maximum"):
-            amplitude = float(held[extreme])
-            edges.append(
-                amplitude if unit == _DBM else self._dbm_from_volts(channel, amplitude, unit)
-            )
+            edge = self._power_or_none(channel, float(held[extreme]), unit)
+            if edge is None:
+                return None
+            edges.append(edge)
         return min(edges), max(edges)
 
-    def _read_power(self, channel: str) -> float:
+    def _read_power(self, channel: str) -> float | None:
         held = self._amplitude_state(channel)
         if held["current"] is None:
             self._amplitudes.pop(channel)
             held = self._amplitude_state(channel)
             self._device_limits[channel] = (self._device_limits[channel][0], self._read_power_limits(channel))
         unit = held["unit"]
-        amplitude = float(held["current"])
+        return self._power_or_none(channel, float(held["current"]), unit)
+
+    def _power_or_none(self, channel: str, amplitude: float, unit: str) -> float | None:
+        """``amplitude`` in dBm, or None when it states no power."""
+
         if unit == _DBM:
             return amplitude
-        return self._dbm_from_volts(channel, amplitude, unit)
+        try:
+            return self._dbm_from_volts(channel, amplitude, unit)
+        except PowerUndefined:
+            return None
 
     # ---------------------------------------------- the channel's own units
     def _amplitude_unit(self, channel: str) -> str:
@@ -703,15 +716,17 @@ class ScpiGeneratorRfSource(RfSourceBase):
             )
         return ohms
 
-    def _delivering_load(self, channel: str, unit: str) -> float:
+    def _power_ohms(self, channel: str) -> float:
+        """The R of P = Vrms^2 / R for the voltage this channel states.
+
+        Into a stated load, that load. At high-Z the stated voltage is the
+        open-circuit one, and the channel's power is what it delivers into a
+        matched load, (V/2)^2 / R_out: the same output has the same dBm
+        whichever load the channel is set to state its volts for.
+        """
+
         load = float(self._amplitude_state(channel)["load"])
-        if math.isinf(load):
-            raise RuntimeError(
-                f"channel {channel} states its amplitude in {unit} into a "
-                "high-Z load, where delivered power is not defined; set the "
-                "channel's output load, or its amplitude unit to dBm"
-            )
-        return load
+        return 4.0 * _OUTPUT_OHMS if math.isinf(load) else load
 
     def _vpp_per_vrms(self, channel: str) -> float:
         """The channel's peak-to-peak/RMS ratio, which is its waveform's.
@@ -725,7 +740,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
         answer = str(self._amplitude_state(channel)["waveform"])
         if answer.startswith(_SINE):
             return _SINE_VPP_PER_VRMS
-        raise RuntimeError(
+        raise PowerUndefined(
             f"channel {channel} states its amplitude in {_VPP} while playing "
             f"a {answer or 'unknown'} waveform, whose peak-to-peak/RMS ratio "
             "this driver does not know; set the channel's amplitude unit to "
@@ -736,18 +751,18 @@ class ScpiGeneratorRfSource(RfSourceBase):
         return amplitude if unit == _VRMS else amplitude / self._vpp_per_vrms(channel)
 
     def _dbm_from_volts(self, channel: str, amplitude: float, unit: str) -> float:
-        load = self._delivering_load(channel, unit)
+        load = self._power_ohms(channel)
         rms = self._rms_from_volts(channel, amplitude, unit)
         watts = rms * rms / load
         if watts <= 0.0:
-            raise RuntimeError(
+            raise PowerUndefined(
                 f"channel {channel} reports an amplitude of {amplitude!r} "
                 f"{unit}, which delivers no power to state in dBm"
             )
         return 10.0 * math.log10(watts / _MILLIWATT)
 
     def _volts_from_dbm(self, channel: str, value_dbm: float, unit: str) -> float:
-        load = self._delivering_load(channel, unit)
+        load = self._power_ohms(channel)
         watts = _MILLIWATT * 10.0 ** (value_dbm / 10.0)
         rms = math.sqrt(watts * load)
         return rms if unit == _VRMS else rms * self._vpp_per_vrms(channel)

@@ -34,7 +34,7 @@ class Generator:
         assert match, command
         held, node, edge = self.channels[match[1]], match[2], (match[3] or '').strip()
         if node == 'FUNCtion':
-            return 'SIN'
+            return held.get('shape', 'SIN')
         if node == 'VOLTage:UNIT':
             return held['unit']
         if not edge:
@@ -115,11 +115,28 @@ class SuinTfg2934a(unittest.TestCase):
         self.assertTrue(is_tfg2934a(source.identity))
         self.assertFalse(is_tfg2934a('Rigol Technologies,DG4162,DG4E0,00.01'))
 
-    def test_a_high_z_load_is_refused_by_name_and_the_session_closed(self):
-        generator = Generator(load='INFINITY')
-        with self.assertRaisesRegex(RuntimeError, 'high-Z load'):
-            opened(generator)
-        self.assertTrue(generator.closed)
+    def test_a_high_z_load_opens_and_is_set_in_volts_or_dbm(self):
+        source, generator = opened(Generator(load='INFINITY'))  # as it powers on
+        power = lambda: source.read_tunable_in_unit('ch1_power', 'Vpp').current
+        self.assertEqual(power(), 1.0)  # the instrument's own number
+        self.assertAlmostEqual(source.tunable_values()['ch1_power'], -2.0412, places=4)  # 0.5 Vpp on 50 ohm
+        self.assertEqual(source.tune_in_unit('ch1_power', 4.0, 'Vpp'), 4.0)
+        self.assertAlmostEqual(source.tunable_values()['ch1_power'], 10.0, places=9)
+        self.assertAlmostEqual(source.tune_in_unit('ch1_power', 10.0, 'dBm'), 10.0)
+        self.assertAlmostEqual(generator.channels['1']['VOLTage'], 4.0)
+        self.assertFalse([c for c in generator.writes if 'DBM' in c])  # the instrument refuses dBm at high-Z
+
+    def test_a_channel_playing_another_waveform_leaves_the_rest_working(self):
+        generator = Generator()
+        generator.channels['2']['shape'] = 'SQU'
+        source, _ = opened(generator)
+        self.assertIsNone(source.tunable_values()['ch2_power'])
+        self.assertEqual(source.tune('ch1_frequency', 80e6), 80e6)
+        self.assertEqual(source.tune('ch2_frequency', 1e6), 1e6)
+        self.assertEqual(source.tune_in_unit('ch2_power', 2.0, 'Vpp'), 2.0)
+        with self.assertRaisesRegex(RuntimeError, 'waveform'):
+            source.tune('ch2_power', 0.0)
+        source.tune('power_high', 20.0)
 
 
 if __name__ == '__main__':

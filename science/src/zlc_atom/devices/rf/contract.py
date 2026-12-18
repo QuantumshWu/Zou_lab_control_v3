@@ -100,6 +100,13 @@ def validate_window_values(values: Mapping[str, object]) -> None:
 _LOG = logging.getLogger(__name__)
 
 
+class PowerUndefined(RuntimeError):
+    """This channel's amplitude states no power now (a waveform whose RMS the driver does not know).
+
+    Its power then reads None -- no reading -- and the source's other knobs go on.
+    """
+
+
 @runtime_checkable
 class RfSource(Protocol):
     """What an installed ``rf.source`` capability answers."""
@@ -245,30 +252,33 @@ class RfSourceBase:
         of surfacing later as a knob with an empty scan range.
         """
 
-        limits: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {}
+        limits: dict[str, tuple[tuple[float, float], tuple[float, float] | None]] = {}
         for channel in self._channels:
             frequency_limits = self._instrument_limits(
                 self._read_frequency_limits(channel),
                 name=channel_field(channel, FREQUENCY_FIELD),
                 unit="Hz",
             )
-            power_limits = self._instrument_limits(
-                self._read_power_limits(channel),
-                name=channel_field(channel, POWER_FIELD),
-                unit="dBm",
-            )
+            power_limits = self._read_power_limits(channel)
+            if power_limits is not None:
+                power_limits = self._instrument_limits(
+                    power_limits,
+                    name=channel_field(channel, POWER_FIELD),
+                    unit="dBm",
+                )
             self._effective_range(
                 self._frequency_bounds,
                 frequency_limits,
                 name=channel_field(channel, FREQUENCY_FIELD),
                 unit="Hz",
             )
-            self._effective_range(
-                self._power_bounds,
-                power_limits,
-                name=channel_field(channel, POWER_FIELD),
-                unit="dBm",
-            )
+            if power_limits is not None:
+                self._effective_range(
+                    self._power_bounds,
+                    power_limits,
+                    name=channel_field(channel, POWER_FIELD),
+                    unit="dBm",
+                )
             limits[channel] = (frequency_limits, power_limits)
         self._identity = str(identity)
         self._device_limits = limits
@@ -374,7 +384,9 @@ class RfSourceBase:
     def _read_frequency(self, channel: str) -> float:
         raise NotImplementedError
 
-    def _read_power(self, channel: str) -> float:
+    def _read_power(self, channel: str) -> float | None:
+        """The channel's power in dBm, None while its amplitude states none (``PowerUndefined``)."""
+
         raise NotImplementedError
 
     def _read_output(self, channel: str) -> bool:
@@ -385,8 +397,8 @@ class RfSourceBase:
 
         raise NotImplementedError
 
-    def _read_power_limits(self, channel: str) -> tuple[float, float]:
-        """The instrument's own power range for this channel, in dBm."""
+    def _read_power_limits(self, channel: str) -> tuple[float, float] | None:
+        """The instrument's own power range for this channel, in dBm; None as for ``_read_power``."""
 
         raise NotImplementedError
 
@@ -487,9 +499,8 @@ class RfSourceBase:
                 values[channel_field(channel, FREQUENCY_FIELD)] = float(
                     self._read_frequency(channel)
                 )
-                values[channel_field(channel, POWER_FIELD)] = float(
-                    self._read_power(channel)
-                )
+                power = self._read_power(channel)
+                values[channel_field(channel, POWER_FIELD)] = None if power is None else float(power)
                 values[channel_field(channel, OUTPUT_FIELD)] = bool(
                     self._read_output(channel)
                 )
@@ -596,11 +607,13 @@ class RfSourceBase:
                 limits = self._device_limits[channel][0 if frequency_window else 1]
                 if limits is not None:
                     self._effective_range((low, high), limits, name=knob, unit=unit)
-                current = float(
+                current = (
                     self._read_frequency(channel)
                     if frequency_window
                     else self._read_power(channel)
                 )
+                if current is None:
+                    continue  # no power to strand; a write there is held to the window in its own unit
                 below = low is not None and current < low
                 above = high is not None and current > high
                 if below or above:
@@ -672,10 +685,13 @@ class RfSourceBase:
                 if held:
                     self._current_values[selected] = before
                 raise
-            canonical = (
-                self.convert_tunable_value(selected, effective, unit, "dBm")
-                if kind == POWER_FIELD and unit else effective
-            )
+            try:
+                canonical = (
+                    self.convert_tunable_value(selected, effective, unit, "dBm")
+                    if kind == POWER_FIELD and unit else effective
+                )
+            except PowerUndefined:
+                canonical = None
             self._current_values[selected] = canonical
             if canonical != before:
                 self._settings_epoch += 1
@@ -685,6 +701,7 @@ class RfSourceBase:
 
 __all__ = [
     "FREQUENCY_FIELD",
+    "PowerUndefined",
     "TuneRefused",
     "OUTPUT_FIELD",
     "POWER_FIELD",
