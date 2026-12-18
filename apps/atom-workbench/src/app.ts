@@ -1524,8 +1524,9 @@ const scanSection=new ScanSection({scene:()=>scene,plots,curveLabels:()=>curveLa
   report:words=>note(words,'warning')});
 $('scan-controls').append(scanSection.root);
 /** What a scan's panel shows (scan.ts SCAN_SIGNALS), each under its card's name: with motion the total temperature
- * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations. */
-const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan: T',axes:'Scan: T per axis',occupation:'Scan: n̄',photons:'Scan: photons',populations:'Scan: populations'};
+ * (the start), the temperature or n̄ on each axis, the photons, or the end populations; without, the populations.
+ * Names a file can hold: Save figure offers a panel's name as the file's, as the lab desktop does (v2 _panel_name). */
+const SCAN_PANELS:Readonly<Record<ScanData,string>>={temperature:'Scan temperature',axes:'Scan temperature per axis',occupation:'Scan occupation',photons:'Scan photons',populations:'Scan populations'};
 /** Each plot's title, in the picture above its axes: what it computes, in the plots' words (English, mathtext; the
  * user's, 2026-12-10: "要有图的title显示计算的东西是什么"). A scan's values are each point's at the end of its run. */
 const SCAN_TITLES:Readonly<Record<ScanData,string>>={temperature:'Total temperature T at the end of the run',axes:'Temperature T per axis at the end of the run',
