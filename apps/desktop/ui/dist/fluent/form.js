@@ -76,6 +76,8 @@ export class Field {
     dirty = false;
     authoredValue;
     pending = null;
+    /** The text the box was last given for the value it shows (showValue): what typing is compared with. */
+    shownText = "";
     /** `marked`: a required row says so with ` *` (zlc_ui required_label). */
     constructor(id, spec, handlers, marked = true) {
         this.handlers = handlers;
@@ -450,6 +452,7 @@ export class Field {
             const text = rows ? `${rows.length} row${rows.length === 1 ? "" : "s"}` : shown === null ? "" : this.spec.text !== undefined && shown === this.spec.value ? this.spec.text
                 : Array.isArray(shown) ? shown.join(", ") : typeof shown === "number" ? numberText(shown) : String(shown);
             assign(this.input, "readOnly", this.spec.kind === "rows");
+            this.shownText = text;
             if ((this.spin ? this.spin.text : this.input.value) !== text)
                 this.input.value = text;
             // v2 qt_form: a blank-or-number box says its blank label, else "(required)" / "(optional)";
@@ -499,6 +502,16 @@ export class Field {
             this.submit(chosen);
         } });
     }
+    /** Text typed into the box and not yet sent (its box not left, Enter not pressed), and other than what the box
+     * showed: a draft the owner's value does not have yet. Typed back to what it showed, it is none. */
+    get typed() {
+        if (!(this.input instanceof HTMLInputElement) || this.path || !this.dirty || this.pending)
+            return false;
+        return (this.spin ? this.spin.text : this.input.value).trim() !== this.shownText.trim();
+    }
+    /** Send the typed draft as leaving the box does (a refused one shows why, as there). */
+    commitTyped() { if (this.typed)
+        this.commitText(this.input); }
     /** The owner has accepted this exact draft, or replaced its unit. */
     acceptEdit() { this.dirty = false; this.pending = null; this.root.classList.remove("pending"); }
     editedValue(input) {
@@ -663,9 +676,18 @@ export function row(label, ...controls) {
 let measure = null;
 /** Every unit picker under `host` as wide as the widest spelling any of them
  * offers (FluentUnitPicker is as wide as its widest spelling; DeviceControlView
- * gives its pickers one width so the number boxes share one right edge). */
-export function alignUnitPickers(host) {
+ * gives its pickers one width so the number boxes share one right edge).
+ * `numberColumn` (opt-in, `.number-column`): the number boxes under `host` stand in one column as well -- a row
+ * without a picker keeps the pickers' room empty after its box, so its box is as wide as one beside a picker and
+ * every box of a form has the same left and right edge. Without it each row sizes its box by its own cells. */
+export function alignUnitPickers(host, options = {}) {
     const pickers = [...host.querySelectorAll("select.unit-picker")].filter(picker => picker.offsetParent && !picker.hidden);
+    if (options.numberColumn) {
+        // The pickers' column, measured below; none: the boxes are one column already (every row the same cells).
+        host.classList.toggle("number-column", pickers.length > 0);
+        if (!pickers.length)
+            host.style.removeProperty("--unit-column");
+    }
     if (!pickers.length)
         return;
     measure ??= document.createElement("canvas").getContext("2d");
@@ -683,6 +705,24 @@ export function alignUnitPickers(host) {
     const width = `${Math.ceil(widest * devicePixelRatio) / devicePixelRatio}px`;
     for (const picker of pickers)
         picker.style.minWidth = width;
+    if (options.numberColumn && host.style.getPropertyValue("--unit-column") !== width)
+        host.style.setProperty("--unit-column", width);
+}
+/** A number column for each part of `host` matching `parts` (opt-in, as `alignUnitPickers(part, { numberColumn: true })`):
+ * each part's pickers one width and its boxes one width; a part with no unit picker keeps the widest part's unit room
+ * empty, so its boxes end where the boxes beside the widest pickers do (an inspector's sections in one column). */
+export function alignNumberColumns(host, parts) {
+    const all = [...host.querySelectorAll(parts)];
+    for (const part of all)
+        alignUnitPickers(part, { numberColumn: true });
+    const widest = Math.max(0, ...all.map(part => parseFloat(part.style.getPropertyValue("--unit-column")) || 0));
+    if (!widest)
+        return;
+    for (const part of all)
+        if (!part.classList.contains("number-column")) {
+            part.classList.add("number-column");
+            part.style.setProperty("--unit-column", `${widest}px`);
+        }
 }
 /** One label column for several forms (share_label_column): as wide as the
  * widest label any of them has, never below the setting label minimum (or the
