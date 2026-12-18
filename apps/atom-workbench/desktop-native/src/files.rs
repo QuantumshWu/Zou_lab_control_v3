@@ -9,10 +9,11 @@ use serde_json::{json,Value};
 use zlc_shell::dialog::{Answer,Choose,Dialogs,Spec};
 use zlc_workbench::workspace::dialog_start;
 
-/// Where this program's files go until the operator says otherwise (a figure's folder, an export's): its folder among
-/// the user's documents, made by the first save into it.
+/// Where this program's files go until the operator says otherwise (a figure's folder, an export's): a folder beside
+/// the program itself (the user, 2026-12-18), made by the first save into it.
 pub fn home()->Result<PathBuf,String>{
-    std::env::var_os("USERPROFILE").map(|profile|PathBuf::from(profile).join("Documents").join("Atom Workbench")).ok_or_else(||"This account has no profile folder".into())
+    let exe=std::env::current_exe().map_err(|error|format!("Cannot find this program's folder: {error}"))?;
+    exe.parent().map(|folder|folder.join("atom_workbench_files")).ok_or_else(||"This program has no folder".into())
 }
 
 /// Whether `command` is one of the file dialogs' (not the plots').
@@ -66,7 +67,7 @@ fn done(command:&Value,answer:Answer)->Value{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn each_command_asks_its_own_dialog_in_this_programs_folder(){
-        let home=PathBuf::from(r"C:\Users\lab\Documents\Atom Workbench");
+        let home=PathBuf::from(r"C:\Zou_lab_control_v3\atom_workbench_files");
         let folder=spec(&json!({"id":3,"action":"choose_folder","title":"Choose where to save","start":r"D:\figures","dir":true}),&home);
         assert!(matches!(folder.choose,Choose::Folder));assert_eq!((folder.title.as_str(),folder.start.as_path(),folder.home.as_path()),("Choose where to save",Path::new(r"D:\figures"),home.as_path()));
         // An empty start opens in the program's folder; a relative one names a path in it.
