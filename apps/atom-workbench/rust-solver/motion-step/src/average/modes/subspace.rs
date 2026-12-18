@@ -15,7 +15,8 @@ pub(in crate::average) struct Search {
     pub budget: f64,
     pub duration: f64,
     pub support: usize,
-    /// Trial state elements paid for by the forecast of remaining panel work.
+    /// Solves on a trial element paid for by the forecast of remaining panel work. Every
+    /// search of the transient draws on it: what earlier searches spent is spent.
     pub capacity: usize,
     /// The unspent tolerance the caller checks a match against.
     pub accept: f64,
@@ -23,21 +24,71 @@ pub(in crate::average) struct Search {
 
 impl Search {
     /// Start at zero, then recenter on the strongest unexplained ground
-    /// coherence. If the first band exceeds the work forecast, return its
-    /// size so the caller can defer the search until it would pay off.
+    /// coherence. A band that exceeds the credit left stops the search where it
+    /// is, until the work forecast pays for it.
     /// A shift places a rate only to Re(pole) times the relative error of its
     /// solves and its Arnoldi step, and a mode carries that error over the
     /// whole remaining window: rates far slower than the shift crowd at its
     /// origin. Where the modes of the matching time do not fit within the
     /// unspent tolerance, search again on the slower time scales, a decade at
     /// a time, up to that window.
-    pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) -> Option<usize> {
+    /// A search that ends without a match leaves modes too inexact for the
+    /// tolerance or a part none of them explains. The next one starts over
+    /// from the state of its own matching time, with twice the Arnoldi steps
+    /// at every shift, and replaces the modes.
+    pub fn extend(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64) {
+        if av.landed.is_empty() {
+            return;
+        }
+        let frequencies = landed_frequencies(av, &av.diagonal());
+        if result.needed == 0 {
+            // Before any shift has quoted its trial space, price the first
+            // band's Arnoldi steps on its landed dyads on every harmonic cell.
+            let (rank, count) = self.band(&frequencies, &av.lattice.omega, C64::real(t.recip()), result.rounds);
+            result.needed = av.lattice.coordinates.len().saturating_mul(rank).saturating_mul(count);
+        }
+        if result.spent.saturating_add(result.needed) > self.capacity {
+            return;
+        }
+        let start = match result.resume.take() {
+            Some(scale) => scale.max(t),
+            None => {
+                result.modes.clear();
+                t
+            }
+        };
+        result.resume = self.ladder(result, av, x, t, start, &frequencies);
+        if result.resume.is_none() {
+            result.rounds += 1;
+        }
+    }
+
+    /// The landed dyads within the drive bandwidth of a frequency, and the
+    /// Arnoldi steps of a shift there. One half-doubling of headroom beyond
+    /// those dyads, and another direction for a dyad that also has a resonant
+    /// copy on a displaced cell within one pole width. Each search that ended
+    /// without a match doubles the steps.
+    fn band(&self, frequencies: &[(usize, f64)], omega: &[f64], pole: C64, rounds: u32) -> (usize, usize) {
+        let mut rank = 0;
+        let mut copies = 0;
+        let frequency = -pole.im;
+        for &(_, f) in frequencies {
+            let gap = (f - frequency).abs();
+            if gap <= self.width {
+                rank += 1;
+                if gap > pole.re && omega.iter().any(|&w| (gap - w).abs() <= pole.re) {
+                    copies += 1;
+                }
+            }
+        }
+        let factor = 1usize.checked_shl(rounds).unwrap_or(usize::MAX);
+        (rank, ((std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies).saturating_mul(factor))
+    }
+
+    /// The time scale to resume at, if the credit ran out.
+    fn ladder(&self, result: &mut Continuation, av: &mut Average, x: &[C64], t: f64, mut scale: f64, frequencies: &[(usize, f64)]) -> Option<f64> {
         let n = av.n;
         let graph = Graph::new(av, self.support);
-        let frequencies: Vec<_> = av.landed.iter().flat_map(|&i| av.landed.iter().map(move |&j| (i, j)))
-            .map(|(i, j)| (i * n + j, (graph.energy[i].re - graph.energy[j].re).abs())).collect();
-        let mut credit = self.capacity;
-        let mut scale = t;
         let mut error = f64::INFINITY;
         loop {
             let mut visited = Vec::<f64>::new();
@@ -45,21 +96,7 @@ impl Search {
             let mut seed = x.to_vec();
             loop {
                 let pole = C64::new(scale.recip(), -frequency);
-                // One half-doubling of headroom beyond the landed dyads in the
-                // drive bandwidth. Count another direction for a dyad that also
-                // has a resonant copy on a displaced cell within one pole width.
-                let mut rank = 0;
-                let mut copies = 0;
-                for &(_, f) in &frequencies {
-                    let gap = (f - frequency).abs();
-                    if gap <= self.width {
-                        rank += 1;
-                        if gap > pole.re && graph.omega.iter().any(|&w| (gap - w).abs() <= pole.re) {
-                            copies += 1;
-                        }
-                    }
-                }
-                let count = (std::f64::consts::SQRT_2 * rank as f64).ceil() as usize + copies;
+                let (rank, count) = self.band(frequencies, &graph.omega, pole, result.rounds);
                 traceless(&mut seed, n);
                 let size = seed.norm();
                 if !(size > 0.0 && size.is_finite()) {
@@ -67,15 +104,23 @@ impl Search {
                 }
                 let relative = (self.budget / size).min(1.0);
                 if rank != 0 {
+                    // Credit is priced per solve on a trial element, and every
+                    // Arnoldi step is one solve on the whole trial space.
+                    let credit = (self.capacity - result.spent) / count;
                     match Shift::new(&graph, &av.landed, pole, self, relative, credit) {
                         Ok(op) => {
-                            credit -= op.len();
-                            if let Some(modes) = self.expand(av, pole, &op, &seed, count, t, relative) {
+                            // A Krylov space cannot exceed the trial space.
+                            let steps = count.min(op.len());
+                            result.needed = op.len().saturating_mul(steps);
+                            result.spent += result.needed;
+                            if let Some(modes) = self.expand(av, pole, &op, &seed, steps, t, relative) {
                                 result.modes.extend(modes);
                             }
                         }
-                        Err(needed) if needed > credit && credit == self.capacity => return Some(needed),
-                        Err(needed) if needed > credit => return None,
+                        Err(needed) if needed > credit => {
+                            result.needed = needed.saturating_mul(count);
+                            return Some(scale);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -177,4 +222,11 @@ impl Search {
         let roundoff = Roundoff::of(av);
         Some(fields.into_iter().filter_map(|v| Mode::new(av, v, false, self.duration, &roundoff)).collect())
     }
+}
+
+/// Each landed dyad and the modulus of its free frequency.
+fn landed_frequencies(av: &Average, energy: &[C64]) -> Vec<(usize, f64)> {
+    let n = av.n;
+    av.landed.iter().flat_map(|&i| av.landed.iter().map(move |&j| (i, j)))
+        .map(|(i, j)| (i * n + j, (energy[i].re - energy[j].re).abs())).collect()
 }

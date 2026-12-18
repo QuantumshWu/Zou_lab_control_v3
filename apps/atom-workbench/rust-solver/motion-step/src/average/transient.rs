@@ -683,11 +683,6 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
     let response_work = av.inner;
     let mut continuation = Continuation::default();
     let mut attempted = false;
-    // Price only the landed block on each cell when the beat limits the
-    // panels. The search will quote the actual two-way support before LU.
-    let resolving = 2.0 * drive_width * light.width < UPPER as f64;
-    let block = if resolving { av.landed.len() } else { n };
-    let mut quote = Some(harmonics.saturating_mul(block * block));
     while k < times.len() {
         let mut steps = trial_panels(boundary - t, width, drive_width);
         'refine: loop {
@@ -792,27 +787,26 @@ pub(super) fn correct(av: &mut Average, initial: &[C64], times: &[f64], rows: &m
                 let span = sample.span(boundary, bound, target, duration);
                 let stages = span * (LOWER * LOWER + UPPER * UPPER) as f64 / h;
                 let sweeps = 2.0 * (av.slots.len() + 1) as f64;
-                if bound * bound <= remaining * target {
+                if bound * bound <= remaining * target && !attempted {
                     // Past the midpoint of the logarithmic decay a single inverse
                     // iteration may be enough, even if the earlier space was incomplete.
                     let price = sweeps * harmonics as f64 * response_work as f64;
-                    if !attempted && stages > price {
+                    if stages > price {
                         attempted = true;
                         if let Some(wave) = sample.extract(av, links, support, duration) {
                             continuation.modes.push(wave);
                         }
                     }
-                } else if let Some(minimum) = quote.filter(|_| !av.landed.is_empty()) {
-                    // Price one block of landed dyads. Repeated applications at
-                    // the same shift share their factors. A past near-singular
+                } else {
+                    // Before the midpoint, or after one inverse iteration that did
+                    // not match. Price one block of landed dyads. Repeated applications
+                    // at the same shift share their factors. A past near-singular
                     // mean solve must not set the price of these applications.
                     let refinements = -target.log2();
                     let per_cell = sweeps * refinements * av.landed.len().pow(2) as f64;
                     let capacity = (stages / per_cell * (n * n) as f64) as usize;
-                    if capacity >= minimum {
-                        let search = Search { width: light.width, budget: target, support, duration, capacity, accept: KERNEL_TOLERANCE - (carried + omitted(boundary)) };
-                        quote = search.extend(&mut continuation, av, &x, boundary);
-                    }
+                    let search = Search { width: light.width, budget: target, support, duration, capacity, accept: KERNEL_TOLERANCE - (carried + omitted(boundary)) };
+                    search.extend(&mut continuation, av, &x, boundary);
                 }
                 matched = continuation.check(boundary, &x, n, carried + omitted(boundary));
             }
