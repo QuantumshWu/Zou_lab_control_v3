@@ -10,13 +10,10 @@ function stampNow() {
     const at = new Date(), two = (value) => String(value).padStart(2, "0");
     return `${at.getFullYear()}${two(at.getMonth() + 1)}${two(at.getDate())}_${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}`;
 }
-/** A name as a Windows file can hold it: every character it cannot hold becomes _ (a scan's "scan:T" → "scan_T"). */
-function fileStem(name) {
-    return [...name.trim()].map(char => '<>:"/\\|?*'.includes(char) || char.charCodeAt(0) < 32 ? "_" : char).join("");
-}
-/** v2 stamped_file_name: the operator's name (as a file can hold it) and the moment. */
+/** v2 stamped_file_name: the operator's name (what a Windows name cannot hold as _) and the moment. */
 export function stampedFileName(stem, extension, stamp) {
-    return `${fileStem(stem) || "untitled"}_${stamp}.${extension}`;
+    const text = [...stem.trim()].map(char => '<>:"/\\|?*'.includes(char) || char.charCodeAt(0) < 32 ? "_" : char).join("") || "untitled";
+    return `${text}_${stamp}.${extension}`;
 }
 const baseName = (path) => path.split(/[\\/]/).pop() ?? path;
 export class SaveFigure {
@@ -77,7 +74,7 @@ export class SaveFigure {
             name = stampedFileName(this.panelName, this.extension, this.stamp);
         else {
             // A name's own dots stay ("scan_1.5us"); only a picture format's suffix is replaced by the picked one.
-            const typed = fileStem(this.name.value).replace(/\.(png|pdf|svg)$/i, "");
+            const typed = this.name.value.trim().replace(/[\\/]/g, "_").replace(/\.(png|pdf|svg)$/i, "");
             if (!typed)
                 return null;
             name = `${typed}.${this.extension}`;
