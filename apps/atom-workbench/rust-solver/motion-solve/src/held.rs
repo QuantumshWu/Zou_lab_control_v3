@@ -12,12 +12,12 @@
 //!   booked as it books it.
 //! - **The account** of each population at each output: A the model's strict bounds (the dropped beats' distance,
 //!   the node's deviation along the populations' path); c the average's own error (the outputs' change between two
-//!   consecutive readings, the initial correction, the linear solve, the transient's
+//!   consecutive readings, the initial correction, the transient's
 //!   collocation and remaining tail, and the reduced decomposition's rounding); S = 0. The sampled
 //!   trajectory uses `POPULATION_TARGET`.
 //! - **The long-time means** p̄(T) (`Request::mean_horizons_us`): the state at T without the laboratory frame's
-//!   oscillations, on the same operators, in the same run. Their numerical estimate includes the
-//!   residual check of the harmonic solve. The adapter adds the density projection and compares the
+//!   oscillations, on the same operators, in the same run. Their numerical estimate is the readings'
+//!   change. The adapter adds the density projection and compares the
 //!   final estimate with the long-time population target.
 //!
 //! A result is never withheld: an output beyond its target is delivered with its error (the ledger's flag).

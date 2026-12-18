@@ -74,11 +74,13 @@
 //! A sum of decaying harmonic modes can finish the transient only when its full matrix
 //! mismatch and integrated defect fit the unspent transient tolerance (see `modes`).
 //!
-//! **The error** of a mean includes the largest inner residual estimate (including the
-//! untrimmed check of every positive resolvent, see `coarse`). Estimate projection error from the
+//! **The error.** The outputs are the Galerkin projection of the exact operator on whatever space
+//! the solves built (the images are A applied to each basis vector), so a solve's residual changes
+//! only the space, and the readings measure what that does. Estimate projection error from the
 //! larger of two successive changes of the full mean density, including its coherences. Changes
 //! of the filtered initial density also participate in the decision. Compare the same statistic at
-//! half the space to detect stagnation (see `projection_trend`). An invariant space needs no estimate.
+//! half the space to detect stagnation (see `projection_trend`). An invariant space has no reading to
+//! compare: its error is the solves' residual estimate.
 //! The reduced decomposition adds rounding, per mode u times its condition
 //! ‖s_k‖‖l_k‖ times what the populations hold of it. Both are booked by the caller.
 
@@ -448,7 +450,7 @@ pub struct Mean {
     pub populations: Vec<f64>,
     /// The state at T without the laboratory frame's oscillations (n × n).
     pub density: Mat,
-    /// Larger of the last two density changes plus the inner solve estimate.
+    /// Larger of the last two density changes (an invariant space: the solves' residual estimate).
     pub change: f64,
     /// The reduced decomposition's rounding at T.
     pub rounding: f64,
@@ -945,8 +947,13 @@ impl Average {
             passes += 1;
             let mut out = space.outputs(self, &start, times, anchors)?;
             if !grew {
-                // No shift adds a vector: the space is invariant.
+                // No shift adds a vector: the space is invariant to the solves' accuracy, the one error no
+                // reading measures.
                 invariant = true;
+                for mean in &mut out.means {
+                    mean.change = inner_error;
+                }
+                out.changes.fill(inner_error);
                 break out;
             }
             if let Some(p) = &previous {
@@ -978,9 +985,6 @@ impl Average {
             }
             previous = Some(out);
         };
-        for mean in &mut outputs.means {
-            mean.change += inner_error;
-        }
         if horizons.is_empty() {
             outputs.means.clear();
         }
@@ -992,7 +996,7 @@ impl Average {
             remainder.axpy(-C64::ONE, &outputs.filtered);
             let error = transient::correct(self, &remainder, times, &mut outputs.rows, links.as_ref(), support)?;
             for (change, extra) in outputs.changes.iter_mut().zip(error) {
-                *change += inner_error + extra;
+                *change += extra;
             }
             for (i, &t) in times.iter().enumerate() {
                 if t == 0.0 {
