@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from itertools import chain
 from tempfile import TemporaryFile
 import threading
@@ -17,8 +17,8 @@ from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
 from .adaptive import Neighbours, coarse_line, refine_peak
 from .analysis import fit_scan_sites, measured_peak
-from .outputs import (DISCOVERY_MAP, FINE_PREVIEW, coarse_outputs, declare_outputs, fine_preview, modulation_response,
-                      response_output, save_results)
+from .outputs import (DISCOVERY_MAP, FINE_PREVIEW, addressing_configuration, coarse_outputs, declare_outputs, fine_preview,
+                      modulation_response, response_output, save_results)
 
 
 #: How long the run waits at a time for its reader, between looks at Stop and at the reader's failure.
@@ -194,6 +194,42 @@ class ScanSettings:
             yield "Coarse sweep (interleaved)", middle, len(middle)
 
 
+@dataclass
+class _Measured:
+    """What the run has measured so far: what it saves at its end, and what one that was stopped or
+    failed leaves."""
+
+    #: The response image, from the first exposure on; the coarse curves too once the sites are located.
+    previews: dict = field(default_factory=dict)
+    #: The sites, known last of what the coarse sweep gives: with them there is a map to save.
+    fit: object = None
+    coarse_hz: list = field(default_factory=list)
+    coarse: object = None
+    #: The coarse curves are shown at the sites' equalized amplitudes.
+    equalized: bool = False
+    amplitudes: list = field(default_factory=list)
+    #: Every exposure after the coarse sweep: (frequency, amplitude): each site's light in each of them.
+    exposures: dict = field(default_factory=lambda: defaultdict(list))
+    #: Each refined site's result, in site order, and how many of the exposures at each setting the
+    #: site being refined has used.
+    results: list = field(default_factory=list)
+    used: dict = field(default_factory=dict)
+    spread: list = field(default_factory=list)
+    crosstalk: object = None
+
+    def result(self, site):
+        """``site``'s result; what there is of one the run ended before, or during."""
+
+        if site < len(self.results):
+            return self.results[site]
+        used = self.used if site == len(self.results) else {}
+        settings = sorted(used)
+        return {"frequencies_hz": [hz for hz, _amplitude in settings],
+                "samples": [[float(light[site]) for light in self.exposures[key][:used[key]]] for key in settings],
+                "measured_peak_hz": None, "converged": False, "marked_counts": None, "exposures": sum(used.values()),
+                "review": [f"Not refined: the run ended {'during' if settings else 'before'} its refinement"]}
+
+
 class WaveguideFrequencyCalibration:
     def __init__(self, addressing, addressing_key, camera, camera_key, settings, roi_source=""):
         self.addressing = addressing
@@ -319,6 +355,11 @@ class WaveguideFrequencyCalibration:
                                  after_arm=lambda: self._require_usable(camera.actual_working_point))
         reader = None
         playing = settings.amplitude
+        kept = _Measured()
+        saving = False
+        # A run saves once: at its end, or what it had when it was stopped or failed before that.
+        context.register_partial_exit_writer(
+            lambda status, error: None if saving else self._save_unfinished(context, camera, kept, status, error))
 
         def expose(frequency, *, amplitude=None, response=None):
             """A frame exposed at this frequency (and amplitude, if one is given), after its settle."""
@@ -342,22 +383,20 @@ class WaveguideFrequencyCalibration:
             reader = _FrameReader(capture)
             session = self.addressing.begin_tone_scan(settings.awg, settings.tone_index, settings.amplitude)
             try:
-                response, fit, coarse_hz, coarse = self._coarse(context, camera, expose, reader)
-                previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz, coarse)
+                self._coarse(context, camera, expose, reader, kept)
+                fit, coarse_hz, coarse = kept.fit, kept.coarse_hz, kept.coarse
                 # Every stage after the coarse sweep plays each site at its equalized amplitude, when equalization
                 # is on: equalized first at the coarse peaks, then checked (and moved if need be) at the refined ones.
-                measured = defaultdict(list)
-                amplitudes = self._first_amplitudes(coarse)
                 coarse_peaks = [int(coarse_hz[measured_peak(coarse_hz, trace)[0]]) for trace in coarse.T]
-                self._equalize(context, expose, fit, coarse_peaks, measured, amplitudes)
+                self._equalize(context, expose, fit, coarse_peaks, kept.exposures, kept.amplitudes)
                 if settings.equalize:
-                    previews = coarse_outputs(context, camera.actual_working_point, response, coarse_hz,
-                                              self._equalized_coarse(coarse, coarse_peaks, measured, amplitudes))
-                results = self._fine(context, expose, fit, coarse_hz, coarse, amplitudes, measured, commit,
-                                     camera.actual_working_point.count_unit)
-                spread = self._equalize(context, expose, fit, [result["measured_peak_hz"] for result in results],
-                                        measured, amplitudes)
-                crosstalk = self._crosstalk(context, expose, fit, results, measured, amplitudes)
+                    kept.previews = coarse_outputs(context, camera.actual_working_point, kept.previews[DISCOVERY_MAP.name], coarse_hz,
+                                                   self._equalized_coarse(coarse, coarse_peaks, kept.exposures, kept.amplitudes))
+                    kept.equalized = True
+                self._fine(context, expose, kept, commit, camera.actual_working_point.count_unit)
+                kept.spread = self._equalize(context, expose, fit, [result["measured_peak_hz"] for result in kept.results],
+                                             kept.exposures, kept.amplitudes)
+                kept.crosstalk = self._crosstalk(context, expose, fit, kept.results, kept.exposures, kept.amplitudes)
             finally:
                 self.addressing.end_tone_scan(session)
             reader.stop()
@@ -372,18 +411,33 @@ class WaveguideFrequencyCalibration:
         capture.close(drain=False)
 
         check_cancelled(context)
-        point = camera.actual_working_point
-        rows = self._map_rows(fit, point, coarse_hz, coarse, results, amplitudes)
+        rows = self._map_rows(camera.actual_working_point, kept)
         context.seal_terminal()
+        saving = True
         context.report_progress("Saving the waveguide map and measured frequency responses")
-        return save_results(context, point, previews, results, rows, fit.review + spread, settings.awg, crosstalk,
-                            amplitude=settings.amplitude, equalized=settings.equalize)
+        return save_results(context, camera.actual_working_point, kept, rows, fit.review + kept.spread,
+                            addressing_configuration(settings.awg, rows, settings.amplitude))
 
-    def _coarse(self, context, camera, expose, reader):
+    def _save_unfinished(self, context, camera, kept, status, error):
+        """The map and Figures of what a run measured before it was stopped or failed: every site the coarse
+        sweep found, its setting where it was refined; no addressing configuration, which is a whole run's."""
+        if not kept.previews:
+            return
+        ended = "stopped" if status == "stopped" else f"ended by a failure ({type(error).__name__}: {error})"
+        if kept.fit is None:
+            review = [f"The run was {ended} during the coarse sweep: its spots are located only after it"]
+            rows = []
+        else:
+            rows = self._map_rows(camera.actual_working_point, kept)
+            review = [f"The run was {ended} before it finished: {len(kept.results)} of {len(rows)} sites refined",
+                      *kept.fit.review, *kept.spread]
+        save_results(context, camera.actual_working_point, kept, rows, review)
+
+    def _coarse(self, context, camera, expose, reader, kept):
+        """The coarse sweep: ``kept``'s sites, their coarse curves and the response image."""
         settings = self.settings
         offsets = {}
         minimum = maximum = None
-        published = None
         revision = 0
 
         def checkpoint(message, current, total):
@@ -395,16 +449,16 @@ class WaveguideFrequencyCalibration:
 
         def response(frame):
             """The frame folded into the running extremes, and the response image they make so far."""
-            nonlocal minimum, maximum, published, revision
+            nonlocal minimum, maximum, revision
             if minimum is None:
                 minimum, maximum = frame.copy(), frame.copy()
             else:
                 np.minimum(minimum, frame, out=minimum)
                 np.maximum(maximum, frame, out=maximum)
             revision += 1
-            published = response_output(context, camera.actual_working_point, modulation_response(minimum, maximum),
-                                        revision)
-            return published
+            image = response_output(context, camera.actual_working_point, modulation_response(minimum, maximum), revision)
+            kept.previews = {DISCOVERY_MAP.name: image}
+            return image
         # Keep the frequency stack on disk. Replay frames in frequency order for the joint
         # spatial fit and for measuring the coarse response of each fitted spot.
         with TemporaryFile() as frames:
@@ -449,12 +503,16 @@ class WaveguideFrequencyCalibration:
                     break
                 acquire("Coarse sweep (checking narrower resonances)", midpoints, len(midpoints))
         peaks = [frequencies[measured_peak(frequencies, curve)[0]] for curve in curves.T]
-        kept = self._waveguides(fit, frequencies, curves, peaks, camera.actual_working_point)
+        waveguides = self._waveguides(fit, frequencies, curves, peaks, camera.actual_working_point)
         # Sites are numbered by their coarse peak frequency, so the map, the Figures and the final tones
         # read in the card's frequency order; sites peaking at one setting keep their sensor order.
-        order = sorted(kept, key=lambda i: peaks[i])
+        order = sorted(waveguides, key=lambda i: peaks[i])
         fit.reorder(order)
-        return published, fit, frequencies, curves[:, order]
+        kept.coarse_hz, kept.coarse = frequencies, curves[:, order]
+        kept.amplitudes = self._first_amplitudes(kept.coarse)
+        kept.previews = coarse_outputs(context, camera.actual_working_point, kept.previews[DISCOVERY_MAP.name],
+                                       frequencies, kept.coarse)
+        kept.fit = fit
 
     def _waveguides(self, fit, frequencies, curves, peaks, point):
         """The sites that are waveguides. At one setting the tone couples into one waveguide, so two waveguides'
@@ -513,10 +571,12 @@ class WaveguideFrequencyCalibration:
                     scaled[:, site] = floor + gain * (trace - floor)
         return scaled
 
-    def _fine(self, context, expose, fit, frequencies, coarse, amplitudes, measured, commit, unit):
+    def _fine(self, context, expose, kept, commit, unit):
+        """Refine each site about its coarse peak: ``kept``'s results, one after another."""
         # An exposure measures all spots together. For each site's request for a repeat
         # at a frequency and amplitude, consume the next independent exposure there.
-        results = []
+        fit, frequencies, coarse = kept.fit, kept.coarse_hz, kept.coarse
+        amplitudes, measured = kept.amplitudes, kept.exposures
         # Each site's line as the coarse sweep gives it, and its coarse height above its floor.
         lines = [coarse_line(frequencies, trace) for trace in coarse.T]
         heights = coarse.max(axis=0) - np.median(coarse, axis=0) if coarse.size else np.zeros(0)
@@ -536,7 +596,7 @@ class WaveguideFrequencyCalibration:
 
         revision = 1  # the declaration's
         for site, trace in enumerate(coarse.T):
-            used = defaultdict(int)
+            used = kept.used = defaultdict(int)
             centre, width = lines[site]
 
             def watch(readings, line):
@@ -547,16 +607,15 @@ class WaveguideFrequencyCalibration:
             def sample(hz):
                 check_cancelled(context)
                 key = (hz, amplitudes[site])
-                repetition = used[key]
-                used[key] += 1
+                repetition = used.get(key, 0)  # a setting is one it used once it has light there
                 if repetition == len(measured[key]):
                     context.report_progress(f"Refining spot {site + 1}/{len(fit.sites)} · {hz} Hz")
                     measured[key].append(fit.signals(expose(hz, amplitude=amplitudes[site])))
+                used[key] += 1
                 return float(measured[key][repetition][site])
 
-            results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
-                                       tolerance=self.settings.tolerance, crosstalk=neighbours(site), watch=watch))
-        return results
+            kept.results.append(refine_peak(frequencies, trace, sample, mode=self.settings.stop_mode,
+                                            tolerance=self.settings.tolerance, crosstalk=neighbours(site), watch=watch))
 
     def _light(self, context, expose, fit, measured, played, title):
         """Every site's mean light at each (frequency, amplitude) played, taking exposures up to the count."""
@@ -640,11 +699,14 @@ class WaveguideFrequencyCalibration:
                     matrix[i, j] = light[played][j] / light[own][j]
         return matrix
 
-    def _map_rows(self, fit, point, frequencies, coarse, results, amplitudes):
+    def _map_rows(self, point, kept):
+        """One row a site the coarse sweep found, refined or not."""
+        fit, frequencies, coarse, amplitudes = kept.fit, kept.coarse_hz, kept.coarse, kept.amplitudes
         rows = []
         oy, ox = point.roi_origin_yx
         by, bx = point.binning_yx
-        for i, ((x, y), result) in enumerate(zip(fit.sites, results, strict=True)):
+        for i, (x, y) in enumerate(fit.sites):
+            result = kept.result(i)
             seed, coarse_note = measured_peak(frequencies, coarse[:, i])
             row = {k: v for k, v in result.items() if k not in ("frequencies_hz", "samples", "marked_counts")}
             row["review"] = ([f"Coarse sweep: {coarse_note}"] if coarse_note else []) + list(result["review"])

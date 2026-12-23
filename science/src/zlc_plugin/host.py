@@ -2038,7 +2038,12 @@ class Run:
                 # Only a Stop the host had to enforce says how it ended (the operator's line, the journal's run end).
                 error = self.stopper.ending(failure)
             if self.exit_failure is not None:
-                error = error_payload(self.exit_failure)
+                unsaved = error_payload(self.exit_failure)
+                if error is None:
+                    error = unsaved
+                else:
+                    error["message"] += f"; what the run had measured could not be saved: {unsaved['message']}"
+                    error["traceback"] += unsaved["traceback"]
             # Finish is the core's restart barrier. Retire the local runner and
             # settle unread deliveries before the core can announce completion.
             self.instance.runs.pop(self.run_id, None)

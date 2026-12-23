@@ -124,6 +124,9 @@ class Context:
         self.plots = {}
         self.artifacts = self
         self.commits = []
+        #: What a stopped or failed run leaves (``RunContext.register_partial_exit_writer``), and the artifacts registered.
+        self.exit_writer = None
+        self.registered = []
         #: Region datasets by signal (each a function making its read), and every read asked.
         self.datasets = {}
         self.reads = []
@@ -169,8 +172,18 @@ class Context:
     def committed(self, name):
         return [outputs[name] for outputs in self.commits if name in outputs]
 
-    def register_artifact(self, *args, **kwargs):
-        pass
+    def register_artifact(self, name, *args, **kwargs):
+        self.registered.append(name)
+
+    def register_partial_exit_writer(self, writer):
+        assert self.exit_writer is None
+        self.exit_writer = writer
+
+    def ends(self, status, error):
+        """The run is over: the host has its task save what it had (``host.Run._exit_writer``)."""
+        self.exit_writer(status, error)
+        path = self.run_directory / "waveguide_map.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     def write_json(self, path, document, **options):
         path.write_text(json.dumps(document), encoding="utf-8")
@@ -505,14 +518,21 @@ class CalibrationTaskTest(Rested):
         self.assertEqual([row["measured_peak_hz"] for row in document["sites"]], [131])
         self.assertIn("Stray light", " ".join(document["review"]))
 
-    def test_camera_failure_restores_both_devices(self):
+    def test_camera_failure_restores_both_devices_and_keeps_the_response_measured_until_then(self):
         self.camera.facet.fail_at = 130
         # The camera says it failed, and what failed.
-        with self.assertRaisesRegex(RuntimeError, "virtual camera failed.*Camera read timed out"):
+        with self.assertRaisesRegex(RuntimeError, "virtual camera failed.*Camera read timed out") as failed:
             self.task.execute(self.context)
         self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
         self.assertEqual(self.context.plots, {})
+        swept = values(self.context.committed("response_image")[-1])
+        document = self.context.ends("failed", failed.exception)
+        self.assertEqual(document["sites"], [])
+        (review,) = document["review"]
+        self.assertRegex(review, "ended by a failure .*Camera read timed out.* during the coarse sweep")
+        self.assertEqual(set(self.context.plots), {"discovery"})
+        np.testing.assert_array_equal(self.context.plots["discovery"]["data"]["data"]["values"], swept)
 
     def test_measured_map_survives_a_figure_failure(self):
         def fail_render(*args, **kwargs):
@@ -523,6 +543,8 @@ class CalibrationTaskTest(Rested):
         document = json.loads((self.context.run_directory / "waveguide_map.json").read_text())
         self.assertEqual([row["measured_peak_hz"] for row in document["sites"]], [133, 177])
         self.assertEqual(self.card.frequency, 99)
+        # The whole run's map stands: how the run ended writes nothing over it.
+        self.assertEqual(self.context.ends("failed", RuntimeError("renderer unavailable")), document)
 
     def test_stop_during_fine_scan_restores_both_devices(self):
         stopped_at = []
@@ -536,6 +558,49 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(stopped_at, [len(self.card.frequencies)])
         self.assertFalse(self.camera.capture_state())
         self.assertEqual(self.card.frequency, 99)
+        self.assertEqual(self.context.plots, {})
+
+    def test_a_run_stopped_while_it_refines_keeps_the_sites_the_coarse_sweep_and_what_it_refined(self):
+        def stop_in_the_second_site(message, **position):
+            # After its first exposures there: they are measured, and kept.
+            if message.startswith("Refining spot 2/2"):
+                self.context.stop = len(refining) == 3
+                refining.append(message)
+        refining = []
+        self.context.report_progress = stop_in_the_second_site
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.task.execute(self.context)
+        document = self.context.ends("stopped", RuntimeError("the run was stopped"))
+        first, second = document["sites"]
+        self.assertEqual((first["measured_peak_hz"], first["converged"]), (133, True))
+        self.assertEqual((second["measured_peak_hz"], second["converged"], second["exposures"]), (None, False, 3))
+        self.assertLess(abs(second["coarse_peak_hz"] - 177), 15)
+        self.assertIn("Not refined: the run ended during its refinement", second["review"])
+        self.assertIn("The run was stopped before it finished: 1 of 2 sites refined", document["review"])
+        # Every curve measured has its Figure, and no configuration was made of half a run.
+        self.assertEqual(set(self.context.plots), {"discovery", "coarse", "site_1_fine", "site_2_fine"})
+        self.assertIn("refinement not finished", self.context.plots["site_2_fine"]["recipe"]["spec"]["labels"]["title"])
+        self.assertNotIn("artifact_path", self.context.registered)
+        self.assertFalse((self.context.run_directory / "final").exists())
+
+    def test_a_camera_that_fails_as_a_site_begins_keeps_the_sites_and_the_coarse_sweep(self):
+        def fail_from_here(message, **position):
+            if message.startswith("Refining spot 1/2"):  # "… · 133 Hz": the exposure about to be taken
+                self.camera.facet.fail_at = int(message.split(" · ")[1].split(" ")[0])
+        self.context.report_progress = fail_from_here
+        with self.assertRaisesRegex(RuntimeError, "Camera read timed out") as failed:
+            self.task.execute(self.context)
+        document = self.context.ends("failed", failed.exception)
+        self.assertEqual([(row["measured_peak_hz"], row["exposures"]) for row in document["sites"]], [(None, 0), (None, 0)])
+        self.assertIn("Not refined: the run ended before its refinement", document["sites"][0]["review"])
+        self.assertIn("coarse", self.context.plots)
+
+    def test_a_run_that_measured_nothing_leaves_nothing(self):
+        self.camera.facet.fail_at = 99  # what the card plays before the sweep
+        with self.assertRaises(RuntimeError) as failed:
+            self.task.execute(self.context)
+        self.assertEqual(self.context.committed("response_image"), [])
+        self.assertIsNone(self.context.ends("failed", failed.exception))
         self.assertEqual(self.context.plots, {})
 
     def test_stop_during_spot_location_ends_the_run_at_once(self):

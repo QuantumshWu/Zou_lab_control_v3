@@ -134,23 +134,27 @@ def _crosstalk_image(context, matrix):
                                generation=context.generation, revision=1), played, lit
 
 
-def save_results(context, point, previews, results, rows, spatial_review, awg, crosstalk, *, amplitude, equalized=False):
+def save_results(context, point, kept, rows, review, configuration=None):
+    """Save ``kept`` (task.py's ``_Measured``): the waveguide map, the addressing card's ``configuration`` -- a run
+    that did not finish has none -- and a Figure of each thing measured."""
     # Keep the measured frequencies even if a later Figure cannot be rendered.
     document = {"format": MAP_CONTRACT, "version": 1, "sites": rows}
-    notes = list(spatial_review)
-    if not rows:
+    notes = list(review)
+    if not rows and kept.fit is not None:
         notes.append("No resolved waveguide positions in the coarse sweep. Inspect the discovery Figure.")
     if notes:
         document["review"] = notes
     context.artifacts.write_json(context.run_directory / "waveguide_map.json", document,
                                  name="waveguide_map", role="summary", contract_id=MAP_CONTRACT)
-    final = context.run_directory / RUN_FINAL_FOLDER
-    final.mkdir(parents=True, exist_ok=True)
-    # Written by the addressing card's own store: the file its Device Control opens (Open config).
-    store = ConfigStore(final / "addressing_configuration.json")
-    store.save(addressing_configuration(awg, rows, amplitude))
-    path = store.path
-    context.register_artifact("artifact_path", path, role="final", contract_id=ADDRESSING_CONFIGURATION)
+    path = None
+    if configuration is not None:
+        final = context.run_directory / RUN_FINAL_FOLDER
+        final.mkdir(parents=True, exist_ok=True)
+        # Written by the addressing card's own store: the file its Device Control opens (Open config).
+        store = ConfigStore(final / "addressing_configuration.json")
+        store.save(configuration)
+        path = store.path
+        context.register_artifact("artifact_path", path, role="final", contract_id=ADDRESSING_CONFIGURATION)
     directory = context.run_directory / "figures"
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -161,7 +165,7 @@ def save_results(context, point, previews, results, rows, spatial_review, awg, c
         if png is not None:
             context.register_artifact(name + "_preview", png, role="preview")
 
-    image = previews[DISCOVERY_MAP.name].snapshot
+    image = kept.previews[DISCOVERY_MAP.name].snapshot
     y, x = image.block.schema.cell_domain.axes
     image_plot = ImagePlot(x=AxisRef.cell_data(str(x.axis_id)), y=AxisRef.cell_data(str(y.axis_id)),
                            labels=PlotLabels(title="Waveguide response across the coarse sweep (max − min)"))
@@ -171,25 +175,28 @@ def save_results(context, point, previews, results, rows, spatial_review, awg, c
                                     point_ids=labels, labels=labels)
         image = ImageFrame(image, overlay)
     figure("discovery", image, image_plot)
-    if np.isfinite(crosstalk).any():
-        matrix, played, lit = _crosstalk_image(context, crosstalk)
+    if kept.crosstalk is not None and np.isfinite(kept.crosstalk).any():
+        matrix, played, lit = _crosstalk_image(context, kept.crosstalk)
         figure("crosstalk", matrix, ImagePlot(
             x=AxisRef.cell_data(str(lit.axis_id)), y=AxisRef.cell_data(str(played.axis_id)),
             labels=PlotLabels(title="Cross-talk: light in each site at another site's setting, over its own")))
     frequency = AxisRef.point(FREQUENCY_AXIS)
     if rows:
-        figure("coarse", previews[COARSE_CURVES.name].snapshot,
+        figure("coarse", kept.previews[COARSE_CURVES.name].snapshot,
                CurvePlot(x=frequency, group=AxisRef.cell_data(SITE_AXIS), labels=PlotLabels(
                    title="Coarse frequency sweep" + (" at each site's equalized amplitude (scaled by the light measured "
-                                                     "at its peak)" if equalized else ""))))
-    for row, result in zip(rows, results, strict=True):
+                                                     "at its peak)" if kept.equalized else ""))))
+    for row in rows:
+        site = row["site"]
+        result = kept.result(site - 1)
         grid, samples = result["frequencies_hz"], result["samples"]
         if not grid:
             continue
-        site = row["site"]
         peak = row["measured_peak_hz"]
-        title = f"Site {site} · " + ("no resolved response" if peak is None else f"selected setting {peak} Hz")
-        if not row["converged"]:
+        refined = site <= len(kept.results)
+        title = f"Site {site} · " + ("refinement not finished" if not refined else
+                                     "no resolved response" if peak is None else f"selected setting {peak} Hz")
+        if refined and not row["converged"]:
             title += " · tolerance unconfirmed"
         # Each repeat is an observed signal in the Figure. Ragged repeat counts
         # come from the adaptive acquisition; unused cells must not average in as zeros.
@@ -205,4 +212,4 @@ def save_results(context, point, previews, results, rows, spatial_review, awg, c
         figure(f"site_{site}_fine", curve,
                CurvePlot(x=frequency, labels=PlotLabels(title=title)), selectors=marks)
 
-    return {"artifact_path": str(path), "sites_detected": len(rows)}
+    return {"artifact_path": None if path is None else str(path), "sites_detected": len(rows)}
