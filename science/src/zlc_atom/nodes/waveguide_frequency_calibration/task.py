@@ -14,6 +14,7 @@ from zlc_data import SPATIAL_X, SPATIAL_Y
 from zlc_atom.devices.addressing.config import AMPLITUDE_LIMIT
 from zlc_atom.devices.camera import CameraAcquisitionMode
 from zlc_atom.nodes._framework.pulse import check_cancelled
+from zlc_atom.nodes._framework.records import recorded_camera
 from zlc_atom.nodes.camera.measurement import CameraMeasurementNode, CameraMeasurementRequest
 from .adaptive import Neighbours, coarse_line, refine_peak
 from .analysis import fit_scan_sites, measured_peak
@@ -246,27 +247,27 @@ class WaveguideFrequencyCalibration:
 
         Read once, by name, before the camera is armed: only the geometry of its event -- the sensor
         pixels its two spatial axes carry, as a camera's frames carry them -- never its values.  The step
-        past the last pixel is the binning of the frames it was cut from.
+        past the last pixel is the binning of the frames it was cut from, which is the axes' own step.
         """
         if not self.roi_source:
             height, width = self.camera.working_point().sensor_shape_yx
             return 0, 0, int(width), int(height)
         read = context.read(self.roi_source, mode="event")
-        camera = next((entry["run_record"] for entry in read.lineage
-                       if "camera" in ((entry.get("run_record") or {}).get("named_devices") or {})), None)
-        if camera is None:
+        camera, point = recorded_camera(read.lineage)
+        if not camera:
             raise ValueError(f"{self.roi_source} is not cut from camera frames, so it names no camera ROI")
-        if camera["named_devices"]["camera"] != self.camera_key:
-            raise ValueError(f"{self.roi_source} is cut from the frames of {camera['named_devices']['camera']}, "
-                             f"not of {self.camera_key}")
+        if camera != self.camera_key:
+            raise ValueError(f"{self.roi_source} is cut from the frames of {camera}, not of {self.camera_key}")
         axes = {axis.role: axis for axis in read.snapshot.block.schema.cell_domain.axes}
         spatial = (axes.get(SPATIAL_X), axes.get(SPATIAL_Y))
         if any(axis is None or axis.coordinates is None
                or getattr(axis.coordinate_frame, "value", axis.coordinate_frame) != "sensor_pixel_xy" for axis in spatial):
             raise ValueError(f"{self.roi_source} has no x and y axes in sensor pixels, so it names no camera ROI")
-        step_y, step_x = camera["device_snapshots"]["camera"]["binning_yx"]
         x, y = (axis.coordinates for axis in spatial)
-        return int(x[0]), int(y[0]), int(x[-1]) - int(x[0]) + int(step_x), int(y[-1]) - int(y[0]) + int(step_y)
+        # A single pixel has no step: the camera's record says how large it is.
+        step_x, step_y = (int(pixels[1]) - int(pixels[0]) if len(pixels) > 1 else int(binning)
+                          for pixels, binning in zip((x, y), reversed(point.get("binning_yx") or (1, 1))))
+        return int(x[0]), int(y[0]), int(x[-1]) - int(x[0]) + step_x, int(y[-1]) - int(y[0]) + step_y
 
     def _camera(self, context, roi):
         """The camera node every camera task acquires through, pointed at this scan's exposure and ROI."""

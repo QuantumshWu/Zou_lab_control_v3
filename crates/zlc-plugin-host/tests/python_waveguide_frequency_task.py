@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "science" / "src"))
 from zlc_atom.devices.camera import contract
 from zlc_atom.devices.simulation.camera.adapter import VirtualCamera, VirtualCameraConfig
 from zlc_atom.nodes.camera.measurement import pixel_axes
+from zlc_atom.nodes.calibration.task import CalibrationTask
 from zlc_data import CoordinateFrameId
 from zlc_atom.nodes.waveguide_frequency_calibration.logic_node import LOGIC_NODE, ROI_FROM_DATASET, SCHEMA
 from zlc_atom.nodes.waveguide_frequency_calibration.task import ScanSettings, WaveguideFrequencyCalibration
@@ -210,14 +211,15 @@ class Untouchable:
         raise AssertionError(f"the region dataset's {name} was read")
 
 
-def region(origin_yx, shape_yx, *, camera="cam1", binning_yx=(1, 1), frame="sensor_pixel_xy"):
+def region(origin_yx, shape_yx, *, camera="cam1", binning_yx=(1, 1), frame="sensor_pixel_xy", record=None):
     """A read of a region dataset cut from a camera's frames: its cell axes are the frames' sensor pixels it kept,
     its parent the frames' publication with their run record (``RunContext.read``'s lineage)."""
     point = SimpleNamespace(roi_origin_yx=origin_yx, binning_yx=binning_yx)
     axes = tuple(replace(axis, coordinate_frame=CoordinateFrameId(frame)) if frame != "sensor_pixel_xy" else axis
                  for axis in pixel_axes(point, shape_yx, producer="camera_panel"))
     schema = SimpleNamespace(cell_domain=SimpleNamespace(axes=axes))
-    record = {"named_devices": {"camera": camera}, "device_snapshots": {"camera": {"binning_yx": list(binning_yx)}}}
+    if record is None:
+        record = {"named_devices": {"camera": camera}, "device_snapshots": {"camera": {"binning_yx": list(binning_yx)}}}
     return lambda: Untouchable(key={"signal": "@logic/frames_panel/roi_frame"}, metadata={},
                                lineage=({"key": {"signal": "camera_measurement/camera.frames"}, "run_record": record,
                                          "event_record": None},),
@@ -471,6 +473,17 @@ class CalibrationTaskTest(Rested):
         self.assertEqual(self.context.reads, [])
         self.assertEqual(self.context.record["device_snapshots"]["camera"]["roi_shape_yx"], list(SENSOR))
         self.assertNotIn("roi_dataset", self.context.record["parameters"])
+
+    def test_a_region_drawn_on_a_calibrations_frames_is_a_camera_roi_as_any_other(self):
+        # The Calibration task's own record: its camera stated by its key.
+        request = SimpleNamespace(camera_key="cam1", sequencer_key="board", to_dict=lambda: {"camera_key": "cam1"})
+        point = self.camera.working_point()
+        record = CalibrationTask._run_record(SimpleNamespace(request=request, camera=self.camera), point, {}, {},
+                                             photoelectrons=False)
+        self.task.roi_source = signal = "@logic/calibration_panel/roi_frame"
+        for shape, binning in (((36, 32), (2, 2)), ((1, 1), (1, 1))):
+            self.context.datasets[signal] = region((13, 21), shape, binning_yx=binning, record=record)
+            self.assertEqual(self.task._roi(self.context), (21, 13, shape[1] * binning[1], shape[0] * binning[0]))
 
     def test_a_region_dataset_of_another_camera_or_off_the_sensor_is_refused_before_any_frame(self):
         signal = "@logic/frames_panel/roi_frame"

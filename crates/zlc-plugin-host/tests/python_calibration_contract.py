@@ -9,7 +9,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
-from zlc_plugin import host
+from zlc_plugin import PluginError, host
 from zlc_atom.devices.camera.contract import counting_readout
 from zlc_atom.nodes.calibration.calibration import (
     FrameContract, acquisition_cautions, refuse_other_count_scale, trained_light_window_seconds)
@@ -41,10 +41,18 @@ class Core:
 
 
 class Context:
-    """A run's context as far as a caution reaches it: the node's progress line."""
+    """A run's context as far as a caution reaches it: the node's progress line, and the ancestry
+    of what it reads (``RunContext.read``)."""
 
-    def __init__(self):
+    def __init__(self, lineage=(), generation='g1'):
         self.progress = []
+        self.lineage, self.generation, self.reads = lineage, generation, []
+
+    def read(self, signal, *, mode):
+        self.reads.append((signal, mode))
+        if self.generation is None:
+            raise PluginError('failed', f'{signal} has no published data')
+        return types.SimpleNamespace(key={'signal': signal, 'generation': self.generation}, lineage=self.lineage)
 
     def report_progress(self, message, *, current=None, total=None):
         self.progress.append(message)
@@ -164,7 +172,17 @@ class OccupancyExposure(unittest.TestCase):
         camera = {'exposure_seconds': exposure_seconds, 'exposure_step_seconds': step, 'readout_mode': readout_mode,
                   'sensor_shape_yx': [2304, 4096]}
         return types.SimpleNamespace(name='camera/frames', snapshot=types.SimpleNamespace(block=types.SimpleNamespace(schema=schema)),
-                                     run_record={'device_snapshots': {'camera': camera}})
+                                     run_record={'named_devices': {'camera': 'cam1'}, 'device_snapshots': {'camera': camera}},
+                                     event_record=None, key={'signal': 'camera/frames', 'generation': 'g1'})
+
+    def scanned(self, frames, **context):
+        """These frames as a scan carries them on: its own run drove no camera, and its events' ancestry
+        is the camera's. Returns them and the run that reads them."""
+        lineage = ({'key': frames.key, 'run_record': frames.run_record, 'event_record': {'records': {}}},)
+        run = Context(lineage, **context)
+        self.processor.bind_run(run)
+        return types.SimpleNamespace(**{**vars(frames), 'name': 'scan/scan', 'key': {'signal': 'scan/scan', 'generation': 'g1'},
+                                        'run_record': {'named_devices': {'sequencer': 'board'}, 'device_snapshots': {'sequencer': {}}}}), run
 
     def test_the_labs_run_reads_and_says_nothing(self):
         # Measured at 5 ms against a calibration whose camera exposed 20.03 ms around a 5 ms window,
@@ -201,6 +219,23 @@ class OccupancyExposure(unittest.TestCase):
         self.assertEqual(self.read, [], 'nothing is classified')
         (line,) = self.core.lines
         self.assertEqual((line['ev'], line['facts']['reason']), ('frames_refused', str(refused.exception)))
+
+    def test_frames_a_scan_carries_on_are_judged_by_the_camera_run_they_came_from(self):
+        frames, run = self.scanned(self.frames(0.003, readout_mode='dcam:readout=2;sensor=1;global_exposure=2'))
+        for _ in range(3):
+            self.assertEqual(self.processor.evaluate(frames), {'counts': 'classified'})
+        self.assertEqual([line['ev'] for line in self.core.lines], ['exposure_short', 'readout_differs'], 'each said once')
+        self.assertEqual(run.reads, [('scan/scan', 'event')], 'its ancestry is read once a run')
+        frames, _run = self.scanned(self.frames(0.005, readout_mode='dcam:readout=1;sensor=18;global_exposure=2'))
+        with self.assertRaisesRegex(ValueError, 'what one count is worth'):
+            self.processor.evaluate(frames)
+
+    def test_a_source_started_again_or_emptied_meanwhile_says_nothing_of_the_frames_delivered_before(self):
+        for gone in (dict(generation='g2'), dict(generation=None)):
+            with self.subTest(**gone):
+                frames, _run = self.scanned(self.frames(0.003), **gone)
+                self.assertEqual(self.processor.evaluate(frames), {'counts': 'classified'})
+                self.assertEqual(self.core.lines, [])
 
 
 if __name__ == '__main__':
