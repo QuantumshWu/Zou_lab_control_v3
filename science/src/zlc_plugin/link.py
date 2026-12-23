@@ -22,12 +22,17 @@ what nobody else can, each of these optional:
     ones this program holds and the instrument does not (a bench's safety window, a poll rate), and
     the ones opening writes (a camera's exposure).  The host puts them back as they stood, with
     ``restore(name, value)`` where the adapter has it and with ``tune`` where they are knobs.
+
+A Stop reaches a device beside the call it is in, and is the last word: ``not_after_stop`` is how a call
+that switches something on, or sets it moving, knows that one came.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from .wire import PluginError, Refused
@@ -35,6 +40,33 @@ from .wire import PluginError, Refused
 #: What tells one instrument from another of its kind (``device_info``), where both state it: a motion
 #: controller has the stage it drives.
 _IDENTIFYING = ("vendor", "model", "serial", "stage")
+#: ``answering``'s, of each thread.
+_ANSWERED = threading.local()
+
+
+@contextmanager
+def answering(call: str, overtaken: Callable[[], bool]) -> Iterator[None]:
+    """This thread answers ``call`` of a device (the host's); ``overtaken`` says whether a Stop was
+    asked of the device after it."""
+
+    _ANSWERED.call = (call, overtaken)
+    try:
+        yield
+    finally:
+        _ANSWERED.call = None
+
+
+def not_after_stop() -> None:
+    """Refuse to go on with the call this thread answers once a Stop was asked of its device after it.
+
+    The host asks this as a call that sets something begins.  A driver asks it again where the call
+    comes to switch an output on or to start a motion, holding what its Stop holds to end them
+    (a lock): of the two, whichever comes second finds the other done.
+    """
+
+    call, overtaken = getattr(_ANSWERED, "call", None) or ("", None)
+    if overtaken is not None and overtaken():
+        raise PluginError("cancelled", f"{call} still waited when Stop was asked, and was not done")
 
 
 def answers(adapter: object) -> bool | None:
@@ -134,4 +166,4 @@ def another(before: Mapping[str, str] | None, after: Mapping[str, str] | None) -
                      if before.get(fact) and after.get(fact) and before[fact] != after[fact])
 
 
-__all__ = ["another", "answers", "differences", "put_back", "refusal", "settings"]
+__all__ = ["another", "answering", "answers", "differences", "not_after_stop", "put_back", "refusal", "settings"]

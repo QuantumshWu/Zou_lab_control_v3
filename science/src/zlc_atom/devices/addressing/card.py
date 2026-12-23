@@ -40,6 +40,8 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from zlc_plugin.link import not_after_stop
+
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
 from .compile import CompiledAwg, compile_card
 from .config import AWGS, CHANNELS, INT32_MAX, CardConfig, amplitude_code, awg_index, integer
@@ -238,6 +240,13 @@ class AddressingCard:
         if not self.opened:
             raise RuntimeError(f"addressing card {self.card_text} is not open")
 
+    def _may_play(self) -> None:
+        """An output is about to play (``_lock`` held, as All off holds it): on an open card, and not once
+        a Stop came while this waited or compiled its way here."""
+
+        self._require_open()
+        not_after_stop()
+
     # ---------------------------------------------------------------- write
     def compile(self, config: CardConfig) -> tuple[CompiledAwg, CompiledAwg]:
         """Both outputs of ``config`` on the card's one grid, for this card's tone mode (the one compiler)."""
@@ -256,7 +265,7 @@ class AddressingCard:
         if issues:
             raise ValueError("not written: " + "; ".join(issues))
         with self._lock:
-            self._require_open()
+            self._may_play()
             if self._scan is not None:
                 raise RuntimeError("the addressing card has an active tone scan")
             self.on_card, self.armed, self.started = None, [False, False], [False, False]
@@ -315,7 +324,7 @@ class AddressingCard:
             raise ValueError(f"tone_index must be 0..{self.channels - 1}")
         level = amplitude_code(amplitude, "scan amplitude")
         with self._lock:
-            self._require_open()
+            self._may_play()
             if self._scan is not None:
                 raise RuntimeError("the addressing card has an active tone scan")
             if self.started[number]:
@@ -398,7 +407,7 @@ class AddressingCard:
         The output plays its sequence once, then holds its last segment: every tone at its idle level."""
 
         with self._lock:
-            self._require_open()
+            self._may_play()
             if not self.armed[awg]:
                 raise RuntimeError(f"{AWGS[awg]['label']} has no sequence loaded: Write to card first")
             self._call("ra_run", awg)
@@ -410,7 +419,7 @@ class AddressingCard:
         each playing its sequence once."""
 
         with self._lock:
-            self._require_open()
+            self._may_play()
             if self._scan is not None:
                 raise RuntimeError("the addressing card has an active tone scan")
             if not any(self.armed):

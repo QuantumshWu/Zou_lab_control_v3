@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
 from zlc_atom.devices.addressing import AddressingCard, AddressingCardError
@@ -17,6 +18,7 @@ from zlc_atom.devices.addressing.editor import EDITOR_COMMANDS, NOTICE, parse_sh
 from zlc_atom.devices.addressing.vendor_csv import export_table, import_table, parse_csv
 from zlc_atom.devices.simulation.addressing import VIRTUAL_PCI, InMemoryPxie
 from zlc_atom.devices.simulation.addressing.device_types import DEVICE_TYPES as VIRTUAL_TYPES
+from zlc_plugin import link
 
 TABLE = pathlib.Path(__file__).resolve().parent / 'addressing_hardware_config_10.csv'
 COMMANDS = {command.name: command.handler for command in EDITOR_COMMANDS}
@@ -1218,7 +1220,26 @@ class Run(unittest.TestCase):
         self.assertTrue(notices[-1]['state']['safe'])
         declared, = VIRTUAL_TYPES
         self.assertEqual([output.name for output in declared.physical_outputs], ['addressing'])
-        self.assertIn('make_safe', declared.concurrent)
+
+    def test_what_stop_all_overtook_does_not_play(self):
+        opened, backend, config = self.armed_card()
+        stopped, compiling = [], opened.compile
+
+        def compiled(asked):
+            answer = compiling(asked)
+            stopped.append(True)
+            opened.make_safe('addressing')  # beside the write, which holds nothing while it compiles
+            return answer
+        with link.answering('editor_write', lambda: bool(stopped)):
+            with mock.patch.object(opened, 'compile', compiled), self.assertRaisesRegex(RuntimeError, 'still waited when Stop was asked'):
+                opened.write(config)
+            for play in (lambda: opened.trigger_once(0), opened.trigger_both, lambda: opened.begin_tone_scan(0, 0, 100)):
+                with self.assertRaisesRegex(RuntimeError, 'still waited when Stop was asked'):
+                    play()
+        self.assertTrue(opened.safe)
+        self.assertEqual(set(backend.amplitudes(0x170000, 0).values()), {0})
+        opened.write(config)  # asked after it
+        self.assertFalse(opened.safe)
 
     def test_all_off_tries_every_step_of_both_outputs_and_is_safe_only_when_all_succeed(self):
         opened, backend, _config = self.armed_card()

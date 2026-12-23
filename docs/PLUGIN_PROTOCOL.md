@@ -386,14 +386,18 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   in the test fails).
 A device type may name adapter calls its adapter answers concurrently
 (`DeviceType(concurrent=(...))`, descriptor `concurrent`): an `spi` request for a
-named method, a `command` of a named command, or `make_safe` when it is named, runs
-on its own thread, beside the lane. An SLM's `play_phase_sequence`
+named method or a `command` of a named command runs on its own thread, beside the
+lane. `make_safe` always does, for every device type: Stop all never waits for the
+call the lane is in, so an adapter whose instrument takes one message at a time
+hands it over between two of them (`zlc_atom.devices.Turns`). A call that goes on after such a
+Stop asks `zlc_plugin.link.not_after_stop()` where it comes to switch an output on or to start a
+motion, holding the lock its Stop takes too: it is `cancelled` there. An SLM's `play_phase_sequence`
 holds the lane for the whole movie while the caller streams `submit_phase_frame`
 and may `cancel_phase_sequence`; a callable (v2's `stop_requested`) cannot cross
 processes, so the caller cancels instead. A motion axis's `tune` of its position
-holds the lane until the stage stops; its `stop` command and Stop all's `make_safe`
-are concurrent, so they reach the controller during the move, which then reports
-where it stopped (`zlc_atom/devices/motion/contract.py`).
+holds the lane until the stage stops; its `stop` command (concurrent) and Stop all's
+`make_safe` reach the controller during the move, which then reports where it
+stopped (`zlc_atom/devices/motion/contract.py`).
 
 ## 5. Operations
 
@@ -1026,7 +1030,9 @@ mends its own link.
 
 Stop all (core, `zlc_core::control::SafeActions`): on open the core registers every
 declared physical output; the safe action is `make_safe {output}` to the plugin
-(deadline 2 s), which calls the adapter's `make_safe(output)`. `stop_all` runs every
+(deadline 10 s, beside the lane), which calls the adapter's `make_safe(output)`. A tune, a
+command or a setting call that was still waiting when the Stop came is not done after it
+(`cancelled`). `stop_all` runs every
 one and is never refused. A device that fails or hangs is that device's error state
 (v2): the runs that claim it stop with the error, nothing else is touched, and
 `apply_devices` reopens it. A plugin process that exits takes every instance in it

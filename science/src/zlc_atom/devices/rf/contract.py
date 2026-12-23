@@ -60,6 +60,7 @@ from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 from uuid import uuid4
 
 from zlc_atom.authoring import AuthoringField, TunableField, TuneRefused
+from zlc_plugin.link import not_after_stop
 
 FREQUENCY_FIELD = "frequency"
 POWER_FIELD = "power"
@@ -612,6 +613,8 @@ class RfSourceBase:
 
         name = channel_field(channel, OUTPUT_FIELD)
         with self._switching:
+            if enabled:
+                not_after_stop()
             before = self._current_values.get(name)
             try:
                 on = bool(self._write_output(channel, enabled))

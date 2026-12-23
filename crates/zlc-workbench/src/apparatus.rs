@@ -1352,6 +1352,14 @@ impl Workbench {
         Ok(())
     }
 
+    /// Stop all has driven every output safe: a device whose fields were read is read again, so that
+    /// Device Control shows what is off now.
+    pub fn made_safe(&mut self) {
+        let shown: Vec<String> = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open && !live.lost && live.fields.is_some()
+            && self.live_type(live).is_some_and(|item| !item.physical_outputs.is_empty())).map(|(id, _)| id.clone()).collect();
+        for id in shown { let _ = self.read_device(&id, None, false, true, None); }
+    }
+
     /// Device Control Apply of one field, under the claims on that device.
     pub(crate) fn tune_device(&mut self, params: &Value, request: u64) -> Result<(), String> {
         let id = text(params, "device")?;

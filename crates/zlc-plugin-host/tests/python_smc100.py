@@ -414,7 +414,7 @@ class Finding(unittest.TestCase):
         declared = DEVICE_TYPES[0]
         self.assertEqual((declared.type_id, declared.family, declared.capabilities), ('motion.newport_smc100', 'motion', ('motion.axis',)))
         self.assertEqual(declared.resources, ('serial:{port}',))
-        self.assertEqual(set(declared.concurrent), {'stop', 'make_safe'})
+        self.assertEqual(set(declared.concurrent), {'stop'})
         self.assertEqual({c.name: c.drives for c in declared.commands},
                          {'home': True, 'stop': False, 'enable': True, 'disable': True, 'reset': True, 'status': False})
         self.assertEqual(NEWPORT_SMC100_SCHEMA.project_values({'port': 'COM3'}), {'port': 'COM3', 'address': 1, 'unit': 'mm'})
@@ -458,6 +458,35 @@ class Owner:
 
 
 class Host(unittest.TestCase):
+    def test_a_move_still_on_its_way_when_stop_all_came_is_not_started(self):
+        axis, sim = stage(); axis.home()
+        owner = Owner(); instance = host.Instance(owner, 'stage'); owner.instances['stage'] = instance
+        instance.declared, instance.adapter, instance.closer = DEVICE_TYPES[0], axis, axis.close
+        reached, go = threading.Event(), threading.Event()
+        query = axis._link.query
+
+        def slow(command, *argument):
+            if command == 'PT':  # the last question before the move
+                reached.set()
+                go.wait(5)
+            return query(command, *argument)
+        try:
+            with mock.patch.object(axis._link, 'query', slow):
+                owner.send(1, 'tune', {'field': 'position', 'value': 12.0})
+                self.assertTrue(reached.wait(5))
+                owner.send(2, 'make_safe', {'output': 'motion'})
+                self.assertTrue(owner.wait(2, 1.0), 'Stop all waited for the move')
+                go.set()
+                self.assertTrue(owner.wait(1))
+            self.assertIn('still waited when Stop was asked', str(owner.answers[1][1]['error']))
+            self.assertNotIn('PA', [command[:2] for command in sim.commands])
+            owner.send(3, 'tune', {'field': 'position', 'value': 12.0})  # asked after it
+            self.assertTrue(owner.wait(3))
+            self.assertAlmostEqual(owner.answers[3][0], 12.0, places=6)
+        finally:
+            go.set()
+            instance.lane.put(None); instance._thread.join(2); instance.shutdown()
+
     def test_stop_and_make_safe_answer_while_a_move_holds_the_lane(self):
         axis, _ = stage(controller(velocity=5.0, acceleration=50.0)); axis.home()
         owner = Owner(); instance = host.Instance(owner, 'stage'); owner.instances['stage'] = instance

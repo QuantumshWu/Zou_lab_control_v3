@@ -13,6 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' /
 from zlc_atom.devices import visa
 from zlc_atom.devices.rf import scpi_generator
 from zlc_atom.devices.rf.suin_tfg2934a import SuinTfg2934aConfig, SuinTfg2934aRfSource, is_tfg2934a
+from zlc_plugin import link
 
 RESOURCE = 'TCPIP0::192.168.1.9::inst0::INSTR'
 IDN = 'SUIN,TFG2934A,29340001,1.0'
@@ -288,6 +289,29 @@ class SuinTfg2934a(unittest.TestCase):
         self.assertFalse(any(held['on'] for held in generator.channels.values()))
         reading.join(5)
         self.assertEqual({source.known_settings()[f'ch{n}_output_enabled'] for n in '1234'}, {False})
+
+    def test_an_output_still_waiting_to_be_switched_on_stays_off_after_stop_all(self):
+        source, generator = opened(Generator(IDN))
+        source._switching.acquire()  # an exchange of another output is under way
+        stopped, answered = threading.Event(), []
+
+        def on():
+            try:
+                with link.answering('tune ch2_output_enabled', stopped.is_set):  # as the host answers it
+                    answered.append(source.tune('ch2_output_enabled', True))
+            except Exception as error:
+                answered.append(str(error))
+        asked = threading.Thread(target=on)
+        asked.start()
+        while source._condition.acquire(blocking=False):
+            source._condition.release()  # until the tune holds it, and so waits for the switching
+            time.sleep(0.001)
+        time.sleep(0.01)
+        stopped.set()
+        source._switching.release()
+        asked.join(5)
+        self.assertEqual(answered, ['tune ch2_output_enabled still waited when Stop was asked, and was not done'])
+        self.assertFalse(generator.channels['2']['on'])
 
     def test_a_dead_link_is_told_from_an_answer_that_came_late(self):
         for identity in (None, IDN):  # one that does not say its name is asked a number

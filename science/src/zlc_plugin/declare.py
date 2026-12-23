@@ -146,7 +146,8 @@ class Command:
 
 @dataclass(frozen=True)
 class PhysicalOutput:
-    """An output Stop all drives safe through the adapter's ``make_safe(name)``."""
+    """An output Stop all drives safe through the adapter's ``make_safe(name)``, called beside
+    whatever call the device is in: it waits for no more of that call than it must."""
 
     name: str
 
@@ -196,8 +197,9 @@ class DeviceType:
     addable: bool = True
     #: Adapter calls answered on their own thread instead of the lane, for an
     #: adapter that is thread-safe for them: SPI methods (a phase-movie submit or
-    #: cancel while play_phase_sequence holds the lane), commands by name and
-    #: ``make_safe`` (a stage's Stop, and Stop all, while a move holds the lane).
+    #: cancel while play_phase_sequence holds the lane) and commands by name (a
+    #: stage's Stop while a move holds it). ``make_safe`` always is, undeclared:
+    #: Stop all does not wait for what the device is doing.
     concurrent: tuple[str, ...] = ()
     #: The window a device's Control opens instead of the generic field form
     #: (v2 control_factory): ``"slm-editor"`` for an SLM; empty for the form.

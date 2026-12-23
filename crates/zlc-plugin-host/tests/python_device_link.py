@@ -311,6 +311,72 @@ class DeviceLink(unittest.TestCase):
         self.refused('failed', 'has been lost', core.call, 'values')
         self.assertEqual((self.bench.opens, core.link()), (opens, []))
 
+    # -------------------------------------------------------- Stop all
+    def busy(self):
+        """A tune the device is in, until ``bench.free``."""
+
+        self.bench.busy.clear()
+        self.bench.free.clear()
+        tune = self.core.ask('tune', field='frequency', value=81e6)
+        self.assertTrue(self.bench.busy.wait(5))
+        return tune
+
+    def test_stop_all_reaches_a_busy_device_and_cancels_what_still_waits(self):
+        tune = self.busy()
+        waiting = [self.core.ask('tune', field='output', value=True), self.core.ask('spi', method='tune', args=['output', True], kwargs={}),
+                   self.core.ask('command', name='reset', params={})]
+        reading = self.core.ask('values')
+        self.core.call('make_safe', output='rf')
+        self.assertEqual(self.bench.done, [('make_safe', 'rf')], 'it did not wait for the call the device is in')
+        self.bench.free.set()
+        self.assertEqual(self.core.answer(tune), 81e6)
+        for identity in waiting:
+            self.refused('cancelled', 'still waited when Stop was asked', self.core.answer, identity)
+        self.assertFalse(self.core.answer(reading)['values']['output'])
+        self.assertEqual(self.bench.done, [('make_safe', 'rf'), ('frequency', 81e6)])
+        self.assertIs(self.core.call('tune', field='output', value=True), True, 'one asked after it is the operator again')
+
+    def test_a_setting_overtaken_on_the_way_by_stop_all_is_cancelled_too(self):
+        early = next(self.core.ids)
+        self.core.call('make_safe', output='rf')
+        self.core.inbox.put({'t': 'req', 'id': early, 'op': 'tune', 'p': {'instance': 'rf', 'field': 'output', 'value': True}, 'blocks': []})
+        self.refused('cancelled', 'still waited', self.core.answer, early)
+        self.assertFalse(self.bench.settings['output'])
+
+    def test_stop_all_alone_opens_a_disconnected_device_and_says_what_it_could_not_do(self):
+        # Found gone by the Stop itself, and known to be gone before it.
+        for known in (False, True):
+            self.bench.settings['output'] = True
+            self.bench.drop()
+            if known:
+                self.refused('failed', 'rf is disconnected', self.core.call, 'values')
+            self.core.call('make_safe', output='rf')
+            self.assertEqual((self.bench.done.pop(), self.bench.settings['output']), (('make_safe', 'rf'), False))
+            self.assertEqual([said['state'] for said in self.core.link()[-2:]], ['lost', 'back'])
+            self.assertEqual(len(self.bench.tried), len(set(self.bench.tried)), 'a session found dead is not tried again')
+        self.bench.settings['output'] = True
+        self.bench.unplug()
+        self.refused('failed', ('rf is disconnected', 'no such instrument'), self.core.call, 'make_safe', output='rf')
+        self.bench.there = True
+        self.core.call('reconnect')
+        self.assertTrue(self.bench.settings['output'], 'a Stop said as not done is not done later, unasked')
+
+    def test_stop_all_that_finds_the_device_gone_leaves_what_it_was_set_to_for_reconnect(self):
+        self.bench.unplug()
+        self.refused('failed', 'rf is disconnected', self.core.call, 'make_safe', output='rf')
+        self.bench.there = True
+        self.bench.lose_power()
+        self.core.call('reconnect')
+        self.assertIn('Output enabled on -> off', self.core.link()[-1]['changed'])
+
+    def test_stop_all_waits_for_a_device_being_closed_to_be_opened_again(self):
+        instance = self.core.process.instances['rf']
+        adapter, instance.adapter = instance.adapter, None  # its lane has just let go of the dead session
+        try:
+            self.assertFalse(instance.dispatch_concurrent({'id': 99, 'op': 'make_safe', 'p': {'output': 'rf'}}))
+        finally:
+            instance.adapter = adapter
+
 
 
 if __name__ == '__main__':

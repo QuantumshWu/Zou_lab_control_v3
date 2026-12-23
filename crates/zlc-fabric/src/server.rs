@@ -17,7 +17,8 @@ use crate::{Bench, FABRIC_VERSION, PROBE};
 pub const BEAT: Duration = Duration::from_secs(2);
 /// ...and a peer silent this long is gone.
 pub const SILENCE: Duration = Duration::from_secs(6);
-const SAFE_DEADLINE: Duration = Duration::from_secs(2);
+/// As the plugin host's: only the instrument itself can keep a make-safe waiting.
+const SAFE_DEADLINE: Duration = Duration::from_secs(10);
 const LONGEST_REQUEST: Duration = Duration::from_secs(600);
 /// How long a withdrawal waits for a request that reached the device before it.
 const WITHDRAW_WAIT: Duration = Duration::from_secs(150);

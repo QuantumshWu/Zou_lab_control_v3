@@ -413,9 +413,11 @@ class Process:
             _discard_frame(self, message)
             self.reply(identity, error=PluginError("refused", f"{name} is still releasing its previous operation; retry after cleanup completes"))
             return None
+        if _emergency(op, params):
+            instance.stopped = max(instance.stopped, identity)
         # A call the device answers beside its lane (a cancel while a playback
-        # holds the lane, a stage's Stop while a move does): on a thread of its
-        # own.
+        # holds the lane, a stage's Stop while a move does, any device's safe
+        # action): on a thread of its own.
         if instance.concurrent(op, params) and instance.dispatch_concurrent(message):
             return None
         if instance.lane.qsize() >= _LANE_REQUESTS:
@@ -531,7 +533,7 @@ _INSTRUMENT_OPS = frozenset(("fields", "values", "snapshot", "tune", "spi", "com
 
 
 def _emergency(op: str, params: dict[str, Any]) -> bool:
-    """A Stop: Stop all's safe action or the device's own."""
+    """A Stop: Stop all's safe action or the device's own.  It is wanted however late it comes."""
 
     return op == "make_safe" or (op == "command" and params.get("name") == "stop") \
         or (op == "spi" and params.get("method") in ("stop", "make_safe"))
@@ -544,6 +546,9 @@ class _Call:
     name: str
     #: It sets one knob, and reads back what that moved.
     tunes: bool = False
+    #: It sets something, a knob or what an operator's command does: a Stop asked after it cancels it
+    #: where it still waits.
+    sets: bool = False
     #: It is a Stop (``_emergency``).
     stop: bool = False
 
@@ -587,6 +592,8 @@ class Instance:
         self.facts: dict[str, str] | None = None
         #: Its instrument stopped answering, and it is not reconnected yet; the lane's alone to change.
         self.lost: _Lost | None = None
+        #: The last Stop asked of it (``_emergency``), by its request's number.
+        self.stopped = 0
         #: What the open device says of its knobs, known once per change (``_Description``).
         self.description = _Description()
         #: ``device=<identity>``: how this device's own log lines end (v2 identity_token).
@@ -690,7 +697,7 @@ class Instance:
         answering = False
         try:
             params = _decode_frame(self.process, message)
-            if time.monotonic() >= message.get("_expires_at", float("inf")):
+            if time.monotonic() >= message.get("_expires_at", float("inf")) and not _emergency(op, params):
                 if op == "run.deliver":
                     for read in (params.get("inputs") or {}).values():
                         self.process.release_lease(int(read["lease"]))
@@ -756,36 +763,39 @@ class Instance:
 
         if call is None:
             return handler(self, params)
-        adapter, before = self.adapter, link.settings(self.adapter)
-        if threading.current_thread() is not self._thread:
-            # Beside the lane, which owns the adapter's life.
-            try:
-                return handler(self, params)
-            except Exception as error:
-                if call.stop and not link.refusal(error) and link.answers(adapter) is False:
-                    raise _ForTheLane(adapter, error, before) from error
-                raise
-        dead = message.get("_dead")
-        if self.lost is None:
-            if dead is None or dead.adapter is not adapter:
+        with link.answering(call.name, lambda: int(message["id"]) < self.stopped):
+            if call.sets:
+                link.not_after_stop()
+            adapter, before = self.adapter, link.settings(self.adapter)
+            if threading.current_thread() is not self._thread:
+                # Beside the lane, which owns the adapter's life.
                 try:
                     return handler(self, params)
-                except _Invalid:
-                    raise
                 except Exception as error:
-                    if link.refusal(error) or link.answers(adapter) is not False:
+                    if call.stop and not link.refusal(error) and link.answers(adapter) is False:
+                        raise _ForTheLane(adapter, error, before) from error
+                    raise
+            dead = message.get("_dead")
+            if self.lost is None:
+                if dead is None or dead.adapter is not adapter:
+                    try:
+                        return handler(self, params)
+                    except _Invalid:
                         raise
-                    dead = _ForTheLane(adapter, error, before)
-            self._lose(call.name, dead.error, dead.before)
-            if not call.stop:
-                raise PluginError("failed", self._away()) from dead.error
-        elif not call.stop:
-            raise PluginError("failed", self._away())
-        try:
-            self.reconnect()
-        except Exception as error:
-            raise PluginError("failed", self._away()) from error
-        return handler(self, params)
+                    except Exception as error:
+                        if link.refusal(error) or link.answers(adapter) is not False:
+                            raise
+                        dead = _ForTheLane(adapter, error, before)
+                self._lose(call.name, dead.error, dead.before)
+                if not call.stop:
+                    raise PluginError("failed", self._away()) from dead.error
+            elif not call.stop:
+                raise PluginError("failed", self._away())
+            try:
+                self.reconnect()
+            except Exception as error:
+                raise PluginError("failed", self._away()) from error
+            return handler(self, params)
 
     def _call(self, op: str, params: dict[str, Any]) -> _Call | None:
         """What a request asks of this device's instrument; None when it asks it nothing."""
@@ -794,15 +804,17 @@ class Instance:
             return None
         stop = _emergency(op, params)
         if op == "tune":
-            return _Call(f"tune {params.get('field')}", tunes=True)
+            return _Call(f"tune {params.get('field')}", tunes=True, sets=True)
         if op == "spi":
             method = str(params.get("method"))
             if method in ("tune", "tune_in_unit"):
                 given = tuple(params.get("args") or ()) or (dict(params.get("kwargs") or {}).get("name"),)
-                return _Call(f"tune {given[0]}", tunes=True)
+                return _Call(f"tune {given[0]}", tunes=True, sets=True)
             return _Call(method.removeprefix("get:"), stop=stop)
         if op == "command":
-            return _Call(str(params.get("name")), stop=stop)
+            name = str(params.get("name"))
+            command = next((item for item in self.declared.commands if item.name == name), None)
+            return _Call(name, sets=not stop and not (command is not None and command.read_only), stop=stop)
         return _Call(op, stop=stop)
 
     def build(self) -> list[dict[str, Any]]:
@@ -891,12 +903,16 @@ class Instance:
             self.process.instances.pop(self.name)
 
     def concurrent(self, op: str, params: dict[str, Any]) -> bool:
-        """Whether this request is an adapter call the device answers beside its lane:
-        an SPI method, a command (by name) or ``make_safe`` it declared ``concurrent``."""
+        """Whether this request is an adapter call the device answers beside its lane: ``make_safe``
+        always -- Stop all never waits for the call the lane is in -- and the SPI methods and
+        commands (by name) its type declared ``concurrent``.  A disconnected device has only its
+        lane, where a Stop opens it again."""
         declared = self.declared
         if not isinstance(declared, DeviceType) or self.adapter is None or self.lost is not None:
             return False
-        call = {"spi": params.get("method"), "command": params.get("name"), "make_safe": "make_safe"}.get(op)
+        if op == "make_safe":
+            return True
+        call = {"spi": params.get("method"), "command": params.get("name")}.get(op)
         return call is not None and str(call) in declared.concurrent
 
     def dispatch_concurrent(self, message: dict[str, Any]) -> bool:

@@ -43,7 +43,6 @@ DEVICE_TYPES = (
         ),
         # Stop all switches both outputs off (AddressingCard.make_safe), even while a command holds the lane.
         physical_outputs=(PhysicalOutput(ADDRESSING_OUTPUT),),
-        concurrent=("make_safe",),
         commands=EDITOR_COMMANDS,
         control_window=CONTROL_WINDOW,
         log_channels=("zlc_atom.devices.addressing",),

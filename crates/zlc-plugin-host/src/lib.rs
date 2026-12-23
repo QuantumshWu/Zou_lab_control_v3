@@ -491,7 +491,10 @@ const CALL_DEADLINE: Duration = Duration::from_secs(120);
 const LOST_RELEASE: Duration = Duration::from_secs(10);
 /// How long an instance may take to close when the application ends.
 const SHUTDOWN_CLOSE: Duration = Duration::from_secs(3);
-const SAFE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long Stop all waits for an output's answer. A device answers beside whatever else it does
+/// (PLUGIN_PROTOCOL §4), so this only has to cover the instrument itself: the slowest takes 0.3 s
+/// for a message, behind the one it is at.
+const SAFE_DEADLINE: Duration = Duration::from_secs(10);
 /// A retiring process is asked to exit within this, then given as long again before it is killed.
 const RETIRE_ASK: Duration = Duration::from_secs(5);
 /// How long a successor waits for an earlier process of its key to be gone: a retiring
