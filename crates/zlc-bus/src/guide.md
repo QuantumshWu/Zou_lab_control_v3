@@ -52,6 +52,9 @@ closes what it removes; `apparatus.action` says whether it would Init, Apply or 
 asynchronous: wait for `devices[i].state` to be `open` (or `failed`, with `error`), e.g.
 `wait_for {tool: "get_state", arguments: {sections: ["devices"]}, path: ["devices", 0, "state"], equals: "open"}`.
 A failed device does not stop the others; the operator may keep rows that cannot open here on purpose.
+`disconnected` is an open device whose instrument stopped answering (`error`): nothing starts on it, and nothing
+opens it again by itself. `reconnect_device {device}` does, once the instrument is back: `apparatus.report` says
+which settings it has not kept (its power was off); they are not set for you.
 `use_template {template: "virtual"}` fills the draft with the simulated bench.
 
 Device Control: `read_device {device}` reads `devices[i].fields` (readback, limits, `editable` and the

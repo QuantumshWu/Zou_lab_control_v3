@@ -3,7 +3,7 @@
 The DPO, MSO, MDO and TDS families share one command vocabulary for what
 this needs: the horizontal scale, a channel's vertical scale, a single
 sequence acquisition, and the waveform transfer preamble plus ``CURVe?``.
-The driver is written against a four-verb link so the transport is the
+The driver is written against a small link so the transport is the
 only thing a test or a virtual bench stands in for; the vocabulary, the
 read-back discipline and the scaling arithmetic run as shipped.
 
@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import threading
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 from uuid import uuid4
 
 import numpy as np
@@ -55,11 +55,13 @@ class ScopeLink(Protocol):
 
     def query_int16(self, command: str) -> np.ndarray: ...
 
+    def answers(self, question: str, accepts: Callable[[str], bool]) -> bool: ...
+
     def close(self) -> None: ...
 
 
 class VisaScopeLink(visa.VisaScpiLink):
-    """A pyvisa resource behind the four-verb link."""
+    """A pyvisa resource behind the scope's link."""
 
     def __init__(self, resource: str, *, timeout_seconds: float = 5.0) -> None:
         super().__init__(resource, timeout_seconds=timeout_seconds)
@@ -174,6 +176,8 @@ class TekScopeWaveformSource:
         self._link_lock = threading.Lock()
         self._device_session_id = uuid4().hex
         self._settings_epoch = 0
+        #: Each knob as the scope last said it.
+        self._known: dict[str, float] = {}
         self._records = RecordQueue(
             "the scope", join_timeout_seconds=config.timeout_seconds + 1.0
         )
@@ -193,6 +197,14 @@ class TekScopeWaveformSource:
         """What the scope said of itself when it opened (its ``*IDN?``)."""
 
         return visa.idn_device_info(self._identity, self.config.resource)
+
+    def connected(self) -> bool:
+        """Whether the scope answers on this session (``zlc_plugin.link``)."""
+
+        return self._link.answers("*IDN?", lambda answer: answer == self._identity)
+
+    def known_settings(self) -> dict[str, float]:
+        return dict(self._known)
 
     def _query_float(self, command: str) -> float:
         return float(self._link.query(command).strip())
@@ -272,6 +284,7 @@ class TekScopeWaveformSource:
                         dependency_group=(name,),
                     )
                 )
+            self._known = {field.metadata.name: float(field.current) for field in fields}
         return tuple(fields)
 
     def tunable_values(self) -> dict[str, float]:
@@ -314,8 +327,9 @@ class TekScopeWaveformSource:
         with self._link_lock:
             if self._records.armed:
                 raise RuntimeError("scope settings cannot change while a capture is armed")
+            self._known.pop(selected, None)
             self._link.write(f"{command} {requested:.9g}")
-            actual = self._query_float(readback)
+            actual = self._known[selected] = self._query_float(readback)
             self._settings_epoch += 1
             return actual
 

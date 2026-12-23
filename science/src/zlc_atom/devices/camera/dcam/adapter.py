@@ -190,9 +190,14 @@ class DcamCameraAdapter:
         # The runtime is the process's and outlives this camera; opening only
         # makes sure it is up.  Taking it down on the way out is what let one
         # camera's close pull it from under a scan, or another camera.
-        self._driver.initialize()
+        begun = self._driver.initialize()
         try:
-            self._device = self._driver.open_device(self._config.device_index)
+            try:
+                self._device = self._driver.open_device(self._config.device_index)
+            except Exception:  # noqa: BLE001 -- tried once more on a runtime that has just looked for its cameras
+                if begun or not self._driver.initialize(anew=True):
+                    raise
+                self._device = self._driver.open_device(self._config.device_index)
             self._open = True
             self._device_facts = self._read_device_facts_on_owner()
             self._working_point = self._apply_settings_on_owner(self._config)
@@ -235,6 +240,26 @@ class DcamCameraAdapter:
         bus); nothing is asked again."""
 
         return dict(self._device_facts)
+
+    def connected(self) -> bool:
+        """Whether the camera answers on this handle (``zlc_plugin.link``)."""
+
+        return self._lane.call(lambda: self._require_device().answers())
+
+    #: Opening writes both as the row says.
+    session_settings = ("exposure_seconds", "roi_xywh")
+
+    def known_settings(self) -> dict[str, object]:
+        point = self._working_point
+        if point is None:
+            return {}
+        (top, left), (height, width) = point.roi_origin_yx, point.roi_shape_yx
+        return {"exposure_seconds": point.exposure_seconds, "roi_xywh": (left, top, width, height)}
+
+    def restore(self, name: str, value: object) -> None:
+        """Put one of ``session_settings`` back as it stood."""
+
+        {"exposure_seconds": self.set_exposure_seconds, "roi_xywh": self.set_roi}[name](value)
 
     @staticmethod
     def _integral(value: float, field: str, *, positive: bool = False) -> int:

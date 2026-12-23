@@ -143,6 +143,7 @@ canvas { display: block; max-width: 100%; height: auto; touch-action: none; user
 .list-row > :is(.list-title, .list-detail) { padding-bottom: var(--cap-lift); }
 .list-row > .list-detail { flex: 1; min-width: 0; }
 .list-detail.error { color: var(--red-dark); }
+.list-detail.warning { color: var(--orange-dark); }
 /* DeviceControlView: one column budget for the headings and every row. */
 .device-control { display: flex; flex-direction: column; gap: var(--row-gap); padding: var(--window-pad); min-height: 0; overflow: auto; }
 .device-control > .note { margin-bottom: calc(var(--window-pad) - var(--row-gap)); }

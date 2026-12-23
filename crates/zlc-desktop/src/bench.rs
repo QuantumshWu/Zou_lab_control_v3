@@ -42,16 +42,18 @@ impl Bench {
         let port = parameters["port"].as_u64().and_then(|port| u16::try_from(port).ok()).unwrap_or(zlc_fabric::DEFAULT_PORT);
         let published = parameters["instance_id"].as_str().map(str::trim).filter(|id| !id.is_empty()).ok_or_else(|| invalid("Published instance is required"))?;
         let (link, attached) = Link::open(address, port, published, self.bench(), host.registry().clone()).map_err(|error| CallError::new(ErrorKind::Failed, error))?;
-        let point = json!({"tunable": attached.tunable, "snapshot": attached.snapshot, "device_info": attached.device_info,
+        let mut point = json!({"tunable": attached.tunable, "snapshot": attached.snapshot, "device_info": attached.device_info,
             "snapshot_unavailable": attached.snapshot.is_none().then_some("the publisher does not advertise snapshots; update the publishing computer"),
             "reads": attached.reads, "descriptor": crate::workbench_host::descriptor(&attached.descriptor),
             "remote": {"host": address, "port": port, "instance_id": published, "publisher": attached.publisher, "role": attached.role,
                        "type_id": attached.descriptor.type_id, "label": attached.descriptor.label}});
+        // Its instrument is not there now (`Workbench::device_opened`).
+        if let Some(reason) = &attached.away { point[zlc_workbench::AWAY] = json!(reason); }
         // What it says for itself (an SLM Editor's draft, its log) is this core's to hear, as a local device's.
         let (told, local) = (host.clone(), instance.to_owned());
         link.on_event(move |op, params, lends| told.remote_event(&local, op, params, lends));
         if let Err(error) = host.attach(instance, attached.descriptor, Arc::new(link.clone()), attached.tunable, attached.snapshot.unwrap_or(false), attached.reads,
-                                        attached.device_info) {
+                                        attached.device_info, attached.away) {
             zlc_plugin_host::Endpoint::close(&link);
             return Err(error);
         }
@@ -153,6 +155,15 @@ impl Bench {
         let open = lock(&self.0.publisher).clone();
         if let Some(open) = open.filter(|open| open.is_published(instance)) {
             let _ = open.withdraw(instance);
+            self.stop_if_idle(&open);
+        }
+    }
+
+    /// It has closed: also one that could not be taken back is on offer no more.
+    pub fn closed(&self, instance: &str) {
+        let open = lock(&self.0.publisher).clone();
+        if let Some(open) = open.filter(|open| open.is_published(instance)) {
+            open.closed(instance);
             self.stop_if_idle(&open);
         }
     }

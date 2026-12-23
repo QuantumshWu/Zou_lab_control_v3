@@ -21,7 +21,7 @@ const SAFE_DEADLINE: Duration = Duration::from_secs(2);
 const LONGEST_REQUEST: Duration = Duration::from_secs(600);
 /// How long a withdrawal waits for a request that reached the device before it.
 const WITHDRAW_WAIT: Duration = Duration::from_secs(150);
-const INSTANCE_OPS: [&str; 7] = ["spi", "fields", "tune", "values", "snapshot", "command", "make_safe"];
+const INSTANCE_OPS: [&str; 8] = ["spi", "fields", "tune", "values", "snapshot", "command", "make_safe", "reconnect"];
 
 struct Offer {
     role: String,
@@ -154,6 +154,14 @@ impl Publisher {
         self.shared.host.take_back(instance);
         self.shared.note(instance, &format!("FABRIC WITHDRAW device={instance}"));
         Ok(())
+    }
+
+    /// The device has closed here: it is on offer no more, also where taking it back had failed (its
+    /// outputs could not be made safe: the instrument is gone).
+    pub fn closed(&self, instance: &str) {
+        lock(&self.shared.offers).remove(instance);
+        let own = lock(&self.shared.own).remove(instance);
+        for connection in own.into_iter().flat_map(|own| own.watchers) { self.shared.withdrawn(connection, instance); }
     }
 
     /// Announce a device that serves its own protocol (v2: the local pulse board
@@ -377,7 +385,8 @@ impl Shared {
         self.note(instance, &format!("FABRIC ATTACH device={instance} client={client}"));
         Ok(json!({"descriptor": serde_json::to_value(&*descriptor).unwrap_or(Value::Null), "role": role,
                   "tunable": self.host.tunable(instance), "snapshot": self.host.reports_settings(instance),
-                  "reads": self.host.reads(instance), "device_info": self.host.device_info(instance), "publisher": self.bench.name}))
+                  "reads": self.host.reads(instance), "device_info": self.host.device_info(instance), "publisher": self.bench.name,
+                  "away": self.host.away(instance)}))
     }
 
     #[allow(clippy::too_many_arguments)]

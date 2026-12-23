@@ -3,6 +3,7 @@ import pathlib
 import queue
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
 from zlc_plugin import host
@@ -280,6 +281,25 @@ class DcamDeviceStrings(unittest.TestCase):
         device._closed = True
         with self.assertRaisesRegex(RuntimeError, 'closed'):
             device.get_string(DcamIdString.MODEL)
+
+    def test_the_library_is_not_begun_anew_under_a_camera_that_is_being_opened(self):
+        import types
+        from zlc_atom.devices.camera.dcam import _dcam_driver as dcam
+
+        driver = object.__new__(dcam.DcamSdkDriver)
+        anew = []
+
+        def opening(answer):
+            def dcamdev_open(_request):
+                anew.append(driver.initialize(anew=True))  # another camera's reconnect, meanwhile
+                return answer
+            return dcamdev_open
+        with mock.patch.multiple(dcam, _PROCESS_DEVICE_COUNT=1, _PROCESS_OPEN_CAMERAS=0):
+            for answer, error in ((-1, 'dcamdev_open failed'), (1, 'empty camera handle')):
+                driver._dll = types.SimpleNamespace(dcamdev_open=opening(answer))
+                with self.assertRaisesRegex(RuntimeError, error):
+                    driver.open_device(0)
+                self.assertEqual((anew.pop(), dcam._PROCESS_OPEN_CAMERAS), (False, 0))
 
     def test_the_camera_says_what_it_answered_at_open_and_names_what_it_refused(self):
         from zlc_atom.devices.camera.dcam._dcam_driver import DcamDriverError, DcamIdString

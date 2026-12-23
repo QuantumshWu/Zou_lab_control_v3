@@ -169,6 +169,23 @@ class Smc100Axis:
 
         return {"version": str(self.version), "stage": str(self.stage), "port": self.config.port, "address": str(self.config.address)}
 
+    def connected(self) -> bool:
+        """Whether the controller answers on this port (``zlc_plugin.link``)."""
+
+        for _ in range(2):
+            try:
+                return self._link.query("VE", "") == self.version
+            except Smc100CommandError:
+                return True  # it refuses VE in its present state: it is there
+            except Smc100Error:
+                pass  # nothing, or the late answer to the exchange that failed: once more
+        return False
+
+    def known_settings(self) -> dict[str, Any]:
+        """Its velocity and state as last read; not the position, which is measured and never twice the same."""
+
+        return {VELOCITY_FIELD: self._velocity, STATE_FIELD: None if self._status is None else self._status.kind}
+
     @property
     def unit(self) -> str:
         return self.config.unit

@@ -96,6 +96,10 @@ pub trait Plugins {
 /// ([`with_open_time`]) and taken out again into the session's `device_opened` line.
 pub const OPEN_MS: &str = "open_ms";
 
+/// Where a working point says why its device's instrument is not there, when it is not at the open
+/// (a device another computer publishes); taken out of it: the row says it from then on.
+pub const AWAY: &str = "away";
+
 /// `working_point` with how long the open that answered it took ([`OPEN_MS`]).
 pub fn with_open_time(mut working_point: Value, took: std::time::Duration) -> Value {
     if let Value::Object(fields) = &mut working_point { fields.insert(OPEN_MS.into(), json!(took.as_secs_f64() * 1e3)); }
@@ -115,6 +119,11 @@ pub enum Event {
     /// that did not answer. It fails, and opens again as it was opened.
     Displaced { instance: String, error: String },
     Closed { instance: String, error: Option<String> },
+    /// An open device's instrument stopped answering (`error`, at `call`), or did not open again at the
+    /// operator's Reconnect (`call` "reconnect"): nothing reaches it until one does.
+    Disconnected { instance: String, call: String, error: String },
+    /// It is connected again: `changed`, its settings that are not what they were.
+    Reconnected { instance: String, changed: Vec<String> },
     /// `event`, the outcome of an open or a resolve of `instance` on this computer, with each serial
     /// port that would not open on its way (PLUGIN_PROTOCOL §7 `serial_faults`; [`Event::met_serial_faults`]).
     SerialFaults { instance: String, faults: Vec<SerialFault>, event: Box<Event> },
@@ -151,6 +160,9 @@ impl Event {
             Event::Failed { instance, error } => json!({"fact": "failed", "instance": instance, "error": error}),
             Event::Displaced { instance, error } => json!({"fact": "displaced", "instance": instance, "error": error}),
             Event::Closed { instance, error } => json!({"fact": "closed", "instance": instance, "error": error}),
+            // What the workbench then says of them has their facts (`device_disconnected`, `device_reconnected`).
+            Event::Disconnected { instance, .. } => json!({"fact": "disconnected", "instance": instance}),
+            Event::Reconnected { instance, .. } => json!({"fact": "reconnected", "instance": instance}),
             Event::SerialFaults { instance, faults, event } => {
                 let mut inner = event.journal();
                 inner["serial_faults"] = json!(faults);
@@ -260,6 +272,8 @@ pub(crate) enum Ticket {
     Estimate { node: String, request: u64 },
     Fields { device: String, request: Option<u64> },
     Tune { device: String, request: u64 },
+    /// The operator's Reconnect of a device.
+    Reconnect { device: String, request: u64 },
     Command { request: u64 },
     Discover { type_id: String },
     /// A row's resolve before it opens.
@@ -383,7 +397,7 @@ pub type DeviceUsers = std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>
 pub const COMMANDS: &[&str] = &[
     "list_plugins", "get_device_log", "estimate_node", "list_runs", "get_run", "read_layout", "list_recipes",
     "add_device", "remove_device", "edit_device", "edit_simulation", "use_template", "discover_devices", "add_discovered",
-    "load_apparatus", "save_apparatus", "apply_devices", "close_device", "shut_down_devices", "restart_serial_port",
+    "load_apparatus", "save_apparatus", "apply_devices", "close_device", "reconnect_device", "shut_down_devices", "restart_serial_port",
     "read_device", "tune_device", "accept_device_risk", "publish_device",
     "add_node", "rename_node", "edit_node", "check_node", "revert_node", "start_node", "stop_node", "remove_node", "answer_request",
     "order_panels", "rename_panel", "set_panel_interval", "set_panel_overlay", "publish_panel_outputs", "set_board",
@@ -394,7 +408,7 @@ pub const COMMANDS: &[&str] = &[
 pub(crate) const LOG_LINES: usize = 2000;
 
 /// Commands that leave the result to a later plugin event.
-const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "discover_devices", "publish_device", "restart_serial_port",
+const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "reconnect_device", "discover_devices", "publish_device", "restart_serial_port",
     "read_layout", "load_layout", "save_layout", "load_apparatus", "save_apparatus", "export_diagnostics", "list_recipes", "run_recipe"];
 
 pub(crate) fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -568,6 +582,7 @@ impl Workbench {
             }
             "apply_devices" => self.apply_devices(host).map(Some),
             "close_device" => self.close_device(text(params, "device")?, host).map(Some),
+            "reconnect_device" => self.reconnect_device(text(params, "device")?, request).map(|()| None),
             "shut_down_devices" => self.shut_down_devices(host).map(Some),
             "restart_serial_port" => self.restart_serial_port(text(params, "device")?, text(params, "port")?, request).map(|()| None),
             "read_device" => self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, params["reread"] != false, Some(request)).map(|()| None),
@@ -625,6 +640,8 @@ impl Workbench {
             Event::Failed { instance, error } => self.instance_failed(&instance, error, host),
             Event::Displaced { instance, error } => self.instance_displaced(&instance, error, host),
             Event::Closed { instance, error } => self.instance_closed(&instance, error, host),
+            Event::Disconnected { instance, call, error } => self.instance_disconnected(&instance, &call, &error),
+            Event::Reconnected { instance, changed } => self.instance_reconnected(&instance, &changed, host),
             Event::Facts { instance, facts } => self.device_facts(&instance, facts, host),
             Event::Answered { ticket, result } => self.answered(ticket, result, host),
             Event::Unanswered { ticket, error } => self.unanswered(ticket, error, host),
@@ -722,6 +739,7 @@ impl Workbench {
             Ticket::Recipes { request, run } => { let read = self.recipes_read(run, result, host); self.replies.push((request, read)); }
             Ticket::DraftFiles { node, key, start } => self.draft_files_read(&node, ticket, key, start, result, host),
             Ticket::Restart { device, port, request } => self.port_restarted(&device, &port, request, result, host),
+            Ticket::Reconnect { device, request } => self.reconnect_answered(&device, request, result),
             Ticket::Tune { device, request } => {
                 let reply = result.clone().map(|readback| json!({"device": device, "readback": readback}));
                 self.replies.push((request, reply));

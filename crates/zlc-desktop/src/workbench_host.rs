@@ -457,6 +457,8 @@ impl Builtin {
             // A device's own facts are its window's (main.rs gives them to slm_host).
             HostEvent::CatalogChanged | HostEvent::Notice { .. } => Vec::new(),
             HostEvent::DeviceLog { instance, line } => vec![Event::Log { instance, line }],
+            HostEvent::Disconnected { instance, call, error } => vec![Event::Disconnected { instance, call, error }],
+            HostEvent::Reconnected { instance, changed } => vec![Event::Reconnected { instance, changed }],
         }
     }
 
@@ -718,7 +720,9 @@ impl Plugins for Builtin {
         let started = self.spawn("close", move |host| gate.event(turn, gate.run(turn, || {
             // A published device is taken back from the bench first (Shut down withdraws, as v2's did).
             if let Some(bench) = &bench { bench.withdraw_if_published(&name); }
-            Event::Closed { error: host.close(&name).err().map(|error| error.to_string()), instance: name }
+            let error = host.close(&name).err().map(|error| error.to_string());
+            if let Some(bench) = bench.as_ref().filter(|_| error.is_none()) { bench.closed(&name); }
+            Event::Closed { error, instance: name }
         })));
         if let Err(error) = started { self.0.borrow_mut().events.push(Event::Closed { instance: instance.into(), error: Some(error) }); }
     }
@@ -749,9 +753,12 @@ impl Plugins for Builtin {
         let (instance, op, params) = (instance.to_owned(), op.to_owned(), params.clone());
         // The bench a Start records waits for no device long: one busy in another run's call misses
         // the bound without being taken for unresponsive.
-        let started = self.spawn("call", move |host| Event::Answered { ticket,
-            result: if op == "snapshot" { host.snapshot(&instance, &params["units"], zlc_workbench::SNAPSHOT_WAIT) } else { host.call(&instance, &op, params, CALL).map(|reply| reply.value) }
-                .map_err(|error| error.to_string()) });
+        let started = self.spawn("call", move |host| {
+            let result = if op == "snapshot" { host.snapshot(&instance, &params["units"], zlc_workbench::SNAPSHOT_WAIT) } else { host.call(&instance, &op, params, CALL).map(|reply| reply.value) };
+            // A Reconnect opens the device: the serial ports that would not open on its way are its row's, as an open's are.
+            let faults = SerialFault::listed(result.as_ref().err().and_then(|error| error.serial_faults.as_ref()));
+            Event::met_serial_faults(&instance, faults, Event::Answered { ticket, result: result.map_err(|error| error.to_string()) })
+        });
         if let Err(error) = started { self.0.borrow_mut().events.push(Event::Answered { ticket, result: Err(error) }); }
     }
     fn start(&mut self, run: &RunSpec) {

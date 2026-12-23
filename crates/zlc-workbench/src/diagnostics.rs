@@ -131,6 +131,10 @@ journal/session.jsonl
     workbench device_failed            `phase`: resolve, open (it did not open) or lost (it was open), `error`;
                                        `looking_again` when its named serial port could not be used and its
                                        type's resolve looks for it on the ports there are
+    workbench device_disconnected /    an open device's instrument stopped answering (`error`, at `call`; `call`
+      device_reconnected               reconnect: the operator's Reconnect did not open it), and it is asked
+                                       nothing until a Reconnect, or a Stop all, opens it again; `changed`: its
+                                       settings that are not what they were before
     workbench device_port_restart      the USB device behind a serial port a row met refused by its driver,
                                        restarted (restart_serial_port): `port`, `outcome` (restarted,
                                        declined at the Windows confirmation, absent: the port is gone,

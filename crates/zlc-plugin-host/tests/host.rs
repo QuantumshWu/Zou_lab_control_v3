@@ -531,6 +531,46 @@ fn a_stop_the_node_ignores_is_enforced_by_the_host() {
 
 /// A device a run only reads is handed to it without a claim: it may call what the device lists as
 /// reads and nothing else, and the device stays free for whoever holds or uses it.
+/// An instrument that goes away under its open device: the call that found it and every later one fail
+/// with the reason, and it is opened again at a Reconnect only, which says what it has not kept.
+#[test]
+fn a_device_whose_instrument_went_away_says_so_and_connects_again_only_when_asked() {
+    let Some((host, _runtime, _safe, events)) = host() else { return };
+    host.open("linked", "test.linked", json!({}), json!({})).unwrap();
+    let spi = |method: &str, args: serde_json::Value| host.spi("linked", method, args, json!({}), Duration::from_secs(10));
+    let reconnect = || host.call("linked", "reconnect", json!({}), Duration::from_secs(10));
+    let said = || loop {
+        match events.recv_timeout(Duration::from_secs(20)).expect("what the device says of its instrument") {
+            event @ (HostEvent::Disconnected { .. } | HostEvent::Reconnected { .. }) => return event,
+            _ => {}
+        }
+    };
+    // Its cable was out for a moment, and its power off: the call that finds it says so, and so does every later one.
+    spi("unplug", json!([0.0, 5.0])).unwrap();
+    let error = host.call("linked", "tune", json!({"field": "gain", "value": 2.0}), Duration::from_secs(10)).err().unwrap();
+    let HostEvent::Disconnected { instance, call, error: why } = said() else { panic!("it did not come back by itself") };
+    assert!(instance == "linked" && call == "tune gain" && why.contains("the handle is dead") && error.message.contains(&why), "{call}: {why} / {error:?}");
+    assert_eq!(host.away("linked"), Some(why.clone()));
+    assert!(spi("tunable_values", json!([])).err().unwrap().message.contains("Reconnect it in the Device Manager"));
+
+    // Connected again on the operator's word: which settings it has not kept is said, and none is set.
+    reconnect().unwrap();
+    let HostEvent::Reconnected { instance, changed } = said() else { panic!("it is said to be gone once") };
+    assert_eq!((instance.as_str(), changed, host.away("linked")), ("linked", vec!["Offset 0 V -> 5 V".to_owned()], None));
+    assert_eq!(spi("tunable_values", json!([])).unwrap().value, json!({"gain": 1.0, "offset": 5.0}));
+
+    // Not there yet: the Reconnect says why, and the device stays as it was, disconnected.
+    spi("unplug", json!([1.0])).unwrap();
+    assert!(spi("tunable_values", json!([])).is_err() && matches!(said(), HostEvent::Disconnected { .. }));
+    let error = reconnect().err().unwrap();
+    let HostEvent::Disconnected { call, error: why, .. } = said() else { panic!("it cannot be back") };
+    assert!(call == "reconnect" && why.contains("no such device") && error.message.contains("no such device"), "{why} / {error:?}");
+    std::thread::sleep(Duration::from_millis(1100));
+    reconnect().unwrap();
+    assert!(matches!(said(), HostEvent::Reconnected { changed, .. } if changed.is_empty()));
+    host.shutdown();
+}
+
 #[test]
 fn a_run_only_reads_a_device_it_does_not_claim() {
     let Some((host, _runtime, _safe, events)) = host() else { return };

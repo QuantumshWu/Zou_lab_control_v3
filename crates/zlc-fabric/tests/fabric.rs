@@ -45,11 +45,10 @@ fn owner(values: &AnyBuffer) -> String {
 /// Attach `instance` of the publisher at `port` into `core` as `local`.
 fn attach(core: &Core, port: u16, instance: &str, local: &str, bench: Bench) -> Link {
     let (link, attached) = Link::open("127.0.0.1", port, instance, bench, core.host.registry().clone()).unwrap();
-    assert_eq!(attached.descriptor.type_id, "test.echo");
     let (told, name) = (core.host.clone(), local.to_owned());
     link.on_event(move |op, params, lends| told.remote_event(&name, op, params, lends));
-    assert!(attached.reads.iter().any(|name| name == "convert_tunable_value"));
-    core.host.attach(local, attached.descriptor, Arc::new(link.clone()), attached.tunable, attached.snapshot.unwrap_or(false), attached.reads, attached.device_info).unwrap();
+    core.host.attach(local, attached.descriptor, Arc::new(link.clone()), attached.tunable, attached.snapshot.unwrap_or(false), attached.reads, attached.device_info,
+                     attached.away).unwrap();
     let (lost, name) = (core.host.clone(), local.to_owned());
     link.on_failure(|_| {}, move |reason| lost.lost(&name, reason));
     link
@@ -77,6 +76,8 @@ fn a_published_device_serves_another_core_through_its_blocks_claims_and_safe_act
 
     let user = bench("pc1");
     let link = attach(&b, publisher.port(), "echo", "remote_echo", user.clone());
+    assert_eq!(b.host.descriptor("remote_echo").unwrap().type_id, "test.echo");
+    assert!(b.host.reads("remote_echo").iter().any(|name| name == "convert_tunable_value"));
     // What the device said of itself at its open there comes with it (a fact with no value left out).
     assert_eq!(b.host.device_info("remote_echo"), json!({"model": "echo", "serial": "gain-2.0"}));
     // A frame lands in a block of the using core.
@@ -176,7 +177,7 @@ fn remote_snapshots_equal_the_same_local_device_for_tunables_native_state_and_un
         publisher.publish(name, name).unwrap();
         let (link, attached) = Link::open("127.0.0.1", publisher.port(), name, bench("consumer"), b.host.registry().clone()).unwrap();
         assert_eq!(attached.snapshot, Some(reports));
-        b.host.attach(name, attached.descriptor, Arc::new(link.clone()), attached.tunable, attached.snapshot.unwrap(), attached.reads, attached.device_info).unwrap();
+        b.host.attach(name, attached.descriptor, Arc::new(link.clone()), attached.tunable, attached.snapshot.unwrap(), attached.reads, attached.device_info, None).unwrap();
         assert_eq!(b.host.snapshot(name, &json!({}), Duration::from_secs(2)).unwrap(), local, "{kind}: preserve the owner's entire answer");
         // A second socket may list devices, but snapshot is still an owned
         // instance operation: it cannot bypass attach or borrow this owner's claim.
@@ -263,6 +264,19 @@ fn a_device_with_its_own_server_is_announced_as_the_client_type_another_machine_
     assert!(lost.try_recv().is_err(), "a failed withdrawal does not lose its watchers");
     publisher.withdraw("served").unwrap();
     assert_eq!(admitted(), json!([true, false]));
+    let reason = lost.recv_timeout(Duration::from_secs(5)).expect("the watch is told");
+    assert!(reason.contains("withdrew"), "{reason}");
+    // One that closed although it could not refuse them is on offer no more, and its watchers are told.
+    publisher.publish("served", "Served").unwrap();
+    let (watch, _) = Link::watch("127.0.0.1", publisher.port(), "test.echo", &json!(18990), bench("pc1"), b.host.registry().clone()).unwrap();
+    let (sender, lost) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    watch.on_failure(|_| {}, move |reason| { let _ = sender.lock().unwrap().send(reason.to_owned()); });
+    a.host.spi("served", "fail_withdraw_once", json!([]), json!({}), Duration::from_secs(5)).unwrap();
+    publisher.withdraw("served").unwrap_err();
+    a.host.close("served").unwrap();
+    publisher.closed("served");
+    assert!(!publisher.is_published("served"));
     let reason = lost.recv_timeout(Duration::from_secs(5)).expect("the watch is told");
     assert!(reason.contains("withdrew"), "{reason}");
     drop(publisher);
@@ -371,6 +385,18 @@ fn a_failed_safe_keeps_the_device_reserved_until_withdrawal_retries() {
     publisher.withdraw("rf").unwrap();
     assert!(!publisher.is_published("rf"));
     link.close();
+
+    // One that closes although it could not be made safe (its instrument is gone) is on offer no more.
+    publisher.publish("rf", "RF").unwrap();
+    let (link, _) = Link::open("127.0.0.1", publisher.port(), "rf", bench("operator"), b.host.registry().clone()).unwrap();
+    spi(&link, "fail_safe_once", json!([]), Duration::from_secs(2)).unwrap();
+    publisher.withdraw("rf").unwrap_err();
+    a.host.close("rf").unwrap();
+    publisher.closed("rf");
+    assert!(publisher.offers().is_empty());
+    a.host.open("rf", "test.fabric", json!({}), json!({})).unwrap();
+    publisher.publish("rf", "RF").unwrap();
+    link.close();
     a.host.shutdown();
     b.host.shutdown();
 }
@@ -433,6 +459,61 @@ impl Relay {
         Relay { port, pairs, refusing }
     }
     fn cut(&self) { for (client, server) in self.pairs.lock().unwrap().drain(..) { let _ = client.shutdown(Shutdown::Both); let _ = server.shutdown(Shutdown::Both); } }
+}
+
+/// What a published device says of its link to its instrument reaches the core that uses it: as it
+/// happens, when that core attaches while the instrument is away, and after a break it was not heard in.
+#[test]
+fn a_published_device_whose_instrument_went_away_says_so_on_both_computers_and_either_reconnects_it() {
+    let (Some(a), Some(b)) = (core(), core()) else { return };
+    a.host.open("linked", "test.linked", json!({}), json!({})).unwrap();
+    let publisher = Publisher::start(a.host.clone(), bench("pc2"), "127.0.0.1", 0).unwrap();
+    publisher.publish("linked", "Linked").unwrap();
+    let relay = Relay::new(publisher.port());
+    let said = |core: &Core| loop {
+        match core.events.recv_timeout(Duration::from_secs(20)).expect("what the device says of its instrument") {
+            HostEvent::Disconnected { instance, error, .. } => return (instance, Some(error)),
+            HostEvent::Reconnected { instance, changed } => { assert!(changed.is_empty(), "{changed:?}"); return (instance, None); }
+            _ => {}
+        }
+    };
+    let reconnect = |core: &Core, instance: &str| core.host.call(instance, "reconnect", json!({}), Duration::from_secs(10)).map(|reply| reply.value);
+    let gone = |from: &Core| {
+        from.host.spi("remote", "unplug", json!([0.0]), json!({}), Duration::from_secs(5)).unwrap();
+        from.host.spi("remote", "tunable_values", json!([]), json!({}), Duration::from_secs(10)).err().unwrap()
+    };
+    let link = attach(&b, relay.port, "linked", "remote", bench("pc1"));
+    // While it answers, it is the using computer's alone.
+    assert!(reconnect(&a, "linked").err().unwrap().message.contains("withdraw Remote"));
+    let error = gone(&b);
+    let (instance, why) = said(&b);
+    let why = why.expect("it is away");
+    assert!(instance == "remote" && why.contains("the handle is dead") && error.message.contains(&why), "{instance}: {why} / {error:?}");
+    assert_eq!((said(&a), a.host.away("linked"), b.host.away("remote")), (("linked".into(), Some(why.clone())), Some(why.clone()), Some(why.clone())));
+    reconnect(&b, "remote").unwrap();
+    assert_eq!((said(&a), said(&b), a.host.away("linked"), b.host.away("remote")), (("linked".into(), None), ("remote".into(), None), None, None));
+
+    // A core that attaches now has not heard it: the attach says it.
+    gone(&b);
+    assert_eq!((said(&a).1, said(&b).1), (Some(why.clone()), Some(why.clone())));
+    b.host.close("remote").unwrap();
+    drop(link);
+    let link = attach(&b, relay.port, "linked", "remote", bench("pc1"));
+    assert_eq!(b.host.away("remote"), Some(why));
+
+    // Reconnected where its cable is, still published, while the network is out: heard when it is linked again.
+    relay.refusing.store(true, Ordering::Release);
+    relay.cut();
+    reconnect(&a, "linked").unwrap();
+    assert_eq!(said(&a), ("linked".into(), None));
+    assert!(b.host.away("remote").is_some());
+    relay.refusing.store(false, Ordering::Release);
+    assert_eq!((said(&b), b.host.away("remote")), (("remote".into(), None), None));
+    assert_eq!(b.host.spi("remote", "tunable_values", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!({"gain": 1.0, "offset": 0.0}));
+    drop(link);
+    drop(publisher);
+    a.host.shutdown();
+    b.host.shutdown();
 }
 
 #[test]

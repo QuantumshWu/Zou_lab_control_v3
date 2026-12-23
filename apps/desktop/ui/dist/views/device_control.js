@@ -82,6 +82,7 @@ export class DeviceControlView {
         return !pending.has(this.reading) && [...this.rows.values()].every(row => row.unitRequest === null || !pending.has(row.unitRequest));
     }
     update(device, request, failed = false, result) {
+        const away = device.state === "disconnected", back = this.device?.state === "disconnected" && device.state === "open";
         this.device = device;
         const completed = this.active?.request === request ? this.active : null;
         if (completed) {
@@ -94,14 +95,15 @@ export class DeviceControlView {
         this.sayReason();
         setChecked(this.risk, Boolean(device.risk_accepted));
         this.risk.disabled = !control?.risk_enabled;
-        this.showActions(device.state === "open" ? device.commands ?? [] : []);
+        this.showActions(device.commands ?? []);
         const fields = device.fields ?? [];
         const byReason = new Map();
         for (const field of fields)
             if (!field.editable && field.reason)
                 byReason.set(field.reason, [...(byReason.get(field.reason) ?? []), field.label || field.name]);
         this.sharedReasons = new Set([...byReason].filter(([, rows]) => rows.length > 1).map(([reason]) => reason));
-        showHeld(this.shared, [...byReason].filter(([reason]) => this.sharedReasons.has(reason)).map(([reason, rows]) => `${reason}: ${rows.join(", ")}`).join("\n"));
+        // A disconnected device's rows are all held, and the policy line says why.
+        showHeld(this.shared, away ? "" : [...byReason].filter(([reason]) => this.sharedReasons.has(reason)).map(([reason, rows]) => `${reason}: ${rows.join(", ")}`).join("\n"));
         const alive = new Set(fields.map(field => field.name));
         for (const [name, row] of this.rows)
             if (!alive.has(name)) {
@@ -218,6 +220,9 @@ export class DeviceControlView {
         if (this.held && !held)
             this.reread();
         this.held = held;
+        // Opened while the device was disconnected, the page read nothing yet.
+        if (back && !device.fields)
+            this.read();
     }
     /** One button per command the device declares (its catalogue names, `<id>__<command>`); never disabled while
      * another is in flight, so a Stop reaches a stage whose move is still running.  Its answer is the page's note;
@@ -249,7 +254,8 @@ export class DeviceControlView {
         this.sayReason();
         // v2's words: ready (or that it has nothing to tune) once read, what the last Apply did.
         const fields = this.device?.fields;
-        const [text, word] = queueStatus(this.ctx.transport, [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
+        const [text, word] = queueStatus(this.ctx.transport, this.device?.state === "disconnected" ? [`Disconnected: ${this.device.error ?? ""}`, "warning"]
+            : [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
         this.strip.show(text, word);
     }
     desiredSpec(row) {

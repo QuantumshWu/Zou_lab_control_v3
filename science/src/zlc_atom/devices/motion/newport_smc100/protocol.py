@@ -316,8 +316,6 @@ class Smc100Link:
         try:
             self.port.reset_input_buffer()
             self.port.write(self._line(command, ""))
-            # write_timeout bounds writes; the reply waits for transmission.
-            # pySerial's Windows flush() can wait indefinitely on flow control.
             deadline = time.monotonic() + timeout
             prefix = f"{self.address}{command}".encode("ascii")
             while (remaining := deadline - time.monotonic()) > 0:
@@ -346,10 +344,9 @@ class Smc100Link:
     def _send(self, command: str, argument: str) -> None:
         # A reply that arrived after its exchange gave up belongs to nobody.
         self.port.reset_input_buffer()
+        # Not flushed: write_timeout bounds this, and pySerial's Windows flush()
+        # can wait for ever on flow control.
         self.port.write(self._line(command, argument))
-        flush = getattr(self.port, "flush", None)
-        if callable(flush):
-            flush()
 
     def _reply(self, command: str) -> str | None:
         """The value of the answer to ``command``, or None when none came in time."""

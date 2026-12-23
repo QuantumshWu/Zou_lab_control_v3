@@ -283,6 +283,18 @@ class Hwt3100WaveformSource:
             "driver": installed_distribution("pyserial"),
         }
 
+    def connected(self) -> bool:
+        """Whether the sensor still answers its polls (``zlc_plugin.link``)."""
+
+        return (self._reader is not None and self._reader.is_alive()
+                and time.perf_counter() - self._last_valid_at <= self.config.timeout_seconds)
+
+    #: The rate is this bench's own: how often it asks.
+    session_settings = (RATE_FIELD,)
+
+    def known_settings(self) -> dict[str, object]:
+        return {RATE_FIELD: self._rate}
+
     @property
     def outputs(self) -> tuple[WaveformOutput, ...]:
         return HWT3100_OUTPUTS

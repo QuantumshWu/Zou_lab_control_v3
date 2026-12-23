@@ -75,8 +75,11 @@ export type DeviceRow = {
   instance_id: string; role: string; type_id: string; family: string;
   parameters?: Record<string, unknown>;
   controls: WorkbenchControl[];
-  state: "draft" | "opening" | "open" | "closing" | "failed";
+  /** `disconnected`: open, its instrument not answering (`error`: why) until the operator's Reconnect or Close. */
+  state: "draft" | "opening" | "open" | "disconnected" | "closing" | "failed";
   close_failed?: boolean;
+  /** The operator's Reconnect of a disconnected one is under way (reconnect_device). */
+  reconnecting?: boolean;
   /** Serial ports its open or search found refused by their driver: each offers its USB device's restart (restart_serial_port). */
   refused_ports?: string[];
   pending: "add" | "change" | "remove" | null;

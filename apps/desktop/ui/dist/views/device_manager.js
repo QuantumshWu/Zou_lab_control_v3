@@ -8,8 +8,8 @@
 import { ComboBox, Field, GroupBox, Menu, StatusStrip, command, element, elided, fieldKind, form, nameWords, note, ruledList, TabWidget, setChecked, setState, shareLabelColumn, statusDot, switchButton, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 /** v2's Loaded session: the devices the session holds (a closing one until it is gone). */
-const LOADED = new Set(["open", "closing"]);
-const LIVE = new Set(["opening", "open", "closing", "failed"]);
+const LOADED = new Set(["open", "disconnected", "closing"]);
+const LIVE = new Set(["opening", "open", "disconnected", "closing", "failed"]);
 /** The lifecycle command by what apply_devices would do now (v2 texts). */
 const LIFECYCLE = { init: "Init devices", apply: "Apply device changes", shut_down: "Shut down devices" };
 /** A form of fields that keeps its rows across projections. */
@@ -395,18 +395,23 @@ export class DeviceManagerView {
      * and the Remote switch, all of them disabled while a device change runs (v2 _refresh_controls). */
     updateLoaded(devices, busy) {
         const loaded = devices.filter(device => LOADED.has(device.state) || device.close_failed);
-        const signature = JSON.stringify([loaded.map(device => [device.instance_id, device.role, device.type_id, device.state, device.close_failed, device.error, device.published, device.publishable, device.held_by]), busy]);
+        const signature = JSON.stringify([loaded.map(device => [device.instance_id, device.role, device.type_id, device.state, device.close_failed, device.error, device.published, device.publishable, device.held_by, device.reconnecting]), busy]);
         if (this.loadedList.dataset.signature === signature)
             return;
         this.loadedList.dataset.signature = signature;
         this.loadedList.replaceChildren(...loaded.map(device => {
             const line = element("div", "list-row");
             const identity = element("div", "list-identity");
-            // A board another client of its own pulse server holds says who (its `held_by`), as a warning.
-            const detail = element("span", `note list-detail${device.held_by ? " warning" : ""}`, `${device.type_id}${device.close_failed ? " · Close failed" : ""}${device.held_by ? ` · Held by ${device.held_by}` : ""}`);
+            // A board another client of its own pulse server holds says who (its `held_by`), as a warning; a device whose
+            // instrument does not answer says so first, where a long type cannot cut it off.
+            const away = device.state === "disconnected";
+            const detail = element("span", `note list-detail${device.held_by || away ? " warning" : ""}`, `${device.reconnecting ? "Reconnecting · " : away ? "Disconnected · " : ""}${device.type_id}${device.close_failed ? " · Close failed" : ""}${device.held_by ? ` · Held by ${device.held_by}` : ""}`);
             identity.append(elided(device.role, "list-title"), detail);
-            line.title = `Internal ID: ${device.instance_id}${device.error ? `\n${device.error}` : ""}`;
-            const control = command("Control", () => this.openControl(device.instance_id));
+            line.title = `${detail.textContent}\nInternal ID: ${device.instance_id}${device.error ? `\n${device.error}` : ""}`;
+            // A disconnected device answers nothing: in Control's place, as wide, is what connects it again.
+            const control = away
+                ? command("Reconnect", () => this.ctx.transport.send({ action: "reconnect_device", device: device.instance_id }, `reconnecting ${device.role}`), { reserve: ["Control"] })
+                : command("Control", () => this.openControl(device.instance_id), { reserve: ["Reconnect"] });
             const log = command("Log", () => this.openLog(device.instance_id));
             // Close ends hardware: the destructive face, never the light blue of Control.
             const close = command("Close", () => this.ctx.transport.send({ action: "close_device", device: device.instance_id }, `closing ${device.role}`), { role: "destructive" });
@@ -415,9 +420,10 @@ export class DeviceManagerView {
             setChecked(remote, Boolean(device.published));
             for (const button of [control, log, close])
                 button.disabled = busy;
-            control.disabled = busy || device.state !== "open";
+            const open = device.state === "open" || away;
+            control.disabled = busy || !open || Boolean(device.reconnecting);
             // A device another computer publishes is published there, not here (publish_device refuses it).
-            remote.disabled = busy || device.state !== "open" || (!device.publishable && !device.published);
+            remote.disabled = busy || !open || (!device.publishable && !device.published);
             if (device.remote)
                 remote.title = `Published by ${device.remote.publisher}`;
             line.append(identity, control.root, log.root, close.root, remote);

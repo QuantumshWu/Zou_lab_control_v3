@@ -1129,6 +1129,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("apply_devices", Empty, control, false,
         "Init/Apply: open the devices the draft adds or changes, close those it removes (stopping runs that hold them). apparatus.action says which."),
     command!("close_device", DeviceRef, control, false, "Close one open device (its runs stop first); apply_devices reopens it."),
+    command!("reconnect_device", DeviceRef, control, false,
+        "Connect a disconnected device to its instrument again, once its cable or power is back. apparatus.report says which settings the instrument has not kept; none is set for you."),
     command!("shut_down_devices", Empty, control, false, "Stop every run and close every device. Never refused."),
     command!("restart_serial_port", DevicePort, control, false,
         "Restart the USB device behind a serial port this computer's device found refused by its driver (refused_ports; Windows asks to allow it), then open that device again."),

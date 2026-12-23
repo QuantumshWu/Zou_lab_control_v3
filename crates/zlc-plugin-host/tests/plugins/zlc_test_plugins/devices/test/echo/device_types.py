@@ -161,6 +161,82 @@ class PatternDevice(EchoDevice):
         self._extended_snapshot = True
 
 
+class Instrument:
+    """What stands behind a linked device: its settings are its own; unplugged, its sessions are dead."""
+
+    session = 0
+    gain = 1.0
+    offset = 0.0
+    away_until = 0.0
+
+
+#: One instrument to a row, whatever opens and closes on it.
+INSTRUMENTS: dict[str, Instrument] = {}
+
+
+class LinkedDevice:
+    """A session with an instrument that can go away under it (``zlc_plugin.link``)."""
+
+    def __init__(self, instrument):
+        if time.monotonic() < instrument.away_until:
+            raise OSError("no such device")
+        self._instrument, self._session = instrument, instrument.session
+        self._known = self._ask()
+
+    def _ask(self):
+        if self._session != self._instrument.session:
+            raise OSError("the handle is dead")
+        return {"gain": self._instrument.gain, "offset": self._instrument.offset}
+
+    def connected(self):
+        self._ask()
+        return True
+
+    def device_info(self):
+        return {"model": "linked", "serial": "1"}
+
+    def known_settings(self):
+        return dict(self._known)
+
+    def tunable_fields(self):
+        self._known = self._ask()
+        return tuple(TunableField(AuthoringField(name, "float", label, 0.0, unit=unit, minimum=0.0, maximum=9.0), self._known[name], True, (name,))
+                     for name, label, unit in (("gain", "Gain", "dB"), ("offset", "Offset", "V")))
+
+    def tune(self, name, value):
+        self._ask()
+        setattr(self._instrument, name, float(value))
+        self._known = self._ask()
+        return self._known[name]
+
+    def tunable_values(self):
+        self._known = self._ask()
+        return dict(self._known)
+
+    def settings_provenance(self):
+        return {}
+
+    def snapshot(self, within=None):
+        """Read again, or, out of time (it is in another call), what it last said."""
+        if within is None or within > 0.0:
+            return {"values": self.tunable_values()}
+        return {"values": self.known_settings(), "read_at": "then"}
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def unplug(self, seconds, offset=None):
+        """Out for ``seconds`` from now; back with another ``offset`` when its power was off as well."""
+        self._ask()
+        self._instrument.session += 1
+        self._instrument.away_until = time.monotonic() + seconds
+        if offset is not None:
+            self._instrument.offset = offset
+
+    def close(self):
+        pass
+
+
 SERVED = AuthoringSchema((AuthoringField("port", "int", "Serve on port", 18990, minimum=1, maximum=65535),))
 WIRED = AuthoringSchema((AuthoringField("port", "str", "Serial port", "", blank_label="found on Init"),))
 #: The serial ports the wired test device is found on, in the order they are tried.
@@ -227,6 +303,7 @@ DEVICE_TYPES = (
     DeviceType("test.fabric", "test", SCHEMA, ("test.echo",), factory=lambda key, values: FabricDevice(values),
                concurrent=("slow_write",), physical_outputs=(PhysicalOutput("beam"),)),
     DeviceType("test.plain", "test", SCHEMA, ("test.echo",), factory=lambda key, values: PlainDevice()),
+    DeviceType("test.linked", "test", SCHEMA, ("test.echo",), factory=lambda key, values: LinkedDevice(INSTRUMENTS.setdefault(key, Instrument()))),
     DeviceType("test.pattern", "test", SCHEMA, ("test.echo",), factory=lambda key, values: PatternDevice(values)),
     DeviceType("test.failed_init", "test", FILE, ("test.echo",), factory=lambda key, values: FailedInitDevice(values["path"])),
     # A device on a serial wire: it binds its port, its scan is handed the bound ones, and a blank port is found on Init.

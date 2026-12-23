@@ -63,6 +63,7 @@ impl Workbench {
                 LiveState::Closing => Some("closing".to_owned()),
                 LiveState::Failed => Some(format!("failed: {}", live.error.as_deref().unwrap_or("unknown error"))),
                 LiveState::Open if live.published => Some("published on the bench fabric: another computer uses it".to_owned()),
+                LiveState::Open if live.lost => Some(format!("disconnected: {}", live.error.as_deref().unwrap_or("it does not answer"))),
                 LiveState::Open if live.working_point["snapshot"] != true => Some(live.working_point["snapshot_unavailable"].as_str()
                     .unwrap_or("does not report its settings").to_owned()),
                 LiveState::Open => None,

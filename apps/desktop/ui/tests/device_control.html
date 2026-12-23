@@ -301,6 +301,30 @@ try {
    equal(line()?.textContent,'Editable at your risk while Scan runs','the line now says it is editable at risk');
    equal(height(),before,'the row keeps its height as the switch turns');
  });
+ await check('a disconnected device keeps its rows as they stood, locked, and says why; back, they are free again',async()=>{
+   const t=setup({live:false,fields:[{},{}]});t.ctx.transport.lastError='';
+   const open={instance_id:'audit',role:'audit',type_id:'test',state:'open',error:null,control:{owners:[],reason:'No active Logic uses this device',risk_enabled:false},
+     commands:['audit__home'],fields:t.view.device.fields};
+   const why='Disconnected: Reconnect it in the Device Manager';
+   const away={...open,state:'disconnected',error:'OSError: no such device',control:{...open.control,reason:why},
+     fields:open.fields.map(field=>({...field,editable:false,reason:why,status:'Disconnected',severity:'warning'}))};
+   t.view.update(open);await fitted();
+   const height=()=>t.view.root.getBoundingClientRect().height,stood=height(),sent=t.calls.length;
+   const strip=()=>t.view.root.querySelector('.card.strip').textContent;
+   t.view.update(away);t.view.status();await fitted();
+   assert(t.input(0).disabled&&t.input(1).disabled&&t.input(0).value==='1','the rows are locked on what was read');
+   assert(strip().includes('Disconnected: OSError: no such device'),`the strip says why: ${strip()}`);
+   equal([...t.view.root.querySelectorAll('.control-status .status-text')].map(n=>n.textContent),['Disconnected','Disconnected'],'each row\'s status');
+   equal([...t.view.root.querySelectorAll('.held-note')].filter(n=>!n.hidden&&n.textContent.trim()).length,0,'the reason is not said a second time');
+   equal(height(),stood,'nothing moves as it goes away');
+   t.view.update(open);t.view.status();await fitted();
+   assert(!t.input(0).disabled&&!strip().includes('Disconnected'),'back: the rows are free');
+   equal([height(),t.calls.length],[stood,sent],'nothing moves, and what was read is not asked again');
+   // Its window opened while it was away: nothing was read, so the return reads it.
+   const u=setup({live:false});u.ctx.transport.lastError='';
+   u.view.update({...away,fields:null});equal(u.calls.length,0,'an absent device is not asked');
+   u.view.update({...open,fields:null});equal(u.calls.map(c=>c.action),['read_device'],'read once it is back');
+ });
  await check('every column stands on its heading: a reading, a switch, a box, Live, Apply and Status (visual_invariants.js (x))',async()=>{
    const t=setup({live:false,fields:[{kind:'boolean',allow_none:false,current:false,desired:false,current_text:'Off',live_write:false,limits_text:''},{unit:'MHz',current:80,desired:80,current_text:'80'}]});
    t.row().querySelector('.field-control .switch').click();t.type('85',1);await fitted();

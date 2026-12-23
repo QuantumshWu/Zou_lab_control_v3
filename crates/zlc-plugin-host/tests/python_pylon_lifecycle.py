@@ -12,16 +12,18 @@ from zlc_atom.devices.camera.pylon import PylonCameraAdapter, PylonCameraConfig
 
 class Node:
     def SetValue(self, value): self.value = value
-    def GetValue(self): return self.value
+    def GetValue(self, verify=False, ignore_cache=False): return self.value
 
 
 class Camera:
     def __init__(self, *, fail_close=False, fail_destroy=False, fail_open=False):
         self.calls = []; self.attached = True; self.grabbing = False; self.opened = not fail_open
         self.fail_close = fail_close; self.fail_destroy = fail_destroy; self.fail_open = fail_open
-        for name in ['TriggerSelector', 'TriggerMode', 'TriggerSource', 'TriggerActivation']:
+        for name in ['TriggerSelector', 'TriggerMode', 'TriggerSource', 'TriggerActivation', 'ExposureTime']:
             setattr(self, name, Node())
+        self.ExposureTime.value = 1000.0; self.removed = False
     def IsOpen(self): return self.opened
+    def IsCameraDeviceRemoved(self): return self.removed
     def IsGrabbing(self): return self.grabbing
     def StopGrabbing(self): self.calls.append('stop'); self.grabbing = False
     def Open(self):
@@ -60,6 +62,39 @@ class PylonLifecycle(unittest.TestCase):
             adapter._worker.join(1)
             self.assertTrue(camera.IsGrabbing())
             self.assertIs(adapter.working_point(), point)
+
+    def test_a_camera_that_was_unplugged_says_so_and_ends_its_capture(self):
+        from zlc_plugin import link
+        camera = Camera(); adapter = self.adapter(camera)
+        self.assertIs(link.answers(adapter), True)
+        asked = []
+        camera.ExposureTime.GetValue = lambda verify=False, ignore_cache=False: asked.append(ignore_cache) or 1000.0
+        self.assertIs(link.answers(adapter), True)
+        self.assertEqual(asked, [True], 'an exposure the SDK remembers would answer for a camera that is gone')
+        def gone(*_): raise RuntimeError('the device has been removed')
+        camera.ExposureTime.GetValue = gone
+        self.assertIs(link.answers(adapter), False)
+        # A camera waiting for its trigger is quiet; one that is gone fails its capture at once.
+        camera.RetrieveResult = lambda timeout, handling: None
+        adapter._require_open = lambda: None
+        with patch('zlc_atom.devices.camera.pylon.adapter._timeout_handling', lambda: None):
+            adapter._receive_one(10)
+            camera.removed = True
+            with self.assertRaisesRegex(RuntimeError, "'123' was disconnected"):
+                adapter._receive_one(10)
+        self.assertIs(link.answers(adapter), False)
+
+    def test_what_opening_wrote_is_put_back_as_it_stood(self):
+        from zlc_plugin import link
+        adapter = self.adapter(Camera())
+        adapter._roi_xywh = (0, 0, 1920, 1200)
+        before = {**adapter.known_settings(), 'exposure_seconds': 0.02, 'roi_xywh': (8, 16, 64, 32)}
+        put = []
+        with patch.object(adapter, 'set_exposure_seconds', lambda value: put.append(('exposure', value))), \
+                patch.object(adapter, 'set_roi', lambda value: put.append(('roi', value))), \
+                patch.object(adapter, 'tune', lambda name, value: put.append((name, value))):
+            link.put_back(adapter, {**before, 'gain': 6.0})
+        self.assertEqual(put[:3], [('exposure', 0.02), ('roi', (8, 16, 64, 32)), ('gain', 6.0)])
 
     def test_receiver_admits_queued_sdk_readback_before_polling_again(self):
         adapter = self.adapter(Camera())

@@ -135,6 +135,7 @@ class LibDaq2:
                 return
             self._check(self._dll.libdaq2_init(), "libdaq2_init")
             self._started = True
+            atexit.unregister(self._stop)
             atexit.register(self._stop)
 
     def _stop(self) -> None:
@@ -184,17 +185,24 @@ class LibDaq2:
         counted rather than the board opened twice.  That is what lets an
         installation refuse a duplicate: the refused device releases its own
         claim, and the card the incumbent is streaming from stays open.
+
+        A card that does not open while no other is held is tried once more on
+        the library begun anew: nothing says that one left running sees a card
+        that was unplugged come back.
         """
 
+        running = self._started
         self.start()
         with self._held():
             if self._claims.get(serial):
                 self._claims[serial] += 1
                 return
-            self._check(
-                self._dll.libdaq2_device_open(serial.encode("ascii")),
-                f"opening {serial}",
-            )
+            code = self._dll.libdaq2_device_open(serial.encode("ascii"))
+            if code != _SUCCESS and running and not self._claims:
+                self._stop()
+                self.start()
+                code = self._dll.libdaq2_device_open(serial.encode("ascii"))
+            self._check(code, f"opening {serial}")
             self._claims[serial] = 1
 
     def close(self, serial: str) -> None:
