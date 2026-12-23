@@ -400,9 +400,10 @@ fn listed_windows(windows: &windows::Windows, viewers: &BTreeMap<u32, Viewer>) -
     rows
 }
 
-/// Whether `device` is open in the apparatus (its control and log windows live while it is).
+/// Whether `device` is open in the apparatus, its instrument there or not (its control and log windows live while it is).
 fn live_device(state: &Value, device: &str) -> bool {
-    state["devices"].as_array().is_some_and(|rows| rows.iter().any(|row| row["instance_id"] == device && row["state"] == "open"))
+    state["devices"].as_array().is_some_and(|rows| rows.iter()
+        .any(|row| row["instance_id"] == device && matches!(row["state"].as_str(), Some("open" | "disconnected"))))
 }
 
 /// The Figure Viewer a new Figure opens in: a new one, its window made as it is shown (v2: one per Figure).
@@ -1987,6 +1988,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::MadeSafe { request, failures }) => {
                     accepted["stop_all"] = if failures.is_empty() { json!({"state": "safe"}) } else { json!({"state": "not_safe", "failures": failures}) };
+                    workbench.made_safe();
                     presentation.reply(Reply::to(&request, if failures.is_empty() { Ok(Value::Null) } else { Err(format!("Not every output reported safe: {}", failures.join("; "))) }));
                 }
                 Event::UserEvent(AppEvent::ImageSaved { request, result }) => { if !closing { presentation.reply(Reply::to(&json!(request), result)); } }

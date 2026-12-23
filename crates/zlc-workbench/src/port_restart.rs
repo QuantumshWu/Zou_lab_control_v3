@@ -4,8 +4,8 @@
 //! Device Manager says it works, yet every open fails at CreateFile with ERROR_INVALID_FUNCTION or
 //! ERROR_GEN_FAILURE -- the class the one shared serial-open path calls `driver refused`
 //! (`zlc_pulse::serial::PortFault::Refused`, `zlc_atom.devices.SERIAL_FAULTS`). Restarting only the
-//! device node that owns the port clears it. Each open or resolve of a row on this computer carries
-//! the serial ports that would not open on its way ([`SerialFault`], `Event::SerialFaults`); a row
+//! device node that owns the port clears it. Each open, Reconnect or resolve of a row on this computer
+//! carries the serial ports that would not open on its way ([`SerialFault`], `Event::SerialFaults`); a row
 //! that met one refused offers `restart_serial_port`: the host restarts that node (Windows asks
 //! the operator to allow it), and the row then opens again as Apply opens it.
 use serde::{Deserialize, Serialize};
@@ -66,13 +66,14 @@ impl Event {
 }
 
 impl Workbench {
-    /// Serial faults an open or a resolve (`searched`) of row `id` met, kept with its open under way
-    /// (said before that open's outcome is: a resolve's go on with the open of what it found). They
-    /// are the row's on the ports it was looking on: an open's on the ports the row names or this
-    /// open takes; a search's on the free ports it probed. A fault an open meets on any other port
+    /// Serial faults an open (a Reconnect too) or a resolve (`searched`) of row `id` met, kept with its
+    /// open under way (said before that open's outcome is: a resolve's go on with the open of what it
+    /// found). They are the row's on the ports it was looking on: an open's on the ports the row names or
+    /// this open takes; a search's on the free ports it probed. A fault an open meets on any other port
     /// (a scan or another open in the same plugin process, beside it) is not this row's.
     pub(crate) fn serial_faults_met(&mut self, id: &str, faults: Vec<SerialFault>, searched: bool) {
-        let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Opening) else { return };
+        let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Opening || live.reconnecting) else { return };
+        let searched = searched && !live.reconnecting;
         let named: Vec<String> = self.resources_of(&live.entry).into_iter().chain(live.resources.iter().cloned()).collect();
         let Some(live) = self.devices.get_mut(id) else { return };
         for fault in faults.into_iter().filter(|fault| searched || named.contains(&format!("serial:{}", fault.port_name()))) {

@@ -1370,6 +1370,113 @@ mod tests {
         assert_eq!(workbench.apparatus_state()["action"], "shut_down", "nothing is left to apply");
     }
 
+    fn device(workbench: &Workbench, id: &str) -> Value { workbench.device_rows().into_iter().find(|row| row["instance_id"] == id).unwrap() }
+
+    fn lost(call: &str, error: &str) -> Event { Event::Disconnected { instance: "mot_camera".into(), call: call.into(), error: error.into() } }
+    fn back(changed: &[&str]) -> Event { Event::Reconnected { instance: "mot_camera".into(), changed: changed.iter().map(|text| (*text).to_owned()).collect() } }
+
+    /// An instrument that stops answering: its row says so and why, nothing starts on it, and nothing
+    /// asks it anything by itself -- Apply neither.
+    #[test]
+    fn a_disconnected_device_says_so_and_nothing_starts_on_it_until_it_is_back() {
+        let (_root, mut workbench, calls, mut host) = rig("link-lost", catalog());
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 2, &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "fields"), result: Ok(json!([
+            {"field": {"name": "gain", "type": "float", "label": "Gain", "default": 0.0}, "current": 1.0, "live_write": true, "dependency_group": ["gain"]}])) }, &mut host);
+        let why = "OSError: the handle is dead";
+        event(&mut workbench, lost("values", why), &mut host);
+        let row = device(&workbench, "mot_camera");
+        assert_eq!((&row["state"], &row["error"], &row["publishable"]), (&json!("disconnected"), &json!(why), &json!(false)));
+        let field = &row["fields"][0];
+        assert_eq!((&field["current"], &field["editable"], &field["status"]), (&json!(1.0), &json!(false), &json!("Disconnected")), "what was read stays, locked");
+        assert_eq!(workbench.apparatus_state()["report"], json!({"text": format!("mot_camera disconnected: {why}"), "severity": "error"}));
+        assert!(workbench.device_log("mot_camera", 1)[0].contains("disconnected at values: OSError: the handle is dead"), "{:?}", workbench.device_log("mot_camera", 1));
+        assert_eq!(device(&workbench, "sequencer")["state"], "open");
+        let refused = apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap_err();
+        assert!(refused.contains(&format!("mot_camera is disconnected ({why}); Reconnect it")), "{refused}");
+        assert!(apply(&mut workbench, &mut host, "publish_device", json!({"device": "mot_camera", "published": true})).unwrap_err().contains("disconnected"));
+        assert_eq!((count(&calls, "close mot_camera"), &workbench.apparatus_state()["action"]), (0, &json!("shut_down")), "it stays as it is, and Apply has nothing to do for it");
+
+        // Back: open, nothing left to say, and it can be used at once.
+        event(&mut workbench, back(&[]), &mut host);
+        let row = device(&workbench, "mot_camera");
+        assert_eq!((&row["state"], &row["error"], &row["fields"][0]["editable"]), (&json!("open"), &Value::Null, &json!(true)));
+        assert_eq!(workbench.apparatus_state()["report"], json!({"text": "mot_camera connected again", "severity": "task"}));
+        apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        assert_eq!(calls.borrow().1.len(), 1);
+    }
+
+    /// Reconnect: one device, on the operator's word, while nothing uses it; the row says what came of it.
+    #[test]
+    fn reconnect_touches_one_device_and_says_which_settings_it_has_not_kept() {
+        let (_root, mut workbench, calls, mut host) = rig("link-back", catalog());
+        let reconnects = |calls: &Rc<RefCell<Calls>>| calls.borrow().2.iter().filter(|(name, ..)| name == "reconnect").count();
+        let mut request = 40;
+        let mut ask = |workbench: &mut Workbench, host: &mut FakeHost| { request += 1; workbench.apply("reconnect_device", &json!({"device": "mot_camera"}), &Origin::Operator, request, host); request };
+        let answer = |workbench: &mut Workbench, request: u64| workbench.take_replies().into_iter().find(|(id, _)| *id == request).map(|(_, reply)| reply).expect("an answer");
+        let refused = ask(&mut workbench, &mut host);
+        assert_eq!(answer(&mut workbench, refused).unwrap_err(), "mot_camera is not disconnected");
+
+        // Device Control is open on it; the row's own edit waits for Apply.
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 2, &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "fields"), result: Ok(json!([])) }, &mut host);
+        apply(&mut workbench, &mut host, "edit_device", json!({"device": "mot_camera", "parameters": {"exposure_seconds": 0.05}})).unwrap();
+        event(&mut workbench, lost("tune gain", "OSError: dead"), &mut host);
+        let request = ask(&mut workbench, &mut host);
+        assert_eq!((reconnects(&calls), &device(&workbench, "mot_camera")["reconnecting"]), (1, &json!(true)));
+        let twice = ask(&mut workbench, &mut host);
+        assert_eq!((answer(&mut workbench, twice).unwrap_err().as_str(), reconnects(&calls)), ("mot_camera is reconnecting", 1));
+
+        // It did not open: still disconnected, with the new reason.
+        event(&mut workbench, lost("reconnect", "OSError: no such device"), &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "reconnect"), result: Err("OSError: no such device".into()) }, &mut host);
+        assert_eq!(answer(&mut workbench, request).unwrap_err(), "mot_camera did not reconnect: OSError: no such device");
+        let row = device(&workbench, "mot_camera");
+        assert_eq!((&row["state"], &row["error"], &row["reconnecting"]), (&json!("disconnected"), &json!("OSError: no such device"), &json!(false)));
+        assert_eq!(workbench.apparatus_state()["report"], json!({"text": "mot_camera did not reconnect: OSError: no such device", "severity": "error"}));
+
+        // It opened, not as it was: said, and Device Control shows it as it is now.
+        let before = calls.borrow().2.iter().filter(|(name, ..)| name == "fields").count();
+        let request = ask(&mut workbench, &mut host);
+        event(&mut workbench, back(&["Exposure 0.02 s -> 0.01 s"]), &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "reconnect"), result: Ok(json!({})) }, &mut host);
+        assert_eq!(answer(&mut workbench, request).unwrap(), json!({"device": "mot_camera"}));
+        let row = device(&workbench, "mot_camera");
+        assert_eq!((&row["state"], &row["pending"], &row["reconnecting"]), (&json!("open"), &json!("change"), &json!(false)));
+        assert_eq!(workbench.apparatus_state()["report"], json!({"text": "mot_camera connected again, with other settings: Exposure 0.02 s -> 0.01 s", "severity": "warning"}));
+        assert_eq!(calls.borrow().2.iter().filter(|(name, ..)| name == "fields").count(), before + 1);
+        assert_eq!((count(&calls, "close mot_camera"), count(&calls, "open mot_camera camera.virtual_mot")), (0, 1));
+
+        // Not under a run that has not ended yet; and here, where its cable is, though another computer uses it.
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        event(&mut workbench, lost("arm", "OSError: dead"), &mut host);
+        let refused = ask(&mut workbench, &mut host);
+        assert_eq!(answer(&mut workbench, refused).unwrap_err(), "mot_camera: not reconnected -- device is in use by camera_measurement");
+        event(&mut workbench, Event::RunFinished { run: "camera_measurement#1".into(), outcome: "failed".into(), error: None, generation: None }, &mut host);
+        workbench.devices.get_mut("mot_camera").unwrap().published = true;
+        ask(&mut workbench, &mut host);
+        assert_eq!(reconnects(&calls), 3);
+    }
+
+    /// What a tune read back is shown from what the device last said: its instrument is not read whole again.
+    #[test]
+    fn a_tune_and_another_unit_ask_the_instrument_nothing_more() {
+        let (_root, mut workbench, calls, mut host) = rig("tune-reread", catalog());
+        let last = |calls: &Rc<RefCell<Calls>>, op: &str| calls.borrow().2.iter().rev().find(|(name, ..)| name == op).cloned().unwrap();
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 2, &mut host);
+        let (_, ticket, params) = last(&calls, "fields");
+        assert_eq!(params, json!({"units": {}}), "the operator's reading asks the instrument");
+        event(&mut workbench, Event::Answered { ticket, result: Ok(json!([
+            {"field": {"name": "gain", "type": "float", "label": "Gain", "default": 0.0, "unit": "dB"}, "current": 1.0, "live_write": true, "dependency_group": ["gain"]}])) }, &mut host);
+        workbench.apply("tune_device", &json!({"device": "mot_camera", "field": "gain", "value": 2.0}), &Origin::Operator, 3, &mut host);
+        event(&mut workbench, Event::Answered { ticket: last(&calls, "tune").1, result: Ok(json!(2.0)) }, &mut host);
+        assert_eq!(last(&calls, "fields").2, json!({"units": {}, "reread": false}));
+        workbench.apply("read_device", &json!({"device": "mot_camera", "units": {"gain": "dB"}, "reread": false}), &Origin::Operator, 4, &mut host);
+        assert_eq!(last(&calls, "fields").2, json!({"units": {"gain": "dB"}, "reread": false}));
+    }
+
     #[test]
     fn simulation_rules_come_from_the_plugin_and_missing_declarations_preserve_saved_values() {
         let (_root, mut workbench, _calls, mut host) = rig("simulation-schema-owner", catalog());
@@ -1815,6 +1922,34 @@ mod tests {
         event(&mut wb, Event::Opened { instance: "sequencer".into(), working_point: json!({}) }, &mut host);
         assert_eq!(wb.apparatus_state()["report"]["text"], "COM10's USB device restarted · sequencer opened again · 1 device loaded · \
                    sequencer: board UART found on COM10, written into the apparatus -- Save to keep it");
+    }
+
+    /// A Reconnect that met its port refused offers the restart as an open does; the next try begins with none.
+    #[test]
+    fn a_reconnect_whose_port_was_refused_offers_the_restart() {
+        let (mut wb, calls, mut host) = ports_rig("refused-reconnect", &[("n100", "waveform.n100", json!({"port": "COM10"}))]);
+        apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
+        event(&mut wb, Event::Opened { instance: "n100".into(), working_point: json!({}) }, &mut host);
+        let gone = |call: &str, error: &str| Event::Disconnected { instance: "n100".into(), call: call.into(), error: error.into() };
+        let offered = |wb: &Workbench| { let row = wb.device_rows().remove(0); (row["state"].clone(), row["refused_ports"].clone()) };
+        event(&mut wb, gone("read", "SerialException: the port is gone"), &mut host);
+        assert_eq!(offered(&wb), (json!("disconnected"), json!([])));
+        wb.apply("reconnect_device", &json!({"device": "n100"}), &Origin::Operator, 7, &mut host);
+        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 31: A device attached to the system is not functioning)";
+        event(&mut wb, gone("reconnect", refused), &mut host);
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 31), fault("COM3", "driver refused", 1)],
+            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(refused.into()) }), &mut host);
+        assert_eq!(offered(&wb), (json!("disconnected"), json!(["COM10"])));
+        wb.apply("reconnect_device", &json!({"device": "n100"}), &Origin::Operator, 8, &mut host);
+        assert_eq!(offered(&wb).1, json!([]));
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 31)],
+            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(refused.into()) }), &mut host);
+        wb.take_replies();
+        assert_eq!(restart(&mut wb, &mut host, "n100", "COM10"), None);
+        event(&mut wb, Event::Answered { ticket: restart_asked(&calls).unwrap().0, result: Ok(json!({"outcome": "restarted", "node": r"USB\VID_1A86&PID_7523\5&2F0D1A6F&0&3"})) }, &mut host);
+        event(&mut wb, Event::Closed { instance: "n100".into(), error: None }, &mut host);
+        event(&mut wb, Event::Opened { instance: "n100".into(), working_point: json!({}) }, &mut host);
+        assert_eq!((offered(&wb), count(&calls, "open n100 waveform.n100")), ((json!("open"), json!([])), 2));
     }
 
     /// The lab's case: the board's named COM10 refused by its driver; looked for again, nothing answers
@@ -3140,8 +3275,8 @@ mod tests {
     #[test]
     fn only_the_latest_device_read_can_replace_its_fields() {
         let (_root,mut wb,calls,mut host)=rig("device-read-order",catalog());
-        wb.read_device("mot_camera",None,false,None).unwrap(); let old=asked(&calls,"fields");
-        wb.read_device("mot_camera",None,false,None).unwrap(); let fresh=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,true,None).unwrap(); let old=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,true,None).unwrap(); let fresh=asked(&calls,"fields");
         wb.on_event(Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
         wb.on_event(Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
         assert_eq!(wb.devices["mot_camera"].fields.as_ref().unwrap()["marker"],"fresh");
@@ -3265,6 +3400,7 @@ mod tests {
         }
         let endpoint = json!({"publisher":"camera-pc", "host":"192.0.2.1", "port":18859, "instance_id":"camera"});
         workbench.devices.get_mut("mot_camera").unwrap().working_point["remote"] = endpoint.clone();
+        event(&mut workbench, Event::Disconnected { instance: "basler".into(), call: "values".into(), error: "gone".into() }, &mut host);
         let old_endpoint = json!({"publisher":"old-pc", "host":"192.0.2.2", "port":18859, "instance_id":"camera"});
         event(&mut workbench, Event::Opened { instance: "old_remote".into(), working_point: json!({"state":"open", "snapshot":null,
             "snapshot_unavailable":"the publisher does not advertise snapshots; update the publishing computer", "remote":old_endpoint}) }, &mut host);

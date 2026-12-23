@@ -82,6 +82,12 @@ class RigolDg4000RfSource(ScpiGeneratorRfSource):
     FSK_NODE = "MOD:FSKey"
     LOAD_NODE = "IMPedance"
 
+    def _ask_identity(self) -> str:
+        identity = super()._ask_identity()
+        if not is_dg4000(identity):
+            raise RuntimeError(f"{self.config.resource} is no Rigol DG4000: it answered *IDN? with {identity!r}")
+        return identity
+
 
 __all__ = [
     "Dg4000Sighting",

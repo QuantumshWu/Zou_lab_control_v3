@@ -26,7 +26,8 @@ const discovered=[
 ];
 const device=(instance_id,role,type_id,family,more={})=>({instance_id,role,type_id,family,controls:[],state:'open',pending:null,error:null,claimed_by:[],physical_outputs:[],commands:[],published:false,publishable:true,...more});
 const devices=[device('camera','camera','camera.dcam','camera'),device('aod','aod','addressing.biaozhang_pxied01','addressing'),
-  device('dg4000','dg4000','waveform.dg4000','waveform',{held_by:'another client'})];
+  device('dg4000','dg4000','waveform.dg4000','waveform',{held_by:'another client'}),
+  device('trap','trap','waveform.dg4000','waveform',{state:'disconnected',error:'OSError: no such device',publishable:false})];
 const types=[{type_id:'camera.dcam',family:'camera',family_label:'Camera',addable:true,discoverable:true},
   {type_id:'addressing.biaozhang_pxied01',family:'addressing',family_label:'Addressing',addable:true,discoverable:true},
   {type_id:'waveform.dg4000',family:'waveform',family_label:'Waveform',addable:true,discoverable:true}];
@@ -76,6 +77,31 @@ try {
       const [title,detail]=[row.querySelector('.list-title'),row.querySelector('.list-detail')];
       assert(textTop(detail)>textTop(title),`${title.textContent}: its type not under its name`);
     }
+  });
+  const loadedRows=()=>[...view.root.querySelectorAll('.config-column.right .group')[1].querySelectorAll('.list-row')];
+  // Each button of a row by its words, and whether it can be pressed.
+  const buttons=row=>Object.fromEntries([...row.querySelectorAll('button')].map(button=>[button.textContent.trim()||'Remote',!button.disabled]));
+  const same=(found,wanted,what)=>assert(JSON.stringify(found)===JSON.stringify(wanted),`${what}: ${JSON.stringify(found)}`);
+  await check('a device whose instrument does not answer says so before its type, and why in its tooltip; Reconnect stands in Control\'s place',async()=>{
+    const row=loadedRows()[3],detail=row.querySelector('.list-detail');
+    assert(detail.textContent==='Disconnected · waveform.dg4000'&&detail.classList.contains('warning'),`detail ${detail.className}: ${detail.textContent}`);
+    assert(row.title.includes('OSError: no such device'),`tooltip ${row.title}`);
+    same(buttons(row),{Reconnect:true,Log:true,Close:true,Remote:false},'its buttons');
+    same(buttons(loadedRows()[0]),{Control:true,Log:true,Close:true,Remote:true},'an open device\'s');
+  });
+  await check('Reconnect asks for its one device and waits while it runs; connected again, the row is as any other: no button moves',async()=>{
+    const boxes=()=>loadedRows().map(row=>[...row.querySelectorAll('button')].map(button=>{const at=button.getBoundingClientRect();return [at.left,at.top,at.width];}));
+    const show=devices=>{ctx.latest={type:'state',apparatus,devices};view.update(ctx.latest);};
+    const stood=JSON.stringify(boxes());
+    [...loadedRows()[3].querySelectorAll('button')].find(button=>button.textContent.trim()==='Reconnect').click();
+    same(calls.at(-1),{action:'reconnect_device',device:'trap'},'sent');
+    show(devices.map(row=>row.instance_id==='trap'?{...row,reconnecting:true}:row));await frame();
+    same(buttons(loadedRows()[3]),{Reconnect:false,Log:true,Close:true,Remote:false},'while it runs');
+    assert(loadedRows()[3].querySelector('.list-detail').textContent==='Reconnecting · waveform.dg4000','what it does');
+    show(devices.map(row=>row.instance_id==='trap'?{...row,state:'open',error:null,publishable:true}:row));await frame();
+    same(buttons(loadedRows()[3]),{Control:true,Log:true,Close:true,Remote:true},'connected again');
+    assert(JSON.stringify(boxes())===stood,'the buttons moved');
+    show(devices);await frame();
   });
   await check('what looks right is checked: no texts overlap, every control\'s text centred, every control centred in its row (visual_invariants.js)',async()=>{
     await frame();await frame();

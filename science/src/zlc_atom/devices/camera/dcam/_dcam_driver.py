@@ -31,6 +31,8 @@ from zlc_atom.devices.vendor import resolve_vendor_file
 #: of an Init run on their own threads, so bringing the runtime up is one at
 #: a time.
 _PROCESS_DEVICE_COUNT: int | None = None
+#: The cameras open on it, and those being opened: it is not begun anew under one.
+_PROCESS_OPEN_CAMERAS = 0
 _PROCESS_RUNTIME_LOCK = threading.Lock()
 
 
@@ -43,6 +45,8 @@ def _release_process_runtime(dll: object) -> None:
 
 _DCAMERR_TIMEOUT = -2147483386
 _DCAMERR_ALREADY_INITIALIZED = -520093695
+#: DCAMERR_INVALIDPROPERTYID, DCAMERR_NOPROPERTY, DCAMERR_NOTSUPPORT: the camera has no such property.
+_DCAMERR_NO_SUCH_PROPERTY = (-2147481563, -2147481560, -2147479805)
 _DCAMCAP_START_SEQUENCE = -1
 _DCAMWAIT_CAPEVENT_FRAMEREADY = 0x0002
 
@@ -67,6 +71,7 @@ class DcamProperty(IntEnum):
     IMAGE_WIDTH = 4_325_904
     IMAGE_HEIGHT = 4_325_920
     IMAGE_ROW_BYTES = 4_325_936
+    SYSTEM_ALIVE = 16_711_696
 
 
 class DcamIdString(IntEnum):
@@ -95,6 +100,7 @@ class DcamValue(IntEnum):
     TRIGGER_POLARITY_POSITIVE = 2
     PIXEL_MONO8 = 1
     PIXEL_MONO16 = 2
+    SYSTEM_ALIVE_ONLINE = 2
 
 
 class DcamDriverError(RuntimeError):
@@ -359,7 +365,7 @@ class DcamSdkDriver:
         ]
         dll.dcamwait_start.restype = ctypes.c_int32
 
-    def initialize(self) -> bool:
+    def initialize(self, *, anew: bool = False) -> bool:
         """Make the process runtime available; return whether it started here.
 
         Started once and released at exit.  Every caller after the first is
@@ -368,11 +374,15 @@ class DcamSdkDriver:
         ALREADY_INITIALIZED and leaves the struct untouched, so a scan that
         ran while a camera was open used to read a zero out of memory nobody
         wrote and offer no cameras on a bench that has one.
+
+        ``anew`` brings a running one down first, unless a camera is open on
+        it: it counts its cameras as it comes up, and nothing says that one
+        left running sees a camera that was switched off come back.
         """
 
         global _PROCESS_DEVICE_COUNT
         with _PROCESS_RUNTIME_LOCK:
-            if _PROCESS_DEVICE_COUNT:
+            if _PROCESS_DEVICE_COUNT and (_PROCESS_OPEN_CAMERAS or not anew):
                 self._device_count = _PROCESS_DEVICE_COUNT
                 return False
             # A runtime that came up with no camera cannot have opened one,
@@ -401,10 +411,18 @@ class DcamSdkDriver:
         return self._device_count
 
     def open_device(self, index: int) -> "DcamSdkDevice":
+        global _PROCESS_OPEN_CAMERAS
         opened = _DcamDeviceOpen(index)
-        _checked("dcamdev_open", self._dll.dcamdev_open(ctypes.byref(opened)))
-        if not opened.handle:
-            raise RuntimeError("dcamdev_open returned an empty camera handle")
+        with _PROCESS_RUNTIME_LOCK:
+            _PROCESS_OPEN_CAMERAS += 1
+        try:
+            _checked("dcamdev_open", self._dll.dcamdev_open(ctypes.byref(opened)))
+            if not opened.handle:
+                raise RuntimeError("dcamdev_open returned an empty camera handle")
+        except BaseException:
+            with _PROCESS_RUNTIME_LOCK:
+                _PROCESS_OPEN_CAMERAS -= 1
+            raise
         return DcamSdkDevice(self._dll, opened.handle)
 
 
@@ -436,6 +454,21 @@ class DcamSdkDevice:
             self._dll.dcamdev_getstring(self._handle, ctypes.byref(request)),
         )
         return buffer.value.decode("ascii", errors="replace")
+
+    def answers(self) -> bool:
+        """Whether the camera behind this handle is there: DCAM's own word, or
+        an answer from a camera that does not have the property."""
+
+        try:
+            return int(self.get_property(DcamProperty.SYSTEM_ALIVE)) == DcamValue.SYSTEM_ALIVE_ONLINE
+        except DcamDriverError as error:
+            if error.code not in _DCAMERR_NO_SUCH_PROPERTY:
+                return False
+        try:
+            self.get_property(DcamProperty.EXPOSURE_TIME)
+        except DcamDriverError:
+            return False
+        return True
 
     def get_property(self, property_id: int) -> float:
         self._require_open()
@@ -593,6 +626,10 @@ class DcamSdkDevice:
         return bool(wait.event_happened & _DCAMWAIT_CAPEVENT_FRAMEREADY)
 
     def close(self) -> None:
+        """Release the handle.  One the driver refuses stays open, for another
+        try -- unless its camera is gone: nothing is left to release then."""
+
+        global _PROCESS_OPEN_CAMERAS
         if self._closed:
             return
         errors: list[BaseException] = []
@@ -605,14 +642,19 @@ class DcamSdkDevice:
             except BaseException as error:
                 errors.append(error)
             self._wait_handle = None
-        device_closed = False
         try:
             _checked("dcamdev_close", self._dll.dcamdev_close(self._handle))
         except BaseException as error:
-            errors.append(error)
+            if self.answers():
+                errors.append(error)
+            else:
+                self._closed = True
+                errors.clear()
         else:
-            device_closed = True
-        self._closed = device_closed
+            self._closed = True
+        if self._closed:
+            with _PROCESS_RUNTIME_LOCK:
+                _PROCESS_OPEN_CAMERAS -= 1
         if errors:
             primary = errors[0]
             for secondary in errors[1:]:

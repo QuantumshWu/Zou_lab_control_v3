@@ -201,6 +201,12 @@ class ZishuDaq4211WaveformSource:
     def identity(self) -> str:
         return f"zishu-daq:{self.config.serial}"
 
+    def connected(self) -> bool:
+        """Whether the card is attached and answers (``zlc_plugin.link``); a question it does not take raises."""
+
+        self._daq.get_int(self.config.serial, ADC_MODULE, "Frequency")
+        return self.config.serial in self._daq.device_serials()
+
     @property
     def outputs(self) -> tuple[WaveformOutput, ...]:
         return self._outputs

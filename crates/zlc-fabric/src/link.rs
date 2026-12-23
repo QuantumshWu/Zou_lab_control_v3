@@ -31,6 +31,8 @@ pub struct Attached {
     /// What the device said of itself at its open there (`device_info`); Null when it says nothing
     /// (or the publisher is older than this word).
     pub device_info: Value,
+    /// Why its instrument is not there, when it is not now.
+    pub away: Option<String>,
 }
 
 /// Who announces a watched server: the instance it is there, and the computer.
@@ -101,7 +103,8 @@ impl Link {
             Ok(Attached { descriptor, role: value["role"].as_str().unwrap_or("").to_owned(), tunable: value["tunable"] == true,
                           snapshot: value["snapshot"].as_bool(),
                           reads: serde_json::from_value(value["reads"].clone()).map_err(|error| format!("the publisher's reads: {error}"))?,
-                          publisher: value["publisher"].as_str().unwrap_or("").to_owned(), device_info: value["device_info"].clone() })
+                          publisher: value["publisher"].as_str().unwrap_or("").to_owned(), device_info: value["device_info"].clone(),
+                          away: value["away"].as_str().map(str::to_owned) })
         });
         match attached {
             Ok(attached) => { link.note(format!("FABRIC LINKED device={} at {}:{} publisher={}", link.0.instance, link.0.host, link.0.port, attached.publisher)); Ok((link, attached)) }
@@ -129,9 +132,9 @@ impl Link {
         *lock(&self.0.lost) = Some(Box::new(lost));
     }
 
-    /// What the device says for itself on the publishing core (its `device.notice`
-    /// and `device.log`), as the plugin protocol's events: this core hears them
-    /// as from a device of its own.
+    /// What the device says for itself on the publishing core (its `device.notice`,
+    /// `device.log` and `device.link`), as the plugin protocol's events: this core
+    /// hears them as from a device of its own.
     pub fn on_event(&self, told: impl Fn(&str, &Value, Vec<Arc<Lend>>) + Send + Sync + 'static) { *lock(&self.0.told) = Some(Box::new(told)); }
 
     /// Where it is reached, for the operator.
@@ -236,7 +239,12 @@ impl Link {
         while Instant::now() < until {
             if !matches!(lock(&self.0.state).status, Status::Relinking) { return; }
             match self.connect() {
-                Ok(_) => { self.note(format!("FABRIC RELINKED device={} at {}:{}", self.0.instance, self.0.host, self.0.port)); return; }
+                Ok(answer) => {
+                    self.note(format!("FABRIC RELINKED device={} at {}:{}", self.0.instance, self.0.host, self.0.port));
+                    // What the device said of its instrument meanwhile, nobody here heard.
+                    if let Some(told) = lock(&self.0.told).as_ref() { told("device.link", &json!({"state": "now", "away": answer["away"]}), Vec::new()); }
+                    return;
+                }
                 Err(error) => last = error,
             }
             std::thread::sleep(pause.min(until.saturating_duration_since(Instant::now())));

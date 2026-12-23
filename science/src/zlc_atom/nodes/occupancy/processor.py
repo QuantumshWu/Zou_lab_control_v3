@@ -22,10 +22,11 @@ from zlc_data import (
     owned_snapshot_from_arrays,
 )
 from zlc_data.value import dataset_validity_storage
-from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, journal
+from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, PluginError, journal
 from zlc_data.point_overlay import IMAGE_POINT_OVERLAY_CONTRACT, IMAGE_POINT_OVERLAY_GEOMETRY_RECORD, image_point_overlay_geometry
 
 from zlc_atom.nodes._framework.frames import REST, assign_frames, canonical_frames, check_claims, claim_names
+from zlc_atom.nodes._framework.records import recorded_camera
 from zlc_atom.nodes.calibration import ReadoutModelKind, TrapCalibration
 from zlc_atom.nodes.calibration.calibration import (
     acquisition_cautions, classify_threshold, reads_photoelectrons, refuse_other_count_scale,
@@ -196,15 +197,18 @@ class OccupancyProcessor:
         #: Which calibration reads each frame, per frame count seen.
         self._entries: dict[int, tuple[int, ...]] = {}
         self.source_signal = None if source_signal is None else str(source_signal).strip()
-        #: The run this processor follows for, and the cautions said in it.
+        #: The run this processor follows for, the cautions said in it, and the camera behind
+        #: its source's frames where the source names none (``_camera``; None: not looked up yet).
         self._context: object | None = None
         self._cautions_said: list[str] = []
+        self._camera_behind: Mapping[str, object] | None = None
 
     def bind_run(self, context: object) -> None:
         """The run whose node says what this processor cautions (``tell_acquisition_cautions``)."""
 
         self._context = context
         self._cautions_said = []
+        self._camera_behind = None
 
     @property
     def model_kind(self) -> ReadoutModelKind:
@@ -244,6 +248,24 @@ class OccupancyProcessor:
                     f"is placed against {expected}"
                 )
 
+    def _camera(self, source: object) -> Mapping[str, object]:
+        """The working point of the camera that took these frames, as recorded: by the run they come
+        from, or -- a scan or a derive carries frames of a camera it does not drive -- by the run that
+        acquired them, which is one for the whole of this run and so looked up once."""
+
+        _key, facts = recorded_camera(({"run_record": source.run_record, "event_record": source.event_record},))
+        if facts or self._context is None:
+            return facts
+        if self._camera_behind is None:
+            try:
+                read = self._context.read(source.name, mode="event")
+                # A source started again since then has another run's frames behind it.
+                same = read.key["generation"] == source.key["generation"]
+            except PluginError:  # it holds no event any more
+                same = False
+            _key, self._camera_behind = recorded_camera(read.lineage if same else ())
+        return self._camera_behind
+
     def _place_against_the_frames(self, source: object) -> None:
         """Place every calibration on the crop these frames cover, in their unit.
 
@@ -256,15 +278,13 @@ class OccupancyProcessor:
         had moved read every site off by the move, or classified counts by
         thresholds trained in photoelectrons.  The record still says what the
         frames cannot: the shape of the whole sensor, and the exposure and
-        readout the camera read back for them.
+        readout the camera read back for them (``_camera``).
         """
 
         self.placed = tuple(reading.calibration for reading in self.readings)
         schema = source.snapshot.block.schema
         self._refuse_a_different_unit(schema.value_schema.value_unit)
-        snapshots = source.run_record.get("device_snapshots")
-        camera = snapshots.get("camera") if isinstance(snapshots, Mapping) else None
-        camera = camera if isinstance(camera, Mapping) else {}
+        camera = self._camera(source)
         # An exposure that cuts the light window a calibration was trained on,
         # or a readout that counts otherwise, is said once a run and read anyway.
         # A readout that changes what a count is worth is refused, as another unit is.

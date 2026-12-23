@@ -379,6 +379,11 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   (`tests/simulated_runs.py`) open the simulated world, board, site camera and SLM through
   their own factories; the core's pulse commands play each FIRE into the world. A run this
   computer cannot make (the rearrangement's analysis needs CuPy) is named with its reason.
+- (c2) Every task node that plays pulses and waits for their frames ends with the board's own
+  fault as soon as the board reports it, never with the frames that then do not come:
+  `PulseBoard.triggers(capture, command_id)` (`_framework/pulse.py`) binds a capture to its FIRE. A
+  board that only could not be read ends nothing: the frames are waited for, and ones that do not
+  come are said together with it.
 - (d) A device type names known capabilities and its adapter offers each contract's
   methods (d1), keeps each contract call's `timeout` (d2) and gives every numeric knob a
   unit (`count` for a count) (d3: a simulated type opened by the plugin host, a hardware
@@ -386,14 +391,18 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   in the test fails).
 A device type may name adapter calls its adapter answers concurrently
 (`DeviceType(concurrent=(...))`, descriptor `concurrent`): an `spi` request for a
-named method, a `command` of a named command, or `make_safe` when it is named, runs
-on its own thread, beside the lane. An SLM's `play_phase_sequence`
+named method or a `command` of a named command runs on its own thread, beside the
+lane. `make_safe` always does, for every device type: Stop all never waits for the
+call the lane is in, so an adapter whose instrument takes one message at a time
+hands it over between two of them (`zlc_atom.devices.Turns`). A call that goes on after such a
+Stop asks `zlc_plugin.link.not_after_stop()` where it comes to switch an output on or to start a
+motion, holding the lock its Stop takes too: it is `cancelled` there. An SLM's `play_phase_sequence`
 holds the lane for the whole movie while the caller streams `submit_phase_frame`
 and may `cancel_phase_sequence`; a callable (v2's `stop_requested`) cannot cross
 processes, so the caller cancels instead. A motion axis's `tune` of its position
-holds the lane until the stage stops; its `stop` command and Stop all's `make_safe`
-are concurrent, so they reach the controller during the move, which then reports
-where it stopped (`zlc_atom/devices/motion/contract.py`).
+holds the lane until the stage stops; its `stop` command (concurrent) and Stop all's
+`make_safe` reach the controller during the move, which then reports where it
+stopped (`zlc_atom/devices/motion/contract.py`).
 
 ## 5. Operations
 
@@ -405,9 +414,11 @@ excluded}`, for example `{"op": "resolve", "p": {"type_id": "waveform.wheeltec_n
 streaming on COM5 (passed over COM3: bound)"}`.
 
 Core -> plugin requests (each names its `instance`): `hello`, `open`, `configure`,
-`close`, `exit`, `ping`, `spi {method, args, kwargs}` (call the open device's
+`close`, `reconnect` (section 7), `exit`, `ping`, `spi {method, args, kwargs}` (call the open device's
 adapter; `get:<name>` reads a property), `command {name, params}` (section 8),
-`fields {units?}` / `tune {field, value, unit?}` / `values` (the tunable quartet), `snapshot {units?}`
+`fields {units?, reread?}` / `tune {field, value, unit?}` / `values` (the tunable quartet; `reread:
+false`: the fields as the device last said them, what its own tune just read back or another unit of
+them, its instrument not asked again), `snapshot {units?, within_ms?}`
 (the device's configured state for an acquisition, below), `make_safe
 {output}`, `publish {published}` (Remote of a type that `announces`: section 10), `query {name, values?, devices?, resources?, source?, output_name?,
 installation?}` (the facts by name; the SDK calls the v2 callable with them in v2's
@@ -444,7 +455,11 @@ adapter's own `snapshot()` when provided, otherwise the tunable quartet returns
 recorded in that unit only, converted by the device's own conversion when it has
 one (an RF level into its load). The native sequencer includes its loaded program
 and pulse. Missing support, busy devices, read errors and timeouts remain explicit
-`unavailable` values. The 2 s budget includes the local pipe writer; at most one
+`unavailable` values. The 2 s budget includes the local pipe writer. `within_ms` is
+what the core gives the answer of it (four fifths): an adapter whose `snapshot` takes
+`within` (seconds) and whose instrument cannot be asked again in that time -- a slow
+one, or one busy with another request -- answers what it last said or was set to, with
+`read_at` (UTC), when it last read them all: none is older. An answer read now carries none. At most one
 snapshot per device is in flight. Expired unsent requests are cancelled; a partially
 written local frame completes and its late answer is dropped. Snapshot timeouts
 never mark an otherwise responsive device failed or take its owner. Explicit host
@@ -509,6 +524,9 @@ long after the command that started it; a device editor's state, named after its
 for `slm-editor:<device>`, `addressing_editor` for `addressing-editor:<device>`, whose page is given the
 value whole as its section `addressing_editor {device, notice}`). SDK: `zlc_plugin.notifier()` inside a device
 command gives the instance's `Notifier`, callable from any thread while that device is open.
+`device.link {instance, state, ...}`: an open device's instrument stopped answering (`state: "lost"`, `error`,
+at `call`; `call: "reconnect"`: it did not open again), or is connected again (`state: "back"`; `changed`: its
+settings that differ, one text each), section 7.
 And `journal {lines: [{us, src, ev, facts}]}`: what a plugin says for the application's flight
 journal (`zlc_core::journal`, the last hour of commands, runs, board commands, publications and
 drawn reads, exported by `export_diagnostics`) -- a camera frame arriving, a capture armed or
@@ -933,7 +951,7 @@ time and whether it is this application's, in the error's message, as
 `error.holders` (`{processes, uninspected}`), in the session journal's
 `device_open` line and in the device's log.
 
-An `open` or `resolve` carries each serial port that would not open on its way,
+An `open`, `reconnect` or `resolve` carries each serial port that would not open on its way,
 beside its answer or in its error, as `serial_faults: [{port, fault, code}]`
 (`fault` the shared class: `not present`, `in use by another program`,
 `driver refused`, `refused`). Every serial open goes through
@@ -990,9 +1008,40 @@ stuck as a whole: the core terminates it. Process exit (stdout EOF) is detected
 immediately; every instance in the process then fails with the exit code and the
 last stderr lines as the reason, and each can be opened again.
 
+**An instrument that goes away.** A session with an instrument can end under an open
+device: a cable is out for a moment, a USB hub resets, the instrument is switched off
+and on. The SDK's host answers for that, once for every device type (`host.Instance`,
+`zlc_plugin.link`); an adapter only says what nobody else can, each optional:
+`connected()`, whether its instrument answers its simplest question (asked after a call
+failed, never of a device at rest); `known_settings()`, what the device was last set to,
+from memory; and `session_settings`, those a new session starts as the row says, which
+the host puts back (`restore(name, value)`, or `tune`).
+
+- A call that fails, a timeout too, is answered with its error when the instrument
+  still answers. Else the device is *disconnected*: the host closes the dead session and
+  fails that call and every later one with the reason, asking the instrument nothing. It
+  never opens the device again by itself: an instrument that was gone may have lost its
+  power, or be another one, and that is the operator's to look at.
+- `reconnect` (the Device Manager's Reconnect) opens it again as its row did, refuses
+  another instrument (`device_info`: vendor, model, serial, a controller's stage), puts back what a
+  new session starts without, and says which settings are not what they were. It sets none of those,
+  moves no stage and switches no output on. It is one try: a failed one leaves the device
+  disconnected with the new reason. Of a device that is connected it does nothing.
+- A Stop (`make_safe`, a command or method called stop) is the one request that opens a
+  disconnected device unasked, once: the output it is to switch off may still be on. That is also
+  the `make_safe` of a device another computer has let go of (below): nobody there watches it now.
+
+The core is told (`device.link`; `HostEvent::Disconnected`, `Reconnected`). The workbench
+shows the row as `disconnected` and refuses a start that needs it; a run on it ends by its
+own call that failed. A device whose adapter has no `connected` is never disconnected, its
+failed calls stand for themselves: a virtual device, a card in the computer, a client that
+mends its own link.
+
 Stop all (core, `zlc_core::control::SafeActions`): on open the core registers every
 declared physical output; the safe action is `make_safe {output}` to the plugin
-(deadline 2 s), which calls the adapter's `make_safe(output)`. `stop_all` runs every
+(deadline 10 s, beside the lane), which calls the adapter's `make_safe(output)`. A tune, a
+command or a setting call that was still waiting when the Stop came is not done after it
+(`cancelled`). `stop_all` runs every
 one and is never refused. A device that fails or hangs is that device's error state
 (v2): the runs that claim it stop with the error, nothing else is touched, and
 `apply_devices` reopens it. A plugin process that exits takes every instance in it
@@ -1131,8 +1180,8 @@ descriptor, endpoint, tunable)`: the instance has the publisher's descriptor,
 its outputs join the using core's Stop all (made safe through the link), its
 commands the catalogue, and runs claim it like a local device. Only the
 instance ops travel (`spi`, `fields`, `tune`, `values`, `snapshot`, `command`, `make_safe`,
-plus `attach`/`detach`/`list`), with the same params and replies as here, and
-what the device says for itself: its `device.notice` and `device.log` go to the
+`reconnect`, plus `attach`/`detach`/`list`), with the same params and replies as here, and
+what the device says for itself: its `device.notice`, `device.log` and `device.link` go to the
 core using it (`lend_out`'s forward, an `evt` frame with its blocks), which hears
 them as its own device's (`PluginHost::remote_event`) -- an SLM Editor's draft and
 pictures reach the window of the core that opened it.
@@ -1145,7 +1194,9 @@ lands where its node and the Runtime read it without another copy. A
 connection opens with `hello` (version 5 and the machine; another version is
 refused by name); both sides beat every 2 s and a peer silent for 6 s is gone.
 The device attach reply carries its declared `reads` alongside `tunable`;
-the receiving core preserves both for draft and run proxies. Its optional
+the receiving core preserves both for draft and run proxies. Its `away` is why
+the device's instrument is not there, null while it is: a core that attaches, or
+attaches again after a break, has not heard the device say it. Its optional
 `snapshot` boolean describes the owner's actual open adapter, rather than
 guessing support from the device type or tunable status. Adding it and the
 snapshot operation is backward compatible with existing fabric version 5

@@ -6,6 +6,7 @@
       "readers": [
         "crates/zlc-desktop/src/record.rs",
         "science/src/zlc_plugin/context.py",
+        "science/src/zlc_atom/nodes/_framework/records.py",
         "crates/zlc-workbench/src/scan/execution.rs"
       ]
     },
@@ -43,7 +44,8 @@
       "owner": "slm_feedback candidate outputs (slm_feedback/task.py); slm_rearrangement, each output as its capture stood (slm_rearrangement/task.py)",
       "purpose": "the devices as they stood for this event (the SLM's command and mapping revisions)",
       "readers": [
-        "crates/zlc-desktop/src/record.rs"
+        "crates/zlc-desktop/src/record.rs",
+        "science/src/zlc_atom/nodes/_framework/records.py"
       ]
     },
     "image_point_overlay_geometry": {

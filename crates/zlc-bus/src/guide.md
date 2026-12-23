@@ -52,12 +52,16 @@ closes what it removes; `apparatus.action` says whether it would Init, Apply or 
 asynchronous: wait for `devices[i].state` to be `open` (or `failed`, with `error`), e.g.
 `wait_for {tool: "get_state", arguments: {sections: ["devices"]}, path: ["devices", 0, "state"], equals: "open"}`.
 A failed device does not stop the others; the operator may keep rows that cannot open here on purpose.
+`disconnected` is an open device whose instrument stopped answering (`error`): nothing starts on it, and nothing
+opens it again by itself. `reconnect_device {device}` does, once the instrument is back: `apparatus.report` says
+which settings it has not kept (its power was off); they are not set for you.
 `use_template {template: "virtual"}` fills the draft with the simulated bench.
 
 Device Control: `read_device {device}` reads `devices[i].fields` (readback, limits, `editable` and the
 `reason` when not). `tune_device {device, field, value, unit?}` applies one field; its reply holds the
 readback. A field a running node protects is refused; an unprotected live-safe field of a held device needs
-the operator's `accept_device_risk`. `read_device {units: {field: "MHz"}}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's unit.
+the operator's `accept_device_risk`. `read_device {units: {field: "MHz"}}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's unit;
+with `reread: false` it answers from the last reading, asking a slow instrument nothing.
 Commands a device type declares appear as `<instance>__<command>` tools while it is open
 (an id outside letters, digits and `_` is spelled `<letters>-<hash>`; `get_state` devices list each row's tool names).
 `get_device_log {device}` is its plugin's log.

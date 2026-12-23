@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 
 from zlc_atom.devices import visa
+from zlc_atom.devices.rf.contract import FREQUENCY_FIELD
 from zlc_atom.devices.rf.scpi_generator import ScpiGeneratorConfig, ScpiGeneratorRfSource
 from zlc_atom.devices.visa import PROBE_TIMEOUT_SECONDS, VisaResources
 
@@ -49,6 +50,14 @@ def discover_tfg2934a(
     )
 
 
+def _is_number(answer: str) -> bool:
+    try:
+        float(answer)
+    except ValueError:
+        return False
+    return True
+
+
 class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
     CHANNELS = ("ch1", "ch2", "ch3", "ch4")
     FSK_NODE = "FSKey"
@@ -67,6 +76,12 @@ class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
             _LOG.info("%s does not answer *IDN?: %s", self.config.resource, error)
             identity = ""
         return identity or self.config.resource
+
+    def connected(self) -> bool:
+        if self.identity != self.config.resource:
+            return super().connected()
+        # Any number passes for this answer, the late one of another question too.
+        return self._link.answers(self._question("ch1", FREQUENCY_FIELD)[0], _is_number, telling=False)
 
     def device_info(self) -> dict[str, str]:
         if self.identity == self.config.resource:

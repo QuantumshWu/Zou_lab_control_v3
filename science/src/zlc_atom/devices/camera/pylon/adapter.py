@@ -150,6 +150,8 @@ class PylonCameraAdapter:
         self._configured = False
         self._monitor_mode = False
         self._working_point: CameraWorkingPoint | None = None
+        #: The window the sensor last said it reads, the whole sensor's too.
+        self._roi_xywh: tuple[int, int, int, int] | None = None
         self._exposure_step_seconds: float | None = None
         self._requested_settings: dict[str, object] = {}
 
@@ -247,6 +249,34 @@ class PylonCameraAdapter:
                 if callable(read):
                     facts[name] = read()
         return facts
+
+    @_serialized
+    def connected(self) -> bool:
+        """Whether the camera answers on this handle (``zlc_plugin.link``)."""
+
+        if self._camera is None or self._camera.IsCameraDeviceRemoved():
+            return False
+        # Verify, IgnoreCache: an exposure pylon remembers would answer for a camera that is gone.
+        self._camera.ExposureTime.GetValue(False, True)
+        return True
+
+    #: ``open`` writes all of them as the row says.
+    session_settings = ("exposure_seconds", "roi_xywh", "gain")
+
+    def known_settings(self) -> dict[str, object]:
+        return {
+            "exposure_seconds": self.config.exposure_seconds,
+            "roi_xywh": self._roi_xywh,
+            "gain": self.config.gain_db,
+        }
+
+    def restore(self, name: str, value: object) -> None:
+        """Put one of ``session_settings`` back as it stood."""
+
+        if name == "gain":
+            self.tune(name, value)
+        else:
+            {"exposure_seconds": self.set_exposure_seconds, "roi_xywh": self.set_roi}[name](value)
 
     def close(self) -> None:
         primary: BaseException | None = None
@@ -645,10 +675,11 @@ class PylonCameraAdapter:
         top, left = point.roi_origin_yx
         height, width = point.roi_shape_yx
         whole_sensor = (top, left) == (0, 0) and (height, width) == point.sensor_shape_yx
+        self._roi_xywh = (left, top, width, height)
         self.config = replace(
             self.config,
             exposure_seconds=point.exposure_seconds,
-            roi_xywh=None if whole_sensor else (left, top, width, height),
+            roi_xywh=None if whole_sensor else self._roi_xywh,
         )
         self._working_point = point
         return point
@@ -826,6 +857,9 @@ class PylonCameraAdapter:
         )
         result = self._camera.RetrieveResult(timeout_ms, _timeout_handling())
         if result is None or not result.IsValid():
+            # A camera waiting for its trigger is quiet; so is one that is gone.
+            if self._camera.IsCameraDeviceRemoved():
+                raise RuntimeError(f"Basler camera {self.config.serial!r} was disconnected")
             return
         try:
             if not result.GrabSucceeded():

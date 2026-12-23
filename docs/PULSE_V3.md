@@ -154,7 +154,9 @@ plainly). `pulse_wait_done` refuses, instead of answering `{done: false}`
 forever, a FIRE that can no longer report: its report already taken, the board
 made safe (Stop, stop_all, a SAFE elsewhere on a remote board), another FIRE sent
 since, or one this board never sent. A waiter blocked on a FIRE that Stop ends is
-answered at once.
+answered at once. A FIRE whose board could not be read to its end is told with
+`status: unread` and why in `fault`: nothing was said of a failure, and it may
+still play.
 
 ## SAFE
 

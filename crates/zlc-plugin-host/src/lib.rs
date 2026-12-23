@@ -223,6 +223,22 @@ pub enum HostEvent {
     Notice { instance: String, name: String, value: Value, lent: Lent },
     /// A line of a device's own log (its code's narration, `device.log`).
     DeviceLog { instance: String, line: String },
+    /// An open device's instrument stopped answering (`error`, at `call`), or did not open again at the
+    /// operator's Reconnect (`call` "reconnect"): nothing is asked of it until one does (`device.link`).
+    Disconnected { instance: String, call: String, error: String },
+    /// A device is connected again; `changed`: its settings that are not what they were.
+    Reconnected { instance: String, changed: Vec<String> },
+}
+
+/// What a device's `device.link` event says of its instrument.
+fn link_event(instance: String, params: &Value) -> Option<HostEvent> {
+    let text = |name: &str| params[name].as_str().unwrap_or("").to_owned();
+    match params["state"].as_str()? {
+        "lost" => Some(HostEvent::Disconnected { instance, call: text("call"), error: text("error") }),
+        "back" => Some(HostEvent::Reconnected { instance,
+            changed: params["changed"].as_array().into_iter().flatten().filter_map(|text| text.as_str().map(str::to_owned)).collect() }),
+        _ => None,
+    }
 }
 
 /// A plugin's answer and the holds on the blocks it lent.
@@ -379,6 +395,8 @@ struct Instance {
     /// Handed to another core (`lend_out`): nothing here may use it until taken
     /// back, and what it says for itself goes to that core.
     published: Option<Forward>,
+    /// Why its instrument is not there, while it is not (`device.link`).
+    away: Option<String>,
     local_requests: Arc<std::sync::atomic::AtomicUsize>,
     run: Option<RunState>,
 }
@@ -391,7 +409,7 @@ impl Drop for LocalRequest {
 }
 
 /// Where a device lent to another core says what it says for itself
-/// (`device.notice`, `device.log`): the event's op, params and the blocks its arrays are on.
+/// (`device.notice`, `device.log`, `device.link`): the event's op, params and the blocks its arrays are on.
 pub type Forward = Arc<dyn Fn(&str, &Value, Vec<Arc<Lend>>) + Send + Sync>;
 
 fn published_refusal(instance: &str) -> CallError {
@@ -473,7 +491,10 @@ const CALL_DEADLINE: Duration = Duration::from_secs(120);
 const LOST_RELEASE: Duration = Duration::from_secs(10);
 /// How long an instance may take to close when the application ends.
 const SHUTDOWN_CLOSE: Duration = Duration::from_secs(3);
-const SAFE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long Stop all waits for an output's answer. A device answers beside whatever else it does
+/// (PLUGIN_PROTOCOL §4), so this only has to cover the instrument itself: the slowest takes 0.3 s
+/// for a message, behind the one it is at.
+const SAFE_DEADLINE: Duration = Duration::from_secs(10);
 /// A retiring process is asked to exit within this, then given as long again before it is killed.
 const RETIRE_ASK: Duration = Duration::from_secs(5);
 /// How long a successor waits for an earlier process of its key to be gone: a retiring
@@ -613,10 +634,10 @@ impl PluginHost {
     /// Admit a device instance served by `endpoint` (another core's published
     /// device) under `descriptor`, the type it has there: its outputs join this
     /// core's Stop all (made safe through the endpoint), its commands the catalogue; `device_info` is
-    /// what it said of itself at its open there.
+    /// what it said of itself at its open there, `away` why its instrument is not there now, if it is not.
     #[allow(clippy::too_many_arguments)]
     pub fn attach(&self, instance: &str, descriptor: TypeDescriptor, endpoint: Arc<dyn Endpoint>, tunable: bool, snapshot: bool, reads: Vec<String>,
-                  device_info: Value) -> Result<(), CallError> {
+                  device_info: Value, away: Option<String>) -> Result<(), CallError> {
         if !descriptor.is_device() { return Err(CallError::new(ErrorKind::Invalid, format!("{} is not a device type", descriptor.type_id))); }
         named(instance)?;
         {
@@ -624,7 +645,9 @@ impl PluginHost {
             if state.closed { return Err(CallError::lost("the plugin host is closed")); }
             if state.instances.contains_key(instance) { return Err(CallError::new(ErrorKind::Refused, format!("{instance} is already open"))); }
         }
-        self.inner.admit(instance, Arc::new(descriptor), Serving::Remote(endpoint), tunable, snapshot, reads, device_info)
+        self.inner.admit(instance, Arc::new(descriptor), Serving::Remote(endpoint), tunable, snapshot, reads, device_info)?;
+        if let Some(entry) = self.inner.state.lock().unwrap().instances.get_mut(instance) { entry.away = away; }
+        Ok(())
     }
 
     /// The type an open instance has (a remote device's is its publisher's).
@@ -641,6 +664,12 @@ impl PluginHost {
     }
     pub fn reads(&self, instance: &str) -> Vec<String> {
         self.inner.state.lock().unwrap().instances.get(instance).map(|entry| entry.reads.clone()).unwrap_or_default()
+    }
+
+    /// Why an open device's instrument is not there, while it is not: what another core that takes
+    /// the device now is told (`remote_event` tells it what comes after).
+    pub fn away(&self, instance: &str) -> Option<String> {
+        self.inner.state.lock().unwrap().instances.get(instance).and_then(|entry| entry.away.clone())
     }
 
     /// A device whose other computer is gone for good (zlc-fabric decides: it withdrew
@@ -671,8 +700,8 @@ impl PluginHost {
     }
 
     /// A device another core publishes said something for itself (zlc-fabric
-    /// carries its `device.notice` and `device.log`): told here as if it were
-    /// this core's own device.
+    /// carries its `device.notice`, `device.log` and `device.link`): told here as
+    /// if it were this core's own device.
     pub fn remote_event(&self, instance: &str, op: &str, params: &Value, lends: Vec<Arc<Lend>>) {
         let remote = self.inner.state.lock().unwrap().instances.get(instance).is_some_and(|entry| matches!(entry.serving, Serving::Remote(_)));
         if !remote { return; }
@@ -680,6 +709,13 @@ impl PluginHost {
         match op {
             "device.notice" => (self.inner.events)(HostEvent::Notice { instance: instance.to_owned(), name: text("name"), value: params["value"].clone(), lent: Lent(lends) }),
             "device.log" => (self.inner.events)(HostEvent::DeviceLog { instance: instance.to_owned(), line: text("line") }),
+            // Attached again after a break: how its instrument stands, said when that is news here.
+            "device.link" if params["state"] == "now" => match (params["away"].as_str(), self.away(instance)) {
+                (Some(error), None) => self.inner.linked(instance, &json!({"state": "lost", "call": "attach", "error": error})),
+                (None, Some(_)) => self.inner.linked(instance, &json!({"state": "back"})),
+                _ => {}
+            },
+            "device.link" => self.inner.linked(instance, params),
             _ => {}
         }
     }
@@ -820,11 +856,19 @@ impl PluginHost {
         }
     }
 
-    /// Refused while a run claims `instance` or another core holds it.
-    fn admit_local(&self, instance: &str, unclaimed: bool) -> Result<LocalRequest, CallError> {
+    /// Refused while a run claims `instance` (when `unclaimed` is asked) or another core holds it.
+    fn admit_local(&self, instance: &str, unclaimed: bool) -> Result<LocalRequest, CallError> { self.admit_if(instance, unclaimed, |entry| entry.published.is_none()) }
+
+    /// The operator's Reconnect of a device no run here holds. One another core holds is that core's to
+    /// use, but not while its instrument is gone: nobody can then, and its cable is on this computer.
+    fn admit_reconnect(&self, instance: &str) -> Result<LocalRequest, CallError> {
+        self.admit_if(instance, true, |entry| entry.published.is_none() || entry.away.is_some())
+    }
+
+    fn admit_if(&self, instance: &str, unclaimed: bool, ours: impl Fn(&Instance) -> bool) -> Result<LocalRequest, CallError> {
         let state = self.inner.state.lock().unwrap();
         let entry = state.instances.get(instance).ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not open")))?;
-        if entry.published.is_some() { return Err(published_refusal(instance)); }
+        if !ours(entry) { return Err(published_refusal(instance)); }
         if unclaimed { if let Some((run, _)) = entry.claims.first() { return Err(CallError::new(ErrorKind::NotClaimed, format!("{instance} is claimed by run {run}"))); } }
         entry.local_requests.fetch_add(1, Ordering::AcqRel);
         Ok(LocalRequest(entry.local_requests.clone()))
@@ -836,9 +880,9 @@ impl PluginHost {
         self.inner.call(instance, "spi", json!({"method": method, "args": args, "kwargs": kwargs}), deadline)
     }
 
-    /// Any instance operation (`fields`, `tune`, `values`, `query`, `configure`).
+    /// Any instance operation (`fields`, `tune`, `values`, `query`, `configure`, `reconnect`).
     pub fn call(&self, instance: &str, op: &str, params: Value, deadline: Duration) -> Result<Reply, CallError> {
-        let _request = self.admit_local(instance, false)?;
+        let _request = if op == "reconnect" { self.admit_reconnect(instance)? } else { self.admit_local(instance, false)? };
         // What the core asks of a plugin instance: the operation and, for a device method, which.
         let (began, method) = (Instant::now(), params.get("method").and_then(Value::as_str).map(str::to_owned));
         let answer = self.inner.call(instance, op, params, deadline);
@@ -1261,7 +1305,7 @@ impl Inner {
     fn admit(self: &Arc<Self>, instance: &str, descriptor: Arc<TypeDescriptor>, serving: Serving, tunable: bool, snapshot: bool, reads: Vec<String>,
              device_info: Value) -> Result<(), CallError> {
         self.state.lock().unwrap().instances.insert(instance.to_owned(),
-            Instance { display_name: public_instance(instance).to_owned(), descriptor: descriptor.clone(), serving, tunable, snapshot, reads, device_info, claims: Vec::new(), published: None,
+            Instance { display_name: public_instance(instance).to_owned(), descriptor: descriptor.clone(), serving, tunable, snapshot, reads, device_info, claims: Vec::new(), published: None, away: None,
                 local_requests: Arc::default(), run: None });
         for output in &descriptor.physical_outputs {
             let (weak, name, port) = (Arc::downgrade(self), instance.to_owned(), output.name.clone());
@@ -1521,14 +1565,25 @@ impl Inner {
             }
             // An instance taken out of it as unresponsive has been let go: its call returned and its device closed.
             "released" => process.released(&text("instance")),
-            // Its log stays this core's too (the publishing machine's row narrates it).
-            "device.log" => if process.instances.lock().unwrap().contains(&text("instance")) {
+            // Its log, and whether its instrument is there, stay this core's too (the publishing
+            // machine's row narrates them).
+            op @ ("device.log" | "device.link") => if process.instances.lock().unwrap().contains(&text("instance")) {
                 let forward = self.state.lock().unwrap().instances.get(&text("instance")).and_then(|entry| entry.published.clone());
-                if let Some(forward) = forward { forward("device.log", params, Vec::new()); }
-                (self.events)(HostEvent::DeviceLog { instance: text("instance"), line: text("line") });
+                if let Some(forward) = forward { forward(op, params, Vec::new()); }
+                if op == "device.link" { self.linked(&text("instance"), params); }
+                else { (self.events)(HostEvent::DeviceLog { instance: text("instance"), line: text("line") }); }
             },
             other => eprintln!("Plugin {} sent unknown event {other}", process.key),
         }
+    }
+
+    /// What an open device says of its link to its instrument, kept for a core that takes the device later.
+    fn linked(&self, instance: &str, params: &Value) {
+        let Some(event) = link_event(instance.to_owned(), params) else { return };
+        if let Some(entry) = self.state.lock().unwrap().instances.get_mut(instance) {
+            entry.away = if let HostEvent::Disconnected { error, .. } = &event { Some(error.clone()) } else { None };
+        }
+        (self.events)(event);
     }
 
     fn current_run(&self, instance: &str, run: &str) -> bool {

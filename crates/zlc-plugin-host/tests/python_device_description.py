@@ -1,8 +1,9 @@
-"""A device's description is read from the instrument once per change and answered after."""
+"""A device's description is read from the instrument once and answered after; a change reads what it may have moved."""
 import pathlib
 import queue
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
 from zlc_plugin import host
@@ -15,6 +16,7 @@ class Source:
 
     def __init__(self):
         self.reads = 0
+        self.asked = 0
         self.conversions = 0
         self.limit = 10.0
         self.frequency = 1.0
@@ -29,11 +31,17 @@ class Source:
         return self._fields()
 
     def tunable_fields(self):
+        self.asked += 1
         return self._fields()
 
     def tune(self, name, value):
+        if value < 0:
+            raise RuntimeError('the instrument did not take it')
         setattr(self, name, float(value))
         return float(value)
+
+    def reset(self):
+        self.limit = 10.0
 
     def tunable_values(self):
         self.reads += 1
@@ -104,16 +112,31 @@ class Description(unittest.TestCase):
         reads = self.source.reads
         spi('tunable_fields')
         self.assertEqual(self.source.reads, reads)
-        # A tune changes the device: what it says is read again, once.
+        # A tune changes the device: its driver, which knows what the tune may have moved, is asked
+        # again, once; the instrument is not read whole for it.
         self.ask('tune', {'field': 'limit', 'value': 20.0})
         for _ in range(5):
             rows = spi('tunable_fields')
         self.assertEqual(self.maximum(rows), 20.0)
-        self.assertEqual(self.source.reads, reads + 1)
-        # So does a tune through a run's proxy (a non-read SPI call).
+        # So does a tune through a run's proxy (a non-read SPI call), and Device Control's own look after one.
         spi('tune', 'limit', 30.0)
-        self.assertEqual(self.maximum(spi('tunable_fields')), 30.0)
-        self.assertEqual(self.source.reads, reads + 2)
+        self.assertEqual(self.maximum(self.ask('fields', {'reread': False})), 30.0)
+        self.assertEqual((self.source.reads, self.source.asked), (reads, 2))
+
+    def test_only_a_tune_that_went_through_leaves_the_rest_standing(self):
+        spi = lambda method, *args: self.ask('spi', {'method': method, 'args': list(args), 'kwargs': {}})
+        fields = lambda: spi('tunable_fields')
+        self.ask('tune', {'field': 'limit', 'value': 20.0})
+        fields()
+        self.assertEqual((self.source.reads, self.source.asked), (1, 0), 'one never read is read whole')
+        spi('reset')
+        self.assertEqual(self.maximum(fields()), 10.0)
+        self.assertEqual(self.source.reads, 2, 'a call that may change anything')
+        self.identity += 1
+        self.instance._handle({'id': self.identity, 'op': 'tune', 'p': {'field': 'limit', 'value': -1.0}})
+        self.assertIn('error', self.owner.answers[self.identity][1])
+        fields()
+        self.assertEqual((self.source.reads, self.source.asked), (3, 0), 'a tune the instrument failed')
 
     def test_conversions_hold_until_the_device_changes(self):
         convert = lambda: self.ask('spi', {'method': 'convert_tunable_value', 'args': ['frequency', [1.0, 2.0], 'Hz', 'MHz'], 'kwargs': {}})
@@ -258,6 +281,25 @@ class DcamDeviceStrings(unittest.TestCase):
         device._closed = True
         with self.assertRaisesRegex(RuntimeError, 'closed'):
             device.get_string(DcamIdString.MODEL)
+
+    def test_the_library_is_not_begun_anew_under_a_camera_that_is_being_opened(self):
+        import types
+        from zlc_atom.devices.camera.dcam import _dcam_driver as dcam
+
+        driver = object.__new__(dcam.DcamSdkDriver)
+        anew = []
+
+        def opening(answer):
+            def dcamdev_open(_request):
+                anew.append(driver.initialize(anew=True))  # another camera's reconnect, meanwhile
+                return answer
+            return dcamdev_open
+        with mock.patch.multiple(dcam, _PROCESS_DEVICE_COUNT=1, _PROCESS_OPEN_CAMERAS=0):
+            for answer, error in ((-1, 'dcamdev_open failed'), (1, 'empty camera handle')):
+                driver._dll = types.SimpleNamespace(dcamdev_open=opening(answer))
+                with self.assertRaisesRegex(RuntimeError, error):
+                    driver.open_device(0)
+                self.assertEqual((anew.pop(), dcam._PROCESS_OPEN_CAMERAS), (False, 0))
 
     def test_the_camera_says_what_it_answered_at_open_and_names_what_it_refused(self):
         from zlc_atom.devices.camera.dcam._dcam_driver import DcamDriverError, DcamIdString

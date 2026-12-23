@@ -66,6 +66,9 @@ class InMemoryLmsLibrary:
     def close_device(self, handle: int) -> None:
         self._open.discard(int(handle))
 
+    def is_open(self, handle: int) -> bool:
+        return int(handle) in self._open
+
     def set_frequency(self, handle: int, frequency_units: int) -> None:
         self._registers(handle)["frequency"] = int(frequency_units)
 

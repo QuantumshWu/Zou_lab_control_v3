@@ -120,6 +120,7 @@ export class DeviceControlView {
   }
 
   update(device: DeviceRow, request?: number, failed = false, result?: unknown): void {
+    const away = device.state === "disconnected", back = this.device?.state === "disconnected" && device.state === "open";
     this.device = device;
     const completed = this.active?.request === request ? this.active : null;
     if (completed) { this.active = null; completed.row.tuning = null; }
@@ -129,12 +130,13 @@ export class DeviceControlView {
     this.sayReason();
     setChecked(this.risk, Boolean(device.risk_accepted));
     this.risk.disabled = !control?.risk_enabled;
-    this.showActions(device.state === "open" ? device.commands ?? [] : []);
+    this.showActions(device.commands ?? []);
     const fields: TunableField[] = device.fields ?? [];
     const byReason = new Map<string, string[]>();
     for (const field of fields) if (!field.editable && field.reason) byReason.set(field.reason, [...(byReason.get(field.reason) ?? []), field.label || field.name]);
     this.sharedReasons = new Set([...byReason].filter(([, rows]) => rows.length > 1).map(([reason]) => reason));
-    showHeld(this.shared, [...byReason].filter(([reason]) => this.sharedReasons.has(reason)).map(([reason, rows]) => `${reason}: ${rows.join(", ")}`).join("\n"));
+    // A disconnected device's rows are all held, and the policy line says why.
+    showHeld(this.shared, away ? "" : [...byReason].filter(([reason]) => this.sharedReasons.has(reason)).map(([reason, rows]) => `${reason}: ${rows.join(", ")}`).join("\n"));
     const alive = new Set(fields.map(field => field.name));
     for (const [name, row] of this.rows) if (!alive.has(name)) { this.dropRow(row); this.rows.delete(name); }
     for (const spec of fields) {
@@ -224,6 +226,8 @@ export class DeviceControlView {
     const held = Boolean(control?.owners.length);
     if (this.held && !held) this.reread();
     this.held = held;
+    // Opened while the device was disconnected, the page read nothing yet.
+    if (back && !device.fields) this.read();
   }
 
   /** One button per command the device declares (its catalogue names, `<id>__<command>`); never disabled while
@@ -257,7 +261,8 @@ export class DeviceControlView {
     this.sayReason();
     // v2's words: ready (or that it has nothing to tune) once read, what the last Apply did.
     const fields = this.device?.fields;
-    const [text, word] = queueStatus(this.ctx.transport, [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
+    const [text, word] = queueStatus(this.ctx.transport, this.device?.state === "disconnected" ? [`Disconnected: ${this.device.error ?? ""}`, "warning"]
+      : [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
     this.strip.show(text, word);
   }
 
@@ -292,7 +297,7 @@ export class DeviceControlView {
       // (a draft keeps its digits: update). The apparatus keeps the operator's pick.
       unit: unit => {
         this.cancelLive(row); this.queued.delete(row.spec.name); row.revision++; row.picked = true;
-        row.unitRequest = this.ctx.transport.send({ action: "read_device", device: this.id, units: { [row.spec.name]: unit }, keep: true }, `Reading ${row.spec.label} in ${unit}…`);
+        row.unitRequest = this.ctx.transport.send({ action: "read_device", device: this.id, units: { [row.spec.name]: unit }, keep: true, reread: false }, `Reading ${row.spec.label} in ${unit}…`);
         queueMicrotask(() => { if (this.device) this.update(this.device); });
         return row.unitRequest;
       },
@@ -355,7 +360,7 @@ export class DeviceControlView {
       if (chosen !== unit) units[spec.name] = chosen;
     }
     if (!Object.keys(units).length) return;
-    const request = this.ctx.transport.send({ action: "read_device", device: this.id, units }, "Reading in default units…");
+    const request = this.ctx.transport.send({ action: "read_device", device: this.id, units, reread: false }, "Reading in default units…");
     for (const name of Object.keys(units)) {
       const row = this.rows.get(name)!;
       this.cancelLive(row); this.queued.delete(name); row.revision++; row.unitRequest = request;

@@ -103,6 +103,10 @@ pub struct Live {
     pub entry: Entry,
     pub state: LiveState,
     pub error: Option<String>,
+    /// Its instrument stopped answering (`Event::Disconnected`; `error` says why): open here, and asked
+    /// nothing until the operator's Reconnect, which is under way while `reconnecting`.
+    pub lost: bool,
+    pub reconnecting: bool,
     pub working_point: Value,
     pub fields: Option<Value>,
     pub fields_ticket: Option<u64>,
@@ -820,7 +824,7 @@ impl Workbench {
         if failure.is_none() && !resolving { self.plugins.open(&id, &entry.type_id, &Value::Object(entry.parameters.clone()), &context); }
         if let Some(error) = &failure { self.log_device(&id, &format!("not opened: {error}")); }
         let units = row.units.clone();
-        self.devices.insert(id, Live { entry: row, state, error: failure, working_point: Value::Null, fields: None, fields_ticket: None, close_pending: false, close_failed: false, reopen: None,
+        self.devices.insert(id, Live { entry: row, state, error: failure, lost: false, reconnecting: false, working_point: Value::Null, fields: None, fields_ticket: None, close_pending: false, close_failed: false, reopen: None,
             risk: None, units, descriptor: None, published: false, identity, resources, resolving, resolved: !resolve, stale: None, asked: Some(std::time::Instant::now()),
             serial_faults: Vec::new() });
         if resolving { self.next_resolution(); }
@@ -951,6 +955,7 @@ impl Workbench {
         if published {
             if live.published { return Err(format!("{} is already published", live.entry.role)); }
             if live.descriptor.is_some() { return Err(format!("{}: this device already comes from the bench fabric -- publish it on the machine that owns it", live.entry.role)); }
+            if live.lost { return Err(format!("{}: not published -- its instrument is disconnected", live.entry.role)); }
             // v2: publication is a command claim, refused while any run or outside driver uses the device.
             let users = self.device_use(id).users();
             if !users.is_empty() { return Err(format!("{}: not published -- {}", live.entry.role, in_use(&users))); }
@@ -1143,15 +1148,19 @@ impl Workbench {
         // `ms`: the device's own open, as its opener timed it; `since_asked_ms`: from the ask to now, its
         // wait for a process or an earlier close and this loop's turn besides.
         let open_ms = working_point.as_object_mut().and_then(|point| point.remove(crate::OPEN_MS));
+        let away = working_point.as_object_mut().and_then(|point| point.remove(crate::AWAY)).and_then(|reason| reason.as_str().map(str::to_owned));
         // What the device says of itself, when its type says it (`device_info`); a remote one's publisher type.
         say_device("device_opened", &live.entry, json!({"ms": open_ms, "since_asked_ms": ms_since(live.asked.take()), "device_info": working_point.get("device_info"),
             "served_as": working_point.get("descriptor").and_then(|descriptor| descriptor.get("type_id"))}));
         if live.state == LiveState::Opening { live.state = LiveState::Open; }
         live.error = None;
+        live.lost = false;
         // A device another computer publishes is the type it is there.
         live.descriptor = working_point.get("descriptor").and_then(|descriptor| serde_json::from_value(descriptor.clone()).ok());
         live.working_point = working_point;
         self.settle();
+        // The computer that publishes it cannot reach its instrument now.
+        if let Some(error) = away { self.device_disconnected(id, "open", &error); }
         true
     }
 
@@ -1242,6 +1251,53 @@ impl Workbench {
         true
     }
 
+    /// The operator's Reconnect of a disconnected device, made by the plugin that serves it. Unlike Close
+    /// and Apply, only this device is touched, its row, windows and Remote stay, and what this program had
+    /// set on it since its Init is put back (PLUGIN_PROTOCOL §7). Refused while a run still holds it.
+    pub(crate) fn reconnect_device(&mut self, id: &str, request: u64) -> Result<(), String> {
+        let live = self.devices.get(id).filter(|live| live.state == LiveState::Open && !live.close_pending).ok_or_else(|| format!("{id} is not open"))?;
+        if !live.lost { return Err(format!("{} is not disconnected", live.entry.role)); }
+        if live.reconnecting { return Err(format!("{} is reconnecting", live.entry.role)); }
+        let users = self.device_use(id).users();
+        if !users.is_empty() { return Err(format!("{}: not reconnected -- {}", self.device_role(id), in_use(&users))); }
+        let ticket = self.ticket(Ticket::Reconnect { device: id.to_owned(), request });
+        let live = self.devices.get_mut(id).unwrap();
+        live.reconnecting = true;
+        live.serial_faults.clear();
+        self.plugins.call(id, ticket, "reconnect", &json!({}));
+        Ok(())
+    }
+
+    /// Reconnect is over; how the device stands since came as its event.
+    pub(crate) fn reconnect_answered(&mut self, id: &str, request: u64, result: Result<Value, String>) {
+        if let Some(live) = self.devices.get_mut(id) { live.reconnecting = false; }
+        let role = self.device_role(id).to_owned();
+        self.replies.push((request, result.map(|_| json!({"device": id})).map_err(|error| format!("{role} did not reconnect: {error}"))));
+    }
+
+    /// Its instrument stopped answering during `call` (`error`), or did not open again at a Reconnect: its
+    /// row says so until one does. False for a row that is not open (closing, or gone meanwhile).
+    pub(crate) fn device_disconnected(&mut self, id: &str, call: &str, error: &str) -> bool {
+        let Some(live) = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open) else { return false };
+        (live.lost, live.error) = (true, Some(error.to_owned()));
+        say_device("device_disconnected", &live.entry, json!({"call": call, "error": error}));
+        let tried = call == "reconnect";
+        self.report = (format!("{} {}: {error}", live.entry.role, if tried { "did not reconnect" } else { "disconnected" }), "error");
+        self.log_device(id, &if tried { format!("did not reconnect: {error}") } else { format!("disconnected at {call}: {error}") });
+        true
+    }
+
+    /// It is connected again, `changed` the settings that are not what they were. False for a row that is not open.
+    pub(crate) fn device_reconnected(&mut self, id: &str, changed: &[String]) -> bool {
+        let Some(live) = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open) else { return false };
+        (live.lost, live.error) = (false, None);
+        say_device("device_reconnected", &live.entry, if changed.is_empty() { json!({}) } else { json!({"changed": changed}) });
+        let said = if changed.is_empty() { "connected again".to_owned() } else { format!("connected again, with other settings: {}", changed.join("; ")) };
+        self.report = (format!("{} {said}", live.entry.role), if changed.is_empty() { "task" } else { "warning" });
+        self.log_device(id, &said);
+        true
+    }
+
     pub(crate) fn device_closed(&mut self, id: &str, error: Option<String>) -> bool {
         if let Some(live) = self.devices.get_mut(id) {
             say_device("device_closed", &live.entry, json!({"ms": ms_since(live.asked.take()), "outcome": if error.is_some() { "failed" } else { "closed" },
@@ -1269,8 +1325,9 @@ impl Workbench {
     /// those in the spelling they are read in. `keep`: the operator picked
     /// those units, and the apparatus keeps them (unsaved until Save) -- the
     /// unit the field is then read, recorded and scanned in; a window's own
-    /// default is this session's only.
-    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, request: Option<u64>) -> Result<(), String> {
+    /// default is this session's only. `reread` false: from what the device last said, its
+    /// instrument not asked again (what its own tune just read back, or another unit of it).
+    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, reread: bool, request: Option<u64>) -> Result<(), String> {
         self.refuse_published(&[id])?;
         let live = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open).ok_or_else(|| format!("{id} is not open"))?;
         let mut picked: Vec<(String, &str)> = Vec::new();
@@ -1287,11 +1344,20 @@ impl Workbench {
                 }
             }
         }
-        let call = json!({"units": live.units});
+        let mut call = json!({"units": live.units});
+        if !reread { call["reread"] = json!(false); }
         let ticket = self.ticket(Ticket::Fields { device: id.to_owned(), request });
         self.devices.get_mut(id).unwrap().fields_ticket = Some(ticket);
         self.plugins.call(id, ticket, "fields", &call);
         Ok(())
+    }
+
+    /// Stop all has driven every output safe: a device whose fields were read is read again, so that
+    /// Device Control shows what is off now.
+    pub fn made_safe(&mut self) {
+        let shown: Vec<String> = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open && !live.lost && live.fields.is_some()
+            && self.live_type(live).is_some_and(|item| !item.physical_outputs.is_empty())).map(|(id, _)| id.clone()).collect();
+        for id in shown { let _ = self.read_device(&id, None, false, true, None); }
     }
 
     /// Device Control Apply of one field, under the claims on that device.
@@ -1314,6 +1380,7 @@ impl Workbench {
     /// v2's Device Control field policy: may `field` of `id` be tuned now (else why not).
     fn tune_policy(&self, id: &str, field: &str, live_write: bool, risk: Option<&str>) -> Result<(), String> {
         if self.devices.get(id).is_some_and(|live| live.published) { return Err(PUBLISHED.into()); }
+        if self.device_lost(id).is_some() { return Err("The device is disconnected".into()); }
         let using = self.device_use(id);
         if let Some(user) = using.outside { return Err(in_use(&[user])); }
         let claims = using.runs;
@@ -1371,7 +1438,8 @@ impl Workbench {
                 .map(|pair| [&pair[0], &pair[1]].map(|bound| reading_text(bound, unit, picked, field.step)))
                 .map(|[low, high]| (format!("{} to {}", low.0, high.0), format!("{} to {}", low.1, high.1))).unwrap_or_default();
             let outside = current.as_f64().is_some_and(|value| field.minimum.is_some_and(|low| value < low) || field.maximum.is_some_and(|high| value > high));
-            let (status, severity) = if field.derived { ("Read only", "idle") } else if policy.is_err() { ("Protected", "warning") } else if outside { ("Stands outside its bounds", "warning") } else { ("Ready", "idle") };
+            let (status, severity) = if self.device_lost(id).is_some() { ("Disconnected", "warning") } else if field.derived { ("Read only", "idle") }
+                else if policy.is_err() { ("Protected", "warning") } else if outside { ("Stands outside its bounds", "warning") } else { ("Ready", "idle") };
             let numeric = matches!(field.kind.as_str(), "float" | "int") && field.choices.is_empty();
             for (key, value) in [("current", current.clone()), ("desired", current.clone()), ("live_write", json!(live_write)),
                 ("device_limits", item["device_limits"].clone()), ("dependency_group", item["dependency_group"].clone()),
@@ -1400,8 +1468,11 @@ impl Workbench {
     fn control_policy(&self, id: &str, live: &Live) -> Value {
         let mut owners: Vec<String> = self.claims_on(id).into_iter().map(|claim| claim.node_name).collect();
         owners.dedup();
-        json!({"owners": owners, "risk_enabled": self.risk_possible(id, live),
-               "reason": if owners.is_empty() { "No active Logic uses this device" } else { "Risk acceptance applies only to unclaimed live-safe fields" }})
+        // Disconnected, the page still shows what was read before, and says that nothing answers now.
+        let reason = if self.device_lost(id).is_some() { "Disconnected: Reconnect it in the Device Manager" }
+            else if owners.is_empty() { "No active Logic uses this device" }
+            else { "Risk acceptance applies only to unclaimed live-safe fields" };
+        json!({"owners": owners, "risk_enabled": self.risk_possible(id, live), "reason": reason})
     }
 
     pub(crate) fn accept_device_risk(&mut self, id: &str, accepted: bool) -> Result<Value, String> {
@@ -1515,7 +1586,9 @@ impl Workbench {
             let entry = draft.or(live.map(|live| &live.entry)).unwrap();
             let descriptor = self.catalog.get(&entry.type_id);
             let state = match live.map(|live| live.state) {
-                None => "draft", Some(LiveState::Opening) => "opening", Some(LiveState::Open) => "open",
+                None => "draft", Some(LiveState::Opening) => "opening",
+                Some(LiveState::Open) if live.is_some_and(|live| live.lost) => "disconnected",
+                Some(LiveState::Open) => "open",
                 Some(LiveState::Closing) => "closing", Some(LiveState::Failed) => "failed",
             };
             let pending = match (draft, live) {
@@ -1538,13 +1611,15 @@ impl Workbench {
                 // Opening, its blank settings being found first (Init's resolve phase).
                 "resolving": live.is_some_and(|live| live.resolving),
                 "close_failed": live.is_some_and(|live| live.close_failed),
+                // The operator's Reconnect of a disconnected one is under way.
+                "reconnecting": live.is_some_and(|live| live.reconnecting),
                 // Serial ports its open or search found refused by their driver: each offers its USB device's restart.
                 "refused_ports": self.refused_ports(id),
                 "working_point": live.map(|live| live.working_point.clone()).unwrap_or(Value::Null),
                 "claimed_by": claims,
                 "physical_outputs": kind.map(|item| item.physical_outputs.iter().map(|output| json!({"name": output.name})).collect::<Vec<_>>()).unwrap_or_default(),
                 "control_window": kind.map(|item| item.control_window.as_str()).unwrap_or(""),
-                "commands": if state == "open" { kind.map(|item| item.commands.iter().filter_map(|command| command["name"].as_str())
+                "commands": if matches!(state, "open" | "disconnected") { kind.map(|item| item.commands.iter().filter_map(|command| command["name"].as_str())
                     .map(|name| zlc_core::control::tool_name(id, name)).collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() },
                 "fields": live.and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(id, live, read))),
                 "control": live.filter(|live| live.fields.is_some()).map(|live| self.control_policy(id, live)),
@@ -1552,12 +1627,17 @@ impl Workbench {
                 "risk_accepted": live.is_some_and(|live| risk_covers(self.claims_on(id).iter().map(|claim| claim.run.as_str()), live.risk.as_deref())),
                 // Remote on (v2's switch); `remote`: where a device another computer publishes is.
                 "published": live.is_some_and(|live| live.published),
-                "publishable": live.is_some_and(|live| live.state == LiveState::Open && live.descriptor.is_none()),
+                "publishable": live.is_some_and(|live| live.state == LiveState::Open && live.descriptor.is_none() && !live.lost),
                 "remote": live.map(|live| live.working_point["remote"].clone()).unwrap_or(Value::Null),
                 // Who holds the board of this computer's own pulse server while another of its clients does (its `held_by` fact).
                 "held_by": live.map(|live| live.working_point["facts"]["held_by"].clone()).unwrap_or(Value::Null),
             })
         }).collect()
+    }
+
+    /// Why an open device's instrument is not there (`Live::lost`), when it is not.
+    pub(crate) fn device_lost(&self, id: &str) -> Option<&str> {
+        self.devices.get(id).filter(|live| live.state == LiveState::Open && live.lost).map(|live| live.error.as_deref().unwrap_or("it does not answer"))
     }
 
     /// Open instances providing `capability`, in operator order: (instance_id, role).

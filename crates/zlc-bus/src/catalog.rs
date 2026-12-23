@@ -542,6 +542,9 @@ pub struct ReadDevice {
     /// The operator picked these units: the apparatus keeps them (saved with it), and the
     /// device's recorded state and its scan axes use them too.
     pub keep: Option<bool>,
+    /// false: from what the device last said, its instrument not asked again (another unit of a
+    /// reading at hand). Every field is read from the instrument otherwise.
+    pub reread: Option<bool>,
 }
 
 /// Apply one Device Control field to an open device.
@@ -1126,6 +1129,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("apply_devices", Empty, control, false,
         "Init/Apply: open the devices the draft adds or changes, close those it removes (stopping runs that hold them). apparatus.action says which."),
     command!("close_device", DeviceRef, control, false, "Close one open device (its runs stop first); apply_devices reopens it."),
+    command!("reconnect_device", DeviceRef, control, false,
+        "Connect a disconnected device to its instrument again, once its cable or power is back. apparatus.report says which settings the instrument has not kept; none is set for you."),
     command!("shut_down_devices", Empty, control, false, "Stop every run and close every device. Never refused."),
     command!("restart_serial_port", DevicePort, control, false,
         "Restart the USB device behind a serial port this computer's device found refused by its driver (refused_ports; Windows asks to allow it), then open that device again."),
@@ -1187,8 +1192,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Play a pulse document on the attached board with these API values (and a scan table): compile, load, fire. The receipt: \
          command_id for pulse_wait_done, the values played, the table as played, timing (period starts, lane rising edges, ticks)."),
     command!("pulse_wait_done", PulseWait, control, false,
-        "Wait for one FIRE's report, taken once: {done, status done|error|underflow, cursor, elapsed_seconds, command_id, fault}; \
-         {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
+        "Wait for one FIRE's report, taken once: {done, status done|error|underflow|unread (its board could not be read to its \
+         end; it may still play), cursor, elapsed_seconds, command_id, fault}; {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
          and so is any client but the run while a run holds the board (taking the report is that run's). A run that watches it          (ctx.watch) is answered at once and told once when the board reports or the FIRE can no longer report."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \

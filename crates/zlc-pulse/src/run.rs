@@ -288,11 +288,12 @@ pub fn fire_loaded(board: &Board, loaded: &str, run_repeats: u64, scan_repeats: 
     receipt(board, &applied, Some(command_id), None)
 }
 
-/// `pulse_wait_done`'s answer: a report's words, or not done yet.
+/// `pulse_wait_done`'s answer: a report's words, or not done yet. `unread`: the board could not be read to
+/// its end; it said nothing of a failure, and may still play.
 pub fn done_json(report: Option<&DoneReport>) -> Json {
     let Some(report) = report else { return Json::object(vec![("done", Json::Bool(false))]) };
     let status = if report.status & STATUS_UNDERFLOW != 0 || report.underflow { "underflow" }
-                 else if report.status & STATUS_ERROR != 0 || !report.fault().is_empty() { "error" } else { "done" };
+                 else if report.status & STATUS_ERROR != 0 { "error" } else if report.fault().is_empty() { "done" } else { "unread" };
     Json::object(vec![
         ("done", Json::Bool(true)), ("status", Json::str(status)), ("cursor", report.cursor.map_or(Json::Null, |cursor| int(cursor))),
         ("elapsed_seconds", Json::Float(report.elapsed_seconds)), ("command_id", int(report.command_id)), ("fault", Json::str(report.fault())),

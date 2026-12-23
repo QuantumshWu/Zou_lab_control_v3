@@ -33,6 +33,8 @@ CLOCK_HZ = 1e6
 READOUT_GAP_SECONDS = 0.004
 #: The cooling and loading window that opens each run.
 LOADING_SECONDS = 0.005
+#: What the board's report says of a FIRE it failed (``Core.fails_after``).
+FAULT = "the scan bank underran"
 
 
 class Stopped(RuntimeError):
@@ -107,6 +109,9 @@ class Core:
 
     def __init__(self, board):
         self.board = board
+        #: The board fails once it has played this many camera windows of a FIRE, and when it reported so.
+        self.fails_after = None
+        self.failed_at = None
         self.pulses = {}
         self.loaded = None
         self.playing = None
@@ -135,12 +140,18 @@ class Core:
         self.command_id += 1
         identity = self.command_id
         timeline = pulse.timeline(values, params.get("run_repeats", 1))
+        fails = self.fails_after is not None
+        if fails:
+            timeline = self._cut(timeline, self.fails_after)
 
         def play():
             began = time.monotonic()
             played = self.board.play_run(timeline)
-            status = "stopped" if played["stopped"] else "done"
-            self.reports[identity] = {"done": True, "status": status, "elapsed_seconds": time.monotonic() - began}
+            status = "stopped" if played["stopped"] else "underflow" if fails else "done"
+            self.reports[identity] = {"done": True, "status": status, "elapsed_seconds": time.monotonic() - began,
+                                      "fault": FAULT if status == "underflow" else ""}
+            if status == "underflow":
+                self.failed_at = time.monotonic()
             for watched, command_id in list(self.watches):
                 if command_id == identity:
                     watched.tell({"value": self.reports[identity]})
@@ -148,6 +159,15 @@ class Core:
         self.playing = threading.Thread(target=play, name="simulated-fire", daemon=True)
         self.playing.start()
         return {**receipt, "command_id": identity}
+
+    @staticmethod
+    def _cut(timeline, frames):
+        """The timeline as far as the end of its first ``frames`` camera windows."""
+
+        end = timeline["windows"]["emCCD"][frames - 1][1] if frames else 0
+        return {**timeline, "duration_ticks": end, "windows": {
+            lane: [[start, min(stop, end)] for start, stop in windows if start < end]
+            for lane, windows in timeline["windows"].items()}}
 
     def _safe(self):
         self.board.safe()
@@ -361,4 +381,4 @@ class Bench:
             close()
 
 
-__all__ = ["Bench", "Context", "Core", "Pulse", "Stopped"]
+__all__ = ["FAULT", "Bench", "Context", "Core", "Pulse", "Stopped"]

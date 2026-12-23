@@ -43,7 +43,7 @@ DEVICE_TYPES = (
         ),
         physical_outputs=(PhysicalOutput(MOTION_OUTPUT),),
         commands=SMC100_COMMANDS,
-        concurrent=("stop", "make_safe"),
+        concurrent=("stop",),
     ),
 )
 

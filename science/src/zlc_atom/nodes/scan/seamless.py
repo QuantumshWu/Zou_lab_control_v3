@@ -36,7 +36,7 @@ from zlc_data.units import DEFAULT_UNITS, figure_padded
 from zlc_plugin import journal
 from zlc_plugin.tunable import snapshot as device_snapshot
 
-from zlc_atom.nodes._framework.pulse import STATUS_DONE, PulseBoard, check_cancelled, pulse_description
+from zlc_atom.nodes._framework.pulse import PulseBoard, check_cancelled, pulse_description
 
 from .dataset import SCAN_OUTPUT
 from .devices import ScanDeviceKnobs
@@ -398,8 +398,6 @@ class SeamlessScanMeasurement:
                     report = board.reported(done)
                     if report is None:
                         continue
-                    if report["status"] != STATUS_DONE:
-                        raise RuntimeError(f"the pulse failed: {report.get('fault') or report['status']}")
                     report_seen = now
                 grace = _SOURCE_GRACE_SECONDS + 3.0 * float(report["elapsed_seconds"]) / readouts
                 if now - max(report_seen, last_delivery) >= grace:
@@ -412,8 +410,6 @@ class SeamlessScanMeasurement:
                     )
             if report is None:
                 report = board.wait_report(done, context.cancel_requested)
-                if report["status"] != STATUS_DONE:
-                    raise RuntimeError(f"the pulse failed: {report.get('fault') or report['status']}")
             journal.note("scan", "segment_done", command_id=command_id, shots=readouts, delivered=delivered,
                          board_elapsed_seconds=float(report["elapsed_seconds"]), status=report["status"])
             state["completed_segment"] = True

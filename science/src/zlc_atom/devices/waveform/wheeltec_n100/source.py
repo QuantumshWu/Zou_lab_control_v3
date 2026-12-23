@@ -493,6 +493,8 @@ class WheeltecN100WaveformSource:
         #: nothing an operator can turn -- and ``_settings_refusal`` says so.
         self._settings: dict[str, object] = {}
         self._settings_refusal = ""
+        #: What ended the reader: the port's own error, when it went.
+        self._reader_error: BaseException | None = None
         #: The last console command and its verbatim reply, for the record.
         self._last_exchange: tuple[str, str] = ("", "")
         self._records = RecordQueue(
@@ -589,6 +591,7 @@ class WheeltecN100WaveformSource:
                 with self._capture_lock:
                     drain_imu_samples(buffer, on_frame=self._accept_frame)
         except BaseException as error:  # noqa: BLE001 -- surfaced to the reader of records
+            self._reader_error = error
             self._records.fail(error)
             self._stamps_ready.set()
 
@@ -771,6 +774,22 @@ class WheeltecN100WaveformSource:
     @property
     def identity(self) -> str:
         return f"wheeltec-n100:{self.config.port}"
+
+    def connected(self) -> bool:
+        """Whether the module's stream still arrives (``zlc_plugin.link``), or comes back now: it stands
+        still while the console is used, and an exchange there that failed was not waited after."""
+
+        until = time.monotonic() + _STREAM_BACK_SECONDS
+        while self._reader.is_alive():
+            if time.monotonic() - self._last_packet_at <= self.config.timeout_seconds:
+                return True
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.005)
+        return False
+
+    def known_settings(self) -> dict[str, object]:
+        return dict(self._settings)
 
     @property
     def outputs(self) -> tuple[WaveformOutput, ...]:
@@ -1120,7 +1139,9 @@ class WheeltecN100WaveformSource:
                 self._last_frame_serial = None
                 self._last_imu_stamp = None
                 if not self._reader.is_alive():
-                    self._records.fail(RuntimeError("the N100 receive thread is not running"))
+                    self._records.fail(RuntimeError(
+                        f"nothing reads {self.config.port} any more: {self._reader_error or 'the source is closed'}"
+                    ))
                 else:
                     self._records.mark_ready()
             try:

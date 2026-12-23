@@ -174,8 +174,10 @@ class Lifecycle(unittest.TestCase):
     def test_terminal_cleanup_follows_core_decision_and_finishes_with_token(self):
         from zlc_plugin.context import RunContext
         from zlc_plugin.declare import NodeKind
-        for outcome, writer, raises in (("completed", False, False), ("stopped", True, False), ("failed", True, True)):
-            with self.subTest(outcome=outcome):
+        for outcome, writer, raises, full in (("completed", False, False, False), ("stopped", True, False, False),
+                                              ("failed", True, True, False), ("stopped", True, False, True),
+                                              ("failed", True, True, True)):
+            with self.subTest(outcome=outcome, full=full):
                 calls = []
                 def request(op, params):
                     calls.append((op, params))
@@ -197,7 +199,10 @@ class Lifecycle(unittest.TestCase):
                 run.lock, run.cancel = threading.Lock(), threading.Event()
                 run.partial = run.ended = False
                 run.exit_failure = None
-                run.partial_exit_writer = lambda status, error: calls.append(("cleanup", status))
+                def save(status, error):
+                    calls.append(("cleanup", status))
+                    if full: raise OSError("the disk is full")
+                run.partial_exit_writer = save
                 run.deliveries = __import__("queue").Queue()
                 def execute(context):
                     if raises: raise RuntimeError("work failed")
@@ -207,6 +212,10 @@ class Lifecycle(unittest.TestCase):
                 run.stopper = host._Stopper(run)
                 run._main()
                 self.assertEqual([op for op, _ in calls], ["run.begin_terminal", *(["cleanup"] if writer else []), "run.finish"])
+                # What ended the run is said first, and what could not be saved with it.
+                unsaved = ("work failed; what the run had measured could not be saved: the disk is full" if raises else "the disk is full")
+                said = unsaved if full else "work failed" if raises else None
+                self.assertEqual((calls[-1][1]["error"] or {}).get("message"), said)
                 self.assertNotIn(run.run_id, instance.runs)
 
     def test_terminal_seal_only_caches_the_core_acknowledgement(self):

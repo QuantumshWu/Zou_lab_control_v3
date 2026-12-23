@@ -23,8 +23,9 @@ instrument as a side effect (rf/contract.py: opening is read-only); homing
 travels to a switch through whatever stands in the stage's path, so it is
 an act the operator asks for, ``home``, and nothing else starts it.
 
-``stop`` is declared concurrent (device_types.py): it reaches the
-controller between two status polls of a move the lane is waiting on.
+``stop`` is declared concurrent (device_types.py) and ``make_safe`` always
+is: they reach the controller between two status polls of a move the lane
+is waiting on.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from zlc_atom.authoring import AuthoringField, TunableField, TuneRefused
+from zlc_plugin.link import not_after_stop
 from zlc_atom.devices.motion.contract import (
     AXIS_UNITS,
     POSITION_FIELD,
@@ -122,6 +124,8 @@ class Smc100Axis:
         self._clock = clock
         #: Moves, homing, settings and reads: one at a time.  Stop never takes it.
         self._lock = threading.RLock()
+        #: Held for the one command that sets the stage moving, or stops it: a Stop waits for this alone.
+        self._starting = threading.Lock()
         self._stop_requested = threading.Event()
         #: Wakes a poll early when Stop is sent, so the move sees it at once.
         self._wake = threading.Event()
@@ -168,6 +172,23 @@ class Smc100Axis:
         stage ``ID`` it reported, and where it was reached."""
 
         return {"version": str(self.version), "stage": str(self.stage), "port": self.config.port, "address": str(self.config.address)}
+
+    def connected(self) -> bool:
+        """Whether the controller answers on this port (``zlc_plugin.link``)."""
+
+        for _ in range(2):
+            try:
+                return self._link.query("VE", "") == self.version
+            except Smc100CommandError:
+                return True  # it refuses VE in its present state: it is there
+            except Smc100Error:
+                pass  # nothing, or the late answer to the exchange that failed: once more
+        return False
+
+    def known_settings(self) -> dict[str, Any]:
+        """Its velocity and state as last read; not the position, which is measured and never twice the same."""
+
+        return {VELOCITY_FIELD: self._velocity, STATE_FIELD: None if self._status is None else self._status.kind}
 
     @property
     def unit(self) -> str:
@@ -231,6 +252,14 @@ class Smc100Axis:
         self._fault = ()
         self._stop_requested.clear()
         self._wake.clear()
+
+    def _start(self, command: str, argument: str = "") -> None:
+        """Set the stage moving, unless a Stop came while this waited or read its way here."""
+
+        with self._starting:
+            not_after_stop()
+            self._driving()
+            self._link.execute(command, argument)
 
     # ----------------------------------------------------------- tunables
     def tunable_fields(self) -> tuple[TunableField, ...]:
@@ -384,9 +413,8 @@ class Smc100Axis:
                     f"{allowance:.0f} s with its allowance: longer than the {CALL_BUDGET_SECONDS:g} s one "
                     "command may wait; raise the velocity or move in steps"
                 )
-            self._driving()
             try:
-                self._link.execute("PA", number_text(target))
+                self._start("PA", number_text(target))
             except Smc100CommandError as error:
                 # The controller did not execute it: the stage is where it was.
                 raise TuneRefused(f"the controller refused the move to {target:g} {unit}: {error}") from None
@@ -444,8 +472,7 @@ class Smc100Axis:
                 )
             if status.kind != NOT_REFERENCED:
                 raise RuntimeError(self._refusal(status, "Home"))
-            self._driving()
-            self._link.execute("OR")
+            self._start("OR")
             _LOG.info("SMC100 HOME device=%s", self.identity)
             allowance = min(
                 CALL_BUDGET_SECONDS,
@@ -469,9 +496,10 @@ class Smc100Axis:
             return f"homed: {final.words} at {'an unread position' if position is None else f'{position:g} {unit}'}"
 
     def _send_stop(self) -> None:
-        self._stop_requested.set()
-        self._wake.set()
-        self._link.execute("ST")
+        with self._starting:
+            self._stop_requested.set()
+            self._wake.set()
+            self._link.execute("ST")
 
     def stop(self) -> str:
         """ST now -- concurrent with a move that holds the lane; never waits for it."""

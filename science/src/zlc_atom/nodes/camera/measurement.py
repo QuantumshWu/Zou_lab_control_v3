@@ -509,6 +509,8 @@ class FiniteCapture:
         self.timeout = float(timeout)
         #: Asked between reads: the run's cancel.
         self.should_stop = should_stop
+        #: Asked when frames did not come: what the owner of their triggers knows of it ("": nothing).
+        self.trigger_fault: Callable[[], str] = lambda: ""
         self.closed = False
         self.completed_cycles = 0
         #: Whether the owner asked this capture to stop, which is the one
@@ -612,6 +614,7 @@ class FiniteCapture:
             point = self.node.actual_working_point
             exposure = "unknown" if point is None else format(point.exposure_seconds, "g")
             interval = None if point is None else point.required_external_trigger_interval_seconds
+            known = self.trigger_fault()
             raise RuntimeError(
                 f"the camera returned {len(records)} frame(s) of a "
                 f"{self.frames_per_cycle}-frame cycle before timeout. Camera "
@@ -620,6 +623,7 @@ class FiniteCapture:
                 f"{'unknown' if interval is None else format(interval, 'g') + 's'}"
                 ". Camera Measurement has no Pulse schedule; inspect the "
                 "external rising-edge count, spacing, and source state"
+                f"{known and '; ' + known}"
             )
         expected = self.completed_cycles * self.frames_per_cycle
         cycle = _validated_cycle(

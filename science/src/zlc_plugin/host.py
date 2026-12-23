@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 import ctypes
+from dataclasses import dataclass
 import inspect
 import itertools
 import json
@@ -28,7 +29,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from . import capabilities, tunable
+from . import capabilities, link, tunable
 from .blocks import Arena, Attachments
 from .declare import ADMIT, NODE_INSTANCE, QUERY_OPTIONAL, QUERY_PARAMETERS, DeviceType, NodeKind, NodeType, Opened, field_json
 from .describe import describe, find
@@ -412,16 +413,19 @@ class Process:
             _discard_frame(self, message)
             self.reply(identity, error=PluginError("refused", f"{name} is still releasing its previous operation; retry after cleanup completes"))
             return None
-        if instance.concurrent(op, params):
-            # A call the device declared it answers beside its lane (a cancel
-            # while a playback holds the lane, a stage's Stop while a move does):
-            # on a thread of its own.
-            instance.dispatch_concurrent(message)
+        if _emergency(op, params):
+            instance.stopped = max(instance.stopped, identity)
+        # A call the device answers beside its lane (a cancel while a playback
+        # holds the lane, a stage's Stop while a move does, any device's safe
+        # action): on a thread of its own.
+        if instance.concurrent(op, params) and instance.dispatch_concurrent(message):
             return None
         if instance.lane.qsize() >= _LANE_REQUESTS:
             _discard_frame(self, message)
             self.reply(identity, error=PluginError("refused", f"{name} already has {_LANE_REQUESTS} queued calls"))
             return None
+        if op == "snapshot":
+            instance.answer_in_time(message)
         instance.lane.put_nowait(message)
         return None
 
@@ -447,7 +451,9 @@ class _Description:
     instrument is read once, when the fields are first asked
     (``refresh_tunable_fields``); every later ask -- a scan editor's, a scan
     plan's, a run's -- is answered from that reading, so no consumer keeps a
-    memo of its own.  Device Control's open and Refresh (the ``fields`` op) are
+    memo of its own.  An epoch that began with a tune, of a device that had been
+    read, reads no more than the tune may have moved: the adapter keeps the rest
+    (``tunable_fields``).  Device Control's open and Refresh (the ``fields`` op) are
     the operator asking the instrument again: each begins an epoch of its own.
     An answer computed across a change is not kept.
     """
@@ -458,14 +464,24 @@ class _Description:
         self._reading = threading.RLock()
         self._epoch = 0
         self._known: dict[Any, Any] = {}
+        #: The instrument was read, and nothing but tunes came after.
+        self._read = False
 
-    def changed(self) -> None:
+    def changed(self, *, tuned: bool = False) -> None:
         with self._state:
             self._epoch += 1
             self._known.clear()
+            self._read = self._read and tuned
 
-    def changing(self) -> "_Changing":
-        return _Changing(self)
+    def changing(self, *, tuned: bool) -> "_Changing":
+        return _Changing(self, tuned)
+
+    def fields(self, adapter: Any) -> tuple[Any, ...]:
+        """Every tunable field of ``adapter``, each in its own unit."""
+
+        def read() -> tuple[Any, ...]:
+            return tuple(adapter.tunable_fields()) if self._read else tunable.refresh_tunable_fields(adapter)
+        return self.answer(_FIELDS, read)
 
     def answer(self, key: Any, read: Callable[[], Any]) -> Any:
         with self._reading:
@@ -477,21 +493,27 @@ class _Description:
             with self._state:
                 if epoch == self._epoch:
                     self._known[key] = value
+                    self._read = self._read or key == _FIELDS
             return value
+
+
+#: What ``_Description.fields`` is kept under.
+_FIELDS = ("fields",)
 
 
 class _Changing:
     """A request that may change its device: what was known is forgotten when it
-    begins (a concurrent read does not keep the state it saw) and when it ends."""
+    begins (a concurrent read does not keep the state it saw) and when it ends.
+    A tune the instrument failed leaves the adapter's memory of it in doubt."""
 
-    def __init__(self, description: _Description) -> None:
-        self._description = description
+    def __init__(self, description: _Description, tuned: bool) -> None:
+        self._description, self._tuned = description, tuned
 
     def __enter__(self) -> None:
-        self._description.changed()
+        self._description.changed(tuned=self._tuned)
 
-    def __exit__(self, *_exc: object) -> None:
-        self._description.changed()
+    def __exit__(self, _kind: object, error: BaseException | None, _trace: object) -> None:
+        self._description.changed(tuned=self._tuned and (error is None or link.refusal(error)))
 
 
 #: The ops that only read their device: they leave what it is known to say standing
@@ -508,6 +530,52 @@ def _changes(op: str, params: dict[str, Any]) -> bool:
     return op not in _READING_OPS
 
 
+#: The ops that reach a device's instrument: one that fails may have found it gone (``Instance._answer``).
+_INSTRUMENT_OPS = frozenset(("fields", "values", "snapshot", "tune", "spi", "command", "make_safe"))
+
+
+def _emergency(op: str, params: dict[str, Any]) -> bool:
+    """A Stop: Stop all's safe action or the device's own.  It is wanted however late it comes."""
+
+    return op == "make_safe" or (op == "command" and params.get("name") == "stop") \
+        or (op == "spi" and params.get("method") in ("stop", "make_safe"))
+
+
+@dataclass(frozen=True)
+class _Call:
+    """What a request asks of its device's instrument."""
+
+    name: str
+    #: It sets one knob, and reads back what that moved.
+    tunes: bool = False
+    #: It sets something, a knob or what an operator's command does: a Stop asked after it cancels it
+    #: where it still waits.
+    sets: bool = False
+    #: It is a Stop (``_emergency``).
+    stop: bool = False
+
+
+@dataclass(frozen=True)
+class _Lost:
+    """A device whose instrument stopped answering, until it is reconnected or closed."""
+
+    #: What the call that found it failed with, or the last try to reconnect it.
+    error: str
+    #: What the device was set to as it last said (``link.settings``).
+    before: dict[str, Any]
+
+
+class _ForTheLane(Exception):
+    """A Stop met a dead link beside the lane: the lane, which can open the device again, does it, and
+    asks nothing more of the session it was found dead on."""
+
+    def __init__(self, adapter: object, error: Exception, before: dict[str, Any]) -> None:
+        super().__init__(str(error))
+        self.adapter, self.error = adapter, error
+        #: What the device was set to as the Stop came (``link.settings``).
+        self.before = before
+
+
 class Instance:
     """One device or node instance and its lane."""
 
@@ -520,6 +588,14 @@ class Instance:
         self.closer: Callable[[], None] | None = None
         self.admit_peers: Callable[[bool], None] | None = None
         self.values: dict[str, Any] = {}
+        #: The simulation parameters it was opened with (``simulation_parameters``).
+        self.simulation: dict[str, Any] = {}
+        #: What the open device stated of itself (``device_info``): which instrument this is.
+        self.facts: dict[str, str] | None = None
+        #: Its instrument stopped answering, and it is not reconnected yet; the lane's alone to change.
+        self.lost: _Lost | None = None
+        #: The last Stop asked of it (``_emergency``), by its request's number.
+        self.stopped = 0
         #: What the open device says of its knobs, known once per change (``_Description``).
         self.description = _Description()
         #: ``device=<identity>``: how this device's own log lines end (v2 identity_token).
@@ -620,10 +696,13 @@ class Instance:
 
         identity = int(message["id"])
         op = str(message.get("op"))
+        if not self._mine(message):
+            _discard_frame(self.process, message)
+            return True
         answering = False
         try:
             params = _decode_frame(self.process, message)
-            if time.monotonic() >= message.get("_expires_at", float("inf")):
+            if time.monotonic() >= message.get("_expires_at", float("inf")) and not _emergency(op, params):
                 if op == "run.deliver":
                     for read in (params.get("inputs") or {}).values():
                         self.process.release_lease(int(read["lease"]))
@@ -642,12 +721,19 @@ class Instance:
                 self.process.reply(identity, error=PluginError("unknown_op", f"unknown operation {op!r}"))
                 return True
             answering = True
+            call = self._call(op, params)
             if _changes(op, params):
-                with self.description.changing():
-                    result = handler(self, params)
+                with self.description.changing(tuned=call is not None and call.tunes):
+                    result = self._answer(handler, params, call, message)
             else:
-                result = handler(self, params)
+                result = self._answer(handler, params, call, message)
         except BaseException as error:  # noqa: BLE001 -- report the failure and keep cleanup ownership
+            if isinstance(error, _ForTheLane):
+                try:
+                    self.lane.put_nowait({**message, "_dead": error})
+                    return True
+                except queue.Full:
+                    error = error.error
             cause = error.cause if isinstance(error, _Invalid) else error
             keep = True
             if op == "open":
@@ -672,38 +758,225 @@ class Instance:
         self.process.reply(identity, result, plain=bool((message.get("p") or {}).get("plain")))
         return op != "close"
 
+    def answer_in_time(self, message: dict[str, Any]) -> None:
+        """The settings a measurement begins with are wanted within ``within_ms``, and the lane may be in
+        a call until long after: a device whose own ``snapshot`` takes ``within`` keeps what it last
+        said, and answers from that at the last moment when the lane has not come to it."""
+
+        params = message.get("p") or {}
+        within = params.get("within_ms")
+        if within is None or not _takes(getattr(self.adapter, "snapshot", None), "within"):
+            return
+        params["until"] = time.monotonic() + float(within) / 1e3
+
+        def late() -> None:
+            if not self._mine(message):
+                return
+            try:
+                # In the device's own units: its conversions may wait for the call it is in.
+                result = _snapshot(self, {"until": 0.0})
+            except BaseException as error:  # noqa: BLE001 -- the request's answer
+                self.process.reply(int(message["id"]), error=error)
+            else:
+                self.process.reply(int(message["id"]), result, plain=bool(params.get("plain")))
+        message["_claim"] = threading.Lock()
+        message["_timer"] = timer = threading.Timer(float(within) / 1e3, late)
+        timer.daemon = True
+        timer.start()
+
+    @staticmethod
+    def _mine(message: dict[str, Any]) -> bool:
+        """Whether this caller is the one that answers ``message`` (``answer_in_time``)."""
+
+        claim = message.get("_claim")
+        if claim is None:
+            return True
+        message["_timer"].cancel()
+        return claim.acquire(blocking=False)
+
+    def _answer(self, handler: Callable[["Instance", dict[str, Any]], Any], params: dict[str, Any],
+                call: _Call | None, message: dict[str, Any]) -> Any:
+        """``handler``'s answer.  A failed call may have found the device's instrument gone
+        (``zlc_plugin.link``), here for every device type alike: it fails saying so, and nothing more is
+        asked of the device until the operator's Reconnect.  Only a Stop opens it again unasked, once:
+        the output it is to switch off may still be on.
+        """
+
+        if call is None:
+            return handler(self, params)
+        with link.answering(call.name, lambda: int(message["id"]) < self.stopped):
+            if call.sets:
+                link.not_after_stop()
+            adapter, before = self.adapter, link.settings(self.adapter)
+            if threading.current_thread() is not self._thread:
+                # Beside the lane, which owns the adapter's life.
+                try:
+                    return handler(self, params)
+                except Exception as error:
+                    if call.stop and not link.refusal(error) and link.answers(adapter) is False:
+                        raise _ForTheLane(adapter, error, before) from error
+                    raise
+            dead = message.get("_dead")
+            if self.lost is None:
+                if dead is None or dead.adapter is not adapter:
+                    try:
+                        return handler(self, params)
+                    except _Invalid:
+                        raise
+                    except Exception as error:
+                        if link.refusal(error) or link.answers(adapter) is not False:
+                            raise
+                        dead = _ForTheLane(adapter, error, before)
+                self._lose(call.name, dead.error, dead.before)
+                if not call.stop:
+                    raise PluginError("failed", self._away()) from dead.error
+            elif not call.stop:
+                raise PluginError("failed", self._away())
+            try:
+                self.reconnect()
+            except Exception as error:
+                raise PluginError("failed", self._away()) from error
+            return handler(self, params)
+
+    def _call(self, op: str, params: dict[str, Any]) -> _Call | None:
+        """What a request asks of this device's instrument; None when it asks it nothing."""
+
+        if op not in _INSTRUMENT_OPS or not isinstance(self.declared, DeviceType):
+            return None
+        stop = _emergency(op, params)
+        if op == "tune":
+            return _Call(f"tune {params.get('field')}", tunes=True, sets=True)
+        if op == "spi":
+            method = str(params.get("method"))
+            if method in ("tune", "tune_in_unit"):
+                given = tuple(params.get("args") or ()) or (dict(params.get("kwargs") or {}).get("name"),)
+                return _Call(f"tune {given[0]}", tunes=True, sets=True)
+            return _Call(method.removeprefix("get:"), stop=stop)
+        if op == "command":
+            name = str(params.get("name"))
+            command = next((item for item in self.declared.commands if item.name == name), None)
+            return _Call(name, sets=not stop and not (command is not None and command.read_only), stop=stop)
+        return _Call(op, stop=stop)
+
+    def build(self) -> list[dict[str, Any]]:
+        """Construct the device from its row's values; the serial ports that would not open on the way."""
+
+        declared = self.device_type()
+        # This open's simulation parameters (``simulation_parameters``), whatever else
+        # the process opens beside it.
+        _OPENING.simulation = self.simulation
+        # The ports its open could not open ride on its answer or its error (`serial_faults`).
+        with watching_serial_faults() as met:
+            try:
+                opened = declared.factory(self.name, self.values)
+            except BaseException as error:
+                _carry_serial_faults(error, met)
+                raise
+            finally:
+                _OPENING.simulation = None
+        if isinstance(opened, Opened):
+            self.adapter, self.closer, self.admit_peers = opened.adapter, opened.close, opened.admit_peers
+        else:
+            self.adapter, self.closer = opened, getattr(opened, "close", None)
+        identity = getattr(self.adapter, "identity", None)
+        self.log_token = f"device={identity}" if identity else None
+        return met
+
+    def reconnect(self) -> None:
+        """Open the disconnected device again in its own place, as its row opened it: what the operator's
+        Reconnect does.  Nothing is set on the instrument beyond what opening it always sets, put back as
+        it stood; which of its settings are not what they were is said, not mended.  One that does not
+        open, or is another instrument than it was, raises and stays disconnected."""
+
+        assert self.lost is not None
+        before = self.lost.before
+        try:
+            self.build()
+            facts = device_info(self.adapter)
+            other = link.another(self.facts, facts)
+            if other:
+                raise RuntimeError(f"another instrument is there now ({other}); Close this one to use it")
+            link.put_back(self.adapter, before)
+            changed = link.differences(self.adapter, before)
+        except Exception as error:
+            self._lose("reconnect", error, before)
+            raise
+        self.lost, self.facts = None, facts
+        self._tell_link("back", **({"changed": changed} if changed else {}))
+
+    def _lose(self, call: str, error: Exception, before: dict[str, Any]) -> None:
+        """The instrument does not answer (``call`` found it): its dead session is closed now, so that
+        nothing holds the instrument's port when it is plugged in again, and the core is told."""
+
+        self._let_go()
+        self.lost = _Lost(f"{type(error).__name__}: {error}", before)
+        self._tell_link("lost", call=call, error=self.lost.error)
+
+    def _let_go(self) -> None:
+        """Close the dead session.  An adapter keeps what it could not release for another try, and gets
+        that at once; what then still does not close is given up, and said in the log: nothing answers on
+        it, and opening again is what frees the instrument or says who holds it."""
+
+        for _ in range(2):
+            try:
+                self.close_device()
+                return
+            except Exception as error:  # noqa: BLE001 -- the link is dead, and so may its close be
+                refused = error
+        print(f"{self.name}: its dead session did not close: {type(refused).__name__}: {refused}", file=sys.stderr)
+        self.adapter, self.closer, self.admit_peers, self.log_token = None, None, None, None
+
+    def _away(self) -> str:
+        assert self.lost is not None
+        return f"{self.name} is disconnected ({self.lost.error}); Reconnect it in the Device Manager"
+
+    def _tell_link(self, state: str, **facts: Any) -> None:
+        """Tell the core that the device's instrument is gone (``lost``) or connected again (``back``)."""
+
+        try:
+            self.process.event("device.link", {"instance": self.name, "state": state, **facts}, plain=True)
+        except (OSError, RuntimeError, ValueError):
+            pass  # the channel is closing: nobody is left to be told
+
     def _detach(self) -> None:
         # A late abandoned lane must never remove a replacement with this name.
         if self.process.instances.get(self.name) is self:
             self.process.instances.pop(self.name)
 
     def concurrent(self, op: str, params: dict[str, Any]) -> bool:
-        """Whether this request is an adapter call the device answers beside its lane:
-        an SPI method, a command (by name) or ``make_safe`` it declared ``concurrent``."""
+        """Whether this request is an adapter call the device answers beside its lane: ``make_safe``
+        always -- Stop all never waits for the call the lane is in -- and the SPI methods and
+        commands (by name) its type declared ``concurrent``.  A disconnected device has only its
+        lane, where a Stop opens it again."""
         declared = self.declared
-        if not isinstance(declared, DeviceType) or self.adapter is None:
+        if not isinstance(declared, DeviceType) or self.adapter is None or self.lost is not None:
             return False
-        call = {"spi": params.get("method"), "command": params.get("name"), "make_safe": "make_safe"}.get(op)
+        if op == "make_safe":
+            return True
+        call = {"spi": params.get("method"), "command": params.get("name")}.get(op)
         return call is not None and str(call) in declared.concurrent
 
-    def dispatch_concurrent(self, message: dict[str, Any]) -> None:
-        params = message.get("p") or {}
-        call_name = {"spi": params.get("method"), "command": params.get("name"), "make_safe": "make_safe"}.get(message.get("op"))
-        emergency = call_name in ("stop", "make_safe")
+    def dispatch_concurrent(self, message: dict[str, Any]) -> bool:
+        """Run the request on a thread of its own; False when it is the lane's after all: a Stop that
+        comes while the lane has the device's session closed, to open it again."""
+
+        emergency = _emergency(str(message.get("op")), message.get("p") or {})
         with self._calls:
             # Stop can interrupt admitted work during shutdown, but never races
             # the final SDK close after the last active call has relinquished it.
             closing = self._closing_device and (not emergency or self._active_calls == 0)
+            if emergency and (closing or self.adapter is None) and not self._shutdown_requested.is_set():
+                return False
             if closing or (self._shutdown_requested.is_set() and not emergency):
                 _discard_frame(self.process, message)
                 self.process.reply(int(message["id"]), error=PluginError("cancelled", "the device is closing"))
-                return
+                return True
             count = self._active_control_calls if emergency else self._active_calls - self._active_control_calls
             limit = _EMERGENCY_CALLS if emergency else _CONCURRENT_CALLS
             if count >= limit:
                 _discard_frame(self.process, message)
                 self.process.reply(int(message["id"]), error=PluginError("refused", f"{self.name} already has {limit} concurrent {'control ' if emergency else ''}calls"))
-                return
+                return True
             self._active_calls += 1
             if emergency:
                 self._active_control_calls += 1
@@ -724,6 +997,7 @@ class Instance:
             _discard_frame(self.process, message)
             release()
             raise
+        return True
 
     def close_device(self) -> None:
         with self._calls:
@@ -756,8 +1030,15 @@ class Instance:
             current.stop()
 
     def device(self) -> DeviceType:
-        if not isinstance(self.declared, DeviceType) or self.adapter is None:
+        if self.lost is not None and self.adapter is None:
+            raise PluginError("failed", self._away())
+        if self.adapter is None:
             raise PluginError("invalid", f"{self.name} is not an open device")
+        return self.device_type()
+
+    def device_type(self) -> DeviceType:
+        if not isinstance(self.declared, DeviceType):
+            raise PluginError("invalid", f"{self.name} is not a device")
         return self.declared
 
     def node(self) -> NodeType:
@@ -800,35 +1081,19 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     instance.declared = declared
     instance.module = str(params["module"])
     if isinstance(declared, DeviceType):
-        values = _projected(declared.project, params.get("parameters"))
-        instance.values = values
-        # This open's simulation parameters (``simulation_parameters``), whatever else
-        # the process opens beside it.
-        _OPENING.simulation = dict(params.get("simulation") or {})
-        # The ports its open could not open ride on its answer or its error (`serial_faults`).
-        with watching_serial_faults() as met:
-            try:
-                opened = declared.factory(instance.name, values)
-            except BaseException as error:
-                _carry_serial_faults(error, met)
-                raise
-            finally:
-                _OPENING.simulation = None
-        if isinstance(opened, Opened):
-            instance.adapter, instance.closer, instance.admit_peers = opened.adapter, opened.close, opened.admit_peers
-        else:
-            instance.adapter, instance.closer = opened, getattr(opened, "close", None)
-        identity = getattr(instance.adapter, "identity", None)
-        instance.log_token = f"device={identity}" if identity else None
+        instance.values = _projected(declared.project, params.get("parameters"))
+        instance.simulation = dict(params.get("simulation") or {})
+        instance.lost = None
+        met = instance.build()
         instance.process.device_log.listen(_LOG_SOURCES + declared.log_channels)
         # What a draft query may call on it: the core refuses every other method then.
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
         opened = {"state": "open", "tunable": _tunable(instance.adapter), "reads": list(capabilities.reads(instance.adapter)),
                   "narrates": bool(declared.log_channels or instance.log_token), "snapshot": tunable.reports_settings(instance.adapter)}
-        info = device_info(instance.adapter)
-        if info is not None:
-            opened["device_info"] = info
+        instance.facts = device_info(instance.adapter)
+        if instance.facts is not None:
+            opened["device_info"] = instance.facts
         if met:
             opened["serial_faults"] = met
         return opened
@@ -878,8 +1143,19 @@ def _close(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         run.thread.join(timeout=10.0)
         if run.thread.is_alive():
             raise PluginError("timeout", "the node run has not stopped; its instance is retained")
+    instance.lost = None
     instance.close_device()
     return {"state": "closed"}
+
+
+def _reconnect(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
+    if instance.lost is not None:
+        instance.reconnect()
+    else:
+        # Connected already (a Stop opened it again meanwhile): said to who asks, whose row says otherwise.
+        instance.device()
+        instance._tell_link("back")
+    return {}
 
 
 def _spi(instance: Instance, params: dict[str, Any]) -> Any:
@@ -992,9 +1268,11 @@ def notifier() -> Notifier:
 def _fields(instance: Instance, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Device Control's open and Refresh: every tunable field read from the instrument
     again; `units` names the spelling a field is shown in.  What it read is what the
-    device is known to say until it changes (``_Description``)."""
+    device is known to say until it changes (``_Description``).  With `reread` false the
+    fields as they are known: what Device Control shows after its own tune."""
     instance.device()
-    instance.description.changed()
+    if params.get("reread", True):
+        instance.description.changed()
     return _described_fields(instance, dict(params.get("units") or {}))
 
 
@@ -1004,7 +1282,7 @@ def _described_fields(instance: Instance, units: dict[str, Any]) -> list[dict[st
     spelling from that reading by the device's own conversion."""
     instance.device()
     adapter: Any = instance.adapter
-    own = instance.description.answer(("fields",), lambda: tunable.refresh_tunable_fields(adapter))
+    own = instance.description.fields(adapter)
     spelled = tuple(sorted((str(name), str(unit)) for name, unit in units.items() if unit))
 
     def rows() -> list[dict[str, Any]]:
@@ -1045,9 +1323,12 @@ def _values(instance: Instance, params: dict[str, Any]) -> Any:
 
 def _snapshot(instance: Instance, params: dict[str, Any]) -> Any:
     """The device's configured state as plain JSON, or None when it does not report it;
-    a field `units` names is recorded in that unit (the operator's, kept by the apparatus)."""
+    a field `units` names is recorded in that unit (the operator's, kept by the apparatus).
+    `until`: when it is wanted (``Instance.answer_in_time``)."""
     instance.device()
-    return plain(tunable.snapshot(instance.adapter, dict(params.get("units") or {})))
+    until = params.get("until")
+    return plain(tunable.snapshot(instance.adapter, dict(params.get("units") or {}),
+                                  None if until is None else max(0.0, until - time.monotonic())))
 
 
 def _publish(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
@@ -1238,7 +1519,7 @@ def _run_start(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
 
 
 _HANDLERS: dict[str, Callable[[Instance, dict[str, Any]], Any]] = {
-    "open": _open, "configure": _configure, "close": _close, "spi": _spi, "command": _command,
+    "open": _open, "configure": _configure, "close": _close, "reconnect": _reconnect, "spi": _spi, "command": _command,
     "fields": _fields, "tune": _tune, "values": _values, "snapshot": _snapshot, "make_safe": _make_safe, "query": _query, "publish": _publish,
     "run.start": _run_start, "run.discard": _discard_run,
 }
@@ -1757,7 +2038,12 @@ class Run:
                 # Only a Stop the host had to enforce says how it ended (the operator's line, the journal's run end).
                 error = self.stopper.ending(failure)
             if self.exit_failure is not None:
-                error = error_payload(self.exit_failure)
+                unsaved = error_payload(self.exit_failure)
+                if error is None:
+                    error = unsaved
+                else:
+                    error["message"] += f"; what the run had measured could not be saved: {unsaved['message']}"
+                    error["traceback"] += unsaved["traceback"]
             # Finish is the core's restart barrier. Retire the local runner and
             # settle unread deliveries before the core can announce completion.
             self.instance.runs.pop(self.run_id, None)

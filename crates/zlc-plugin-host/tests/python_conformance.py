@@ -13,6 +13,8 @@ rule fails it. The leaf modules import the native helper, so ``ZLC_NATIVE_EXECUT
     (c) stop         -- every task node, run against simulated devices, answers a Stop during its
                         acquisition and during its analysis within the host's grace, so the host
                         never has to stop it.
+    (c2) board fault -- every task node that plays pulses and waits for their frames says the board's
+                        own fault when the board fails, at once: not, a timeout later, the camera's.
     (d) devices      -- every device type names known capabilities, offers each contract's methods,
                         keeps each contract call's ``timeout`` and gives each numeric knob a unit.
 """
@@ -317,6 +319,47 @@ class _Calibrated:
         self.directory.cleanup()
 
 
+@contextlib.contextmanager
+def _over_bench(build, world, stand_ins):
+    """A simulated bench, and ``build(bench, folder)``'s task and context over it."""
+
+    import simulated_runs
+
+    directory = TemporaryDirectory()
+    bench = simulated_runs.Bench(**dict(world))
+    try:
+        task, context = build(bench, pathlib.Path(directory.name))
+        with contextlib.ExitStack() as patches:
+            for target, name, value in stand_ins:
+                patches.enter_context(mock.patch.object(target, name, value))
+            yield bench, task, context
+    finally:
+        bench.close()
+        directory.cleanup()
+
+
+def _ended(task, context):
+    """When the task's run left, and the error it left by (None: it returned)."""
+
+    raised = None
+    try:
+        task.execute(context)
+    except Exception as error:
+        raised = error
+    return time.monotonic(), raised
+
+
+def _board_fails(build, *, after, world=(), stand_ins=()):
+    """The same task, its board failing once it has played ``after`` camera windows.
+
+    Returns (seconds from the board's report until execute left, the error it left by)."""
+
+    with _over_bench(build, world, stand_ins) as (bench, task, context):
+        bench.core.fails_after = after
+        left, raised = _ended(task, context)
+        return left - bench.core.failed_at, raised
+
+
 def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
     """``build(bench, folder)``'s task run over the simulated bench, Stop pressed ``delay`` seconds after
     it reports a progress message starting with ``trigger``.
@@ -324,14 +367,8 @@ def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
     Returns (seconds from Stop until execute left, how it left, the camera.frames outputs it committed
     that were not the frames dataset)."""
 
-    import simulated_runs
-
-    directory = TemporaryDirectory()
-    bench = simulated_runs.Bench(**dict(world))
     pressed, timers = [], []
-    try:
-        task, context = build(bench, pathlib.Path(directory.name))
-
+    with _over_bench(build, world, stand_ins) as (_bench, task, context):
         def press():
             if not pressed:
                 pressed.append(time.monotonic())
@@ -342,20 +379,9 @@ def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
                 timers.append(threading.Timer(delay, press))
                 timers[0].start()
         context.on_progress = progress
-        raised = None
-        try:
-            with contextlib.ExitStack() as patches:
-                for target, name, value in stand_ins:
-                    patches.enter_context(mock.patch.object(target, name, value))
-                task.execute(context)
-        except Exception as error:
-            raised = error
-        left = time.monotonic()
-    finally:
+        left, raised = _ended(task, context)
         for timer in timers:
             timer.cancel()
-        bench.close()
-        directory.cleanup()
     if not pressed:
         raise AssertionError(f"the run never reached {trigger!r}") from raised
     how = Left.RAISED if raised is not None else Left.ACCEPTED if context.stop_accepted else Left.RETURNED
@@ -365,6 +391,8 @@ def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
 def _calibration(stage, calibrated):
     def build(bench, folder):
         return bench.calibration(repeats=40), bench.context(folder, instance_id="calibration")
+    if stage == "board":
+        return _board_fails(build, after=5)  # inside its second cycle of three
     if stage == "acquisition":
         return _simulated(build, trigger="Capturing calibration", delay=0.1)
     # Inside the analysis: the site search, past its first block.
@@ -388,6 +416,8 @@ def _feedback(stage, calibrated):
             feedback_mode="qcmos_bright_dark", exposure_seconds=None, shots_per_candidate=10,
             probe_factors=(0.5, 2.0), feedback_gain=0.3, maximum_weight_change=0.5, max_updates=1)
         return task, bench.context(folder / "run", instance_id="slm_feedback")
+    if stage == "board":
+        return _board_fails(build, after=4)
     if stage == "acquisition":
         return _simulated(build, trigger="Reading mean qCMOS brightness for candidate 1", delay=0.15)
     # Inside the analysis: the solve of the first probe's phase.
@@ -435,6 +465,8 @@ def _rearrangement(stage, calibrated):
             yield {"initial_phase": built["slm"].apply_phase(built["science"]["phase"]),
                    "gpu_info": {"device_name": "stand-in (no CuPy)"}}, False
         stand_ins = ((module, "acquire_rearrangement", working_point),)
+    if stage == "board":
+        return _board_fails(build, after=0, world=_COLD_WORLD, stand_ins=stand_ins)
     if stage == "acquisition":
         return _simulated(build, trigger="Acquiring before photograph", delay=0.05,
                           world=_COLD_WORLD, stand_ins=stand_ins)
@@ -458,6 +490,8 @@ SCENARIOS = {
                           for stage in ("acquisition", "analysis")},
 }
 STAGES = ("acquisition", "analysis")
+#: Task node that plays pulses -> its simulated run whose board fails while it waits for frames.
+BOARD_FAILS = {"calibration": _calibration, "slm_feedback": _feedback, "slm_rearrangement": _rearrangement}
 
 
 class Stop(Conformance):
@@ -501,6 +535,31 @@ class Stop(Conformance):
         finally:
             calibrated.close()
         self.assert_rule("c", failures)
+
+    def test_every_task_node_that_plays_pulses_says_the_boards_own_fault_at_once(self):
+        import simulated_runs
+
+        failures = {}
+        calibrated = _Calibrated()
+        try:
+            for node, _ in NODES:
+                if node.kind is not NodeKind.TASK or not any(
+                        requirement.capability_token == "sequencer.streamer" and not requirement.reads_only
+                        for requirement in node.device_requirements):
+                    continue
+                scenario = BOARD_FAILS.get(node.api_name)
+                if scenario is None:
+                    failures[node.api_name] = "no simulated run whose board fails"
+                    continue
+                seconds, error = scenario("board", calibrated)
+                print(f"  rule (c2) {node.api_name}: left {seconds:.2f} s after the board's report by {error!r}", file=sys.stderr)
+                if error is None or simulated_runs.FAULT not in str(error):
+                    failures[node.api_name] = f"said {error!r} when its board failed"
+                elif seconds > 1.0:  # the simulated camera's own timeout is 2 s
+                    failures[node.api_name] = f"said it {seconds:.2f} s after the board"
+        finally:
+            calibrated.close()
+        self.assert_rule("c2", failures)
 
 
 def _package_classes(packages):

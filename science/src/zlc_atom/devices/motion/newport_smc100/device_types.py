@@ -105,7 +105,7 @@ DEVICE_TYPES = (
         # Stop all stops the motion (Smc100Axis.make_safe).
         physical_outputs=(PhysicalOutput(MOTION_OUTPUT),),
         commands=SMC100_COMMANDS,
-        concurrent=("stop", "make_safe"),
+        concurrent=("stop",),
         discover=_discover,
         resolve=_resolve,
     ),

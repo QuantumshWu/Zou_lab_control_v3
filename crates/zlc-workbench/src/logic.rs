@@ -1180,6 +1180,11 @@ impl Workbench {
             let issue = format!("{} is published on the bench fabric; withdraw Remote to use it here", self.device_role(device));
             if !issues.contains(&issue) { issues.push(issue); }
         }
+        // A disconnected device stays the draft's choice; nothing starts on it until it is reconnected.
+        for (device, why) in used.iter().filter_map(|device| Some((device, self.device_lost(device)?))) {
+            let issue = format!("{} is disconnected ({why}); Reconnect it in the Device Manager", self.device_role(device));
+            if !issues.contains(&issue) { issues.push(issue); }
+        }
         if let Some(input) = source_input(spec, &effective) {
             let label = source_words(input);
             let source = node.draft.source_signal.as_str();
@@ -1752,6 +1757,20 @@ impl Workbench {
             Some(id) => { self.reopen_failed(id); }
             None => if self.reopen_displaced(instance) { self.bench_changed(host); },
         }
+    }
+
+    /// An open device's instrument stopped answering. Nothing is closed: a start that needs it is refused
+    /// until it is reconnected, and a run on it that asks it for something is told, by the call that fails.
+    pub(crate) fn instance_disconnected(&mut self, instance: &str, call: &str, error: &str) {
+        if self.device_disconnected(instance, call, error) { self.cancel_device_starts(instance, "a required device is disconnected"); }
+    }
+
+    /// It is connected again: Device Control shows what it is set to now, and what was asked of it
+    /// meanwhile is asked again.
+    pub(crate) fn instance_reconnected(&mut self, instance: &str, changed: &[String], host: &mut dyn Host) {
+        if !self.device_reconnected(instance, changed) { return; }
+        if self.devices.get(instance).is_some_and(|live| live.fields.is_some()) { let _ = self.read_device(instance, None, false, false, None); }
+        self.bench_changed(host);
     }
 
     pub(crate) fn instance_closed(&mut self, instance: &str, error: Option<String>, host: &mut dyn Host) {

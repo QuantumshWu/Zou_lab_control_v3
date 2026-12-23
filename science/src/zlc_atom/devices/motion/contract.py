@@ -24,9 +24,9 @@ The rules that must not fork per driver:
   beam path -- so it is never a side effect of asking for a position, as
   opening a device never changes its outputs (``rf/contract.py``: opening
   is read-only);
-* STOP IS NEVER QUEUED BEHIND A MOVE.  ``stop`` and Stop all's
-  ``make_safe`` are declared ``concurrent`` (PLUGIN_PROTOCOL §4): they run
-  beside the instance's lane while ``tune`` holds it for a move, reach the
+* STOP IS NEVER QUEUED BEHIND A MOVE.  ``stop`` is declared
+  ``concurrent`` (PLUGIN_PROTOCOL §4), as Stop all's ``make_safe`` always is:
+  they run beside the instance's lane while ``tune`` holds it for a move, reach the
   controller between two status polls, and the move then reports where it
   stopped -- as a failure, because it did not arrive;
 * a value is checked against the travel within binary noise (``within``), as

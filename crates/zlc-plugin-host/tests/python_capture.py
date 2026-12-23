@@ -63,6 +63,37 @@ class Capture(unittest.TestCase):
         self.assertEqual(queue.finish(), 0)
         queue.close()
 
+    def test_a_board_that_failed_ends_the_read_and_one_that_cannot_be_read_only_explains_missing_frames(self):
+        from zlc_atom.nodes._framework.pulse import PulseBoard
+        from zlc_atom.nodes.camera import measurement
+        from zlc_plugin.context import Watched
+
+        def reading(told, frames=()):
+            """A capture of one 1-frame cycle whose board told ``told`` once it had fired."""
+            watch, arriving = Watched(), list(frames)
+            node = types.SimpleNamespace(camera=None, actual_working_point=None, _capture_group_ends=None,
+                                         read_records=lambda count, **_: [arriving.pop()] if arriving else [])
+            capture = measurement.FiniteCapture(node, repeat=1, frames_per_cycle=1, timeout=.05, should_stop=lambda: False)
+            board = PulseBoard(types.SimpleNamespace(core=lambda *_, **__: None, watch=lambda command, **asked: watch))
+            self.assertIs(board.triggers(capture, 7), watch)
+            watch.answered({"done": False})
+            watch.tell(told)
+            with mock.patch.object(measurement, "_validated_cycle", lambda records, **_: tuple(records)):
+                return capture.next_cycle()
+        failed = {"value": {"done": True, "status": "underflow", "fault": "the scan bank underran"}}
+        with self.assertRaisesRegex(RuntimeError, "^the pulse failed: the scan bank underran$"):
+            reading(failed, ["a frame that came before it"])
+        with self.assertRaisesRegex(RuntimeError, "^FIRE 7 can no longer report: the board was made safe"):
+            reading({"error": "FIRE 7 can no longer report: the board was made safe before it finished"})
+        unread = {"value": {"done": True, "status": "unread", "fault": "pulse observer failed: TimeoutError: no answer"}}
+        self.assertEqual(reading(unread, ["frame"]), ("frame",), "it may still play")
+        with self.assertRaisesRegex(RuntimeError, "returned 0 frame.*; the board that triggers it could not be read: pulse observer failed"):
+            reading(unread)
+        with self.assertRaisesRegex(RuntimeError, "^the board could not be read to the pulse's end: pulse observer failed"):
+            PulseBoard.reported(types.SimpleNamespace(latest=unread["value"]))
+        with self.assertRaisesRegex(RuntimeError, "source state$"):
+            reading({"value": {"done": False}})
+
     def test_camera_monitor_validates_one_batch_and_uses_returned_group_boundaries(self):
         from zlc_atom.nodes.camera import measurement
         # A frame as the journal names it: its ordinal and the stamps a camera may or may not give.

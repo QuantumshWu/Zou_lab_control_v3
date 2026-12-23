@@ -9,6 +9,38 @@ import time
 from zlc_plugin.faults import serial_fault
 
 
+class Turns:
+    """One caller at a time, in the order they came (``with turns:``); its holder may take it again.
+
+    For a link one thread keeps busy message after message: a plain lock would go back to that
+    thread each time, and a Stop beside it would wait for its last message.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._taken = 0
+        self._served = 0
+        self._holder: int | None = None
+        self._depth = 0
+
+    def __enter__(self) -> None:
+        caller = threading.get_ident()
+        with self._changed:
+            if self._holder != caller:
+                mine, self._taken = self._taken, self._taken + 1
+                self._changed.wait_for(lambda: self._served == mine)
+                self._holder = caller
+            self._depth += 1
+
+    def __exit__(self, *_error: object) -> None:
+        with self._changed:
+            self._depth -= 1
+            if not self._depth:
+                self._holder = None
+                self._served += 1
+                self._changed.notify_all()
+
+
 class RecordQueue:
     """Bounded FIFO of already-owned records, shared by device adapters.
 
@@ -407,5 +439,5 @@ def search_serial_ports(ports, probe: Callable[[str], object], *, first: bool = 
     return found[:1] if first else found
 
 
-__all__ = ["RecordQueue", "SERIAL_FAULTS", "SerialPortBusy", "SerialPortError", "SerialPortUnusable", "discovered", "free_serial_ports",
+__all__ = ["RecordQueue", "SERIAL_FAULTS", "SerialPortBusy", "SerialPortError", "SerialPortUnusable", "Turns", "discovered", "free_serial_ports",
            "open_serial_port", "search_serial_ports", "serial_name", "serial_open_failure", "serial_ports_here", "underscored"]
