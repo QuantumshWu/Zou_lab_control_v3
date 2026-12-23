@@ -379,6 +379,11 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   (`tests/simulated_runs.py`) open the simulated world, board, site camera and SLM through
   their own factories; the core's pulse commands play each FIRE into the world. A run this
   computer cannot make (the rearrangement's analysis needs CuPy) is named with its reason.
+- (c2) Every task node that plays pulses and waits for their frames ends with the board's own
+  fault as soon as the board reports it, never with the frames that then do not come:
+  `PulseBoard.triggers(capture, command_id)` (`_framework/pulse.py`) binds a capture to its FIRE. A
+  board that only could not be read ends nothing: the frames are waited for, and ones that do not
+  come are said together with it.
 - (d) A device type names known capabilities and its adapter offers each contract's
   methods (d1), keeps each contract call's `timeout` (d2) and gives every numeric knob a
   unit (`count` for a count) (d3: a simulated type opened by the plugin host, a hardware

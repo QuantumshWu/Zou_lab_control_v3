@@ -9,8 +9,10 @@ use zlc_pulse::binding::resolve_api_parameters;
 use zlc_pulse::board::{Board, Fate, World, run_timeline};
 use zlc_pulse::run::{ScanRows, describe_document, describe_sequence, done_json, read_document, run_document};
 use zlc_pulse::compile::compile_sequence;
+use zlc_pulse::device::DoneReport;
 use zlc_pulse::json::Json;
 use zlc_pulse::transport::Event;
+use zlc_pulse::wire::{STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
 
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
@@ -107,6 +109,11 @@ fn a_fire_reports_once_and_a_fire_that_cannot_report_is_refused() {
     assert!(board.wait_report(first, Some(Duration::from_millis(1))).unwrap().is_none(), "still playing");
     let report = board.wait_report(first, Some(Duration::from_secs(5))).unwrap().expect("its report");
     assert_eq!(done_json(Some(&report)).get("status").and_then(Json::as_str), Some("done"));
+    // A board that could not be read to its end said nothing of a failure; one that failed did, read to it or not.
+    for (status, word) in [(STATUS_RUNNING, "unread"), (STATUS_RUNNING | STATUS_ERROR, "error"), (STATUS_UNDERFLOW, "underflow")] {
+        let lost = DoneReport { status, observer_error: "TimeoutError: no answer".into(), ..report.clone() };
+        assert_eq!(done_json(Some(&lost)).get("status").and_then(Json::as_str), Some(word));
+    }
     assert_eq!(board.last_fire(), Some((first, Fate::Reported)));
     assert!(refusal(board.wait_report(first, Some(Duration::from_secs(5)))).contains("its report was already taken"));
     // Taking the report freed the board.

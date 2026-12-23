@@ -1192,8 +1192,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Play a pulse document on the attached board with these API values (and a scan table): compile, load, fire. The receipt: \
          command_id for pulse_wait_done, the values played, the table as played, timing (period starts, lane rising edges, ticks)."),
     command!("pulse_wait_done", PulseWait, control, false,
-        "Wait for one FIRE's report, taken once: {done, status done|error|underflow, cursor, elapsed_seconds, command_id, fault}; \
-         {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
+        "Wait for one FIRE's report, taken once: {done, status done|error|underflow|unread (its board could not be read to its \
+         end; it may still play), cursor, elapsed_seconds, command_id, fault}; {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
          and so is any client but the run while a run holds the board (taking the report is that run's). A run that watches it          (ctx.watch) is answered at once and told once when the board reports or the FIRE can no longer report."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \

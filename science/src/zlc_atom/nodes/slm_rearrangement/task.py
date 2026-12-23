@@ -38,7 +38,7 @@ from zlc_atom.nodes.calibration import TrapCalibration
 from zlc_atom.nodes.calibration.calibration import (
     acquisition_cautions, reads_photoelectrons, refuse_other_count_scale,
     registration_order as _registration_order, tell_acquisition_cautions)
-from zlc_atom.nodes._framework.pulse import STATUS_DONE, PulseBoard, check_cancelled, pulse_description
+from zlc_atom.nodes._framework.pulse import PulseBoard, check_cancelled, pulse_description
 from zlc_atom.nodes.camera.measurement import (
     CAMERA_FRAMES_OUTPUT, CameraMeasurementNode, CameraMeasurementRequest, frames_snapshot)
 from zlc_atom.nodes.slm import plain_json as _plain_json
@@ -898,6 +898,7 @@ class SlmRearrangementTask:
                     self._pulse_timing = pulse_timing(receipt["timing"], self.before_period, self.after_period)
                     self._device_snapshots["sequencer"] = dict(receipt["applied"])
                     deadline = firing_started + self._pulse_timing["after_start_seconds"] + self._pulse_timing["earliest_lane_delay_seconds"]
+                    done = board.triggers(capture, receipt["command_id"])
                     camera_timeout = capture.timeout
                     capture.timeout = max(camera_timeout, firing_started+self._pulse_timing['before_end_seconds']-monotonic()+camera_timeout)
                     playback_finished_wall = None
@@ -983,9 +984,7 @@ class SlmRearrangementTask:
                             firing_started+self._pulse_timing['after_end_seconds']-monotonic()+camera_timeout)
 
                     terminal = capture.read_cycles(photograph)
-                    report = board.wait_report(board.watch_done(receipt["command_id"]), context.cancel_requested)
-                    if report["status"] != STATUS_DONE:
-                        raise RuntimeError(f"Pulse did not complete successfully: {report.get('fault') or report['status']}")
+                    report = board.wait_report(done, context.cancel_requested)
                     if not terminal.no_more_frames or capture.completed_cycles != 2:
                         raise RuntimeError("The camera did not deliver the requested photographs")
                     self._timings["pulse_elapsed"] = float(report["elapsed_seconds"])*1000

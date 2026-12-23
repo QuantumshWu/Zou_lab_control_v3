@@ -62,7 +62,7 @@ from zlc_atom.nodes.calibration.calibration import (
     box_fits, validate_target_registration, target_site_assignment,
     register_target_sites as _register_target_sites,
 )
-from zlc_atom.nodes._framework.pulse import STATUS_DONE, PulseBoard, check_cancelled, pulse_description
+from zlc_atom.nodes._framework.pulse import PulseBoard, check_cancelled, pulse_description
 from zlc_atom.nodes.slm import plain_json
 from zlc_atom.nodes.camera.measurement import (
     CAMERA_FRAMES_OUTPUT,
@@ -2462,21 +2462,12 @@ class SlmFeedbackTask:
                     total=requested,
                 )
 
-            try:
-                capture.read_cycles(commit_camera_cycle)
-            except Exception:
-                # Preserve a board fault that stopped the triggers; otherwise
-                # retain the camera's original failure. Never repeat the batch.
-                report = self._board.reported(self._board.watch_done(command_id))
-                if report is None or report.get("status") == STATUS_DONE:
-                    raise
-                raise RuntimeError(f"the pulse failed: {report.get('status')}")
-            else:
-                check_cancelled(context)
-                report = self._board.wait_report(self._board.watch_done(command_id), context.cancel_requested)
-                if report.get("status") != STATUS_DONE:
-                    raise RuntimeError(f"the pulse did not confirm DONE: status={report.get('status')}")
-                completed = True
+            # Never repeat the batch.
+            done = self._board.triggers(capture, command_id)
+            capture.read_cycles(commit_camera_cycle)
+            check_cancelled(context)
+            self._board.wait_report(done, context.cancel_requested)
+            completed = True
         finally:
             try:
                 if not completed:

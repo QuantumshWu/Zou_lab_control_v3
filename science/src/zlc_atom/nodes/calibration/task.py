@@ -1250,6 +1250,8 @@ class CalibrationTask:
             self._partial_run_record = dict(run_record)
             context.set_run_record(run_record)
             self._declare_site_review(actual.frame_shape_yx, actual.roi_origin_yx, actual.binning_yx, value_unit)
+            # The cycles are never waited on the board's report, which may come after the last frame.
+            self._board.triggers(capture, receipt["command_id"])
             for _ in range(self.request.repeats):
                 if context is not None and context.cancel_requested():
                     raise RuntimeError("calibration was cancelled")

@@ -693,10 +693,16 @@ impl PulseDesk {
         let report = |report: zlc_pulse::Result<Option<zlc_pulse::device::DoneReport>>| report.map(|report| to_value(&done_json(report.as_ref()))).map_err(|error| error.message);
         let desk = self.clone();
         if let (Who::Run { hosted, .. }, Some(watch)) = (&who, command["_watch"].as_str()) {
+            // Nothing is told after a wait that failed on the way to the board: it is this FIRE's report, an unread one.
+            let told = move |now: zlc_pulse::Result<Option<zlc_pulse::device::DoneReport>>| match now {
+                Err(error) if error.kind == zlc_pulse::Kind::Connection =>
+                    Ok(json!({"done": true, "status": "unread", "command_id": id, "fault": error.message})),
+                now => report(now),
+            };
             let now = board.wait_report(id, Some(Duration::ZERO));
             let taken = matches!(now, Ok(Some(_)));
             let pending = matches!(now, Ok(None));
-            reply(report(now));
+            reply(told(now));
             if taken { self.notice(); }
             let Some(host) = self.plugins().filter(|_| pending) else { return };
             let (run, watch) = (hosted.clone(), watch.to_owned());
@@ -707,7 +713,7 @@ impl PulseDesk {
                 // Ends with its FIRE: a report, or the SAFE that a Stop or the run's end sends.
                 let done = board.wait_report(id, None);
                 let taken = matches!(done, Ok(Some(_)));
-                let _ = host.tell_watch(&run, &watch, report(done));
+                let _ = host.tell_watch(&run, &watch, told(done));
                 if taken { desk.notice(); }
             });
             return;

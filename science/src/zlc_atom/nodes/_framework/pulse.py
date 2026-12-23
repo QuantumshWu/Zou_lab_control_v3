@@ -74,8 +74,9 @@ from typing import Any
 
 #: The contract family of a pulse document chosen as a workspace resource.
 PULSE_RESOURCE_PREFIX = "zlc.pulse/"
-#: The DONE report statuses a run can end with.
-STATUS_DONE, STATUS_ERROR, STATUS_UNDERFLOW = "done", "error", "underflow"
+#: What a FIRE's report says; ``unread``: the board could not be read to its end. That one said nothing
+#: of a failure, and may still play.
+STATUS_DONE, STATUS_ERROR, STATUS_UNDERFLOW, STATUS_UNREAD = "done", "error", "underflow", "unread"
 
 
 def pulse_description(resource: object) -> Mapping[str, Any]:
@@ -181,19 +182,53 @@ class PulseBoard:
 
     @staticmethod
     def reported(done: Any) -> Mapping[str, Any] | None:
-        """The watched FIRE's report, or None while it plays; raises when it can no longer report."""
+        """The report of the watched FIRE once the pulse has played, or None while it plays. A pulse that
+        failed is raised with the board's own reason, and so are one the board could not be read to the
+        end of and a FIRE that can no longer report."""
 
         report = done.latest
-        return report if report and report.get("done") else None
+        if not report or not report.get("done"):
+            return None
+        if report["status"] != STATUS_DONE:
+            what = "the board could not be read to the pulse's end" if report["status"] == STATUS_UNREAD else "the pulse failed"
+            raise RuntimeError(f"{what}: {report.get('fault') or report['status']}")
+        return report
+
+    def triggers(self, capture: Any, command_id: int) -> Any:
+        """``capture`` (a ``FiniteCapture``) reads the frames that FIRE triggers; answers the FIRE's watch
+        (:meth:`watch_done`).
+
+        Between its reads the capture asks the board too. One that failed, or was made safe, triggers
+        nothing more, and says so at once (:meth:`reported`): the camera could only say, its timeout
+        later, that frames are missing. One that could not be read any more may still play: its frames are
+        waited for, and if they do not come the capture says this with it.
+        """
+
+        done, stop = self.watch_done(command_id), capture.should_stop
+
+        def unread() -> str:
+            report = done.latest
+            lost = report and report.get("done") and report["status"] == STATUS_UNREAD
+            return f"the board that triggers it could not be read: {report['fault']}" if lost else ""
+
+        def should_stop() -> bool:
+            if stop is not None and stop():
+                return True
+            if not unread():
+                self.reported(done)
+            return False
+
+        capture.should_stop, capture.trigger_fault = should_stop, unread
+        return done
 
     def wait_report(self, done: Any, should_stop: Callable[[], bool]) -> Mapping[str, Any]:
         """Wait for the watched FIRE's report (:meth:`watch_done`) and stay stoppable meanwhile.
 
         The core tells the report when the board has it; Stop is read between
         slices, so a Stop leaves within one and the caller's cleanup makes the
-        board safe (which also ends the watch). A FIRE that can no longer
-        report is told as a refusal and raised here: nothing waits
-        unconditionally.
+        board safe (which also ends the watch). A pulse that failed and a FIRE
+        that can no longer report are raised here (:meth:`reported`): nothing
+        waits unconditionally.
         """
 
         while True:
@@ -231,6 +266,7 @@ __all__ = [
     "STATUS_DONE",
     "STATUS_ERROR",
     "STATUS_UNDERFLOW",
+    "STATUS_UNREAD",
     "check_cancelled",
     "duration_fields",
     "pulse_description",
