@@ -24,6 +24,8 @@ export async function saveDataAs(transport, editor, intent) {
 }
 /** The editor's fixed row labels (v2 _STATIC_LABELS): its one label column is the widest of these and the axis rows'. */
 const STATIC_LABELS = ["Name", "Type", "Value unit", "Note", "Editing", "Length", "Unit", "Domain", "Table shows"];
+/** The longest axis the Length box takes. */
+const LONGEST_AXIS = 2_147_483_647;
 const DOMAIN_INK = ["domain-repeat", "domain-point", "domain-cell"];
 let measure = null;
 /** A text input that keeps the operator's draft while focused (v2 being_edited). */
@@ -414,7 +416,8 @@ export class DataEditorView {
         this.axisLength.type = "text";
         this.axisLength.inputMode = "numeric";
         this.axisLengthBox.append(this.axisLength);
-        this.axisLengthSpin = new SpinBox(this.axisLengthBox, this.axisLength, { step: () => 1, bounds: () => [1, 2_147_483_647], commit: value => { this.axisLength.value = String(value); } });
+        this.axisLengthSpin = new SpinBox(this.axisLengthBox, this.axisLength, { step: () => 1, bounds: () => [1, LONGEST_AXIS], commit: value => { this.showLength(value); } });
+        this.axisLength.addEventListener("input", () => this.axisLength.classList.remove("invalid"));
         this.axesCard = new GroupBox("Axes", [this.addAxis.root], { summary: this.axisMode });
         const pair = (...rows) => { const grid = element("div", "data-pair"); grid.append(...rows); return grid; };
         this.datasetCard.body.append(pair(line("Name", this.name), line("Type", this.dtype.root), line("Value unit", this.unit), line("Note", this.note)));
@@ -461,7 +464,7 @@ export class DataEditorView {
         this.selected = "";
         this.axisChoice.value = null;
         this.axisName.value = "";
-        this.axisLength.value = "1";
+        this.showLength(1);
         this.axisUnit.value = "";
         this.axisValues.set([0, 1], [], ["Value"], { row: 0, column: 0, cells: [] });
         this.domainValue = this.projection?.domain_choices[0]?.[0] ?? "repeat";
@@ -481,13 +484,24 @@ export class DataEditorView {
         this.axisValues.editable = hasAxis && !this.adding;
         this.axisValues.root.classList.toggle("disabled", !this.axisValues.editable);
     }
+    showLength(length) {
+        this.axisLength.value = String(length);
+        this.axisLength.classList.remove("invalid");
+    }
     commitAxis() {
         const name = this.axisName.value.trim();
         if (!name) {
             this.local("Axis name cannot be blank");
             return;
         }
-        const values = { name, length: Math.max(1, Math.round(Number(this.axisLength.value) || 1)), unit: this.axisUnit.value.trim(), domain: this.domainValue };
+        // A blank or mistyped length is refused, never read as 1: that would cut the axis to its first point.
+        const typed = this.axisLength.value.trim(), length = Number(typed);
+        if (!typed || !Number.isInteger(length) || length < 1 || length > LONGEST_AXIS) {
+            this.axisLength.classList.add("invalid");
+            this.local(`Axis length must be a whole number from 1 to ${LONGEST_AXIS}`);
+            return;
+        }
+        const values = { name, length, unit: this.axisUnit.value.trim(), domain: this.domainValue };
         if (this.adding)
             this.emit("add_axis", values);
         else if (this.selected)
@@ -520,7 +534,7 @@ export class DataEditorView {
             this.domain.setCurrent(this.domainValue);
             project(this.axisName, selected?.name ?? "");
             if (document.activeElement !== this.axisLength)
-                this.axisLength.value = String(selected?.size ?? 1);
+                this.showLength(selected?.size ?? 1);
             project(this.axisUnit, selected?.unit ?? "");
             setText(this.axisMode, "Edit selected axis");
             this.applyAxis.text = "Apply axis";

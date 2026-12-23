@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Data editor axis form regression tests</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../dist/scale.js"></script>
+<pre id="result">pending</pre>
+<script type="module">
+// Run with tools/test_ui.ps1. The Axes card of the Figure Viewer's data editor under the real style sheet: a length
+// left blank or mistyped is refused where it stands, and never sent as 1 (which would cut the axis to its first point).
+import {DataEditorView} from '../dist/views/data_editor.js';
+const assert = (condition, message) => { if (!condition) throw Error(message); };
+const equal = (actual,expected,message) => assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
+const results=[];
+const check=async(name,test)=>{await test();results.push(name)};
+const X={id:'manual.x',name:'x',size:40,unit:'ms',domain:'point',domain_label:'Point'};
+const projection=(axes=[X],message='',severity='')=>({
+  dataset:{name:'scan',dtype:'<f8',unit:'',note:'',source:'scan.npz',dtype_choices:[['<f8','float64']]},
+  domain_choices:[['repeat','Repeat'],['point','Point'],['cell_data','Cell']],axes,selected_axis:'manual.x',
+  axis_values:{values:axes[0]?Array.from({length:axes[0].size},(_,index)=>String(index)):[],blank_hint:''},
+  table:{component:'values',component_choices:[['values','Values',true]],sigma_enabled:false,shape:[1,1],block:{row:0,column:0,cells:[['1']]},
+    blank_help:'',row_headers:['0'],column_headers:['0'],structure:[[['x',40]],[],[]],axes:[]},
+  dirty:false,modified:false,can_apply:true,can_save:true,save_suggested:'',message,message_severity:severity});
+try {
+ const sent=[],view=new DataEditorView('data-1',intent=>sent.push(intent));
+ document.body.append(view.root);
+ view.update(projection());
+ const box=view.root.querySelector('.data-length input'),foot=view.root.querySelector('.data-foot'),said=()=>foot.querySelector('.note').textContent;
+ // A button that can say one of several words shows its `.current` one.
+ const press=text=>[...view.root.querySelectorAll('button')].find(node=>(node.querySelector('.current')??node).textContent.trim()===text).click();
+ const type=text=>{box.focus();box.value=text;box.dispatchEvent(new InputEvent('input',{bubbles:true}))};
+ await check('a blank or mistyped length is refused where it stands, and nothing is sent',async()=>{
+   for(const text of ['','  ','4o','0','-3','2.5','1e20']){
+     type(text); press('Apply axis');
+     equal(sent,[],`sent for ${JSON.stringify(text)}`);
+     equal(box.value,text,'what was typed stays');
+     assert(box.classList.contains('invalid'),`${JSON.stringify(text)} is not marked`);
+     assert(said().startsWith('Axis length must be a whole number'),`said ${said()}`);
+   }
+ });
+ await check('typing clears the mark, and a length is sent as typed',async()=>{
+   type('41');
+   assert(!box.classList.contains('invalid'),'the mark stays while typing');
+   press('Apply axis');
+   equal(sent.splice(0),[{op:'edit_axis',axis_id:'manual.x',name:'x',length:41,unit:'ms',domain:'point'}],'the edit');
+ });
+ await check('the host\'s length replaces a refused one, unmarked, once the box is left',async()=>{
+   type(''); press('Apply axis');
+   box.blur(); view.update(projection());
+   equal([box.value,box.classList.contains('invalid')],['40',false],'the box');
+ });
+ await check('a new axis starts at one point, unmarked, and needs a length too',async()=>{
+   type('x'); press('Apply axis');
+   press('Add axis');
+   equal([box.value,box.classList.contains('invalid')],['1',false],'the new axis');
+   view.root.querySelectorAll('.data-pair')[1].querySelector('input').value='y';
+   type(''); press('Create axis'); equal(sent,[],'sent without a length');
+   type('3'); press('Create axis');
+   equal(sent.splice(0),[{op:'add_axis',name:'y',length:3,unit:'',domain:'repeat'}],'the new axis sent');
+ });
+ document.getElementById('result').textContent=JSON.stringify({passed:true,count:results.length,tests:results});
+} catch(error) {document.getElementById('result').textContent=JSON.stringify({passed:false,completed:results,error:String(error.stack)})}
+</script>
