@@ -542,6 +542,9 @@ pub struct ReadDevice {
     /// The operator picked these units: the apparatus keeps them (saved with it), and the
     /// device's recorded state and its scan axes use them too.
     pub keep: Option<bool>,
+    /// false: from what the device last said, its instrument not asked again (another unit of a
+    /// reading at hand). Every field is read from the instrument otherwise.
+    pub reread: Option<bool>,
 }
 
 /// Apply one Device Control field to an open device.

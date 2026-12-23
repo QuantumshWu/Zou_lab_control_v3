@@ -19,8 +19,8 @@ multi-channel one prefixes them with its own channel names
 knob of the one instrument under its one card.
 
 TWO FENCES, ONE RANGE.  A knob is bounded by the instrument's own limits,
-read from the device when the connection opens, and by an optional bench
-policy window, authored at Init and adjustable on the control panel.  What
+read from the device, and by an optional bench policy window, authored at
+Init and adjustable on the control panel.  What
 may be COMMANDED -- by the panel, by a notebook, by a scan -- is the
 tighter of the two on each side, so a scan range exists whenever the
 instrument has a range, and a missing policy edge never forbids a sweep.
@@ -43,15 +43,20 @@ plumbing here owns the rules that must not fork per driver:
   was authored on is that edge;
 * ``settings_epoch`` compares the actual write result with the session's
   latest known value. It requires no extra device query or saved history.
-  Explicit Refresh adopts external front-panel changes.
+  Explicit Refresh adopts external front-panel changes;
+* the instrument is asked for what is not known and no more: some take a third
+  of a second for one question.  What a setting makes unknown (an amplitude its
+  frequency moved) is dropped as it is written, and read when it is next shown.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import math
 import threading
-from typing import Any, Mapping, Protocol, runtime_checkable
+import time
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 from uuid import uuid4
 
 from zlc_atom.authoring import AuthoringField, TunableField, TuneRefused
@@ -172,15 +177,17 @@ class RfSourceBase:
     window -- and touches no transport, so a window that cannot be honoured
     is refused before any instrument is opened.  Once the driver's transport
     is open it calls ``_attach`` with the instrument's own name, which reads
-    the hardware limits and records the session; a driver whose attach
-    fails closes its transport and raises, so nothing it opened is left
-    without an owner.
+    what the instrument is set to; a driver whose attach fails closes its
+    transport and raises, so nothing it opened is left without an owner.
     """
 
     #: The family each channel's power is shown in by default
     #: (AuthoringField.display_unit), the driver's own word; None for its
     #: unit's.  The power itself stays in dBm.
     POWER_DISPLAY_UNIT: str | None = None
+    #: The frequencies a channel has (field name -> label, description), each
+    #: held to the instrument's range and to the bench's frequency window.
+    FREQUENCIES: Mapping[str, tuple[str, str]] = {FREQUENCY_FIELD: ("Frequency", "")}
 
     def __init__(
         self,
@@ -210,16 +217,19 @@ class RfSourceBase:
         self._channels = names
         self._frequency_bounds = frequency_bounds
         self._power_bounds = power_bounds
-        #: channel -> (frequency limits, power limits), the instrument's own,
-        #: read once by ``_attach``.
-        self._device_limits: dict[
-            str, tuple[tuple[float, float], tuple[float, float] | None]
-        ] = {}
-        self._condition = threading.Condition()
+        self._condition = threading.RLock()
+        #: Held for one output's switching: ``make_safe`` comes beside the call the device is in,
+        #: which holds ``_condition`` (reading four channels can take seconds), and waits for this alone.
+        self._switching = threading.Lock()
+        #: How often ``make_safe`` switched the outputs off.
+        self._made_safe = 0
         self._settings_epoch = 0
         # One latest reading per knob, never a settings history. Metadata
         # projection and a write's epoch must not query the whole instrument.
         self._current_values: dict[str, Any] = {}
+        #: How long the last reading of every knob took, and when it ended (Unix seconds).
+        self._reading_seconds = 0.0
+        self._read_at = 0.0
         # Minted per connection, never derived from the instrument: two
         # sessions over the same brick are two histories of settings, and a
         # risk acceptance bound to one must not survive into the other.
@@ -228,7 +238,7 @@ class RfSourceBase:
         #: so a field's spelling cannot drift from its routing.
         self._routing: dict[str, tuple[str, str]] = {}
         for channel in names:
-            for kind in (FREQUENCY_FIELD, POWER_FIELD, OUTPUT_FIELD):
+            for kind in (*self.FREQUENCIES, POWER_FIELD, OUTPUT_FIELD):
                 self._routing[channel_field(channel, kind)] = (channel, kind)
         # OPENING IS READ-ONLY.  Connecting to an instrument is an act of
         # observation: whatever it was doing when the operator plugged in
@@ -242,49 +252,17 @@ class RfSourceBase:
         # only way the operator can find out.
 
     def _attach(self, identity: str) -> None:
-        """Take charge of the instrument the transport now reaches.
+        """Take charge of the instrument the transport now reaches: every knob is read.
 
-        The instrument's own limits are facts about its model and firmware,
-        learned once per connection and answered from memory afterwards;
-        every bound check -- the panel's, a notebook's, a scan's -- reads
-        the same numbers without a round trip.  A bench window that leaves
-        nothing of the instrument's range is refused here, by name, instead
-        of surfacing later as a knob with an empty scan range.
+        A bench window that leaves nothing of the instrument's range is
+        refused here, by name, instead of surfacing later as a knob with an
+        empty scan range.
         """
 
-        limits: dict[str, tuple[tuple[float, float], tuple[float, float] | None]] = {}
-        for channel in self._channels:
-            frequency_limits = self._instrument_limits(
-                self._read_frequency_limits(channel),
-                name=channel_field(channel, FREQUENCY_FIELD),
-                unit="Hz",
-            )
-            power_limits = self._read_power_limits(channel)
-            if power_limits is not None:
-                power_limits = self._instrument_limits(
-                    power_limits,
-                    name=channel_field(channel, POWER_FIELD),
-                    unit="dBm",
-                )
-            self._effective_range(
-                self._frequency_bounds,
-                frequency_limits,
-                name=channel_field(channel, FREQUENCY_FIELD),
-                unit="Hz",
-            )
-            if power_limits is not None:
-                self._effective_range(
-                    self._power_bounds,
-                    power_limits,
-                    name=channel_field(channel, POWER_FIELD),
-                    unit="dBm",
-                )
-            limits[channel] = (frequency_limits, power_limits)
         self._identity = str(identity)
-        self._device_limits = limits
-        # Construction already read the driver's channel facts with its
-        # limits. Seed current values without repeating an explicit refresh.
-        RfSourceBase.tunable_values(self)
+        self._read_settings()
+        if any(edge is not None for edge in (*self._frequency_bounds, *self._power_bounds)):
+            self.tunable_fields()
 
     @staticmethod
     def _optional_edge(value: object, *, name: str) -> float | None:
@@ -353,26 +331,34 @@ class RfSourceBase:
             )
         return lower, upper
 
-    def _frequency_range(self, channel: str) -> tuple[float, float]:
+    def _checked_limits(self, channel: str, kind: str) -> tuple[float, float] | None:
+        limits = self._limits(channel, kind)
+        if limits is None:
+            return None
+        return self._instrument_limits(limits, name=channel_field(channel, kind), unit="dBm" if kind == POWER_FIELD else "Hz")
+
+    def _frequency_range(self, channel: str, kind: str = FREQUENCY_FIELD) -> tuple[float, float]:
         return self._effective_range(
             self._frequency_bounds,
-            self._device_limits[channel][0],
-            name=channel_field(channel, FREQUENCY_FIELD),
+            self._checked_limits(channel, kind),
+            name=channel_field(channel, kind),
             unit="Hz",
         )
 
     def _power_range(self, channel: str) -> tuple[float | None, float | None]:
-        if self._device_limits[channel][1] is None:
+        limits = self._checked_limits(channel, POWER_FIELD)
+        if limits is None:
             return self._power_bounds
         return self._effective_range(
             self._power_bounds,
-            self._device_limits[channel][1],
+            limits,
             name=channel_field(channel, POWER_FIELD),
             unit="dBm",
         )
 
     # ------------------------------------------------------- transport verbs
-    def _write_frequency(self, channel: str, value_hz: float) -> float:
+    # Each write answers what the instrument then reads.
+    def _write_frequency(self, channel: str, kind: str, value_hz: float) -> float:
         raise NotImplementedError
 
     def _write_power(self, channel: str, value_dbm: float) -> float:
@@ -381,26 +367,37 @@ class RfSourceBase:
     def _write_output(self, channel: str, enabled: bool) -> bool:
         raise NotImplementedError
 
-    def _read_frequency(self, channel: str) -> float:
-        raise NotImplementedError
+    def _all_off(self) -> dict[str, bool | Exception]:
+        """Every channel's output switched off: what each then reads, or why it cannot be said.  One
+        that fails keeps none of the others on."""
 
-    def _read_power(self, channel: str) -> float | None:
-        """The channel's power in dBm, None while its amplitude states none (``PowerUndefined``)."""
+        said: dict[str, bool | Exception] = {}
+        for channel in self._channels:
+            try:
+                said[channel] = bool(self._write_output(channel, False))
+            except Exception as error:  # noqa: BLE001 -- said with the others
+                said[channel] = error
+        return said
 
-        raise NotImplementedError
-
-    def _read_output(self, channel: str) -> bool:
-        raise NotImplementedError
-
-    def _read_frequency_limits(self, channel: str) -> tuple[float, float]:
-        """The instrument's own frequency range for this channel, in hertz."""
-
-        raise NotImplementedError
-
-    def _read_power_limits(self, channel: str) -> tuple[float, float] | None:
-        """The instrument's own power range for this channel, in dBm; None as for ``_read_power``."""
+    def _read(self, knobs: Sequence[tuple[str, str]], *, limits: bool = False) -> None:
+        """Read these knobs (channel, kind) from the instrument and ``_keep`` each; with ``limits``,
+        read what bounds them again too, where that can change."""
 
         raise NotImplementedError
+
+    def _limits(self, channel: str, kind: str) -> tuple[float, float] | None:
+        """The instrument's own limits of a knob, in hertz or dBm.  A power's are None while they are
+        not known, or its amplitude states no power (``PowerUndefined``)."""
+
+        raise NotImplementedError
+
+    def _fill(self, *, limits: bool) -> None:
+        """Read the knobs this session does not know now and, with ``limits``, what bounds them."""
+
+        del limits
+        unread = [knob for name, knob in self._routing.items() if name not in self._current_values]
+        if unread:
+            self._read(unread)
 
     def close(self) -> None:
         raise NotImplementedError
@@ -409,39 +406,49 @@ class RfSourceBase:
     def _channel_label(self, channel: str) -> str:
         return f"{channel.upper()} · " if channel else ""
 
+    def _unit_of(self, name: str) -> str:
+        """The unit a field is read and set in; "" for a switch, or a name that is none's."""
+
+        routed = self._routing.get(name)
+        if routed is not None:
+            return {POWER_FIELD: "dBm", OUTPUT_FIELD: ""}.get(routed[1], "Hz")
+        return next((unit for field, _label, unit, _config_name in WINDOW_FIELDS if field == name), "")
+
     def tunable_fields(self) -> tuple[TunableField, ...]:
+        """Every knob as last read or set; one this session does not know now is read."""
+
         fields: list[TunableField] = []
         with self._condition:
+            self._fill(limits=True)
             for channel in self._channels:
                 label = self._channel_label(channel)
-                frequency = self._current_values.get(channel_field(channel, FREQUENCY_FIELD))
-                frequency_limits, power_limits = self._device_limits[channel]
-                frequency_range = self._frequency_range(channel)
-                power_range = self._power_range(channel)
-                fields.append(
-                    TunableField(
-                        metadata=AuthoringField(
-                            channel_field(channel, FREQUENCY_FIELD),
-                            "float",
-                            f"{label}Frequency",
-                            # A live knob has no draft default: what it is
-                            # right now is ``current``, and repeating the
-                            # reading here would make a knob idling outside
-                            # bench policy unstateable -- the field would
-                            # refuse its own instrument.
-                            None,
-                            minimum=frequency_range[0],
-                            maximum=frequency_range[1],
-                            unit="Hz",
-                        ),
-                        current=frequency,
-                        live_write=True,
-                        dependency_group=(
-                            channel_field(channel, FREQUENCY_FIELD),
-                        ),
-                        device_limits=frequency_limits,
+                for kind, (words, description) in self.FREQUENCIES.items():
+                    name = channel_field(channel, kind)
+                    low, high = self._frequency_range(channel, kind)
+                    fields.append(
+                        TunableField(
+                            metadata=AuthoringField(
+                                name,
+                                "float",
+                                f"{label}{words}",
+                                # A live knob has no draft default: what it is
+                                # right now is ``current``, and repeating the
+                                # reading here would make a knob idling outside
+                                # bench policy unstateable -- the field would
+                                # refuse its own instrument.
+                                None,
+                                minimum=low,
+                                maximum=high,
+                                unit="Hz",
+                                description=description,
+                            ),
+                            current=self._current_values.get(name),
+                            live_write=True,
+                            dependency_group=(name,),
+                            device_limits=self._checked_limits(channel, kind),
+                        )
                     )
-                )
+                power_range = self._power_range(channel)
                 power = self._current_values.get(channel_field(channel, POWER_FIELD))
                 fields.append(
                     TunableField(
@@ -458,7 +465,7 @@ class RfSourceBase:
                         current=power,
                         live_write=True,
                         dependency_group=(channel_field(channel, POWER_FIELD),),
-                        device_limits=power_limits,
+                        device_limits=self._checked_limits(channel, POWER_FIELD),
                     )
                 )
                 # No bounds on purpose: a bool is a switch, not a scan axis,
@@ -492,29 +499,66 @@ class RfSourceBase:
                 )
         return tuple(fields)
 
+    def _read_settings(self, *, limits: bool = False) -> None:
+        """Every knob read from the instrument (``_condition`` held) and, with ``limits``, what bounds them."""
+
+        began = time.monotonic()
+        self._read(tuple(self._routing.values()), limits=limits)
+        self._read_at = time.time()
+        if not limits:
+            self._reading_seconds = time.monotonic() - began
+
+    def _keep(self, channel: str, kind: str, value: Any, asked: int) -> None:
+        """A knob's reading.  An output's is passed over when ``make_safe`` came after it was
+        ``asked`` for (``_made_safe`` then): what that read back is newer."""
+
+        name = channel_field(channel, kind)
+        if kind != OUTPUT_FIELD:
+            self._current_values[name] = value
+            return
+        with self._switching:
+            if asked == self._made_safe:
+                self._current_values[name] = value
+
     def tunable_values(self) -> dict[str, Any]:
         with self._condition:
-            values: dict[str, Any] = {}
-            for channel in self._channels:
-                values[channel_field(channel, FREQUENCY_FIELD)] = float(
-                    self._read_frequency(channel)
-                )
-                power = self._read_power(channel)
-                values[channel_field(channel, POWER_FIELD)] = None if power is None else float(power)
-                values[channel_field(channel, OUTPUT_FIELD)] = bool(
-                    self._read_output(channel)
-                )
-            for name, _label, _unit, _config_name in WINDOW_FIELDS:
-                values[name] = self._window_value(name)
-            self._current_values.update(values)
-            return values
+            self._read_settings()
+            return self.known_settings()
 
     def refresh_tunable_fields(self) -> tuple[TunableField, ...]:
         """Explicit hardware refresh followed by the ordinary projection."""
 
         with self._condition:
-            self.tunable_values()
+            self._read_settings(limits=True)
             return self.tunable_fields()
+
+    def snapshot(self, within: float | None = None) -> dict[str, Any]:
+        """The settings at an acquisition: read from the instrument, or, where that takes longer
+        than ``within`` seconds, as this session last read or set them, with the time of the last
+        reading of them all (``read_at``): none of them is older."""
+
+        record: dict[str, Any] = {}
+        if within is None or self._reading_seconds < within:
+            values = self.tunable_values()
+        else:
+            if within > 0.0:  # none of it: a caller beside the call the device is in
+                with self._condition:
+                    self._fill(limits=False)
+            values = self.known_settings()
+            record["read_at"] = datetime.fromtimestamp(self._read_at, timezone.utc).isoformat(timespec="milliseconds")
+        return {"values": values, "units": {name: unit for name in values if (unit := self._unit_of(name))},
+                "provenance": {"device_session_id": self._device_session_id, "settings_epoch": self._settings_epoch},
+                **record}
+
+    # The device's link (zlc_plugin.link).
+    #: The bench window is this program's, not the instrument's: a new session has the row's.
+    session_settings = tuple(name for name, *_rest in WINDOW_FIELDS)
+
+    def known_settings(self) -> dict[str, Any]:
+        """Every knob as it was last read or set, nothing asked; None: it is not known now."""
+
+        return {**dict.fromkeys(self._routing), **self._current_values,
+                **{name: self._window_value(name) for name in self.session_settings}}
 
     @property
     def identity(self) -> str:
@@ -533,26 +577,55 @@ class RfSourceBase:
         return self._tune_logged(name, value)
 
     def make_safe(self, output: str) -> None:
-        """Stop all's safe action for this source's RF: every channel's output off."""
+        """Stop all's safe action for this source's RF: every channel's output off, and read back.
+
+        It comes beside the call the device is in, waits for no more than that call's present
+        exchange, and is the last word: an output being switched on is off once this returns.
+        """
 
         del output
-        for channel in self._channels:
-            self.tune(channel_field(channel, OUTPUT_FIELD), False)
+        failed: list[str] = []
+        with self._switching:
+            self._made_safe += 1
+            try:
+                said = self._all_off()
+            except Exception as error:  # noqa: BLE001 -- every channel's: the instrument does not answer
+                said = dict.fromkeys(self._channels, error)
+            for channel, on in said.items():
+                name = channel_field(channel, OUTPUT_FIELD)
+                before = self._current_values.pop(name, None)
+                if isinstance(on, Exception):
+                    self._say_refused(name, False, "", on)
+                    failed.append(f"{name}: {type(on).__name__}: {on}")
+                    continue
+                self._current_values[name] = on
+                if on != before:
+                    self._settings_epoch += 1
+                self._say_tuned(name, False, on, "")
+                if on:
+                    failed.append(f"{name} still reads on")
+        if failed:
+            raise RuntimeError("; ".join(failed))
 
-    def _tune_logged(self, name: str, value: Any, *, unit: str = "") -> Any:
-        try:
-            effective = self._resolve_tune(name, value, unit=unit)
-        except Exception as error:
-            _LOG.info(
-                "TUNE REFUSED field=%s value=%r unit=%s error=%s: %s -- device=%s",
-                name,
-                value,
-                unit or "canonical",
-                type(error).__name__,
-                str(error).replace(chr(10), " "),
-                self._identity,
-            )
-            raise
+    def _switch(self, channel: str, enabled: bool) -> bool:
+        """One output on or off, and read back."""
+
+        name = channel_field(channel, OUTPUT_FIELD)
+        with self._switching:
+            before = self._current_values.get(name)
+            try:
+                on = bool(self._write_output(channel, enabled))
+            except TuneRefused:
+                raise
+            except Exception:
+                self._current_values.pop(name, None)
+                raise
+            self._current_values[name] = on
+            if on != before:
+                self._settings_epoch += 1
+            return on
+
+    def _say_tuned(self, name: str, value: Any, effective: Any, unit: str) -> None:
         _LOG.info(
             "TUNE field=%s value=%r effective=%r unit=%s device=%s",
             name,
@@ -561,6 +634,25 @@ class RfSourceBase:
             unit or "canonical",
             self._identity,
         )
+
+    def _say_refused(self, name: str, value: Any, unit: str, error: Exception) -> None:
+        _LOG.info(
+            "TUNE REFUSED field=%s value=%r unit=%s error=%s: %s -- device=%s",
+            name,
+            value,
+            unit or "canonical",
+            type(error).__name__,
+            str(error).replace(chr(10), " "),
+            self._identity,
+        )
+
+    def _tune_logged(self, name: str, value: Any, *, unit: str = "") -> Any:
+        try:
+            effective = self._resolve_tune(name, value, unit=unit)
+        except Exception as error:
+            self._say_refused(name, value, unit, error)
+            raise
+        self._say_tuned(name, value, effective, unit)
         return effective
 
     def _window_value(self, name: str) -> float | None:
@@ -601,17 +693,19 @@ class RfSourceBase:
                 )
             frequency_window = selected.startswith("frequency")
             unit = "Hz" if frequency_window else "dBm"
-            kind = FREQUENCY_FIELD if frequency_window else POWER_FIELD
-            for channel in self._channels:
+            knobs = [
+                (channel, kind)
+                for channel in self._channels
+                for kind in (self.FREQUENCIES if frequency_window else (POWER_FIELD,))
+            ]
+            self._read(knobs)  # where they stand now, whoever moved them
+            self._fill(limits=True)
+            for channel, kind in knobs:
                 knob = channel_field(channel, kind)
-                limits = self._device_limits[channel][0 if frequency_window else 1]
+                limits = self._checked_limits(channel, kind)
                 if limits is not None:
                     self._effective_range((low, high), limits, name=knob, unit=unit)
-                current = (
-                    self._read_frequency(channel)
-                    if frequency_window
-                    else self._read_power(channel)
-                )
+                current = self._current_values.get(knob)
                 if current is None:
                     continue  # no power to strand; a write there is held to the window in its own unit
                 below = low is not None and current < low
@@ -629,7 +723,6 @@ class RfSourceBase:
                 self._power_bounds = (low, high)
             if requested != previous:
                 self._settings_epoch += 1
-                self._condition.notify_all()
             return requested
 
     def _resolve_tune(self, name: str, value: Any, *, unit: str = "") -> Any:
@@ -645,15 +738,16 @@ class RfSourceBase:
             )
         channel, kind = routed
         with self._condition:
+            if kind == OUTPUT_FIELD:
+                if type(value) is not bool:
+                    raise TypeError(f"{selected} takes a bool")
+                return self._switch(channel, value)
             # Compare the actual result with this session's latest reading;
             # no extra before-query merely to count an epoch.
             #
             # Checked before anything is dropped: a value refused here never
             # reached the instrument, so the reading stays true.
-            if kind == FREQUENCY_FIELD:
-                low, high = self._frequency_range(channel)
-                requested = within(float(value), low, high, name=selected, unit="Hz")
-            elif kind == POWER_FIELD:
+            if kind == POWER_FIELD:
                 reader = getattr(self, "read_tunable_in_unit", None)
                 reading = reader(selected, unit or "dBm") if callable(reader) else None
                 low, high = (
@@ -661,8 +755,9 @@ class RfSourceBase:
                     if reading is not None else self._power_range(channel)
                 )
                 requested = within(float(value), low, high, name=selected, unit=unit or "dBm")
-            elif type(value) is not bool:
-                raise TypeError(f"{selected} takes a bool")
+            else:
+                low, high = self._frequency_range(channel, kind)
+                requested = within(float(value), low, high, name=selected, unit="Hz")
             # The reading is dropped for the duration of the write, because a
             # write that reaches the instrument and then loses its readback
             # leaves the knob somewhere this session cannot name -- and a
@@ -672,15 +767,13 @@ class RfSourceBase:
             held = selected in self._current_values
             self._current_values.pop(selected, None)
             try:
-                if kind == FREQUENCY_FIELD:
-                    effective: Any = float(self._write_frequency(channel, requested))
-                elif kind == POWER_FIELD:
+                if kind == POWER_FIELD:
                     effective = float(
                         self._write_power_in_unit(channel, requested, unit)
                         if unit else self._write_power(channel, requested)
                     )
                 else:
-                    effective = bool(self._write_output(channel, value))
+                    effective = float(self._write_frequency(channel, kind, requested))
             except TuneRefused:
                 if held:
                     self._current_values[selected] = before
@@ -695,7 +788,6 @@ class RfSourceBase:
             self._current_values[selected] = canonical
             if canonical != before:
                 self._settings_epoch += 1
-                self._condition.notify_all()
             return effective
 
 

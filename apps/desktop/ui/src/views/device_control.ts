@@ -292,7 +292,7 @@ export class DeviceControlView {
       // (a draft keeps its digits: update). The apparatus keeps the operator's pick.
       unit: unit => {
         this.cancelLive(row); this.queued.delete(row.spec.name); row.revision++; row.picked = true;
-        row.unitRequest = this.ctx.transport.send({ action: "read_device", device: this.id, units: { [row.spec.name]: unit }, keep: true }, `Reading ${row.spec.label} in ${unit}…`);
+        row.unitRequest = this.ctx.transport.send({ action: "read_device", device: this.id, units: { [row.spec.name]: unit }, keep: true, reread: false }, `Reading ${row.spec.label} in ${unit}…`);
         queueMicrotask(() => { if (this.device) this.update(this.device); });
         return row.unitRequest;
       },
@@ -355,7 +355,7 @@ export class DeviceControlView {
       if (chosen !== unit) units[spec.name] = chosen;
     }
     if (!Object.keys(units).length) return;
-    const request = this.ctx.transport.send({ action: "read_device", device: this.id, units }, "Reading in default units…");
+    const request = this.ctx.transport.send({ action: "read_device", device: this.id, units, reread: false }, "Reading in default units…");
     for (const name of Object.keys(units)) {
       const row = this.rows.get(name)!;
       this.cancelLive(row); this.queued.delete(name); row.revision++; row.unitRequest = request;

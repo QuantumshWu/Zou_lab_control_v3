@@ -1,4 +1,4 @@
-"""A device's description is read from the instrument once per change and answered after."""
+"""A device's description is read from the instrument once and answered after; a change reads what it may have moved."""
 import pathlib
 import queue
 import sys
@@ -15,6 +15,7 @@ class Source:
 
     def __init__(self):
         self.reads = 0
+        self.asked = 0
         self.conversions = 0
         self.limit = 10.0
         self.frequency = 1.0
@@ -29,11 +30,17 @@ class Source:
         return self._fields()
 
     def tunable_fields(self):
+        self.asked += 1
         return self._fields()
 
     def tune(self, name, value):
+        if value < 0:
+            raise RuntimeError('the instrument did not take it')
         setattr(self, name, float(value))
         return float(value)
+
+    def reset(self):
+        self.limit = 10.0
 
     def tunable_values(self):
         self.reads += 1
@@ -104,16 +111,31 @@ class Description(unittest.TestCase):
         reads = self.source.reads
         spi('tunable_fields')
         self.assertEqual(self.source.reads, reads)
-        # A tune changes the device: what it says is read again, once.
+        # A tune changes the device: its driver, which knows what the tune may have moved, is asked
+        # again, once; the instrument is not read whole for it.
         self.ask('tune', {'field': 'limit', 'value': 20.0})
         for _ in range(5):
             rows = spi('tunable_fields')
         self.assertEqual(self.maximum(rows), 20.0)
-        self.assertEqual(self.source.reads, reads + 1)
-        # So does a tune through a run's proxy (a non-read SPI call).
+        # So does a tune through a run's proxy (a non-read SPI call), and Device Control's own look after one.
         spi('tune', 'limit', 30.0)
-        self.assertEqual(self.maximum(spi('tunable_fields')), 30.0)
-        self.assertEqual(self.source.reads, reads + 2)
+        self.assertEqual(self.maximum(self.ask('fields', {'reread': False})), 30.0)
+        self.assertEqual((self.source.reads, self.source.asked), (reads, 2))
+
+    def test_only_a_tune_that_went_through_leaves_the_rest_standing(self):
+        spi = lambda method, *args: self.ask('spi', {'method': method, 'args': list(args), 'kwargs': {}})
+        fields = lambda: spi('tunable_fields')
+        self.ask('tune', {'field': 'limit', 'value': 20.0})
+        fields()
+        self.assertEqual((self.source.reads, self.source.asked), (1, 0), 'one never read is read whole')
+        spi('reset')
+        self.assertEqual(self.maximum(fields()), 10.0)
+        self.assertEqual(self.source.reads, 2, 'a call that may change anything')
+        self.identity += 1
+        self.instance._handle({'id': self.identity, 'op': 'tune', 'p': {'field': 'limit', 'value': -1.0}})
+        self.assertIn('error', self.owner.answers[self.identity][1])
+        fields()
+        self.assertEqual((self.source.reads, self.source.asked), (3, 0), 'a tune the instrument failed')
 
     def test_conversions_hold_until_the_device_changes(self):
         convert = lambda: self.ask('spi', {'method': 'convert_tunable_value', 'args': ['frequency', [1.0, 2.0], 'Hz', 'MHz'], 'kwargs': {}})

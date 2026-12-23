@@ -10,18 +10,29 @@ them here instead, and neither instrument knows the other exists.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import threading
-from typing import Protocol
+import time
+from typing import Callable, Iterator, Protocol
 
+from zlc_atom.devices import Turns
 from zlc_atom.devices.vendor import installed_distribution
 
 
 class ScpiLink(Protocol):
     """The whole transport surface a SCPI instrument needs."""
 
+    #: Held (``with link.turns:``) for the exchanges that must follow each other with none of
+    #: another caller's in between; a single one takes its turn itself.
+    turns: Turns
+
     def write(self, command: str) -> None: ...
 
     def query(self, command: str) -> str: ...
+
+    def ask(self, questions: str, count: int, *, patience: float | None = None) -> list[str]: ...
+
+    def answers(self, question: str, accepts: Callable[[str], bool]) -> bool: ...
 
     def close(self) -> None: ...
 
@@ -79,7 +90,7 @@ def visa_resources() -> VisaResources:
 
 
 class VisaScpiLink:
-    """A pyvisa resource behind the three-verb link."""
+    """A pyvisa resource behind the link, one exchange at a time in the order asked."""
 
     def __init__(self, resource: str, *, timeout_seconds: float = 5.0, termination: str | None = None) -> None:
         if not isinstance(resource, str) or not resource.strip():
@@ -100,6 +111,9 @@ class VisaScpiLink:
             _HELD_RESOURCES.remove(held)
             raise
         self._held: str | None = held
+        self.turns = Turns()
+        #: It gave no answer when asked for one (``answers``), and nothing was exchanged since.
+        self._silent = False
         self._resource.timeout = int(float(timeout_seconds) * 1000.0)
         if termination is not None:
             # PyVISA ends a command with CR LF and expects no end of an answer but the bus's own.
@@ -107,10 +121,99 @@ class VisaScpiLink:
             self._resource.read_termination = termination
 
     def write(self, command: str) -> None:
-        self._resource.write(command)
+        with self._exchange():
+            self._resource.write(command)
 
     def query(self, command: str) -> str:
-        return str(self._resource.query(command))
+        with self._exchange():
+            return str(self._resource.query(command))
+
+    @contextmanager
+    def _exchange(self) -> Iterator[None]:
+        with self.turns:
+            self._silent = False
+            yield
+
+    @contextmanager
+    def _waiting(self, seconds: float | None) -> Iterator[None]:
+        """One answer waited for ``seconds`` rather than the session's own time-out (None: that)."""
+
+        patience = self._resource.timeout
+        if seconds is not None:
+            self._resource.timeout = int(seconds * 1000.0)
+        try:
+            yield
+        finally:
+            self._resource.timeout = patience
+
+    def ask(self, questions: str, count: int, *, patience: float | None = None) -> list[str]:
+        """The ``count`` answers to a message of several questions: in one line with ``;`` between
+        them, as IEEE 488.2 has it, or a line each, as some instruments send them."""
+
+        said: list[str] = []
+        with self._exchange(), self._waiting(patience):
+            self._resource.write(questions)
+            while len(said) < count:
+                said += [answer.strip() for answer in str(self._resource.read()).strip().rstrip(";").split(";")]
+        if len(said) != count:
+            raise RuntimeError(f"{count} questions in one message were answered {said!r}")
+        return said
+
+    def answers(self, question: str, accepts: Callable[[str], bool], *, telling: bool = True) -> bool:
+        """Whether the instrument answers ``question`` on this session as ``accepts`` expects.
+
+        For after an exchange that failed (``zlc_plugin.link``): the answers that one gave up on may
+        still come, and come first, so it is read on to this question's own, and the next exchange
+        finds none of them left.  Without an answer it is asked once more past a device clear, which
+        empties the instrument's queues and leaves its settings; an instrument that takes no clear is
+        only waited for once more: asked twice, it would stay one answer behind.  Where a late answer
+        would pass for this one's (not ``telling``), none is left to come before it is asked.
+
+        Found silent, it is not asked again before another exchange: a Stop on a dead link has no time
+        for it.
+        """
+
+        with self.turns:
+            if self._silent:
+                return False
+            with self._waiting(PROBE_TIMEOUT_SECONDS):
+                ask = True
+                if not telling and not self._cleared():
+                    self._reads(lambda _late: False)
+                for again in (True, False) if telling else (False,):
+                    try:
+                        if ask:
+                            self._resource.write(question)
+                    except Exception:  # noqa: BLE001 -- as one that is not answered
+                        pass
+                    else:
+                        if self._reads(accepts):
+                            return True
+                    if again:
+                        ask = self._cleared()
+            self._silent = True
+            return False
+
+    def _cleared(self) -> bool:
+        """The instrument's queues emptied by a device clear; not every instrument takes one."""
+
+        try:
+            self._resource.clear()
+        except Exception:  # noqa: BLE001 -- however it says so
+            return False
+        return True
+
+    def _reads(self, accepts: Callable[[str], bool]) -> bool:
+        """What comes is read until ``accepts`` takes it, or nothing more does."""
+
+        until = time.monotonic() + PROBE_TIMEOUT_SECONDS
+        try:
+            while time.monotonic() < until:
+                if accepts(str(self._resource.read()).strip()):
+                    return True
+        except Exception:  # noqa: BLE001 -- nothing more came
+            pass
+        return False
 
     def close(self) -> None:
         try:

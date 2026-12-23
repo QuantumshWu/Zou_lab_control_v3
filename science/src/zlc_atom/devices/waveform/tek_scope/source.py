@@ -67,12 +67,13 @@ class VisaScopeLink(visa.VisaScpiLink):
         self._resource.write_termination = "\n"
 
     def query_int16(self, command: str) -> np.ndarray:
-        return np.asarray(
-            self._resource.query_binary_values(
-                command, datatype="h", is_big_endian=True, container=np.array
-            ),
-            dtype=np.int16,
-        )
+        with self.turns:
+            return np.asarray(
+                self._resource.query_binary_values(
+                    command, datatype="h", is_big_endian=True, container=np.array
+                ),
+                dtype=np.int16,
+            )
 
 
 _IDENTITY_VENDOR = "TEKTRONIX"

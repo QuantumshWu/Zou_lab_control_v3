@@ -407,7 +407,9 @@ streaming on COM5 (passed over COM3: bound)"}`.
 Core -> plugin requests (each names its `instance`): `hello`, `open`, `configure`,
 `close`, `exit`, `ping`, `spi {method, args, kwargs}` (call the open device's
 adapter; `get:<name>` reads a property), `command {name, params}` (section 8),
-`fields {units?}` / `tune {field, value, unit?}` / `values` (the tunable quartet), `snapshot {units?}`
+`fields {units?, reread?}` / `tune {field, value, unit?}` / `values` (the tunable quartet; `reread:
+false`: the fields as the device last said them, what its own tune just read back or another unit of
+them, its instrument not asked again), `snapshot {units?}`
 (the device's configured state for an acquisition, below), `make_safe
 {output}`, `publish {published}` (Remote of a type that `announces`: section 10), `query {name, values?, devices?, resources?, source?, output_name?,
 installation?}` (the facts by name; the SDK calls the v2 callable with them in v2's

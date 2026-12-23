@@ -570,7 +570,7 @@ impl Workbench {
             "close_device" => self.close_device(text(params, "device")?, host).map(Some),
             "shut_down_devices" => self.shut_down_devices(host).map(Some),
             "restart_serial_port" => self.restart_serial_port(text(params, "device")?, text(params, "port")?, request).map(|()| None),
-            "read_device" => self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, Some(request)).map(|()| None),
+            "read_device" => self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, params["reread"] != false, Some(request)).map(|()| None),
             "tune_device" => self.tune_device(params, request).map(|()| None),
             "accept_device_risk" => self.accept_device_risk(text(params, "device")?, params["accepted"].as_bool().unwrap_or(false)).map(Some),
             "publish_device" => self.publish_device(text(params, "device")?, params["published"].as_bool().ok_or("published is required")?, request).map(|()| None),
@@ -725,7 +725,8 @@ impl Workbench {
             Ticket::Tune { device, request } => {
                 let reply = result.clone().map(|readback| json!({"device": device, "readback": readback}));
                 self.replies.push((request, reply));
-                if result.is_ok() { let _ = self.read_device(&device, None, false, None); }
+                // The device read back what the tune moved: the page shows that, the rest is as it was.
+                if result.is_ok() { let _ = self.read_device(&device, None, false, false, None); }
             }
         }
     }

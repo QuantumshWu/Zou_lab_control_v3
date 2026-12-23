@@ -16,9 +16,10 @@ coordinate's binary noise (contract.py).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, Sequence
 
-from zlc_atom.devices.rf.contract import FREQUENCY_FIELD, POWER_FIELD, RfSourceBase, grid_steps
+from zlc_atom.devices import Turns
+from zlc_atom.devices.rf.contract import FREQUENCY_FIELD, OUTPUT_FIELD, POWER_FIELD, RfSourceBase, grid_steps
 from zlc_atom.devices.vendor import resolve_vendor_file
 
 #: The instrument's own units, from the vendor API reference.
@@ -34,6 +35,8 @@ class LmsLibrary(Protocol):
     def open_device(self, serial: int) -> int: ...
 
     def close_device(self, handle: int) -> None: ...
+
+    def is_open(self, handle: int) -> bool: ...
 
     def set_frequency(self, handle: int, frequency_units: int) -> None: ...
 
@@ -74,6 +77,15 @@ class CtypesLmsLibrary:
                 f"(status {int(status)}, 0x{code:08X})"
             )
 
+    @staticmethod
+    def _reading(operation: str, handle: int, value: int) -> int:
+        """A getter's answer.  Those it refuses with are the same codes; a power below 0 dBm sets bit
+        31 too, and lies nowhere near them."""
+
+        if 0x80000000 <= int(value) & 0xFFFFFFFF < 0x80100000:
+            CtypesLmsLibrary._check_status(operation, handle, value)
+        return int(value)
+
     def __init__(self, dll_path: str) -> None:
         import ctypes
 
@@ -113,37 +125,44 @@ class CtypesLmsLibrary:
     def close_device(self, handle: int) -> None:
         self._check_status("fnLMS_CloseDevice", handle, self._dll.fnLMS_CloseDevice(handle))
 
+    def is_open(self, handle: int) -> bool:
+        """Whether the brick is attached and ``handle`` still drives it: its status word, whose lowest
+        two bits say connected and opened (vendor API manual, DevStatus)."""
+
+        status = int(self._dll.fnLMS_GetDeviceStatus(handle)) & 0xFFFFFFFF
+        return not status & 0x80000000 and status & 0b11 == 0b11
+
     def set_frequency(self, handle: int, frequency_units: int) -> None:
         self._check_status("fnLMS_SetFrequency", handle,
                            self._dll.fnLMS_SetFrequency(handle, int(frequency_units)))
 
     def get_frequency(self, handle: int) -> int:
-        return int(self._dll.fnLMS_GetFrequency(handle))
+        return self._reading("fnLMS_GetFrequency", handle, self._dll.fnLMS_GetFrequency(handle))
 
     def set_power(self, handle: int, power_units: int) -> None:
         self._check_status("fnLMS_SetPowerLevel", handle,
                            self._dll.fnLMS_SetPowerLevel(handle, int(power_units)))
 
     def get_power(self, handle: int) -> int:
-        return int(self._dll.fnLMS_GetAbsPowerLevel(handle))
+        return self._reading("fnLMS_GetAbsPowerLevel", handle, self._dll.fnLMS_GetAbsPowerLevel(handle))
 
     def set_rf_on(self, handle: int, enabled: bool) -> None:
         self._check_status("fnLMS_SetRFOn", handle,
                            self._dll.fnLMS_SetRFOn(handle, bool(enabled)))
 
     def get_rf_on(self, handle: int) -> bool:
-        return bool(self._dll.fnLMS_GetRF_On(handle))
+        return bool(self._reading("fnLMS_GetRF_On", handle, self._dll.fnLMS_GetRF_On(handle)))
 
     def get_frequency_limits(self, handle: int) -> tuple[int, int]:
         return (
-            int(self._dll.fnLMS_GetMinFreq(handle)),
-            int(self._dll.fnLMS_GetMaxFreq(handle)),
+            self._reading("fnLMS_GetMinFreq", handle, self._dll.fnLMS_GetMinFreq(handle)),
+            self._reading("fnLMS_GetMaxFreq", handle, self._dll.fnLMS_GetMaxFreq(handle)),
         )
 
     def get_power_limits(self, handle: int) -> tuple[int, int]:
         return (
-            int(self._dll.fnLMS_GetMinPwr(handle)),
-            int(self._dll.fnLMS_GetMaxPwr(handle)),
+            self._reading("fnLMS_GetMinPwr", handle, self._dll.fnLMS_GetMinPwr(handle)),
+            self._reading("fnLMS_GetMaxPwr", handle, self._dll.fnLMS_GetMaxPwr(handle)),
         )
 
     def device_info(self, handle: int) -> dict[str, object]:
@@ -212,6 +231,10 @@ class VaunixLmsRfSource(RfSourceBase):
                 )
             )
         )
+        #: One call of the vendor's library at a time: Stop all comes beside the call the device is in.
+        self._turns = Turns()
+        #: The brick's own ranges, in hertz and dBm: facts of its model, asked once.
+        self._ranges: dict[str, tuple[float, float]] = {}
         self._handle = self._library.open_device(int(config.serial))
         # From here on the handle is this object's to close: a failure
         # before the constructor returns has no other owner to hand it to.
@@ -229,53 +252,60 @@ class VaunixLmsRfSource(RfSourceBase):
 
     # ------------------------------------------------------- transport verbs
     # A Lab Brick has one output, so the channel is always the bare "".
-    def _write_frequency(self, channel: str, value_hz: float) -> float:
-        self._library.set_frequency(
-            self._handle, grid_steps(value_hz, FREQUENCY_UNIT_HZ, name=FREQUENCY_FIELD)
-        )
-        return self._read_frequency(channel)
+    def _ask(self, verb: str, *given: object) -> object:
+        with self._turns:
+            return getattr(self._library, verb)(self._handle, *given)
+
+    def _reading(self, kind: str) -> float | bool:
+        if kind == FREQUENCY_FIELD:
+            return float(self._ask("get_frequency")) * FREQUENCY_UNIT_HZ
+        if kind == POWER_FIELD:
+            return float(self._ask("get_power")) * POWER_UNIT_DBM
+        return bool(self._ask("get_rf_on"))
+
+    def _read(self, knobs: Sequence[tuple[str, str]], *, limits: bool = False) -> None:
+        del limits  # a model's own, the same for good
+        for channel, kind in knobs:
+            asked = self._made_safe
+            self._keep(channel, kind, self._reading(kind), asked)
+
+    def _write_frequency(self, channel: str, kind: str, value_hz: float) -> float:
+        del channel
+        self._ask("set_frequency", grid_steps(value_hz, FREQUENCY_UNIT_HZ, name=FREQUENCY_FIELD))
+        return self._reading(kind)
 
     def _write_power(self, channel: str, value_dbm: float) -> float:
-        self._library.set_power(
-            self._handle, grid_steps(value_dbm, POWER_UNIT_DBM, name=POWER_FIELD)
-        )
-        return self._read_power(channel)
+        del channel
+        self._ask("set_power", grid_steps(value_dbm, POWER_UNIT_DBM, name=POWER_FIELD))
+        return self._reading(POWER_FIELD)
 
     def _write_output(self, channel: str, enabled: bool) -> bool:
         del channel
-        self._library.set_rf_on(self._handle, enabled)
-        return self._read_output("")
+        self._ask("set_rf_on", enabled)
+        return self._reading(OUTPUT_FIELD)
 
-    def _read_frequency(self, channel: str) -> float:
+    def _limits(self, channel: str, kind: str) -> tuple[float, float]:
         del channel
-        return float(self._library.get_frequency(self._handle)) * FREQUENCY_UNIT_HZ
+        if kind not in self._ranges:
+            verb, unit = (("get_power_limits", POWER_UNIT_DBM) if kind == POWER_FIELD
+                          else ("get_frequency_limits", FREQUENCY_UNIT_HZ))
+            low, high = self._ask(verb)
+            self._ranges[kind] = (float(low) * unit, float(high) * unit)
+        return self._ranges[kind]
 
-    def _read_power(self, channel: str) -> float:
-        del channel
-        return float(self._library.get_power(self._handle)) * POWER_UNIT_DBM
+    def connected(self) -> bool:
+        """Whether the brick is attached and this handle still drives it (``zlc_plugin.link``)."""
 
-    def _read_output(self, channel: str) -> bool:
-        del channel
-        return bool(self._library.get_rf_on(self._handle))
-
-    def _read_frequency_limits(self, channel: str) -> tuple[float, float]:
-        del channel
-        low, high = self._library.get_frequency_limits(self._handle)
-        return float(low) * FREQUENCY_UNIT_HZ, float(high) * FREQUENCY_UNIT_HZ
-
-    def _read_power_limits(self, channel: str) -> tuple[float, float]:
-        del channel
-        low, high = self._library.get_power_limits(self._handle)
-        return float(low) * POWER_UNIT_DBM, float(high) * POWER_UNIT_DBM
+        return bool(self._ask("is_open"))
 
     def device_info(self) -> dict[str, object]:
         """The serial the brick was opened by (``open_device`` matched it exactly) and what the
         vendor library says of it (``LmsLibrary.device_info``)."""
 
-        return {"serial": int(self.config.serial), **self._library.device_info(self._handle)}
+        return {"serial": int(self.config.serial), **self._ask("device_info")}
 
     def close(self) -> None:
-        self._library.close_device(self._handle)
+        self._ask("close_device")
 
 
 __all__ = [

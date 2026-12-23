@@ -90,6 +90,7 @@ try {
    assert(t.input().disabled,'unit request left the old-unit editor enabled');
    await wait();equal(t.writes().length,0,'old-unit debounce fired');
    const read=t.calls.find(c=>c.action==='read_device');assert(read?.units.frequency==='kHz','unit request missing');
+   equal(read.reread,false,'another unit of a reading at hand asks the instrument nothing');
    t.project({frequency:{unit:'kHz',current:.001,desired:.001}},read.id);
    assert(!t.input().disabled,'unit reply left editor disabled');equal(t.input().value,'2','draft digits');
    await wait();equal(t.writes().length,0,'the unit change tuned the kept draft');

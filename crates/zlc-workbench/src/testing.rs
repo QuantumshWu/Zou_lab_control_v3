@@ -3140,8 +3140,8 @@ mod tests {
     #[test]
     fn only_the_latest_device_read_can_replace_its_fields() {
         let (_root,mut wb,calls,mut host)=rig("device-read-order",catalog());
-        wb.read_device("mot_camera",None,false,None).unwrap(); let old=asked(&calls,"fields");
-        wb.read_device("mot_camera",None,false,None).unwrap(); let fresh=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,true,None).unwrap(); let old=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,true,None).unwrap(); let fresh=asked(&calls,"fields");
         wb.on_event(Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
         wb.on_event(Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
         assert_eq!(wb.devices["mot_camera"].fields.as_ref().unwrap()["marker"],"fresh");

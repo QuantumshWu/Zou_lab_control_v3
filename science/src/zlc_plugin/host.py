@@ -447,7 +447,9 @@ class _Description:
     instrument is read once, when the fields are first asked
     (``refresh_tunable_fields``); every later ask -- a scan editor's, a scan
     plan's, a run's -- is answered from that reading, so no consumer keeps a
-    memo of its own.  Device Control's open and Refresh (the ``fields`` op) are
+    memo of its own.  An epoch that began with a tune, of a device that had been
+    read, reads no more than the tune may have moved: the adapter keeps the rest
+    (``tunable_fields``).  Device Control's open and Refresh (the ``fields`` op) are
     the operator asking the instrument again: each begins an epoch of its own.
     An answer computed across a change is not kept.
     """
@@ -458,14 +460,24 @@ class _Description:
         self._reading = threading.RLock()
         self._epoch = 0
         self._known: dict[Any, Any] = {}
+        #: The instrument was read, and nothing but tunes came after.
+        self._read = False
 
-    def changed(self) -> None:
+    def changed(self, *, tuned: bool = False) -> None:
         with self._state:
             self._epoch += 1
             self._known.clear()
+            self._read = self._read and tuned
 
-    def changing(self) -> "_Changing":
-        return _Changing(self)
+    def changing(self, *, tuned: bool) -> "_Changing":
+        return _Changing(self, tuned)
+
+    def fields(self, adapter: Any) -> tuple[Any, ...]:
+        """Every tunable field of ``adapter``, each in its own unit."""
+
+        def read() -> tuple[Any, ...]:
+            return tuple(adapter.tunable_fields()) if self._read else tunable.refresh_tunable_fields(adapter)
+        return self.answer(_FIELDS, read)
 
     def answer(self, key: Any, read: Callable[[], Any]) -> Any:
         with self._reading:
@@ -477,21 +489,27 @@ class _Description:
             with self._state:
                 if epoch == self._epoch:
                     self._known[key] = value
+                    self._read = self._read or key == _FIELDS
             return value
+
+
+#: What ``_Description.fields`` is kept under.
+_FIELDS = ("fields",)
 
 
 class _Changing:
     """A request that may change its device: what was known is forgotten when it
-    begins (a concurrent read does not keep the state it saw) and when it ends."""
+    begins (a concurrent read does not keep the state it saw) and when it ends.
+    A tune the instrument failed leaves the adapter's memory of it in doubt."""
 
-    def __init__(self, description: _Description) -> None:
-        self._description = description
+    def __init__(self, description: _Description, tuned: bool) -> None:
+        self._description, self._tuned = description, tuned
 
     def __enter__(self) -> None:
-        self._description.changed()
+        self._description.changed(tuned=self._tuned)
 
-    def __exit__(self, *_exc: object) -> None:
-        self._description.changed()
+    def __exit__(self, _kind: object, error: BaseException | None, _trace: object) -> None:
+        self._description.changed(tuned=self._tuned and error is None)
 
 
 #: The ops that only read their device: they leave what it is known to say standing
@@ -643,7 +661,8 @@ class Instance:
                 return True
             answering = True
             if _changes(op, params):
-                with self.description.changing():
+                method = params.get("method") if op == "spi" else op
+                with self.description.changing(tuned=method in ("tune", "tune_in_unit")):
                     result = handler(self, params)
             else:
                 result = handler(self, params)
@@ -992,9 +1011,11 @@ def notifier() -> Notifier:
 def _fields(instance: Instance, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Device Control's open and Refresh: every tunable field read from the instrument
     again; `units` names the spelling a field is shown in.  What it read is what the
-    device is known to say until it changes (``_Description``)."""
+    device is known to say until it changes (``_Description``).  With `reread` false the
+    fields as they are known: what Device Control shows after its own tune."""
     instance.device()
-    instance.description.changed()
+    if params.get("reread", True):
+        instance.description.changed()
     return _described_fields(instance, dict(params.get("units") or {}))
 
 
@@ -1004,7 +1025,7 @@ def _described_fields(instance: Instance, units: dict[str, Any]) -> list[dict[st
     spelling from that reading by the device's own conversion."""
     instance.device()
     adapter: Any = instance.adapter
-    own = instance.description.answer(("fields",), lambda: tunable.refresh_tunable_fields(adapter))
+    own = instance.description.fields(adapter)
     spelled = tuple(sorted((str(name), str(unit)) for name, unit in units.items() if unit))
 
     def rows() -> list[dict[str, Any]]:

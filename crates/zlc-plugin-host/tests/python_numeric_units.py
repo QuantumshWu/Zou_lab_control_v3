@@ -92,7 +92,9 @@ class NumericUnits(unittest.TestCase):
     def test_rigol_scpi_amplitude_writes_and_readbacks_keep_prefix_precision(self):
         device, _ = self.rigol()
         commands = []
-        device._amplitudes = {'ch1': {'unit': 'VPP', 'current': 0.1, 'minimum': 0.001, 'maximum': 1.0}}
+        device._pair_seconds = None
+        device._amplitudes = {'ch1': {'unit': 'VPP', 'load': 50.0, 'waveform': 'SIN', 'current': 0.1,
+                                      'minimum': 0.001, 'maximum': 1.0}}
         device._link = types.SimpleNamespace(write=commands.append, query=lambda _: '0.043')
         self.assertEqual(device._write_power_in_unit('ch1', 43.0, 'mVpp'), 43.0)
         self.assertEqual(float(commands[0].split()[-1].removesuffix('VPP')), 0.043)

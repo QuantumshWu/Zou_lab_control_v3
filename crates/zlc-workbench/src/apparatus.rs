@@ -1269,8 +1269,9 @@ impl Workbench {
     /// those in the spelling they are read in. `keep`: the operator picked
     /// those units, and the apparatus keeps them (unsaved until Save) -- the
     /// unit the field is then read, recorded and scanned in; a window's own
-    /// default is this session's only.
-    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, request: Option<u64>) -> Result<(), String> {
+    /// default is this session's only. `reread` false: from what the device last said, its
+    /// instrument not asked again (what its own tune just read back, or another unit of it).
+    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, reread: bool, request: Option<u64>) -> Result<(), String> {
         self.refuse_published(&[id])?;
         let live = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open).ok_or_else(|| format!("{id} is not open"))?;
         let mut picked: Vec<(String, &str)> = Vec::new();
@@ -1287,7 +1288,8 @@ impl Workbench {
                 }
             }
         }
-        let call = json!({"units": live.units});
+        let mut call = json!({"units": live.units});
+        if !reread { call["reread"] = json!(false); }
         let ticket = self.ticket(Ticket::Fields { device: id.to_owned(), request });
         self.devices.get_mut(id).unwrap().fields_ticket = Some(ticket);
         self.plugins.call(id, ticket, "fields", &call);
