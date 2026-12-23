@@ -377,6 +377,20 @@ class DeviceLink(unittest.TestCase):
         finally:
             instance.adapter = adapter
 
+    # -------------------------------------------------------- what a measurement begins with
+    def test_the_settings_a_measurement_begins_with_come_in_time_from_a_busy_device(self):
+        tune = self.busy()
+        began = time.monotonic()
+        said = self.core.call('snapshot', within_ms=100)
+        self.assertEqual((said['values']['power'], said['read_at']), (10.0, 'before'))
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.bench.free.set()
+        self.core.answer(tune)
+        # One the lane comes to in time is read, and answered once.
+        said = self.core.call('snapshot', within_ms=100)
+        self.assertEqual((said['values']['frequency'], 'read_at' in said), (81e6, False))
+        time.sleep(0.15)
+        self.assertEqual(self.core.call('values')['values']['frequency'], 81e6)
 
 
 if __name__ == '__main__':

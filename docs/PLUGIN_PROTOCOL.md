@@ -413,7 +413,7 @@ Core -> plugin requests (each names its `instance`): `hello`, `open`, `configure
 adapter; `get:<name>` reads a property), `command {name, params}` (section 8),
 `fields {units?, reread?}` / `tune {field, value, unit?}` / `values` (the tunable quartet; `reread:
 false`: the fields as the device last said them, what its own tune just read back or another unit of
-them, its instrument not asked again), `snapshot {units?}`
+them, its instrument not asked again), `snapshot {units?, within_ms?}`
 (the device's configured state for an acquisition, below), `make_safe
 {output}`, `publish {published}` (Remote of a type that `announces`: section 10), `query {name, values?, devices?, resources?, source?, output_name?,
 installation?}` (the facts by name; the SDK calls the v2 callable with them in v2's
@@ -450,7 +450,11 @@ adapter's own `snapshot()` when provided, otherwise the tunable quartet returns
 recorded in that unit only, converted by the device's own conversion when it has
 one (an RF level into its load). The native sequencer includes its loaded program
 and pulse. Missing support, busy devices, read errors and timeouts remain explicit
-`unavailable` values. The 2 s budget includes the local pipe writer; at most one
+`unavailable` values. The 2 s budget includes the local pipe writer. `within_ms` is
+what the core gives the answer of it (four fifths): an adapter whose `snapshot` takes
+`within` (seconds) and whose instrument cannot be asked again in that time -- a slow
+one, or one busy with another request -- answers what it last said or was set to, with
+`read_at` (UTC), when it last read them all: none is older. An answer read now carries none. At most one
 snapshot per device is in flight. Expired unsent requests are cancelled; a partially
 written local frame completes and its late answer is dropped. Snapshot timeouts
 never mark an otherwise responsive device failed or take its owner. Explicit host

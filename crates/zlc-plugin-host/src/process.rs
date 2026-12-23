@@ -128,6 +128,8 @@ impl PluginProcess {
     /// Start metadata has one total budget, including pipe contention. A frame
     /// already being written must finish in the background to keep the shared
     /// channel valid, but this caller never waits past its deadline or ends the owner.
+    /// The device is told how long its answer has (`within_ms`, a fifth kept for the way back):
+    /// one that cannot be asked again in that time answers what it last said, and when.
     pub fn snapshot(self: &Arc<Self>, instance: &str, units: &Value, deadline: Duration) -> Result<Incoming, CallError> {
         let until = Instant::now() + deadline;
         if !self.alive.load(Ordering::Acquire) { return Err(CallError::lost("the plugin process has ended")); }
@@ -151,8 +153,10 @@ impl PluginProcess {
                 identity = Some(id);
                 let (sender, received) = mpsc::channel();
                 process.pending.lock().unwrap().insert(id, (sender, false, Some(name.clone())));
-                let sent = process.writer.send_until(&json!({"t":"req", "id":id, "op":"snapshot", "p":{"instance":name, "plain":true, "units":units},
-                    "blocks":[], "deadline_ms":until.saturating_duration_since(Instant::now()).as_millis() as u64}), until);
+                let left = until.saturating_duration_since(Instant::now());
+                let sent = process.writer.send_until(&json!({"t":"req", "id":id, "op":"snapshot",
+                    "p":{"instance":name, "plain":true, "units":units, "within_ms":left.mul_f64(0.8).as_millis() as u64},
+                    "blocks":[], "deadline_ms":left.as_millis() as u64}), until);
                 if let Err(error) = sent {
                     if !error.started { return Err(error.error); }
                     // A partially written frame must finish without interleaving.

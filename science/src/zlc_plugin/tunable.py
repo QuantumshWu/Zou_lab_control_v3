@@ -136,11 +136,12 @@ def reports_settings(device: Any) -> bool:
     return callable(getattr(device, "snapshot", None)) or all(callable(getattr(device, name, None)) for name in TUNABLE)
 
 
-def snapshot(device: Any, units: Mapping[str, str] | None = None) -> Any:
+def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float | None = None) -> Any:
     """The device's settings at acquisition (PROTOCOL §5), never a device command.
 
     A device whose state is more than its knobs answers for itself (its own
-    ``snapshot()``); a tunable one answers what the ``values`` op does, its
+    ``snapshot()``; one that takes ``within``, the seconds it may take, answers
+    from what it last read where reading takes longer); a tunable one answers what the ``values`` op does, its
     quartet's reads, and the unit each is in (a number is never recorded
     without what it counts); any other does not report its settings (None).
     ``units`` (field -> spelling) are the ones the operator keeps for some
@@ -150,7 +151,7 @@ def snapshot(device: Any, units: Mapping[str, str] | None = None) -> Any:
     """
     native = getattr(device, "snapshot", None)
     if callable(native):
-        return in_units(device, native(), units)
+        return in_units(device, native() if within is None else native(within=within), units)
     if all(callable(getattr(device, name, None)) for name in TUNABLE):
         values = dict(device.tunable_values())
         own = {field.metadata.name: field.metadata.unit for field in device.tunable_fields()

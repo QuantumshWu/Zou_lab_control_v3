@@ -515,7 +515,8 @@ fn device_rows(lineage: &Value, nodes: &[Node], source: &Value, played: &[(Playe
             if let Some(transport) = record["apparatus"]["device_transports"].get(key) { source["transport"] = transport.clone(); }
             let mut state = stood.clone();
             if let Some(map) = state.as_object_mut() {
-                for field in ["type_id", "role", "driver"] {
+                // What it is and when it was read (`read_at`: a busy device's last reading of them all), not how it stood.
+                for field in ["type_id", "role", "driver", "read_at"] {
                     if let Some(value) = map.remove(field) { source[field] = value; }
                 }
             }
@@ -779,7 +780,7 @@ mod tests {
         let board = json!({"type_id": "sequencer.virtual", "role": "sequencer", "driver": {"outside": "PulseGUI"}, "loaded": true, "firing": true,
             "digest": "5f0c", "snapshot": {"program": {"digest": "5f0c", "rows": [[1], [2], [3]]}, "pulse": pulse}});
         let bench = json!({"taken_at": "2026-10-25T12:00:00.000+00:00", "sequencer": {"sequencer": board},
-            "devices": {"rf": {"type_id": "rf.virtual", "role": "Trap RF", "values": {"ch1_frequency": 8.0e7, "ch1_power": -23.97940008672037, "ch1_output": true},
+            "devices": {"rf": {"type_id": "rf.virtual", "role": "Trap RF", "read_at": "2026-10-25T11:59:58.000+00:00", "values": {"ch1_frequency": 8.0e7, "ch1_power": -23.97940008672037, "ch1_output": true},
                 "units": {"ch1_frequency": "Hz", "ch1_power": "dBm"}, "provenance": {"settings_epoch": 2}}}});
         let info = |record: Value| json!({"members": {}, "sections": {"dataset": {}, "plot": {}, "source": {"signal": "@logic/camera_measurement/frames"},
             "lineage": {"root": "event-1", "device_settings": [], "nodes": [{"id": "event-1", "parents": [], "event_record": {},
@@ -795,6 +796,7 @@ mod tests {
             "provenance": {"settings_epoch": 2}}), "each number in words, with its unit");
         let origin = field(snapshot, "sources")["$fields"][0][1].clone();
         assert_eq!((origin["taken_at"].as_str(), origin["type_id"].as_str(), origin["role"].as_str()), (Some("2026-10-25T12:00:00.000+00:00"), Some("rf.virtual"), Some("Trap RF")));
+        assert_eq!(origin["read_at"], "2026-10-25T11:59:58.000+00:00", "a busy device's settings say when they were read, beside the record they are in");
         assert_eq!(field(&field(&rows[2][1], "snapshots")["$fields"][0][1], "state")["snapshot"], json!({"program": {"digest": "5f0c", "rows": 3}, "pulse": {"name": "imaging", "periods": 2}}));
         assert_eq!(rows[3][1], json!({"text": "imaging", "action": "pulse:camera_measurement:7:2c3491d0f54c:bench:sequencer"}));
         assert_eq!(record.pulses[0].tree, pulse);

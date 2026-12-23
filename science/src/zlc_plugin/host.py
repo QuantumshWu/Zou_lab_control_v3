@@ -424,6 +424,8 @@ class Process:
             _discard_frame(self, message)
             self.reply(identity, error=PluginError("refused", f"{name} already has {_LANE_REQUESTS} queued calls"))
             return None
+        if op == "snapshot":
+            instance.answer_in_time(message)
         instance.lane.put_nowait(message)
         return None
 
@@ -694,6 +696,9 @@ class Instance:
 
         identity = int(message["id"])
         op = str(message.get("op"))
+        if not self._mine(message):
+            _discard_frame(self.process, message)
+            return True
         answering = False
         try:
             params = _decode_frame(self.process, message)
@@ -752,6 +757,42 @@ class Instance:
             self._detach()
         self.process.reply(identity, result, plain=bool((message.get("p") or {}).get("plain")))
         return op != "close"
+
+    def answer_in_time(self, message: dict[str, Any]) -> None:
+        """The settings a measurement begins with are wanted within ``within_ms``, and the lane may be in
+        a call until long after: a device whose own ``snapshot`` takes ``within`` keeps what it last
+        said, and answers from that at the last moment when the lane has not come to it."""
+
+        params = message.get("p") or {}
+        within = params.get("within_ms")
+        if within is None or not _takes(getattr(self.adapter, "snapshot", None), "within"):
+            return
+        params["until"] = time.monotonic() + float(within) / 1e3
+
+        def late() -> None:
+            if not self._mine(message):
+                return
+            try:
+                # In the device's own units: its conversions may wait for the call it is in.
+                result = _snapshot(self, {"until": 0.0})
+            except BaseException as error:  # noqa: BLE001 -- the request's answer
+                self.process.reply(int(message["id"]), error=error)
+            else:
+                self.process.reply(int(message["id"]), result, plain=bool(params.get("plain")))
+        message["_claim"] = threading.Lock()
+        message["_timer"] = timer = threading.Timer(float(within) / 1e3, late)
+        timer.daemon = True
+        timer.start()
+
+    @staticmethod
+    def _mine(message: dict[str, Any]) -> bool:
+        """Whether this caller is the one that answers ``message`` (``answer_in_time``)."""
+
+        claim = message.get("_claim")
+        if claim is None:
+            return True
+        message["_timer"].cancel()
+        return claim.acquire(blocking=False)
 
     def _answer(self, handler: Callable[["Instance", dict[str, Any]], Any], params: dict[str, Any],
                 call: _Call | None, message: dict[str, Any]) -> Any:
@@ -1282,9 +1323,12 @@ def _values(instance: Instance, params: dict[str, Any]) -> Any:
 
 def _snapshot(instance: Instance, params: dict[str, Any]) -> Any:
     """The device's configured state as plain JSON, or None when it does not report it;
-    a field `units` names is recorded in that unit (the operator's, kept by the apparatus)."""
+    a field `units` names is recorded in that unit (the operator's, kept by the apparatus).
+    `until`: when it is wanted (``Instance.answer_in_time``)."""
     instance.device()
-    return plain(tunable.snapshot(instance.adapter, dict(params.get("units") or {})))
+    until = params.get("until")
+    return plain(tunable.snapshot(instance.adapter, dict(params.get("units") or {}),
+                                  None if until is None else max(0.0, until - time.monotonic())))
 
 
 def _publish(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:

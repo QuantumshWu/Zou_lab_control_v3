@@ -354,7 +354,7 @@ fn close_releases_a_handle_left_by_a_failed_init_before_host_admission() {
 
 #[test]
 fn a_start_records_the_bench_its_devices_report_and_a_busy_one_is_not_lost() {
-    let Some((host, runtime, _safe, events)) = host() else { return };
+    let Some((host, runtime, safe, events)) = host() else { return };
     let snapshot = |instance: &str, wait_ms: u64| host.snapshot(instance, &json!({}), Duration::from_millis(wait_ms));
     // A tunable device answers its quartet's reads; one with a snapshot of its own answers that;
     // any other does not report its settings. Its open answer says which.
@@ -370,6 +370,20 @@ fn a_start_records_the_bench_its_devices_report_and_a_busy_one_is_not_lost() {
     let sleeping = { let host = host.clone(); std::thread::spawn(move || host.spi("slow", "sleep", json!([8]), json!({}), Duration::from_secs(30))) };
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(snapshot("slow", 200).unwrap_err().kind, ErrorKind::Timeout);
+    // One that keeps what it last said answers that in time, and says when it was.
+    host.open("linked", "test.linked", json!({}), json!({})).unwrap();
+    let busy = { let host = host.clone(); std::thread::spawn(move || host.spi("linked", "sleep", json!([1.5]), json!({}), Duration::from_secs(10))) };
+    std::thread::sleep(Duration::from_millis(200));
+    let known = json!({"gain": 1.0, "offset": 0.0});
+    assert_eq!(snapshot("linked", 500).unwrap(), json!({"values": known, "read_at": "then"}));
+    busy.join().unwrap().unwrap();
+    assert_eq!(snapshot("linked", 5000).unwrap(), json!({"values": known}));
+    // Stop all does not wait for the call a device is in.
+    assert!(!sleeping.is_finished());
+    let (asked, began) = (std::sync::mpsc::channel(), std::time::Instant::now());
+    safe.make_safe_then(move |failures| { let _ = asked.0.send(failures); });
+    assert_eq!(asked.1.recv_timeout(Duration::from_secs(5)).unwrap(), Vec::<String>::new());
+    assert!(began.elapsed() < Duration::from_secs(2) && !sleeping.is_finished(), "{:?}", began.elapsed());
     sleeping.join().unwrap().unwrap();
     assert!(events.try_iter().all(|event| !matches!(event, HostEvent::Failed { .. })), "a missed snapshot never fails its device");
     assert_eq!(snapshot("slow", 5000).unwrap()["values"]["amplitude"], 0.0);
