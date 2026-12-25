@@ -19,7 +19,7 @@ from typing import Any
 
 from zlc_data.units import DEFAULT_UNITS, Scaled
 
-from .capabilities import TUNABLE
+from .capabilities import TUNABLE, takes
 
 
 def _converted(value: Any, source: str, target: str) -> float:
@@ -151,7 +151,7 @@ def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float 
     """
     native = getattr(device, "snapshot", None)
     if callable(native):
-        return in_units(device, native() if within is None else native(within=within), units)
+        return in_units(device, native(within=within) if within is not None and takes(native, "within") else native(), units)
     if all(callable(getattr(device, name, None)) for name in TUNABLE):
         values = dict(device.tunable_values())
         own = {field.metadata.name: field.metadata.unit for field in device.tunable_fields()

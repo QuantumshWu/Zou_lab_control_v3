@@ -1187,6 +1187,8 @@ def _spi(instance: Instance, params: dict[str, Any]) -> Any:
         # A quantity by the device's own law (an RF level into its load): it holds until the device changes.
         return instance.description.answer(_asked(method, args, kwargs),
                                            lambda: instance.adapter.convert_tunable_value(*args, **kwargs))
+    if method == "snapshot":
+        return tunable.snapshot(instance.adapter, None, *args, **kwargs)
     if method == "tune_in_unit":
         return tunable.tune_in_unit(instance.adapter, *params.get("args", ()), **params.get("kwargs", {}))
     target = getattr(instance.adapter, method)

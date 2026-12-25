@@ -430,6 +430,9 @@ class DeviceKnob:
             self.convert_tunable_value = convert
         if callable(getattr(device, "read_tunable_in_unit", None)):
             self.read_tunable_in_unit = lambda name, unit="": self._field(device.read_tunable_in_unit(name, unit))
+        # What it records of itself at an acquisition: a slow instrument, what it last said.
+        if callable(getattr(device, "snapshot", None)):
+            self.snapshot = device.snapshot
 
     def tunable_fields(self) -> tuple[TunableField, ...]:
         return tuple(self._field(item) for item in self._device.tunable_fields())

@@ -1056,7 +1056,7 @@ released when the run is terminal. A draft query has no run: its proxies send
 answers only reads of an open device, claiming nothing (v2's `declare_outputs`
 read `source.outputs`): `get:<name>` properties, `tunable_fields`, and the reads
 the device's `open` reply lists (`reads`: of `tunable_values`, `settings_provenance`,
-`convert_tunable_value`, `read_tunable_in_unit` the ones it implements -- a scan
+`snapshot`, `convert_tunable_value`, `read_tunable_in_unit` the ones it implements -- a scan
 editor converts a knob's limits through the device's own law, an RF amplitude
 into its channel's load). Anything that changes the device is refused.
 
