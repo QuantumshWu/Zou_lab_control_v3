@@ -1496,7 +1496,8 @@ mod tests {
         assert_eq!(said, [(5, false), (6, true)]);
     }
 
-    /// What a tune read back is shown from what the device last said: its instrument is not read whole again.
+    /// What a tune read back stands in its row at once, in the unit the row is read in; the rest is shown
+    /// from what the device last said: its instrument is not read whole again.
     #[test]
     fn a_tune_and_another_unit_ask_the_instrument_nothing_more() {
         let (_root, mut workbench, calls, mut host) = rig("tune-reread", catalog());
@@ -1506,9 +1507,17 @@ mod tests {
         assert_eq!(params, json!({"units": {}}), "the operator's reading asks the instrument");
         event(&mut workbench, Event::Answered { ticket, result: Ok(json!([
             {"field": {"name": "gain", "type": "float", "label": "Gain", "default": 0.0, "unit": "dB"}, "current": 1.0, "live_write": true, "dependency_group": ["gain"]}])) }, &mut host);
-        workbench.apply("tune_device", &json!({"device": "mot_camera", "field": "gain", "value": 2.0}), &Origin::Operator, 3, &mut host);
-        event(&mut workbench, Event::Answered { ticket: last(&calls, "tune").1, result: Ok(json!(2.0)) }, &mut host);
+        let tune = |workbench: &mut Workbench, host: &mut FakeHost, asked: Value, readback: f64| {
+            workbench.apply("tune_device", &asked, &Origin::Operator, 3, host);
+            event(workbench, Event::Answered { ticket: last(&calls, "tune").1, result: Ok(json!(readback)) }, host);
+            let row = workbench.device_rows().into_iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
+            row["fields"][0]["current_text"].clone()
+        };
+        assert_eq!(tune(&mut workbench, &mut host, json!({"device": "mot_camera", "field": "gain", "value": 2.0}), 2.5), "2.5 dB");
         assert_eq!(last(&calls, "fields").2, json!({"units": {}, "reread": false}));
+        assert_eq!(tune(&mut workbench, &mut host, json!({"device": "mot_camera", "field": "gain", "value": 3.0, "unit": "dB"}), 3.5), "3.5 dB");
+        assert_eq!(tune(&mut workbench, &mut host, json!({"device": "mot_camera", "field": "gain", "value": 400.0, "unit": "cB"}), 400.0), "3.5 dB",
+            "a number in another unit than the row's waits for the reading");
         workbench.apply("read_device", &json!({"device": "mot_camera", "units": {"gain": "dB"}, "reread": false}), &Origin::Operator, 4, &mut host);
         assert_eq!(last(&calls, "fields").2, json!({"units": {"gain": "dB"}, "reread": false}));
     }

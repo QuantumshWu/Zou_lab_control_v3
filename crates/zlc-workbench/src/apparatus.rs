@@ -1375,6 +1375,15 @@ impl Workbench {
         for id in shown { let _ = self.read_device(&id, None, false, Reread::Unasked, None); }
     }
 
+    /// What the device read back of a tune of `field`, in the `unit` it was given in (None: the field's own),
+    /// stands in its row at once where the row is read in that unit; the reading after it brings the rest.
+    pub(crate) fn show_readback(&mut self, id: &str, field: &str, unit: Option<&str>, readback: &Value) {
+        let Some(live) = self.devices.get_mut(id) else { return };
+        let own = !live.units.contains_key(field);
+        let row = live.fields.as_mut().and_then(Value::as_array_mut).and_then(|rows| rows.iter_mut().find(|row| row["field"]["name"] == field));
+        if let Some(row) = row.filter(|row| unit.map_or(own, |unit| row["field"]["unit"] == unit)) { row["current"] = readback.clone(); }
+    }
+
     /// Device Control Apply of one field, under the claims on that device.
     pub(crate) fn tune_device(&mut self, params: &Value, request: u64) -> Result<(), String> {
         let id = text(params, "device")?;
@@ -1385,9 +1394,10 @@ impl Workbench {
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
         let live_write = row.is_some_and(|item| item["live_write"] == true);
         self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))?;
-        let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), request });
+        let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
+        let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
-        if let Some(unit) = params["unit"].as_str() { call["unit"] = json!(unit); }
+        if let Some(unit) = unit { call["unit"] = json!(unit); }
         self.plugins.call(id, ticket, "tune", &call);
         Ok(())
     }
