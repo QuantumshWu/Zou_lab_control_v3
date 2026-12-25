@@ -659,7 +659,7 @@ class _Scpi:
     def __init__(self, *answers):
         self.answers = answers
 
-    def query(self, command):
+    def query(self, command, *, patience=None):
         for tail, answer in self.answers:
             if command.endswith(tail):
                 return answer

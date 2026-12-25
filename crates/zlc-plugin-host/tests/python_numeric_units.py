@@ -92,13 +92,12 @@ class NumericUnits(unittest.TestCase):
     def test_rigol_scpi_amplitude_writes_and_readbacks_keep_prefix_precision(self):
         device, _ = self.rigol()
         commands = []
-        device._pair_seconds = None
         device._amplitudes = {'ch1': {'unit': 'VPP', 'load': 50.0, 'waveform': 'SIN', 'current': 0.1,
                                       'minimum': 0.001, 'maximum': 1.0}}
-        device._link = types.SimpleNamespace(write=commands.append, query=lambda _: '0.043')
+        device._link = types.SimpleNamespace(write=commands.append, query=lambda _, **__: '0.043')
         self.assertEqual(device._write_power_in_unit('ch1', 43.0, 'mVpp'), 43.0)
         self.assertEqual(float(commands[0].split()[-1].removesuffix('VPP')), 0.043)
-        device._link.query = lambda _: '0.1799999999997'
+        device._link.query = lambda _, **__: '0.1799999999997'
         self.assertEqual(device._write_power_in_unit('ch1', 180, 'mVpp'), 179.9999999997)
 
     def test_scan_records_applied_settings_and_each_readback_but_restores_original_value(self):

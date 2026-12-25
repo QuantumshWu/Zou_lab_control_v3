@@ -28,9 +28,8 @@ class ScpiLink(Protocol):
 
     def write(self, command: str) -> None: ...
 
-    def query(self, command: str) -> str: ...
-
-    def ask(self, questions: str, count: int, *, patience: float | None = None) -> list[str]: ...
+    def query(self, command: str, *, patience: float | None = None) -> str:
+        """``command``'s answer, waited for ``patience`` seconds; None: the session's own time-out."""
 
     def answers(self, question: str, accepts: Callable[[str], bool]) -> bool: ...
 
@@ -124,8 +123,8 @@ class VisaScpiLink:
         with self._exchange():
             self._resource.write(command)
 
-    def query(self, command: str) -> str:
-        with self._exchange():
+    def query(self, command: str, *, patience: float | None = None) -> str:
+        with self._exchange(), self._waiting(patience):
             return str(self._resource.query(command))
 
     @contextmanager
@@ -145,19 +144,6 @@ class VisaScpiLink:
             yield
         finally:
             self._resource.timeout = patience
-
-    def ask(self, questions: str, count: int, *, patience: float | None = None) -> list[str]:
-        """The ``count`` answers to a message of several questions: in one line with ``;`` between
-        them, as IEEE 488.2 has it, or a line each, as some instruments send them."""
-
-        said: list[str] = []
-        with self._exchange(), self._waiting(patience):
-            self._resource.write(questions)
-            while len(said) < count:
-                said += [answer.strip() for answer in str(self._resource.read()).strip().rstrip(";").split(";")]
-        if len(said) != count:
-            raise RuntimeError(f"{count} questions in one message were answered {said!r}")
-        return said
 
     def answers(self, question: str, accepts: Callable[[str], bool], *, telling: bool = True) -> bool:
         """Whether the instrument answers ``question`` on this session as ``accepts`` expects.
