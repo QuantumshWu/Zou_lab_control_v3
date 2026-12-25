@@ -11,6 +11,7 @@ use caseless::Caseless;
 
 use zlc_core::control::{NODE_INSTANCE, node_instance};
 
+use crate::apparatus::Reread;
 use crate::{Host, RunSpec, SignalInfo, Ticket, TypeDescriptor, Workbench, fields, text, workspace};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1769,7 +1770,7 @@ impl Workbench {
     /// meanwhile is asked again.
     pub(crate) fn instance_reconnected(&mut self, instance: &str, changed: &[String], host: &mut dyn Host) {
         if !self.device_reconnected(instance, changed) { return; }
-        if self.devices.get(instance).is_some_and(|live| live.fields.is_some()) { let _ = self.read_device(instance, None, false, false, None); }
+        if self.devices.get(instance).is_some_and(|live| live.fields.is_some()) { let _ = self.read_device(instance, None, false, Reread::No, None); }
         self.bench_changed(host);
     }
 

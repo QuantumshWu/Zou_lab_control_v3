@@ -201,6 +201,18 @@ try {
    device.control={owners:['Scan'],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),3,'a run claiming it');
    device.control={owners:[],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),4,'the run let it go');answer(4);
    device.state='closed';windowView.update({type:'state'});window.dispatchEvent(new Event('focus'));windowView.shown();await settled();equal(reads(),4,'a closed device read');
+   assert(calls.filter(c=>c.action==='read_device').every(c=>c.unasked),'a reading of its own asked a slow instrument for everything');
+ });
+ await check('Refresh reads everything, however slow the instrument; clicked while the window\'s own reading is under way, it follows that one',async()=>{
+   const t=setup({live:false}),transport=t.ctx.transport,send=transport.send;transport.lastError='';
+   transport.send=(cmd,feedback)=>{const id=send(cmd);if(feedback)transport.pending.set(id,feedback);return id};
+   const reads=()=>t.calls.filter(c=>c.action==='read_device').map(c=>c.unasked?'own':'whole');
+   const answer=()=>{const id=t.calls.findLast(c=>c.action==='read_device').id;transport.pending.delete(id);t.project({},id)};
+   const refresh=()=>[...t.view.root.querySelectorAll('button')].find(b=>b.textContent==='Refresh').click();
+   t.view.read();refresh();refresh();equal(reads(),['own'],'one at a time');
+   answer();equal(reads(),['own','whole'],'the whole one follows');
+   t.view.reread();refresh();answer();equal(reads(),['own','whole'],'it answers whatever is asked meanwhile');
+   refresh();answer();equal(reads(),['own','whole','whole'],'Refresh at rest');
  });
  // A number's spellings as the engine offers them: under its family, each with its decade against the row's unit.
  const spellings=rows=>rows.map(([value,group,decade])=>({value,label:value,group,decade}));
@@ -267,7 +279,7 @@ try {
    buttons()[1].click();equal(asked,[{action:'audit__stop'}],'Stop sent');
    answer('stop sent: READY from MOVING');await wait();
    assert(t.view.root.textContent.includes('Stop: stop sent: READY from MOVING'),'the answer is not shown');
-   assert(t.calls.some(c=>c.action==='read_device'),'a command did not read the device again');
+   assert(t.calls.some(c=>c.action==='read_device'&&!c.unasked),'a command did not read the device again');
    t.view.update({...device,state:'closed',commands:[]});equal(buttons().length,0,'a closed device keeps its buttons');
  });
  await check('ordinary forms still commit only on Enter/change',async()=>{const calls=[];const field=new Field('normal',{name:'x',kind:'number',label:'x',value:1},{commit:v=>{calls.push(v);return 1}});document.body.append(field.root);field.input.value='2';field.input.dispatchEvent(new Event('input'));await wait();equal(calls,[],'ordinary form live mutation');field.input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));equal(calls,[2],'ordinary Enter')});

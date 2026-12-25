@@ -61,7 +61,8 @@ Device Control: `read_device {device}` reads `devices[i].fields` (readback, limi
 `reason` when not). `tune_device {device, field, value, unit?}` applies one field; its reply holds the
 readback. A field a running node protects is refused; an unprotected live-safe field of a held device needs
 the operator's `accept_device_risk`. `read_device {units: {field: "MHz"}}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's unit;
-with `reread: false` it answers from the last reading, asking a slow instrument nothing.
+with `reread: false` it answers from the last reading, asking the instrument nothing. A reading asks for everything again, however slow
+the instrument (about ten seconds for a SUIN TFG2934A); with `unasked: true` one that takes over a second answers as it was last read or set.
 Commands a device type declares appear as `<instance>__<command>` tools while it is open
 (an id outside letters, digits and `_` is spelled `<letters>-<hash>`; `get_state` devices list each row's tool names).
 `get_device_log {device}` is its plugin's log.

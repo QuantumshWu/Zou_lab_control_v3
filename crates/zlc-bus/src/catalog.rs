@@ -543,8 +543,11 @@ pub struct ReadDevice {
     /// device's recorded state and its scan axes use them too.
     pub keep: Option<bool>,
     /// false: from what the device last said, its instrument not asked again (another unit of a
-    /// reading at hand). Every field is read from the instrument otherwise.
+    /// reading at hand). Every field is read from the instrument otherwise, however long it takes.
     pub reread: Option<bool>,
+    /// true: a window's own reading, not the operator's Refresh. An instrument that takes longer
+    /// than a second to read is not read again: its fields stand as they were last read or set.
+    pub unasked: Option<bool>,
 }
 
 /// Apply one Device Control field to an open device.

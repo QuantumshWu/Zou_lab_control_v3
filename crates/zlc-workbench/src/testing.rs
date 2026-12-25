@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
+use crate::apparatus::Reread;
 use crate::{Event, Host, Lane, PanelContent, Plugins, RunSpec, SignalInfo, TypeCatalog, Work};
 
 thread_local! {
@@ -1458,6 +1459,41 @@ mod tests {
         workbench.devices.get_mut("mot_camera").unwrap().published = true;
         ask(&mut workbench, &mut host);
         assert_eq!(reconnects(&calls), 3);
+    }
+
+    /// Only the operator's reading asks the instrument for everything, however long that takes; where one of
+    /// the program's own took its place meanwhile, it is answered with what that brings, or by its own error.
+    #[test]
+    fn a_reading_nobody_asked_for_says_so() {
+        let (_root, mut workbench, calls, mut host) = rig("unasked-reading", catalog());
+        let last = |calls: &Rc<RefCell<Calls>>| calls.borrow().2.iter().rev().find(|(name, ..)| name == "fields").cloned().unwrap();
+        let rows = |value: f64| json!([{"field": {"name": "gain", "type": "float", "label": "Gain", "default": 0.0, "unit": "dB"}, "current": value,
+            "live_write": true, "dependency_group": ["gain"]}]);
+        workbench.apply("read_device", &json!({"device": "mot_camera", "unasked": true}), &Origin::Operator, 2, &mut host);
+        assert_eq!(last(&calls).2, json!({"units": {}, "unasked": true}), "a window's own");
+        event(&mut workbench, Event::Answered { ticket: last(&calls).1, result: Ok(rows(1.0)) }, &mut host);
+        workbench.take_replies();
+
+        // Refresh, and a tune answered while it is under way: the reading after the tune comes last.
+        for answered in [Ok(rows(2.0)), Err("the instrument did not answer".to_owned())] {
+            workbench.apply("tune_device", &json!({"device": "mot_camera", "field": "gain", "value": 2.0}), &Origin::Operator, 3, &mut host);
+            workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 4, &mut host);
+            let refresh = last(&calls);
+            assert_eq!(refresh.2, json!({"units": {}}), "the operator's");
+            event(&mut workbench, Event::Answered { ticket: asked(&calls, "tune"), result: Ok(json!(2.0)) }, &mut host);
+            event(&mut workbench, Event::Answered { ticket: refresh.1, result: answered.clone() }, &mut host);
+            event(&mut workbench, Event::Answered { ticket: last(&calls).1, result: Ok(rows(2.0)) }, &mut host);
+            let said: Vec<_> = workbench.take_replies().into_iter().map(|(request, reply)| (request, reply.map(|reply| reply["fields"][0]["current"].clone()))).collect();
+            assert_eq!(said, [(3, Ok(Value::Null)), (4, answered.map(|_| json!(2.0)))]);
+        }
+        // Another of the operator's takes its place: that one is answered.
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 5, &mut host);
+        let first = last(&calls).1;
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 6, &mut host);
+        event(&mut workbench, Event::Answered { ticket: first, result: Ok(rows(1.0)) }, &mut host);
+        event(&mut workbench, Event::Answered { ticket: last(&calls).1, result: Ok(rows(3.0)) }, &mut host);
+        let said: Vec<_> = workbench.take_replies().into_iter().map(|(request, reply)| (request, reply.is_ok())).collect();
+        assert_eq!(said, [(5, false), (6, true)]);
     }
 
     /// What a tune read back is shown from what the device last said: its instrument is not read whole again.
@@ -3275,8 +3311,8 @@ mod tests {
     #[test]
     fn only_the_latest_device_read_can_replace_its_fields() {
         let (_root,mut wb,calls,mut host)=rig("device-read-order",catalog());
-        wb.read_device("mot_camera",None,false,true,None).unwrap(); let old=asked(&calls,"fields");
-        wb.read_device("mot_camera",None,false,true,None).unwrap(); let fresh=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,Reread::Whole,None).unwrap(); let old=asked(&calls,"fields");
+        wb.read_device("mot_camera",None,false,Reread::Whole,None).unwrap(); let fresh=asked(&calls,"fields");
         wb.on_event(Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
         wb.on_event(Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
         assert_eq!(wb.devices["mot_camera"].fields.as_ref().unwrap()["marker"],"fresh");

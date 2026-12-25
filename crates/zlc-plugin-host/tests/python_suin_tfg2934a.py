@@ -284,6 +284,16 @@ class SuinTfg2934a(unittest.TestCase):
                 self.assertEqual(source.tune_in_unit('ch1_power', 1.2, 'Vpp'), 1.2)
                 self.assertEqual(generator.channels['1']['VOLTage'], 1.2)
 
+    def test_every_setting_is_read_again_only_when_asked_for_or_quickly_done(self):
+        for driver, seconds, within, there in (
+                (SuinTfg2934aRfSource, 7.0, 1.0, 1e3), (SuinTfg2934aRfSource, 7.0, None, 5e6), (SuinTfg2934aRfSource, 0.5, 1.0, 5e6),
+                (Prompt, 7.0, 1.0, 5e6)):  # a quick one's first reading was held up
+            with self.subTest(driver=driver.__name__, seconds=seconds, within=within):
+                source, generator = opened(Generator(IDN), driver)
+                at_the_panel(generator, FREQuency=5e6)
+                source._reading_seconds = seconds
+                self.assertEqual({field.metadata.name: field.current for field in source.refresh_tunable_fields(within)}['ch1_frequency'], there)
+
     def test_a_number_of_a_slow_instrument_is_never_taken_in_a_unit_it_is_not_in(self):
         source, generator = opened(Generator(IDN))
         source.refresh_tunable_fields()

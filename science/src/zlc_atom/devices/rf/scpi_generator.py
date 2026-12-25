@@ -469,6 +469,15 @@ class ScpiGeneratorRfSource(RfSourceBase):
         while unknown := self._unknown(limits=limits):
             self._learn(unknown)
 
+    def refresh_tunable_fields(self, within: float | None = None) -> tuple[TunableField, ...]:
+        """The knobs, everything about them read from the instrument again; or, of a slow one that takes
+        longer than ``within`` seconds for that, as this session last read or set them."""
+
+        with self._condition:
+            if self.SLOW and within is not None and self._reading_seconds >= within:
+                return self.tunable_fields()
+            return super().refresh_tunable_fields()
+
     def _limits(self, channel: str, kind: str) -> tuple[float, float] | None:
         held = self._amplitudes[channel]
         if kind == POWER_FIELD:
