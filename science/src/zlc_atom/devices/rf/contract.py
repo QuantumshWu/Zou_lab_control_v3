@@ -359,7 +359,9 @@ class RfSourceBase:
 
     # ------------------------------------------------------- transport verbs
     # Each write answers what the instrument then reads.
-    def _write_frequency(self, channel: str, kind: str, value_hz: float) -> float:
+    def _write_frequency(self, channel: str, kind: str, value_hz: float, before: float | None) -> float:
+        """``before``: where it stood as it was last read or set; None when that is not known."""
+
         raise NotImplementedError
 
     def _write_power(self, channel: str, value_dbm: float) -> float:
@@ -776,7 +778,7 @@ class RfSourceBase:
                         if unit else self._write_power(channel, requested)
                     )
                 else:
-                    effective = float(self._write_frequency(channel, kind, requested))
+                    effective = float(self._write_frequency(channel, kind, requested, before))
             except TuneRefused:
                 if held:
                     self._current_values[selected] = before

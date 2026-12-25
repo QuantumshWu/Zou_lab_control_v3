@@ -416,9 +416,11 @@ streaming on COM5 (passed over COM3: bound)"}`.
 Core -> plugin requests (each names its `instance`): `hello`, `open`, `configure`,
 `close`, `reconnect` (section 7), `exit`, `ping`, `spi {method, args, kwargs}` (call the open device's
 adapter; `get:<name>` reads a property), `command {name, params}` (section 8),
-`fields {units?, reread?}` / `tune {field, value, unit?}` / `values` (the tunable quartet; `reread:
+`fields {units?, reread?, unasked?}` / `tune {field, value, unit?}` / `values` (the tunable quartet; `reread:
 false`: the fields as the device last said them, what its own tune just read back or another unit of
-them, its instrument not asked again), `snapshot {units?, within_ms?}`
+them, its instrument not asked again; `unasked: true`: a reading the operator did not ask for, and an adapter
+whose `refresh_tunable_fields` takes `within` (seconds) is given one second: an instrument that takes longer to
+read is not read again, its fields stand as they were last read or set), `snapshot {units?, within_ms?}`
 (the device's configured state for an acquisition, below), `make_safe
 {output}`, `publish {published}` (Remote of a type that `announces`: section 10), `query {name, values?, devices?, resources?, source?, output_name?,
 installation?}` (the facts by name; the SDK calls the v2 callable with them in v2's
@@ -1056,7 +1058,7 @@ released when the run is terminal. A draft query has no run: its proxies send
 answers only reads of an open device, claiming nothing (v2's `declare_outputs`
 read `source.outputs`): `get:<name>` properties, `tunable_fields`, and the reads
 the device's `open` reply lists (`reads`: of `tunable_values`, `settings_provenance`,
-`convert_tunable_value`, `read_tunable_in_unit` the ones it implements -- a scan
+`snapshot`, `convert_tunable_value`, `read_tunable_in_unit` the ones it implements -- a scan
 editor converts a knob's limits through the device's own law, an RF amplitude
 into its channel's load). Anything that changes the device is refused.
 

@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections import Counter
 import ctypes
 from dataclasses import dataclass
-import inspect
 import itertools
 import json
 import logging
@@ -77,7 +76,9 @@ def _decode_frame(process, message, key="p"):
 class _DeviceLog(logging.Handler):
     """v2's device log: every INFO line of device code, as ``[HH:MM:SS] message``, sent
     to the core for each open device it is about -- under the device type's
-    ``log_channels``, or ending in the device's ``device=<identity>``."""
+    ``log_channels``, or ending in the device's ``device=<identity>``.  One that is being
+    opened has not said yet what that is: a line that names a device, from the thread that
+    opens it, is about it."""
 
     def __init__(self, process: "Process") -> None:
         super().__init__(level=logging.INFO)
@@ -102,7 +103,11 @@ class _DeviceLog(logging.Handler):
                 declared = instance.declared
                 if not isinstance(declared, DeviceType):
                     continue
-                if record.name.startswith(declared.log_channels) or (instance.log_token and line.endswith(instance.log_token)):
+                if getattr(_OPENING, "instance", None) is instance:
+                    named = " device=" in line
+                else:
+                    named = instance.log_token and line.endswith(instance.log_token)
+                if named or record.name.startswith(declared.log_channels):
                     self.process.event("device.log", {"instance": name, "line": line})
         except Exception:  # noqa: BLE001 -- a log line never breaks the code that wrote it
             self.handleError(record)
@@ -293,7 +298,7 @@ class Process:
                 raise PluginError("unknown_op", f"{params['type_id']} has no hardware scan")
             # The bound resources, to a scan that takes them (one written before they existed scans as it did).
             excluded = frozenset(str(item) for item in params.get("excluded") or ())
-            found, notes = declared.discover(excluded=excluded) if _takes(declared.discover, "excluded") else declared.discover()
+            found, notes = declared.discover(excluded=excluded) if capabilities.takes(declared.discover, "excluded") else declared.discover()
             self.reply(identity, {"found": [dict(entry) for entry in found], "notes": [str(note) for note in notes]}, plain=True)
         except BaseException as error:  # noqa: BLE001 -- the scan's own refusal, reported per family
             self.reply(identity, error=error)
@@ -453,8 +458,10 @@ class _Description:
     plan's, a run's -- is answered from that reading, so no consumer keeps a
     memo of its own.  An epoch that began with a tune, of a device that had been
     read, reads no more than the tune may have moved: the adapter keeps the rest
-    (``tunable_fields``).  Device Control's open and Refresh (the ``fields`` op) are
-    the operator asking the instrument again: each begins an epoch of its own.
+    (``tunable_fields``).  Device Control's open and Refresh (the ``fields`` op) each
+    begin an epoch of its own.  Refresh is the operator asking the instrument again,
+    however long it takes; for anyone else a slow instrument is not read again
+    (``_UNASKED_SECONDS``): what it said before stands.
     An answer computed across a change is not kept.
     """
 
@@ -476,11 +483,12 @@ class _Description:
     def changing(self, *, tuned: bool) -> "_Changing":
         return _Changing(self, tuned)
 
-    def fields(self, adapter: Any) -> tuple[Any, ...]:
-        """Every tunable field of ``adapter``, each in its own unit."""
+    def fields(self, adapter: Any, within: float | None) -> tuple[Any, ...]:
+        """Every tunable field of ``adapter``, each in its own unit, its instrument read again where that
+        takes less than ``within`` seconds (None: however long it takes)."""
 
         def read() -> tuple[Any, ...]:
-            return tuple(adapter.tunable_fields()) if self._read else tunable.refresh_tunable_fields(adapter)
+            return tuple(adapter.tunable_fields()) if self._read else tunable.refresh_tunable_fields(adapter, within)
         return self.answer(_FIELDS, read)
 
     def answer(self, key: Any, read: Callable[[], Any]) -> Any:
@@ -499,6 +507,8 @@ class _Description:
 
 #: What ``_Description.fields`` is kept under.
 _FIELDS = ("fields",)
+#: How long reading a device's instrument again may take where the operator did not ask for it.
+_UNASKED_SECONDS = 1.0
 
 
 class _Changing:
@@ -765,7 +775,7 @@ class Instance:
 
         params = message.get("p") or {}
         within = params.get("within_ms")
-        if within is None or not _takes(getattr(self.adapter, "snapshot", None), "within"):
+        if within is None or not capabilities.takes(getattr(self.adapter, "snapshot", None), "within"):
             return
         params["until"] = time.monotonic() + float(within) / 1e3
 
@@ -864,7 +874,7 @@ class Instance:
         declared = self.device_type()
         # This open's simulation parameters (``simulation_parameters``), whatever else
         # the process opens beside it.
-        _OPENING.simulation = self.simulation
+        _OPENING.simulation, _OPENING.instance = self.simulation, self
         # The ports its open could not open ride on its answer or its error (`serial_faults`).
         with watching_serial_faults() as met:
             try:
@@ -873,7 +883,7 @@ class Instance:
                 _carry_serial_faults(error, met)
                 raise
             finally:
-                _OPENING.simulation = None
+                _OPENING.simulation = _OPENING.instance = None
         if isinstance(opened, Opened):
             self.adapter, self.closer, self.admit_peers = opened.adapter, opened.close, opened.admit_peers
         else:
@@ -1064,15 +1074,6 @@ def _tunable(adapter: object) -> bool:
     return all(callable(getattr(adapter, name, None)) for name in capabilities.TUNABLE)
 
 
-def _takes(function: Callable[..., Any], name: str) -> bool:
-    """Whether ``function`` has a parameter called ``name``."""
-
-    try:
-        return name in inspect.signature(function).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     # A prior Close/Init may have failed with its handle still owned here.
     # Release that exact handle before constructing another device.
@@ -1084,8 +1085,8 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         instance.values = _projected(declared.project, params.get("parameters"))
         instance.simulation = dict(params.get("simulation") or {})
         instance.lost = None
-        met = instance.build()
         instance.process.device_log.listen(_LOG_SOURCES + declared.log_channels)
+        met = instance.build()
         # What a draft query may call on it: the core refuses every other method then.
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
@@ -1181,6 +1182,8 @@ def _spi(instance: Instance, params: dict[str, Any]) -> Any:
         # A quantity by the device's own law (an RF level into its load): it holds until the device changes.
         return instance.description.answer(_asked(method, args, kwargs),
                                            lambda: instance.adapter.convert_tunable_value(*args, **kwargs))
+    if method == "snapshot":
+        return tunable.snapshot(instance.adapter, None, *args, **kwargs)
     if method == "tune_in_unit":
         return tunable.tune_in_unit(instance.adapter, *params.get("args", ()), **params.get("kwargs", {}))
     target = getattr(instance.adapter, method)
@@ -1266,23 +1269,27 @@ def notifier() -> Notifier:
 
 
 def _fields(instance: Instance, params: dict[str, Any]) -> list[dict[str, Any]]:
-    """Device Control's open and Refresh: every tunable field read from the instrument
+    """Device Control's Refresh: every tunable field read from the instrument
     again; `units` names the spelling a field is shown in.  What it read is what the
-    device is known to say until it changes (``_Description``).  With `reread` false the
-    fields as they are known: what Device Control shows after its own tune."""
+    device is known to say until it changes (``_Description``).  `unasked`: the same
+    where that is quick, for its window opened or come back to.  With `reread` false
+    the fields as they are known: what it shows after its own tune."""
     instance.device()
-    if params.get("reread", True):
+    reread = params.get("reread", True)
+    if reread:
         instance.description.changed()
-    return _described_fields(instance, dict(params.get("units") or {}))
+    asked = reread and not params.get("unasked")
+    return _described_fields(instance, dict(params.get("units") or {}), None if asked else _UNASKED_SECONDS)
 
 
-def _described_fields(instance: Instance, units: dict[str, Any]) -> list[dict[str, Any]]:
+def _described_fields(instance: Instance, units: dict[str, Any],
+                      within: float | None = _UNASKED_SECONDS) -> list[dict[str, Any]]:
     """Every tunable field as the device is known to say it: the instrument is read
-    once per change of the device (each field in its own unit), every other
-    spelling from that reading by the device's own conversion."""
+    once per change of the device (each field in its own unit) where that takes less than
+    ``within`` seconds, every other spelling from that reading by the device's own conversion."""
     instance.device()
     adapter: Any = instance.adapter
-    own = instance.description.fields(adapter)
+    own = instance.description.fields(adapter, within)
     spelled = tuple(sorted((str(name), str(unit)) for name, unit in units.items() if unit))
 
     def rows() -> list[dict[str, Any]]:
@@ -1370,7 +1377,8 @@ def _query(instance: Instance, params: dict[str, Any]) -> Any:
             facts["node"] = instance.name.removeprefix(NODE_INSTANCE)
             _QUERYING.instance = instance
             try:
-                named = {parameter: facts.get(parameter) for parameter in QUERY_OPTIONAL.get(name, ()) if _takes(function, parameter)}
+                named = {parameter: facts.get(parameter) for parameter in QUERY_OPTIONAL.get(name, ())
+                         if capabilities.takes(function, parameter)}
                 return function(*(facts.get(parameter) for parameter in QUERY_PARAMETERS[name]), **named)
             finally:
                 _QUERYING.instance = None
@@ -2108,7 +2116,7 @@ def share(name: str, build: Callable[[], Any]) -> tuple[Any, Callable[[], None]]
     return entry[0], release
 
 
-#: The device being opened on this thread: its simulation parameters.
+#: The device being opened on this thread: its instance and its simulation parameters.
 _OPENING = threading.local()
 
 

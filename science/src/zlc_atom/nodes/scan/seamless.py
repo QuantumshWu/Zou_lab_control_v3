@@ -73,6 +73,9 @@ MANUAL_AXIS_REQUEST = "manual-axis"
 _SOURCE_GRACE_SECONDS = 5.0
 #: How long one wait for the source blocks before Stop and the board are looked at.
 _INPUT_SLICE_SECONDS = 0.1
+#: How long reading a scanned device's settings for the record may hold up the first shot: a device that
+#: takes longer is recorded as it last said, its scanned knob as it was just read back.
+_SETTINGS_SECONDS = 1.0
 
 
 def estimate_scan_time(
@@ -338,9 +341,12 @@ class SeamlessScanMeasurement:
             if not state.get("configured"):
                 # The first point is configured; restoration values stay in ScanDeviceKnobs. Each
                 # device is recorded under its id, named, in the units its operator keeps.
-                state["tunables"] = {
-                    key: {**device_snapshot(device, getattr(device, "units", None)), "role": getattr(device, "role", "") or key}
-                    for key, device in sorted(self.tunables.items())}
+                state["tunables"] = {}
+                for key, device in sorted(self.tunables.items()):
+                    settings = device_snapshot(device, getattr(device, "units", None), _SETTINGS_SECONDS)
+                    # When a slow one last read them is said by the run's own record of its devices.
+                    state["tunables"][key] = {**{name: value for name, value in settings.items() if name != "read_at"},
+                                              "role": getattr(device, "role", "") or key}
                 board.load(self.pulse_path, api_values=self._api_values_for(outer_row), scan_plan=scan_plan)
                 if self.acquisition_logic:
                     context.report_progress("Preparing the acquisition")

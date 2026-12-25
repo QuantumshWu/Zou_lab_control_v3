@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 use zlc_core::control::Origin;
 
+use apparatus::Reread;
+
 pub use bench::SNAPSHOT_WAIT;
 pub use choices::viewer_signal_tree;
 pub use layout::INTERVALS;
@@ -271,7 +273,8 @@ pub(crate) enum Ticket {
     Query { node: String, name: String },
     Estimate { node: String, request: u64 },
     Fields { device: String, request: Option<u64> },
-    Tune { device: String, request: u64 },
+    /// One field's Apply, `unit` the one its value is in (None: its own).
+    Tune { device: String, field: String, unit: Option<String>, request: u64 },
     /// The operator's Reconnect of a device.
     Reconnect { device: String, request: u64 },
     Command { request: u64 },
@@ -585,7 +588,10 @@ impl Workbench {
             "reconnect_device" => self.reconnect_device(text(params, "device")?, request).map(|()| None),
             "shut_down_devices" => self.shut_down_devices(host).map(Some),
             "restart_serial_port" => self.restart_serial_port(text(params, "device")?, text(params, "port")?, request).map(|()| None),
-            "read_device" => self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, params["reread"] != false, Some(request)).map(|()| None),
+            "read_device" => {
+                let reread = if params["reread"] == false { Reread::No } else if params["unasked"] == true { Reread::Unasked } else { Reread::Whole };
+                self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, reread, Some(request)).map(|()| None)
+            }
             "tune_device" => self.tune_device(params, request).map(|()| None),
             "accept_device_risk" => self.accept_device_risk(text(params, "device")?, params["accepted"].as_bool().unwrap_or(false)).map(Some),
             "publish_device" => self.publish_device(text(params, "device")?, params["published"].as_bool().ok_or("published is required")?, request).map(|()| None),
@@ -714,8 +720,17 @@ impl Workbench {
             Ticket::Query { node, name } => self.query_answered(&node, ticket, &name, result, host),
             Ticket::Estimate { request, .. } => self.replies.push((request, result.or_else(|error| Ok(json!({"status": "unknown", "reason": error}))))),
             Ticket::Fields { device, request } => {
-                if self.devices.get(&device).is_none_or(|live| live.fields_ticket != Some(ticket)) {
-                    if let Some(request) = request { self.replies.push((request, Err("This device reading was superseded; read the current device again.".into()))); }
+                let latest = self.devices.get(&device).and_then(|live| live.fields_ticket);
+                if latest != Some(ticket) {
+                    // Whom the reading that took its place answers, while that is under way: nobody, where it is the
+                    // program's own (after a tune, or Stop all). The rows that one brings are then this one's answer.
+                    let next = match latest.and_then(|latest| self.tickets.get_mut(&latest)) { Some(Ticket::Fields { request, .. }) => Some(request), _ => None };
+                    let error = match (result, next) {
+                        (Ok(_), Some(nobody @ None)) => { *nobody = request; return; }
+                        (Err(error), Some(None)) => error,
+                        _ => "This device reading was superseded; read the current device again.".into(),
+                    };
+                    if let Some(request) = request { self.replies.push((request, Err(error))); }
                     return;
                 }
                 if let (Some(live), Ok(fields)) = (self.devices.get_mut(&device), &result) { live.fields = Some(fields.clone()); }
@@ -740,11 +755,13 @@ impl Workbench {
             Ticket::DraftFiles { node, key, start } => self.draft_files_read(&node, ticket, key, start, result, host),
             Ticket::Restart { device, port, request } => self.port_restarted(&device, &port, request, result, host),
             Ticket::Reconnect { device, request } => self.reconnect_answered(&device, request, result),
-            Ticket::Tune { device, request } => {
-                let reply = result.clone().map(|readback| json!({"device": device, "readback": readback}));
+            Ticket::Tune { device, field, unit, request } => {
+                if let Ok(readback) = &result { self.show_readback(&device, &field, unit.as_deref(), readback); }
+                let reply = result.map(|readback| json!({"device": device, "readback": readback}));
+                let tuned = reply.is_ok();
                 self.replies.push((request, reply));
-                // The device read back what the tune moved: the page shows that, the rest is as it was.
-                if result.is_ok() { let _ = self.read_device(&device, None, false, false, None); }
+                // What it moved beside that field; the rest is as it was.
+                if tuned { let _ = self.read_device(&device, None, false, Reread::No, None); }
             }
         }
     }

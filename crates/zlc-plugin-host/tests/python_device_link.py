@@ -5,6 +5,7 @@ The real plugin host -- its reader loop, its lane, its concurrent calls -- over 
 with a driver over one session of an instrument that can be dropped, unplugged and switched off.
 """
 import itertools
+import logging
 import pathlib
 import queue
 import sys
@@ -293,6 +294,27 @@ class DeviceLink(unittest.TestCase):
         self.bench.unplug()
         self.refused('failed', 'disconnected', self.core.call, 'values')
         self.assertEqual(self.core.call('close'), {'state': 'closed'})
+
+    def test_what_a_driver_says_as_it_opens_its_device_is_in_that_devices_log(self):
+        class Telling(Source):
+            """Its lines name it, by what it says it is once it is open."""
+
+            def __init__(self, bench):
+                log = logging.getLogger('zlc_atom.devices.test')
+                log.info('a library was loaded')
+                log.info('SLOW a message takes 0.30 s -- device=%s', bench.serial)
+                super().__init__(bench)
+                self.identity = bench.serial
+        core = self.opened(Telling)
+        lines = lambda: [params['line'].split(' ', 1)[1] for op, params in core.events if op == 'device.log']  # noqa: E731
+        said = 'SLOW a message takes 0.30 s -- device=A1'
+        self.assertEqual(lines(), [said])
+        self.bench.drop()
+        self.refused('failed', 'rf is disconnected', core.call, 'values')
+        core.call('reconnect')
+        self.assertEqual(lines(), [said, said])
+        logging.getLogger('zlc_atom.devices.test').info('another -- device=B2')
+        self.assertEqual(lines(), [said, said])
 
     # -------------------------------------------------------- it was never gone
     def test_a_failure_of_an_instrument_that_answers_is_its_own(self):

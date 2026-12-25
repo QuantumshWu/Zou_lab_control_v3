@@ -19,7 +19,7 @@ from typing import Any
 
 from zlc_data.units import DEFAULT_UNITS, Scaled
 
-from .capabilities import TUNABLE
+from .capabilities import TUNABLE, takes
 
 
 def _converted(value: Any, source: str, target: str) -> float:
@@ -33,10 +33,13 @@ def _converted(value: Any, source: str, target: str) -> float:
     return float(DEFAULT_UNITS.convert_decimal(value, source, target))
 
 
-def refresh_tunable_fields(device: Any) -> tuple[Any, ...]:
-    """Read current device fields once through the adapter's refresh entry."""
+def refresh_tunable_fields(device: Any, within: float | None = None) -> tuple[Any, ...]:
+    """Read current device fields once through the adapter's refresh entry; one that takes ``within``,
+    the seconds this may take, answers with what its instrument last said where reading takes longer."""
     refresh = getattr(device, "refresh_tunable_fields", None)
-    return tuple(refresh() if callable(refresh) else device.tunable_fields())
+    if not callable(refresh):
+        return tuple(device.tunable_fields())
+    return tuple(refresh(within=within) if within is not None and takes(refresh, "within") else refresh())
 
 
 def read_tunable_in_unit(device: Any, name: str, unit: str = "") -> Any:
@@ -151,7 +154,7 @@ def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float 
     """
     native = getattr(device, "snapshot", None)
     if callable(native):
-        return in_units(device, native() if within is None else native(within=within), units)
+        return in_units(device, native(within=within) if within is not None and takes(native, "within") else native(), units)
     if all(callable(getattr(device, name, None)) for name in TUNABLE):
         values = dict(device.tunable_values())
         own = {field.metadata.name: field.metadata.unit for field in device.tunable_fields()

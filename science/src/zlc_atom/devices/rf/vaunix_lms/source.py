@@ -269,8 +269,8 @@ class VaunixLmsRfSource(RfSourceBase):
             asked = self._made_safe
             self._keep(channel, kind, self._reading(kind), asked)
 
-    def _write_frequency(self, channel: str, kind: str, value_hz: float) -> float:
-        del channel
+    def _write_frequency(self, channel: str, kind: str, value_hz: float, before: float | None) -> float:
+        del channel, before
         self._ask("set_frequency", grid_steps(value_hz, FREQUENCY_UNIT_HZ, name=FREQUENCY_FIELD))
         return self._reading(kind)
 

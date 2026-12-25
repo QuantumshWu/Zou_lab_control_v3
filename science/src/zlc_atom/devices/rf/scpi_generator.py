@@ -11,9 +11,10 @@ ONLY thing a test or a virtual bench has to stand in for -- the SCPI
 vocabulary, the read-back discipline and the bound checks are all exercised
 as shipped.
 
-One question takes a DG4000 about 5 ms and a TFG2900A about 300 ms.  So the
-driver asks for what it does not know and no more, and asks a slow instrument
-several things in one message where it answers them (``_try_joined``).
+One message takes a DG4000 about 5 ms and a TFG2900A about 300 ms, whatever is
+in it.  So the driver asks for what it does not know and no more.  With a series
+that takes that long (``SLOW``) a setting and the question that reads it back are
+one message (``_set``), and what it said before is not asked again to be sure of it.
 
 Carrier and FSK hop frequencies are written and read in hertz; power's
 canonical unit is dBm.  Connecting and explicit Refresh read what each channel
@@ -29,9 +30,10 @@ native amplitude unit only when needed and writes volts directly. A raw
 ``read_tunable_in_unit`` snapshot lets Scan restore both number and unit.
 
 Frequency-dependent amplitude limits and current become unknown after a
-frequency write. They are read again when the knobs are next shown; the
-driver does not undo a requested frequency to counter the instrument's own
-amplitude limiting.
+frequency write -- where the series' guide says which frequencies its largest
+amplitude changes at (``AMPLITUDE_STEPS``), after one past any of those. They
+are read again when the knobs are next shown; the driver does not undo a
+requested frequency to counter the instrument's own amplitude limiting.
 """
 
 from __future__ import annotations
@@ -58,6 +60,7 @@ from zlc_atom.devices import visa
 from zlc_atom.devices.visa import ScpiLink, VisaScpiLink
 from zlc_atom.authoring import AuthoringField, AuthoringSchema, TunableField
 from zlc_data.units import DEFAULT_UNITS
+from zlc_plugin.link import not_after_stop
 from zlc_plugin.tunable import convert_tunable_field
 
 _LOG = logging.getLogger(__name__)
@@ -127,22 +130,23 @@ _DBM = "DBM"
 _VRMS = "VRMS"
 _VPP = "VPP"
 _SYMBOLS = {_DBM: "dBm", _VPP: "Vpp", _VRMS: "Vrms"}
-#: What a channel states an amplitude in; then what it says of its own: that and the number, and
-#: between what it can be set.
+#: What a channel states an amplitude in; what it says of its own: that and the number; and between
+#: what numbers it can be set.
 _STATED_IN = ("unit", "load", "waveform")
 _AMPLITUDE = (*_STATED_IN, "current")
 _AMPLITUDE_LIMITS = ("minimum", "maximum")
+_NUMBERS = ("current", *_AMPLITUDE_LIMITS)
 #: The edges of the frequencies its waveform can be played at.
 _FREQUENCY_LIMITS = ("lowest", "highest")
-#: The longest message these generators take (PeakTech P 4046 Programmer's Guide, 1.7).
-_MESSAGE_CHARACTERS = 255
-#: An instrument one question takes longer than this is tried with several in one message.
-_SLOW_QUESTION_SECONDS = 0.05
+#: How long the load and waveform a slow instrument said a channel has are taken for the ones it has when
+#: a power is set through them.
+_LOAD_STANDS_SECONDS = 10.0
 #: One milliwatt, the reference the "dB" in dBm is measured from.
 _MILLIWATT = 1e-3
 #: The one waveform whose peak-to-peak/RMS ratio (2*sqrt(2)) this driver
 #: knows; ``:FUNCtion?`` answers it as SIN (or its long form).
 _SINE = "SIN"
+_SINES = (_SINE, "SINE", "SINUSOID")
 _SINE_VPP_PER_VRMS = 2.0 * math.sqrt(2.0)
 #: The instrument spells high-Z as this out-of-range ohm count.
 _HIGH_Z_OHMS = 1e6
@@ -182,17 +186,16 @@ def _switch_said(channel: str, answer: str) -> bool:
     return on
 
 
-def _messages(commands: Sequence[str], questions: Sequence[str]) -> list[tuple[str, int]]:
-    """The commands and then the questions in as few messages as they fit, each with how many of its
-    parts are questions.  Every part starts at the root (``:``), as one after a ``;`` must."""
+def _waveform_said(answer: str) -> str:
+    waveform = answer.upper()
+    return _SINE if waveform in _SINES else waveform
 
-    packed: list[tuple[str, int]] = []
-    for part, asks in [*((command, 0) for command in commands), *((question, 1) for question in questions)]:
-        if packed and len(packed[-1][0]) + 1 + len(part) <= _MESSAGE_CHARACTERS:
-            packed[-1] = (f"{packed[-1][0]};{part}", packed[-1][1] + asks)
-        else:
-            packed.append((part, asks))
-    return packed
+
+def _resolved(asked: float, unit: str) -> float:
+    """How far from an amplitude that was set its reading may lie: these generators resolve 1 mVpp or
+    three digits (a TFG2900A)."""
+
+    return 0.1 if unit == _DBM else max(1e-3, 0.01 * abs(asked))
 
 
 class ScpiGeneratorRfSource(RfSourceBase):
@@ -207,6 +210,12 @@ class ScpiGeneratorRfSource(RfSourceBase):
     LOAD_NODE: str
     #: What ends a command and its answer; None leaves VISA's own.
     TERMINATION: str | None = None
+    #: Whether a message takes this series so long that they are counted: what it said stands until a
+    #: Refresh, whatever is changed at its panel meanwhile.
+    SLOW = False
+    #: The frequencies, in hertz, its guide has the largest amplitude change at; None: any other
+    #: frequency may limit the amplitude.
+    AMPLITUDE_STEPS: tuple[float, ...] | None = None
 
     #: A function generator's amplitude is read as a voltage swing.
     POWER_DISPLAY_UNIT = "Vpp"
@@ -229,15 +238,21 @@ class ScpiGeneratorRfSource(RfSourceBase):
             power_low_dbm=config.power_low_dbm,
             power_high_dbm=config.power_high_dbm,
         )
-        #: What each channel last said of its amplitude (``_AMPLITUDE``, ``_AMPLITUDE_LIMITS``); a fact
-        #: that is not there is not known now.
+        #: What each channel last said of its amplitude (``_STATED_IN``, ``_NUMBERS``); a fact that is not
+        #: there is not known now.
         self._amplitudes: dict[str, dict[str, Any]] = {channel: {} for channel in self._channels}
+        #: The number each channel's amplitude was when it stopped being known.
+        self._amplitudes_before: dict[str, float] = {}
+        #: When a channel last said a fact of its amplitude (monotonic seconds).
+        self._said_at: dict[tuple[str, str], float] = {}
         #: waveform -> the lowest and highest frequency it is played at.
         self._frequency_limits: dict[str, tuple[float, float]] = {}
-        #: How long two questions in one message took (``_try_joined``); None: each is asked by itself.
-        self._pair_seconds: float | None = None
-        #: Whether a message of several has failed since: the next that does is the last.
-        self._joined_failed = False
+        #: The knobs (channel, fact) seen to be set by a message that also reads them back, and the facts
+        #: that are set and asked apart, one having failed to be (``_set``).
+        self._read_back: set[tuple[str, str]] = set()
+        self._apart: set[str] = set()
+        #: What one message takes, as its ``*IDN?`` did.
+        self._message_seconds = 0.0
         self._link = link if link is not None else VisaScpiLink(
             config.resource, timeout_seconds=config.timeout_seconds, termination=self.TERMINATION
         )
@@ -246,7 +261,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
         try:
             began = time.perf_counter()
             self._identity = self._ask_identity()
-            self._try_joined(time.perf_counter() - began)
+            self._message_seconds = time.perf_counter() - began
             self._attach(self._identity)
         except BaseException as error:
             try:
@@ -305,106 +320,123 @@ class ScpiGeneratorRfSource(RfSourceBase):
             "highest": (f"{self._node(channel, FREQUENCY_FIELD)}? MAXimum", float),
             "unit": (f"{amplitude}:UNIT?", partial(_unit_said, channel)),
             "load": (f"{self._output(channel)}:{self.LOAD_NODE}?", partial(_ohms_said, channel)),
-            "waveform": (f"{self._source(channel)}:FUNCtion?", str.upper),
+            "waveform": (f"{self._source(channel)}:FUNCtion?", _waveform_said),
             "current": (f"{amplitude}?", float),
             "minimum": (f"{amplitude}? MINimum", float),
             "maximum": (f"{amplitude}? MAXimum", float),
             OUTPUT_FIELD: (f"{self._node(channel, OUTPUT_FIELD)}?", partial(_switch_said, channel)),
         }[fact]
 
-    def _try_joined(self, seconds: float) -> None:
-        """Whether several questions can go in one message: tried once, with an instrument whose one
-        question took long enough (``seconds``) for it to matter.
+    def _ask_one(self, channel: str, fact: str, after: str = "", *, patience: float | None = None) -> Any:
+        """What the instrument says of a channel's fact, asked in the message of the command it comes
+        ``after``, if any.  Both start at the root (``:``), as a part that follows a ``;`` must."""
 
-        The guide says how commands are joined and nothing of how the answers then come, so the
-        answers say: a unit and a number, in that order, or it is asked one by one.
+        question, read = self._question(channel, fact)
+        return read(self._link.query(f"{after};{question}" if after else question, patience=patience).strip())
+
+    def _patience(self, answered: bool) -> float | None:
+        """How long to wait for the answer to a message of a kind that this instrument has ``answered``
+        before (the session's own time-out), or may never."""
+
+        return None if answered else min(visa.PROBE_TIMEOUT_SECONDS, max(0.5, 2.5 * self._message_seconds))
+
+    def _set(self, channel: str, fact: str, command: str, asked: float, resolved: float, before: float | None) -> Any:
+        """``command`` sent, and what the instrument then says of the ``fact`` it sets to ``asked``; it last
+        said ``before`` (None: that is not known).
+
+        A slow one is told and asked in one message, as the guide joins them (1.3).  Its answer is taken
+        where it is within ``resolved`` of what was asked; but one that is still ``before``, though another
+        was asked, only of a knob already seen to change this way.  Any other answer may be a limit of the
+        instrument's, or a setting it never made: it is then told and asked apart as well.  Where that is
+        answered otherwise, or a first try was not answered, this fact is told and asked apart from then on.
         """
 
-        if seconds <= _SLOW_QUESTION_SECONDS:
-            return
-        facts = [self._question(self._channels[0], fact) for fact in ("unit", FREQUENCY_FIELD)]
-        began = time.perf_counter()
-        try:
-            self._ask_joined((), facts, patience=min(self.config.timeout_seconds,
-                                                     max(visa.PROBE_TIMEOUT_SECONDS, 3.0 * seconds)))
-            self._pair_seconds, how = time.perf_counter() - began, "it answers several in one message"
-        except Exception as error:  # noqa: BLE001 -- an instrument that does not, however it says so
-            if not self.connected():
-                raise
-            how = f"and it answers one at a time ({type(error).__name__}: {error})"
-        _LOG.info("one question takes %.2f s; %s -- device=%s", seconds, how, self.identity)
-
-    def _ask_joined(self, commands: Sequence[str], questions: Sequence[tuple[str, Callable[[str], Any]]],
-                    *, patience: float | None = None) -> list[Any]:
-        said: list[str] = []
-        for message, count in _messages(commands, [text for text, _ in questions]):
-            if count:
-                # They come together, when the last is ready.
-                said += self._link.ask(message, count, patience=patience if patience is not None else
-                                       self.config.timeout_seconds + count * self._pair_seconds)
-            else:
-                self._link.write(message)
-        return [read(answer) for (_, read), answer in zip(questions, said, strict=True)]
-
-    def _ask(self, facts: Sequence[tuple[str, str]], commands: Sequence[str] = ()) -> list[Any]:
-        """``commands`` sent, then what the instrument says of ``facts`` (channel, fact), in order."""
-
-        questions = [self._question(channel, fact) for channel, fact in facts]
-        if self._pair_seconds is not None and len(commands) + len(questions) > 1:
+        said = failed = None
+        if self.SLOW and fact not in self._apart:
+            seen = (channel, fact) in self._read_back
             try:
-                return self._ask_joined(commands, questions)
-            except Exception as error:  # noqa: BLE001 -- asked again one by one, which says what is wrong
+                said = self._ask_one(channel, fact, command, patience=self._patience(seen))
+            except Exception as error:  # noqa: BLE001 -- told and asked apart, which says what is wrong
                 if not self.connected():
                     raise
-                if self._joined_failed:
-                    self._pair_seconds = None
-                self._joined_failed = True
-                _LOG.info("several questions in one message were not answered (%s: %s); asked one by one%s -- device=%s",
-                          type(error).__name__, error, " from here on" if self._pair_seconds is None else "", self.identity)
-        # Each command states a whole setting: one that already arrived in a joined message is sent as it was.
-        for command in commands:
-            self._link.write(command)
-        return [read(self._link.query(text).strip()) for text, read in questions]
+                failed = f"not answered ({type(error).__name__}: {error})"
+                if not seen:
+                    self._apart.add(fact)
+            else:
+                if abs(said - asked) <= resolved and (seen or said == asked or said != before):
+                    if before not in (None, said):
+                        self._read_back.add((channel, fact))
+                    return said
+            not_after_stop()
+        # The command states a whole setting: one that already arrived is sent as it was.
+        self._link.write(command)
+        alone = self._ask_one(channel, fact)
+        if said not in (None, alone):
+            failed = f"answered with {said!r}, and apart with {alone!r}"
+            self._apart.add(fact)
+        if failed:
+            _LOG.info("%s and its readback in one message were %s; sent apart%s -- device=%s", command, failed,
+                      " from here on" if fact in self._apart else "", self.identity)
+        return alone
 
     # -------------------------------------------------------------- readings
     def _learn(self, facts: Sequence[tuple[str, str]]) -> None:
         """Ask for ``facts`` and keep what each channel says."""
 
-        asked = self._made_safe
-        said = dict(zip(facts, self._ask(facts), strict=True))
-        moved: set[str] = set()
+        asked, began = self._made_safe, time.monotonic()
+        said = {(channel, fact): self._ask_one(channel, fact) for channel, fact in facts}
+        self._said_at.update(dict.fromkeys(said, began))
+        #: channel -> what of its amplitude is not known any more by what it said of the rest.
+        moved: dict[str, tuple[str, ...]] = {}
         for (channel, fact), value in said.items():
             if fact in _FREQUENCY_LIMITS:
                 continue
-            if fact in (*_AMPLITUDE, *_AMPLITUDE_LIMITS):
+            if fact in (*_STATED_IN, *_NUMBERS):
                 held = self._amplitudes[channel]
                 if fact in _STATED_IN and held.get(fact, value) != value:
-                    moved.add(channel)
+                    moved[channel] = _NUMBERS
                 held[fact] = value
                 continue
-            name = channel_field(channel, fact)
-            if fact in self.FREQUENCIES and self._current_values.get(name, value) != value:
-                moved.add(channel)
+            before = self._current_values.get(channel_field(channel, fact), value)
+            if fact in self.FREQUENCIES and before != value:
+                moved[channel] = moved.get(channel) or self._limited_by(before, value)
             self._keep(channel, fact, value, asked)
         for channel, held in self._amplitudes.items():
-            if channel in moved:
-                # An amplitude and its limits follow what they are stated in and the channel's frequencies.
-                self._forget(channel, *(fact for fact in ("current", *_AMPLITUDE_LIMITS) if (channel, fact) not in said))
             if (channel, "lowest") in said:
                 self._frequency_limits[held["waveform"]] = (said[channel, "lowest"], said[channel, "highest"])
+            # An amplitude and its limits follow what they are stated in and the channel's frequencies.
+            self._forget(channel, *(fact for fact in moved.get(channel, ()) if (channel, fact) not in said))
+            if ((channel, "current") in said and (channel, "unit") not in said
+                    and held["current"] != self._amplitudes_before.get(channel, held["current"])):
+                # Another number than it was: the instrument limited it, or states it in something else since,
+                # and with it the edges that were not asked now.
+                self._forget(channel, *_STATED_IN, *(edge for edge in _AMPLITUDE_LIMITS if (channel, edge) not in said))
             if any((channel, fact) in said for fact in _AMPLITUDE) and all(fact in held for fact in _AMPLITUDE):
                 self._keep(channel, POWER_FIELD, self._power_or_none(channel, held["current"], held["unit"]), asked)
 
     def _forget(self, channel: str, *facts: str) -> None:
         """These facts of a channel's amplitude are not known from here on."""
 
-        for fact in facts:
-            self._amplitudes[channel].pop(fact, None)
+        held = self._amplitudes[channel]
         if "current" in facts:
             self._current_values.pop(channel_field(channel, POWER_FIELD), None)
+            if "current" in held:
+                self._amplitudes_before[channel] = held["current"]
+        for fact in facts:
+            held.pop(fact, None)
+
+    def _limited_by(self, before: float | None, after: float) -> tuple[str, ...]:
+        """What of a channel's amplitude is not known any more when a frequency of its goes from ``before``
+        (None: not known) to ``after``: the instrument may limit it there, and gives it another range."""
+
+        if self.AMPLITUDE_STEPS is None:
+            return _NUMBERS
+        if before is None or any(min(before, after) <= step <= max(before, after) for step in self.AMPLITUDE_STEPS):
+            return "current", "maximum"  # the least is the same at every frequency
+        return ()
 
     def _read(self, knobs: Sequence[tuple[str, str]], *, limits: bool = False) -> None:
-        amplitude = (*_AMPLITUDE, *_AMPLITUDE_LIMITS) if limits else _AMPLITUDE
+        amplitude = (*_STATED_IN, *_NUMBERS) if limits else _AMPLITUDE
         self._learn([(channel, fact) for channel, kind in knobs
                      for fact in (amplitude if kind == POWER_FIELD else (kind,))])
 
@@ -413,7 +445,8 @@ class ScpiGeneratorRfSource(RfSourceBase):
 
         A number is asked with what it is stated in -- an amplitude with its unit, load and waveform, a
         waveform's frequencies with the waveform: any of these may have been changed at the panel since
-        it was read.
+        it was read.  A slow instrument is asked an amplitude alone, and those only where it is not the
+        one it was (``_learn``).
         """
 
         unknown = []
@@ -422,18 +455,28 @@ class ScpiGeneratorRfSource(RfSourceBase):
             held = self._amplitudes[channel]
             facts = [kind for kind in (*self.FREQUENCIES, OUTPUT_FIELD)
                      if channel_field(channel, kind) not in self._current_values]
-            numbers = [fact for fact in ("current", *(_AMPLITUDE_LIMITS if limits else ())) if fact not in held]
+            numbers = [fact for fact in (_NUMBERS if limits else ("current",)) if fact not in held]
             edges = _FREQUENCY_LIMITS if limits and held.get("waveform") not in (None, *waveforms) else ()
             if edges:
                 waveforms.add(held["waveform"])
-            facts += [fact for fact in _STATED_IN if numbers or fact not in held or edges and fact == "waveform"]
+            again = _STATED_IN if numbers and not self.SLOW else ("waveform",) if edges else ()
+            facts += [fact for fact in _STATED_IN if fact not in held or fact in again]
             unknown += [(channel, fact) for fact in (*facts, *numbers, *edges)]
         return unknown
 
     def _fill(self, *, limits: bool) -> None:
-        # Twice where the first answers are what tell which range to ask for.
+        # Again where the first answers are what tell what else to ask for.
         while unknown := self._unknown(limits=limits):
             self._learn(unknown)
+
+    def refresh_tunable_fields(self, within: float | None = None) -> tuple[TunableField, ...]:
+        """The knobs, everything about them read from the instrument again; or, of a slow one that takes
+        longer than ``within`` seconds for that, as this session last read or set them."""
+
+        with self._condition:
+            if self.SLOW and within is not None and self._reading_seconds >= within:
+                return self.tunable_fields()
+            return super().refresh_tunable_fields()
 
     def _limits(self, channel: str, kind: str) -> tuple[float, float] | None:
         held = self._amplitudes[channel]
@@ -457,35 +500,49 @@ class ScpiGeneratorRfSource(RfSourceBase):
             if through_the_load:
                 # Set, or held to the bench's window, through the channel's load and waveform: those it has
                 # now.  By a load changed at the panel since it was read, it would be another power.
-                self._learn([(routed[0], fact) for fact in _STATED_IN])
+                self._say_again(routed[0], *(("load", "waveform") if self.SLOW else _STATED_IN))
             effective = super()._resolve_tune(name, value, unit=unit)
-            if not through_the_load:
+            if not (through_the_load or self.SLOW):
                 # A voltage goes out as it was given, whatever the load; what it is in dBm is read, with
                 # the load, when that is asked for.
                 self._forget(routed[0], "current")
             return effective
 
-    def _write_frequency(self, channel: str, kind: str, value_hz: float) -> float:
-        self._forget(channel, "current", *_AMPLITUDE_LIMITS)
-        return self._ask([(channel, kind)], [f"{self._node(channel, kind)} {value_hz:.17g}"])[0]
+    def _say_again(self, channel: str, *facts: str) -> None:
+        """What a channel's amplitude is stated in, asked again; a slow instrument that said it moments
+        ago is taken at its word, or a scan would ask at every point."""
+
+        since = time.monotonic() - _LOAD_STANDS_SECONDS
+        asked = [(channel, fact) for fact in facts
+                 if not self.SLOW or self._said_at.get((channel, fact), -math.inf) < since]
+        if asked:
+            self._learn(asked)
+
+    def _write_frequency(self, channel: str, kind: str, value_hz: float, before: float | None) -> float:
+        self._forget(channel, *self._limited_by(before, value_hz))
+        return self._set(channel, kind, f"{self._node(channel, kind)} {value_hz:.17g}",
+                         value_hz, 1e-6 * max(1.0, value_hz), before)
 
     def _write_output(self, channel: str, enabled: bool) -> bool:
-        return self._ask([(channel, OUTPUT_FIELD)],
-                         [f"{self._node(channel, OUTPUT_FIELD)} {'ON' if enabled else 'OFF'}"])[0]
+        return self._set(channel, OUTPUT_FIELD, f"{self._node(channel, OUTPUT_FIELD)} {'ON' if enabled else 'OFF'}",
+                         enabled, 0.0, self._current_values.get(channel_field(channel, OUTPUT_FIELD)))
 
     def _all_off(self) -> dict[str, bool | Exception]:
-        """Every channel told first and only then asked, with nothing of another caller's in between;
-        one by one where that did not end with all of them off."""
+        """Every channel told first -- a slow instrument in one message, and in one each where that did not
+        do -- and only then asked, with nothing of another caller's in between; one by one where that did
+        not end with all of them off."""
 
+        off = [f"{self._node(channel, OUTPUT_FIELD)} OFF" for channel in self._channels]
         with self._link.turns:
-            try:
-                on = self._ask([(channel, OUTPUT_FIELD) for channel in self._channels],
-                               [f"{self._node(channel, OUTPUT_FIELD)} OFF" for channel in self._channels])
-                if not any(on):
-                    return dict.fromkeys(self._channels, False)
-            except Exception:  # noqa: BLE001 -- said by the channel it is, below
-                if not self.connected():
-                    raise
+            for messages in ([";".join(off)], off) if self.SLOW else (off,):
+                try:
+                    for message in messages:
+                        self._link.write(message)
+                    if not any(self._ask_one(channel, OUTPUT_FIELD) for channel in self._channels):
+                        return dict.fromkeys(self._channels, False)
+                except Exception:  # noqa: BLE001 -- said by the channel it is, below
+                    if not self.connected():
+                        raise
             return super()._all_off()
 
     def _write_power(self, channel: str, value_dbm: float) -> float:
@@ -617,15 +674,18 @@ class ScpiGeneratorRfSource(RfSourceBase):
             return float(DEFAULT_UNITS.convert(actual, "dBm", unit))
         node = self._node(channel, POWER_FIELD)
         requested = float(DEFAULT_UNITS.convert_decimal(value, unit, _SYMBOLS[native]))
+        resolved = _resolved(requested, native)
         before = held.get("current")
         try:
-            (actual,) = self._ask([(channel, "current")], [
-                *([f"{node}:UNIT {native}"] if native != standing else []), f"{node} {requested:.17g}{native}"])
+            if native != standing:
+                self._link.write(f"{node}:UNIT {native}")
+            actual = self._set(channel, "current", f"{node} {requested:.17g}{native}", requested, resolved,
+                               before if native == standing else None)
         except BaseException as error:
             # Control Apply also owns a complete command: a failed write
             # must not leave its temporary unit behind. Restore raw numbers,
             # never a dBm round trip, and preserve both failures if it cannot.
-            self._forget(channel, *_AMPLITUDE, *_AMPLITUDE_LIMITS)
+            self._forget(channel, *_STATED_IN, *_NUMBERS)
             if self.connected():
                 for command in (*([f"{node}:UNIT {standing}"] if native != standing else []),
                                 *([] if before is None else [f"{node} {before:.17g}{standing}"])):
@@ -641,7 +701,12 @@ class ScpiGeneratorRfSource(RfSourceBase):
             except PowerUndefined:
                 self._forget(channel, *_AMPLITUDE_LIMITS)
         held.update(unit=native, current=actual)
-        return float(DEFAULT_UNITS.convert_decimal(actual, _SYMBOLS[native], unit))
+        if self.SLOW and abs(actual - requested) > resolved:
+            # The instrument limited it, or was given another unit at the panel: whose number is this.
+            self._said_at.pop((channel, "unit"), None)
+            self._say_again(channel, *_STATED_IN)
+            held["current"] = actual
+        return self._convert_amplitude(channel, actual, _SYMBOLS[held["unit"]], unit)
 
     def _power_or_none(self, channel: str, amplitude: float, unit: str) -> float | None:
         """``amplitude`` in dBm, or None when it states no power."""
@@ -676,7 +741,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
         """
 
         answer = str(self._stated_in(channel)["waveform"])
-        if answer.startswith(_SINE):
+        if answer == _SINE:
             return _SINE_VPP_PER_VRMS
         raise PowerUndefined(
             f"channel {channel} states its amplitude in {_VPP} while playing "

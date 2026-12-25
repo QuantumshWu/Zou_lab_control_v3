@@ -138,6 +138,29 @@ class Description(unittest.TestCase):
         fields()
         self.assertEqual((self.source.reads, self.source.asked), (3, 0), 'a tune the instrument failed')
 
+    def test_only_the_operators_refresh_waits_for_a_slow_instrument(self):
+        class Slow(Source):
+            """Read again within the time given, or not at all."""
+
+            def refresh_tunable_fields(self, within=None):
+                self.withins.append(within)
+                return self._fields()
+
+            def make_safe(self, output):
+                pass
+        self.source = self.instance.adapter = Slow()
+        self.source.withins = []
+        self.ask('spi', {'method': 'tunable_fields', 'args': [], 'kwargs': {}})  # a scan editor's, after the open
+        self.ask('fields', {'unasked': True})  # its window opened
+        self.ask('make_safe', {'output': 'rf'})
+        self.ask('fields', {'unasked': True})
+        self.identity += 1
+        self.instance._handle({'id': self.identity, 'op': 'tune', 'p': {'field': 'limit', 'value': -1.0}})
+        self.ask('fields', {'reread': False})  # after a tune the instrument failed
+        self.assertEqual(self.source.withins, [1.0, 1.0, 1.0, 1.0])
+        self.ask('fields', {})
+        self.assertEqual(self.source.withins[4:], [None])
+
     def test_conversions_hold_until_the_device_changes(self):
         convert = lambda: self.ask('spi', {'method': 'convert_tunable_value', 'args': ['frequency', [1.0, 2.0], 'Hz', 'MHz'], 'kwargs': {}})
         for _ in range(12):

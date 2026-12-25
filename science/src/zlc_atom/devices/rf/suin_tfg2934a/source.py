@@ -10,6 +10,10 @@ SiPhaselCut, Tripagoda).  That guide is for two channels: ``:SOURce3``/``4`` and
 Two of its rules shape this driver.  A frequency is always sent in plain hertz:
 the instrument reads ``MHz`` as MILLIhertz (megahertz is ``MAHz``).  And every
 command ends in a line feed alone.
+
+A message takes it 0.30 s, whatever is in it (firmware V29.1.3.5 over USB-TMC,
+measured 2026-12-25).  It answers a setting and its question in one,
+``:SOURce2:FREQuency 1001;:SOURce2:FREQuency?``; two questions in one it does not.
 """
 
 from __future__ import annotations
@@ -63,6 +67,9 @@ class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
     FSK_NODE = "FSKey"
     LOAD_NODE = "LOAD"
     TERMINATION = "\n"
+    SLOW = True
+    #: User's guide 5.1.10: 10 Vpp up to 40 MHz, 5 to 100, 2 to 200, 1.5 to 300, into 50 ohm.
+    AMPLITUDE_STEPS = (40e6, 100e6, 200e6, 300e6)
 
     def _ask_identity(self) -> str:
         """Its ``*IDN?``, or the address it was reached at: the guide does not list ``*IDN?``.
@@ -73,7 +80,7 @@ class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
         try:
             identity = self._link.query("*IDN?").strip()
         except Exception as error:  # noqa: BLE001 -- an unanswered question, not a failed open
-            _LOG.info("%s does not answer *IDN?: %s", self.config.resource, error)
+            _LOG.info("it does not answer *IDN?: %s -- device=%s", error, self.config.resource)
             identity = ""
         return identity or self.config.resource
 

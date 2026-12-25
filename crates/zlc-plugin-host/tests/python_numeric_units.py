@@ -92,13 +92,12 @@ class NumericUnits(unittest.TestCase):
     def test_rigol_scpi_amplitude_writes_and_readbacks_keep_prefix_precision(self):
         device, _ = self.rigol()
         commands = []
-        device._pair_seconds = None
         device._amplitudes = {'ch1': {'unit': 'VPP', 'load': 50.0, 'waveform': 'SIN', 'current': 0.1,
                                       'minimum': 0.001, 'maximum': 1.0}}
-        device._link = types.SimpleNamespace(write=commands.append, query=lambda _: '0.043')
+        device._link = types.SimpleNamespace(write=commands.append, query=lambda _, **__: '0.043')
         self.assertEqual(device._write_power_in_unit('ch1', 43.0, 'mVpp'), 43.0)
         self.assertEqual(float(commands[0].split()[-1].removesuffix('VPP')), 0.043)
-        device._link.query = lambda _: '0.1799999999997'
+        device._link.query = lambda _, **__: '0.1799999999997'
         self.assertEqual(device._write_power_in_unit('ch1', 180, 'mVpp'), 179.9999999997)
 
     def test_scan_records_applied_settings_and_each_readback_but_restores_original_value(self):
@@ -119,13 +118,20 @@ class NumericUnits(unittest.TestCase):
                 return {'frequency': self.entry.current}
             def settings_provenance(self): return {'device_session_id': 'rf-test', 'settings_epoch': self.epoch}
 
+        class SlowKnob(Knob):
+            """One that says itself what it is set to, and when it last read that where reading takes longer."""
+            def snapshot(self, within=None):
+                assert within is not None and within <= 1.0, within
+                return {'values': self.tunable_values(), 'units': {'frequency': 'Hz'},
+                        'provenance': self.settings_provenance(), 'read_at': '2026-12-25T00:00:00.000+00:00'}
+
         schema = ValueSchema(ValidityContract(ValidityMode.VALUE), np.dtype('<f8'), 'count')
         source = types.SimpleNamespace(snapshot=owned_snapshot_from_arrays(schema, np.ones((1, 1, 1)), 0,
                                                                          cell_domain=DomainSpec((1,), (AxisSpec(AxisId('x'), 'x', SPATIAL_X, 1),))),
                                        event_record={'source_fact': 'kept'})
-        for fail_second in (False, True):
-            with self.subTest(fail_second=fail_second):
-                knob = Knob(); outputs = []; ordering = []; run_record = {}
+        for fail_second, kind in ((False, Knob), (True, Knob), (False, SlowKnob)):
+            with self.subTest(fail_second=fail_second, kind=kind.__name__):
+                knob = kind(); outputs = []; ordering = []; run_record = {}
                 # Device Manager's name and the unit the operator keeps for the field (the proxy's).
                 knob.role, knob.units = 'Trap RF', {'frequency': 'MHz'}
                 def core(command, **params):

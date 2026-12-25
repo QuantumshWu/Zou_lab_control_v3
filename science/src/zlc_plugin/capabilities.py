@@ -23,17 +23,28 @@ CAPABILITIES: dict[str, str] = {
 #: v2's tunable quartet: served for every device that implements all four.
 TUNABLE = ("tunable_fields", "tune", "tunable_values", "settings_provenance")
 #: The device methods that only read (PLUGIN_PROTOCOL §8): the knobs and their
-#: provenance, a device's own unit conversions (an RF amplitude into its
-#: channel's load), and how a waveform source samples.  A draft query may call
-#: these on the devices its draft names; it may change nothing.
-READS = ("tunable_fields", "tunable_values", "settings_provenance", "convert_tunable_value", "read_tunable_in_unit",
-         "working_point")
+#: provenance, the settings it records at an acquisition, a device's own unit
+#: conversions (an RF amplitude into its channel's load), and how a waveform
+#: source samples.  A draft query may call these on the devices its draft names;
+#: it may change nothing.
+READS = ("tunable_fields", "tunable_values", "settings_provenance", "snapshot", "convert_tunable_value",
+         "read_tunable_in_unit", "working_point")
 
 
 def reads(adapter: object) -> tuple[str, ...]:
     """The reads ``adapter`` implements."""
 
     return tuple(name for name in READS if callable(getattr(adapter, name, None)))
+
+
+def takes(function: Any, name: str) -> bool:
+    """Whether ``function`` can be called with ``name=``."""
+
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
 def contract(token: str) -> type:
@@ -58,4 +69,4 @@ def members(token: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return tuple(properties), tuple(methods)
 
 
-__all__ = ["CAPABILITIES", "READS", "TUNABLE", "contract", "members", "reads"]
+__all__ = ["CAPABILITIES", "READS", "TUNABLE", "contract", "members", "reads", "takes"]

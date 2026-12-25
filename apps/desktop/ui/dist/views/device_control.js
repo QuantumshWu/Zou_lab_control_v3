@@ -5,7 +5,9 @@
 // what (claims, protected fields, accepted risk) is the workbench's answer,
 // shown as each row's reason; the page never decides it.  The reading is
 // taken again whenever it may have gone stale under the page: its window
-// shown or brought forward, a run letting the device go.  A number is read in
+// shown or brought forward, a run letting the device go.  An instrument that
+// is slow to read is then not asked: its rows stand as this program last read
+// or set them, until Refresh reads them all again.  A number is read in
 // the unit that shows it between 1 and 1000, in the family its device shows it
 // in (defaultUnit), chosen once, at the window's first reading; a unit the
 // operator picks stays, and the apparatus keeps it (read_device keep): the
@@ -24,7 +26,7 @@ export class DeviceControlView {
     ctx;
     root = element("section", "device-control");
     owner;
-    refresh = command("Refresh", () => this.read());
+    refresh = command("Refresh", () => this.read(true));
     /** The device's own commands (a stage's Home and Stop), one button each, and the names they stand for. */
     actions = element("span", "device-actions");
     actionNames = "";
@@ -46,6 +48,9 @@ export class DeviceControlView {
     note = null;
     /** The read this page has in flight: one at a time, however often it is asked for. */
     reading = -1;
+    /** Whether that one asks the instrument for everything, and whether one that does was asked for meanwhile. */
+    whole = false;
+    wholeNext = false;
     /** Whether a run held the device at the last state: its letting go is a re-read (a scan puts its knobs back). */
     held = false;
     /** Whether this window has chosen the units its rows are read in (once, at its first reading). */
@@ -64,15 +69,25 @@ export class DeviceControlView {
         this.table.append(...headings);
         this.root.append(title, this.reason, this.shared, this.table, this.strip.root);
     }
-    /** Read the device's fields; asked again while a read is in flight, that read answers both. */
-    read() {
-        if (this.ctx.transport.pending.has(this.reading))
-            return;
-        this.note = null;
-        this.reading = this.ctx.transport.send({ action: "read_device", device: this.id }, "refreshing device settings");
+    /** Read the device's fields: `whole`, however long its instrument takes to say them all again; else only where that is
+     * quick. Asked again while a read is in flight, that read answers both, unless only the later one is `whole`: it follows. */
+    read(whole = false) {
+        if (!this.ctx.transport.pending.has(this.reading)) {
+            this.note = null;
+            this.ask(whole);
+        }
+        else if (whole && !this.whole) {
+            this.note = null;
+            this.wholeNext = true;
+        }
+    }
+    ask(whole) {
+        this.whole = whole;
+        this.wholeNext = false;
+        this.reading = this.ctx.transport.send({ action: "read_device", device: this.id, ...(whole ? {} : { unasked: true }) }, "refreshing device settings");
     }
     /** The reading again unasked, for an open device: Current is then the device's, whatever moved it meanwhile (a scan,
-     * another node, its front panel).  A Desired not yet applied stays -- a re-read never replaces a draft. */
+     * another node, the panel of one quick to read).  A Desired not yet applied stays -- a re-read never replaces a draft. */
     reread() { if (this.device?.state === "open")
         this.read(); }
     /** Whether the page holds its first whole state: its reading answered (read, or refused), and every row read
@@ -223,6 +238,11 @@ export class DeviceControlView {
         // Opened while the device was disconnected, the page read nothing yet.
         if (back && !device.fields)
             this.read();
+        if (this.wholeNext && this.complete()) {
+            this.wholeNext = false;
+            if (device.state === "open")
+                this.ask(true);
+        }
     }
     /** One button per command the device declares (its catalogue names, `<id>__<command>`); never disabled while
      * another is in flight, so a Stop reaches a stage whose move is still running.  Its answer is the page's note;
@@ -237,10 +257,10 @@ export class DeviceControlView {
             const label = word.charAt(0).toUpperCase() + word.slice(1);
             return command(label, () => {
                 this.ctx.transport.request({ action: name }, `${label}…`).then(answer => {
-                    this.read();
+                    this.read(true);
                     this.note = typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`;
                     this.status();
-                }, () => this.read());
+                }, () => this.read(true));
             }).root;
         }));
     }

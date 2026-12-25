@@ -1,5 +1,6 @@
 """The SUIN TFG2934A driver, over the shipped VISA link, against a fake that understands only the guide's spellings
 (no VISA, no instrument)."""
+import math
 import pathlib
 import re
 import sys
@@ -22,16 +23,16 @@ AMPLITUDE_LIMITS = ((40e6, 10.0), (100e6, 5.0), (200e6, 2.0), (300e6, 1.5))
 
 
 class Generator:
-    """The instrument at the other end of a PyVISA session: four channels holding their settings; a command
-    outside the guide's syntax fails the test.
+    """The instrument at the other end of a PyVISA session: four channels holding their settings (an amplitude in
+    Vpp, whatever ``unit`` it is said in); a command outside the guide's syntax fails the test.
 
-    ``together`` is how several questions in one message are answered: in one line (``;`` between them), in a
-    ``line`` each, only the ``first``, or None: not at all.
+    ``joined``: what it does with a setting and more behind it in one message: ``all`` of it, as measured; all, but
+    answers with what stood ``before``; its ``first`` part and no more; or only the ``question`` in it.
     """
 
-    def __init__(self, identity=None, load='5.000000E+01', together=None):
+    def __init__(self, identity=None, load='5.000000E+01', joined='all'):
         self.identity, self.load, self.closed, self.writes = identity, load, False, []
-        self.together, self.messages, self.answers = together, [], []
+        self.joined, self.messages, self.answers = joined, [], []
         #: What every message meets first: a dead link raises, a slow instrument waits.
         self.meets = lambda message: None
         self.channels = {n: {'FREQuency': 1e3, 'VOLTage': 1.0, 'unit': 'VPP', 'FSKey:FREQuency': 200.0, 'on': False}
@@ -42,12 +43,19 @@ class Generator:
         self.messages.append(message)
         assert len(message) <= 255, message
         self.meets(message)
-        parts = message.split(';')
-        asked = [self.answer(part) if '?' in part else self.set(part) for part in parts]
-        asked = [answer for part, answer in zip(parts, asked) if '?' in part]
-        if len(parts) > 1 and asked:
-            asked = {'one': [';'.join(map(str, asked))], 'line': asked, 'first': asked[:1], None: []}[self.together]
-        self.answers += asked
+        *settings, last = message.split(';')
+        assert not any('?' in part for part in settings), message
+        if '?' not in last:
+            settings, last = [*settings, last], None
+        if settings and self.joined == 'first':
+            settings, last = settings[:1], None
+        if last and self.joined in ('before', 'question'):
+            self.answers.append(self.answer(last))
+        if not (last and self.joined == 'question'):
+            for part in settings:
+                self.set(part)
+        if last and self.joined not in ('before', 'question'):
+            self.answers.append(self.answer(last))
 
     def read(self):
         if not self.answers or self.answers[0] is None:
@@ -65,6 +73,18 @@ class Generator:
     def ceiling(self, held):
         return next(limit for edge, limit in AMPLITUDE_LIMITS if max(held['FREQuency'], held['FSKey:FREQuency']) <= edge)
 
+    def ohms(self):
+        """The R of a displayed voltage's power: at high-Z it is twice what a matched load gets."""
+        return 200.0 if self.load == 'INFINITY' else float(self.load)
+
+    def displayed(self, held, vpp):
+        rms = vpp / math.sqrt(8)
+        return {'VPP': vpp, 'VRMS': rms, 'DBM': 10 * math.log10(rms ** 2 / self.ohms() * 1e3)}[held['unit']]
+
+    def vpp(self, value, unit):
+        return {'VPP': value, 'VRMS': value * math.sqrt(8),
+                'DBM': math.sqrt(8 * self.ohms() * 1e-3 * 10 ** (value / 10))}[unit]
+
     def answer(self, command):
         if command == '*IDN?':
             return self.identity
@@ -77,11 +97,9 @@ class Generator:
             return held.get('shape', 'SIN')
         if node == 'VOLTage:UNIT':
             return held['unit']
-        if not edge:
-            return f'{held[node]:.12E}'
         if node == 'VOLTage':
-            return f"{1e-3 if edge == 'MINimum' else self.ceiling(held):.6E}"
-        return '1.000000E-06' if edge == 'MINimum' else '3.000000E+08'
+            return f"{self.displayed(held, {'': held[node], 'MINimum': 1e-3, 'MAXimum': self.ceiling(held)}[edge]):.6E}"
+        return f"{ {'': held[node], 'MINimum': 1e-6, 'MAXimum': 300e6}[edge]:.6E}"
 
     def set(self, command):
         self.writes.append(command)
@@ -94,22 +112,32 @@ class Generator:
         match = re.fullmatch(r':SOURce([1-4]):(FSKey:FREQuency|FREQuency|VOLTage) ([-+.e0-9]+)(VPP|VRMS|DBM)?', command)
         assert match, command
         held = self.channels[match[1]]
-        held[match[2]] = float(match[3])
+        held[match[2]] = self.vpp(float(match[3]), match[4]) if match[4] else float(match[3])
         held['VOLTage'] = min(held['VOLTage'], self.ceiling(held))
 
     def close(self):
         self.closed = True
 
 
-def opened(generator=None, *, slow=False, **config):
-    """A source on ``generator``; ``slow``: an instrument whose questions take long enough to be joined."""
+class Prompt(SuinTfg2934aRfSource):
+    """The driver as a series has it that answers at once and states no amplitude steps (a Rigol DG4000)."""
+
+    SLOW, AMPLITUDE_STEPS = False, None
+
+
+def opened(generator=None, driver=SuinTfg2934aRfSource, **config):
+    """A source on ``generator``."""
 
     generator = generator or Generator()
     bus = types.SimpleNamespace(resource_info=lambda name: types.SimpleNamespace(resource_name=name),
                                 open_resource=lambda name: generator)
-    with mock.patch.object(visa, 'visa_resources', lambda: bus), \
-            mock.patch.object(scpi_generator, '_SLOW_QUESTION_SECONDS', -1.0 if slow else 60.0):
-        return SuinTfg2934aRfSource(SuinTfg2934aConfig(RESOURCE, **config)), generator
+    with mock.patch.object(visa, 'visa_resources', lambda: bus):
+        return driver(SuinTfg2934aConfig(RESOURCE, **config)), generator
+
+
+def at_the_panel(generator, **settings):
+    generator.load = settings.pop('load', generator.load)
+    generator.channels['1'].update(settings)
 
 
 class SuinTfg2934a(unittest.TestCase):
@@ -175,8 +203,9 @@ class SuinTfg2934a(unittest.TestCase):
     def test_a_channel_playing_another_waveform_leaves_the_rest_working(self):
         generator = Generator()
         generator.channels['2']['shape'] = 'SQU'
+        generator.channels['3']['shape'] = 'SINC'  # one of the built-in ones, and no sine
         source, _ = opened(generator)
-        self.assertIsNone(source.tunable_values()['ch2_power'])
+        self.assertEqual([source.tunable_values()[f'ch{n}_power'] for n in '23'], [None, None])
         self.assertEqual(source.tune('ch1_frequency', 80e6), 80e6)
         self.assertEqual(source.tune('ch2_frequency', 1e6), 1e6)
         self.assertEqual(source.tune_in_unit('ch2_power', 2.0, 'Vpp'), 2.0)
@@ -185,14 +214,11 @@ class SuinTfg2934a(unittest.TestCase):
         source.tune('power_high', 20.0)
 
     def test_what_was_changed_at_the_panel_is_never_read_or_set_by_what_stood_before(self):
-        def at_the_panel(generator, **settings):
-            generator.load = settings.pop('load', generator.load)
-            generator.channels['1'].update(settings)
-        for settings, dbm in (({'unit': 'DBM', 'VOLTage': -10.0}, -10.0),
+        for settings, dbm in (({'unit': 'DBM', 'VOLTage': 0.2}, -10.0),
                               ({'load': 'INFINITY', 'VOLTage': 2.0}, 3.9794),  # 1 Vpp on 50 ohm
                               ({'shape': 'SQU'}, None)):
             with self.subTest(**settings):
-                source, generator = opened()
+                source, generator = opened(driver=Prompt)
                 source.refresh_tunable_fields()
                 at_the_panel(generator, **settings)
                 source.tune('ch1_frequency', 5e6)  # its amplitude is read again
@@ -201,16 +227,16 @@ class SuinTfg2934a(unittest.TestCase):
                 if dbm is not None:
                     self.assertLess(power.device_limits[0], power.device_limits[1])
         # A power is set through the load that is there, and so is the window it is held to.
-        source, generator = opened(power_high_dbm=5.0)
+        source, generator = opened(driver=Prompt, power_high_dbm=5.0)
         source.refresh_tunable_fields()
         at_the_panel(generator, load='INFINITY', VOLTage=2.0)
-        self.assertAlmostEqual(source.tune('ch1_power', 0.0), 0.0)
+        self.assertAlmostEqual(source.tune('ch1_power', 0.0), 0.0, places=5)
         self.assertAlmostEqual(generator.channels['1']['VOLTage'], 2 * 0.632456, places=5)  # 0.632 Vpp on 50 ohm
         at_the_panel(generator, load='5.000000E+01', VOLTage=0.632456)
         with self.assertRaisesRegex(ValueError, 'ch1_power'):
             source.tune_in_unit('ch1_power', 1.2, 'Vpp')  # 5.6 dBm into 50 ohm, and -0.5 dBm at the load before
         # A voltage goes out as given, nothing else asked; the power it is there is read when it is wanted.
-        source, generator = opened()
+        source, generator = opened(driver=Prompt)
         at_the_panel(generator, load='INFINITY')
         generator.messages.clear()
         self.assertEqual(source.tune_in_unit('ch1_power', 2.0, 'Vpp'), 2.0)
@@ -221,52 +247,117 @@ class SuinTfg2934a(unittest.TestCase):
         return [(field.metadata.name, field.metadata.minimum, field.metadata.maximum, field.current)
                 for field in source.tunable_fields()]
 
-    def test_a_slow_instrument_is_asked_several_things_in_one_message(self):
-        """Open, show, set and Stop all, in as few messages as they fit -- however its answers are laid out."""
+    def test_a_message_is_never_asked_twice_for_what_one_says(self):
+        """What it takes to open, show and set: a TFG2934A's messages are 0.30 s each."""
 
-        plain, _ = opened(Generator(IDN))
-        for together in ('one', 'line'):
-            with self.subTest(answers=together):
-                source, generator = opened(Generator(IDN, together=together), slow=True)
-                self.assertEqual(len(generator.messages), 5)  # its name, the try, and 28 settings in three
-                self.assertEqual(self.shown(source), self.shown(plain))
-                self.assertEqual(len(generator.messages), 7)  # what bounds them
+        source, generator = opened(Generator(IDN))
+        # Its name; a channel's two frequencies, output and amplitude with its unit, load and waveform.
+        self.assertEqual(len(generator.messages), 1 + 4 * 7)
+        for do, messages in (
+                (lambda: self.shown(source), 3 + 4 * 2),  # a sine's frequencies, as a sine's, and each amplitude's edges
+                (lambda: source.tune('ch2_frequency', 232e6), [':SOURce2:FREQuency 232000000;:SOURce2:FREQuency?']),
+                (lambda: self.shown(source), [':SOURce2:VOLTage?', ':SOURce2:VOLTage? MAXimum']),  # past 40 to 200 MHz
+                (lambda: source.tune('ch2_frequency', 231e6), [':SOURce2:FREQuency 231000000;:SOURce2:FREQuency?']),
+                (lambda: source.tune('ch2_fsk_hop_frequency', 5e6),
+                 [':SOURce2:FSKey:FREQuency 5000000;:SOURce2:FSKey:FREQuency?']),
+                (lambda: source.tune_in_unit('ch3_power', 125, 'mVpp'), [':SOURce3:VOLTage 0.125VPP;:SOURce3:VOLTage?']),
+                (lambda: source.tune_in_unit('ch3_power', -10, 'dBm'),
+                 [':SOURce3:VOLTage:UNIT DBM', ':SOURce3:VOLTage -10DBM;:SOURce3:VOLTage?']),
+                (lambda: source.tune_in_unit('ch3_power', -10.05, 'dBm'), [':SOURce3:VOLTage -10.050000000000001DBM;:SOURce3:VOLTage?']),
+                (lambda: source.tune('ch3_output_enabled', True), [':OUTPut3 ON;:OUTPut3?']),
+                (lambda: self.shown(source), []),
+                (lambda: source.snapshot(0.0), []),
+                (source.refresh_tunable_fields, 4 * 9)):
+            generator.messages.clear()
+            do()
+            self.assertEqual(generator.messages if isinstance(messages, list) else len(generator.messages), messages)
+        self.assertEqual(self.shown(source), self.shown(opened(generator, Prompt)[0]))
+
+    def test_an_amplitude_the_instrument_limits_is_what_it_says(self):
+        for driver, messages in ((SuinTfg2934aRfSource, 1 + 2 + 1), (Prompt, 2)):  # told again apart; and its unit
+            with self.subTest(driver=driver.__name__):
+                source, generator = opened(Generator(IDN), driver)
+                source.tune('ch1_frequency', 250e6)
                 generator.messages.clear()
-                self.assertEqual(source.tune('ch2_frequency', 80e6), 80e6)
-                self.assertEqual(source.tune_in_unit('ch3_power', 125, 'mVpp'), 125)
-                self.assertEqual(generator.messages, [':SOURce2:FREQuency 80000000;:SOURce2:FREQuency?',
-                                                      ':SOURce3:VOLTage 0.125VPP;:SOURce3:VOLTage?'])
-                self.shown(source)  # only what the frequency moved and the power the voltage is, with what they are stated in
-                self.assertEqual(generator.messages[2:], [
-                    ':SOURce2:VOLTage:UNIT?;:OUTPut2:LOAD?;:SOURce2:FUNCtion?;'
-                    ':SOURce2:VOLTage?;:SOURce2:VOLTage? MINimum;:SOURce2:VOLTage? MAXimum;'
-                    ':SOURce3:VOLTage:UNIT?;:OUTPut3:LOAD?;:SOURce3:FUNCtion?;:SOURce3:VOLTage?'])
+                self.assertEqual(source.tune_in_unit('ch1_power', 2.0, 'Vpp'), 1.5)
+                self.assertEqual(len(generator.messages), messages)
+                self.assertEqual(source.tune_in_unit('ch1_power', 1.2, 'Vpp'), 1.2)
+                self.assertEqual(generator.channels['1']['VOLTage'], 1.2)
+
+    def test_every_setting_is_read_again_only_when_asked_for_or_quickly_done(self):
+        for driver, seconds, within, there in (
+                (SuinTfg2934aRfSource, 7.0, 1.0, 1e3), (SuinTfg2934aRfSource, 7.0, None, 5e6), (SuinTfg2934aRfSource, 0.5, 1.0, 5e6),
+                (Prompt, 7.0, 1.0, 5e6)):  # a quick one's first reading was held up
+            with self.subTest(driver=driver.__name__, seconds=seconds, within=within):
+                source, generator = opened(Generator(IDN), driver)
+                at_the_panel(generator, FREQuency=5e6)
+                source._reading_seconds = seconds
+                self.assertEqual({field.metadata.name: field.current for field in source.refresh_tunable_fields(within)}['ch1_frequency'], there)
+
+    def test_a_number_of_a_slow_instrument_is_never_taken_in_a_unit_it_is_not_in(self):
+        source, generator = opened(Generator(IDN))
+        source.refresh_tunable_fields()
+        at_the_panel(generator, unit='DBM')
+        self.assertAlmostEqual(source.tune_in_unit('ch1_power', 0.5, 'Vpp'), 0.5, places=6)
+        self.assertAlmostEqual(source.known_settings()['ch1_power'], -2.0412, places=4)
+        for was, now in (('VPP', 'DBM'), ('DBM', 'VPP'), ('VPP', 'VRMS'), ('VRMS', 'VPP')):
+            with self.subTest(was=was, now=now):
+                source, generator = opened(Generator(IDN))
+                at_the_panel(generator, unit=was)
+                source.refresh_tunable_fields()
+                at_the_panel(generator, unit=now)
+                source.tune('ch1_frequency', 50e6)
+                power = {field.metadata.name: field for field in source.tunable_fields()}['ch1_power']
+                self.assertAlmostEqual(power.current, 3.9794, places=4)  # 1 Vpp
+                for limit, dbm in zip(power.device_limits, (-56.0206, 17.9588), strict=True):  # 1 mVpp, and 5 Vpp
+                    self.assertAlmostEqual(limit, dbm, places=4)
+                self.assertAlmostEqual(source.tune('ch1_power', -10.0), -10.0, places=5)
+        # A power is set by the load the channel was read to have moments ago, or has now.
+        generator.messages.clear()
+        source.tune('ch1_power', 0.0)
+        self.assertEqual(len(generator.messages), 1)
+        at_the_panel(generator, load='INFINITY')
+        with mock.patch.object(scpi_generator, '_LOAD_STANDS_SECONDS', 0.0):
+            self.assertAlmostEqual(source.tune('ch1_power', 0.0), 0.0, places=5)
+        self.assertEqual(len(generator.messages), 1 + 3)
+        self.assertAlmostEqual(generator.channels['1']['VOLTage'], 2 * 0.632456, places=5)
+
+    def test_an_instrument_that_does_less_with_a_message_is_set_and_asked_apart(self):
+        for joined in ('before', 'first', 'question'):
+            with self.subTest(joined=joined):
+                source, generator = opened(Generator(IDN, joined=joined))
+                source.tune('ch1_frequency', 1e3)  # what they are says nothing of whether it was set
+                source.tune_in_unit('ch1_power', 1.0, 'Vpp')
+                source.tune('ch1_output_enabled', False)
+                for again in (False, True):
+                    generator.messages.clear()
+                    self.assertEqual(source.tune('ch2_frequency', 80e6 + 1e3 * again), 80e6 + 1e3 * again)
+                    self.assertEqual(source.tune_in_unit('ch3_power', 1.005 + again, 'Vpp'), 1.005 + again)  # close to the 1 Vpp it was
+                    self.assertIs(source.tune('ch4_output_enabled', not again), not again)
+                    self.assertEqual([generator.channels['2']['FREQuency'], generator.channels['3']['VOLTage'], generator.channels['4']['on']],
+                                     [80e6 + 1e3 * again, 1.005 + again, not again])
+                    self.assertEqual(sum(';' in message for message in generator.messages), 0 if again or joined == 'first' else 3)
                 for held in generator.channels.values():
                     held['on'] = True
                 source.make_safe('rf')
-                self.assertEqual(len(generator.messages), 4)
                 self.assertFalse(any(held['on'] for held in generator.channels.values()))
-
-    def test_an_instrument_that_answers_one_question_at_a_time_is_asked_so(self):
-        plain, _ = opened(Generator(IDN))
-        for together in ('first', None):
-            with self.subTest(answers=together):
-                source, generator = opened(Generator(IDN, together=together), slow=True)
-                self.assertEqual(self.shown(source), self.shown(plain))
-                self.assertEqual(source.tune('ch2_frequency', 80e6), 80e6)
-                self.assertEqual([message for message in generator.messages if ';' in message],
-                                 [':SOURce1:VOLTage:UNIT?;:SOURce1:FREQuency?'])  # tried once, at the open
-
-    def test_a_message_of_several_that_fails_is_asked_one_by_one(self):
-        source, generator = opened(Generator(IDN, together='one'), slow=True)
+        # Once it has worked, one that fails is a hiccup.
+        source, generator = opened(Generator(IDN))
         self.shown(source)
-        for megahertz, joined_after in ((1, True), (2, False)):  # once may be chance
-            generator.together = None
-            self.assertEqual(source.tune('ch2_frequency', megahertz * 1e6), megahertz * 1e6)
-            generator.together = 'one'
+        for joined, messages in (('all', 1), ('first', 1 + 1 + 2), ('all', 1)):
+            generator.joined = joined
             generator.messages.clear()
-            source.tune('ch2_frequency', 5e6)
-            self.assertEqual(len(generator.messages) == 1, joined_after)
+            self.assertEqual(source.tune('ch2_frequency', 5e6), 5e6)
+            self.assertEqual(len(generator.messages), messages)
+
+    def test_stop_all_switches_every_output_off_with_its_first_message(self):
+        source, generator = opened(Generator(IDN))
+        for held in generator.channels.values():
+            held['on'] = True
+        generator.messages.clear()
+        source.make_safe('rf')
+        self.assertEqual(generator.messages, [';'.join(f':OUTPut{n} OFF' for n in '1234'), *(f':OUTPut{n}?' for n in '1234')])
+        self.assertFalse(any(held['on'] for held in generator.channels.values()))
 
     def test_stop_all_does_not_wait_for_a_reading_and_is_the_last_word(self):
         source, generator = opened(Generator(IDN))

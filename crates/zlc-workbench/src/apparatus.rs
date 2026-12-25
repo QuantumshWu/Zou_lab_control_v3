@@ -80,6 +80,18 @@ impl Apparatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveState { Opening, Open, Closing, Failed }
 
+/// What a reading of a device's fields asks of its instrument.
+#[derive(Clone, Copy)]
+pub(crate) enum Reread {
+    /// All of them again, however long that takes: the operator's Refresh.
+    Whole,
+    /// The same where that is quick, for a reading nobody asked for: those of a slow instrument stand as
+    /// they were last read or set.
+    Unasked,
+    /// Nothing: what its own tune just read back, or another unit of a reading at hand.
+    No,
+}
+
 /// A device change in progress: v2's busy word while it runs, its line once it settles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settling { Init, Apply, Close(String), Shutdown, Restart { device: String, port: String },
@@ -1325,9 +1337,8 @@ impl Workbench {
     /// those in the spelling they are read in. `keep`: the operator picked
     /// those units, and the apparatus keeps them (unsaved until Save) -- the
     /// unit the field is then read, recorded and scanned in; a window's own
-    /// default is this session's only. `reread` false: from what the device last said, its
-    /// instrument not asked again (what its own tune just read back, or another unit of it).
-    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, reread: bool, request: Option<u64>) -> Result<(), String> {
+    /// default is this session's only.
+    pub(crate) fn read_device(&mut self, id: &str, units: Option<&Map<String, Value>>, keep: bool, reread: Reread, request: Option<u64>) -> Result<(), String> {
         self.refuse_published(&[id])?;
         let live = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open).ok_or_else(|| format!("{id} is not open"))?;
         let mut picked: Vec<(String, &str)> = Vec::new();
@@ -1345,7 +1356,11 @@ impl Workbench {
             }
         }
         let mut call = json!({"units": live.units});
-        if !reread { call["reread"] = json!(false); }
+        match reread {
+            Reread::Whole => {}
+            Reread::Unasked => call["unasked"] = json!(true),
+            Reread::No => call["reread"] = json!(false),
+        }
         let ticket = self.ticket(Ticket::Fields { device: id.to_owned(), request });
         self.devices.get_mut(id).unwrap().fields_ticket = Some(ticket);
         self.plugins.call(id, ticket, "fields", &call);
@@ -1357,7 +1372,16 @@ impl Workbench {
     pub fn made_safe(&mut self) {
         let shown: Vec<String> = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open && !live.lost && live.fields.is_some()
             && self.live_type(live).is_some_and(|item| !item.physical_outputs.is_empty())).map(|(id, _)| id.clone()).collect();
-        for id in shown { let _ = self.read_device(&id, None, false, true, None); }
+        for id in shown { let _ = self.read_device(&id, None, false, Reread::Unasked, None); }
+    }
+
+    /// What the device read back of a tune of `field`, in the `unit` it was given in (None: the field's own),
+    /// stands in its row at once where the row is read in that unit; the reading after it brings the rest.
+    pub(crate) fn show_readback(&mut self, id: &str, field: &str, unit: Option<&str>, readback: &Value) {
+        let Some(live) = self.devices.get_mut(id) else { return };
+        let own = !live.units.contains_key(field);
+        let row = live.fields.as_mut().and_then(Value::as_array_mut).and_then(|rows| rows.iter_mut().find(|row| row["field"]["name"] == field));
+        if let Some(row) = row.filter(|row| unit.map_or(own, |unit| row["field"]["unit"] == unit)) { row["current"] = readback.clone(); }
     }
 
     /// Device Control Apply of one field, under the claims on that device.
@@ -1370,9 +1394,10 @@ impl Workbench {
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
         let live_write = row.is_some_and(|item| item["live_write"] == true);
         self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))?;
-        let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), request });
+        let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
+        let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
-        if let Some(unit) = params["unit"].as_str() { call["unit"] = json!(unit); }
+        if let Some(unit) = unit { call["unit"] = json!(unit); }
         self.plugins.call(id, ticket, "tune", &call);
         Ok(())
     }
