@@ -77,7 +77,9 @@ def _decode_frame(process, message, key="p"):
 class _DeviceLog(logging.Handler):
     """v2's device log: every INFO line of device code, as ``[HH:MM:SS] message``, sent
     to the core for each open device it is about -- under the device type's
-    ``log_channels``, or ending in the device's ``device=<identity>``."""
+    ``log_channels``, or ending in the device's ``device=<identity>``.  One that is being
+    opened has not said yet what that is: a line that names a device, from the thread that
+    opens it, is about it."""
 
     def __init__(self, process: "Process") -> None:
         super().__init__(level=logging.INFO)
@@ -102,7 +104,11 @@ class _DeviceLog(logging.Handler):
                 declared = instance.declared
                 if not isinstance(declared, DeviceType):
                     continue
-                if record.name.startswith(declared.log_channels) or (instance.log_token and line.endswith(instance.log_token)):
+                if getattr(_OPENING, "instance", None) is instance:
+                    named = " device=" in line
+                else:
+                    named = instance.log_token and line.endswith(instance.log_token)
+                if named or record.name.startswith(declared.log_channels):
                     self.process.event("device.log", {"instance": name, "line": line})
         except Exception:  # noqa: BLE001 -- a log line never breaks the code that wrote it
             self.handleError(record)
@@ -864,7 +870,7 @@ class Instance:
         declared = self.device_type()
         # This open's simulation parameters (``simulation_parameters``), whatever else
         # the process opens beside it.
-        _OPENING.simulation = self.simulation
+        _OPENING.simulation, _OPENING.instance = self.simulation, self
         # The ports its open could not open ride on its answer or its error (`serial_faults`).
         with watching_serial_faults() as met:
             try:
@@ -873,7 +879,7 @@ class Instance:
                 _carry_serial_faults(error, met)
                 raise
             finally:
-                _OPENING.simulation = None
+                _OPENING.simulation = _OPENING.instance = None
         if isinstance(opened, Opened):
             self.adapter, self.closer, self.admit_peers = opened.adapter, opened.close, opened.admit_peers
         else:
@@ -1084,8 +1090,8 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         instance.values = _projected(declared.project, params.get("parameters"))
         instance.simulation = dict(params.get("simulation") or {})
         instance.lost = None
-        met = instance.build()
         instance.process.device_log.listen(_LOG_SOURCES + declared.log_channels)
+        met = instance.build()
         # What a draft query may call on it: the core refuses every other method then.
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
@@ -2108,7 +2114,7 @@ def share(name: str, build: Callable[[], Any]) -> tuple[Any, Callable[[], None]]
     return entry[0], release
 
 
-#: The device being opened on this thread: its simulation parameters.
+#: The device being opened on this thread: its instance and its simulation parameters.
 _OPENING = threading.local()
 
 
