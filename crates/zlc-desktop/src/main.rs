@@ -200,8 +200,8 @@ impl Viewer {
 
     fn settle_board(&mut self) { settle_board(&mut self.board, &mut self.state); }
 
-    /// It is drawn again when a signal of its own moved on: another run, its first publication, or its end, which a
-    /// panel's fit of it ends with.
+    /// It is drawn again when a signal of its own moved on: another run, its first publication, or its end, with the last
+    /// of it to show.
     fn follow_derived(&mut self, number: u32, sources: &[zlc_core::runtime::SignalDescription]) {
         let prefix = format!("@logic/{}-", panels::viewer_prefix(number));
         let derived: Vec<String> = sources.iter().filter(|source| source.signal.starts_with(&prefix))

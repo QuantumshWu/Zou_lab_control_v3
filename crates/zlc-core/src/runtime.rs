@@ -776,6 +776,9 @@ struct Run {
     /// When what it publishes was acquired, by the ticket of that acquisition's begin: its own, or, of a run made of
     /// one run of its source, that one's.
     acquired: u64,
+    /// Of a derived run (`begin_derived`), the publication of its source it answered last: with what it committed, or
+    /// with nothing (`Runtime::answered`).
+    answered: Option<PublicationKey>,
 }
 impl Run { fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() } }
 /// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
@@ -797,7 +800,7 @@ fn settled(state: &State, signal: &str) -> bool {
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
-/// owner's: it ends when that source run is replaced, and leaves with the signal.
+/// owner's: it ends with that source run (`end_with_source`), and leaves with the signal.
 struct DerivedSource {
     signal: Arc<str>, generation: Option<GenerationId>, guarded: bool,
     /// The follower of the signal whose runs it is made of, when that is told.
@@ -1321,6 +1324,8 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         signal.views.clear();
     }
     run.revision = revision;
+    let derived = run.source().is_some_and(|source| source.guarded);
+    if derived { run.answered = bundle.parents.first().map(|parent| parent.key.clone()); }
     let subscriber_ids = run.subscribers.clone();
     let reads = publications.iter().cloned().map(|event|if event.data.is_some() {
         Read::from_event(event).expect("actual event")
@@ -1345,6 +1350,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
             subscriber.changed.notify_all();
         }
     }
+    if derived { end_with_source(state); }
     Ok(committed)
 }
 
@@ -1389,7 +1395,8 @@ impl Runtime {
     }
 
     /// What a panel derives of the read `source`: an actual causal route, not a naming
-    /// convention. It is of that one run of the signal and leaves with the signal. `follower`:
+    /// convention. It is of that one run of the signal: it ends with that, once the last of it is
+    /// answered or another run stands in its place, and leaves with the signal. `follower`:
     /// whose runs of the signal it is made of; its source's pictures wait for what is made of
     /// them while that has any (`joins_its_source`). Without one -- a fit, made of the picture
     /// shown -- it holds nothing back.
@@ -1466,7 +1473,7 @@ impl Runtime {
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
                 record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, source: token.source.clone(), imported }),
-                outcome: None, subscribers: Arc::from([]),acquired };
+                outcome: None, subscribers: Arc::from([]),acquired,answered:None };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1479,6 +1486,7 @@ impl Runtime {
             });
             state.runs.insert(token.id,run);
             leave_with_source(&mut state,&mut old);
+            end_with_source(&mut state);
             notify_changes(&state);
         }
         drop((old,garbage)); // Large buffers are released outside the state lock.
@@ -1540,11 +1548,17 @@ impl Runtime {
         descriptions
     }
 
-    /// Whether nothing is to follow `publication` in its run: that has ended with it, or stands no more.
-    pub fn is_last(&self, publication: &PublicationKey) -> bool {
-        let state = self.inner.state.lock().unwrap();
-        state.signals.get(&publication.signal).filter(|id| **id == publication.generation).and_then(|id| state.runs.get(id))
-            .is_none_or(|run| run.sealed && run.signals[&publication.signal].latest.as_ref().is_some_and(|latest| latest.key == *publication))
+    /// Nothing came of `publication`, a read of its source, for a derived run: that is answered all the same, and the run
+    /// ends with its source if it was the last.
+    pub fn answered(&self, generation: &Generation, publication: &PublicationKey) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
+        if !run.source().is_some_and(|source| source.guarded && source.generation == Some(publication.generation) && source.signal == publication.signal) {
+            return Err(RuntimeError::InvalidLayout("A derived run answers its declared source alone".into()));
+        }
+        run.answered = Some(publication.clone());
+        end_with_source(&mut state);
+        Ok(())
     }
 
     /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
@@ -1716,19 +1730,9 @@ impl Runtime {
     pub fn seal(&self, generation: &Generation, outcome: Value) -> Result<()> {
         if !outcome.is_object() { return Err(RuntimeError::InvalidMetadata); }
         let mut state = self.inner.state.lock().unwrap();
-        let State {runs,subscribers,..}=&mut *state;
-        let run = runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
-        if !run.sealed {
-            crate::journal::note_with("runtime", "seal", || {
-                let (owner, id) = journal_run(generation);
-                serde_json::json!({"owner": owner, "run": id, "status": outcome.get("status")})
-            });
-            run.sealed = true; run.outcome = Some(Arc::new(outcome));
-            let ids = run.subscribers.clone();
-            for ticket in ids.iter() {
-                if let Some(subscriber) = subscribers.get_mut(ticket) { subscriber.end(RuntimeError::Sealed); }
-            }
-            notify_changes(&state);
+        if !state.runs.get(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.sealed {
+            seal_run(&mut state, generation.id, outcome);
+            end_with_source(&mut state);
         }
         Ok(())
     }
@@ -1852,6 +1856,32 @@ fn remove_run(state: &mut State, id: GenerationId) -> Option<Run> {
         if let Some(subscriber) = state.subscribers.get_mut(ticket) { subscriber.end(RuntimeError::UnknownGeneration); }
     }
     Some(run)
+}
+/// A run ends: nothing is committed to it any more, and whoever reads it is told so behind what it has left for them.
+fn seal_run(state: &mut State, id: GenerationId, outcome: Value) {
+    let State { runs, subscribers, .. } = &mut *state;
+    let Some(run) = runs.get_mut(&id) else { return };
+    crate::journal::note_with("runtime", "seal", || {
+        let (owner, id) = journal_run(&run.token);
+        serde_json::json!({"owner": owner, "run": id, "status": outcome.get("status")})
+    });
+    run.sealed = true; run.outcome = Some(Arc::new(outcome));
+    for ticket in run.subscribers.iter() {
+        if let Some(subscriber) = subscribers.get_mut(ticket) { subscriber.end(RuntimeError::Sealed); }
+    }
+    notify_changes(state);
+}
+/// Whether a derived run (`begin_derived`) is over: the run it is of has been replaced, or has ended with the publication
+/// it answered last.
+fn is_over(state: &State, run: &Run) -> bool {
+    run.source().filter(|source| source.guarded).is_some_and(|source| source.generation.and_then(|id| state.runs.get(&id))
+        .is_none_or(|of| of.sealed && of.signals[&source.signal].latest.as_ref().map(|latest| &latest.key) == run.answered.as_ref()))
+}
+/// What is derived of a run ends with it, and what is derived of that.
+fn end_with_source(state: &mut State) {
+    while let Some(id) = state.runs.iter().find(|(_, run)| !run.sealed && is_over(state, run)).map(|(id, _)| *id) {
+        seal_run(state, id, serde_json::json!({}));
+    }
 }
 /// What was derived (`begin_derived`) of a signal goes with it, and what was derived of that.
 fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
@@ -2888,21 +2918,49 @@ mod tests {
         assert_eq!(taken(),None,"nor is one that is gone");
     }
 
-    /// A publication is the last of its run once that has ended with it, or stands no more.
+    /// What a panel derives of a run ends with it, by whatever steps, and whoever derives it need not see that end: once the
+    /// last of it is answered, with something or with nothing, or once another run stands in its place.
     #[test]
-    fn a_publication_is_the_last_of_a_run_that_ended_with_it() {
+    fn what_is_derived_ends_with_its_source() {
         let (plane,schema)=(Runtime::new(),schema());
-        let run=run_of(&plane,&schema,"camera",&["image"],0..1,false);
-        let first=plane.read_latest(&run,"image").unwrap();
-        assert!(!plane.is_last(first.key()),"more may come");
-        plane.commit(&run,&bundle(&schema,&["image"],1)).unwrap();
-        let second=plane.read_latest(&run,"image").unwrap();
-        plane.seal(&run,json!({})).unwrap();
-        assert_eq!([&first,&second].map(|read|plane.is_last(read.key())),[false,true]);
+        let derive=|owner:&str,of:&Arc<Publication>| plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],
+            json!({}),of.key(),None).unwrap();
+        let answer=|run:&Generation,of:&Arc<Publication>| plane.commit(run,&Bundle {parents:vec![of.clone()],..bundle(&schema,&[run.owner()],of.key().ordinal.unwrap())})
+            .unwrap().publications[0].clone();
+        let ended=|runs:[&Generation;3]| runs.map(|run|plane.outcome(run).unwrap().is_some());
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let first=plane.read_latest(&camera,"image").unwrap();
+        let (roi,fit)=(derive("roi",&first),derive("fit",&first));
+        let mean=answer(&roi,&first);
+        let nested=derive("nested",&mean);
+        for (run,of) in [(&fit,&first),(&nested,&mean)] {answer(run,of);}
+        let follower=plane.subscribe(&nested,vec!["nested".into()],DeliveryPolicy::Follow,Start::Next).unwrap();
+        let last=plane.commit(&camera,&bundle(&schema,&["image"],1)).unwrap().publications[0].clone();
+        plane.seal(&camera,json!({})).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[false;3],"the last shot is still to be answered");
+        let mean=answer(&roi,&last);
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,false]);
+        // Nothing came of the last shot for the fit; what is not of its source it cannot have answered.
+        assert!(matches!(plane.answered(&fit,mean.key()),Err(RuntimeError::InvalidLayout(_))));
+        plane.answered(&fit,last.key()).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,true]);
+        answer(&nested,&mean);
+        assert_eq!(rest(&follower),(vec![1],Some(RuntimeError::Sealed)),"who follows it takes the last and is told");
+        // Of a run that has ended, what is made of its last shot ends as it is made.
+        let again=derive("fit",&last);
+        answer(&again,&last);
+        assert!(plane.outcome(&again).unwrap().is_some());
+        // The next run, replaced with its last shot unanswered.
         let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
-        assert_eq!([&first,&second].map(|read|plane.is_last(read.key())),[true;2],"another run stands in its place");
-        plane.retire(&next).unwrap();
-        assert!(plane.is_last(second.key()));
+        let first=plane.read_latest(&next,"image").unwrap();
+        let roi=derive("roi",&first);
+        let nested=derive("nested",&answer(&roi,&first));
+        let fit=derive("fit",&first);
+        plane.commit(&next,&bundle(&schema,&["image"],1)).unwrap();
+        plane.seal(&next,json!({})).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[false;3]);
+        run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,true],"what is of the region has its last answer to make");
     }
 
     /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
@@ -2919,20 +2977,19 @@ mod tests {
         let settled=|| ["image","roi","nested"].map(|signal|plane.settled(signal));
         assert_eq!(settled(),[true;3],"nothing of them is to come");
         run_of(&plane,&schema,"camera",&["image"],0..1,true);
-        for (owner,source) in [("roi","image"),("nested","roi")] {plane.seal(&derive(owner,source),json!({})).unwrap();}
+        for (owner,source) in [("roi","image"),("nested","roi")] {derive(owner,source);}
         assert_eq!(settled(),[true;3]);
         // The next run: until it has published, and then until it has ended, what is derived is made anew.
         let open=run_of(&plane,&schema,"camera",&["image"],0..0,false);
         assert_eq!(settled(),[false;3]);
         plane.seal(&open,json!({})).unwrap();
         assert_eq!(settled(),[true;3],"it ended with nothing: what was derived before it stays");
-        run_of(&plane,&schema,"camera",&["image"],0..1,true);
-        assert_eq!(settled(),[true,false,false]);
-        let roi=derive("roi","image");
-        assert_eq!(settled(),[true,false,false],"its own run is not over");
-        plane.seal(&roi,json!({})).unwrap();
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        derive("roi","image");
+        assert_eq!(settled(),[false;3],"its run goes on, and what is of it");
+        plane.seal(&next,json!({})).unwrap();
         assert_eq!(settled(),[true,true,false]);
-        plane.seal(&derive("nested","roi"),json!({})).unwrap();
+        derive("nested","roi");
         assert_eq!(settled(),[true;3]);
     }
 

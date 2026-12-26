@@ -24,6 +24,7 @@ struct Output {
     /// The read it answered last.
     last_source:Option<PublicationKey>,
 }
+/// Its run is of one run of its source and ends with it (`Runtime::begin_derived`): nobody here has to see that.
 impl Output {
     fn new(runtime:&Runtime,owner:String,prefix:String,follower:Option<FollowerTicket>)->Self {
         Self {runtime:runtime.clone(),owner,prefix,generation:None,follower,
@@ -79,9 +80,10 @@ impl Output {
     fn seal(&self) {
         if let Some(token)=&self.generation {let _=self.runtime.seal(token,json!({}));}
     }
-    /// It ends with the run it is of: once nothing is to follow the read it answered last.
-    fn end_with_source(&self) {
-        if self.last_source.as_ref().is_some_and(|last|self.runtime.is_last(last)) {self.seal();}
+    /// Nothing came of `source`: it is answered all the same.
+    fn answered(&mut self,source:&PublicationKey) {
+        self.last_source=Some(source.clone());
+        if let Some(token)=&self.generation {let _=self.runtime.answered(token,source);}
     }
 }
 impl Drop for Output {
@@ -96,7 +98,7 @@ impl RoiWorker {
     /// The panel's region derived from every new read of its source, over the source's runs: the
     /// outputs the board publishes (`published`, read at each answer; a change of it answers the
     /// last read again, v2 `configure_outputs`). A run of the source that ends is answered to its
-    /// last read, and what was derived from it ends then too. `drawing` goes once `source` is answered.
+    /// last read. `drawing` goes once `source` is answered.
     fn start(runtime:&Runtime,panel:String,source:Read,plan:Arc<RoiPlan>,metadata:Value,published:Arc<FitOutputs>,
              authority:BindingAuthority,report:Arc<dyn Fn(String)+Send+Sync>,notify:Arc<dyn Fn()+Send+Sync>,
              previous:Option<Output>,mut drawing:Option<Drawing>)->Result<Self,String> {
@@ -153,7 +155,7 @@ impl RoiWorker {
                             // is let go of, and the source's pictures wait for no more of it.
                             Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>match newest.take() {
                                 Some(read)=>read,
-                                None=>{output.end_with_source();run=None;continue;}
+                                None=>{run=None;continue;}
                             },
                             Err(RuntimeError::Closed)=>return Ok(()),Err(error)=>return Err(error.to_string()),
                         }
@@ -170,7 +172,6 @@ impl RoiWorker {
                     if stopped.load(Ordering::Acquire) {return Ok(());}
                     if !output.publish(&current,data,current.is_complete_dataset(),metadata.clone(),&authority)?
                         && !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
-                    output.end_with_source();
                 }
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
@@ -194,19 +195,14 @@ fn wanted(published:&Value,panel:&str,name:&str)->bool {!crate::panels::is_edit(
 
 struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,Output>>,published:Mutex<Value>}
 impl FitOutputs {
-    /// The runs the fits are of may have ended, or been replaced. Like a region, a fit stands until its panel has made
-    /// the next one.
-    fn sync_sources(&self) {
-        for output in self.outputs.lock().unwrap_or_else(|error|error.into_inner()).values() {output.end_with_source();}
-    }
-    /// Its panel could not show `source`: a fit of an earlier read of the same run stands, one of another run is of
-    /// nothing the panel reads any more.
+    /// Its panel could not show `source`: a fit of an earlier read of the same run stands, one of another signal or run
+    /// is of nothing the panel reads any more.
     fn unfitted(&self,panel:&str,source:&Read) {
         let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
         let Some(output)=outputs.get_mut(panel) else{return;};
-        if output.last_source.as_ref().is_some_and(|last|last.generation!=source.key().generation) {outputs.remove(panel);return;}
-        output.last_source=Some(source.key().clone());
-        output.end_with_source();
+        let now=source.key();
+        if output.last_source.as_ref().is_some_and(|last|last.generation==now.generation && last.signal==now.signal) {output.answered(now);}
+        else {outputs.remove(panel);}
     }
     fn publish(&self,panel:&str,source:&Read,mut values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
                authority:&BindingAuthority)->Result<bool,String> {
@@ -218,9 +214,7 @@ impl FitOutputs {
         // Nothing this panel publishes: its fit signals go away.
         if values.is_empty() {outputs.remove(panel);return Ok(false);}
         let output=outputs.entry(panel.into()).or_insert_with(||Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),None));
-        let accepted=output.publish(source,values,records,metadata,authority)?;
-        output.end_with_source();
-        Ok(accepted)
+        output.publish(source,values,records,metadata,authority)
     }
 }
 
@@ -259,7 +253,6 @@ impl Derivations {
     pub fn publisher(&self,authorities:BTreeMap<String,BindingAuthority>)->FitPublisher {
         FitPublisher{outputs:self.fits.clone(),authorities,published:Mutex::new(BTreeSet::new())}
     }
-    pub fn sync_sources(&self) {self.fits.sync_sources();}
     /// The board's choice of which ROI/fit outputs each panel publishes.
     pub fn set_published(&self,published:&Value) {
         let mut held=self.fits.published.lock().unwrap_or_else(|error|error.into_inner());
@@ -434,12 +427,11 @@ mod tests {
         assert_eq!(stands(),(Some(false),false),"its source has ended, with a shot not answered yet");
         answer(last,true);
         assert_eq!(stands(),(Some(true),true));
-        // The next run, which ends after its last shot is answered: the next picture tells.
+        // The next run, which ends after its last shot is answered: no other picture need come.
         let second=begin();
         assert_eq!(stands(),(Some(true),false),"the one before stands until the next is made");
         answer(shot(&second,1),true);
         runtime.seal(&second,json!({})).unwrap();
-        fits.sync_sources();
         assert_eq!(stands(),(Some(true),true));
         // One whose last shot its panel cannot show ends all the same.
         let third=begin();

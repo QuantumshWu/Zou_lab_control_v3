@@ -123,7 +123,6 @@ impl Science {
             return Completion {ticket:job.ticket,document:job.document,request,target:None,authorities:BTreeMap::new(),intents:BTreeMap::new(),
                 action:"drop_document".into(),decision:None,publications:Vec::new(),cohorts:Vec::new(),imported:None,result:Ok((Value::Null,BTreeMap::new()))};
         }
-        self.derivatives.sync_sources();
         self.derivatives.set_published(&job.command["published_outputs"]);
         let action = job.command["action"].as_str().unwrap_or("").to_owned();
         let _whole = crate::trace::span("job.execute",||json!({"job":job.ticket,"action":action}));
