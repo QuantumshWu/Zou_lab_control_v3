@@ -468,7 +468,9 @@ without `overwrite: true` is refused naming every file there.
 ### 4.5 `wait` (extended)
 `wait {node, until: "ready" | "terminal" | "request", timeout_seconds}` answers when
 that node's run reaches it (immediately if it already has) with its `RunRow`; a run
-that ends before `ready` answers too. `produced`/`panel` waits are unchanged.
+that ends before `ready` answers too. `produced`/`panel` waits are unchanged. A wait is on
+the board that has the panel and node it names, the live one or a Figure Viewer's, and is
+refused when none has them.
 
 ## 5. Who may change things (v2's model)
 

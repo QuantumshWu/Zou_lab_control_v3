@@ -431,6 +431,11 @@ fn listed(kind: &windows::Kind, viewers: &BTreeMap<u32, Viewer>) -> bool {
     match kind { windows::Kind::FigureViewer(number) => viewers.get(number).is_some_and(|viewer| !viewer.closing), _ => true }
 }
 
+/// The state of each Figure Viewer the operator has, by its window.
+fn viewer_states(viewers: &BTreeMap<u32, Viewer>) -> Vec<(String, &Value)> {
+    viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect()
+}
+
 /// get_state windows: the windows the operator has, in the order they were made.
 fn listed_windows(windows: &windows::Windows, viewers: &BTreeMap<u32, Viewer>) -> Value {
     let mut rows = windows.describe();
@@ -1888,8 +1893,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("{}", json!({"type":"scientific-error","request":completion.request,"error":error}));
                         }
                     }
-                    // The live board's waits are checked at the end of the turn; the viewer's here.
-                    if in_viewer { remote::check_waiters(accepted, &mut waiters, None); }
                     if let Some(feedback)=feedback {let _=feedback.send(decision);}
                     if closing && queue.is_empty() {
                         if let Some(worker) = worker.take() { let _ = worker.join(); }
@@ -1913,9 +1916,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
                             let stale = presentation.take_stale();
                             build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets, &tools);
-                            let opened: Vec<(String, &Value)> = viewers.iter().filter(|(_, viewer)| !viewer.closing)
-                                .map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect();
-                            answer(remote::get_state(&call.params, &accepted, &opened, |section| match section {
+                            answer(remote::get_state(&call.params, &accepted, &viewer_states(&viewers), |section| match section {
                                 StateSection::Pulse => Some(pulse.facts()),
                                 StateSection::Share => Some(share.state()),
                                 StateSection::Windows => Some(listed_windows(&windows, &viewers)),
@@ -1981,7 +1982,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "wait" => {
                             next_remote += 1;
-                            match remote::waiter(next_remote, &call, &accepted) {
+                            match remote::waiter(next_remote, &call, &accepted, &viewer_states(&viewers)) {
                                 Ok(waiter) => {
                                     let (id, seconds) = (waiter.id, call.params["timeout_seconds"].as_f64().unwrap_or(30.0).clamp(0.0, remote::WAIT_SECONDS));
                                     waiters.push(waiter);
@@ -2006,7 +2007,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Event::UserEvent(AppEvent::WaitExpired(id)) => remote::check_waiters(&accepted, &mut waiters, Some(id)),
+                Event::UserEvent(AppEvent::WaitExpired(id)) => remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, Some(id)),
                 Event::UserEvent(AppEvent::RecordRead { document, saved }) => {
                     // Unless another Figure has replaced it meanwhile.
                     if let Some(viewer) = viewers.get_mut(&document) {
@@ -2384,7 +2385,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
         }
-        remote::check_waiters(&accepted, &mut waiters, None);
+        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, None); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {

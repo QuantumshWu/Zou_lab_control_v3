@@ -290,18 +290,27 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
 }
 
 /// A remote wait for data, a newer frame or a node's run milestone (`run`: only that run of the node;
-/// `past`: the node's ended run when the wait began while a new one was still to start).
-pub struct Waiter { pub id: u64, pub produced: Option<u64>, pub panel: Option<(String, u64)>, pub node: Option<(String, String)>,
+/// `past`: the node's ended run when the wait began while a new one was still to start). `viewer`: the
+/// window of the Figure Viewer whose board holds what it names, None for the live board.
+pub struct Waiter { pub id: u64, viewer: Option<String>, pub produced: Option<u64>, pub panel: Option<(String, u64)>, pub node: Option<(String, String)>,
                     pub run: Option<String>, past: Option<Value>, pub reply: Reply }
+
+impl Waiter {
+    /// The state of the board it waits on; None once its Figure Viewer has closed.
+    fn board<'a>(&self, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<&'a Value> {
+        let Some(window) = &self.viewer else { return Some(live) };
+        viewers.iter().find(|(open, _)| open == window).map(|(_, state)| *state)
+    }
+}
 
 fn frame_sequence(accepted: &Value, panel: &str) -> Option<u64> {
     accepted["panels"].as_array()?.iter().find(|row| row["id"] == panel)?["frame"]["sequence"].as_u64()
 }
 
+fn node_row<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> { accepted["logic"].as_array()?.iter().find(|row| row["node_id"] == node) }
+
 /// The node's run row, from the logic section of the accepted state.
-fn node_run<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> {
-    accepted["logic"].as_array()?.iter().find(|row| row["node_id"] == node).map(|row| &row["run"]).filter(|run| run.is_object())
-}
+fn node_run<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> { node_row(accepted, node).map(|row| &row["run"]).filter(|run| run.is_object()) }
 
 /// The run a wait watches: the node's run, unless it is the one that had ended before the wait began.
 fn watched<'a>(accepted: &'a Value, waiter: &Waiter) -> Option<&'a Value> {
@@ -319,8 +328,18 @@ fn reached(run: &Value, until: &str) -> bool {
 /// releases the wait so it can be answered).
 fn settled(run: &Value, until: &str) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
 
-pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, String> {
-    let panel = match call.params["panel"].as_str() {
+/// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
+pub fn waiter(id: u64, call: &RemoteCall, live: &Value, viewers: &[(String, &Value)]) -> Result<Waiter, String> {
+    let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
+    let holds = |state: &Value| panel.is_none_or(|panel| panel_ids(state).contains(panel)) && node.is_none_or(|node| node_row(state, node).is_some());
+    let (viewer, accepted) = if holds(live) { (None, live) } else {
+        viewers.iter().find(|(_, state)| holds(state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
+            (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
+            (Some(panel), None) => format!("No panel {panel:?}"),
+            (None, node) => format!("No logic node {:?}", node.unwrap_or_default()),
+        })?
+    };
+    let panel = match panel {
         Some(panel) => {
             let after = call.params["after_sequence"].as_u64().or_else(|| frame_sequence(accepted, panel)).unwrap_or(0);
             Some((panel.to_owned(), after))
@@ -328,12 +347,11 @@ pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, St
         None => None,
     };
     let produced = call.params["produced"].as_u64();
-    let node = call.params["node"].as_str().map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
+    let node = node.map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
     let run = call.params["run"].as_str().map(str::to_owned);
     let mut past = None;
     if let Some((node, _)) = &node {
-        let row = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node.as_str()))
-            .ok_or_else(|| format!("No logic node {node:?}"))?;
+        let row = node_row(accepted, node).expect("the board that holds it");
         if let Some(run) = &run {
             if node_run(accepted, node).is_none_or(|current| current["run"] != run.as_str()) {
                 return Err(format!("{run} is not {node}'s current run; read get_state {{node}} for the run it has now"));
@@ -345,35 +363,43 @@ pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, St
         }
     } else if run.is_some() { return Err("run names one run of node; give node too".into()); }
     if panel.is_none() && produced.is_none() && node.is_none() { return Err("wait needs produced, panel and/or node".into()); }
-    Ok(Waiter { id, produced, panel, node, run, past, reply: call.reply.clone() })
+    Ok(Waiter { id, viewer, produced, panel, node, run, past, reply: call.reply.clone() })
 }
 
-fn wait_report(accepted: &Value, waiter: &Waiter, timed_out: bool) -> ToolOutput {
+/// Whether the camera has produced what a wait asks for: the live acquisition's, whichever board the wait is on.
+fn produced(acquisition: &Value, waiter: &Waiter) -> bool { waiter.produced.is_none_or(|count| acquisition["produced"].as_u64().unwrap_or(0) >= count) }
+
+fn wait_report(acquisition: &Value, accepted: &Value, waiter: &Waiter, timed_out: bool) -> ToolOutput {
     let run = watched(accepted, waiter);
     let current = waiter.run.as_ref().is_none_or(|named| run.is_some_and(|run| run["run"] == named.as_str()));
     let done = !timed_out && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, until)))
-        && waiter.produced.is_none_or(|count| accepted["acquisition"]["produced"].as_u64().unwrap_or(0) >= count)
+        && produced(acquisition, waiter)
         && waiter.panel.as_ref().is_none_or(|(panel, after)| frame_sequence(accepted, panel).is_some_and(|now| now > *after));
-    ToolOutput { json: json!({"timed_out": timed_out, "reached": done, "still_current": current, "acquisition": accepted["acquisition"],
+    ToolOutput { json: json!({"timed_out": timed_out, "reached": done, "still_current": current, "acquisition": acquisition,
         "frame_sequence": waiter.panel.as_ref().and_then(|(panel, _)| frame_sequence(accepted, panel)),
         "run": run.cloned()}), png: None }
 }
 
-/// Answer the waits the accepted state now satisfies (or all of them, expired).
-pub fn check_waiters(accepted: &Value, waiters: &mut Vec<Waiter>, expired: Option<u64>) {
+/// Answer the waits that the board each is on now satisfies (`live`, or an open Figure Viewer's), and the one that `expired`.
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], waiters: &mut Vec<Waiter>, expired: Option<u64>) {
+    let acquisition = &live["acquisition"];
     waiters.retain(|waiter| {
-        let produced_ok = waiter.produced.is_none_or(|count| accepted["acquisition"]["produced"].as_u64().unwrap_or(0) >= count);
+        let Some(accepted) = waiter.board(live, viewers) else {
+            let _ = waiter.reply.send(Err(format!("The window {} was closed", waiter.viewer.as_deref().unwrap_or_default())));
+            return false;
+        };
+        let produced_ok = produced(acquisition, waiter);
         let run = watched(accepted, waiter);
         // Another run of the node replaced the one waited on.
         let replaced = waiter.run.as_ref().is_some_and(|named| run.is_none_or(|run| run["run"] != named.as_str()));
         let frame_ok = waiter.panel.as_ref().is_none_or(|(panel, after)| frame_sequence(accepted, panel).is_some_and(|now| now > *after))
             && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, until)));
-        let stopped = matches!(accepted["acquisition"]["state"].as_str(), Some("stopped" | "error" | "idle")) && waiter.produced.is_some();
+        let stopped = matches!(acquisition["state"].as_str(), Some("stopped" | "error" | "idle")) && waiter.produced.is_some();
         if (produced_ok && frame_ok) || replaced {
-            let _ = waiter.reply.send(Ok(wait_report(accepted, waiter, false)));
+            let _ = waiter.reply.send(Ok(wait_report(acquisition, accepted, waiter, false)));
             false
         } else if expired == Some(waiter.id) || (stopped && !produced_ok) {
-            let _ = waiter.reply.send(Ok(wait_report(accepted, waiter, expired == Some(waiter.id))));
+            let _ = waiter.reply.send(Ok(wait_report(acquisition, accepted, waiter, expired == Some(waiter.id))));
             false
         } else { true }
     });
@@ -461,6 +487,45 @@ mod tests {
         assert_eq!((&state["logic"], &state["panels"]), (&json!([live["logic"][0]]), &json!([{"id": "panel-1", "kind": "image"}, {"id": "panel-2", "kind": "curve"}])));
         for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({"device": "gone"}), "No device \"gone\""), (json!({"panel": "panel-9"}), "No panel \"panel-9\"")] {
             assert_eq!(read(params).unwrap_err(), refused);
+        }
+    }
+
+    fn ask(id: u64, params: Value, live: &Value, viewers: &[(String, &Value)]) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
+        let (reply, answers) = mpsc::channel();
+        (waiter(id, &RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers), answers)
+    }
+
+    /// A wait is on the board that holds what it names, and no other's state answers it: a live node's run is not
+    /// over, nor another's, because a Figure stands open that has no such node; a Figure's panel is waited on in its Viewer.
+    #[test]
+    fn a_wait_is_answered_by_the_board_it_is_on_alone() {
+        let (mut live, mut figure) = held();
+        live["logic"][0]["run"] = json!({"run": "camera#1", "state": "running"});
+        figure["panels"][0]["frame"] = json!({"sequence": 3});
+        let window = "figure-viewer-1".to_owned();
+        let (run, ran) = ask(1, json!({"node": "camera", "run": "camera#1"}), &live, &[(window.clone(), &figure)]);
+        let (frame, drawn) = ask(2, json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)]);
+        let (gone, closed) = ask(3, json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)]);
+        let (mut waiters, mut second) = (vec![run.unwrap(), frame.unwrap()], vec![gone.unwrap()]);
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        assert_eq!(waiters.len(), 2, "neither the run nor the picture has moved on");
+        figure["panels"][0]["frame"] = json!({"sequence": 4});
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        let answer = drawn.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["frame_sequence"], &answer["acquisition"]), (&json!(true), &json!(4), &live["acquisition"]));
+        assert!(ran.try_recv().is_err());
+        live["logic"][0]["run"] = json!({"run": "camera#1", "state": "completed"});
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        let answer = ran.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["still_current"], &answer["run"]["state"]), (&json!(true), &json!(true), &json!("completed")));
+        assert!(waiters.is_empty());
+        // A Viewer that closes answers the waits on it.
+        check_waiters(&live, &[], &mut second, None);
+        assert_eq!(closed.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
+        // What no board has is refused, as get_state refuses it.
+        for (params, refused) in [(json!({"panel": "panel-9"}), "No panel \"panel-9\""), (json!({"node": "gone"}), "No logic node \"gone\""),
+            (json!({"panel": "figure-1-1", "node": "camera"}), "No board has both the panel \"figure-1-1\" and the logic node \"camera\"")] {
+            assert_eq!(ask(4, params, &live, &[(window.clone(), &figure)]).0.err().unwrap(), refused);
         }
     }
 
