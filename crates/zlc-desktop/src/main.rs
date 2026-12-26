@@ -298,6 +298,12 @@ fn pulse_answer(presentation: &mut present::Presentation, request: u64, handled:
     presentation.mark(present::Owner::Pulse);
 }
 
+/// Whether the board's due data goes before what waits: a pointer or a Viewer's drawing goes before the board's next
+/// data, and the board's data before the pointer or drawing after that, so none holds another back. Any other command goes first.
+fn board_turn(next: Option<&Value>, viewer_due: bool, board_last: bool) -> bool {
+    next.map_or(!viewer_due || !board_last, |next| next["action"] == "pointer" && !board_last)
+}
+
 /// A pointer resting or leaving, no button held: it only says where the pointer is.
 fn hovering(command: &Value) -> bool {
     command["action"] == "pointer" && (command["event"] == "leave" || (command["event"] == "move" && command["button"].is_null()
@@ -2235,10 +2241,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 let mut inputs = Vec::new();
                 // v2 Pause freezes only the picture: the live board's new data waits (pending stays set) until Resume.
                 let live = !closing && !workbench.paused() && pending.load(Ordering::Acquire);
-                // The board's due data goes before a waiting pointer, and a waiting pointer before the
-                // board's next data: a gesture never holds the picture back, nor the picture a gesture.
-                let board_turn = live && queue.front().is_none_or(|next| next["action"] == "pointer" && !board_last);
-                let board = if !board_turn { None } else if bindings.is_empty() {
+                // A Viewer whose panels read what has moved on (a node's result, a region's).
+                let viewer_due = viewers.iter().filter(|_| !closing).find(|(_, viewer)| viewer.pending && !viewer.closing && !viewer.bindings.is_empty())
+                    .map(|(number, _)| *number);
+                let board = if !live || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
                     pending.store(false, Ordering::Release);
                     presentation.mark(present::Owner::Signals);
                     None
@@ -2249,12 +2255,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         .map(|held| json!({"id":0,"action":"sync_panels","held":held}))
                 };
                 let synced = board.is_some();
-                let command = if board.is_some() { board } else if let Some(command) = queue.pop_front() { Some(command) } else if live { None }
-                else if let Some(number) = viewers.iter_mut().filter(|_| !closing).find(|(_, viewer)| viewer.pending && !viewer.closing && !viewer.bindings.is_empty())
-                    .map(|(number, viewer)| { viewer.pending = false; *number }) {
-                    // A viewer panel's own output (an ROI of an archived image) moved on.
-                    Some(json!({"id":0,"action":"sync_panels","_document":number}))
-                } else { None };
+                let command = board.or_else(|| queue.pop_front()).or_else(|| viewer_due.map(|number| {
+                    viewers.get_mut(&number).expect("found above").pending = false;
+                    json!({"id":0,"action":"sync_panels","_document":number})
+                }));
                 if let Some(mut command) = command {
                     board_last = synced;
                     let document = command.as_object_mut().and_then(|object| object.remove("_document")).and_then(|document| document.as_u64()).unwrap_or(0) as u32;
@@ -2413,6 +2417,17 @@ mod tests {
         };
         for _ in 0..2 { assert_eq!(run("@logic/figure-1-derive/derived"), [true, true, true, false]); }
         assert_eq!(run("@logic/figure-2-derive/derived"), [false; 4]);
+    }
+
+    /// Beside a board whose data is always due, a waiting pointer and a Viewer's drawing each go every other time; any other
+    /// command goes at once.
+    #[test]
+    fn a_busy_board_takes_turns_with_what_waits() {
+        let (pointer, save) = (json!({"action": "pointer"}), json!({"action": "save"}));
+        let turns = |next: Option<&Value>, viewer_due: bool| [false, true].map(|board_last| board_turn(next, viewer_due, board_last));
+        assert_eq!(turns(None, false), [true, true]);
+        assert_eq!((turns(None, true), turns(Some(&pointer), false), turns(Some(&pointer), true)), ([true, false], [true, false], [true, false]));
+        assert_eq!(turns(Some(&save), true), [false, false]);
     }
 
     /// A Figure Viewer's page reads a save's answer where the Task Console's does: the
