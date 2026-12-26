@@ -48,6 +48,8 @@ impl Generation {
 pub struct RunRecord { pub generation: GenerationId, pub owner: Arc<str>, pub metadata: Value,
     /// Its place among the runs of this Runtime, in the order they began.
     begun: u64,
+    /// The signal it was declared to be made of (`begin_derived`, `begin_consuming`).
+    source: Option<Arc<DerivedSource>>,
     /// Set on a run that stands for a saved Figure (`begin_imported`).
     pub imported: Option<Arc<dyn ImportedRun>> }
 /// The field of a provenance's run record that holds an imported run's saved history.
@@ -601,14 +603,14 @@ fn causal_events(publication:&Publication,roots_only:bool) -> HashSet<EventIdent
     visit_causes(publication,|key,_,event|if !roots_only || event.parents.is_empty() {result.insert(event_identity(key));});
     result
 }
-/// What a read is made of: every signal it stems from, its own among them, and the newest shot of each source, by the
-/// source's owner: the run, in the order they began, and the event in it.
+/// What a read is made of: the signals the runs it stems from were declared to be of, and the newest shot of each source,
+/// by the source's owner: the run, in the order they began, and the event in it.
 struct Origin {signals:HashSet<Arc<str>>,newest:HashMap<Arc<str>,(u64,u64)>}
 fn origin(read:&Read) -> Origin {
-    let mut origin=Origin {signals:HashSet::from([read.key().signal.clone()]),newest:HashMap::new()};
+    let mut origin=Origin {signals:HashSet::new(),newest:HashMap::new()};
     visit_causes(read.anchor(),|key,run,event| {
-        // An event is visited once whichever of its signals were read: each child names those it was made of.
-        origin.signals.extend(event.parents.iter().map(|parent|parent.key.signal.clone()));
+        // Not the parents its events name: of a source's outputs a result names whichever came to it first.
+        origin.signals.extend(run.source.as_ref().map(|source|source.signal.clone()));
         if event.parents.is_empty() {
             let shot=origin.newest.entry(run.owner.clone()).or_insert((0,0));
             *shot=(*shot).max((run.begun,key.revision));
@@ -1463,7 +1465,8 @@ impl Runtime {
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, imported }), outcome: None, subscribers: Arc::from([]),acquired };
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, source: token.source.clone(), imported }),
+                outcome: None, subscribers: Arc::from([]),acquired };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -3154,6 +3157,29 @@ mod tests {
         assert_eq!(shown(&occupancy,"occupied",region(&judged[1])),at(&camera,1));
         assert_eq!(shown(&occupancy,"occupied",region(&judged[0])),at(&camera,1),"of the same signals it does not go back");
         assert_eq!(shown(&next,"frames",region(&shot)),at(&next,0));
+    }
+
+    /// Of a source's outputs a processor names one as the parent of a result, whichever came to it first. That says nothing
+    /// of what the result is made of: started again, what it replays is still older than what the board shows.
+    #[test]
+    fn a_replay_is_older_whichever_output_of_its_source_it_names() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let outputs=["kept","survived"];
+        let source=run_of(&plane,&schema,"occupancy",&outputs,0..0,false);
+        let shots:Vec<_>=(0..3).map(|ordinal|plane.commit(&source,&bundle(&schema,&outputs,ordinal)).unwrap().publications.clone()).collect();
+        let begin=||plane.begin_consuming("derive",vec![Declaration {signal:"rate".into(),schema:schema.clone(),storage:Storage::Latest}],
+            json!({}),"kept".into(),Some(source.id()),None).unwrap();
+        let mut board=Front::default();
+        let mut answered=|run:&Generation,ordinal:usize,named:usize| {
+            plane.commit(run,&Bundle {parents:vec![shots[ordinal][named].clone()],..bundle(&schema,&["rate"],ordinal as u64)}).unwrap();
+            plane.read_coherent_views(&[(source.clone(),"survived".into(),None),(run.clone(),"rate".into(),None)],&mut board)
+                .into_iter().map(|read|read.ok().and_then(|read|read.key().ordinal)).collect::<Vec<_>>()
+        };
+        let run=begin();
+        assert_eq!(answered(&run,2,0),[Some(2);2]);
+        plane.retire(&run).unwrap();
+        let run=begin();
+        for ordinal in 0..3 {assert_eq!(answered(&run,ordinal,1),[Some(2);2],"replaying shot {ordinal}");}
     }
 
     /// v2's stamped history: the shot time is an alternative coordinate of the
