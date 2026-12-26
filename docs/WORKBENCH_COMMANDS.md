@@ -60,7 +60,7 @@ layout or a recipe has just loaded is its `board` entry alone until it is first 
 sections (`zlc_bus::catalog::StateSection`; another name is refused with their list):
 
 - what the instrument is and does, told when none is named: `workspace`, `apparatus`,
-  `devices`, `logic`, `board`, `panels`, `signals`, `acquisition`, `pulse` (the board and
+  `devices`, `logic`, `board`, `panels`, `signals`, `pulse` (the board and
   what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers`,
   `windows`, `share`, `stop_all`, `diagnostics`;
 - what could be added to it, told only when named: `device_types`, `node_types`,
