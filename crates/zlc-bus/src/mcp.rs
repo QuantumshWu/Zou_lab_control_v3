@@ -14,10 +14,9 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::catalog::{self, Answered, COMMANDS, CommandSpec, GuideTopic};
+use crate::catalog::{self, Answered, COMMANDS, CommandSpec, EXPERIMENT, GuideTopic};
 use crate::compose::{self, Answer, Wanted};
 use crate::door::{self, Found, Lost};
 use crate::guide;
@@ -31,9 +30,6 @@ const KEPT_MILLISECONDS: u64 = 3_600_000;
 
 /// How long a program may take to say what it is, which it does without waiting for anything.
 const INTRODUCTION: Duration = Duration::from_secs(3);
-
-/// The argument that names the program a call is for (its number); the program never sees it.
-const EXPERIMENT: &str = "experiment";
 
 /// A JSON-RPC error.
 fn error(code: i64, message: impl Into<String>) -> Value { json!({"code": code, "message": message.into()}) }
@@ -62,10 +58,10 @@ impl Entry {
             "server/discover" => Ok(json!({"resultType": "complete", "supportedVersions": [REVISION], "capabilities": {"tools": {}}, "instructions": catalog::instructions(),
                 "ttlMs": KEPT_MILLISECONDS, "cacheScope": "public", "_meta": {"io.modelcontextprotocol/serverInfo": server}})),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"resultType": "complete", "tools": COMMANDS.iter().map(tool).collect::<Vec<_>>(), "ttlMs": KEPT_MILLISECONDS, "cacheScope": "public"})),
+            "tools/list" => Ok(json!({"resultType": "complete", "tools": COMMANDS.iter().map(CommandSpec::tool).collect::<Vec<_>>(), "ttlMs": KEPT_MILLISECONDS, "cacheScope": "public"})),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                let spec = catalog::find(name).ok_or_else(|| error(-32602, format!("Unknown tool {name:?}")))?;
+                let spec = catalog::find(name).ok_or_else(|| error(-32602, format!("Unknown tool {name:?} (guide {{topic: \"tools\"}} names them all)")))?;
                 let arguments = match &params["arguments"] {
                     Value::Null => Map::new(),
                     Value::Object(arguments) => arguments.clone(),
@@ -81,15 +77,15 @@ impl Entry {
     fn call(&self, spec: &CommandSpec, client: &str, mut arguments: Map<String, Value>, wanted: Wanted) -> Result<Answer, String> {
         if spec.answered == Answered::Entry {
             return Ok(match spec.name {
-                "guide" => guide::guide(told::<GuideTopic>(spec, arguments)?.topic.as_deref().unwrap_or("overview"))?,
-                _ => { told::<catalog::Empty>(spec, arguments)?; json!({"experiments": self.experiments()}) }
+                "guide" => guide::guide(spec.read::<GuideTopic>(Value::Object(arguments))?.topic.as_deref().unwrap_or("overview"))?,
+                _ => { spec.read::<catalog::Empty>(Value::Object(arguments))?; json!({"experiments": self.experiments()}) }
             }.into());
         }
         let door = self.named(arguments.remove(EXPERIMENT))?;
         let ask = |tool: &str, arguments: Value| asked(&door, client, tool, arguments);
         match spec.name {
-            "wait_for" => compose::wait_for(told(spec, arguments)?, &ask, wanted),
-            "batch" => compose::batch(told(spec, arguments)?, &ask, wanted),
+            "wait_for" => compose::wait_for(spec.read(Value::Object(arguments))?, &ask, wanted),
+            "batch" => compose::batch(spec.read(Value::Object(arguments))?, &ask, wanted),
             name => ask(name, Value::Object(arguments)),
         }
     }
@@ -125,22 +121,6 @@ impl Entry {
         rows.retain(|row| !row.is_null());
         rows
     }
-}
-
-/// A command as the client's model reads it.
-fn tool(spec: &CommandSpec) -> Value {
-    let mut schema = spec.input_schema();
-    if spec.answered != Answered::Entry {
-        schema["properties"][EXPERIMENT] = json!({"type": "integer"});
-        if schema["required"].is_null() { schema["required"] = json!([]); }
-        schema["required"].as_array_mut().expect("a list").push(json!(EXPERIMENT));
-    }
-    json!({"name": spec.name, "description": spec.summary, "inputSchema": schema, "annotations": {"readOnlyHint": spec.read_only}})
-}
-
-/// The arguments of a command answered here.
-fn told<T: DeserializeOwned>(spec: &CommandSpec, arguments: Map<String, Value>) -> Result<T, String> {
-    serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("invalid arguments for {}: {error}", spec.name))
 }
 
 /// What the program behind `door` answers one call.

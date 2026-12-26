@@ -105,8 +105,8 @@ of the call is not known, and the state is to be read before it is made again.
 
 Every catalogue command is a tool. What a client needs to know is said in the replies, as
 text, a picture beside it (`get_panel_image`: exactly the shown pixels), for that is what every
-client hands on to its model: `guide` for how things are done, `get_state` for what is, and
-what is refused says why. For a client's program, `read_signal {signal, path}` writes a signal's
+client hands on to its model: `guide` for how things are done and what a tool takes,
+`get_state` for what is, and what is refused says why. For a client's program, `read_signal {signal, path}` writes a signal's
 data whole to a file, a NumPy archive like a saved Figure's; nothing of it goes into the
 conversation.
 

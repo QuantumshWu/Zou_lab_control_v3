@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, schema_for};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The plot kinds a live signal can be shown as.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub struct CloseExperiment {
 #[serde(deny_unknown_fields)]
 pub struct GuideTopic {
     /// overview (default), setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files,
-    /// recipes, lifetime, slm, errors.
+    /// recipes, lifetime, slm, errors; tools (every tool, with what it is for); or a tool's name (what it takes).
     pub topic: Option<String>,
 }
 
@@ -469,7 +470,10 @@ pub struct PathRef { pub path: String }
 /// A file; the window may omit it to ask with a file dialog.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OptionalPath { pub path: Option<String> }
+pub struct OptionalPath {
+    /// The file; only the window may omit it, to ask with a file dialog.
+    pub path: Option<String>,
+}
 
 /// Save the apparatus draft. A file this window did not read in full (it could not, or it left
 /// entries or settings out) is replaced only when `replace_unread` says so; else save under another name.
@@ -1043,6 +1047,9 @@ pub struct PulseStep {
     pub delta: i64,
 }
 
+/// The argument that names the program a call is for, its number (`list_experiments`); the program never sees it.
+pub const EXPERIMENT: &str = "experiment";
+
 /// Who answers a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answered {
@@ -1069,13 +1076,27 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
-    pub fn input_schema(&self) -> Value { (self.schema)() }
+    /// The command as a client's model reads it.
+    pub fn tool(&self) -> Value {
+        let mut schema = (self.schema)();
+        if self.answered != Answered::Entry {
+            schema["properties"][EXPERIMENT] = json!({"type": "integer"});
+            if schema["required"].is_null() { schema["required"] = json!([]); }
+            schema["required"].as_array_mut().expect("a list").push(json!(EXPERIMENT));
+        }
+        json!({"name": self.name, "description": self.summary, "inputSchema": schema, "annotations": {"readOnlyHint": self.read_only}})
+    }
     pub fn validate(&self, params: &Value) -> Result<(), String> { (self.validate)(params) }
+    /// A client's arguments as what the command takes.
+    pub fn read<T: DeserializeOwned>(&self, arguments: Value) -> Result<T, String> { serde_json::from_value(arguments).map_err(|error| self.refused(error)) }
+    /// Why a client's arguments are refused, and where it stands what the command takes: not every client shows its model the schema.
+    pub fn refused(&self, error: impl std::fmt::Display) -> String { format!("invalid arguments for {0}: {error} (guide {{topic: \"{0}\"}} says what it takes)", self.name) }
 }
 
+/// What a command takes; what it is for, its `summary` says.
 fn schema<T: JsonSchema>() -> Value {
     let mut value = serde_json::to_value(schema_for!(T)).expect("schema serializes");
-    if let Some(object) = value.as_object_mut() { object.remove("$schema"); object.remove("title"); }
+    if let Some(object) = value.as_object_mut() { for said in ["$schema", "title", "description"] { object.remove(said); } }
     value
 }
 
@@ -1098,7 +1119,7 @@ macro_rules! command {
 /// The catalogue, in the order a reader learns it.
 pub static COMMANDS: &[CommandSpec] = &[
     command!(Entry "guide", GuideTopic, true,
-        "How the instrument's workflows go, by topic (start with overview). Changes nothing."),
+        "How things are done here, by topic (start with overview); with a tool's name as the topic, what that tool takes. Changes nothing."),
     command!(Entry "list_experiments", Empty, true,
         "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
         Starts nothing. Every other tool but guide takes that number as `experiment`: the program the call is for."),
@@ -1112,9 +1133,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("save_image", SaveImage, control, false,
         "Save image…: one window as it is on screen (its view, controls and every plot) as a PNG; the reply also carries the image."),
     command!("close_window", CloseWindow, control, false,
-        "Close a window as its × does (a Figure Viewer drops its Figure); get_state windows names them."),
+        "Close a window as its × does: a Figure Viewer drops its Figure, a control or the Pulse Editor hides, a log ends; Devices or TaskConsole closes the experiment. get_state windows names them."),
     command!("read_signal", ReadSignal, read, true,
-        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset. With `path`, all of it goes into a file for a program instead (guide files)."),
+        "A published signal's numbers, a page of them, or with `path` all of them in a file for a program (guide files): values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset."),
     command!("list_files", ListFiles, read, true,
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
@@ -1140,7 +1161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("add_panel", AddPanel, control, false,
         "Add a plot panel of a live signal (a camera, or a panel-derived signal such as an ROI)."),
     command!("configure", Configure, control, false,
-        "Change a panel: what axes play which role (semantic), display parameters, fit model, size, input binding, selectors (ROI/range/threshold/crosshair), viewport or facet focus."),
+        "Change a panel: what axes play which role (semantic), display parameters, fit model, size, input binding, selectors (ROI/range/threshold/crosshair), viewport or facet focus. Only what is given changes."),
     command!("focus", Focus, control, false, "Open one facet-grid cell full size, or go back to the overview."),
     command!("reset_view", PanelRef, control, false, "Return a panel to automatic limits."),
     command!("fit", PanelRef, control, false, "Run the panel's configured fit now on the data it shows."),
@@ -1307,13 +1328,12 @@ pub fn instructions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn every_command_has_an_object_schema_and_validates_its_examples() {
         for spec in COMMANDS {
-            let schema = spec.input_schema();
-            assert_eq!(schema["type"], "object", "{}", spec.name);
+            let schema = spec.tool()["inputSchema"].take();
+            assert_eq!((schema["type"].clone(), schema["description"].clone()), (json!("object"), Value::Null), "{}: what it is for stands beside the schema", spec.name);
         }
         let ok = [
             ("add_panel", json!({"signal": "camera/frames", "kind": "image"})),

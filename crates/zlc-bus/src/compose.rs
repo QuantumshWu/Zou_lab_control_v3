@@ -86,18 +86,16 @@ fn bind(value: &Value, completed: &[Value]) -> Result<Value, String> {
 
 pub fn batch(request: Batch, ask: Ask, wanted: Wanted) -> Result<Answer, String> {
     if !(1..=16).contains(&request.calls.len()) { return Err("batch takes 1 to 16 calls".into()); }
-    for call in &request.calls {
-        match catalog::find(&call.tool) {
-            None => return Err(format!("unknown tool {:?}", call.tool)),
-            Some(spec) if spec.answered != Answered::Program && call.tool != "wait_for" => return Err(format!("{} is not for a batch: call it by itself", call.tool)),
-            Some(_) => {}
-        }
-    }
+    let specs = request.calls.iter().map(|call| match catalog::find(&call.tool) {
+        None => Err(format!("unknown tool {:?}", call.tool)),
+        Some(spec) if spec.answered != Answered::Program && spec.name != "wait_for" => Err(format!("{} is not for a batch: call it by itself", spec.name)),
+        Some(spec) => Ok(spec),
+    }).collect::<Result<Vec<_>, _>>()?;
     let (mut results, mut replies, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
-    for (index, call) in request.calls.iter().enumerate() {
+    for (index, (call, spec)) in request.calls.iter().zip(specs).enumerate() {
         if !wanted() { return Err(LEFT.into()); }
-        let answer = bind(&Value::Object(call.arguments.clone().unwrap_or_default()), &replies).and_then(|arguments| match call.tool.as_str() {
-            "wait_for" => wait_for(serde_json::from_value(arguments).map_err(|error| format!("invalid arguments for wait_for: {error}"))?, ask, wanted),
+        let answer = bind(&Value::Object(call.arguments.clone().unwrap_or_default()), &replies).and_then(|arguments| match spec.name {
+            "wait_for" => wait_for(spec.read(arguments)?, ask, wanted),
             tool => ask(tool, arguments),
         });
         let completed = match answer {

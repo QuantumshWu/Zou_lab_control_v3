@@ -3,7 +3,8 @@
 ## overview
 
 ZLC already holds the whole chain: devices → acquisition → processing nodes → plot/fit panels → saved
-Figures. You drive it with the same commands the window sends; `tools/list` gives each one's schema.
+Figures. You drive it with the same commands the window sends: `guide {topic: "tools"}` names them all, and
+`guide {topic: "<a tool's name>"}` says what one takes.
 
 Read first, without devices: `list_plugins` (every device and node type: purpose, fields with choices and
 units, inputs, outputs, device needs; `{type_id}` for one), `plot_catalog` (plot kinds, axis roles,
@@ -32,7 +33,7 @@ look. Every other call but `guide` gives that number, `experiment`: the program 
 A number that no longer runs is refused, naming what does: ZLC was closed or started anew, so read the state again.
 
 Topics: setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files, recipes,
-lifetime, slm, errors.
+lifetime, slm, errors, tools.
 
 ## setup
 

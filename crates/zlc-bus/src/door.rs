@@ -121,7 +121,7 @@ impl Desk {
 
     fn run(&self, client: String, tool: &str, arguments: Value) -> Result<ToolOutput, String> {
         let spec = catalog::find(tool).filter(|spec| spec.answered == Answered::Program).ok_or_else(|| format!("unknown tool {tool:?}"))?;
-        spec.validate(&arguments).map_err(|error| format!("invalid arguments for {tool}: {error}"))?;
+        spec.validate(&arguments).map_err(|error| spec.refused(error))?;
         if !self.control && !spec.read_only { return Err(format!("{tool} changes the instrument: {READ_ONLY}")); }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let answer = self.host.call(Origin::Remote(client), tool, arguments);
