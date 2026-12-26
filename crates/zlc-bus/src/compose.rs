@@ -58,14 +58,6 @@ fn health(caller: &Caller) -> Value {
     facts
 }
 
-/// Whether a command only reads (a catalogue read, or a device command declared read-only).
-fn reads(caller: &Caller, name: &str) -> bool {
-    match catalog::find(name) {
-        Some(spec) => spec.read_only,
-        None => caller.host.tools().iter().any(|tool| tool["name"] == name && tool["annotations"]["readOnlyHint"] == true),
-    }
-}
-
 fn field<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
     path.iter().try_fold(value, |value, step| match step {
         PathStep::Key(key) => value.get(key.as_str()),
@@ -76,7 +68,7 @@ fn field<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
 fn wait_for(caller: &Caller, request: WaitFor) -> Result<Value, String> {
     let timeout = request.timeout_seconds.unwrap_or(30.0);
     if !(0.0..=1800.0).contains(&timeout) { return Err("timeout_seconds must be between 0 and 1800".into()); }
-    if matches!(request.tool.as_str(), "wait" | "wait_for" | "batch") || !reads(caller, &request.tool) {
+    if matches!(request.tool.as_str(), "wait" | "wait_for" | "batch") || !catalog::find(&request.tool).is_some_and(|spec| spec.read_only) {
         return Err(format!("wait_for re-reads a command that only reads; {} is not one (use wait for runs and frames)", request.tool));
     }
     let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -134,9 +126,7 @@ fn batch(caller: &Caller, request: Batch) -> Result<Value, String> {
     if !(1..=16).contains(&request.calls.len()) { return Err("batch takes 1 to 16 calls".into()); }
     for call in &request.calls {
         if call.tool == "batch" { return Err("A batch cannot contain a batch".into()); }
-        if catalog::find(&call.tool).is_none() && !caller.host.tools().iter().any(|tool| tool["name"] == call.tool.as_str()) {
-            return Err(format!("unknown tool {:?}", call.tool));
-        }
+        if catalog::find(&call.tool).is_none() { return Err(format!("unknown tool {:?}", call.tool)); }
     }
     let deadline = Instant::now() + Duration::from_secs_f64(BATCH_SECONDS);
     let (mut results, mut replies) = (Vec::new(), Vec::new());

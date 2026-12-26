@@ -102,8 +102,8 @@ pub struct CloseWindow {
 pub struct ShowWindow {
     /// devices (Devices@Zou lab), task-console (TaskConsole@Zou lab), pulse-editor (PulseGUI@Zou lab), figure-viewer-<n>,
     /// control:<device>, log:<device>, a device's editor slm-editor:<device> (an SLM's) or addressing-editor:<device>
-    /// (an addressing card's), whose draft is the device's editor_* commands, or review:<node> (a run's open point
-    /// review); get_state windows lists them.
+    /// (an addressing card's), whose draft is changed by the device's editor_* commands (device_command), or review:<node>
+    /// (a run's open point review); get_state windows lists them.
     pub window: String,
     /// TaskConsole's page to show: monitor or logic.
     pub page: Option<String>,
@@ -583,6 +583,31 @@ pub struct TuneDevice {
     pub value: Value,
     /// The unit the value is written in (the field's own when omitted); the readback is in it too.
     pub unit: Option<String>,
+}
+
+/// Ask an open device: a command of its own that only reads, or which commands it has.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceQuery {
+    /// Device instance id from get_state devices.
+    pub device: String,
+    /// One of its commands that only reads (a stage's status, an SLM's editor_state). Left out: every command it has, with
+    /// what each does and the arguments it takes.
+    pub command: Option<String>,
+    /// What that command takes, by name.
+    pub arguments: Option<Map<String, Value>>,
+}
+
+/// Run one of an open device's own commands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCommand {
+    /// Device instance id from get_state devices.
+    pub device: String,
+    /// One of its commands (device_query {device} lists them).
+    pub command: String,
+    /// What that command takes, by name.
+    pub arguments: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1167,6 +1192,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("tune_device", TuneDevice, control, false,
         "Set one field of an open device, as Device Control's Apply does. The instrument is set and read back within the call: `readback` is what it reads after the change, never an earlier reading. \
         A field a run protects and a value the device does not take are refused with the reason, so nothing has to be checked first."),
+    command!("device_query", DeviceQuery, read, false,
+        "What an open device can do beside its fields (a stage's home, an SLM's editor): each of its own commands, what it does and takes; or, with `command`, the answer of one that only reads."),
+    command!("device_command", DeviceCommand, control, false,
+        "Run one of an open device's own commands (a stage's home and stop, an SLM editor's preset and send); answers with what the device answers. device_query {device} lists them."),
     command!("accept_device_risk", DeviceRisk, control, false,
         "Device Control's Accept risk: allow tuning live-safe fields of a device a running node holds."),
     command!("publish_device", PublishDevice, control, false,
@@ -1305,6 +1334,8 @@ mod tests {
             ("answer_request", json!({"node": "calibration", "request": "calibration#1:1", "response": null})),
             ("wait", json!({"node": "calibration", "until": "terminal"})),
             ("get_state", json!({"device": "rf", "sections": ["pulse", "stop_all"]})),
+            ("device_query", json!({"device": "stage"})),
+            ("device_command", json!({"device": "slm", "command": "editor_preset", "arguments": {"kind": "Grid"}})),
         ];
         for (name, params) in ok { find(name).unwrap().validate(&params).unwrap_or_else(|e| panic!("{name}: {e}")); }
         let bad = [
@@ -1313,6 +1344,8 @@ mod tests {
             ("configure", json!({"panel": "panel-1", "colour": "red"})),
             ("configure", json!({"panel": "panel-1", "selectors": [{"kind": "lasso", "value": 1, "facet_index": null}]})),
             ("stop_all", json!({"now": true})),
+            ("device_command", json!({"device": "stage"})),
+            ("device_command", json!({"device": "stage", "command": "home", "speed": 1})),
             ("use_template", json!({"template": "lab"})),
             ("publish_panel_outputs", json!({"panel": "panel-1", "outputs": {"center": "yes"}})),
             // Not a section: list_runs has them.

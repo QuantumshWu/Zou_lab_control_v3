@@ -2339,7 +2339,7 @@ impl Workbench {
                         "artifact_inputs": node.artifact_inputs.iter().map(|spec| json!({"name": spec.name, "label": spec.label, "frame_claims": spec.frame_claims})).collect::<Vec<_>>(),
                         "reports_ready": node.reports_ready, "acquisition_input": node.acquisition_input});
                 }
-                row["commands"] = Value::Array(item.commands.clone());
+                row["commands"] = crate::apparatus::command_rows(&item.commands);
                 row
             }).collect();
         json!({"types": types, "errors": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>()})

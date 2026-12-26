@@ -341,7 +341,7 @@ class AddressingEditorWindow {
         // The strip: what the editor says, and its commands.
         this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.triggerBoth.root, this.write.root);
         this.root.append(header, this.tabs.root, this.strip.root);
-        ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
+        ctx.transport.send({ action: "device_command", device, command: "editor_open" }, "Opening the Addressing Editor…");
     }
     boardForm() {
         const body = form("addr-board-form");
@@ -359,7 +359,7 @@ class AddressingEditorWindow {
     }
     send(name, params, feedback) {
         this.refusal = "";
-        return this.ctx.transport.send({ action: `${this.device}__editor_${name}`, ...params }, feedback);
+        return this.ctx.transport.send({ action: "device_command", device: this.device, command: `editor_${name}`, arguments: params }, feedback);
     }
     output() { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }
     tonesOf(output) { return output?.tones ?? []; }

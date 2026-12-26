@@ -78,9 +78,11 @@ nothing; with `unasked: true` an instrument that takes over a second answers as 
 No run is not no output. What is put out now: `get_state` `pulse` (`running`, the `held_point`, `claimed_by`) for the
 pulse board, and each source's output field in `devices[i].fields`. `stop_all` drives every one safe.
 
-Commands a device type declares appear as `<instance>__<command>` tools while it is open
-(an id outside letters, digits and `_` is spelled `<letters>-<hash>`; `get_state` devices list each row's tool names).
-`get_device_log {device}` is its plugin's log.
+What a device does beside its fields are its own commands: a stage's `home` and `stop`, an SLM's or an addressing
+card's editor (`editor_open`, `editor_state`, `editor_send`, ...). `device_query {device}` lists them with what each does
+and the arguments it takes. `device_query {device, command, arguments}` answers one that only reads (`wait_for` can watch
+it: an SLM's `editor_state` until `solved`), and `device_command {device, command, arguments}` runs any of them; one that
+drives the device is refused while a run holds it. `get_device_log {device}` is its plugin's log.
 
 ## acquisition
 

@@ -93,7 +93,7 @@ function setup(){
   const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
   const view=addressingEditor('addr')(ctx);view.root.classList.add('window');host.append(view.root);
   const notify=value=>view.update({type:'state',addressing_editor:{device:'addr',notice:{state:value,catalog:CATALOG}}});
-  const sent=name=>calls.filter(c=>c.action===`addr__editor_${name}`);
+  const sent=name=>calls.filter(c=>c.action==='device_command'&&c.device==='addr'&&c.command===`editor_${name}`).map(c=>c.arguments);
   const $=selector=>view.root.querySelector(selector), $$=selector=>[...view.root.querySelectorAll(selector)];
   const page=()=>view.root.querySelector('.tab-page:not([hidden])');
   const button=(words,within=document)=>[...within.querySelectorAll('button')].find(node=>(node.querySelector('.words > .current')??node).textContent.trim().replace(/\*$/,'')===words);
@@ -109,7 +109,7 @@ const t=setup();
 const lastProgram=()=>{const sent=t.sent('set_program').at(-1);assert(typeof sent.items==='string','items not JSON text');return {...sent,items:JSON.parse(sent.items)}};
 try {
  await check('opening asks for the editor; the window is ready once its state is in; Program is the first page',async()=>{
-   equal(t.calls[0],{action:'addr__editor_open'},'open');assert(!t.view.ready(),'ready without a state');
+   equal(t.calls[0],{action:'device_command',device:'addr',command:'editor_open'},'open');assert(!t.view.ready(),'ready without a state');
    t.notify(state());await frame();assert(t.view.ready(),'not ready with a state');
    equal(t.$$('.tab').map(n=>n.textContent),['Program','Tones','Shapes'],'pages');
    assert(!t.$('.selection-grid'),'a lattice');
@@ -221,10 +221,10 @@ try {
    const popup=document.querySelector('.popup:popover-open');assert(popup,'no popup');
    t.button('Browse…',popup).click();await wait();
    t.button('Import',popup).click();
-   equal(t.sent('import_csv').at(-1),{action:'addr__editor_import_csv',awg:0,path:'C:\\data\\file.csv',segment_ns:248},'import');
+   equal(t.sent('import_csv').at(-1),{awg:0,path:'C:\\data\\file.csv',segment_ns:248},'import');
    await wait();t.button('Export for vendor software…',menu()).click();await wait();
    assert(t.calls.some(c=>c.action==='choose_file(save)'),'export used an open dialog');
-   equal(t.sent('export_csv').at(-1),{action:'addr__editor_export_csv',awg:0,path:'C:\\data\\file.csv'},'export');
+   equal(t.sent('export_csv').at(-1),{awg:0,path:'C:\\data\\file.csv'},'export');
  });
  await check('Tones: the table, a typed label and frequency sent as whole rows, Add and Remove tone, Fill frequencies…',async()=>{
    t.show('Tones');await frame();
@@ -232,7 +232,7 @@ try {
    equal([...t.page().querySelectorAll('.table-row.head > *')].map(c=>c.textContent),['Tone','Label','Frequency (MHz)','Outside gates','Amplitude (code)','Initial phase (code)'],'columns');
    assert(t.rows()[48].firstElementChild.title.includes('重排使能')&&t.rows()[48].classList.contains('noted'),'an import note missing');
    t.type(t.rows()[3].querySelector('[data-column="label"]'),'probe');
-   equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:0,tones:[{index:3,frequency_hz:85_750_000,idle:0,idle_mode:'off',idle_custom:0,phase:900,label:'probe'}]},'a label sent with its whole row');
+   equal(t.sent('set_tones').at(-1),{awg:0,tones:[{index:3,frequency_hz:85_750_000,idle:0,idle_mode:'off',idle_custom:0,phase:900,label:'probe'}]},'a label sent with its whole row');
    t.type(t.rows()[3].querySelector('[data-column="frequency"]'),'85.7501');
    equal(t.sent('set_tones').at(-1).tones,[{index:3,frequency_hz:85_750_100,idle:0,idle_mode:'off',idle_custom:0,phase:900,label:''}],'a frequency sent with its whole row, its label kept');
    t.type(t.rows()[7].querySelector('[data-column="frequency"]'),'86.8');
@@ -241,7 +241,7 @@ try {
    t.button('Fill frequencies…').click();await frame();
    const boxes=[...document.querySelectorAll('.popup:popover-open .spin input')];['80','0.5','0','49'].forEach((v,i)=>{boxes[i].value=v});
    t.button('Fill',document.querySelector('.popup:popover-open')).click();
-   equal(t.sent('fill_frequencies').at(-1),{action:'addr__editor_fill_frequencies',awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
+   equal(t.sent('fill_frequencies').at(-1),{awg:0,start_hz:80_000_000,spacing_hz:500_000,first:0,count:49},'fill');
  });
  await check('tone row ranges, bulk edits, output-specific On level, Custom and referenced deletion',async()=>{
    const press=(i,mods={})=>t.rows()[i].firstElementChild.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,buttons:1,pointerId:9,...mods}));
@@ -271,7 +271,7 @@ try {
    t.$$('.header .segmented button')[1].click();await frame();
    equal(selected(),[],'AWG switch clears the selection');
    const input=t.page().querySelector('input[aria-label="On amplitude"]');equal(input.value,'50','AWG1 level');
-   input.value='65';input.dispatchEvent(new Event('change'));equal(t.sent('set_tones').at(-1),{action:'addr__editor_set_tones',awg:1,idle_on:65,tones:[]},'shared On amplitude');
+   input.value='65';input.dispatchEvent(new Event('change'));equal(t.sent('set_tones').at(-1),{awg:1,idle_on:65,tones:[]},'shared On amplitude');
    t.$$('.header .segmented button')[0].click();await frame();
  });
  await check('drag ranges from a Label, a read-only cell, and empty space below the tones',async()=>{
@@ -329,17 +329,17 @@ try {
    equal(t.rows()[1].querySelector('[data-column="sample"]').textContent,'496','length per point in ns');
    // A used shape can be removed: its gates stay in the draft without a shape (SPEC §4.2 remove_shape).
    assert(!t.button('Remove',t.page()).disabled&&t.button('Remove',t.page()).title.includes('AWG0 (DAC1) row 1'),'a used shape held, or its users not named');
-   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'gauss'},'remove a used shape');
-   t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{action:'addr__editor_remove_shape',name:'spare'},'remove');
+   t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{name:'gauss'},'remove a used shape');
+   t.pick(t.rows()[3]);t.button('Remove',t.page()).click();equal(t.sent('remove_shape').at(-1),{name:'spare'},'remove');
    t.button('Rename…').click();await frame();
    const dialog=document.querySelector('dialog[open]');dialog.querySelector('input').value='spare2';t.button('OK',dialog).click();await wait();
-   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'spare',new_name:'spare2'},'rename');
+   equal(t.sent('set_shape').at(-1),{name:'spare',new_name:'spare2'},'rename');
    t.type(t.rows()[1].querySelector('[data-column="sample"]'),'992');
-   equal(t.sent('set_shape').at(-1),{action:'addr__editor_set_shape',name:'flat',sample_ns:992},'a typed length per point');
+   equal(t.sent('set_shape').at(-1),{name:'flat',sample_ns:992},'a typed length per point');
    t.button('Import shape…').click();await frame();
    const popup=document.querySelector('.popup:popover-open');t.button('Browse…',popup).click();await wait();
    popup.querySelector('input[placeholder]').value='pulse';t.button('Import',popup).click();
-   equal(t.sent('import_shape').at(-1),{action:'addr__editor_import_shape',path:'C:\\data\\file.csv',sample_ns:248,name:'pulse'},'import');
+   equal(t.sent('import_shape').at(-1),{path:'C:\\data\\file.csv',sample_ns:248,name:'pulse'},'import');
    const canvas=t.page().querySelector('.lanes canvas');assert(canvas.width>100,'no shape picture');
  });
  await check('Open configuration… and Save configuration… stand in the header, ask the window\'s file dialogs and send the path; the File menu is the vendor table\'s alone',async()=>{
@@ -348,10 +348,10 @@ try {
    assert(header.includes('Open configuration…')&&header.includes('Save configuration…'),`the header: ${header}`);
    t.button('Open configuration…').click();await wait();
    equal(t.calls.filter(c=>c.action==='choose_file').at(-1),{action:'choose_file',title:'Open configuration',filter:'Addressing configuration (*.json)',start:''},'the open dialog');
-   equal(t.sent('open_config').at(-1),{action:'addr__editor_open_config',path:'C:\\data\\file.csv'},'open');
+   equal(t.sent('open_config').at(-1),{path:'C:\\data\\file.csv'},'open');
    t.button('Save configuration…').click();await wait();
    equal(t.calls.filter(c=>c.action==='choose_file(save)').at(-1),{action:'choose_file(save)',title:'Save configuration',filter:'Addressing configuration (*.json)',start:'C:\\data\\file.csv',save:true},'the save dialog opens at the file last used');
-   equal(t.sent('save_config').at(-1),{action:'addr__editor_save_config',path:'C:\\data\\file.csv'},'save');
+   equal(t.sent('save_config').at(-1),{path:'C:\\data\\file.csv'},'save');
    t.button('File…').click();await frame();
    equal([...document.querySelector('.menu:popover-open').querySelectorAll('.menu-item')].map(n=>n.textContent),['Import vendor CSV…','Export for vendor software…'],'the File menu');
    document.querySelector('.menu:popover-open').hidePopover();
@@ -380,7 +380,7 @@ try {
    t.notify(state({write_enabled:true,awgs:[output(0,program),output(1,program.slice(0,2),{armed:false})]}));await frame();
    assert(!t.button('Write to card').disabled&&t.button('Write to card').textContent.endsWith('*'),'Write not ready while both compile');
    for(const words of ['Write to card','Trigger once','Trigger both','All off','Revert'])t.button(words).click();
-   equal(t.calls.slice(-5).map(c=>[c.action.replace('addr__editor_',''),c.awg]),[['write',undefined],['trigger_once',0],['trigger_both',undefined],['safe',undefined],['revert',undefined]],'commands');
+   equal(t.calls.slice(-5).map(c=>[c.command.replace('editor_',''),c.arguments.awg]),[['write',undefined],['trigger_once',0],['trigger_both',undefined],['safe',undefined],['revert',undefined]],'commands');
    assert(t.button('Trigger both').title.includes('DIO6'),'Trigger both names DIO6');
    assert(![...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Stop'),'a Stop button');
    assert(t.button('All off').classList.contains('destructive')&&t.button('Write to card').classList.contains('primary'),'roles');

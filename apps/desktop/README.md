@@ -111,8 +111,8 @@ errors), `wait`, `start_camera`, `stop_camera`, `stop_all`, `add_panel`,
 `configure` (semantic roles, display parameters, fit, size, binding,
 selectors, viewport, facet focus, thresholds), `focus`, `reset_view`, `fit`,
 `scope_step`, `pointer`, `close_panel`, `open`, `save`, and
-the workbench's apparatus/logic/board commands), each open device's own commands
-(`<instance>__<command>`, announced on the `GET /mcp` event stream), and recipes
+the workbench's apparatus/logic/board commands, with `device_query` and
+`device_command` for what an open device can do beside its fields), and recipes
 as prompts (`camera_roi_profile_fit`, `shot_history_facets`). A client's program
 reads a signal's data whole as a resource, `zlc://signal/<signal>?dataset=true`: the
 bytes of a NumPy archive like a saved Figure's, no file written and nothing in the

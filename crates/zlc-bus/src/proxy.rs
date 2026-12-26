@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -151,8 +151,6 @@ pub struct Proxy {
     directories: Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     client: Mutex<String>,
     attached: Mutex<Option<Attached>>,
-    /// Counts attachments: the event relay of an earlier one stops.
-    generation: Arc<AtomicU64>,
     forwarding: AtomicUsize,
     /// Writes one message to the client (stdout).
     notify: Arc<dyn Fn(&Value) + Send + Sync>,
@@ -165,8 +163,7 @@ const FAILED: i64 = -32603;
 
 impl Proxy {
     pub fn new(directories: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static, notify: Arc<dyn Fn(&Value) + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self { directories: Box::new(directories), client: Mutex::new("mcp-client".into()), attached: Mutex::new(None), generation: Arc::new(AtomicU64::new(0)),
-                        forwarding: AtomicUsize::new(0), notify })
+        Arc::new(Self { directories: Box::new(directories), client: Mutex::new("mcp-client".into()), attached: Mutex::new(None), forwarding: AtomicUsize::new(0), notify })
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -215,28 +212,9 @@ impl Proxy {
             "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": client}, "capabilities": {}}}), Duration::from_secs(10))?;
         if reply.get("error").is_some() { return Err(format!("The experiment refused the connection: {}", reply["error"])); }
         let session = session.ok_or("The experiment gave no session")?;
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.attached.lock().unwrap() = Some(Attached { record: record.clone(), session });
-        self.relay_tool_changes(record, generation);
+        *self.attached.lock().unwrap() = Some(Attached { record, session });
         (self.notify)(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         Ok(row)
-    }
-
-    /// The attached instrument's tool list changes (devices opened, closed) reach the client while it stays attached.
-    fn relay_tool_changes(&self, record: Record, generation: u64) {
-        let (notify, current) = (self.notify.clone(), self.generation.clone());
-        let _ = std::thread::Builder::new().name("zlc-mcp-events".into()).spawn(move || {
-            let address = record.url.trim_start_matches("http://").trim_end_matches("/mcp").to_owned();
-            let Ok(mut stream) = TcpStream::connect(&address) else { return };
-            let request = format!("GET /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n", record.token);
-            if stream.write_all(request.as_bytes()).is_err() { return; }
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { return };
-                if current.load(Ordering::Acquire) != generation { return; }
-                let Some(message) = line.strip_prefix("data: ").and_then(|data| serde_json::from_str::<Value>(data).ok()) else { continue };
-                if message["method"] == "notifications/tools/list_changed" { notify(&message); }
-            }
-        });
     }
 
     /// What the attached experiment answers, its refusal (code, words) as it gave it.

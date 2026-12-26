@@ -1101,9 +1101,9 @@ not called by a plugin: a draft query is handed it as its facts alone
 (`{"instance", "role", "facts", "native": true}`, the SDK's `DeviceFacts`), and a build
 as its key.
 
-## 8. Commands in the catalogue
+## 8. A device's own commands
 
-A type's `commands` are operator/AI actions, declared with their schema:
+A type's `commands` are operator/AI actions beside its tunable fields, declared with their schema:
 
 ```json
 {"name": "set_exposure", "summary": "Set the exposure time; returns the actual working point.",
@@ -1123,21 +1123,17 @@ reads and writes the operator's files as a local one does: for a read it sends
 `{name}`, and the reply is `{file: <bytes>, value: <the command's answer>}`, whose bytes the
 core writes in place of the file. The SDK hands the handler the parameter as the path of a
 private copy with that name: the file to read, or the file to write.
-`read_only` (SDK `Command(..., read_only=True)`) marks a command that only reads: a
-read-only MCP client (`--mcp-read-only`) is offered only those. When an instance opens, each command becomes one catalogue entry named
-`<instance>__<command>` with the `input_schema` the SDK generated
-from its `params` (section 2's field grammar). The core validates parameters
-against that schema and sends
-`command {name, params}` to the instance's lane; the reply is the tool result, which is an
-object: a reply that is none (a number, a list, nothing) stands in one as `result`.
-The catalogue changes when instances open and close (MCP `tools/list_changed`).
-UI and MCP use the same entries; there is no second plugin registry.
-Ids are not restricted (an instance is named as its apparatus names it, `n100_COM3`);
-the MCP tool name spells each part as an MCP name allows (`zlc_core::control::tool_name`):
-a part of letters, digits and single `_` of at most 24 characters stands as it is, any
-other becomes its letters and digits, `-` and an 8-hex hash of its exact text
-(`pump_laser_2-1f0c93ab__set_power`). The windows may also send `<id>__<command>` with
-the id as written.
+`read_only` (SDK `Command(..., read_only=True)`) marks a command that only reads.
+
+They are run by two catalogue entries, the same for a window, a client and a run, whatever is open:
+`device_command {device, command, arguments}` runs any of them, and `device_query` with the same
+arguments one that is `read_only`, so a client that may only look has those, and `wait_for` can
+watch one. `device_query {device}` alone lists what an open device has: each command's name, its
+summary, `reads` when it is `read_only`, and in `arguments` the `input_schema` the SDK generated
+from its `params` (section 2's field grammar). The core checks the arguments by those `params` and
+sends `command {name, params}` to the instance's lane; the reply is the answer, which a client is
+given in an object: one that is none (a number, a list, nothing) stands in it as `result`.
+Ids are not restricted: a device is named as its apparatus names it (`n100_COM3`).
 
 Tunable devices (v2's quartet `tunable_fields`/`tune`/`tunable_values`/
 `settings_provenance`) need no per-device commands: the SDK serves them as the

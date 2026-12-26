@@ -336,9 +336,9 @@ fn hovering(command: &Value) -> bool {
 /// The live document's views that may have changed made again (present.rs): the board's signal
 /// list while it has no panel, and the workbench's sections.
 fn build_live(due: &present::Due, state: &mut Value, workbench: &zlc_workbench::Workbench, runtime: &Runtime, bindings: &panels::Panels,
-              targets: &BTreeMap<String, Value>, tools: &remote::Tools) {
+              targets: &BTreeMap<String, Value>) {
     if due.signals { bindings.decorate(state, runtime, |signal| !archive::viewer_owned(signal)); }
-    if due.workbench { workbench_host::decorate(workbench, runtime, bindings, targets, tools, state); }
+    if due.workbench { workbench_host::decorate(workbench, runtime, bindings, targets, state); }
 }
 
 /// What is due told (present.rs). The live document goes to every page with each reply in turn
@@ -841,12 +841,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Workbench command {missing} is not in the catalogue").into());
     }
     let mut pending_targets: std::collections::BTreeMap<String, Value> = Default::default();
-    let tools: remote::Tools = Default::default();
+    // What a client that asks only whether the instrument answers is told while it closes.
+    let ending: Arc<std::sync::atomic::AtomicBool> = Default::default();
     presentation.mark(present::Owner::Workbench);
     let remote_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let root = workbench.workspace().root.clone();
     let (endpoint, connection_record) = remote::start_endpoint(move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
-        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, tools.clone(), root.clone(), runtime.clone())?;
+        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, ending.clone(), root.clone(), runtime.clone())?;
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
@@ -926,8 +927,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             windows.close(&kind);
                             if editor == windows::Editor::Slm { slm.forget(&device); }
                             editors.remove(&kind);
-                            if workbench.handles_command(&format!("{device}__editor_close")) {
-                                let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": format!("{device}__editor_close")}) });
+                            if workbench.device_has(&device, "editor_close") {
+                                let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "device_command", "device": device, "command": "editor_close"}) });
                             }
                             return Ok(());
                         }
@@ -951,7 +952,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
                     if !closing {
                         closing = true;
-                        tools.set_closing();
+                        ending.store(true, Ordering::Release);
                         builtin.stop_all();
                         pulse.shutdown();
                         queue.clear();
@@ -1008,14 +1009,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let origin = remote::take_origin(&mut command);
                     if let Some(spec) = zlc_bus::catalog::find(&action) {
                         spec.validate(&remote::parameters(&command)).map_err(|error| format!("Invalid {action}: {error}"))?;
-                    } else if workbench.handles_command(&action) {
                     } else if !origin.is_operator() {
                         return Err(format!("{action} is not a command remote clients can send"));
                     }
                     // An SLM Editor's window speaks of its picture and its file dialogs;
-                    // the device hears its own editor_* command (what an MCP client sends).
+                    // the device hears its own editor_* command, as from anyone (device_command).
                     let (action, mut command) = match action.as_str() {
-                        "slm_paint" => { crate::trace::point("slm.paint", || json!({"id": command["id"]})); let paint = slm.paint(&command)?; (paint["action"].as_str().unwrap_or("").to_owned(), paint) }
+                        "slm_paint" => { crate::trace::point("slm.paint", || json!({"id": command["id"]})); ("device_command".to_owned(), slm.paint(&command)?) }
                         "slm_file" => {
                             let device = command["device"].as_str().ok_or("Name the SLM")?.to_owned();
                             let file = command["file"].as_str().ok_or("Name the file action")?.to_owned();
@@ -1027,8 +1027,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                                               spec["save"] == true, data.join(spec["name"].as_str().unwrap_or("")), data);
                                 return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
                             };
-                            let named = format!("{device}__editor_{file}");
-                            (named.clone(), json!({"id": command["id"], "action": named, "path": path}))
+                            ("device_command".to_owned(), json!({"id": command["id"], "action": "device_command", "device": device, "command": format!("editor_{file}"), "arguments": {"path": path}}))
                         }
                         _ => (action, command),
                     };
@@ -1234,8 +1233,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 |logic, scope| logic.command(number, &action, &params, &origin, request, scope));
                         }
                     }
-                    if matches!(action.as_str(), "start_camera" | "stop_camera") || zlc_workbench::Workbench::handles(&action)
-                        || workbench.handles_command(&action) {
+                    if matches!(action.as_str(), "start_camera" | "stop_camera") || zlc_workbench::Workbench::handles(&action) {
                         if let Some((title, filter, save, start, home)) = workbench.file_dialog(&action).filter(|_| command["path"].is_null()) {
                             let ask = dialog::Ask::new(from.clone(), command);
                             // The save dialog asked before replacing a file: it may replace one not read in full.
@@ -1268,7 +1266,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let answered = workbench_replies(&mut workbench);
                         // A device command handed to its device changes nothing here until the device
                         // answers (an SLM Editor's paint stroke is one): no state goes out for it now.
-                        if answered.is_empty() && workbench.handles_command(&action) { return Ok(()); }
+                        if answered.is_empty() && action == "device_command" { return Ok(()); }
                         replies.extend(answered);
                         presentation.mark(present::Owner::Workbench);
                         for reply in replies { presentation.reply(reply); }
@@ -1924,7 +1922,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
                             let stale = presentation.take_stale();
-                            build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets, &tools);
+                            build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
                             answer(remote::get_state(&call.params, &accepted, &viewer_states(&viewers), |section| match section {
                                 StateSection::Pulse => Some(pulse.facts()),
                                 StateSection::Share => Some(share.state()),
@@ -2369,7 +2367,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         let now = std::time::Instant::now();
         if presentation.due(now, beat_turn && !closing) {
             let presented = present(presentation.take(now), &mut accepted, &mut windows, &mut remote_pending, &mut pulse,
-                |due, state| build_live(due, state, &workbench, &runtime, &bindings, &pending_targets, &tools),
+                |due, state| build_live(due, state, &workbench, &runtime, &bindings, &pending_targets),
                 |state| panel_ids(state).into_iter().chain(viewers.values().flat_map(|viewer| panel_ids(&viewer.state)))
                     .chain([pulse_host::PREVIEW_PANEL.to_owned()]).chain(slm.panels()).collect());
             if let Err(error) = presented { eprintln!("{}", json!({"type":"desktop-error","error":format!("Cannot present: {error}")})); }

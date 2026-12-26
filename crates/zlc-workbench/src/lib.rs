@@ -415,7 +415,7 @@ pub const COMMANDS: &[&str] = &[
     "list_plugins", "get_device_log", "estimate_node", "list_runs", "get_run", "read_layout", "list_recipes",
     "add_device", "remove_device", "edit_device", "edit_simulation", "use_template", "discover_devices", "add_discovered",
     "load_apparatus", "save_apparatus", "apply_devices", "close_device", "reconnect_device", "shut_down_devices", "restart_serial_port",
-    "read_device", "tune_device", "accept_device_risk", "publish_device",
+    "read_device", "tune_device", "device_query", "device_command", "accept_device_risk", "publish_device",
     "add_node", "rename_node", "edit_node", "check_node", "revert_node", "start_node", "stop_node", "remove_node", "answer_request",
     "order_panels", "rename_panel", "set_panel_interval", "set_panel_overlay", "publish_panel_outputs", "set_board",
     "save_layout", "load_layout", "clear_board", "run_recipe", "export_diagnostics", "set_diagnostics",
@@ -425,7 +425,7 @@ pub const COMMANDS: &[&str] = &[
 pub(crate) const LOG_LINES: usize = 2000;
 
 /// Commands that leave the result to a later plugin event.
-const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "reconnect_device", "discover_devices", "publish_device", "restart_serial_port",
+const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "device_query", "device_command", "reconnect_device", "discover_devices", "publish_device", "restart_serial_port",
     "read_layout", "load_layout", "save_layout", "load_apparatus", "save_apparatus", "export_diagnostics", "list_recipes", "run_recipe"];
 
 pub(crate) fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -512,13 +512,6 @@ impl Workbench {
     /// Apply one validated command. Its reply is queued for
     /// [`Workbench::take_replies`] under `request`, now or when the plugin answers.
     pub fn apply(&mut self, name: &str, params: &Value, origin: &Origin, request: u64, host: &mut dyn Host) {
-        if self.handles_command(name) {
-            if let Err(error) = self.run_device_command(name, params, request) {
-                zlc_core::journal::note("workbench", "refused", json!({"name": name, "request": request, "error": error}));
-                self.replies.push((request, Err(error)));
-            }
-            return self.refresh_stale_bundles(host);
-        }
         let result = self.dispatch(name, params, origin, request, host);
         if let Err(error) = &result { zlc_core::journal::note("workbench", "refused", json!({"name": name, "request": request, "error": error})); }
         match result {
@@ -616,6 +609,7 @@ impl Workbench {
                 self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, reread, Some(request)).map(|()| None)
             }
             "tune_device" => self.tune_device(params, request).map(|()| None),
+            "device_query" | "device_command" => self.device_command(params, name == "device_query", request),
             "accept_device_risk" => self.accept_device_risk(text(params, "device")?, params["accepted"].as_bool().unwrap_or(false)).map(Some),
             "publish_device" => self.publish_device(text(params, "device")?, params["published"].as_bool().ok_or("published is required")?, request).map(|()| None),
             "add_node" => self.add_node(params, host).map(Some),

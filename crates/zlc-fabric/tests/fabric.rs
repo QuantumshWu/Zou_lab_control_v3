@@ -88,10 +88,11 @@ fn a_published_device_serves_another_core_through_its_blocks_claims_and_safe_act
     assert_eq!(b.host.registry().owner_of(&owner(&frame.values)).unwrap(), std::process::id());
     drop((frame, reply));
     assert_eq!(b.host.spi("remote_echo", "get:opened_with", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!({"gain": 2.0}));
-    // Its commands are this core's catalogue entries.
-    assert_eq!(b.host.command("remote_echo__frame_total", &json!({"size": 4})).unwrap().value, json!(32));
+    // Its own commands run from here.
+    let command = |name: &str, params: serde_json::Value| b.host.call("remote_echo", "command", json!({"name": name, "params": params}), Duration::from_secs(10)).unwrap().value;
+    assert_eq!(command("frame_total", json!({"size": 4})), json!(32));
     // What it says for itself (a notice, its frame as a block) this core hears under its own name; the publisher does not.
-    assert_eq!(b.host.command("remote_echo__tell", &json!({"size": 3})).unwrap().value, json!(3));
+    assert_eq!(command("tell", json!({"size": 3})), json!(3));
     let (name, value, lent) = loop {
         match b.events.recv_timeout(Duration::from_secs(10)).expect("the device's notice") {
             HostEvent::Notice { instance, name, value, lent } => { assert_eq!(instance, "remote_echo"); break (name, value, lent); }
@@ -106,9 +107,9 @@ fn a_published_device_serves_another_core_through_its_blocks_claims_and_safe_act
     // Its files are this core's: what it writes lands here, what it reads comes from here (a block past 16 KB).
     let file = std::env::temp_dir().join(format!("zlc-fabric-files-{}", std::process::id())).join("kept.txt");
     let text = "remote ".repeat(4000);
-    assert_eq!(b.host.command("remote_echo__keep", &json!({"path": file, "text": text})).unwrap().value, json!(text.len()));
+    assert_eq!(command("keep", json!({"path": file, "text": text})), json!(text.len()));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-    assert_eq!(b.host.command("remote_echo__take", &json!({"path": file})).unwrap().value, json!(text));
+    assert_eq!(command("take", json!({"path": file})), json!(text));
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
 
     // A node of this core runs on it: frames out, a frame back in, published here without another copy.

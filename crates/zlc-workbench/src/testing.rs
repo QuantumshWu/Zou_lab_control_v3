@@ -150,7 +150,8 @@ pub fn catalog() -> Value {
          "capabilities": ["camera.adapter"], "parameters": [{"name": "exposure_seconds", "type": "float", "label": "Exposure", "default": 0.1, "minimum": 0.0}],
          "commands": [{"name": "editor_send", "summary": "Send the draft", "drives": true, "params": [], "input_schema": {"type": "object"}},
                       {"name": "editor_save", "summary": "Save the draft", "params": [{"name": "path", "type": "str", "label": "File", "required": true}],
-                       "input_schema": {"type": "object"}, "file": {"param": "path", "direction": "write"}}]},
+                       "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}, "file": {"param": "path", "direction": "write"}},
+                      {"name": "editor_state", "summary": "The draft", "read_only": true, "params": [], "input_schema": {"type": "object", "properties": {}}}]},
         {"type_id": "sequencer.virtual", "kind": "device", "family": "sequencer", "label": "Virtual sequencer", "simulation": true,
          "capabilities": ["sequencer.streamer"], "physical_outputs": [{"name": "mot_coils"}], "parameters": []},
         {"type_id": "camera_measurement", "kind": "node", "label": "Camera measurement", "parameters": [
@@ -349,9 +350,9 @@ mod tests {
         let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "mot_camera", "field": "exposure_seconds", "value": 0.2}));
         assert!(refused.unwrap_err().contains("exposure_seconds: Protected by camera_measurement"));
         // A command that drives a claimed device is refused (v2 DeviceUseBusy); one that edits its draft is not, its file the workspace's.
-        let busy = apply(&mut workbench, &mut host, "mot_camera__editor_send", json!({}));
+        let busy = apply(&mut workbench, &mut host, "device_command", json!({"device": "mot_camera", "command": "editor_send"}));
         assert_eq!(busy.unwrap_err(), "device is in use by camera_measurement");
-        workbench.apply("mot_camera__editor_save", &json!({"path": "data/draft.json"}), &Origin::Operator, 2, &mut host);
+        workbench.apply("device_command", &json!({"device": "mot_camera", "command": "editor_save", "arguments": {"path": "data/draft.json"}}), &Origin::Operator, 2, &mut host);
         let (op, _, params) = calls.borrow().2.last().cloned().unwrap();
         assert_eq!((op.as_str(), params["name"].as_str()), ("command", Some("editor_save")));
         assert_eq!(params["params"]["path"], json!(root.join("data/draft.json").display().to_string()));
@@ -980,20 +981,30 @@ mod tests {
         }
         assert_eq!(workbench.apparatus.draft[0].parameters["exposure_seconds"], json!(0.1), "a refused value is at its default");
         assert_eq!(workbench.apparatus.simulation["seed"], 3);
-        // Open, each command has an MCP tool name; the windows' `<id>__<command>` with the id as written reaches it too.
+        // Open, each has its type's commands, run by the device's id as it is written.
         apply(&mut workbench, &mut host, "apply_devices", json!({})).unwrap();
         for device in ["n100_COM3", "pump laser #2", "sequencer"] { event(&mut workbench,Event::Opened { instance: device.into(), working_point: json!({}) }, &mut host); }
-        let pump = zlc_core::control::tool_word("pump laser #2");
-        assert!(pump.starts_with("pump_laser_2-"), "{pump}");
-        let tools: Vec<String> = workbench.plugin_tools().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(tools, ["n100_COM3__editor_send".to_owned(), "n100_COM3__editor_save".into(), format!("{pump}__editor_send"), format!("{pump}__editor_save")]);
-        assert_eq!(workbench.device_rows()[1]["commands"], json!(tools[2..]));
-        for name in [format!("{pump}__editor_send"), "pump laser #2__editor_send".into(), "n100_COM3__editor_send".into()] {
-            workbench.apply(&name, &json!({}), &Origin::Operator, 9, &mut host);
-            assert!(workbench.take_replies().is_empty(), "{name} goes to its device");
+        assert_eq!(workbench.device_rows()[1]["commands"], json!(["editor_send", "editor_save", "editor_state"]));
+        let mut ask = |workbench: &mut Workbench, name: &str, params: Value| { workbench.apply(name, &params, &Origin::Operator, 9, &mut host); workbench.take_replies().pop().map(|(_, answer)| answer) };
+        // Which there are is known here; one is run by its device, which answers.
+        assert_eq!(ask(&mut workbench, "device_query", json!({"device": "pump laser #2"})).unwrap().unwrap(), json!({"device": "pump laser #2", "commands": [
+            {"command": "editor_send", "summary": "Send the draft"},
+            {"command": "editor_save", "summary": "Save the draft", "arguments": {"type": "object", "properties": {"path": {"type": "string"}}}},
+            {"command": "editor_state", "summary": "The draft", "reads": true}]}));
+        for (name, device, command) in [("device_command", "pump laser #2", "editor_send"), ("device_query", "n100_COM3", "editor_state"), ("device_command", "n100_COM3", "editor_state")] {
+            assert!(ask(&mut workbench, name, json!({"device": device, "command": command})).is_none(), "{command} goes to its device");
         }
         let sent: Vec<String> = calls.borrow().0.iter().filter(|call| call.ends_with(" command")).map(|call| call.rsplit_once(' ').unwrap().0.rsplit_once(' ').unwrap().0.to_owned()).collect();
-        assert_eq!(sent, ["call pump laser #2", "call pump laser #2", "call n100_COM3"]);
+        assert_eq!(sent, ["call pump laser #2", "call n100_COM3", "call n100_COM3"]);
+        // A query changes nothing; what a device does not have, or a command does not take, is said.
+        for (name, params, why) in [("device_query", json!({"device": "n100_COM3", "command": "editor_send"}), "editor_send does not only read; device_command runs it"),
+                                    ("device_command", json!({"device": "n100_COM3", "command": "fire"}), "n100_COM3 has no command \"fire\"; it has editor_send, editor_save, editor_state"),
+                                    ("device_command", json!({"device": "sequencer", "command": "fire"}), "sequencer has no commands of its own"),
+                                    ("device_command", json!({"device": "seq/1", "command": "fire"}), "seq/1 is not open"),
+                                    ("device_command", json!({"device": "n100_COM3", "command": "editor_send", "arguments": {"now": true}}), "editor_send: unknown authoring fields: [\"now\"]"),
+                                    ("device_command", json!({"device": "n100_COM3", "command": "editor_save"}), "editor_save: File must be filled in")] {
+            assert_eq!(ask(&mut workbench, name, params).unwrap().unwrap_err(), why);
+        }
         // An id v2 accepts is accepted when added; a file that is not an apparatus is said on the line.
         apply(&mut workbench, &mut host, "add_device", json!({"type_id": "sequencer.virtual", "instance_id": "n100_COM4"})).unwrap();
         assert!(apply(&mut workbench, &mut host, "add_device", json!({"type_id": "sequencer.virtual", "instance_id": " x"})).unwrap_err().contains("surrounding space"));
@@ -1623,7 +1634,7 @@ mod tests {
         assert_eq!(apply(&mut workbench, &mut host, "apply_devices", json!({})).unwrap_err(), "device changes did not apply: device is in use by PulseGUI");
         assert_eq!(apply(&mut workbench, &mut host, "close_device", json!({"device": "sequencer"})).unwrap_err(),
                    "device changes did not apply: device is in use by PulseGUI");
-        assert_eq!(apply(&mut workbench, &mut host, "mot_camera__editor_send", json!({})).unwrap_err(), "device is in use by PulseGUI");
+        assert_eq!(apply(&mut workbench, &mut host, "device_command", json!({"device": "mot_camera", "command": "editor_send"})).unwrap_err(), "device is in use by PulseGUI");
         assert!(!calls.borrow().0.iter().any(|call| call.starts_with("close") || call.starts_with("publish")), "{:?}", calls.borrow().0);
     }
 

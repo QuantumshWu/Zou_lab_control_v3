@@ -158,7 +158,7 @@ What could be added stands in sections of its own, for the choosers that offer i
  "error": null | "text",
  "claimed_by": [{"node_id": "camera_measurement", "run": "camera_measurement#2", "protected_fields": ["exposure"]}],
  "physical_outputs": [{"name": "mot_coils", "class": "coil"}],
- "commands": ["mot_camera__snap"],                 // its catalogue entries (PLUGIN_PROTOCOL §8)
+ "commands": ["editor_open", "editor_send"],       // its own, while it is open: device_command runs one, device_query says what each does and takes
  "device_info": {...} | null,                      // what the open device says of itself: maker, model, serial number, firmware
  "fields": [TunableField...] | null,               // live Device Control, once read (§3.7)
  "form": {"controls": [Control...],                // its settings page: `parameters` as fields
@@ -403,7 +403,8 @@ PLUGIN_PROTOCOL §8).
 | `tune_device` | `device`, `field`, `value`, `unit?` | control | Device Control Apply of one field (`value` in `unit`, else the field's own); the reply holds the readback in that unit, and the field's row, where it is read in that unit, shows it with the reply. What else the tune moved (a limit, a coupled field) follows once the device has said it. Refused when protected by a claim, or claimed and not `live_write`, or claimed without the operator's risk acceptance; a claimed device whose fields nobody has read is asked for them first, as only it says which are live-safe and coupled. So nothing has to be read before a tune, nor again after it. |
 | `accept_device_risk` | `device`, `accepted` | control | Device Control's Accept risk: allow tuning unprotected live-safe fields of a device a run claims (bound to that claim). |
 | `publish_device` | `device`, `published` | control | Remote on (v2's switch): hand an open device to the other bench computers, or take it back. Refused for a device a run holds and for a `remote.device` row (a relay loop). Shut down withdraws first. |
-| `<instance>__<command>` | the command's fields | the declared `read_only`, else control | Device commands (PLUGIN_PROTOCOL §8); entries appear while the instance is open. |
+| `device_query` | `device`, `command?`, `arguments?` | read | Without `command`: the open device's own commands (PLUGIN_PROTOCOL §8), `{device, commands: [{command, summary, reads?, arguments?}]}`, answered at once. With one that is declared `read_only`: what the device answers. |
+| `device_command` | `device`, `command`, `arguments?` | control | Run one of an open device's own commands (a stage's `home`, an SLM's `editor_send`): Device Control's buttons and the editors' windows send these too. A file it names is the workspace's when relative. Refused when the device has no such command (naming those it has), for an argument it does not take, for a published device, and while anyone uses the device when it is declared `drives`. |
 
 ### 4.3 Logic (v2 Task Console rows and editors)
 | Command | Parameters | Access | v2 action → effect |
@@ -656,8 +657,7 @@ written off the turn too, and `get_run` answers the record it wrote.
 
 `crates/zlc-workbench`: the model, admission, layout/apparatus/run-directory codecs,
 the `Plugins` trait; pure Rust, tested without a window. `crates/zlc-bus`: the
-catalogue entries above, and the MCP endpoint, which also lists each open device's
-`<instance>__<command>` tools and announces changes on its `GET /mcp` event stream.
+catalogue entries above, and the MCP endpoint.
 `crates/zlc-desktop`: routes these commands to the workbench on its event loop
 (`main.rs`), drives the plugin host and forwards its facts (`workbench_host.rs`),
 and adds the state sections to every `state` message.

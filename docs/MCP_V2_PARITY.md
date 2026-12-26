@@ -51,7 +51,7 @@ Status: **present** (v3 had it), **added** (this line), **different** (deliberat
 | `lab_device_action(open / refresh / unit / apply)` | Device Control. | `read_device {device, units?}` / `tune_device` / `accept_device_risk`. | present |
 | `lab_pulse(open / inspect / fire / stop, device_id, path)` | The bound Pulse Editor. | `pulse_open` / `pulse_state` / `pulse_fire` / `pulse_stop`. | present |
 | `lab_batch(calls ≤16, 30 s)` | Already-decided calls in order with `expect`; `{"$result": [i, ...path]}` reads an earlier reply; stops at the first error/refusal/unmet wait; no rollback or replay. | `batch {calls}`: the same rules over the catalogue (control class). | added |
-| `lab_handles`, `lab_api`, `lab_call`, `lab_intent` (developer profile) | Reflection over the live Python owners' public methods and Qt signals. | — | different: v3 has no second path (WORKBENCH_COMMANDS §8.2); every owner action is a schema'd command, device methods a plugin declares are `<instance>__<command>` tools |
+| `lab_handles`, `lab_api`, `lab_call`, `lab_intent` (developer profile) | Reflection over the live Python owners' public methods and Qt signals. | — | different: v3 has no second path (WORKBENCH_COMMANDS §8.2); every owner action is a schema'd command, device methods a plugin declares are run by `device_command` |
 | proxy `lab_connections` | List this workspace's running experiments and which are live, without tokens. | `zlc-mcp` (stdio entry point) `list_connections`: every running instrument on this computer (pid, url, workspace, control, live), never a token. | added |
 | proxy `lab_connect(connection)` | Attach the AI connection to one running experiment; tool list changes. | `zlc-mcp` `connect {connection}`; `notifications/tools/list_changed` follows. | added |
 | `--client-config codex/claude` | Print the client registration. | `zlc-mcp --client-config claude/codex`. | added |
@@ -109,7 +109,7 @@ Endpoint rules, 4 rows: 2 present, 2 different (command paths outside the worksp
    Send, adopt the device phase, Target and Science Context load/save) has no v3 equivalent: line D removed the
    1811-line Qt editor as a device↔application coupling and no line ported its functions, so there is neither a
    window nor a command for them (a Science Context can only come from a previous `slm_feedback` run). The
-   v3 shape is SLM device commands (`<instance>__<command>`, PLUGIN_PROTOCOL §8; the solver is
+   v3 shape is SLM device commands (PLUGIN_PROTOCOL §8; the solver is
    `zlc_atom/devices/slm/solver.py`) plus a TS view; an AI then reaches them through the catalogue unchanged.
 2. Window names for `get_window_image`/`save_image`/`show_window` are what `windows::Kind::parse` knows on
    this branch (the four v2 windows); the per-device Control/Log, per-Figure and review windows on other

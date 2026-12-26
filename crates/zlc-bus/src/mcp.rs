@@ -30,9 +30,6 @@ pub struct ToolOutput { pub json: Value, pub png: Option<Vec<u8>> }
 pub trait Host: Send + Sync + 'static {
     /// Run one validated command for `origin`.
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String>;
-    /// Commands open plugin instances add (`<instance>__<command>`, PLUGIN_PROTOCOL §8), as
-    /// MCP tool rows (`annotations.readOnlyHint` says which only read); the instrument validates these itself.
-    fn tools(&self) -> Vec<Value> { Vec::new() }
     /// Facts about the instrument that never wait for it (`health`, connection records): workspace, closing.
     fn identity(&self) -> Value { json!({}) }
     /// All of what `read` names, at once, as a saved Figure's archive holds its data (`.npz`).
@@ -46,18 +43,10 @@ pub struct Caller { pub host: Arc<dyn Host>, pub control: bool, client: String, 
 impl Caller {
     /// A command as the client sent it.
     pub fn dispatch(&self, name: &str, arguments: Value) -> Result<ToolOutput, String> {
-        match catalog::find(name) {
-            Some(spec) => {
-                spec.validate(&arguments).map_err(|error| format!("invalid arguments for {name}: {error}"))?;
-                if !self.control && !spec.read_only { return Err(format!("{name} changes the instrument. {READ_ONLY}")); }
-                if spec.endpoint { return crate::compose::run(self, name, arguments); }
-            }
-            None => match self.host.tools().into_iter().find(|tool| tool["name"] == name) {
-                Some(tool) if !self.control && !reads(&tool) => return Err(format!("{name} changes the instrument. {READ_ONLY}")),
-                Some(_) => {}
-                None => return Err(format!("unknown tool {name:?}")),
-            },
-        }
+        let spec = catalog::find(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
+        spec.validate(&arguments).map_err(|error| format!("invalid arguments for {name}: {error}"))?;
+        if !self.control && !spec.read_only { return Err(format!("{name} changes the instrument. {READ_ONLY}")); }
+        if spec.endpoint { return crate::compose::run(self, name, arguments); }
         self.instrument(name, arguments)
     }
 
@@ -106,26 +95,10 @@ the parameters with uncertainties; get_panel_image to confirm the fit drawn on t
 ];
 
 #[derive(Default)]
-struct Sessions { clients: Mutex<BTreeMap<String, String>>, next: AtomicU64, streams: Mutex<Vec<TcpStream>>,
-                  in_flight: AtomicU64, answered: Mutex<Option<Instant>> }
-
-/// Tells clients holding a notification stream (`GET /mcp`) that the tool list changed.
-#[derive(Clone)]
-pub struct Notifier(Arc<Sessions>);
-
-impl Notifier {
-    pub fn tools_changed(&self) {
-        let event = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
-        self.0.streams.lock().unwrap().retain_mut(|stream| stream.write_all(event).and_then(|()| stream.flush()).is_ok());
-    }
-}
+struct Sessions { clients: Mutex<BTreeMap<String, String>>, next: AtomicU64, in_flight: AtomicU64, answered: Mutex<Option<Instant>> }
 
 /// A running endpoint; dropping it stops accepting connections.
-pub struct Server { pub address: SocketAddr, pub token: String, pub control: bool, stop: Arc<AtomicBool>, worker: Option<std::thread::JoinHandle<()>>, sessions: Arc<Sessions> }
-
-impl Server {
-    pub fn notifier(&self) -> Notifier { Notifier(self.sessions.clone()) }
-}
+pub struct Server { pub address: SocketAddr, pub token: String, pub control: bool, stop: Arc<AtomicBool>, worker: Option<std::thread::JoinHandle<()>> }
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -140,8 +113,7 @@ pub fn serve(host: Arc<dyn Host>, control: bool, port: u16, token: String) -> st
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let address = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let sessions = Arc::new(Sessions::default());
-    let (flag, secret, shared) = (stop.clone(), token.clone(), sessions.clone());
+    let (flag, secret, shared) = (stop.clone(), token.clone(), Arc::new(Sessions::default()));
     let worker = std::thread::Builder::new().name("zlc-mcp".into()).spawn(move || {
         for stream in listener.incoming() {
             if flag.load(Ordering::Acquire) { break; }
@@ -152,7 +124,7 @@ pub fn serve(host: Arc<dyn Host>, control: bool, port: u16, token: String) -> st
             });
         }
     })?;
-    Ok(Server { address, token, control, stop, worker: Some(worker), sessions })
+    Ok(Server { address, token, control, stop, worker: Some(worker) })
 }
 
 struct Request { method: String, path: String, headers: BTreeMap<String, String>, body: Vec<u8> }
@@ -214,14 +186,7 @@ fn connection(stream: TcpStream, host: &Arc<dyn Host>, control: bool, sessions: 
                 respond(&mut writer, "200 OK", &[], b"")?;
                 continue;
             }
-            // The server's notification stream: kept open, written when the tool list changes.
-            "GET" if request.headers.get("accept").is_some_and(|accept| accept.contains("text/event-stream")) => {
-                writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n")?;
-                writer.flush()?;
-                sessions.streams.lock().unwrap().push(writer);
-                return Ok(());
-            }
-            _ => { respond(&mut writer, "405 Method Not Allowed", &[("Allow", "GET, POST, DELETE".into())], b"")?; continue; }
+            _ => { respond(&mut writer, "405 Method Not Allowed", &[("Allow", "POST, DELETE".into())], b"")?; continue; }
         }
         let message: Value = match serde_json::from_slice(&request.body) {
             Ok(message) => message,
@@ -274,7 +239,7 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
         }
         "tools/list" => Ok(json!({"tools": COMMANDS.iter().filter(|spec| control || spec.read_only).map(|spec| json!({
             "name": spec.name, "description": spec.summary, "inputSchema": spec.input_schema(),
-            "annotations": {"readOnlyHint": spec.read_only}})).chain(host.tools().into_iter().filter(|tool| control || reads(tool))).collect::<Vec<_>>()})),
+            "annotations": {"readOnlyHint": spec.read_only}})).collect::<Vec<_>>()})),
         "tools/call" => Ok(tool_result(caller.dispatch(params["name"].as_str().unwrap_or(""),
                                                        params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}))))),
         "resources/read" => read_resource(params["uri"].as_str().unwrap_or(""), &caller).map_err(|error| (-32002, error)),
@@ -296,8 +261,6 @@ pub(crate) fn answered(id: Value, result: Result<Value, (i64, String)>) -> Value
 
 /// What a read-only endpoint tells its clients.
 const READ_ONLY: &str = "This endpoint is read-only: the instrument was started with --mcp-read-only, so only the tools that read are offered.";
-
-fn reads(tool: &Value) -> bool { tool["annotations"]["readOnlyHint"] == true }
 
 /// What this endpoint, and `zlc-mcp` before it, offers a client.
 pub(crate) fn capabilities() -> Value { json!({"tools": {"listChanged": true}, "prompts": {}, "resources": {}}) }
@@ -550,12 +513,8 @@ mod tests {
     /// An instrument whose device answers a number, a list or nothing, and which holds the data of one signal.
     struct Counter;
     impl Host for Counter {
-        fn call(&self, _: Origin, name: &str, _: Value) -> Result<ToolOutput, String> {
-            Ok(ToolOutput { json: match name { "counter__read" => json!(5), "counter__gates" => json!([0.1, 0.2]), _ => Value::Null }, png: None })
-        }
-        fn tools(&self) -> Vec<Value> {
-            [("counter__read", true), ("counter__gates", true), ("counter__clear", false)].map(|(name, reads)|
-                json!({"name": name, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": reads}})).into()
+        fn call(&self, _: Origin, _: &str, params: Value) -> Result<ToolOutput, String> {
+            Ok(ToolOutput { json: match params["command"].as_str() { Some("read") => json!(5), Some("gates") => json!([0.1, 0.2]), _ => Value::Null }, png: None })
         }
         fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> {
             if read.signal != "@logic/camera 1/frames" { return Err(format!("{} has not published", read.signal)); }
@@ -567,12 +526,12 @@ mod tests {
     fn a_reply_is_an_object_whatever_a_command_answers() {
         let server = serve(Arc::new(Counter), true, 0, "secret".into()).unwrap();
         let session = session(server.address);
-        let gates = call(server.address, &session, 2, "counter__gates", json!({}));
+        let gates = call(server.address, &session, 2, "device_query", json!({"device": "counter", "command": "gates"}));
         assert_eq!(gates["structuredContent"], json!({"result": [0.1, 0.2]}));
         assert_eq!(gates["content"][0]["text"], r#"{"result":[0.1,0.2]}"#, "the same, as text");
-        assert_eq!(call(server.address, &session, 3, "counter__clear", json!({}))["structuredContent"], json!({"result": null}));
+        assert_eq!(call(server.address, &session, 3, "device_command", json!({"device": "counter", "command": "clear"}))["structuredContent"], json!({"result": null}));
         // What the client is told is what the endpoint's own commands read.
-        let seen = call(server.address, &session, 4, "wait_for", json!({"tool": "counter__read", "path": ["result"], "equals": 5}));
+        let seen = call(server.address, &session, 4, "wait_for", json!({"tool": "device_query", "arguments": {"device": "counter", "command": "read"}, "path": ["result"], "equals": 5}));
         assert_eq!(seen["structuredContent"], json!({"matched": true, "timed_out": false, "result": {"result": 5}}));
     }
 

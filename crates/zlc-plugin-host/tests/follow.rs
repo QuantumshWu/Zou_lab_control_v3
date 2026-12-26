@@ -72,7 +72,7 @@ impl Bench {
     fn end(&self, run: Generation) -> Generation { self.runtime.seal(&run, json!({"status": "completed"})).unwrap(); run }
     fn output(&self) -> Follower { self.runtime.follow(DOUBLED, false, ReadMode::Event, DeliveryPolicy::Follow, Start::Next).unwrap() }
     fn next(&self, timeout: Duration) -> Option<HostEvent> {
-        loop { match self.events.recv_timeout(timeout) { Ok(HostEvent::CatalogChanged) => {} answer => return answer.ok() } }
+        self.events.recv_timeout(timeout).ok()
     }
     /// The order and the run of the next round.
     fn followed(&self) -> (u64, String) {

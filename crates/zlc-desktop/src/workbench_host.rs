@@ -135,17 +135,14 @@ fn journal_reports(state: &Value) {
     if *said != text { zlc_core::journal::note("app", "report", reports); *said = text; }
 }
 
-/// Put the workbench sections into a state message, and publish the open
-/// devices' commands as MCP tools.
-pub fn decorate(workbench: &Workbench, runtime: &Runtime, bindings: &Panels, targets: &BTreeMap<String, Value>,
-                tools: &crate::remote::Tools, state: &mut Value) {
+/// Put the workbench sections into a state message.
+pub fn decorate(workbench: &Workbench, runtime: &Runtime, bindings: &Panels, targets: &BTreeMap<String, Value>, state: &mut Value) {
     let _span = crate::trace::span("workbench.decorate", || json!({}));
     let view = View { signals: signals(runtime), panels: panel_contents(bindings, state, targets) };
     workbench.decorate(state, &view);
     // How much recent data is kept for a diagnostics archive, and how far back it goes.
     state["diagnostics"] = crate::recent_export::state(runtime);
     journal_reports(state);
-    tools.publish(workbench.plugin_tools());
 }
 
 /// What the workbench asks of plugins, carried out in the plugin host's
@@ -461,7 +458,7 @@ impl Builtin {
             }
             HostEvent::Request { run: hosted, ticket, op, params, origin, lent, .. } => self.request(ours, hosted, ticket, &op, params, origin, lent),
             // A device's own facts are its window's (main.rs gives them to slm_host).
-            HostEvent::CatalogChanged | HostEvent::Notice { .. } => Vec::new(),
+            HostEvent::Notice { .. } => Vec::new(),
             HostEvent::DeviceLog { instance, line } => vec![Event::Log { instance, line }],
             HostEvent::Disconnected { instance, call, error } => vec![Event::Disconnected { instance, call, error }],
             HostEvent::Reconnected { instance, changed } => vec![Event::Reconnected { instance, changed }],

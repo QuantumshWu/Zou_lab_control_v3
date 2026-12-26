@@ -158,8 +158,8 @@ impl SlmHost {
             let (Some(x), Some(y)) = (point[0].as_f64(), point[1].as_f64()) else { continue };
             if let Ok(at) = axis.canonical_from_normalized(x, y) { points.push(json!({"x": at.x, "y": at.y})); }
         }
-        Ok(json!({"id": command["id"], "action": format!("{device}__editor_paint"), "mode": command["mode"], "stroke": command["stroke"],
-                  "intensity": command["intensity"], "points": points}))
+        Ok(json!({"id": command["id"], "action": "device_command", "device": device, "command": "editor_paint",
+                  "arguments": {"mode": command["mode"], "stroke": command["stroke"], "intensity": command["intensity"], "points": points}}))
     }
 
     /// What the window's file action asks (v2 _choose): save or open, the offered name, the filter.

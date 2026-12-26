@@ -110,12 +110,12 @@ class SlmEditorWindow {
         this.root.append(this.tabs.root);
         this.tabs.root.classList.add("slm-tabs");
         // v2: the editor is opened (or raised) by its window; its draft is the device's.
-        ctx.transport.send({ action: `${device}__editor_open` }, "Opening the SLM Editor…");
+        ctx.transport.send({ action: "device_command", device, command: "editor_open" }, "Opening the SLM Editor…");
         board.interactive = false;
     }
     send(name, params, feedback) {
         this.refusal = "";
-        return this.ctx.transport.send({ action: `${this.device}__editor_${name}`, ...params }, feedback);
+        return this.ctx.transport.send({ action: "device_command", device: this.device, command: `editor_${name}`, arguments: params }, feedback);
     }
     // ------------------------------------------------------------- building
     build(catalog) {
@@ -241,7 +241,7 @@ class SlmEditorWindow {
             values[name] = entry.box.value;
         this.refusal = "";
         // v2 hides the popup once the preset is accepted; a refused one stays open with its error.
-        this.ctx.transport.request({ action: `${this.device}__editor_preset`, ...values }, "Applying the preset…")
+        this.ctx.transport.request({ action: "device_command", device: this.device, command: "editor_preset", arguments: values }, "Applying the preset…")
             .then(() => this.presetPopup?.close(), () => { });
     }
     file(action) {

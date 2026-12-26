@@ -7,6 +7,7 @@
 //! state, the runtime and the last accepted front of each panel.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -27,31 +28,15 @@ pub type Reply = mpsc::Sender<Result<ToolOutput, String>>;
 /// One tool call travelling into the event loop.
 pub struct RemoteCall { pub origin: Origin, pub name: String, pub params: Value, pub reply: Reply }
 
-/// What the event loop publishes for the endpoint: the tools open plugin instances
-/// add (a change is announced to clients holding a notification stream), and
-/// whether the instrument is closing.
-#[derive(Default)]
-pub struct ToolList { list: Mutex<Vec<Value>>, notifier: std::sync::OnceLock<mcp::Notifier>, closing: std::sync::atomic::AtomicBool }
-pub type Tools = Arc<ToolList>;
-
-impl ToolList {
-    pub fn publish(&self, tools: Vec<Value>) {
-        let changed = self.list.lock().map(|mut list| if *list != tools { *list = tools; true } else { false }).unwrap_or(false);
-        if changed { if let Some(notifier) = self.notifier.get() { notifier.tools_changed(); } }
-    }
-    pub fn set_closing(&self) { self.closing.store(true, std::sync::atomic::Ordering::Release); }
-}
-
 /// The longest a wait may watch (v2 `lab_wait`).
 pub const WAIT_SECONDS: f64 = 1800.0;
 
-struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, tools: Tools, root: PathBuf, runtime: Runtime }
+/// `ending`: whether the instrument is closing.
+struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime }
 
 impl Host for DesktopHost {
-    fn tools(&self) -> Vec<Value> { self.tools.list.lock().map(|tools| tools.clone()).unwrap_or_default() }
     fn identity(&self) -> Value {
-        let closing = self.tools.closing.load(std::sync::atomic::Ordering::Acquire);
-        json!({"workspace": self.root, "service": if closing { "closing" } else { "running" }})
+        json!({"workspace": self.root, "service": if self.ending.load(Ordering::Acquire) { "closing" } else { "running" }})
     }
     fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> { crate::readers::signal_archive(&self.runtime, read) }
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
@@ -75,7 +60,7 @@ impl Host for DesktopHost {
 
 /// Start the loopback endpoint and record where it is, its token and whether
 /// clients may change anything (`control`, v2 `control_enabled`).
-pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, tools: Tools, root: PathBuf, runtime: Runtime)
+pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
                       -> Result<(mcp::Server, PathBuf), String> {
     // The token and this instrument's connection record, in the checkout's .local\mcp.
     let directory = zlc_bus::proxy::records_directory();
@@ -90,11 +75,10 @@ pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + '
         .unwrap_or_else(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
     let port: u16 = std::env::var("ZLC_V3_MCP_PORT").ok().and_then(|text| text.parse().ok()).unwrap_or(8767);
     let workspace = root.display().to_string();
-    let host: Arc<dyn Host> = Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), tools: tools.clone(), root, runtime });
+    let host: Arc<dyn Host> = Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime });
     let server = mcp::serve(host.clone(), control, port, token.clone())
         .or_else(|_| mcp::serve(host, control, 0, token.clone()))
         .map_err(|error| format!("MCP endpoint: {error}"))?;
-    let _ = tools.notifier.set(server.notifier());
     let url = format!("http://{}/mcp", server.address);
     std::fs::write(&record, serde_json::to_string_pretty(&json!({"url": url, "token": token, "pid": std::process::id(), "control_enabled": control,
         "register": format!("claude mcp add --transport http zlc {url} --header \"Authorization: Bearer {token}\""),
@@ -260,7 +244,7 @@ fn panel_ids(accepted: &Value) -> BTreeSet<String> {
 pub fn pending(call: &RemoteCall, accepted: &Value) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), panels_before: panel_ids(accepted),
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
-        workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.contains("__") || call.name.starts_with("pulse_") || call.name == "get_fit",
+        workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
         save: call.name == "save" }
 }
 

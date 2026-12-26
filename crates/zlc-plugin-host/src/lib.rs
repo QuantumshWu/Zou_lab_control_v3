@@ -24,7 +24,6 @@ mod native_input;
 mod outgoing;
 mod process;
 pub mod services;
-pub mod schema;
 pub mod wire;
 pub mod workers;
 
@@ -223,8 +222,6 @@ pub enum HostEvent {
     /// `run.fit`, `run.acquire` or `core` (a catalogue command, under the run's origin). Answer with
     /// `respond(ticket, ..)`; `lent` holds the blocks the request's arrays are on.
     Request { instance: String, run: String, ticket: u64, op: String, params: Value, origin: Origin, lent: Lent },
-    /// Plugin commands appeared or disappeared (MCP `tools/list_changed`).
-    CatalogChanged,
     /// An open device told the core a fact of its own (`device.notice`, outside any
     /// request: an SLM Editor's draft solved); `lent` holds its arrays' blocks.
     Notice { instance: String, name: String, value: Value, lent: Lent },
@@ -317,19 +314,6 @@ impl Lent {
     pub fn array(&self, reference: &Value) -> Result<wire::Array, String> { wire::array(reference, &self.0) }
     /// One complete dataset of the request (`zlc_plugin.figures.dataset_to_wire`).
     pub fn dataset(&self, dataset: &Value) -> Result<wire::Dataset, String> { wire::decode_dataset(dataset, &self.0) }
-}
-
-/// A plugin command as a catalogue entry (§8).
-#[derive(Clone, Debug)]
-pub struct PluginCommand {
-    /// Its tool name, `<instance>__<command>` (`zlc_core::control::tool_name`).
-    pub name: String,
-    pub instance: String,
-    pub command: String,
-    pub summary: String,
-    /// Only reads (offered to a read-only MCP client).
-    pub read_only: bool,
-    pub input_schema: Value,
 }
 
 /// What a node run is given at Start.
@@ -973,7 +957,7 @@ impl PluginHost {
         self.inner.call(instance, "spi", json!({"method": method, "args": args, "kwargs": kwargs}), deadline)
     }
 
-    /// Any instance operation (`fields`, `tune`, `values`, `query`, `configure`, `reconnect`).
+    /// Any instance operation (`fields`, `tune`, `values`, `command`, `query`, `configure`, `reconnect`).
     pub fn call(&self, instance: &str, op: &str, params: Value, deadline: Duration) -> Result<Reply, CallError> {
         let _request = if op == "reconnect" { self.admit_reconnect(instance)? } else { self.admit_local(instance, false)? };
         // What the core asks of a plugin instance: the operation and, for a device method, which.
@@ -1005,24 +989,6 @@ impl PluginHost {
             Serving::Process(process) => process.snapshot(instance, units, deadline).map(|reply| reply.message["ok"].clone()),
             Serving::Remote(endpoint) => endpoint.request("snapshot", params, Vec::new(), deadline).map(|reply| reply.value),
         }
-    }
-
-    /// The catalogue entries of every open instance's commands.
-    pub fn commands(&self) -> Vec<PluginCommand> {
-        let state = self.inner.state.lock().unwrap();
-        state.instances.iter().flat_map(|(instance, entry)| entry.descriptor.commands.iter().map(move |command| PluginCommand {
-            name: zlc_core::control::tool_name(instance, &command.name), instance: instance.clone(), command: command.name.clone(),
-            summary: command.summary.clone(), read_only: command.read_only,
-            input_schema: command.input_schema.clone() })).collect()
-    }
-
-    /// Run one plugin command: its schema first.
-    pub fn command(&self, name: &str, params: &Value) -> Result<Reply, CallError> {
-        let command = self.commands().into_iter().find(|command| command.name == name)
-            .ok_or_else(|| CallError::new(ErrorKind::UnknownOp, format!("No plugin command {name}")))?;
-        schema::validate(params, &command.input_schema).map_err(|error| CallError::new(ErrorKind::Invalid, error))?;
-        let _request = self.admit_local(&command.instance, false)?;
-        self.inner.call(&command.instance, "command", json!({"name": command.command, "params": params}), CALL_DEADLINE)
     }
 
     /// A processor follows `request.source_signal` from now on: for every run of it that publishes, the
@@ -1396,7 +1362,6 @@ impl Inner {
                     local_requests: Arc::default(), run: None, prepared: HashMap::new() });
         }
         self.settled.notify_all();
-        if !descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
         Ok(())
     }
 
@@ -1406,12 +1371,13 @@ impl Inner {
         if let Some(process) = process { process.post(&json!({"t": "evt", "op": "release", "p": {"blocks": names}}), |_| {}); }
     }
 
-    /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all and
-    /// its commands the catalogue with it; the run it was in has failed. That run is what this answers: its end is
-    /// told (`run_lost`) once its instance's own has been. None: the instance had left already, and who took it out
-    /// tells of it. `lets_go`: its process still holds it, and is to have let it go by then; no Open of it comes in between.
+    /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all with it;
+    /// the run it was in has failed. That run is what this answers: its end is told (`run_lost`) once its instance's own
+    /// has been. None: the instance had left already, and who took it out tells of it. `lets_go`: its process still
+    /// holds it, and is to have let it go by then; no Open of it comes in between.
     fn forget(&self, instance: &str, pid: u32, why: &str, lets_go: Option<Instant>) -> Option<Option<Ended>> {
-        let (entry, run) = {
+        // What it held is let go with the state free again.
+        let (_entry, run) = {
             // A run its source began is told of first (`rounds`), then its end.
             let mut state = self.settled.wait_while(self.state.lock().unwrap(), |state| state.instances.get(instance)
                 .and_then(|entry| entry.run.as_ref()).is_some_and(|run| !run.announced)).unwrap();
@@ -1422,9 +1388,7 @@ impl Inner {
             for output in &entry.descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
             (entry, run)
         };
-        let ended = run.map(|run| self.end(run, "failed", &json!({"error": why})));
-        if !entry.descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
-        Some(ended)
+        Some(run.map(|run| self.end(run, "failed", &json!({"error": why}))))
     }
 
     /// Tell the end of the run an instance was in when it left for `why` (`forget`), if it was in one.
