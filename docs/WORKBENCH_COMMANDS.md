@@ -81,9 +81,9 @@ naming a `figure-<n>-<k>` panel, or `add_panel` of a viewer's signal, acts on th
 viewer; a panel cannot be bound to another document's signal. A viewer also runs
 processors on its data: `add_node {type_id, source_signal}`, `edit_node`, `start_node`,
 `stop_node`, `remove_node` from its window (or naming a node `figure-<n>-<type>`) act on
-that viewer's own workbench, whose rows are its `logic` and whose offered types, the
-processors whose declaration needs no device, file or workspace resource, are its
-`processor_types`. Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
+that viewer's own workbench, whose rows are its `logic` and whose offered types are the
+processors whose declaration needs no device, file or workspace resource (its window's Add
+list; `add_node` from a remote client is the live board's). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
 `signals`; closing the window, or opening another Figure in it, removes the nodes and
 their signals. A run there is of the data that stands: started while a processor its source
 comes through is at work, it waits for that one, and then for what a panel makes of its
@@ -495,27 +495,14 @@ refused when none has them.
 ## 6. Plugin host interface (B ↔ A)
 
 The workbench consumes descriptors and never branches on a concrete type. It drives
-the host through one Rust trait (`zlc_workbench::Plugins`), implemented in the
-desktop over line A's `zlc-plugin-host` (`crates/zlc-desktop/src/workbench_host.rs`:
-each call runs on a worker thread; answers and host events come back as workbench
-events on the window's turn):
-
-```rust
-pub trait Plugins {
-    fn catalog(&mut self) -> TypeCatalog;                                           // describe result: types + errors
-    fn open(&mut self, instance: &str, type_id: &str, parameters: &Value, context: &Value); // device or node instance;
-                                                                                    // context.simulation = group parameters
-    fn close(&mut self, instance: &str);
-    fn query(&mut self, instance: &str, ticket: u64, name: &str, args: &Value);    // declare_outputs, resolve_field_availability
-    fn call(&mut self, instance: &str, ticket: u64, op: &str, params: &Value);     // fields, values, tune, command, snapshot
-    fn start(&mut self, run: &RunSpec);
-    fn stop(&mut self, run: &str);
-    fn answer(&mut self, run: &str, request: &str, response: Option<&Value>);     // operator input (None cancels)
-    fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>); // reply to RunAcquire
-    fn discover(&mut self, ticket: u64, type_id: &str, excluded: &[String]);       // a type's scan; excluded: the bound resources
-    fn resolve(&mut self, ticket: u64, instance: &str, type_id: &str, parameters: &Value, excluded: &[String]); // {found, this_open?, note}
-}
-```
+the host through one Rust trait, `zlc_workbench::Plugins`, and is told by one enum,
+`zlc_workbench::Event`; both are read, with what each call and event means, in
+`crates/zlc-workbench/src/lib.rs`. The desktop implements the trait over line A's
+`zlc-plugin-host` (`crates/zlc-desktop/src/workbench_host.rs`): a call that waits for a
+plugin runs on a worker thread, and its answer and the host's own events come back as
+workbench events on the window's turn. `follow` waits for no plugin and stands when it
+returns: from then on the host itself begins the processor's run on every run of its
+source, whatever the window is doing, and reports each as `Followed`.
 The host's application requests map as: `run.operator_input` → `RunRequest`
 (answered by `answer_request`), `run.artifact` → registered only when the file exists
 inside the run directory, `run.acquire` → `RunAcquire`, `core {command, params}` → that
@@ -531,12 +518,7 @@ apparatus is applied and stay open across runs; a run claims them by `RunSpec.de
 `resources`, `directory` (tasks), `outputs` (output name → signal name), `origin`,
 `apparatus` (a measurement's or task's bench at Start; `snapshot` is answered within
 `SNAPSHOT_WAIT`, a device busy past it as not answering).
-Events into the workbench: `Opened{instance, working_point}`, `Failed{instance,
-error}`, `Closed{instance, error}`, `Answered{ticket, result}`, `RunReady{run}`,
-`RunProgress{run, message, current, total}`, `RunRequest{run, request}`,
-`RunArtifact{run, artifact}`, `RunAcquire{run, ticket, node, completion}`,
-`RunFinished{run, outcome, error, generation}`, `Log{instance, line}`. `Failed` and
-`Displaced{instance, error}` say nothing of the run a lost instance was in: that one
+The events `Failed` and `Displaced` say nothing of the run a lost instance was in: that one
 ends by its own `RunFinished`, as every run does, which comes after.
 `RunAcquire` is v2's `restart_logic` (Seamless/feedback starting their acquisition
 node): the workbench restarts that node with its running configuration and answers
