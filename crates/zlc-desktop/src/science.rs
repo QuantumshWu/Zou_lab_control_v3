@@ -295,8 +295,15 @@ impl Drop for Science {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zlc_core::schema::{DatasetSchema, Domain};
     use zlc_plot::host::fixtures::{event, geometry, image_schema, latest, status_schema};
     use crate::panels::Panels;
+
+    /// One number: no image can be drawn of it.
+    fn number() -> Arc<DatasetSchema> {
+        let none = Domain::new(vec![1], vec![], vec![]).unwrap();
+        DatasetSchema::new(none.clone(), none.clone(), none, image_schema().value().clone()).unwrap()
+    }
 
     /// The worker waits for the window's decision only after a job that presented something: an
     /// opened file's decoding and a dropped document go on without the window.
@@ -314,6 +321,46 @@ mod tests {
         assert!(!science.awaits_decision());
         // The next job runs without a decision for the last.
         science.execute(&job(json!({"id": 0, "action": "ready", "dpr": 1.0}), 0));
+    }
+
+    /// Of every shot the board draws it says what was fitted to it: a result, or none, for want of a fit or of a picture.
+    /// What an edit does with the shot is not that.
+    #[test]
+    fn the_board_says_of_every_shot_what_was_fitted_to_it() {
+        #[derive(Default)]
+        struct Said(std::sync::Mutex<Vec<bool>>);
+        impl zlc_plot::document::FitPublisher<HostRead> for Said {
+            fn publish(&self, _: &str, _: &HostRead, _: BTreeMap<String, zlc_core::store::Snapshot>, _: bool, _: Value) -> Result<(), String> {
+                self.0.lock().unwrap().push(true);
+                Ok(())
+            }
+            fn unfitted(&self, _: &str, _: &HostRead) { self.0.lock().unwrap().push(false); }
+            fn read(&self, _: &str, _: usize, _: bool) -> Result<Option<HostRead>, String> { Ok(None) }
+        }
+        // A shot of this layout in a new panel, drawn by the board (0) or by an edit: whether the panel says an error, and
+        // what was said of the shot.
+        let drawn = |id: u64, kind: &str, schema: Arc<DatasetSchema>, fit: Value| -> (bool, Vec<bool>) {
+            let (runtime, said) = (Runtime::new(), Said::default());
+            let mut panels = Panels::new();
+            panels.add(&runtime, "frames", kind).unwrap();
+            let camera = runtime.begin("camera", latest("frames", &schema), json!({})).unwrap();
+            runtime.commit(&camera, &event(&schema, "frames", 0, vec![])).unwrap();
+            panels.sync_generations(&runtime);
+            let targets = json!({"panel-1": {"semantic": {"kind": kind}, "fit": fit}});
+            let input = panels.capture(&runtime, &targets, &json!({"panels": [], "plot_kinds": []}), &Default::default()).remove(0);
+            let read = HostRead::new(input.read.clone().expect("the board shows it")).unwrap();
+            let mut document = FigureDocument::new(crate::pulse_host::services(), None);
+            let command = json!({"id": id, "action": "sync_panels", "targets": targets,
+                "inputs": [{"panel": "panel-1", "kind": kind, "window": 1, "signal": "frames", "epoch": input.epoch}]});
+            let execution = document.execute(&command.to_string(), [("panel-1".to_owned(), read)].into(), Some(&said), None).unwrap();
+            (execution.state["panels"][0]["error"].is_string(), said.0.into_inner().unwrap())
+        };
+        let gaussian = json!({"model": "histogram_gaussian"});
+        assert_eq!(drawn(0, "histogram", image_schema(), gaussian.clone()), (false, vec![true]));
+        assert_eq!(drawn(0, "histogram", image_schema(), json!({"model": "a model of a later version"})), (false, vec![false]));
+        assert_eq!(drawn(0, "image", number(), json!({})), (true, vec![false]));
+        assert_eq!(drawn(7, "histogram", image_schema(), gaussian), (false, vec![]));
+        assert_eq!(drawn(7, "image", number(), json!({})), (true, vec![]));
     }
 
     /// The document draws what the board captured: once the camera and its Occupancy have

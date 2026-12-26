@@ -345,14 +345,17 @@ impl<R: DocumentRead> Panel<R> {
                 self.prepare_on(shared, &source, configuration.clone())?
             }
         };
+        let publisher = publisher.filter(|_| live_data);
         if let Some(evaluation) = &prepared.evaluation {
             let (values, records) = fit_parameter_data(evaluation, &source)?;
             let metadata = json!({"operation": "plot-fit", "fit": Value::Map(configuration.fit_target.clone()).to_json()});
-            match publisher.filter(|_| live_data) {
+            match publisher {
                 Some(publisher) => publisher.publish(&self.key, read, values, records, metadata).map_err(PlotError::runtime)?,
                 None => self.manual_fits.push(Effect::Fit { panel: self.key.clone(), source: read.clone(), values, records, metadata }),
             }
             self.fit_output = true;
+        } else if let Some(publisher) = publisher {
+            publisher.unfitted(&self.key, read);
         }
         let scene = if shown_now { StagedScene::Shown } else { StagedScene::Prepared(prepared) };
         self.staged = Some(Staged { read: read.clone(), scene, configuration, live_data });

@@ -58,7 +58,7 @@ pub trait DocumentRead: Clone + Send + Sync + 'static {
 pub trait FitPublisher<R>: Sync {
     fn publish(&self, panel: &str, read: &R, values: BTreeMap<String, zlc_core::store::Snapshot>, records: bool, metadata: Json)
                -> std::result::Result<(), String>;
-    /// The panel could not show `read`: there is no fit of it.
+    /// The panel has no fit of `read`: it could not show it, or fits nothing to it.
     fn unfitted(&self, panel: &str, read: &R);
     fn read(&self, signal: &str, window: usize, records: bool) -> std::result::Result<Option<R>, String>;
 }
