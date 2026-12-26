@@ -2089,10 +2089,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                // A process lost under the board's nodes and a Viewer's: each hears of its own.
-                Event::UserEvent(AppEvent::Plugin(event)) if viewer_logic::split_failed(&event).is_some() => {
-                    for event in viewer_logic::split_failed(&event).unwrap_or_default() { let _ = self_proxy.send_event(AppEvent::Plugin(event)); }
-                }
                 // A Viewer's node's facts are its Viewer's; a Viewer already gone hears nothing, and its run asks in vain.
                 Event::UserEvent(AppEvent::Plugin(event)) if viewer_logic::viewer_of_event(&event).is_some() => {
                     let number = viewer_logic::viewer_of_event(&event).expect("the guard");

@@ -3408,12 +3408,16 @@ mod tests {
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
         round(&mut wb,"occupancy",&mut host);
         let lost=|error:&str|Event::Failed{instance:node_instance("occupancy"),error:error.into()};
+        // The host tells the end of the run it was in after it, as any run's.
+        let over=|run:&str|Event::RunFinished{run:run.into(),outcome:"failed".into(),error:Some(json!({"type":"PluginLost","message":"the plugin process exited"})),generation:None};
         event(&mut wb,lost("the plugin process exited"),&mut host);
+        event(&mut wb,over("occupancy#1"),&mut host);
         assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"open node/occupancy occupancy")),("failed",2));
         event(&mut wb,Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
         assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
         assert_eq!((count(&calls,"follow occupancy @logic/camera_measurement/frames"),count(&calls,"unfollow node/occupancy")),(1,0),"its order stood");
         event(&mut wb,lost("the plugin process exited"),&mut host);
+        event(&mut wb,over("occupancy#2"),&mut host);
         event(&mut wb,lost("No module named numpy"),&mut host);
         assert_eq!(count(&calls,"unfollow node/occupancy"),1);
         let node=wb.node("occupancy").unwrap();

@@ -1825,6 +1825,7 @@ impl Workbench {
         for id in changed { self.send_queries(&id); }
     }
 
+    /// An instance is lost, or did not open. A run it was in ends as any run does (`run_finished`), told after this.
     pub(crate) fn instance_failed(&mut self, instance: &str, error: String, host: &mut dyn Host) {
         let Some(id) = instance.strip_prefix(NODE_INSTANCE) else {
             if self.device_failed(instance, error) {
@@ -1838,10 +1839,6 @@ impl Workbench {
         };
         self.cancel_start(id, &error);
         let was = self.node_mut(id).ok().map(|node| (std::mem::replace(&mut node.instance, Instance::Failed(error.clone())), node.follow.is_some()));
-        // A lost node process ends its run with that reason.
-        if let Some(run) = self.node(id).and_then(|node| self.active_run(node)).map(|run| run.id.clone()) {
-            self.run_finished(&run, "failed", Some(json!({"type": "PluginLost", "message": error})), None, host);
-        }
         match was {
             // Lost while it follows its source: it goes on with that once it is open again.
             Some((Instance::Open, true)) => { self.reopen_failed(id); }
@@ -1852,8 +1849,8 @@ impl Workbench {
     }
 
     /// Its plugin process was ended to release another instance that did not answer: it fails as a
-    /// lost one does (its runs end, its Starts are refused), then opens again as it was opened -- a
-    /// device row as it stood open, a node as its Start would open it.
+    /// lost one does (its Starts are refused), then opens again as it was opened -- a device row as it
+    /// stood open, a node as its Start would open it.
     pub(crate) fn instance_displaced(&mut self, instance: &str, error: String, host: &mut dyn Host) {
         self.instance_failed(instance, error, host);
         match instance.strip_prefix(NODE_INSTANCE) {

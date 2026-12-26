@@ -203,18 +203,21 @@ fn base_home(python: &std::path::Path) -> PathBuf {
 /// What the host reports to the application.
 #[derive(Debug)]
 pub enum HostEvent {
-    /// Instances lost with their process (crash, hang, protocol error).
-    Failed { instances: Vec<String>, reason: String },
-    /// Instances closed through no fault of their own: their process was ended to release another
+    /// An instance is lost: its process ended (crash, hang, protocol error), it did not answer, or its
+    /// other computer is gone. The run it was in, if any, is told over after that.
+    Failed { instance: String, reason: String },
+    /// An instance is closed through no fault of its own: its process was ended to release another
     /// instance in it that did not answer and did not let go ([`LOST_RELEASE`]). The application
-    /// opens them again, as it opened them.
-    Displaced { instances: Vec<String>, reason: String },
+    /// opens it again, as it opened it. The run it was in, if any, is told over after that.
+    Displaced { instance: String, reason: String },
     /// A processor that follows its source by `order` (what [`PluginHost::follow`] answered) goes into `run`,
     /// for a run its source began: told after the end of the one before it, and before anything else of this one.
     Followed { instance: String, order: u64, run: String },
     RunReady { instance: String, run: String },
     RunProgress { instance: String, run: String, message: String, current: Option<u64>, total: Option<u64> },
-    /// `generation`: the Runtime generation the run published under, if it began.
+    /// A run is over, by its own end or lost with its instance: told once for every run that started, by what
+    /// ended it (one that did not start is refused to who asked for it). `generation`: the Runtime generation
+    /// it published under, if it began.
     RunFinished { instance: String, run: String, outcome: String, result: Value, error: Option<Value>, generation: Option<String> },
     /// A run asks the application: `run.operator_input`, `run.artifact`, `run.figure`, `run.animation`,
     /// `run.fit`, `run.acquire` or `core` (a catalogue command, under the run's origin). Answer with
@@ -277,6 +280,8 @@ impl Serving {
     fn process(&self) -> Option<&Arc<PluginProcess>> { match self { Serving::Process(process) => Some(process), Serving::Remote(_) => None } }
     /// The pid blocks are held for (0: a remote instance holds nothing here).
     fn pid(&self) -> u32 { self.process().map_or(0, |process| process.pid()) }
+    /// Its process has ended: what it served is lost, and is told so once it is known how (`process_exited`).
+    fn gone(&self) -> bool { self.process().is_some_and(|process| !process.alive.load(Ordering::Acquire)) }
     fn tail(&self, lines: usize) -> Vec<String> {
         match self { Serving::Process(process) => process.tail(lines), Serving::Remote(endpoint) => endpoint.tail(lines) }
     }
@@ -369,7 +374,14 @@ struct RunState {
     stop: RunStop,
     lifecycle: lifecycle::RunLifecycle,
     resources: services::Resources,
+    /// The application knows of it, so its end can be told: it asked for it, or it has been told of it
+    /// ([`HostEvent::Followed`]).
+    announced: bool,
 }
+
+/// A run that is over and whose end is still to be told ([`Inner::finished`]), by who ended it: nobody else has it.
+#[must_use]
+struct Ended { run: String, generation: Option<String> }
 
 /// What a run takes its source's events by.
 #[derive(Default)]
@@ -451,6 +463,17 @@ struct Asked { process: Arc<PluginProcess>, id: Value, instance: String }
 impl State {
     /// A number nothing else of this host has: a request's to the application, a processor's order's.
     fn ticket(&mut self) -> u64 { self.next_ticket += 1; self.next_ticket }
+
+    /// Take the run `instance` is in out of it, its claims on devices with it, and say whether it is a processor's.
+    /// Who takes it ends it ([`Inner::end`]) and tells its end.
+    fn leave(&mut self, instance: &str) -> Option<(RunState, bool)> {
+        let entry = self.instances.get_mut(instance)?;
+        let (run, processor) = (entry.run.take()?, entry.descriptor.is_processor());
+        for device in run.devices.values() {
+            if let Some(target) = self.instances.get_mut(device) { target.claims.retain(|(owner, _)| *owner != run.id); }
+        }
+        Some((run, processor))
+    }
 }
 
 /// A processor's standing order to follow its source ([`PluginHost::follow`]): its own thread carries it out
@@ -526,14 +549,16 @@ struct Inner {
     /// The one discovery's answer, once it has answered (a failed one stays this host's answer).
     catalog: Mutex<Option<Result<Arc<Catalog>, String>>>,
     state: Mutex<State>,
-    /// Told when what a following processor waits for in `state` changed: the end of its last run
-    /// told, its instance opened again, its order gone.
+    /// Told when what is waited for in `state` changed: by a following processor, the end of its last run
+    /// told, its instance opened again, its order gone; by an instance that leaves, the run it is in told of.
     settled: Condvar,
     /// Live plugin processes by pid, apart from `state`: a lent block is released
     /// to its owner from whichever thread drops it, which may hold `state` (the
     /// runtime drops a node's previous generation inside `run.begin`). Taken
     /// after `state` when both are needed, never before it.
     processes: Mutex<HashMap<u32, Arc<PluginProcess>>>,
+    /// Told from the host's own threads, which go on once it has returned: it takes the event and no more. A close
+    /// asked in it would wait for the telling it is in (`forget`).
     events: Box<dyn Fn(HostEvent) + Send + Sync>,
     /// One gate per process key: finding or starting its process, and letting one that
     /// nothing uses go, are each one step, so instances opened together (Init opens them
@@ -747,7 +772,7 @@ impl PluginHost {
     pub fn lost(&self, instance: &str, reason: &str) {
         if !self.inner.state.lock().unwrap().instances.get(instance).is_some_and(|entry| entry.descriptor.is_device()) { return; }
         let _ = self.close_within(instance, LOST_RELEASE);
-        (self.inner.events)(HostEvent::Failed { instances: vec![instance.to_owned()], reason: reason.to_owned() });
+        (self.inner.events)(HostEvent::Failed { instance: instance.to_owned(), reason: reason.to_owned() });
     }
 
     // ------------------------------------------------------------ publishing (zlc-fabric)
@@ -894,17 +919,18 @@ impl PluginHost {
 
     /// Close an admitted instance served by `serving`.
     fn close_admitted(&self, instance: &str, serving: Serving, descriptor: &Arc<TypeDescriptor>, deadline: Duration) -> Result<(), CallError> {
-        let inner = &self.inner;
+        let (inner, why) = (&self.inner, "the instance closed");
         let process = match serving {
             Serving::Process(process) => process,
-            Serving::Remote(endpoint) => { let _ = inner.forget(instance, descriptor); endpoint.close(); return Ok(()); }
+            // Another core's device: no run is in it.
+            Serving::Remote(endpoint) => { let _ = inner.forget(instance, 0, why); endpoint.close(); return Ok(()); }
         };
         self.refuse_waits(instance);
         // A refused/failed close still owns its handle. Keep the host entry so
         // another Init cannot open over it; a later Close retries that owner.
         process.request("close", json!({"instance": instance}), deadline)?;
-        // Closing it says how a run it still had ended.
-        if let Some(run) = inner.forget(instance, descriptor) { inner.told(instance, &run); }
+        // Its plugin ends the run it is in before it answers; one it left behind is over with it.
+        if let Some(run) = inner.forget(instance, process.pid(), why) { inner.run_lost(instance, run, why); }
         // A node closed (removed, or its layout replaced) takes its signals with it (v2 retire).
         if !descriptor.is_device() { let _ = inner.runtime.withdraw(public_instance(instance)); }
         process.instances.lock().unwrap().remove(instance);
@@ -1080,8 +1106,12 @@ impl PluginHost {
             if core { fed.follower = Some(taken.ticket()); fed.core_input = Some(Arc::new(Mutex::new(taken))); } else { exact = Some(taken); }
         }
         let run = uuid::Uuid::new_v4().to_string();
-        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed)?;
-        if let Err(error) = inner.start(instance, &run, &process, devices, &request) { inner.told(instance, &run); return Err(error); }
+        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed, true)?;
+        if let Err((error, ended)) = inner.start(instance, &run, &process, devices, &request) {
+            // The refusal says its end.
+            if let Some(ended) = ended { inner.told(instance, &ended.run); }
+            return Err(error);
+        }
         let (weak, name, id) = (Arc::downgrade(inner), instance.to_owned(), run.clone());
         let feeder = std::thread::Builder::new().name(format!("zlc-input-{instance}"));
         let fed = match (source, exact) {
@@ -1089,7 +1119,8 @@ impl PluginHost {
             (_, Some(input)) => feeder.spawn(move || feed(&weak, &name, &id, &process, input)).map(|_| ()),
             _ => Ok(()),
         };
-        fed.map_err(|error| CallError::from(error.to_string()))?;
+        // It started, and nothing hands it its source: it is stopped, which ends it.
+        if let Err(error) = fed { let _ = self.stop_run(instance, &run); return Err(CallError::from(error.to_string())); }
         Ok(run)
     }
 
@@ -1343,21 +1374,26 @@ impl Inner {
         if file.direction == "write" { files::write(reply, &path) } else { Ok(reply) }
     }
 
-    /// An opened instance joins the host: its outputs Stop all, its commands the catalogue.
+    /// An opened instance joins the host, its outputs Stop all with it, and its commands the catalogue. One whose
+    /// process has ended since it answered did not open: its loss would be told by nobody (`process_exited`).
     #[allow(clippy::too_many_arguments)]
     fn admit(self: &Arc<Self>, instance: &str, descriptor: Arc<TypeDescriptor>, serving: Serving, tunable: bool, snapshot: bool, reads: Vec<String>,
              device_info: Value) -> Result<(), CallError> {
-        self.state.lock().unwrap().instances.insert(instance.to_owned(),
-            Instance { descriptor: descriptor.clone(), serving, tunable, snapshot, reads, device_info, claims: Vec::new(), published: None, away: None,
-                local_requests: Arc::default(), run: None });
-        self.settled.notify_all();
-        for output in &descriptor.physical_outputs {
-            let (weak, name, port) = (Arc::downgrade(self), instance.to_owned(), output.name.clone());
-            self.safe.register(&format!("{instance}/{}", output.name), Arc::new(move || {
-                let inner = weak.upgrade().ok_or("the plugin host has closed")?;
-                inner.call(&name, "make_safe", json!({"output": port}), SAFE_DEADLINE).map(|_| ()).map_err(|error| error.to_string())
-            }));
+        {
+            let mut state = self.state.lock().unwrap();
+            if serving.gone() { return Err(CallError::lost("the plugin process ended as it opened")); }
+            for output in &descriptor.physical_outputs {
+                let (weak, name, port) = (Arc::downgrade(self), instance.to_owned(), output.name.clone());
+                self.safe.register(&format!("{instance}/{}", output.name), Arc::new(move || {
+                    let inner = weak.upgrade().ok_or("the plugin host has closed")?;
+                    inner.call(&name, "make_safe", json!({"output": port}), SAFE_DEADLINE).map(|_| ()).map_err(|error| error.to_string())
+                }));
+            }
+            state.instances.insert(instance.to_owned(),
+                Instance { descriptor: descriptor.clone(), serving, tunable, snapshot, reads, device_info, claims: Vec::new(), published: None, away: None,
+                    local_requests: Arc::default(), run: None });
         }
+        self.settled.notify_all();
         if !descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
         Ok(())
     }
@@ -1368,19 +1404,31 @@ impl Inner {
         if let Some(process) = process { process.post(&json!({"t": "evt", "op": "release", "p": {"blocks": names}}), |_| {}); }
     }
 
-    /// An instance left: its outputs leave Stop all and the run it was in ends, which it answers.
-    fn forget(&self, instance: &str, descriptor: &TypeDescriptor) -> Option<String> {
-        for output in &descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
-        let run = self.state.lock().unwrap().instances.get(instance).and_then(|entry| entry.run.as_ref().map(|run| run.id.clone()));
-        if let Some(run) = &run { self.end_run(instance, run, "failed", &json!({"error": "the node instance closed"})); }
-        {
-            let mut state = self.state.lock().unwrap();
-            state.instances.remove(instance);
+    /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all and
+    /// its commands the catalogue with it; the run it was in has failed. That run is what this answers: its end is
+    /// told (`run_lost`) once its instance's own has been. None: the instance had left already, and who took it out
+    /// tells of it.
+    fn forget(&self, instance: &str, pid: u32, why: &str) -> Option<Option<Ended>> {
+        let (entry, run) = {
+            // A run its source began is told of first (`rounds`), then its end.
+            let mut state = self.settled.wait_while(self.state.lock().unwrap(), |state| state.instances.get(instance)
+                .and_then(|entry| entry.run.as_ref()).is_some_and(|run| !run.announced)).unwrap();
+            if state.instances.get(instance)?.serving.pid() != pid { return None; }
+            let run = state.leave(instance);
+            let entry = state.instances.remove(instance)?;
+            for output in &entry.descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
             // What was prepared in it went with it; the order itself goes on once it is open again.
             if let Some(order) = state.orders.get(instance) { order.prepared.lock().unwrap().take(); }
-        }
-        if !descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
-        run
+            (entry, run)
+        };
+        let ended = run.map(|run| self.end(run, "failed", &json!({"error": why})));
+        if !entry.descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
+        Some(ended)
+    }
+
+    /// Tell the end of the run an instance was in when it left for `why` (`forget`), if it was in one.
+    fn run_lost(&self, instance: &str, run: Option<Ended>, why: &str) {
+        if let Some(run) = run { self.finished(instance, run, "failed", Value::Null, Some(json!({"type": "PluginLost", "message": why}))); }
     }
 
     /// A process nothing uses any more ends: none waits warm for the next open (no idle
@@ -1400,9 +1448,8 @@ impl Inner {
     /// with the others, and fails; the process has [`LOST_RELEASE`] to let it go (`released`), else
     /// it is ended ([`Inner::end_to_release`]); it can be opened again.
     fn unresponsive(&self, process: &Arc<PluginProcess>, instance: &str) {
-        let held = self.state.lock().unwrap().instances.get(instance).filter(|entry| entry.serving.pid() == process.pid())
-            .map(|entry| (entry.descriptor.clone(), entry.run.as_ref().map(|run| run.id.clone())));
-        let Some((descriptor, run)) = held else { return };
+        let held = self.state.lock().unwrap().instances.get(instance).filter(|entry| entry.serving.pid() == process.pid()).map(|entry| entry.descriptor.clone());
+        let Some(descriptor) = held else { return };
         let reason = format!("{instance} did not answer within its deadline; its plugin process lets it go within {} s or is ended, which releases it",
             LOST_RELEASE.as_secs());
         // Before it is told: it may let go, and say so, at once.
@@ -1413,11 +1460,11 @@ impl Inner {
                 "pid": process.pid(), "reason": reason}));
         }
         let _ = process.event("abandon", json!({"instance": instance}));
-        if let Some(run) = &run { self.end_run(instance, run, "failed", &json!({"error": reason})); }
-        let run = self.forget(instance, &descriptor).or(run);
+        // Closed, or gone with its process, meanwhile.
+        let Some(run) = self.forget(instance, process.pid(), &reason) else { return };
         process.instances.lock().unwrap().remove(instance);
-        (self.events)(HostEvent::Failed { instances: vec![instance.to_owned()], reason });
-        if let Some(run) = run { self.told(instance, &run); }
+        (self.events)(HostEvent::Failed { instance: instance.to_owned(), reason: reason.clone() });
+        self.run_lost(instance, run, &reason);
         self.release_process(process);
         // It served nothing else: it has ended (`retire`), and what the instance held with it.
         if process.retiring.load(Ordering::Acquire) {
@@ -1474,30 +1521,29 @@ impl Inner {
         self.processes.lock().unwrap().remove(&process.pid());
     }
 
-    /// End the instance's current run `run`: its devices released, its generation sealed (whose id it answers).
-    /// A processor that did not finish with its source is withdrawn, its signals with it (v2).
-    fn end_run(&self, instance: &str, run: &str, outcome: &str, detail: &Value) -> Option<String> {
-        let (ended, processor) = {
+    /// End `run`, if `instance` is in it. None: it had ended already, and who ended it tells its end.
+    fn end_run(&self, instance: &str, run: &str, outcome: &str, detail: &Value) -> Option<Ended> {
+        let left = {
             let mut state = self.state.lock().unwrap();
-            let entry = state.instances.get_mut(instance)?;
-            if entry.run.as_ref().is_none_or(|current| current.id != run) { return None; }
-            let processor = entry.descriptor.is_processor();
-            let ended = entry.run.take().unwrap();
-            for device in ended.devices.values() {
-                if let Some(target) = state.instances.get_mut(device) {
-                    target.claims.retain(|(owner, _)| owner != run);
-                }
-            }
-            (ended, processor)
+            Self::run_named(&mut state, instance, run).ok()?;
+            state.leave(instance)?
         };
-        let generation = ended.generation.as_ref()?;
-        let mut sealed = detail.clone();
-        sealed["status"] = json!(outcome);
-        sealed["run"] = json!(ended.id);
-        sealed["origin"] = json!(ended.origin.to_string());
-        let result = if processor && outcome != "completed" { self.runtime.retire(generation) } else { self.runtime.seal(generation, sealed) };
-        if let Err(error) = result { eprintln!("Plugin run {run} end: {error}"); }
-        Some(generation.id().as_uuid().to_string())
+        Some(self.end(left, outcome, detail))
+    }
+
+    /// End a run taken out of its instance ([`State::leave`]): its generation is sealed. A processor's that did not
+    /// finish with its source is withdrawn, its signals with it (v2).
+    fn end(&self, (run, processor): (RunState, bool), outcome: &str, detail: &Value) -> Ended {
+        let generation = run.generation.as_ref().map(|generation| {
+            let mut sealed = detail.clone();
+            sealed["status"] = json!(outcome);
+            sealed["run"] = json!(run.id);
+            sealed["origin"] = json!(run.origin.to_string());
+            let result = if processor && outcome != "completed" { self.runtime.retire(generation) } else { self.runtime.seal(generation, sealed) };
+            if let Err(error) = result { eprintln!("Plugin run {} end: {error}", run.id); }
+            generation.id().as_uuid().to_string()
+        });
+        Ended { run: run.id.clone(), generation }
     }
 
     fn process_exited(&self, process: &Arc<PluginProcess>, reason: String) {
@@ -1518,16 +1564,13 @@ impl Inner {
         // `ended_by`: how the core ended it (asked, killed, the job terminated); none: it ended on its own.
         zlc_core::journal::lifecycle("plugins", "process_ended", json!({"key": process.key, "pid": process.pid(), "reason": reason,
             "exit_code": process.exit_code(), "expected": retiring, "ended_by": process.ended_by(), "instances": names, "last_log": process.tail(40)}));
-        let mut ended = Vec::new();
-        for name in &names {
-            let (descriptor, run) = {
-                let state = self.state.lock().unwrap();
-                let Some(entry) = state.instances.get(name) else { continue };
-                (entry.descriptor.clone(), entry.run.as_ref().map(|run| run.id.clone()))
-            };
-            if let Some(run) = &run { self.end_run(name, run, "failed", &json!({"error": detail})); }
-            if let Some(run) = self.forget(name, &descriptor).or(run) { ended.push((name.clone(), run)); }
-        }
+        // Ended to release an instance that did not answer: that instance is let go now, and the
+        // others it served are displaced, to be opened again.
+        let ended_for = process.ended_for.lock().unwrap().clone();
+        let why = if ended_for.is_empty() { detail } else {
+            format!("its plugin process was ended to release {}, which did not answer; it opens again", ended_for.join(", "))
+        };
+        let left: Vec<_> = names.into_iter().filter_map(|name| { let run = self.forget(&name, process.pid(), &why)?; Some((name, run)) }).collect();
         let released: Vec<_> = {
             self.processes.lock().unwrap().remove(&process.pid());
             let mut state = self.state.lock().unwrap();
@@ -1536,18 +1579,17 @@ impl Inner {
             held.into_iter().filter_map(|lease| state.leases.remove(&lease)).collect()
         };
         drop(released);
-        // Ended to release an instance that did not answer: that instance is let go now, and the
-        // others it served are displaced, to be opened again.
-        let ended_for = process.ended_for.lock().unwrap().clone();
         for name in &ended_for {
             (self.events)(HostEvent::DeviceLog { instance: name.clone(), line: format!("its plugin process (pid {}) was ended to release it", process.pid()) });
         }
-        if !names.is_empty() && !retiring {
-            (self.events)(if ended_for.is_empty() { HostEvent::Failed { instances: names, reason: detail } } else {
-                HostEvent::Displaced { instances: names, reason: format!("its plugin process was ended to release {}, which did not answer; it opens again", ended_for.join(", ")) }
-            });
+        // Every instance that is gone is told so before any run's end is: who acts on that end finds none of them open.
+        if !retiring {
+            for (instance, _) in &left {
+                let (instance, reason) = (instance.clone(), why.clone());
+                (self.events)(if ended_for.is_empty() { HostEvent::Failed { instance, reason } } else { HostEvent::Displaced { instance, reason } });
+            }
         }
-        for (name, run) in ended { self.told(&name, &run); }
+        for (instance, run) in left { self.run_lost(&instance, run, &why); }
     }
 
     // ------------------------------------------------------------ plugin -> core
@@ -1602,12 +1644,10 @@ impl Inner {
                 // terminal result. Fail explicitly rather than leave a live run
                 // waiting forever or bypass the Stop/terminal arbitration.
                 let (instance, run) = (text("instance"), text("run"));
-                let owned = self.state.lock().unwrap().instances.get(&instance)
-                    .is_some_and(|entry| entry.serving.pid() == process.pid() && entry.run.as_ref().is_some_and(|current| current.id == run));
-                if owned {
-                    let error = json!({"kind":"invalid", "message":"run.finished is no longer authoritative; use run.begin_terminal and run.finish"});
-                    let generation = self.end_run(&instance, &run, "failed", &json!({"error": error}));
-                    self.finished(&instance, &run, "failed", Value::Null, Some(error), generation);
+                let owned = self.state.lock().unwrap().instances.get(&instance).is_some_and(|entry| entry.serving.pid() == process.pid());
+                let error = json!({"kind":"invalid", "message":"run.finished is no longer authoritative; use run.begin_terminal and run.finish"});
+                if let Some(ended) = owned.then(|| self.end_run(&instance, &run, "failed", &json!({"error": error}))).flatten() {
+                    self.finished(&instance, ended, "failed", Value::Null, Some(error));
                 }
             }
             // An instance taken out of it as unresponsive has been let go: its call returned and its device closed.
@@ -2088,8 +2128,8 @@ impl Inner {
     }
 
     /// Admit `run` as the one `instance` is in, with the devices it claims, all under one lock: the process to
-    /// start it in (`start`) and what that is told of its devices. How it ended is told (`told`) by who ends it.
-    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, fed: Fed) -> Result<(Arc<PluginProcess>, Value), CallError> {
+    /// start it in (`start`) and what that is told of its devices. `announced`: the application knows of it.
+    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, fed: Fed, announced: bool) -> Result<(Arc<PluginProcess>, Value), CallError> {
         let entry = state.instances.get(instance).ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not open")))?;
         if entry.run.is_some() { return Err(CallError::new(ErrorKind::Refused, format!("{instance} is already running"))); }
         let process = entry.serving.process().cloned().ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not a node of this core")))?;
@@ -2111,19 +2151,21 @@ impl Inner {
         }
         state.instances.get_mut(instance).unwrap().run = Some(RunState { id: run.to_owned(), origin: request.origin.clone(),
             devices: request.devices.clone(), reads: request.reads.clone(), signals: request.outputs.clone(), generation: None, fed, outputs: HashMap::new(),
-            histories: Vec::new(), apparatus: None, stop: RunStop(Arc::default()), lifecycle: lifecycle::RunLifecycle::default(), resources: Default::default() });
+            histories: Vec::new(), apparatus: None, stop: RunStop(Arc::default()), lifecycle: lifecycle::RunLifecycle::default(), resources: Default::default(), announced });
         state.untold.insert(instance.to_owned(), run.to_owned());
         Ok((process, Value::Object(devices)))
     }
 
-    /// Start the plugin's side of an admitted run; one that does not start has ended.
-    fn start(&self, instance: &str, run: &str, process: &Arc<PluginProcess>, devices: Value, request: &RunRequest) -> Result<(), CallError> {
+    /// Start the plugin's side of an admitted run. One that does not start is over, and its end is the caller's to
+    /// tell. None: it is lost with its process, which ends it and tells of it (`process_exited`).
+    fn start(&self, instance: &str, run: &str, process: &Arc<PluginProcess>, devices: Value, request: &RunRequest) -> Result<(), (CallError, Option<Ended>)> {
         let started = process.request("run.start", json!({"instance": instance, "run": run, "values": request.values,
             "devices": devices, "resources": request.resources, "source_signal": request.source_signal, "prepared": request.prepared,
             "run_directory": request.run_directory, "origin": request.origin.to_string(), "record_devices": request.record_devices}), CALL_DEADLINE);
         if let Err(error) = started {
-            self.end_run(instance, run, "failed", &json!({"error": error.message}));
-            return Err(error);
+            let here = process.alive.load(Ordering::Acquire);
+            let ended = here.then(|| self.end_run(instance, run, "failed", &json!({"error": error.message}))).flatten();
+            return Err((error, ended));
         }
         // A Stop asked meanwhile may have come to a plugin that did not know the run yet: it is told again.
         let stopping = Self::run_named(&mut self.state.lock().unwrap(), instance, run).is_ok_and(|run| run.stop.0.load(Ordering::Relaxed));
@@ -2132,9 +2174,10 @@ impl Inner {
     }
 
     /// Tell the application how a run ended.
-    fn finished(&self, instance: &str, run: &str, outcome: &str, result: Value, error: Option<Value>, generation: Option<String>) {
-        (self.events)(HostEvent::RunFinished { instance: instance.to_owned(), run: run.to_owned(), outcome: outcome.to_owned(), result, error, generation });
-        self.told(instance, run);
+    fn finished(&self, instance: &str, ended: Ended, outcome: &str, result: Value, error: Option<Value>) {
+        let Ended { run, generation } = ended;
+        (self.events)(HostEvent::RunFinished { instance: instance.to_owned(), run: run.clone(), outcome: outcome.to_owned(), result, error, generation });
+        self.told(instance, &run);
     }
 
     /// Let go of a run its plugin built and nothing started.
@@ -2181,25 +2224,31 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: &Order, mut request: RunReq
         };
         match source.begun(FEED_SLICE) { None => continue, Some(false) => { next = None; continue; } Some(true) => {} }
         // It begins once the end of the last has been told and it is open: the application opens one
-        // lost with its process again.
+        // lost with its process again, and nothing is begun in it meanwhile.
         let run = uuid::Uuid::new_v4().to_string();
         let entered = {
             let state = inner.state.lock().unwrap();
             let (mut state, waited) = inner.settled.wait_timeout_while(state, FEED_SLICE, |state| order.stands(state, instance)
-                && (state.untold.contains_key(instance) || !state.instances.contains_key(instance))).unwrap();
+                && (state.untold.contains_key(instance) || state.instances.get(instance).is_none_or(|entry| entry.serving.gone()))).unwrap();
             if waited.timed_out() || !order.stands(&state, instance) { continue; }
             request.prepared = order.prepared.lock().unwrap().take();
-            Inner::enter(&mut state, instance, &run, &request, source.fed(request.source_signal.as_deref()))
+            Inner::enter(&mut state, instance, &run, &request, source.fed(request.source_signal.as_deref()), false)
         };
         (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order: order.number, run: run.clone() });
-        let started = entered.and_then(|(process, devices)| inner.start(instance, &run, &process, devices, &request).map(|()| process));
+        if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }
+        inner.settled.notify_all();
         let source = next.take().expect("the run it begins on");
-        match started {
-            Ok(process) => { drop(inner); deliver(weak, instance, &run, &process, source); }
-            Err(error) => {
-                inner.discard(instance, request.prepared.take());
-                inner.finished(instance, &run, "failed", Value::Null, Some(json!({"type": error.kind.name(), "message": error.message})), None);
-            }
+        let (error, ended) = match entered {
+            Ok((process, devices)) => match inner.start(instance, &run, &process, devices, &request) {
+                Ok(()) => { drop(inner); deliver(weak, instance, &run, &process, source); continue; }
+                Err(failed) => failed,
+            },
+            // It was never in it: nobody else tells its end.
+            Err(error) => (error, Some(Ended { run, generation: None })),
+        };
+        inner.discard(instance, request.prepared.take());
+        if let Some(ended) = ended {
+            inner.finished(instance, ended, "failed", Value::Null, Some(json!({"type": error.kind.name(), "message": error.message})));
         }
     }
     // What was prepared for it and no round took.

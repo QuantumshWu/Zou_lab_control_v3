@@ -168,10 +168,8 @@ fn a_hosts_facts_go_to_the_viewer_of_their_node() {
     assert_eq!(viewer_of_event(&ready("node/figure-2-derive")), Some(2));
     assert_eq!(viewer_of_event(&ready("node/derive")), None);
     assert_eq!(viewer_of_event(&ready("figure-2-derive")), None);
-    let failed = |instances: &[&str]| HostEvent::Failed { instances: instances.iter().map(|name| (*name).to_owned()).collect(), reason: "lost".to_owned() };
-    assert!(split_failed(&failed(&["node/figure-2-a", "node/figure-2-b"])).is_none());
-    let split = split_failed(&failed(&["node/figure-2-a", "node/occupancy"])).expect("told apart");
-    assert_eq!(split.iter().map(viewer_of_event).collect::<Vec<_>>(), [Some(2), None]);
+    let failed = |instance: &str| HostEvent::Failed { instance: instance.to_owned(), reason: "lost".to_owned() };
+    assert_eq!(["node/figure-2-a", "node/occupancy"].map(|instance| viewer_of_event(&failed(instance))), [Some(2), None]);
 }
 
 /// What a panel makes is there to read once the Viewer has nothing left to draw: before that, what stands is of an earlier

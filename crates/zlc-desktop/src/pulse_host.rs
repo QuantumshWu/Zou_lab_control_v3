@@ -2392,4 +2392,30 @@ mod tests {
         no_watch_left(&pulse);
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }
+
+    /// A run whose process dies while what it fired plays, without end, leaves the board SAFE: its end is told
+    /// as any run's is, by the plugin host.
+    #[test]
+    fn a_run_lost_with_its_process_leaves_the_board_safe() {
+        let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else { return };
+        let (pulse, events, document) = host("lost_fire");
+        claim(&pulse, &["fire"]);
+        let (plugins, plugin_events) = watching_host(&pulse, python);
+        plugins.open("fire", "fire_watcher", json!({}), json!({})).unwrap();
+        plugins.open("echo", "test.echo", json!({}), json!({})).unwrap();
+        let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
+        let next = || plugin_events.recv_timeout(Duration::from_secs(30)).expect("a host event");
+        while !matches!(next(), HostEvent::RunReady { run: id, .. } if id == run) {}
+        let (fire, fate) = board(&pulse).last_fire().unwrap();
+        assert_eq!(fate, Fate::Pending, "it plays");
+        assert!(plugins.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+        let (over, outcome) = loop { if let HostEvent::RunFinished { run, outcome, .. } = next() { break (run, outcome); } };
+        assert_eq!((over, outcome.as_str()), (run, "failed"));
+        loop {
+            if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after fire"), "{line}"); break; }
+        }
+        assert_eq!(board(&pulse).last_fire(), Some((fire, Fate::Safed)));
+        no_watch_left(&pulse);
+        plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
+    }
 }

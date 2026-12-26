@@ -533,7 +533,9 @@ Events into the workbench: `Opened{instance, working_point}`, `Failed{instance,
 error}`, `Closed{instance, error}`, `Answered{ticket, result}`, `RunReady{run}`,
 `RunProgress{run, message, current, total}`, `RunRequest{run, request}`,
 `RunArtifact{run, artifact}`, `RunAcquire{run, ticket, node, completion}`,
-`RunFinished{run, outcome, error, generation}`, `Log{instance, line}`.
+`RunFinished{run, outcome, error, generation}`, `Log{instance, line}`. `Failed` and
+`Displaced{instance, error}` say nothing of the run a lost instance was in: that one
+ends by its own `RunFinished`, as every run does, which comes after.
 `RunAcquire` is v2's `restart_logic` (Seamless/feedback starting their acquisition
 node): the workbench restarts that node with its running configuration and answers
 `ticket` at `ready` or `terminal`. Data never crosses this trait: plugins publish into

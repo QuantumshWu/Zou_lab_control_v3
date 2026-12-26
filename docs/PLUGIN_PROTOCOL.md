@@ -298,9 +298,13 @@ Runtime generation and emits the application `RunFinished` event. The plugin
 retires its local runner and unread deliveries **before** this last request, so
 an immediate restart after completion reaches a reusable lane. An old
 plugin-authored `run.finished` event is a protocol failure, not an authoritative
-successful outcome. Stop is not deletion: a stopped run's
-committed data stays readable. A restart is a new `run` id and a new generation;
-commits carrying an old run id are refused (`stale_run`).
+successful outcome. A run lost with its instance (its process exited, or it did not
+answer: section 7) ends the same way: `RunFinished`, `failed` with that reason, after
+the instance's own `Failed` or `Displaced`. So each run that started is told over
+once, whatever ended it, and nobody works out a run's end from its instance's. Stop
+is not deletion: a stopped run's committed data stays readable. A restart is a new
+`run` id and a new generation; commits carrying an old run id are refused
+(`stale_run`).
 
 ## 4. Control channel
 
@@ -1017,7 +1021,7 @@ overrunning call returned and its device closed; else the core ends the process,
 shutdown ends one that overruns: the operating system then closes every handle the
 instance held (a camera is free again without unplugging it). A process serving
 nothing else is ended at once. The other instances it served are then *displaced*
-(`HostEvent::Displaced`, not failed): the application opens them again as they were
+(`HostEvent::Displaced` for each, not failed): the application opens them again as they were
 opened (the Device Manager's line says so). An Open or a Close of the instance while
 its process is still letting it go waits for that, or for the process to be ended,
 and is then answered: never refused as "still releasing". A device type whose SDK call
@@ -1027,7 +1031,8 @@ A process whose reader thread misses 60 consecutive `ping`s (1 s period, sent
 whatever its lanes are doing; a Numba compilation holds the GIL for seconds) is
 stuck as a whole: the core terminates it. Process exit (stdout EOF) is detected
 immediately; every instance in the process then fails with the exit code and the
-last stderr lines as the reason, and each can be opened again.
+last stderr lines as the reason (`HostEvent::Failed` for each, then `RunFinished` for
+each run that was in one), and each can be opened again.
 
 **An instrument that goes away.** A session with an instrument can end under an open
 device: a cable is out for a moment, a USB hub resets, the instrument is switched off

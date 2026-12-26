@@ -196,7 +196,7 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     let pids: std::collections::BTreeSet<u32> = host.instances().into_iter().map(|(.., pid)| pid).collect();
     assert_eq!(pids.into_iter().collect::<Vec<_>>(), [pid]);
     let failure = || loop {
-        if let HostEvent::Failed { instances, reason } = events.recv_timeout(Duration::from_secs(15)).expect("failure event") { break (instances, reason); }
+        if let HostEvent::Failed { instance, .. } = events.recv_timeout(Duration::from_secs(15)).expect("failure event") { break instance; }
     };
     // A call that overruns its deadline fails its instance only: it leaves the process,
     // the others carry on, and it opens again once its process has let it go (its stuck call
@@ -204,19 +204,39 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     host.open("slow", "test.echo", json!({}), json!({})).unwrap();
     let overran = host.spi("slow", "sleep", json!([10]), json!({}), Duration::from_millis(200)).err().unwrap();
     assert_eq!(overran.kind, ErrorKind::Timeout, "{overran}");
-    assert_eq!(failure().0, ["slow"]);
+    assert_eq!(failure(), "slow");
     host.spi("echo", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
     host.open("slow", "test.echo", json!({}), json!({})).unwrap();
     assert_eq!(host.instances().into_iter().find(|(name, ..)| name == "slow").unwrap().2, pid, "let go in time: its process was not ended");
     host.spi("slow", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
-    // A crash ends the process: every instance in it fails (v2: the device's error
-    // state), and each opens again in a new one.
+    // A crash ends the process: every instance in it fails (v2: the device's error state), then the run
+    // that was in one is told over, once and as any run is, and each opens again in a new one.
     host.open("boom", "test.echo", json!({}), json!({})).unwrap();
+    host.open("holder", "holder", json!({}), json!({})).unwrap();
+    let held_signal = "@logic/holder/frames";
+    let held = host.start_run("holder", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({}),
+        devices: Default::default(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator, resources: json!({}),
+        source_signal: None, run_directory: None, outputs: [("frames".to_owned(), held_signal.to_owned())].into(), record_devices: false }).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !runtime.signals().iter().any(|item| &*item.signal == held_signal && item.published) {
+        assert!(std::time::Instant::now() < deadline, "the holder published nothing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let crashed = host.spi("boom", "crash", json!([]), json!({}), Duration::from_secs(10)).err().unwrap();
     assert_eq!(crashed.kind, ErrorKind::Lost, "{crashed}");
-    let failed = failure();
-    assert!(["boom", "echo", "slow"].iter().all(|name| failed.0.iter().any(|lost| lost == name)), "{:?}", failed.0);
-    assert!(failed.1.contains("(exit code 3)"), "{}", failed.1);
+    let (mut failed, mut why) = (std::collections::BTreeSet::new(), String::new());
+    let ended = loop {
+        match events.recv_timeout(Duration::from_secs(15)).expect("the loss") {
+            HostEvent::Failed { instance, reason } => { failed.insert(instance); why = reason; }
+            HostEvent::RunFinished { run, outcome, error, .. } => break (run, outcome, error.unwrap()),
+            _ => {}
+        }
+    };
+    assert!(["boom", "echo", "slow", "holder"].iter().all(|name| failed.contains(*name)), "{failed:?}");
+    assert!(why.contains("(exit code 3)"), "{why}");
+    assert_eq!(ended, (held, "failed".to_owned(), json!({"type": "PluginLost", "message": why})));
+    let signal = runtime.signals().into_iter().find(|item| &*item.signal == held_signal).unwrap();
+    assert_eq!(runtime.outcome(&signal.generation).unwrap().unwrap()["status"], "failed");
     assert!(host.instances().is_empty());
     host.open("echo", "test.echo", json!({"gain": 2.0}), json!({})).unwrap();
     assert_ne!(host.instances()[0].2, pid);
@@ -228,6 +248,7 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     assert_eq!(host.spi("echo", "made_safe", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!(["beam"]));
     host.shutdown();
     assert!(host.instances().is_empty());
+    assert!(events.try_iter().all(|event| !matches!(event, HostEvent::RunFinished { .. })), "no run's end is told twice");
 }
 
 #[test]

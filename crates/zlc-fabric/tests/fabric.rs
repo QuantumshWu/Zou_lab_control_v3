@@ -58,7 +58,7 @@ fn failed(core: &Core, instance: &str, within: Duration) -> String {
     let until = Instant::now() + within;
     loop {
         match core.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(HostEvent::Failed { instances, reason }) if instances.iter().any(|name| name == instance) => return reason,
+            Ok(HostEvent::Failed { instance: lost, reason }) if lost == instance => return reason,
             Ok(_) => continue,
             Err(_) => panic!("{instance} was not lost within {within:?}"),
         }

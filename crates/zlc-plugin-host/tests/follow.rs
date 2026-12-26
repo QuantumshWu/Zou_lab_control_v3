@@ -160,15 +160,20 @@ fn a_processor_lost_with_its_process_goes_on_with_what_its_source_does_next() {
     let output = bench.output();
     let order = bench.host.follow("doubler", doubling()).unwrap();
     let first = bench.camera(1);
-    bench.followed();
+    let (_, round) = bench.followed();
     assert_eq!(doubled(&output, 1), shots(&first, 1));
     assert!(bench.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
-    loop {
+    // Each instance of the process is told lost, then the end of the run that was in one.
+    let mut failed = std::collections::BTreeSet::new();
+    let ended = loop {
         match bench.next(LONG).expect("the loss") {
-            HostEvent::Failed { instances, .. } => { assert!(instances.iter().any(|name| name == "doubler"), "{instances:?}"); break; }
-            event => assert!(!matches!(event, HostEvent::Followed { .. } | HostEvent::RunFinished { .. }), "{event:?}"),
+            HostEvent::Failed { instance, .. } => { failed.insert(instance); }
+            HostEvent::RunFinished { instance, run, outcome, error, .. } => break (instance, run, outcome, error.unwrap()["type"].clone()),
+            event => panic!("instead of the loss: {event:?}"),
         }
-    }
+    };
+    assert_eq!(failed.into_iter().collect::<Vec<_>>(), ["doubler", "echo"]);
+    assert_eq!(ended, ("doubler".into(), round, "failed".into(), json!("PluginLost")));
     // Far more than is kept for one that does not come: the bound is the run's, not the next one's.
     bench.end(first);
     bench.end(bench.camera(2000));
