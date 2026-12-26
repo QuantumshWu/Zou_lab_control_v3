@@ -282,6 +282,8 @@ pub(crate) enum Ticket {
     Query { node: String, name: String },
     Estimate { node: String, request: u64 },
     Fields { device: String, request: Option<u64> },
+    /// The fields of a held device nobody had read, for the `tune` (its command's parameters) they decide.
+    FieldsToTune { device: String, tune: Value, request: u64 },
     /// One field's Apply, `unit` the one its value is in (None: its own).
     Tune { device: String, field: String, unit: Option<String>, request: u64 },
     /// The operator's Reconnect of a device.
@@ -767,6 +769,7 @@ impl Workbench {
             Ticket::DraftFiles { node, key, start } => self.draft_files_read(&node, ticket, key, start, result, host),
             Ticket::Restart { device, port, request } => self.port_restarted(&device, &port, request, result, host),
             Ticket::Reconnect { device, request } => self.reconnect_answered(&device, request, result),
+            Ticket::FieldsToTune { device, tune, request } => self.fields_to_tune(&device, &tune, request, result),
             Ticket::Tune { device, field, unit, request } => {
                 if let Ok(readback) = &result { self.show_readback(&device, &field, unit.as_deref(), readback); }
                 let reply = result.map(|readback| json!({"device": device, "readback": readback}));

@@ -185,6 +185,8 @@ fn holds(live: &Live) -> bool { live.close_failed || matches!(live.state, LiveSt
 /// anything else as itself, both ways.
 /// Why Device Control does not tune a `derived` field: the device reports it.
 const READ_FROM_DEVICE: &str = "Read from the device";
+/// Why a field of a held device that its device does not call live-safe is not tuned.
+const NOT_LIVE: &str = "Stop the active Logic; this field is not live-writable";
 
 fn reading_text(value: &Value, unit: &str, picked: bool, step: Option<f64>) -> (String, String) {
     let number = match value {
@@ -1393,13 +1395,32 @@ impl Workbench {
             .and_then(|fields| fields.iter().find(|item| item["field"]["name"] == field));
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
         let live_write = row.is_some_and(|item| item["live_write"] == true);
-        self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))?;
+        let policy = self.tune_policy(id, field, live_write, live.risk.as_deref());
+        // Whether a held device's field is live-safe, and what it is coupled to, the device says with its fields: asked
+        // for them where nobody has read them, and the tune is judged by the answer (`fields_to_tune`).
+        if row.is_none() && policy.as_ref().is_err_and(|reason| reason == NOT_LIVE) {
+            if live.fields.is_some() { return Err(format!("{id} has no field {field:?}")); }
+            let call = json!({"units": live.units, "reread": false});
+            let ticket = self.ticket(Ticket::FieldsToTune { device: id.to_owned(), tune: params.clone(), request });
+            self.plugins.call(id, ticket, "fields", &call);
+            return Ok(());
+        }
+        policy.map_err(|reason| format!("{field}: {reason}"))?;
         let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
         let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
         if let Some(unit) = unit { call["unit"] = json!(unit); }
         self.plugins.call(id, ticket, "tune", &call);
         Ok(())
+    }
+
+    /// The fields a tune waited for (`tune_device`) are read: it is judged by them now.
+    pub(crate) fn fields_to_tune(&mut self, id: &str, tune: &Value, request: u64, read: Result<Value, String>) {
+        let judged = read.and_then(|fields| {
+            if let Some(live) = self.devices.get_mut(id) { live.fields = Some(fields); }
+            self.tune_device(tune, request)
+        });
+        if let Err(error) = judged { self.replies.push((request, Err(error))); }
     }
 
     /// v2's Device Control field policy: may `field` of `id` be tuned now (else why not).
@@ -1416,7 +1437,7 @@ impl Workbench {
             .map(|claim| claim.node_name.as_str()).collect();
         if !protected.is_empty() { return Err(format!("Protected by {}", protected.join(", "))); }
         if claims.is_empty() { return Ok(()); }
-        if !live_write { return Err("Stop the active Logic; this field is not live-writable".into()); }
+        if !live_write { return Err(NOT_LIVE.into()); }
         if !risk_covers(claims.iter().map(|claim| claim.run.as_str()), risk) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
         Ok(())
     }

@@ -424,8 +424,20 @@ mod tests {
         let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": "frequency", "value": 1.0}));
         assert_eq!(refused.unwrap_err(), "frequency: Protected by device_scan");
         assert_eq!(calls.borrow().1.last().unwrap().device_labels["rf"], "Trap RF");
-        let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": "amplitude", "value": 1.0}));
-        assert!(refused.unwrap_err().starts_with("amplitude: Stop the active Logic"), "an unnamed field is claimed, not protected");
+        // An unnamed field is claimed, not protected: whether it is live-safe, and what it is coupled to, the device
+        // says with its fields, which nobody has read yet. The tune asks for them itself and is judged by them.
+        workbench.apply("tune_device", &json!({"device": "rf", "field": "amplitude", "value": 1.0}), &Origin::Operator, 90, &mut host);
+        assert!(workbench.take_replies().is_empty(), "not refused for what is not known");
+        let (_, ticket, args) = asked("fields");
+        assert_eq!(args, json!({"units": {}, "reread": false}));
+        let row = |name: &str, live: bool, group: Value| json!({"field": {"name": name, "type": "float", "default": 0.0}, "current": 1.0, "live_write": live, "dependency_group": group});
+        event(&mut workbench, Event::Answered { ticket, result: Ok(json!([row("frequency", true, json!(["frequency", "phase"])), row("phase", true, json!([])),
+            row("amplitude", true, json!([])), row("load", false, json!([]))])) }, &mut host);
+        assert_eq!(workbench.take_replies(), [(90, Err("amplitude: Accept risk to edit this unclaimed live-safe field".into()))]);
+        for (field, why) in [("phase", "phase: Protected by device_scan"), ("load", "load: Stop the active Logic; this field is not live-writable"),
+            ("power", "rf has no field \"power\"")] {
+            assert_eq!(apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": field, "value": 1.0})).unwrap_err(), why);
+        }
     }
 
     /// The unit the operator picks for a field in Device Control is the apparatus's: kept on the
