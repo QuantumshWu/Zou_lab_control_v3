@@ -21,7 +21,12 @@ use crate::archive::{ArchiveItem,DecodedArchive,MountedArchive};
 pub struct Job { pub ticket:u64, pub command: Value, pub inputs: Vec<PanelInput>, pub authorities:BTreeMap<String,BindingAuthority>,
     pub intents:BTreeMap<String,BindingAuthority>, pub archive:Option<Arc<MountedArchive>>,
     /// Which document: 0 the live board's, n Figure Viewer n's.
-    pub document: u32 }
+    pub document: u32,
+    pub drawing:Option<Drawing> }
+
+/// Held by a job until it is done, and by each region it changes until that has answered the picture it was drawn on:
+/// whoever gave it is told by its drop.
+pub type Drawing = Arc<dyn std::any::Any + Send + Sync>;
 
 pub use zlc_plot::session::RgbaFront as Front;
 
@@ -70,7 +75,7 @@ fn selection_context(read: &Read) -> Value {
 
 pub use zlc_plot::host::panels::split_form;
 
-struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>}
+struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>,drawing:Option<Drawing>}
 
 /// One document and the reads it holds: the live board's (0) and each Figure Viewer's.
 struct Document { figure: FigureDocument<HostRead>, reads: BTreeMap<(Arc<str>,usize),HostRead> }
@@ -140,7 +145,7 @@ impl Science {
             }
             (state,fronts)
         });
-        self.pending=Some(PendingEffects{effects,intents:job.intents.clone(),authorities:job.authorities.clone()});
+        self.pending=Some(PendingEffects{effects,intents:job.intents.clone(),authorities:job.authorities.clone(),drawing:job.drawing.clone()});
         if matches!(action.as_str(),"close"|"close_panel") && result.is_ok() { if let Some(document) = self.documents.get_mut(&self.current) { document.reads.clear(); } }
         Completion { ticket:job.ticket, document:job.document, request, target:job.command["panel"].as_str().map(str::to_owned),
             authorities:job.authorities.clone(), intents:job.intents.clone(),action,decision:None,
@@ -280,7 +285,7 @@ impl Science {
                 if !decision.fronts.contains(&panel) {continue;}
                 pending.authorities.get(&panel).cloned()
             }else{pending.intents.get(&panel).cloned()};
-            match self.derivatives.apply(effect,authority) {
+            match self.derivatives.apply(effect,authority,pending.drawing.clone()) {
                 Ok(())=>{self.derivative_errors.remove(&panel);},
                 Err(error)=>{(self.report)(format!("{panel}: {error}"));self.derivative_errors.insert(panel,error);},
             }
@@ -310,7 +315,7 @@ mod tests {
     #[test]
     fn only_a_presentation_waits_for_the_windows_decision() {
         let mut science = Science::new(Runtime::new(), Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
-        let job = |command: Value, document: u32| Job { ticket: 1, command, inputs: Vec::new(), authorities: BTreeMap::new(), intents: BTreeMap::new(), archive: None, document };
+        let job = |command: Value, document: u32| Job { ticket: 1, command, inputs: Vec::new(), authorities: BTreeMap::new(), intents: BTreeMap::new(), archive: None, document, drawing: None };
         let opened = science.execute(&job(json!({"id": 1, "action": "open", "path": "no such figure.npz"}), 1));
         assert!(opened.result.is_err() && !science.awaits_decision());
         let ready = science.execute(&job(json!({"id": 0, "action": "ready", "dpr": 1.0}), 0));

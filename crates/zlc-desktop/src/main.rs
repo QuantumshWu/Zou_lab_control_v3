@@ -60,6 +60,8 @@ enum AppEvent { Command { window: Option<windows::Kind>, command: Value }, Compl
     Caption { window: windows::Kind, message: Value }, Pulse(pulse_host::PulseEvent), Native(workbench_host::NativeRequest), PulsePoll,
     /// A held panel's update interval has passed, or a presentation beat is due (cadence::Waker, present.rs).
     Beat,
+    /// A job of this Figure Viewer is done, and what its panels make of it is made (Drawing).
+    Drawn(u32),
     /// A window's ×, or close_window {window}: what closing it means is its kind's (v2's rules).
     CloseWindow(windows::Kind),
     /// Save image… finished: the window's request and where the picture went.
@@ -106,10 +108,18 @@ const SCIENCE_ACTIONS: &[&str] = &["ready", "sync_panels", "close", "describe", 
 
 struct PendingArchive {data:Arc<archive::MountedArchive>,bindings:panels::Panels,request:u64,document:u32}
 
+/// A Figure Viewer's job while it is being done (science::Job::drawing): its Viewer counts it until this goes.
+struct Drawing { document: u32, proxy: std::sync::Mutex<tao::event_loop::EventLoopProxy<AppEvent>> }
+impl Drop for Drawing {
+    fn drop(&mut self) { if let Ok(proxy) = self.proxy.lock() { let _ = proxy.send_event(AppEvent::Drawn(self.document)); } }
+}
+
 /// One Figure Viewer's document (v2: one window per opened Figure), numbered
 /// as its window is: its panels (`figure-<n>-<k>`), its accepted state and its archive.
 struct Viewer {
     bindings: panels::Panels, state: Value, pending: bool,
+    /// Its jobs that are not done yet (Drawing).
+    drawing: u32,
     archive: Option<Arc<archive::MountedArchive>>,
     /// Its window is gone; its panels close, then the document is dropped.
     closing: bool,
@@ -183,7 +193,7 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
 
 impl Viewer {
     fn new(number: u32) -> Self {
-        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, archive: None, closing: false,
+        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, drawing: 0, archive: None, closing: false,
             drafts: manual::Drafts::default(), waiting: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
             state: json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[], "signals":[]}) }
     }
@@ -199,14 +209,20 @@ impl Viewer {
         if derived != self.derived { self.derived = derived; self.pending = true; }
     }
 
+    /// Whether nothing of it is left to draw: no job of it is being done or waits, and it has seen all its signals came to.
+    fn drawn(&self, number: u32, queue: &VecDeque<Value>) -> bool {
+        self.drawing == 0 && !self.pending && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
+    }
+
     /// Its logic with the signals this Viewer offers in reach: `work`, then whatever it makes known goes to the page.
-    fn logic_turn(&mut self, number: u32, runtime: &Runtime, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
+    fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
                   work: impl FnOnce(&mut viewer_logic::Logic, &mut viewer_logic::Scope)) -> Result<(), String> {
+        let drawn = self.drawn(number, queue);
         let Some(mut logic) = self.logic.take() else { return Ok(()) };
         let (archive, manual) = (self.archive.clone(), self.drafts.offered());
         let offers = move |signal: &str| viewer_offers(number, archive.as_deref(), &manual, signal);
         let panels = || workbench_host::panel_contents(&self.bindings, &self.state, &self.targets);
-        let mut scope = viewer_logic::Scope { runtime, offers: &offers, panels: &panels };
+        let mut scope = viewer_logic::Scope { runtime, offers: &offers, panels: &panels, drawn };
         work(&mut logic, &mut scope);
         let (replies, rows) = (logic.take_replies(), logic.rows(&scope));
         self.logic = Some(logic);
@@ -228,7 +244,7 @@ impl Viewer {
         let Some(logic) = self.logic.take() else { return };
         let (archive, manual) = (self.archive.clone(), self.drafts.offered());
         let offers = move |signal: &str| viewer_offers(number, archive.as_deref(), &manual, signal);
-        logic.close(&mut viewer_logic::Scope { runtime, offers: &offers, panels: &Vec::new });
+        logic.close(&mut viewer_logic::Scope { runtime, offers: &offers, panels: &Vec::new, drawn: true });
         self.state["logic"] = json!([]);
     }
 
@@ -1195,7 +1211,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 }), core_calls.clone())?);
                             }
                             let (params, request) = (remote::parameters(&command), command["id"].as_u64().unwrap_or(0));
-                            return viewer.logic_turn(number, &runtime, &mut windows, &mut remote_pending,
+                            return viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending,
                                 |logic, scope| logic.command(number, &action, &params, &origin, request, scope));
                         }
                     }
@@ -2024,7 +2040,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if !closing {
                         for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| viewer.logic.is_some()) {
-                            viewer.logic_turn(*number, &runtime, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?;
+                            viewer.logic_turn(*number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?;
                         }
                     }
                     // Previews open on what is published.
@@ -2035,6 +2051,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         presentation.mark(present::Owner::Workbench);
                     }
                 }
+                // What its nodes wait for may be there now, or be made of another panel's region and drawn next.
+                Event::UserEvent(AppEvent::Drawn(number)) => if let Some(viewer) = viewers.get_mut(&number) {
+                    viewer.drawing -= 1;
+                    if !closing && viewer.logic.is_some() {
+                        viewer.follow_derived(number, &runtime.signals());
+                        viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?;
+                    }
+                },
                 // A device editor's draft, told by its device: its window's state (an SLM Editor's, and its pictures).
                 Event::UserEvent(AppEvent::Plugin(zlc_plugin_host::HostEvent::Notice { instance, name, value, lent })) => {
                     let Some(editor) = windows::Editor::of_notice(&name) else { return Ok(()) };
@@ -2069,13 +2093,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::Plugin(event)) if viewer_logic::viewer_of_event(&event).is_some() => {
                     let number = viewer_logic::viewer_of_event(&event).expect("the guard");
                     match viewers.get_mut(&number).filter(|viewer| viewer.logic.is_some() && !closing) {
-                        Some(viewer) => viewer.logic_turn(number, &runtime, &mut windows, &mut remote_pending, |logic, scope| logic.host_event(event, scope))?,
+                        Some(viewer) => viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.host_event(event, scope))?,
                         None => if let zlc_plugin_host::HostEvent::Request { ticket, .. } = event { builtin.respond(ticket, Err("its Figure Viewer has closed".into())); },
                     }
                 }
                 Event::UserEvent(AppEvent::ViewerWorkbench { viewer: number, event }) => {
                     if let Some(viewer) = viewers.get_mut(&number).filter(|_| !closing) {
-                        viewer.logic_turn(number, &runtime, &mut windows, &mut remote_pending, |logic, scope| logic.answered(event, scope))?;
+                        viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.answered(event, scope))?;
                     }
                 }
                 // Plugin facts (host events, answers of calls made off this turn) reach the workbench here.
@@ -2263,6 +2287,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     board_last = synced;
                     let document = command.as_object_mut().and_then(|object| object.remove("_document")).and_then(|document| document.as_u64()).unwrap_or(0) as u32;
                     let in_viewer = document != 0;
+                    // A pointer resting on it changes nothing of what its panels make.
+                    let drawing = viewers.get_mut(&document).filter(|_| !hovering(&command)).map(|viewer| {
+                        viewer.drawing += 1;
+                        Arc::new(Drawing { document, proxy: std::sync::Mutex::new(self_proxy.clone()) }) as science::Drawing
+                    });
                     let (shown, set) = match viewers.get(&document) { Some(viewer) => (&viewer.state, &viewer.bindings), None => (&accepted, &bindings) };
                     let importing=if command["action"]=="present_archive" {
                         Some(pending_archive.as_ref().filter(|candidate|candidate.request==command["id"].as_u64().unwrap_or(0))
@@ -2310,7 +2339,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let selected=importing.map(|candidate|&candidate.bindings).unwrap_or(viewers.get(&document).map_or(&bindings, |viewer| &viewer.bindings));
                     let archive=importing.map(|candidate|candidate.data.clone());
                     if let Err(error) = sender.send(science::Job{ticket,command,inputs,authorities:selected.authorities(),
-                        intents:selected.intent_authorities(),archive,document:importing.map_or(document, |candidate| candidate.document)}) {
+                        intents:selected.intent_authorities(),archive,document:importing.map_or(document, |candidate| candidate.document),drawing}) {
                         worker_failed = true;
                         if closing { *flow = ControlFlow::Exit; }
                         return Err(error.to_string());
@@ -2417,6 +2446,25 @@ mod tests {
         };
         for _ in 0..2 { assert_eq!(run("@logic/figure-1-derive/derived"), [true, true, true, false]); }
         assert_eq!(run("@logic/figure-2-derive/derived"), [false; 4]);
+    }
+
+    /// A Viewer is drawn when nothing of it is being done, waits or has moved on. Another's work is not its own, nor is a
+    /// pointer resting on it work.
+    #[test]
+    fn a_viewer_is_drawn_when_nothing_of_it_is_left_to_draw() {
+        let mut viewer = Viewer::new(1);
+        let mut queue: VecDeque<Value> = [json!({"action": "configure", "_document": 2}), json!({"action": "configure"}),
+            json!({"action": "pointer", "event": "move", "button": null, "_document": 1})].into();
+        assert!(viewer.drawn(1, &queue) && !viewer.drawn(2, &queue));
+        queue.push_back(json!({"action": "pointer", "event": "move", "button": null, "buttons": ["left"], "_document": 1}));
+        assert!(!viewer.drawn(1, &queue), "a region is being drawn");
+        queue.clear();
+        viewer.pending = true;
+        assert!(!viewer.drawn(1, &queue));
+        (viewer.pending, viewer.drawing) = (false, 1);
+        assert!(!viewer.drawn(1, &queue));
+        viewer.drawing = 0;
+        assert!(viewer.drawn(1, &queue));
     }
 
     /// Beside a board whose data is always due, a waiting pointer and a Viewer's drawing each go every other time; any other

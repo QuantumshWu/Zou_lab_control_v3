@@ -41,7 +41,7 @@ impl Stage {
     fn turn(&mut self, work: impl FnOnce(&mut Logic, &mut Scope)) {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        let mut scope = Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new };
+        let mut scope = Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new, drawn: true };
         let started = Instant::now();
         let logic = self.logic.as_mut().expect("open");
         work(&mut *logic, &mut scope);
@@ -52,7 +52,7 @@ impl Stage {
     fn rows(&self) -> Value {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new })
+        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new, drawn: true })
     }
 
     fn command(&mut self, name: &str, params: Value) -> u64 {
@@ -111,7 +111,7 @@ impl Stage {
         command["published_outputs"] = json!({});
         // As the window: a save and a page's ready read nothing anew.
         let inputs = if command["action"] == "sync_panels" { bindings.capture(&self.runtime, &command["targets"], shown, &Default::default()) } else { Vec::new() };
-        let job = Job { ticket, command, inputs, authorities: bindings.authorities(), intents: bindings.intent_authorities(), archive: None, document: 1 };
+        let job = Job { ticket, command, inputs, authorities: bindings.authorities(), intents: bindings.intent_authorities(), archive: None, document: 1, drawing: None };
         let mut completion = self.science.execute(&job);
         let (mut state, fronts) = std::mem::replace(&mut completion.result, Err(String::new())).expect("the document drew");
         let targets: BTreeSet<String> = panels.into_iter().collect();
@@ -172,6 +172,20 @@ fn a_hosts_facts_go_to_the_viewer_of_their_node() {
     assert!(split_failed(&failed(&["node/figure-2-a", "node/figure-2-b"])).is_none());
     let split = split_failed(&failed(&["node/figure-2-a", "node/occupancy"])).expect("told apart");
     assert_eq!(split.iter().map(viewer_of_event).collect::<Vec<_>>(), [Some(2), None]);
+}
+
+/// What a panel makes is there to read once the Viewer has nothing left to draw: before that, what stands is of an earlier
+/// picture, or none does yet. Anything else is as the Runtime says.
+#[test]
+fn what_a_panel_makes_is_settled_once_the_viewer_is_drawn() {
+    let runtime = Runtime::new();
+    let panel = |panel: &str| zlc_workbench::PanelContent { panel: panel.into(), signal: "@figure/1/data".into(), kind: "image".into(), window: 1, target: Value::Null, outputs: Vec::new() };
+    let panels = || vec![panel("figure-1-1")];
+    let settled = |drawn: bool| ["figure-1-1/roi_mean", "figure-1-11/roi_mean", "figure-1-derive/derived"]
+        .map(|signal| Scope { runtime: &runtime, offers: &|_| true, panels: &panels, drawn }.settled(&format!("@logic/{signal}")));
+    assert_eq!((settled(false), settled(true)), ([false, true, true], [true; 3]));
+    runtime.begin("figure-1-1/roi", zlc_plot::host::fixtures::latest("@logic/figure-1-1/roi_mean", &zlc_plot::host::fixtures::image_schema()), json!({})).unwrap();
+    assert_eq!(settled(true), [false, true, true], "it is being made");
 }
 
 /// ZLC_VIEWER_FILE: from the Viewer's Add to the saved result reopened. The whole path, in the order the operator goes it.
@@ -339,7 +353,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     let logic = stage.logic.take().unwrap();
     let archive = stage.archive.clone();
     let offers = move |signal: &str| Stage::offered(&archive, signal);
-    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers, panels: &Vec::new });
+    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers, panels: &Vec::new, drawn: true });
     let deadline = Instant::now() + Duration::from_secs(30);
     while !stage.host.instances().is_empty() || stage.runtime.signals().iter().any(|signal| signal.signal.starts_with("@logic/figure-1-derive")) {
         assert!(Instant::now() < deadline, "closed: {:?}", stage.host.instances());

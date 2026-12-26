@@ -7,7 +7,7 @@ use zlc_core::{schema::DatasetSchema,runtime::{Runtime,Read,ReadKind,Publication
 use zlc_core::store::Snapshot;
 use zlc_plot::roi::RoiPlan;
 use crate::panels::BindingAuthority;
-use crate::science::HostRead;
+use crate::science::{Drawing,HostRead};
 
 /// What a document command leaves for the Runtime: ROI plans, fit outputs, removals.
 pub type Effect = zlc_plot::document::Effect<HostRead>;
@@ -96,10 +96,10 @@ impl RoiWorker {
     /// The panel's region derived from every new read of its source, over the source's runs: the
     /// outputs the board publishes (`published`, read at each answer; a change of it answers the
     /// last read again, v2 `configure_outputs`). A run of the source that ends is answered to its
-    /// last read, and what was derived from it ends then too.
+    /// last read, and what was derived from it ends then too. `drawing` goes once `source` is answered.
     fn start(runtime:&Runtime,panel:String,source:Read,plan:Arc<RoiPlan>,metadata:Value,published:Arc<FitOutputs>,
              authority:BindingAuthority,report:Arc<dyn Fn(String)+Send+Sync>,notify:Arc<dyn Fn()+Send+Sync>,
-             previous:Option<Output>)->Result<Self,String> {
+             previous:Option<Output>,mut drawing:Option<Drawing>)->Result<Self,String> {
         let owner=format!("{panel}/roi");
         let mode=match source.kind() {ReadKind::Event(_)=>ReadMode::Event,ReadKind::Canonical(_)=>ReadMode::Dataset,
             ReadKind::Window(window)=>ReadMode::Window(window.width)};
@@ -132,6 +132,7 @@ impl RoiWorker {
                     // First answer the exact displayed read on which the box was
                     // drawn; only afterwards catch up to the latest publication.
                     let current=if let Some(read)=initial.take() {read} else {
+                        drawing=None;
                         let due=answered_at.map_or(Duration::ZERO,|at|(at+beat).saturating_duration_since(Instant::now()));
                         let wait=if newest.is_some() {due} else {Duration::from_secs(3600)};
                         let came=match &run {
@@ -278,7 +279,8 @@ impl Derivations {
         }
         self.dependencies.insert(panel.into(),source.into());Ok(())
     }
-    pub fn apply(&mut self,effect:Effect,authority:Option<BindingAuthority>)->Result<(),String> {
+    /// `drawing`: the job `effect` is of, for a region to hold until it is answered.
+    pub fn apply(&mut self,effect:Effect,authority:Option<BindingAuthority>,drawing:Option<Drawing>)->Result<(),String> {
         match effect {
             Effect::Remove{panel,output}=>{
                 let owner=format!("{panel}/{output}");self.workers.remove(&owner);
@@ -291,7 +293,7 @@ impl Derivations {
                 let owner=format!("{panel}/roi");
                 self.dependency(&panel,&source.read.key().signal)?;
                 let previous=self.workers.remove(&owner).map(|mut worker|worker.finish()).transpose()?.flatten();
-                let worker=RoiWorker::start(&self.runtime,panel,source.read,plan,metadata,self.fits.clone(),authority,self.report.clone(),self.notify.clone(),previous)?;
+                let worker=RoiWorker::start(&self.runtime,panel,source.read,plan,metadata,self.fits.clone(),authority,self.report.clone(),self.notify.clone(),previous,drawing)?;
                 self.workers.insert(owner,worker);
             },
             Effect::Fit{panel,source,values,records,metadata}=>{
@@ -349,7 +351,12 @@ mod tests {
         let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
         let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
         let first=begin();shot(&first,1);
-        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true)))).unwrap();
+        // The drawing it is made in is done once it has answered that shot.
+        let drawing:Drawing=Arc::new(());let held=Arc::downgrade(&drawing);
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),Some(drawing)).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while held.strong_count()>0 {assert!(Instant::now()<deadline);std::thread::yield_now();}
+        assert!(runtime.signals().iter().any(|info|&*info.signal==MEAN && info.published));
         let answer=mean(&runtime,|shot,_|shot==1);
         assert!(!answer.sealed,"its source goes on");
         shot(&first,2);runtime.seal(&first,json!({})).unwrap();
@@ -378,7 +385,7 @@ mod tests {
         let (told,changed)=std::sync::mpsc::channel();let told=Mutex::new(told);
         let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(move||{let _=told.lock().unwrap().send(());}));
         let first=begin(image_schema());
-        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true)))).unwrap();
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),None).unwrap();
         mean(&runtime,|shot,_|shot==1);
         let mut board=crate::panels::Panels::new();
         board.add(&runtime,"frames","image").unwrap();board.add(&runtime,MEAN,"curve").unwrap();

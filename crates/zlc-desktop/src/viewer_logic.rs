@@ -13,6 +13,7 @@ use zlc_core::runtime::Runtime;
 use zlc_plugin_host::{HostEvent, PluginHost};
 use zlc_workbench::{Event, Host, PanelContent, SignalInfo, Workbench};
 
+use crate::derivation::output_prefix;
 use crate::remote::RemoteCall;
 use crate::workbench_host::{self, Builtin};
 
@@ -47,7 +48,8 @@ pub fn split_failed(event: &HostEvent) -> Option<Vec<HostEvent>> {
 
 /// What a Viewer's workbench sees of the application: the signals that Viewer offers, and its panels
 /// (its nodes open none; the operator binds their outputs through the Viewer's own signal tree).
-pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool, pub panels: &'a dyn Fn() -> Vec<PanelContent> }
+/// `drawn`: they are drawn of all that was asked of them and of all they read, and what they make is made of that.
+pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool, pub panels: &'a dyn Fn() -> Vec<PanelContent>, pub drawn: bool }
 
 impl Host for Scope<'_> {
     fn plot_kind(&self, kind: &str) -> Option<zlc_workbench::PlotKindFacts> { workbench_host::plot_kind(kind) }
@@ -56,7 +58,9 @@ impl Host for Scope<'_> {
     fn reserve_panel_ids(&mut self, _: usize) -> Vec<String> { Vec::new() }
     fn add_panel(&mut self, _: &str, _: &str, _: &str, _: u64, _: Value) -> Result<String, String> { Err("A Figure Viewer's node opens no panel of its own".into()) }
     fn close_panel(&mut self, _: &str) {}
-    fn settled(&self, signal: &str) -> bool { self.runtime.settled(signal) }
+    fn settled(&self, signal: &str) -> bool {
+        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.settled(signal)
+    }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { workbench_host::schemas(self.runtime, signal) }
 }
 
