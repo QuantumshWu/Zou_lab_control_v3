@@ -323,9 +323,18 @@ fn artifact_paths(value: &Value) -> Vec<String> {
 
 impl Workbench {
     pub(crate) fn node(&self, id: &str) -> Option<&Node> { self.nodes.iter().find(|node| node.id == id) }
-    /// The node this signal is of: an output of it, or what a panel makes of one.
-    fn producer(&self, signal: &str) -> Option<&Node> {
-        split_signal(signal).and_then(|(producer, _)| self.node(producer.split('/').next().unwrap_or(producer)))
+    /// The node a signal comes from: the one that publishes it, or, of what a panel makes (a region, a fit), the one the
+    /// signal it shows comes from.
+    fn producer(&self, signal: &str, host: &dyn Host) -> Option<&Node> {
+        let maker = |signal: &str| split_signal(signal).map(|(maker, _)| maker.split('/').next().unwrap_or(maker).to_owned());
+        let mut from = maker(signal)?;
+        if let Some(node) = self.node(&from) { return Some(node); }
+        let panels = host.panels();
+        for _ in &panels {
+            from = maker(&panels.iter().find(|panel| panel.panel == from)?.signal)?;
+            if let Some(node) = self.node(&from) { return Some(node); }
+        }
+        None
     }
     fn node_mut(&mut self, id: &str) -> Result<&mut Node, String> { self.nodes.iter_mut().find(|node| node.id == id).ok_or_else(|| format!("No logic node {id:?}")) }
     pub(crate) fn run(&self, id: &str) -> Option<&Run> { self.runs.iter().find(|run| run.id == id) }
@@ -345,7 +354,7 @@ impl Workbench {
 
     /// v2 `_task_acquisition_nodes`: the nodes a Task may start while it has the board -- the
     /// acquisition its draft names and the processors its source comes through, and theirs.
-    pub(crate) fn task_acquisition_nodes(&self, task: &Node) -> BTreeSet<String> {
+    fn task_acquisition_nodes(&self, task: &Node, host: &dyn Host) -> BTreeSet<String> {
         let (mut allowed, mut pending) = (BTreeSet::new(), vec![task.id.clone()]);
         while let Some(id) = pending.pop() {
             let Some(node) = self.node(&id).filter(|_| allowed.insert(id.clone())) else { continue };
@@ -357,7 +366,7 @@ impl Workbench {
             if let Some(chosen) = acquisition.and_then(|field| draft.values.get(field)).and_then(Value::as_str).filter(|chosen| !chosen.trim().is_empty()) {
                 pending.push(chosen.to_owned());
             }
-            pending.extend(self.producer(&draft.source_signal).filter(|other| self.is_processor(other)).map(|other| other.id.clone()));
+            pending.extend(self.producer(&draft.source_signal, host).filter(|other| self.is_processor(other)).map(|other| other.id.clone()));
         }
         allowed.remove(&task.id);
         allowed
@@ -370,7 +379,7 @@ impl Workbench {
         self.say_new_notes();
         let id = self.active_task().map(|task| task.id.clone()).or_else(|| self.task_said.as_ref().map(|(id, _)| id.clone()));
         let Some(node) = id.and_then(|id| self.node(&id)) else { self.task_said = None; return };
-        let row = self.node_row(node, &host.signals());
+        let row = self.node_row(node, &host.signals(), host);
         let said = (node.id.clone(), format!("{}: {}", node.name, row["status"].as_str().unwrap_or("")));
         let running = self.active_run(node).is_some();
         if self.task_said.as_ref() != Some(&said) { self.console_report = (said.1.clone(), if row["state"] == "error" { "error" } else { "task" }); }
@@ -862,7 +871,7 @@ impl Workbench {
         let Some(node) = self.node(id) else { return };
         let Some((origin, acquisition, from)) = node.start_after_check.clone() else { return };
         let signals = host.signals();
-        if self.issues_from(node, &signals, Some(from)).iter().any(|issue| waiting(issue)) { return; }
+        if self.issues_from(node, &signals, Some(from), host).iter().any(|issue| waiting(issue)) { return; }
         if let Ok(node) = self.node_mut(id) { node.start_after_check = None; node.error = None; }
         let parent = acquisition.clone();
         if let Err(error) = self.start_from(id, None, &origin, acquisition, (from, true), host) {
@@ -1083,7 +1092,7 @@ impl Workbench {
         self.send_queries(id);
         let signals = host.signals();
         let node = self.node(id).unwrap();
-        Ok(json!({"node": id, "issues": self.issues(node, &signals)}))
+        Ok(json!({"node": id, "issues": self.issues(node, &signals, host)}))
     }
 
     pub(crate) fn revert_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
@@ -1102,12 +1111,12 @@ impl Workbench {
         Ok(json!({"node": id, "draft_revision": self.node(id).map(|node| node.revision), "draft_revision_before": before}))
     }
 
-    /// Admission: every reason the draft cannot start now, in v2's order.
-    pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo]) -> Vec<String> { self.issues_from(node, signals, None) }
+    /// Admission: every reason the draft cannot start now, in v2's order (`signals`: the host's).
+    pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Vec<String> { self.issues_from(node, signals, None, host) }
 
     /// The issues of the draft as the page reads them (the newest answers, checked at this check),
     /// or as a Start does (`start`: its click's check; the answers `standing` since).
-    fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>) -> Vec<String> {
+    fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
         let Some(descriptor) = self.catalog.get(&node.type_id) else { return vec![format!("{} is not installed", node.type_id)] };
         let spec = descriptor.node();
         let mut issues = Vec::new();
@@ -1193,7 +1202,7 @@ impl Workbench {
             let label = source_words(input);
             let source = node.draft.source_signal.as_str();
             if source.is_empty() { issues.push(format!("{label} must be selected")); }
-            else if self.chain(self.producer(source)).any(|other| other.id == node.id) {
+            else if self.chain(self.producer(source, host), host).any(|other| other.id == node.id) {
                 issues.push(format!("{} is made from {}'s own output", self.signal_label(source), node.name));
             }
             else if let Some(wanted) = &input.contract {
@@ -1279,7 +1288,7 @@ impl Workbench {
         let before = goes_on && self.is_processor(node);
         if let Some(task) = self.active_task().filter(|task| task.id != id && !before) {
             // v2 _task_acquisition_nodes: while a Task runs, only its own acquisition chain starts, and only for it.
-            if acquisition.is_none() || !self.task_acquisition_nodes(task).contains(id) {
+            if acquisition.is_none() || !self.task_acquisition_nodes(task, host).contains(id) {
                 return Err(format!("{} is running; stop the task before starting another node", task.name));
             }
         }
@@ -1291,7 +1300,7 @@ impl Workbench {
         let signals = host.signals();
         let running = acquisition.as_ref().and(node.running.clone());
         if running.is_none() || reopened {
-            let issues = self.issues_from(node, &signals, Some(from));
+            let issues = self.issues_from(node, &signals, Some(from), host);
             // The plugin has not answered for this draft yet: Start once it has.
             if !issues.is_empty() && issues.iter().all(|issue| waiting(issue)) {
                 self.cancel_start(id, "superseded by another Start");
@@ -1402,27 +1411,34 @@ impl Workbench {
     }
 
     /// The node a node reads: by the Start under way, else as it runs or is drafted.
-    fn reads(&self, node: &Node) -> Option<&Node> {
+    fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> {
         let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
         let draft = starting.or(node.running.as_ref().filter(|_| node.start_after_check.is_none())).unwrap_or(&node.draft);
-        self.producer(&draft.source_signal)
+        self.producer(&draft.source_signal, host)
     }
 
     /// This node, the one it reads if it is a processor, and so on up to the first that is none.
-    fn chain<'a>(&'a self, from: Option<&'a Node>) -> impl Iterator<Item = &'a Node> {
-        std::iter::successors(from, |node| self.is_processor(node).then(|| self.reads(node)).flatten()).take(self.nodes.len())
+    fn chain<'a>(&'a self, from: Option<&'a Node>, host: &dyn Host) -> impl Iterator<Item = &'a Node> {
+        std::iter::successors(from, move |node| self.is_processor(node).then(|| self.reads(node, host)).flatten()).take(self.nodes.len())
     }
 
     /// The processors the node's run waits for, so that none misses what it is started for: those being started that
     /// follow what the node publishes, through other processors too, and, of a node that is none itself, those its own
-    /// source comes through. On saved data, where a run is of what stands, those its source comes through, until they are done.
-    fn awaited(&self, id: &str) -> Vec<&Node> {
-        let through = |from: &Node, to: &Node| self.chain(self.reads(from)).any(|node| node.id == to.id);
+    /// source comes through. On saved data, where a run is of what stands, those its source comes through, until they are done
+    /// (and what a panel makes of theirs is: `unsettled`).
+    fn awaited(&self, id: &str, host: &dyn Host) -> Vec<&Node> {
+        let through = |from: &Node, to: &Node| self.chain(self.reads(from, host), host).any(|node| node.id == to.id);
         let Some(node) = self.node(id) else { return Vec::new() };
         self.nodes.iter().filter(|other| other.id != id && self.is_processor(other)).filter(|other| {
             if !self.follows_sources { return (other.starting() || self.active_run(other).is_some()) && through(node, other); }
             other.starting() && (through(other, node) || !self.is_processor(node) && through(node, other))
         }).collect()
+    }
+
+    /// The source a node starting on saved data waits for yet: a region's or a fit's result is made again after what it is of.
+    fn unsettled<'a>(&self, node: &'a Node, host: &dyn Host) -> Option<&'a str> {
+        let source = node.running.as_ref().unwrap_or(&node.draft).source_signal.as_str();
+        (!self.follows_sources && !host.settled(source)).then_some(source)
     }
 
     /// The node follows its source no more; the run it is in, if any, is asked to stop.
@@ -1490,7 +1506,7 @@ impl Workbench {
         let node = self.node(id).unwrap();
         let follows = self.follows_sources && self.is_processor(node);
         // The plugin host begins a processor's next run once its last has ended.
-        if !follows && self.active_run(node).is_some() || !self.awaited(id).is_empty() { return false; }
+        if !follows && self.active_run(node).is_some() || !self.awaited(id, host).is_empty() || self.unsettled(node, host).is_some() { return false; }
         if node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
             self.cancel_start(id, "the acquisition parent ended"); return true;
         }
@@ -1925,7 +1941,8 @@ impl Workbench {
         let available = self.node(child).and_then(|node| self.catalog.get(&node.type_id)).is_some_and(|descriptor|
             descriptor.node().node_kind == "measurement" && (completion == "terminal" || descriptor.node().reports_ready));
         if !available { return refuse(self, "the selected acquisition is not an available Measurement".into()); }
-        if completion == "terminal" && !caller.frozen.draft.source_signal.is_empty() && !self.source_derives_from(&caller.frozen.draft.source_signal, child, host) {
+        let source = &caller.frozen.draft.source_signal;
+        if completion == "terminal" && !source.is_empty() && !self.chain(self.producer(source, host), host).any(|node| node.id == child) {
             return refuse(self, "the source does not derive from the selected acquisition".into());
         }
         let Some(node) = self.node(child) else { return refuse(self, format!("No logic node {child:?}")) };
@@ -1935,19 +1952,6 @@ impl Workbench {
             Ok(_) => {}
             Err(error) => refuse(self, error),
         }
-    }
-
-    fn source_derives_from(&self, source: &str, producer: &str, host: &dyn Host) -> bool {
-        let panels = host.panels(); let mut signal = source.to_owned(); let mut seen = BTreeSet::new();
-        while seen.insert(signal.clone()) {
-            let Some((owner, _)) = split_signal(&signal) else { return false };
-            let owner = owner.split('/').next().unwrap_or(owner);
-            if owner == producer { return true; }
-            signal = if let Some(node) = self.node(owner) { node.running.as_ref().unwrap_or(&node.draft).source_signal.clone() }
-                else if let Some(panel) = panels.iter().find(|panel| panel.panel == owner) { panel.signal.clone() }
-                else { return false };
-        }
-        false
     }
 
     pub(crate) fn run_finished(&mut self, id: &str, outcome: &str, error: Option<Value>, generation: Option<String>, host: &mut dyn Host) {
@@ -2106,14 +2110,14 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn node_row(&self, node: &Node, signals: &[SignalInfo]) -> Value {
+    pub(crate) fn node_row(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Value {
         let descriptor = self.catalog.get(&node.type_id);
         // A draft its plugin is still starting for, checking, or reading the files of, shows what the
         // newest answers it has say (its type's for a new node), Start offered; a Start waits for its
         // own (v2 answered at once).
         let known = descriptor.is_some_and(|item| item.node().queries.iter()
             .filter(|name| DRAFT_QUERIES.contains(&name.as_str()) && ![ADMIT_SOURCE, ADMIT].contains(&name.as_str())).all(|name| node.answers.contains_key(name)));
-        let issues: Vec<String> = self.issues(node, signals).into_iter().filter(|issue| !(known && (issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN)))).collect();
+        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && (issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN)))).collect();
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
         let edited = node.running.as_ref().is_some_and(|running| *running != node.draft);
@@ -2146,7 +2150,8 @@ impl Workbench {
         } else if node.pending.is_some() {
             let holders: BTreeSet<String> = self.conflicting_nodes(&node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default())
                 .into_iter().filter(|holder| *holder != node.id).filter_map(|holder| self.node(&holder).map(|other| other.name.clone()))
-                .chain(self.awaited(&node.id).into_iter().map(|other| other.name.clone())).collect();
+                .chain(self.awaited(&node.id, host).into_iter().map(|other| other.name.clone())).collect();
+            let holders = if holders.is_empty() { self.unsettled(node, host).map(|source| self.signal_label(source)).into_iter().collect() } else { holders };
             ("waiting", "running", if holders.is_empty() { "restart queued".to_owned() } else { format!("waiting for {}", holders.into_iter().collect::<Vec<_>>().join(", ")) })
         } else if node.follow.is_some() {
             let sealed = signals.iter().any(|signal| signal.name == source && signal.sealed);

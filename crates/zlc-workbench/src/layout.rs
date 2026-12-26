@@ -643,9 +643,9 @@ impl Workbench {
             }
         } else {
             let settled = order.iter().all(|id| self.node(id).is_some_and(|node| node.instance != Instance::Opening
-                && !self.issues(node, &signals).iter().any(|issue| issue == crate::logic::CHECKING || issue == crate::logic::READING || issue.ends_with(crate::logic::STARTING_PLUGIN))));
+                && !self.issues(node, &signals, host).iter().any(|issue| issue == crate::logic::CHECKING || issue == crate::logic::READING || issue.ends_with(crate::logic::STARTING_PLUGIN))));
             if !settled { return; }
-            let invalid: Vec<String> = order.iter().filter_map(|id| self.node(id)).filter_map(|node| self.issues(node, &signals).first()
+            let invalid: Vec<String> = order.iter().filter_map(|id| self.node(id)).filter_map(|node| self.issues(node, &signals, host).first()
                 .map(|issue| format!("{}: {issue}", node.name))).collect();
             if !invalid.is_empty() {
                 self.board.recipe_start = None;

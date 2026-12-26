@@ -85,7 +85,9 @@ that viewer's own workbench, whose rows are its `logic` and whose offered types,
 processors whose declaration needs no device, file or workspace resource, are its
 `processor_types`. Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
 `signals`; closing the window, or opening another Figure in it, removes the nodes and
-their signals. The host sends each
+their signals. A run there is of the data that stands: started while a processor its source
+comes through is at work, it waits for that one, and then for what a panel makes of its
+output (a region, a fit) to be made again. The host sends each
 viewer to its window as a `state` message `{request, error, result, saved, viewer}`: a
 save's answer is the message's own `saved`, as on the Task Console's state.
 
@@ -252,7 +254,8 @@ Task that has the board stops no processor from following.
 Starts take effect in the order they were asked, however long each is checked and
 built: a run waits for the processors being started that follow what it publishes
 and, unless it is a processor itself, for those its own source comes through
-(`waiting for Occupancy`); a processor's Start accepted before a Task's goes on. A
+(`waiting for Occupancy`; what a panel makes of a signal, a region or a fit, comes from
+where that signal does); a processor's Start accepted before a Task's goes on. A
 Start refused after such a wait says why on its row. Stop cancels checking,
 construction, and queued starts. Acquisition ownership names a concrete child run; it cannot
 stop a later replacement run. Run sequence numbers survive node removal and

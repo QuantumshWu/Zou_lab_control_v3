@@ -196,7 +196,8 @@ impl Viewer {
         let Some(mut logic) = self.logic.take() else { return Ok(()) };
         let (archive, manual) = (self.archive.clone(), self.drafts.offered());
         let offers = move |signal: &str| viewer_offers(number, archive.as_deref(), &manual, signal);
-        let mut scope = viewer_logic::Scope { runtime, offers: &offers };
+        let panels = || workbench_host::panel_contents(&self.bindings, &self.state, &self.targets);
+        let mut scope = viewer_logic::Scope { runtime, offers: &offers, panels: &panels };
         work(&mut logic, &mut scope);
         let (replies, rows) = (logic.take_replies(), logic.rows(&scope));
         self.logic = Some(logic);
@@ -218,7 +219,7 @@ impl Viewer {
         let Some(logic) = self.logic.take() else { return };
         let (archive, manual) = (self.archive.clone(), self.drafts.offered());
         let offers = move |signal: &str| viewer_offers(number, archive.as_deref(), &manual, signal);
-        logic.close(&mut viewer_logic::Scope { runtime, offers: &offers });
+        logic.close(&mut viewer_logic::Scope { runtime, offers: &offers, panels: &Vec::new });
         self.state["logic"] = json!([]);
     }
 

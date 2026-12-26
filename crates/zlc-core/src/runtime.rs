@@ -761,6 +761,16 @@ fn acquired_with(state: &State, source: GenerationId) -> u64 {
         .or_else(|| state.subscribers.values().find(|subscriber| subscriber.generation == source).map(|subscriber| subscriber.acquired))
         .unwrap_or(0)
 }
+/// [`Runtime::settled`]. A run of its source that ended with nothing published replaces nothing derived of the one before.
+fn settled(state: &State, signal: &str) -> bool {
+    let standing = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
+    let Some(run) = standing(signal) else { return true };
+    run.sealed && run.source.as_ref().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
+        Some(now) if Some(now.token.id) == source.generation => settled(state, &source.signal),
+        Some(now) => now.sealed && now.signals[&source.signal].latest.is_none(),
+        None => true,
+    })
+}
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
 /// owner's: it ends when that source run is replaced. A declared route is a member
@@ -1481,6 +1491,10 @@ impl Runtime {
         descriptions.sort_unstable_by(|left,right|left.signal.cmp(&right.signal));
         descriptions
     }
+
+    /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
+    /// what is derived (`begin_derived`), and so made again of every run of its source, is of the one that stands.
+    pub fn settled(&self, signal: &str) -> bool { settled(&self.inner.state.lock().unwrap(), signal) }
 
     /// Acquire a group under one lock, so panels of one signal cannot mix shots
     /// just because another publication arrived halfway through their reads.
@@ -2815,6 +2829,37 @@ mod tests {
         judge(&newer);
         judge(&new);
         assert_eq!(taken(),None,"nor is one that is gone");
+    }
+
+    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
+    #[test]
+    fn what_is_derived_is_settled_once_it_is_of_what_stands() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let derive=|owner:&str,source:&str| {
+            let run=plane.signals().into_iter().find(|item|&*item.signal==source).unwrap().generation;
+            let read=plane.read_latest(&run,source).unwrap();
+            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),true).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
+            made
+        };
+        let settled=|| ["image","roi","nested"].map(|signal|plane.settled(signal));
+        assert_eq!(settled(),[true;3],"nothing of them is to come");
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        for (owner,source) in [("roi","image"),("nested","roi")] {plane.seal(&derive(owner,source),json!({})).unwrap();}
+        assert_eq!(settled(),[true;3]);
+        // The next run: until it has published, and then until it has ended, what is derived is made anew.
+        let open=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        assert_eq!(settled(),[false;3]);
+        plane.seal(&open,json!({})).unwrap();
+        assert_eq!(settled(),[true;3],"it ended with nothing: what was derived before it stays");
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!(settled(),[true,false,false]);
+        let roi=derive("roi","image");
+        assert_eq!(settled(),[true,false,false],"its own run is not over");
+        plane.seal(&roi,json!({})).unwrap();
+        assert_eq!(settled(),[true,true,false]);
+        plane.seal(&derive("nested","roi"),json!({})).unwrap();
+        assert_eq!(settled(),[true;3]);
     }
 
     /// A finite schema of `points` placements of the test event.

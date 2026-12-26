@@ -33,7 +33,7 @@ pub fn offered_signals(runtime: &Runtime, offered: &dyn Fn(&str) -> bool) -> Vec
 
 /// Every bound panel with its authored target: the accepted row's, or the
 /// target a just-added panel waits to be prepared with.
-fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String, Value>) -> Vec<PanelContent> {
+pub fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String, Value>) -> Vec<PanelContent> {
     bindings.describe().into_iter().map(|(panel, signal, window, kind)| {
         let row = accepted["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel.as_str()));
         let target = targets.get(&panel).cloned().or_else(|| row.map(|row| row["target"].clone())).unwrap_or(Value::Null);

@@ -259,6 +259,9 @@ pub trait Host {
     /// Show a panel under a reserved (or freshly minted, when `panel` is empty) id; returns the id.
     fn add_panel(&mut self, panel: &str, signal: &str, kind: &str, window: u64, target: Value) -> Result<String, String>;
     fn close_panel(&mut self, panel: &str);
+    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::settled`): asked by a
+    /// document's workbench (`Workbench::document`), whose runs are of what stands.
+    fn settled(&self, _signal: &str) -> bool { true }
     /// A signal's dataset schema as `zlc_data.codec` trees: its run's, and its latest
     /// event's (null before one); None while the Runtime has no such signal.
     fn schemas(&self, _signal: &str) -> Option<(Value, Value)> { None }
@@ -799,11 +802,12 @@ impl Workbench {
         }
     }
 
-    /// The Runtime's signal set changed: source bundles and previews act on it. Whether that opened a panel.
+    /// The Runtime's signals changed: source bundles, previews and a start that waits for one act on it. Whether that opened a panel.
     pub fn on_runtime(&mut self, host: &mut dyn Host) -> bool {
         let before = self.board.panels.len();
         self.refresh_bundles(host);
         self.open_previews(host);
+        self.launch_pending(host);
         self.sync_console_report(host);
         before != self.board.panels.len()
     }
@@ -845,7 +849,7 @@ impl Workbench {
         sections.insert("device_types".into(), Value::Array(self.device_types()));
         sections.insert("node_types".into(), Value::Array(self.node_types()));
         sections.insert("devices".into(), Value::Array(self.device_rows()));
-        sections.insert("logic".into(), Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals)).collect()));
+        sections.insert("logic".into(), Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals, host)).collect()));
         sections.insert("board".into(), self.board_state(&host.panels(), &signals));
         sections
     }
@@ -853,7 +857,7 @@ impl Workbench {
     /// The logic nodes' rows alone (what a Figure Viewer's page draws of them).
     pub fn logic_rows(&self, host: &dyn Host) -> Value {
         let signals = host.signals();
-        Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals)).collect())
+        Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals, host)).collect())
     }
 
     /// The node types that can run on saved data, for a Figure Viewer's chooser.

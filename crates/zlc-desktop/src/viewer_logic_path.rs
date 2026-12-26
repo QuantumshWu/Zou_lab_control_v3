@@ -41,7 +41,7 @@ impl Stage {
     fn turn(&mut self, work: impl FnOnce(&mut Logic, &mut Scope)) {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        let mut scope = Scope { runtime: &self.runtime, offers: &offers };
+        let mut scope = Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new };
         let started = Instant::now();
         let logic = self.logic.as_mut().expect("open");
         work(&mut *logic, &mut scope);
@@ -52,7 +52,7 @@ impl Stage {
     fn rows(&self) -> Value {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers })
+        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new })
     }
 
     fn command(&mut self, name: &str, params: Value) -> u64 {
@@ -339,7 +339,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     let logic = stage.logic.take().unwrap();
     let archive = stage.archive.clone();
     let offers = move |signal: &str| Stage::offered(&archive, signal);
-    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers });
+    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers, panels: &Vec::new });
     let deadline = Instant::now() + Duration::from_secs(30);
     while !stage.host.instances().is_empty() || stage.runtime.signals().iter().any(|signal| signal.signal.starts_with("@logic/figure-1-derive")) {
         assert!(Instant::now() < deadline, "closed: {:?}", stage.host.instances());

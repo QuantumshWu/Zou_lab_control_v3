@@ -45,17 +45,18 @@ pub fn split_failed(event: &HostEvent) -> Option<Vec<HostEvent>> {
     }).collect())
 }
 
-/// What a Viewer's workbench sees of the application: the signals that Viewer offers, and no panels
+/// What a Viewer's workbench sees of the application: the signals that Viewer offers, and its panels
 /// (its nodes open none; the operator binds their outputs through the Viewer's own signal tree).
-pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool }
+pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool, pub panels: &'a dyn Fn() -> Vec<PanelContent> }
 
 impl Host for Scope<'_> {
     fn plot_kind(&self, kind: &str) -> Option<zlc_workbench::PlotKindFacts> { workbench_host::plot_kind(kind) }
     fn signals(&self) -> Vec<SignalInfo> { workbench_host::offered_signals(self.runtime, self.offers) }
-    fn panels(&self) -> Vec<PanelContent> { Vec::new() }
+    fn panels(&self) -> Vec<PanelContent> { (self.panels)() }
     fn reserve_panel_ids(&mut self, _: usize) -> Vec<String> { Vec::new() }
     fn add_panel(&mut self, _: &str, _: &str, _: &str, _: u64, _: Value) -> Result<String, String> { Err("A Figure Viewer's node opens no panel of its own".into()) }
     fn close_panel(&mut self, _: &str) {}
+    fn settled(&self, signal: &str) -> bool { self.runtime.settled(signal) }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { workbench_host::schemas(self.runtime, signal) }
 }
 
@@ -92,7 +93,8 @@ impl Logic {
 
     fn settle(&mut self, scope: &mut Scope) {
         workbench_host::deliver(&mut self.workbench, &self.builtin, scope);
-        if self.workbench.on_runtime(scope) { workbench_host::deliver(&mut self.workbench, &self.builtin, scope); }
+        self.workbench.on_runtime(scope);
+        workbench_host::deliver(&mut self.workbench, &self.builtin, scope);
     }
 
     /// What its plugin calls answered (workbench_host's threads); facts held for a start's answer follow it.
