@@ -70,11 +70,11 @@ Runs are no section: a node's row has its latest, `list_runs` and `get_run` the 
 Documents, as v2 had windows: `document`/`panels`/`signals` are the live board's
 (panel ids `panel-<n>`; signals of the apparatus only), and each opened Figure is a
 document of its own in its own Figure Viewer window (v2 opened one per Figure):
-`viewers: [{window, document {path, title, record, pulses}, panels, board, signals, logic, data}]`,
+`viewers: [{window, document {path, title, record}, panels, board, signals, logic, data}]`,
 window `figure-viewer-<n>`, panel ids `figure-<n>-<k>`, and as `signals` the opened
-archive's datasets (`@figure/<k>/<dataset name>`) and its panels' outputs (`pulses`: `{key, name}` of
-each pulse its runs played, once its record is read, for `open_recorded_pulse`; the record
-itself is the page's, a client reads the file's with `read_file`). `open {path}`
+archive's datasets (`@figure/<k>/<dataset name>`) and its panels' outputs (the record is the
+page's: a client reads the file's with `read_file`, and `open_recorded_pulse` reads what it needs
+itself, its `key` wanted only where the runs played several pulses). `open {path}`
 opens the Figure in a new window; `open {path, window}` replaces that window's Figure
 (as its File field does); the live board, its camera and its runs go on. A command
 naming a `figure-<n>-<k>` panel, or `add_panel` of a viewer's signal, acts on that

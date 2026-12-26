@@ -227,9 +227,8 @@ pub struct PlotCatalog {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRecordedPulse {
-    /// The played pulse's key: one of document.pulses of its Figure Viewer (get_state viewers), listed once the
-    /// Figure's record has been read.
-    pub key: String,
+    /// The played pulse's key, where the open Figures' runs played several (the refusal then lists them).
+    pub key: Option<String>,
     /// Replace an unsaved Pulse Editor draft.
     pub discard_changes: Option<bool>,
 }
@@ -1107,7 +1106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("show_window", ShowWindow, control, false,
         "Show a window in front by the name get_state windows lists it under (devices, task-console, figure-viewer-<n>, control:<device>, review:<node>, ...); answers once it is on screen -- a window just made once its page has drawn its first whole state (a control: its device read) -- or with an error if it closes or is hidden first."),
     command!("open_recorded_pulse", OpenRecordedPulse, control, false,
-        "Open the pulse a run of the opened Figure played (its Devices row) in the Pulse Editor as an unsaved draft."),
+        "Open the pulse a run of the opened Figure played (open {path} opens one) in the Pulse Editor as an unsaved draft."),
     command!("list_signals", Empty, read, true,
         "Live signals that panels can plot: name, shape (axes and sizes), latest revision."),
     command!("get_fit", GetFit, read, false,

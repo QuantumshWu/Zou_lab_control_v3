@@ -384,9 +384,6 @@ const RECORD_UNSENT: &str = "record_unsent";
 fn show_record(viewer: &mut Value, archive: &archive::MountedArchive) {
     let (info, flow, record) = archive.record_view();
     viewer["document"]["record"] = json!(record);
-    // What `open_recorded_pulse` can open of it (get_state; the page's Devices rows offer them there).
-    viewer["document"]["pulses"] = archive.record_if_read().map_or(Value::Null, |record| record.pulses.iter()
-        .map(|pulse| json!({"key": pulse.key, "name": pulse.name})).collect());
     viewer["document"]["info"] = info;
     viewer["document"]["flow"] = flow;
     viewer[RECORD_UNSENT] = json!(true);
@@ -1119,14 +1116,20 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         return viewer_message(&mut viewer.state, Reply::done(&command["id"]), |message| windows.send_to(&windows::Kind::FigureViewer(document), message));
                     }
                     if action == "open_recorded_pulse" {
-                        let key = command["key"].as_str().unwrap_or("");
+                        // Of the Figure it is asked in, then of any other that is open.
                         let asking = match &from { Some(windows::Kind::FigureViewer(number)) => viewers.get(number), _ => None };
-                        let played = asking.into_iter().chain(viewers.values()).filter_map(|viewer| viewer.archive.as_ref())
-                            .filter_map(|archive| archive.record_if_read()).find_map(|record| record.pulses.iter().find(|pulse| pulse.key == key))
-                            .or_else(|| asking.and_then(|viewer| viewer.archive.as_ref()).and_then(|archive| archive.record().pulses.iter().find(|pulse| pulse.key == key)))
-                            .ok_or_else(|| format!("This Figure played no pulse {key:?}"))?;
-                        let answer = pulse.open_recorded(&played.tree.to_string(), command["discard_changes"] == true);
-                        pulse_answer(&mut presentation, command["id"].as_u64().unwrap_or(0), pulse_host::Handled::Now(answer));
+                        let figures: Vec<_> = asking.into_iter().chain(viewers.values()).filter_map(|viewer| Some(viewer.archive.as_ref()?.saved())).collect();
+                        match archive::played(&figures, command["key"].as_str())? {
+                            archive::Played::Pulse(played) => {
+                                let answer = pulse.open_recorded(&played.tree.to_string(), command["discard_changes"] == true);
+                                pulse_answer(&mut presentation, command["id"].as_u64().unwrap_or(0), pulse_host::Handled::Now(answer));
+                            }
+                            // The record is read off this turn, and the command given again then.
+                            archive::Played::Unread(record) => {
+                                let (again, window, command) = (self_proxy.clone(), from.clone(), command.clone());
+                                record.when_read(move || { let _ = again.send_event(AppEvent::Command { window, command }); });
+                            }
+                        }
                         return Ok(());
                     }
                     if action.starts_with("pulse_") {

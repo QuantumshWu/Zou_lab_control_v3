@@ -9,7 +9,7 @@ use zlc_core::{store::Snapshot,
     runtime::{Bundle, Declaration, Generation, ImportedRun, Input, Read, Runtime, Storage}};
 
 use crate::panels::PanelInput;
-use crate::record::Record;
+use crate::record::{PlayedPulse, Record};
 
 static NEXT_ARCHIVE: AtomicU64 = AtomicU64::new(1);
 
@@ -50,6 +50,31 @@ impl SavedRecord {
             Ok(None) => crate::record::describe(&self.info),
             Err(error) => crate::record::unreadable(&self.info, &error.message),
         })
+    }
+    /// Read it on a thread of its own, unless something has; `done` is called once it is there.
+    pub fn when_read(self: &Arc<Self>, done: impl FnOnce() + Send + 'static) {
+        let saved = self.clone();
+        std::thread::spawn(move || { saved.read(); done(); });
+    }
+}
+
+/// What `open_recorded_pulse` finds in the records of the open Figures: its pulse, or a record that has to be read
+/// before that can be told.
+pub enum Played<'a> { Pulse(&'a PlayedPulse), Unread(&'a Arc<SavedRecord>) }
+
+/// The pulse of this `key` among those the Figures' runs played; without a key, the only one.
+pub fn played<'a>(figures: &[&'a Arc<SavedRecord>], key: Option<&str>) -> Result<Played<'a>, String> {
+    let mut pulses: Vec<&PlayedPulse> = Vec::new();
+    for pulse in figures.iter().filter_map(|figure| figure.read.get()).flat_map(|record| &record.pulses) {
+        if !pulses.iter().any(|known| known.key == pulse.key) { pulses.push(pulse); }
+    }
+    if let Some(pulse) = pulses.iter().find(|pulse| Some(pulse.key.as_str()) == key) { return Ok(Played::Pulse(pulse)); }
+    if let Some(unread) = figures.iter().find(|figure| figure.read.get().is_none()) { return Ok(Played::Unread(unread)); }
+    let asked = key.map_or_else(|| "Name the pulse by its key".to_owned(), |key| format!("The open Figures' runs played no pulse {key:?}"));
+    match (key, &pulses[..]) {
+        (None, [pulse]) => Ok(Played::Pulse(pulse)),
+        (_, []) => Err("The open Figures' runs played no pulse".into()),
+        _ => Err(format!("{asked}: they played {}", pulses.iter().map(|pulse| format!("{:?} ({})", pulse.key, pulse.name)).collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -236,12 +261,14 @@ impl MountedArchive {
     /// The record, when something has already read it.
     pub fn record_if_read(&self) -> Option<&Record> { self.saved.read.get() }
     /// The record, read here if nothing has yet.
+    #[cfg(test)]
     pub fn record(&self) -> &Record { self.saved.read() }
+    pub fn saved(&self) -> &Arc<SavedRecord> { &self.saved }
     /// Read the record on a thread of its own, once; `done` is told when it can be shown.
     pub fn read_record(&self, done: impl FnOnce(Arc<SavedRecord>) + Send + 'static) {
         if self.saved.asked.swap(true, Ordering::Relaxed) { return; }
         let saved = self.saved.clone();
-        std::thread::spawn(move || { saved.read(); done(saved); });
+        self.saved.when_read(move || done(saved));
     }
     /// Whether this archive is the one that `saved` is the record of.
     pub fn holds(&self, saved: &Arc<SavedRecord>) -> bool { Arc::ptr_eq(&self.saved, saved) }
@@ -258,5 +285,47 @@ impl MountedArchive {
 impl Drop for MountedArchive {
     fn drop(&mut self) {
         for item in &self.items { let _ = self.runtime.retire(&item.generation); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Figure of runs that played these pulses (a sequence number and a name each), each made of the one before it.
+    fn figure(pulses: &[(u64, &str)]) -> Arc<SavedRecord> {
+        let nodes: Vec<Value> = pulses.iter().enumerate().map(|(index, (sequence, name))| json!({"id": format!("event-{sequence}"), "event_record": {},
+            "parents": index.checked_sub(1).map(|before| format!("event-{}", pulses[before].0)).into_iter().collect::<Vec<_>>(), "signals": ["@logic/camera/frames"],
+            "event": {"generation": "g", "sequence": sequence, "stream": "camera"}, "record": {"node": "camera", "named_devices": {"sequencer": "sequencer"},
+                "device_snapshots": {"sequencer": {"pulse": {"name": name}}}}})).collect();
+        let root = nodes.last().map_or(Value::Null, |node| node["id"].clone());
+        Arc::new(SavedRecord { info: json!({"members": {}, "sections": {"plot": {}, "source": {}, "lineage": {"root": root, "device_settings": [], "nodes": nodes}}}),
+            lineage: Default::default(), read: OnceLock::new(), asked: AtomicBool::new(false) })
+    }
+
+    /// `open_recorded_pulse` reads what it needs itself: whoever asks has looked at no record.
+    #[test]
+    fn a_recorded_pulse_is_found_once_the_figures_record_is_read() {
+        let (one, two) = (figure(&[(7, "imaging")]), figure(&[(8, "cooling"), (9, "probe")]));
+        let name = |figures: &[&Arc<SavedRecord>], key: Option<&str>| match played(figures, key) {
+            Ok(Played::Pulse(pulse)) => Ok(pulse.name.clone()), Ok(Played::Unread(_)) => Ok("unread".into()), Err(error) => Err(error) };
+        assert_eq!(name(&[&one], None).unwrap(), "unread");
+        let (sender, told) = std::sync::mpsc::channel();
+        one.when_read(move || sender.send(()).unwrap());
+        told.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(name(&[&one], None).unwrap(), "imaging", "the only one there is needs no key");
+        assert_eq!(name(&[&one, &one], None).unwrap(), "imaging", "one Figure twice is one Figure");
+        // The other's record is read only where the answer may be in it.
+        assert_eq!(name(&[&one, &two], Some("camera:7:g:sequencer")).unwrap(), "imaging");
+        assert_eq!(name(&[&one, &two], Some("camera:9:g:sequencer")).unwrap(), "unread");
+        two.read();
+        assert_eq!(name(&[&one, &two], Some("camera:9:g:sequencer")).unwrap(), "probe");
+        let several = name(&[&two], None).unwrap_err();
+        assert!(several.contains("\"camera:8:g:sequencer\" (cooling), \"camera:9:g:sequencer\" (probe)"), "{several}");
+        assert!(name(&[&one], Some("x")).unwrap_err().contains("no pulse \"x\": they played \"camera:7:g:sequencer\""));
+        let none = figure(&[]);
+        none.read();
+        assert_eq!(name(&[&none], None).unwrap_err(), "The open Figures' runs played no pulse");
+        assert!(name(&[], None).is_err());
     }
 }
