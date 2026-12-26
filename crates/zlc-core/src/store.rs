@@ -86,6 +86,12 @@ impl Snapshot {
     /// Counts at the last committed Point coordinate, frozen with this prefix.
     pub fn repeat_counts(&self) -> &[usize] { &self.repeat_counts }
 
+    /// Whether it holds the same data as `other` in the same places (`DataBlock::same_data`).
+    pub fn same_data(&self, other: &Self) -> bool {
+        self.segment_count == other.segment_count && self.segments().zip(other.segments())
+            .all(|(left, right)| left.origin == right.origin && left.data.same_data(&right.data))
+    }
+
     /// Commit-order segments borrow their original immutable data planes.
     pub fn segments(&self) -> impl Iterator<Item = &Placement> {
         let mut pages = Vec::with_capacity(self.segment_count.div_ceil(PAGE_SIZE));

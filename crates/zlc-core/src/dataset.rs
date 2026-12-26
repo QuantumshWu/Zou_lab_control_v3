@@ -47,6 +47,16 @@ impl DataBlock {
     pub fn values(&self) -> &AnyBuffer { &self.values }
     pub fn validity(&self) -> &Validity { &self.validity }
     pub fn sigma(&self) -> Option<&OwnedBuffer<f64>> { self.sigma.as_ref() }
+    /// Whether it is the same data as `other`, bit for bit (a NaN is itself).
+    pub fn same_data(&self, other: &Self) -> bool {
+        self.schema == other.schema && self.values.as_bytes() == other.values.as_bytes()
+            && self.sigma.as_ref().map(OwnedBuffer::as_bytes) == other.sigma.as_ref().map(OwnedBuffer::as_bytes)
+            && match (&self.validity, &other.validity) {
+                (Validity::Uniform(left), Validity::Uniform(right)) => left == right,
+                (Validity::Mask(left), Validity::Mask(right)) => left.as_slice() == right.as_slice(),
+                _ => false,
+            }
+    }
     pub fn payload_bytes(&self) -> usize {
         self.values.byte_len() + self.sigma.as_ref().map_or(0, OwnedBuffer::byte_len)
             + match &self.validity { Validity::Uniform(_) => 0, Validity::Mask(mask) => mask.byte_len() }

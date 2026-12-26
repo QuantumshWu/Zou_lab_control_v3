@@ -43,9 +43,11 @@ impl Output {
         let anew=self.last_source.as_ref().is_none_or(|last|last.signal!=source.key().signal
             || last.generation!=source.key().generation || last.revision>=source.key().revision);
         // A result cut from a history window keeps its generation while only its coordinates move (v2).
-        let held=self.schemas.len()==schemas.len() && self.schemas.iter().zip(&schemas)
-            .all(|((name,pinned),(other,schema))|name==other && pinned.holds(schema));
-        if anew || !held || self.records!=records || self.definition!=metadata || self.generation.is_none() || ended {
+        let alike=self.records==records && self.definition==metadata && self.schemas.len()==schemas.len()
+            && self.schemas.iter().zip(&schemas).all(|((name,pinned),(other,schema))|name==other && pinned.holds(schema));
+        // A picture made again: its answer stands already, and whoever waits for the next hears of none.
+        if alike && self.stands(source,&values) {return Ok(true);}
+        if anew || !alike || self.generation.is_none() || ended {
             if let Some(token)=&self.generation {
                 match self.runtime.seal(token,json!({"reason":"replaced"})) {
                     Ok(())|Err(RuntimeError::UnknownGeneration)=>{},Err(error)=>return Err(error.to_string()),
@@ -76,6 +78,15 @@ impl Output {
         crate::trace::point("derived.accepted",||json!({"owner":self.owner,"source":crate::trace::key(source.key()),
             "outputs":accepted.publications.iter().map(|event|crate::trace::key(event.key())).collect::<Vec<_>>()}));
         Ok(true)
+    }
+    /// Whether what it published last is `values`, made of `source`.
+    fn stands(&self,source:&Read,values:&BTreeMap<String,Snapshot>)->bool {
+        self.generation.as_ref().is_some_and(|run|values.iter().all(|(name,value)|
+            self.runtime.read_latest(run,&format!("{}{name}",self.prefix)).is_ok_and(|last|
+                last.event().parents.iter().any(|parent|parent.key==*source.key()) && match last.canonical() {
+                    Some(whole)=>whole.same_data(value),
+                    None=>last.data().zip(value.segments().next()).is_some_and(|(data,part)|data.same_data(part.data())),
+                })))
     }
     fn seal(&self) {
         if let Some(token)=&self.generation {let _=self.runtime.seal(token,json!({}));}
@@ -302,7 +313,9 @@ impl Derivations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zlc_core::dataset::DataBlock;
     use zlc_core::runtime::SignalDescription;
+    use zlc_core::schema::DomainRole;
     use zlc_plot::configuration::{NumericRange,RectangleRange,SelectorState,SelectorValue};
     use zlc_plot::host::fixtures::{event,image_schema,latest};
     use zlc_plot::kinds::{AxisDomain,AxisRef,PlotKind};
@@ -394,53 +407,106 @@ mod tests {
         while shown()!=Some(second.id()) {assert!(Instant::now()<deadline,"the picture stands still");std::thread::sleep(Duration::from_millis(1));}
     }
 
+    /// A panel that fits two parameters to a camera's pictures.
+    struct Fitted {runtime:Runtime,fits:Derivations,authority:BindingAuthority}
+    /// One picture, and what its panel can make of it.
+    type Shot=(HostRead,BTreeMap<String,Snapshot>);
+    impl Fitted {
+        fn new()->Self {
+            let runtime=Runtime::new();
+            Self {fits:Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{})),runtime,authority:Arc::new(Mutex::new(true))}
+        }
+        fn begin(&self)->Generation {self.runtime.begin("camera",latest("frames",&image_schema()),json!({})).unwrap()}
+        fn shot(&self,run:&Generation,ordinal:u64)->Shot {
+            self.runtime.commit(run,&event(&image_schema(),"frames",ordinal,Vec::new())).unwrap();
+            let Effect::Roi {source,plan,..}=region(&self.runtime,run) else {unreachable!()};
+            let made=plan.derive(&source.read,&["roi_mean","roi_sum"]).unwrap();
+            (source,made)
+        }
+        fn publisher(&self)->FitPublisher {self.fits.publisher([("panel-1".to_owned(),self.authority.clone())].into())}
+        fn fit(&self,(read,made):&Shot) {
+            use zlc_plot::document::FitPublisher as _;
+            let values=[("center","roi_mean"),("width","roi_sum")].map(|(name,of)|(name.to_owned(),made[of].clone())).into();
+            self.publisher().publish("panel-1",read,values,false,json!({"operation":"plot-fit"})).unwrap();
+        }
+        fn cannot_show(&self,(read,_):&Shot) {
+            use zlc_plot::document::FitPublisher as _;
+            self.publisher().unfitted("panel-1",read);
+        }
+        /// What stands of it: each parameter with the shot it is of and whether its run has ended.
+        fn stands(&self)->Vec<(&'static str,u64,bool)> {
+            ["center","width"].into_iter().filter_map(|name| {
+                let info=self.runtime.signals().into_iter().find(|info|info.signal.strip_prefix("@logic/panel-1/")==Some(name))?;
+                let last=self.runtime.read_latest(&info.generation,&info.signal).unwrap();
+                Some((name,last.event().parents[0].key.ordinal.unwrap(),info.sealed))
+            }).collect()
+        }
+        fn run(&self)->Option<zlc_core::runtime::GenerationId> {
+            self.runtime.signals().into_iter().find(|info|&*info.signal=="@logic/panel-1/center").map(|info|info.generation.id())
+        }
+    }
+    fn both(shot:u64,ended:bool)->Vec<(&'static str,u64,bool)> {vec![("center",shot,ended),("width",shot,ended)]}
+
     /// A fit ends with the run it is of and stands until its panel has the next one, as a region does: who waits for it
     /// finds it. A run its panel cannot show leaves none.
     #[test]
     fn a_fit_stands_until_its_panel_has_the_next() {
-        use zlc_plot::document::FitPublisher as _;
-        const FIT:&str="@logic/panel-1/center";
-        let runtime=Runtime::new();let schema=image_schema();
-        let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
-        let fits=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
-        let publisher=fits.publisher([("panel-1".to_owned(),Arc::new(Mutex::new(true)) as BindingAuthority)].into());
-        let shot=|run:&Generation,ordinal| {
-            runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();
-            region(&runtime,run)
-        };
-        let answer=|shot:Effect,fitted:bool| {
-            let Effect::Roi {source,plan,..}=shot else {unreachable!()};
-            if !fitted {return publisher.unfitted("panel-1",&source);}
-            let value=plan.derive(&source.read,&["roi_mean"]).unwrap().remove("roi_mean").unwrap();
-            publisher.publish("panel-1",&source,[("center".to_owned(),value)].into(),false,json!({"operation":"plot-fit"})).unwrap();
-        };
-        // Whether it stands and has ended, and whether it is the last until something begins anew.
-        let stands=||(runtime.signals().iter().find(|info|&*info.signal==FIT).map(|info|info.sealed),runtime.settled(FIT));
-        let first=begin();
-        answer(shot(&first,1),true);
-        assert_eq!(stands(),(Some(false),false),"its source goes on");
-        answer(shot(&first,2),false);
-        assert_eq!(stands(),(Some(false),false),"one shot its panel could not show");
-        let (third,last)=(shot(&first,3),shot(&first,4));
-        runtime.seal(&first,json!({})).unwrap();
-        answer(third,true);
-        assert_eq!(stands(),(Some(false),false),"its source has ended, with a shot not answered yet");
-        answer(last,true);
-        assert_eq!(stands(),(Some(true),true));
+        let panel=Fitted::new();
+        // What stands, and whether it is the last until something begins anew.
+        let stands=||(panel.stands(),panel.runtime.settled("@logic/panel-1/center"));
+        let first=panel.begin();
+        panel.fit(&panel.shot(&first,1));
+        assert_eq!(stands(),(both(1,false),false),"its source goes on");
+        panel.cannot_show(&panel.shot(&first,2));
+        assert_eq!(stands(),(both(1,false),false),"one shot its panel could not show");
+        let (third,last)=(panel.shot(&first,3),panel.shot(&first,4));
+        panel.runtime.seal(&first,json!({})).unwrap();
+        panel.fit(&third);
+        assert_eq!(stands(),(both(3,false),false),"its source has ended, with a shot not answered yet");
+        panel.fit(&last);
+        assert_eq!(stands(),(both(4,true),true));
         // The next run, which ends after its last shot is answered: no other picture need come.
-        let second=begin();
-        assert_eq!(stands(),(Some(true),false),"the one before stands until the next is made");
-        answer(shot(&second,1),true);
-        runtime.seal(&second,json!({})).unwrap();
-        assert_eq!(stands(),(Some(true),true));
+        let second=panel.begin();
+        assert_eq!(stands(),(both(4,true),false),"the one before stands until the next is made");
+        panel.fit(&panel.shot(&second,1));
+        panel.runtime.seal(&second,json!({})).unwrap();
+        assert_eq!(stands(),(both(1,true),true));
         // One whose last shot its panel cannot show ends all the same.
-        let third=begin();
-        answer(shot(&third,1),true);
-        let last=shot(&third,2);
-        runtime.seal(&third,json!({})).unwrap();
-        answer(last,false);
-        assert_eq!(stands(),(Some(true),true));
-        answer(shot(&begin(),1),false);
-        assert_eq!(stands(),(None,true),"none can be made");
+        let third=panel.begin();
+        panel.fit(&panel.shot(&third,1));
+        let last=panel.shot(&third,2);
+        panel.runtime.seal(&third,json!({})).unwrap();
+        panel.cannot_show(&last);
+        assert_eq!(stands(),(both(1,true),true));
+        panel.cannot_show(&panel.shot(&panel.begin(),1));
+        assert_eq!(stands(),(Vec::new(),true),"none can be made");
+    }
+
+    /// A picture made again of a read, with the answer that stands of it, begins no run of the fit: a Viewer, drawn again
+    /// for each run of what its panels derive, would be drawn for ever. Another answer to that read does.
+    #[test]
+    fn the_same_answer_to_the_same_read_begins_no_run() {
+        let panel=Fitted::new();
+        let camera=panel.begin();
+        let (read,mut made)=panel.shot(&camera,1);
+        // One that did not converge: a NaN is the same answer too.
+        let none=DataBlock::new(made["roi_mean"].schema().clone(),zlc_core::OwnedBuffer::from_vec(vec![f64::NAN;made["roi_mean"].schema().value_len()]).into(),
+            zlc_core::dataset::Validity::Uniform(false),None).unwrap();
+        let extent=[none.schema().domain(DomainRole::Repeat).size(),none.schema().domain(DomainRole::Point).size()];
+        let none=zlc_core::store::DatasetStore::new(none.schema().clone()).commit(vec![zlc_core::store::Placement::new([0,0],extent,none).unwrap()]).unwrap();
+        made.insert("roi_sum".into(),none.clone());
+        let shot=(read,made);
+        panel.fit(&shot);
+        let run=panel.run();
+        for ended in [false,true] {
+            if ended {panel.runtime.seal(&camera,json!({})).unwrap();}
+            panel.fit(&shot);
+            assert_eq!((panel.run(),panel.stands()),(run,both(1,ended)));
+        }
+        let (read,mut made)=shot;
+        made.insert("roi_mean".into(),none);
+        panel.fit(&(read,made));
+        assert_ne!(panel.run(),run);
+        assert_eq!(panel.stands(),both(1,true));
     }
 }
