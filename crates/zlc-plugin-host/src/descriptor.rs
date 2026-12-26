@@ -79,6 +79,9 @@ fn yes() -> bool { true }
 impl TypeDescriptor {
     pub fn is_device(&self) -> bool { self.kind == "device" }
 
+    /// A node that evaluates each event of a source signal, and can follow it over its runs.
+    pub fn is_processor(&self) -> bool { self.node.as_ref().is_some_and(|node| node["node_kind"] == "processor") }
+
     /// The dataset input a node run uses: the first whose `enabled_when` the run's
     /// values (a parameter's default where not given) meet (v2 `dataset_inputs`).
     pub fn active_input(&self, values: &Value) -> Option<&Value> {

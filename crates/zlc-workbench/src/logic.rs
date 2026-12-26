@@ -49,9 +49,8 @@ pub struct Node {
     pub run: Option<String>,
     /// A refused Start or a failed run; cleared by the next draft change.
     pub error: Option<String>,
-    /// A processor started on a source that comes and goes keeps following it.
-    pub follow: bool,
-    pub follow_attempted: Option<String>,
+    /// A processor started on a source that comes and goes keeps following it: the order the plugin host does it by, and what each run of it is started with.
+    pub follow: Option<(u64, RunSpec)>,
     pub pending: Option<PendingStart>,
     pub preparing: Option<u64>,
     pub removing: bool,
@@ -120,7 +119,7 @@ impl Node {
     /// catalogue's) until its own process answers its draft.
     pub(crate) fn new(id: String, name: String, type_id: String, draft: Draft, auto_preview: bool, descriptor: Option<&TypeDescriptor>) -> Self {
         let answers = descriptor.map(|item| item.node().answers.iter().map(|(query, answer)| (query.clone(), ((0, 0), Ok(answer.clone())))).collect()).unwrap_or_default();
-        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, running: None, frozen: None, run: None, error: None, follow: false, follow_attempted: None,
+        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, running: None, frozen: None, run: None, error: None, follow: None,
                pending: None, preparing: None, removing: false, preview_panels: BTreeMap::new(), instance: Instance::Opening, answers, asks: BTreeMap::new(), resources: Map::new(), resource_issues: Vec::new(),
                missing_artifacts: Vec::new(), reading: None, start_reading: None, start_read: None, start_after_check: None }
     }
@@ -1349,7 +1348,7 @@ impl Workbench {
         Ok(())
     }
 
-    pub(crate) fn prepared(&mut self, id: &str, ticket: u64, frozen: Frozen, origin: String, acquisition: Option<(String, u64, String)>, result: Result<Value, String>, host: &mut dyn Host) {
+    pub(crate) fn prepared(&mut self, id: &str, ticket: u64, frozen: Frozen, origin: String, acquisition: Option<(String, u64, String)>, result: Result<Value, String>) {
         let token = result.as_ref().ok().and_then(|result| result["prepared"].as_str()).map(str::to_owned);
         let current = self.node(id).is_some_and(|node| node.preparing == Some(ticket));
         let owner_active = acquisition.as_ref().is_none_or(|(parent, _, _)| self.run(parent).is_some_and(|run| !run.terminal() && run.state != "stopping"));
@@ -1370,19 +1369,34 @@ impl Workbench {
             if let Some((parent, reply, _)) = acquisition { self.plugins.acquired(&parent, reply, Err(error)); } return;
         }
         self.cancel_start(id, "superseded by another Start");
-        let processor = self.follows_sources && self.catalog.get(&self.node(id).unwrap().type_id).is_some_and(|descriptor| descriptor.node().node_kind == "processor");
-        if processor { self.plugins.follow(&node_instance(id), Some(&frozen.draft.source_signal)); }
         let by = acquisition.as_ref().map(|(parent, ..)| parent.clone());
-        let node = self.node_mut(id).unwrap();
-        node.error = None; node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen);
-        node.follow = processor; node.follow_attempted = None;
-        node.pending = Some(PendingStart { origin, acquisition, prepared: Some(token) });
-        // Its own run makes way for its restart; another's for the devices this start takes.
+        // Its own run makes way for its restart, and no other begins as it was; another's for the devices this start takes.
         let mut holders = self.conflicting_nodes(&claims);
         holders.remove(id);
+        self.unfollow(id);
         self.stop_run_of(id, RESTARTED, by.as_deref());
         for holder in holders { self.stop_run_of(&holder, "another start needs its devices", by.as_deref()); }
-        self.launch_pending(host);
+        let node = self.node_mut(id).unwrap();
+        node.error = None; node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen);
+        node.pending = Some(PendingStart { origin, acquisition, prepared: Some(token) });
+    }
+
+    fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
+
+    /// The node follows its source from now on: the plugin host runs it on each run of that, and says so (`run_followed`).
+    fn follow_source(&mut self, id: &str, pending: PendingStart) -> Result<(), String> {
+        let frozen = self.node(id).and_then(|node| node.frozen.as_ref()).ok_or("the accepted configuration is missing")?;
+        let spec = self.run_spec(id, frozen, &pending.origin)?;
+        let order = self.plugins.follow(&RunSpec { prepared: pending.prepared, ..spec.clone() })?;
+        self.node_mut(id)?.follow = Some((order, spec));
+        Ok(())
+    }
+
+    /// The node follows its source no more; the run it is in, if any, is asked to stop.
+    fn unfollow(&mut self, id: &str) {
+        let Ok(node) = self.node_mut(id) else { return };
+        if node.follow.take().is_some() { self.plugins.unfollow(&node_instance(id)); }
+        if self.node(id).and_then(|node| self.active_run(node)).is_none() { let node = self.node_mut(id).unwrap(); node.running = None; node.frozen = None; }
     }
 
     fn discard_prepared(&mut self, id: &str, prepared: &str) {
@@ -1414,7 +1428,7 @@ impl Workbench {
         let active = self.node(id).and_then(|node| self.active_run(node)).map(|run| run.frozen.clone());
         if let Ok(node) = self.node_mut(id) {
             if let Some(frozen) = active { node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen); }
-            else if !node.follow { node.running = None; node.frozen = None; }
+            else if node.follow.is_none() { node.running = None; node.frozen = None; }
         }
     }
 
@@ -1432,41 +1446,48 @@ impl Workbench {
         }
     }
 
-    /// Start every pending node whose devices and own last run are free.
+    /// Start every pending node whose devices and own last run are free: looked at after each event and command.
     pub(crate) fn launch_pending(&mut self, host: &mut dyn Host) {
-        let waiting: Vec<String> = self.nodes.iter().filter(|node| node.pending.is_some()).map(|node| node.id.clone()).collect();
-        for id in waiting {
-            let node = self.node(id.as_str()).unwrap();
-            if self.active_run(node).is_some() { continue; }
-            if node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
-                self.cancel_start(&id, "the acquisition parent ended"); continue;
-            }
-            let draft = node.running.clone().unwrap_or_else(|| node.draft.clone());
-            if node.follow && self.source_published(&host.signals(), &draft.source_signal).is_none() { continue; }
-            let claims = node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default();
-            if let Some(error) = self.outside_use(&claims) {
-                self.cancel_start(&id, &error);
-                self.node_mut(&id).unwrap().error = Some(error);
-                continue;
-            }
-            if !self.conflicting_nodes(&claims).is_empty() || claims.iter().any(|claim| !self.device_open(&claim.device)) {
-                if claims.iter().any(|claim| !self.device_open(&claim.device) && self.claiming_nodes(&claim.device).is_empty()) {
-                    let missing: Vec<&str> = claims.iter().filter(|claim| !self.device_open(&claim.device)).map(|claim| claim.device.as_str()).collect();
-                    let error = format!("{} is not open", missing.join(", "));
-                    self.cancel_start(&id, &error);
-                    self.node_mut(&id).unwrap().error = Some(error);
-                }
-                continue;
-            }
-            let pending = self.node_mut(&id).unwrap().pending.take().unwrap();
-            let parent = pending.acquisition.clone();
-            let token = pending.prepared.clone();
-            if let Err(error) = self.launch(&id, draft, claims, pending, host) {
-                if let Some(token) = token { self.discard_prepared(&id, &token); }
-                if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
-                self.node_mut(&id).unwrap().error = Some(error);
-            }
+        while self.nodes.iter().filter(|node| node.pending.is_some()).map(|node| node.id.clone()).collect::<Vec<_>>().iter().any(|id| self.launch_waiting(id, host)) {}
+    }
+
+    /// Whether the node's pending start is over: it has started, or was refused.
+    fn launch_waiting(&mut self, id: &str, host: &mut dyn Host) -> bool {
+        let node = self.node(id).unwrap();
+        let follows = self.follows_sources && self.is_processor(node);
+        // The plugin host begins a processor's next run once its last has ended.
+        if !follows && self.active_run(node).is_some() { return false; }
+        if node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
+            self.cancel_start(id, "the acquisition parent ended"); return true;
         }
+        let draft = node.running.clone().unwrap_or_else(|| node.draft.clone());
+        let claims = node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default();
+        if let Some(error) = self.outside_use(&claims) {
+            self.cancel_start(id, &error);
+            self.node_mut(id).unwrap().error = Some(error);
+            return true;
+        }
+        if !self.conflicting_nodes(&claims).is_empty() || claims.iter().any(|claim| !self.device_open(&claim.device)) {
+            let refused = claims.iter().any(|claim| !self.device_open(&claim.device) && self.claiming_nodes(&claim.device).is_empty());
+            if refused {
+                let missing: Vec<&str> = claims.iter().filter(|claim| !self.device_open(&claim.device)).map(|claim| claim.device.as_str()).collect();
+                let error = format!("{} is not open", missing.join(", "));
+                self.cancel_start(id, &error);
+                self.node_mut(id).unwrap().error = Some(error);
+            }
+            return refused;
+        }
+        let pending = self.node_mut(id).unwrap().pending.take().unwrap();
+        let parent = pending.acquisition.clone();
+        let token = pending.prepared.clone();
+        let started = if follows { self.follow_source(id, pending) } else { self.launch(id, draft, claims, pending, host) };
+        if let Err(error) = started {
+            if let Some(token) = token { self.discard_prepared(id, &token); }
+            if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
+            self.unfollow(id);
+            self.node_mut(id).unwrap().error = Some(error);
+        }
+        true
     }
 
     fn run_spec(&self, id: &str, frozen: &Frozen, origin: &str) -> Result<RunSpec, String> {
@@ -1517,12 +1538,11 @@ impl Workbench {
         claims
     }
 
+    /// Start the node's accepted configuration: its run's row, then its plugin.
     fn launch(&mut self, id: &str, draft: Draft, claims: Vec<Claim>, pending: PendingStart, host: &mut dyn Host) -> Result<(), String> {
         let node = self.node(id).unwrap();
         let descriptor = self.node_type(&node.type_id)?;
         let task = descriptor.node().node_kind == "task";
-        let sequence = self.run_sequences.get(id).copied().unwrap_or(0).checked_add(1).ok_or("run sequence exhausted")?;
-        let run_id = format!("{id}#{sequence}");
         let frozen = node.frozen.as_ref().filter(|frozen| frozen.draft == draft).ok_or("the accepted configuration is missing")?.clone();
         let mut spec = self.run_spec(id, &frozen, &pending.origin)?;
         let values = spec.values.clone();
@@ -1544,34 +1564,59 @@ impl Workbench {
             let generation = signals.iter().find(|item| item.name == signal).map(|item| item.generation.clone());
             (signal, generation)
         }).collect();
-        spec.run = run_id.clone();
-        spec.folder = folder.clone();
-        spec.prepared = pending.prepared.clone();
-        let snapshot_owner = pending.acquisition.as_ref().filter(|(_, _, completion)| completion == "ready")
-            .and_then(|(parent, _, _)| self.run(parent)).map(|parent| parent.snapshot_owner.clone()).unwrap_or_else(|| run_id.clone());
-        if let Some((parent, _, _)) = &pending.acquisition { if let Some(parent) = self.run_mut(parent) { parent.children.push(run_id.clone()); } }
-        let follow_generation = self.source_published(&signals, &draft.source_signal).map(|signal| signal.generation.clone());
-        self.run_sequences.insert(id.to_owned(), sequence);
-        self.runs.push(Run { id: run_id.clone(), node: id.to_owned(), state: "starting".into(), ready: false,
+        spec.folder = folder;
+        spec.prepared = pending.prepared;
+        self.run_begins(&mut spec, frozen, claims, preview_baseline, pending.acquisition, started_at)?;
+        self.plugins.start(&spec);
+        Ok(())
+    }
+
+    /// The plugin host began a run of a node that follows its source: it is the node's as one started here is. One
+    /// of an order that stands no more was asked to stop, and is no run of this board.
+    pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str) {
+        let Some(node) = instance.strip_prefix(NODE_INSTANCE).and_then(|id| self.node(id)) else { return };
+        let Some((mut spec, frozen)) = node.follow.as_ref().filter(|(stands, _)| *stands == order).map(|(_, spec)| spec.clone()).zip(node.frozen.clone()) else { return };
+        let claims = self.frozen_claims(&node.type_id, &frozen);
+        // What its previews' signals may show already is of the runs before it.
+        let before = self.runs.iter().rev().filter(|run| run.node == node.id).find_map(|run| run.generation.clone());
+        let baseline = frozen.previews.iter().map(|preview| (self.preview_signal(node, preview), before.clone())).collect();
+        let id = node.id.clone();
+        let begun = self.run_begins(&mut spec, frozen, claims, baseline, None, workspace::utc_now());
+        if begun.is_ok() { self.plugins.adopt(&spec.run, instance, hosted); self.run_started(&spec.run); }
+        self.node_mut(&id).unwrap().error = begun.err();
+    }
+
+    /// A run of the node begins, `spec.run` its new id: its row, its line on the strip and its journal entry.
+    /// `baseline`: the generation each preview's signal had before it.
+    fn run_begins(&mut self, spec: &mut RunSpec, frozen: Frozen, claims: Vec<Claim>, baseline: BTreeMap<String, Option<String>>,
+                  acquisition: Option<(String, u64, String)>, started_at: String) -> Result<(), String> {
+        let id = spec.node_id.clone();
+        let sequence = self.run_sequences.get(&id).copied().unwrap_or(0).checked_add(1).ok_or("run sequence exhausted")?;
+        spec.run = format!("{id}#{sequence}");
+        let snapshot_owner = acquisition.as_ref().filter(|(_, _, completion)| completion == "ready")
+            .and_then(|(parent, _, _)| self.run(parent)).map(|parent| parent.snapshot_owner.clone()).unwrap_or_else(|| spec.run.clone());
+        if let Some((parent, _, _)) = &acquisition { if let Some(parent) = self.run_mut(parent) { parent.children.push(spec.run.clone()); } }
+        let parent = acquisition.as_ref().map(|(parent, _, completion)| json!([parent, completion]));
+        self.run_sequences.insert(id.clone(), sequence);
+        self.runs.push(Run { id: spec.run.clone(), node: id.clone(), state: "starting".into(), ready: false,
             started_at, ended_at: None, progress: None, request: None, directory: None, artifacts: Vec::new(), generation: None, stop_reason: None,
-            source_lost: None, error: None, claims, frozen: frozen.clone(), start_record: folder.map(|folder| folder.record), previewed: BTreeSet::new(), preview_baseline, preview_panels: Vec::new(),
-            acquisition: pending.acquisition.clone(), children: Vec::new(), snapshot_owner, bench: None, record: None });
+            source_lost: None, error: None, claims, frozen: frozen.clone(), start_record: spec.folder.as_ref().map(|folder| folder.record.clone()),
+            previewed: BTreeSet::new(), preview_baseline: baseline, preview_panels: Vec::new(),
+            acquisition, children: Vec::new(), snapshot_owner, bench: None, record: None });
         self.trim_runs();
         // A run starting with what a region wrote leaves the value kept for that region as it
         // is (`selection_restore`): removing the region still gives back the node's own value.
-        let node = self.node_mut(id)?;
-        node.run = Some(run_id);
-        node.running = Some(draft);
-        if node.follow { node.follow_attempted = follow_generation; }
+        let node = self.node_mut(&id)?;
+        node.run = Some(spec.run.clone());
+        node.running = Some(frozen.draft);
         // v2 _activate_candidate: said when a run starts, however it was asked for (Start, a
-        // follow restart, a task's acquisition).
+        // run of the source it follows, a task's acquisition).
         let started = (format!("{} started", node.name), "task");
         self.follow_run_line(&spec.run, started, true);
         // The configuration this run plays, beside the id every later line names it by.
         zlc_core::journal::note_with("workbench", "launch", || json!({"run": spec.run, "node": id, "type": spec.type_id, "origin": spec.origin,
             "source_signal": spec.source_signal, "values": spec.values, "devices": spec.devices, "artifacts": spec.artifacts,
-            "acquisition_parent": pending.acquisition.as_ref().map(|(parent, _, completion)| json!([parent, completion]))}));
-        self.plugins.start(&spec);
+            "acquisition_parent": parent}));
         Ok(())
     }
 
@@ -1627,8 +1672,8 @@ impl Workbench {
 
     /// Stop: following, a waiting start and the run itself end. Never refused.
     pub(crate) fn stop_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
-        let node = self.node_mut(id)?;
-        if std::mem::take(&mut node.follow) { self.plugins.follow(&node_instance(id), None); }
+        self.node_mut(id)?;
+        self.unfollow(id);
         self.cancel_start(id, "the operator pressed Stop");
         self.stop_run_of(id, "the operator pressed Stop", None);
         let active = self.node(id).and_then(|node| self.active_run(node)).is_some();
@@ -1705,7 +1750,6 @@ impl Workbench {
             }
         } else if self.device_opened(instance, working_point) {
             self.default_device_keys(instance);
-            self.launch_pending(host);
             // Starts that waited for this device go now.
             self.bench_changed(host);
         }
@@ -1742,10 +1786,17 @@ impl Workbench {
             return;
         };
         self.cancel_start(id, &error);
-        if let Ok(node) = self.node_mut(id) { node.instance = Instance::Failed(error.clone()); }
+        let was = self.node_mut(id).ok().map(|node| (std::mem::replace(&mut node.instance, Instance::Failed(error.clone())), node.follow.is_some()));
         // A lost node process ends its run with that reason.
         if let Some(run) = self.node(id).and_then(|node| self.active_run(node)).map(|run| run.id.clone()) {
             self.run_finished(&run, "failed", Some(json!({"type": "PluginLost", "message": error})), None, host);
+        }
+        match was {
+            // Lost while it follows its source: it goes on with that once it is open again.
+            Some((Instance::Open, true)) => { self.reopen_failed(id); }
+            // It does not open: there is nothing to follow with.
+            Some((_, true)) => { self.unfollow(id); if let Ok(node) = self.node_mut(id) { node.error = Some(error); } }
+            _ => {}
         }
     }
 
@@ -1777,7 +1828,7 @@ impl Workbench {
     pub(crate) fn instance_closed(&mut self, instance: &str, error: Option<String>, host: &mut dyn Host) {
         match instance.strip_prefix(NODE_INSTANCE) {
             Some(id) => if let (Ok(node), Some(error)) = (self.node_mut(id), error) { node.instance = Instance::Failed(error); },
-            None => if self.device_closed(instance, error) { self.launch_pending(host); self.bench_changed(host); },
+            None => if self.device_closed(instance, error) { self.bench_changed(host); },
         }
     }
 
@@ -1920,37 +1971,13 @@ impl Workbench {
         self.follow_run_line(id, ended, false);
         if let Ok(node) = self.node_mut(&node_id) {
             if let Some(message) = failure {
-                node.error = Some(if node.follow { format!("failed; restarts with the source's next run: {message}") } else { message });
+                node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {message}") } else { message });
             }
-            if !node.follow && node.pending.is_none() && !stands { node.running = None; node.frozen = None; }
+            if node.follow.is_none() && node.pending.is_none() && !stands { node.running = None; node.frozen = None; }
             if node.removing { self.retire_node(&node_id); }
         }
         self.close_released();
-        self.launch_pending(host);
         self.commit_pending_board(host);
-    }
-
-    /// Following processors start on each new publication generation of their source.
-    pub(crate) fn follow_sources(&mut self, host: &mut dyn Host) {
-        let signals = host.signals();
-        // v2 _follow_processor_sources: while a Task has the board, only its own chain restarts.
-        let allowed = self.active_task().map(|task| self.task_acquisition_nodes(task));
-        let ready: Vec<(String, String)> = self.nodes.iter()
-            .filter(|node| node.follow && node.pending.is_none() && node.preparing.is_none() && self.active_run(node).is_none() && !node.removing)
-            .filter(|node| allowed.as_ref().is_none_or(|allowed| allowed.contains(&node.id)))
-            .filter_map(|node| {
-                let source = node.running.as_ref().map(|draft| draft.source_signal.as_str()).unwrap_or(&node.draft.source_signal);
-                self.source_published(&signals, source).filter(|signal| node.follow_attempted.as_deref() != Some(signal.generation.as_str()))
-                    .map(|signal| (node.id.clone(), signal.generation.clone()))
-            }).collect();
-        for (id, generation) in ready {
-            if self.reopen_failed(&id) || self.node(&id).is_none_or(|node| node.instance != Instance::Open) { continue; }
-            let node = self.node_mut(&id).unwrap();
-            node.follow_attempted = Some(generation);
-            let frozen = node.frozen.clone();
-            if let Some(frozen) = frozen { if let Err(error) = self.prepare_start(&id, frozen, "operator".into(), None) { self.node_mut(&id).unwrap().error = Some(error); } }
-        }
-        self.launch_pending(host);
     }
 
     /// Declared previews get a panel once their signal first publishes in this run.
@@ -2086,8 +2113,8 @@ impl Workbench {
         } else if node.pending.is_some() {
             let holders: BTreeSet<String> = self.conflicting_nodes(&node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default())
                 .into_iter().filter(|holder| *holder != node.id).filter_map(|holder| self.node(&holder).map(|other| other.name.clone())).collect();
-            ("waiting", "running", if holders.is_empty() { if node.follow && self.source_published(signals, &source).is_none() { format!("following {} (waiting for the signal)", self.signal_label(&source)) } else { "restart queued".to_owned() } } else { format!("waiting for {}", holders.into_iter().collect::<Vec<_>>().join(", ")) })
-        } else if node.follow {
+            ("waiting", "running", if holders.is_empty() { "restart queued".to_owned() } else { format!("waiting for {}", holders.into_iter().collect::<Vec<_>>().join(", ")) })
+        } else if node.follow.is_some() {
             let sealed = signals.iter().any(|signal| signal.name == source && signal.sealed);
             ("following", if node.error.is_some() { "warning" } else { "running" },
              node.error.clone().unwrap_or_else(|| format!("following {} ({})", self.signal_label(&source), if sealed { "source stopped" } else { "waiting for the signal" })))

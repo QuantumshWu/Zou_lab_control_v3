@@ -2023,7 +2023,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             viewer.logic_turn(*number, &runtime, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?;
                         }
                     }
-                    // Following processors and previews start on new publications.
+                    // Previews open on what is published.
                     let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                         queue: &mut queue, targets: &mut pending_targets };
                     if workbench.on_runtime(&mut host) {

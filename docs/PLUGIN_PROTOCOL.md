@@ -541,7 +541,7 @@ Plugin -> core (only during a run, bound to its run id):
 
 | op | Meaning |
 |---|---|
-| `run.begin {outputs: [{name, schema, storage, index_by_source}], record}` | Declare the run's outputs and run record. `Runtime::begin` under owner `<instance>` with the record (plus the host's `node`, `node_name` and acquisition `apparatus`, section 3) as the run's metadata (who started it goes in the seal); a run consuming a source (a processor, or a run following its source signal) begins with `Runtime::begin_consuming`, a same-shot route of that signal, so a result is shown with the source event its `parents` name (v2 `source_name`); signals are the names the run's start gave (`RunRequest.outputs`, e.g. `@logic/<node>/<output>`), else `<instance>/<output>`. Storage `latest | finite`. |
+| `run.begin {outputs: [{name, schema, storage, index_by_source}], record}` | Declare the run's outputs and run record. `Runtime::begin` under owner `<instance>` with the record (plus the host's `node`, `node_name` and acquisition `apparatus`, section 3) as the run's metadata (who started it goes in the seal); a run consuming a source (a processor, or a run that takes its source signal's events itself) begins with `Runtime::begin_consuming`, a same-shot route of that signal, so a result is shown with the source event its `parents` name (v2 `source_name`); signals are the names the run's start gave (`RunRequest.outputs`, e.g. `@logic/<node>/<output>`), else `<instance>/<output>`. Storage `latest | finite`. |
 | `run.commit {inputs: [{output, ordinal, origin, data, schema?}], metadata, parents}` | One atomic bundle (`Runtime::commit`): siblings commit together or not at all. `origin` is the finite `(repeat, point)` placement; a finite event carries its chunk `schema` when it differs from the last one sent. `parents` are read leases the node consumed. Metadata is `{records: {output: event_record}, shot_time_seconds: {output: t}}`; `t` stamps that output's shot (every shot of a signal or none, later shots later), and a history window over it carries the shot time as an alternative coordinate of its source index. Returns each output's publication key. |
 | `run.commit_events {count, ordinals, inputs: [{output, data, schema?}], shot_times?, origins?, records?}` | `count` consecutive event bundles in one round trip (`Runtime::commit_events`), each the event `run.commit` would make of it: `ordinals` (u64), `shot_times` (f64) and `origins` (`(count, 2)` u64) have one row per event, and each output's `data` planes hold the events one after another, first axis the event, each event borrowing its part. `records` is one JSON record per event, kept under every output of the bundle. Every Exact and Follow subscriber takes each event; a Latest subscriber and the change watch only the last. Answers nothing. |
 | `run.operator_input {kind, title, message, payload}` | Blocks the run thread until the operator answers or the run stops. |
@@ -563,23 +563,35 @@ Operator input, artifacts, figure/animation saves, fits, acquisition, snapshots 
 holding the blocks its arrays are on) and the
 run thread waits for `PluginHost::respond(ticket, result)`.
 
-**Processors** have no `execute`. At `run.start` the core subscribes the node's
-dataset input (the first whose `enabled_when` the run's values meet;
-`RunRequest.source_signal`; with `select_bundle`, every output of that signal's
-producer, delivered together) on the source's generation: exact under v2's follow
-bounds (1024 events pending, pinning at most max(128 MiB, 32 × the first event's
-own payload); overflow fails the run), a live finite source first replaying the
-events it has committed, or latest as declared. A following processor (`PluginHost::follow`, from Start until Stop) is
-subscribed instead at each source generation's `run.begin`, before its first
-commit, and the run the application starts on that generation takes it: however
-late that run starts, it reads the generation from its first event. Each delivery is the request `run.deliver {run, kind: "data", inputs:
+**Processors** have no `execute`. The core follows the node's dataset input (the
+first whose `enabled_when` the run's values meet; `RunRequest.source_signal`; with
+`select_bundle`, every output of that signal's producer, delivered together) by the
+signal's name, one run of its source after another (`Runtime::follow`): what a run
+of the source publishes is kept for it from that run's first commit, however late
+it is read; exact under v2's follow bounds (1024 events pending, pinning at most
+max(128 MiB, 32 × the first event's own payload); overflow fails the run), a live
+finite source that stands already first replaying the events it has committed, or
+latest as declared.
+
+- `PluginHost::start_run` evaluates the one run of the source that stands.
+- `PluginHost::follow` is an order, from the workbench's Start until its Stop
+  (`unfollow`), another `follow` or the node's close: the host itself runs the
+  processor on every run of its source that publishes, the one that stands first,
+  in the order they began and each from its first event. It tells the application
+  of each (`HostEvent::Followed {instance, order, run}`: after the end of the one
+  before it, and before anything else of this one), which gives the run its name
+  and row; no run waits for that, so nothing the window does or leaves undone
+  costs an event. A run that fails ends alone. A node lost with its process goes
+  on once the application has opened it again.
+
+Each delivery is the request `run.deliver {run, kind: "data", inputs:
 {member: read}, anchor, schemas?, run_records?, refs_reset?}`. A delivery's read is a `runtime.read` answer
 without `lineage`, and a run is sent each schema and each source run record whole once: its reads name their
 schema, canonical schema and run record by number (`schema_ref`, `placement.canonical_schema_ref`,
 `run_record_ref`), and the delivery that first names a number carries it in `schemas: {number: tree}` or
-`run_records: {number: record}`; the run keeps that table while it lives, and a following run's first delivery
-from a new source says `refs_reset: true` (the table starts again). Deliveries leave one at a time and the run
-takes them in order, so a number is defined before it is named.
+`run_records: {number: record}`; the run keeps that table while it lives, and where one run takes several of its
+source (`next_input`, below) the first delivery from another one says `refs_reset: true` (the table starts again).
+Deliveries leave one at a time and the run takes them in order, so a number is defined before it is named.
 The SDK builds `SignalValue`s (`name`, `snapshot`,
 `canonical_schema`, `cell_origin`, `run_record`, `event_record`, `lease`, `key`),
 calls `evaluate(value)` (or `evaluate_inputs({member: value})`, each member made a
@@ -587,8 +599,9 @@ calls `evaluate(value)` (or `evaluate_inputs({member: value})`, each member made
 are released after the commit), on the first
 delivery `describe_run(inputs)` as the run record, commits the returned outputs
 with the anchor as parent and its ordinal, and only then answers, so the next
-delivery waits (v2's follow processor). `kind: "sealed"` completes the run (it
-fails if nothing was delivered), `"retired"` stops it (the source moved on),
+delivery waits (v2's follow processor). After the last event of its source's run,
+`kind: "sealed"` completes the run (it fails if nothing was delivered) and
+`"retired"` stops it (that run was taken away: replaced by another, or withdrawn);
 `"failed"` fails it with the core's reason. A finite source that has sealed, or a
 sealed Snapshot (a saved Figure's dataset in a Figure Viewer), is
 delivered whole, once, then `sealed` (v2's frozen processor): each member is its
@@ -596,12 +609,14 @@ run's complete dataset (`segments` as placed), its own `canonical_schema` with
 `cell_origin` (0, 0); a sealed live source delivers its current event.
 
 A node of another kind started with a source signal over an exact dataset input
-with `consumer: "plugin"` is subscribed the same way, from the source's current
-event, and gets the same `run.deliver` requests;
+with `consumer: "plugin"` follows it the same way for as long as it runs, from the
+source's current event, and gets the same `run.deliver` requests;
 its `execute` takes them in order with `ctx.next_input(timeout)` (acknowledged as
 taken, so the next is sent) and drops what came before a sampling boundary with
-`ctx.discard_inputs()`. A `sealed`/`retired`/`failed` delivery ends the wait with an
-error. Over a `latest` input it reads its source by name (`ctx.read`): nothing is
+`ctx.discard_inputs()`. The end of a run of its source is not told: the wait goes on
+to the next one (the acquisition the node restarts), had from its first event, and
+the node's own timeouts decide. A `failed` delivery ends the wait with an error.
+Over a `latest` input it reads its source by name (`ctx.read`): nothing is
 delivered and the run is no route of that signal (v2: `source_name` only for exact).
 
 A delivery waits as long as its run: answered when the run takes it, refused
@@ -639,8 +654,8 @@ Runtime declares every output of a generation at once).
 
 An exact, single-signal input of a non-processor node may declare
 `consumer: "core"` (`DatasetInput(..., consumer="core")`). The default is
-`"plugin"`. Core consumption keeps the existing bounded Runtime subscription
-in the host; it sends no `run.deliver` messages or arrays to Python. A run may
+`"plugin"`. Core consumption follows the source as above and reads the
+Runtime's own bounded queue in the host; it sends no `run.deliver` messages or arrays to Python. A run may
 prepare one scan service over that input. Other input and processor semantics
 are unchanged.
 
@@ -705,8 +720,8 @@ DONE; the first segment uses the legacy quiet drain, now bounded to two
 seconds and cancellable. A publication boundary alone does not prove that a
 physical device has drained all delayed triggers.
 When the first segment will explicitly start an acquisition, `new_source=true`
-forgets the old subscription before that start. The follower remains registered
-and adopts the new generation before its first publication, so the old source's
+lets go, before that start, of every run the source has begun so far: the one that
+begins next is collected from its first event, whoever starts it, and the old one's
 Stop cannot fail the new collection. A source cannot be replaced this way after
 the scan has published data.
 

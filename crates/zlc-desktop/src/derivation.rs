@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap,BTreeSet}, sync::{Arc,Weak,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use serde_json::{Value,json};
 use zlc_core::{schema::DatasetSchema,runtime::{Runtime,Read,ReadKind,PublicationKey,Generation,GenerationId,
-    Declaration,Storage,Bundle,Input,Subscription,DeliveryPolicy,DeliveryKind,ReadMode,ReadRequest,Start,RuntimeError}};
+    Declaration,Storage,Bundle,Input,Follower,Subscription,DeliveryPolicy,ReadMode,Start,RuntimeError}};
 use zlc_core::store::Snapshot;
 use zlc_plot::roi::RoiPlan;
 use crate::panels::BindingAuthority;
@@ -77,6 +77,10 @@ impl Output {
     fn seal(&self) {
         if let Some(token)=&self.generation {let _=self.runtime.seal(token,json!({}));}
     }
+    /// The source's run `over` has ended and was read to its end: what was derived from it last has ended too.
+    fn seal_of(&self,over:Option<GenerationId>) {
+        if over.is_some() && self.last_source.as_ref().map(|last|last.generation)==over {self.seal();}
+    }
 }
 impl Drop for Output {
     fn drop(&mut self) {if let Some(token)=self.generation.take() {let _=self.runtime.retire(&token);}}
@@ -85,21 +89,21 @@ impl Drop for Output {
 /// A panel's region outputs, published under its own owner.
 fn roi_output(runtime:&Runtime,panel:&str)->Output {Output::new(runtime,format!("{panel}/roi"),output_prefix(panel),true)}
 
-struct RoiWorker {cancel:Arc<AtomicBool>,subscription:Weak<Subscription>,worker:Option<std::thread::JoinHandle<Output>>}
+struct RoiWorker {cancel:Arc<AtomicBool>,follower:Weak<Follower>,worker:Option<std::thread::JoinHandle<Output>>}
 impl RoiWorker {
-    /// The panel's region derived from every new read of its source: the outputs the
-    /// board publishes (`published`, read at each answer; a change of it answers the
-    /// last read again, v2 `configure_outputs`).
+    /// The panel's region derived from every new read of its source, over the source's runs: the
+    /// outputs the board publishes (`published`, read at each answer; a change of it answers the
+    /// last read again, v2 `configure_outputs`). A run of the source that ends is answered to its
+    /// last read, and what was derived from it ends then too.
     fn start(runtime:&Runtime,panel:String,source:Read,plan:Arc<RoiPlan>,metadata:Value,published:Arc<FitOutputs>,
              authority:BindingAuthority,report:Arc<dyn Fn(String)+Send+Sync>,notify:Arc<dyn Fn()+Send+Sync>,
              previous:Option<Output>)->Result<Self,String> {
         let owner=format!("{panel}/roi");
         let mode=match source.kind() {ReadKind::Event(_)=>ReadMode::Event,ReadKind::Canonical(_)=>ReadMode::Dataset,
             ReadKind::Window(window)=>ReadMode::Window(window.width)};
-        let subscription=Arc::new(runtime.follow_reads(source.anchor().run().owner.clone(),
-            vec![ReadRequest {signal:source.key().signal.clone(),mode}],DeliveryPolicy::Latest,Start::Current)
+        let follower=Arc::new(runtime.follow(source.key().signal.clone(),false,mode,DeliveryPolicy::Latest,Start::Current)
             .map_err(|error|error.to_string())?);
-        let cancel=Arc::new(AtomicBool::new(false));let stopped=cancel.clone();let wake=Arc::downgrade(&subscription);
+        let cancel=Arc::new(AtomicBool::new(false));let stopped=cancel.clone();let wake=Arc::downgrade(&follower);
         let source_schema=source.schema().clone();
         let mut output=previous.unwrap_or_else(||roi_output(runtime,&panel));
         let runtime=runtime.clone();
@@ -112,6 +116,8 @@ impl RoiWorker {
                 let (mut last,mut answered,mut answered_at):(Option<Read>,Option<Vec<&str>>,Option<Instant>)=(None,None,None);
                 // The newest source read not answered yet, waiting for the beat.
                 let mut newest:Option<Read>=None;
+                // The source's run it reads now, and the last one it has read to its end.
+                let (mut run,mut over):(Option<Subscription>,Option<GenerationId>)=(None,None);
                 loop {
                     if stopped.load(Ordering::Acquire) || !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
                     let wanted:Vec<&str>={
@@ -122,13 +128,13 @@ impl RoiWorker {
                     // drawn; only afterwards catch up to the latest publication.
                     let current=if let Some(read)=initial.take() {read} else {
                         let due=answered_at.map_or(Duration::ZERO,|at|(at+beat).saturating_duration_since(Instant::now()));
-                        match subscription.next(if newest.is_some() {due} else {Duration::from_secs(3600)}) {
-                            Ok(Some(delivery))=>{
-                                if delivery.kind!=DeliveryKind::Data {
-                                    if output.last_source.as_ref().is_some_and(|last|last.generation==delivery.generation) {output.seal();}
-                                    continue;
-                                }
-                                let read=delivery.reads[0].clone();
+                        let wait=if newest.is_some() {due} else {Duration::from_secs(3600)};
+                        let came=match &run {
+                            Some(events)=>events.next(wait).map(|came|came.map(|delivery|delivery.reads[0].clone())),
+                            None=>match follower.next(wait) {Ok(Some(next))=>{run=Some(next);continue;} other=>other.map(|_|None)},
+                        };
+                        match came {
+                            Ok(Some(read))=>{
                                 if output.last_source.as_ref().is_some_and(|last|last.generation==read.key().generation && last.revision>=read.key().revision) {continue;}
                                 newest=Some(read);
                                 continue;
@@ -137,6 +143,12 @@ impl RoiWorker {
                             Ok(None) if newest.is_some() && answered_at.is_none_or(|at|at.elapsed()>=beat) => newest.take().expect("a newest read"),
                             // Woken: the published outputs may have changed; the last read is answered again.
                             Ok(None)=>match &last { Some(read) if newest.is_none() && answered.as_ref()!=Some(&wanted)=>read.clone(), _=>continue },
+                            // Its run ended: a read of it that waits is its last, and waits no longer.
+                            Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>{
+                                over=run.take().map(|run|run.generation());
+                                let Some(read)=newest.take() else {output.seal_of(over);continue;};
+                                read
+                            }
                             Err(RuntimeError::Closed)=>return Ok(()),Err(error)=>return Err(error.to_string()),
                         }
                     };
@@ -151,6 +163,7 @@ impl RoiWorker {
                     if stopped.load(Ordering::Acquire) {return Ok(());}
                     if !output.publish(&current,data,current.is_complete_dataset(),metadata.clone(),&authority)?
                         && !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
+                    output.seal_of(over);
                 }
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
@@ -158,11 +171,11 @@ impl RoiWorker {
             if let Err(error)=&result {report(format!("{owner}: {error}"));return roi_output(&runtime,&panel);}
             output.seal();output
         }).map_err(|error|error.to_string())?;
-        Ok(Self {cancel,subscription:wake,worker:Some(worker)})
+        Ok(Self {cancel,follower:wake,worker:Some(worker)})
     }
     fn finish(&mut self)->Result<Option<Output>,String> {
         self.cancel.store(true,Ordering::Release);
-        if let Some(subscription)=self.subscription.upgrade() {let _=subscription.wake();}
+        if let Some(follower)=self.follower.upgrade() {let _=follower.wake();}
         self.worker.take().map(|worker|worker.join().map_err(|_|"ROI processor panicked".into())).transpose()
     }
 }
@@ -246,7 +259,7 @@ impl Derivations {
         *held=published.clone();
         drop(held);
         // Each region answers again with what it now publishes.
-        for worker in self.workers.values() {if let Some(subscription)=worker.subscription.upgrade() {let _=subscription.wake();}}
+        for worker in self.workers.values() {if let Some(follower)=worker.follower.upgrade() {let _=follower.wake();}}
     }
     /// A panel's ROI reads `source`; refuse a chain of panels that reaches itself.
     fn dependency(&mut self,panel:&str,source:&str)->Result<(),String> {
@@ -282,4 +295,63 @@ impl Derivations {
         }Ok(())
     }
     pub fn clear(&mut self) {self.workers.clear();self.dependencies.clear();self.fits.outputs.lock().unwrap_or_else(|error|error.into_inner()).clear();}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zlc_core::runtime::SignalDescription;
+    use zlc_plot::configuration::{NumericRange,RectangleRange,SelectorState,SelectorValue};
+    use zlc_plot::host::fixtures::{event,image_schema,latest};
+    use zlc_plot::kinds::{AxisDomain,AxisRef,PlotKind};
+    use zlc_plot::projection::output::SelectionSubject;
+
+    const MEAN:&str="@logic/panel-1/roi_mean";
+
+    /// A region of a camera's image: what it derives from.
+    fn region(runtime:&Runtime,run:&Generation)->Effect {
+        let read=runtime.read_views(&[(run.clone(),"frames".into(),None)]).remove(0).unwrap();
+        let axis=|name|Some(AxisRef::new(AxisDomain::CellData,name).unwrap());
+        let subject=SelectionSubject {plot_kind:PlotKind::Image,x:axis("x"),y:axis("y"),x_coordinate_frame:Some("camera".into()),
+            y_coordinate_frame:Some("camera".into()),scope:Vec::new(),source_window:None};
+        let whole=RectangleRange {x:NumericRange::new(-0.5,2.5).unwrap(),y:NumericRange::new(-0.5,1.5).unwrap()};
+        let selector=SelectorState::new(SelectorValue::Area(whole),1,None).unwrap();
+        let plan=Arc::new(RoiPlan::for_region(read.schema(),&subject,&selector).unwrap().unwrap());
+        Effect::Roi {panel:"panel-1".into(),source:HostRead::new(read).unwrap(),plan,metadata:json!({"operation":"coordinate-roi"})}
+    }
+    /// The region's mean once it is as `wanted`: the source's shot it is of, and whether its run has ended.
+    fn mean(runtime:&Runtime,wanted:impl Fn(u64,bool)->bool)->SignalDescription {
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop {
+            if let Some(info)=runtime.signals().into_iter().find(|info|&*info.signal==MEAN) {
+                let shot=runtime.read_views(&[(info.generation.clone(),MEAN.into(),None)]).remove(0).ok().and_then(|read|read.key().ordinal);
+                if shot.is_some_and(|shot|wanted(shot,info.sealed)) {return info;}
+            }
+            assert!(Instant::now()<deadline,"the region did not come to it: {:?}",runtime.signals().iter().map(|info|(info.signal.to_string(),info.published,info.sealed)).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A run of the source is answered to its last shot, however soon after the one before it that
+    /// comes, and the region's own run ends with it: who follows the region sees the end, and each
+    /// later run of the source as a run of the region.
+    #[test]
+    fn a_region_ends_with_its_source_and_goes_on_with_the_next_run() {
+        let runtime=Runtime::new();let schema=image_schema();
+        let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
+        let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
+        let first=begin();shot(&first,1);
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true)))).unwrap();
+        let answer=mean(&runtime,|shot,_|shot==1);
+        assert!(!answer.sealed,"its source goes on");
+        shot(&first,2);runtime.seal(&first,json!({})).unwrap();
+        let ended=mean(&runtime,|shot,sealed|shot==2 && sealed);
+        assert_eq!(ended.generation.id(),answer.generation.id());
+        let second=begin();shot(&second,1);
+        let next=mean(&runtime,|shot,sealed|shot==1 && !sealed);
+        assert_ne!(next.generation.id(),ended.generation.id());
+        runtime.seal(&second,json!({})).unwrap();
+        mean(&runtime,|shot,sealed|shot==1 && sealed);
+    }
 }

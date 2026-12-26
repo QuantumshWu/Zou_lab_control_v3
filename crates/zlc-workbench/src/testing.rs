@@ -17,8 +17,8 @@ thread_local! {
 pub fn handed() -> (Vec<(u64, Lane, Work)>, Vec<Event>) { HANDED.with(|handed| std::mem::take(&mut *handed.borrow_mut())) }
 
 #[derive(Default)]
-/// What the fake plugin host was asked: calls in words, runs started, queries and calls with their
-/// arguments, acquisitions answered, and every open with the parameters it was handed.
+/// What the fake plugin host was asked: calls in words, runs started and orders to follow, queries and calls
+/// with their arguments, acquisitions answered, and every open with the parameters it was handed.
 pub struct Calls(pub Vec<String>, pub Vec<RunSpec>, pub Vec<(String, u64, Value)>, pub Vec<(String, u64, Result<Value, String>)>, pub Vec<(String, Value)>);
 
 pub struct FakePlugins { pub calls: Rc<RefCell<Calls>>, pub catalog: Value }
@@ -36,6 +36,9 @@ impl Plugins for LatePlugins {
     fn query(&mut self, instance: &str, ticket: u64, name: &str, args: &Value) { self.plugins.query(instance, ticket, name, args) }
     fn call(&mut self, instance: &str, ticket: u64, op: &str, params: &Value) { self.plugins.call(instance, ticket, op, params) }
     fn start(&mut self, run: &RunSpec) { self.plugins.start(run) }
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String> { self.plugins.follow(run) }
+    fn unfollow(&mut self, instance: &str) { self.plugins.unfollow(instance) }
+    fn adopt(&mut self, run: &str, instance: &str, hosted: &str) { self.plugins.adopt(run, instance, hosted) }
     fn stop(&mut self, run: &str) { self.plugins.stop(run) }
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>) { self.plugins.answer(run, request, response) }
     fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>) { self.plugins.acquired(run, ticket, result) }
@@ -75,6 +78,15 @@ impl Plugins for FakePlugins {
             HANDED.with(|handed| handed.borrow_mut().1.push(made));
         }
     }
+    /// Its number: how many orders were given.
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String> {
+        let mut calls = self.calls.borrow_mut();
+        calls.0.push(format!("follow {} {}", run.node_id, run.source_signal));
+        calls.1.push(run.clone());
+        Ok(calls.0.iter().filter(|call| call.starts_with("follow ")).count() as u64)
+    }
+    fn unfollow(&mut self, instance: &str) { self.calls.borrow_mut().0.push(format!("unfollow {instance}")); }
+    fn adopt(&mut self, run: &str, _: &str, hosted: &str) { self.calls.borrow_mut().0.push(format!("adopt {hosted} {run}")); }
     fn stop(&mut self, run: &str) { self.calls.borrow_mut().0.push(format!("stop {run}")); }
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>) { self.calls.borrow_mut().0.push(format!("answer {run} {request} {}", response.is_some())); }
     fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>) {
@@ -205,6 +217,14 @@ mod tests {
         workbench.on_event(event, host);
         settle(workbench, host);
     }
+
+    /// The plugin host runs a following processor on the next run of its source: its run here.
+    fn round(workbench: &mut Workbench, node: &str, host: &mut FakeHost) -> String {
+        let order = workbench.node(node).unwrap().follow.as_ref().unwrap_or_else(|| panic!("{node} follows nothing")).0;
+        event(workbench, Event::Followed { instance: node_instance(node), order, hosted: format!("host-{node}") }, host);
+        workbench.node(node).unwrap().run.clone().unwrap()
+    }
+
 
     #[test]
     fn an_apparatus_read_before_discovery_answers_says_only_what_is_true() {
@@ -2437,13 +2457,14 @@ mod tests {
         add_open_node(&mut wb,&mut host,json!({"type_id":"dynamic","source_signal":"@logic/camera_measurement/frames"}));
         event(&mut wb,Event::Answered{ticket:asked(&calls,"declare_outputs"),result:Ok(json!([{"name":"old"}]))},&mut host);
         apply(&mut wb,&mut host,"start_node",json!({"node":"dynamic"})).unwrap();
-        event(&mut wb,Event::RunStarted{run:"dynamic#1".into()},&mut host);
+        assert_eq!(round(&mut wb,"dynamic",&mut host),"dynamic#1");
         apply(&mut wb,&mut host,"edit_node",json!({"node":"dynamic","values":{"output":"new"}})).unwrap();
         event(&mut wb,Event::Answered{ticket:asked(&calls,"declare_outputs"),result:Ok(json!([{"name":"new"}]))},&mut host);
         event(&mut wb,Event::RunFinished{run:"dynamic#1".into(),outcome:"completed".into(),error:None,generation:None},&mut host);
-        host.signals[0].generation="g2".into(); wb.follow_sources(&mut host); settle(&mut wb, &mut host);
-        let spec=calls.borrow().1.last().unwrap().clone();
-        assert_eq!(spec.values["output"],"old"); assert_eq!(spec.outputs.keys().collect::<Vec<_>>(),["old"]);
+        assert_eq!(round(&mut wb,"dynamic",&mut host),"dynamic#2");
+        let frozen=&wb.run("dynamic#2").unwrap().frozen;
+        assert_eq!(frozen.values["output"],"old"); assert_eq!(frozen.outputs.keys().collect::<Vec<_>>(),["old"]);
+        assert_eq!(count(&calls,"follow dynamic @logic/camera_measurement/frames"),1,"an edit gives no order");
     }
 
     #[test]
@@ -3249,7 +3270,7 @@ mod tests {
         }
         for node in ["occupancy","survival","reader"] {
             if let Err(error)=apply(&mut wb,&mut host,"start_node",json!({"node":node})) { panic!("{node}: {error}"); }
-            event(&mut wb,Event::RunStarted{run:format!("{node}#1")},&mut host);
+            round(&mut wb,node,&mut host);
         }
         // The operator restarts occupancy: survival's source run is replaced, and so, through it, the reader's.
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
@@ -3263,30 +3284,84 @@ mod tests {
         assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was restarted)"),"{}",error(&wb,"reader"));
         // A failure no upstream end explains says only what it says.
         apply(&mut wb,&mut host,"start_node",json!({"node":"reader"})).unwrap();
-        let again=wb.node("reader").unwrap().run.clone().unwrap();
-        event(&mut wb,Event::RunStarted{run:again.clone()},&mut host);
+        let again=round(&mut wb,"reader",&mut host);
         event(&mut wb,Event::RunFinished{run:again.clone(),outcome:"failed".into(),error:Some(json!({"message":"bad input"})),generation:None},&mut host);
         assert!(error(&wb,"reader").ends_with("bad input"),"{}",error(&wb,"reader"));
     }
 
+    /// A following processor's runs are the plugin host's, begun by the order that stands: a restart stops the
+    /// run it is in and follows its new source at once, published or not; Stop ends it; what an order that
+    /// stands no more had begun meanwhile is no run of the board.
     #[test]
-    fn restart_to_an_unpublished_source_stops_the_previous_run() {
+    fn a_followers_runs_are_those_of_the_order_that_stands() {
         let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
-        let (_root,mut wb,calls,mut host)=rig("restart-waiting",catalog);
+        let (_root,mut wb,calls,mut host)=rig("follow-orders",catalog);
         add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
         add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement", "node_id":"next_camera"}));
-        host.signals.push(SignalInfo{name:"@logic/camera_measurement/frames".into(),owner:"camera_measurement".into(),generation:"g1".into(),published:true,sealed:false,shape:"".into()});
         add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
-        event(&mut wb,Event::RunStarted{run:"occupancy#1".into()},&mut host);
+        assert_eq!((wb.runs.len(),wb.node_row(wb.node("occupancy").unwrap(),&[])["phase"].clone()),(0,json!("following")));
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#1");
+        assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"adopt host-occupancy occupancy#1")),("running",1));
+        let first=wb.node("occupancy").unwrap().follow.as_ref().unwrap().0;
         apply(&mut wb,&mut host,"edit_node",json!({"node":"occupancy","source_signal":"@logic/next_camera/frames"})).unwrap();
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
         assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
-        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
-        assert_eq!(calls.borrow().1.iter().filter(|run|run.node_id=="occupancy").count(),1);
-        host.signals.push(SignalInfo{name:"@logic/next_camera/frames".into(),owner:"next_camera".into(),generation:"g2".into(),published:true,sealed:false,shape:"".into()});
-        wb.follow_sources(&mut host); settle(&mut wb,&mut host);
         assert_eq!(calls.borrow().1.last().unwrap().source_signal,"@logic/next_camera/frames");
+        // The order it had began one more before it was taken back.
+        let late=|order|Event::Followed{instance:node_instance("occupancy"),order,hosted:"late".into()};
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        event(&mut wb,late(first),&mut host);
+        assert_eq!(wb.runs.len(),1);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!(wb.run("occupancy#2").unwrap().frozen.draft.source_signal,"@logic/next_camera/frames");
+        let second=wb.node("occupancy").unwrap().follow.as_ref().unwrap().0;
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"occupancy#2".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        event(&mut wb,late(second),&mut host);
+        assert_eq!((wb.runs.len(),count(&calls,"adopt late occupancy#3")),(2,0));
+        assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[])["phase"],"idle");
+    }
+
+    /// A following processor whose process is lost goes on with its source once it is open again, unasked;
+    /// one that does not open follows nothing, and says why.
+    #[test]
+    fn a_lost_follower_goes_on_once_it_is_open_again() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        let (_root,mut wb,calls,mut host)=rig("follow-lost",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        let lost=|error:&str|Event::Failed{instance:node_instance("occupancy"),error:error.into()};
+        event(&mut wb,lost("the plugin process exited"),&mut host);
+        assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"open node/occupancy occupancy")),("failed",2));
+        event(&mut wb,Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!((count(&calls,"follow occupancy @logic/camera_measurement/frames"),count(&calls,"unfollow node/occupancy")),(1,0),"its order stood");
+        event(&mut wb,lost("the plugin process exited"),&mut host);
+        event(&mut wb,lost("No module named numpy"),&mut host);
+        assert_eq!(count(&calls,"unfollow node/occupancy"),1);
+        let node=wb.node("occupancy").unwrap();
+        assert!(node.follow.is_none()&&node.error.as_deref()==Some("No module named numpy"),"{:?}",node.error);
+    }
+
+    /// The previews of a run the plugin host began open on what that run publishes, not on what the one before it left.
+    #[test]
+    fn a_followed_run_opens_its_previews_on_its_own_data() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        catalog["types"][3]["node"]["previews"]=json!([{"output":"occupied","plot_kind":"curve"}]);
+        let (_root,mut wb,_calls,mut host)=rig("follow-preview",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        host.signals.push(SignalInfo{name:"@logic/occupancy/occupied".into(),owner:"occupancy".into(),generation:"g1".into(),published:true,sealed:false,shape:"".into()});
+        assert!(wb.on_runtime(&mut host)&&host.panels.len()==1);
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        host.panels.clear();
+        round(&mut wb,"occupancy",&mut host);
+        assert!(!wb.on_runtime(&mut host),"the run before it left this");
+        host.signals[0].generation="g2".into();
+        assert!(wb.on_runtime(&mut host)&&host.panels.len()==1);
     }
 
     #[test]
@@ -3502,7 +3577,7 @@ mod tests {
         host.signals.push(SignalInfo { name: "@logic/camera_measurement/frames".into(), generation: "g1".into(), owner: "camera_measurement".into(),
             published: true, sealed: false, shape: String::new() });
         apply(&mut workbench, &mut host, "start_node", json!({"node": "occupancy"})).unwrap();
-        assert_eq!(calls.borrow().1.last().unwrap().run, "occupancy#1");
+        assert_eq!(round(&mut workbench, "occupancy", &mut host), "occupancy#1");
         assert!(!calls.borrow().1.last().unwrap().record_devices);
         assert_eq!(snapshot_calls(&calls).len(), before);
 

@@ -10,10 +10,10 @@ apps/task_console, apps/mcp), `zlc_runtime` (host, task_run), `zlc_atom/install`
 
 | Owner | Holds | Never holds |
 |---|---|---|
-| `zlc-workbench` (Rust crate, no GUI, no Python) | workspace; apparatus draft and live device instances; claims; logic rows (drafts, running configurations, follow intent); runs (lifecycle, run directory, operator requests); board (panel order, titles, layout files); the signal-name grammar | scientific data, plot semantics, plugin science |
+| `zlc-workbench` (Rust crate, no GUI, no Python) | workspace; apparatus draft and live device instances; claims; logic rows (drafts, running configurations, the order each processor follows its source by); runs (lifecycle, run directory, operator requests); board (panel order, titles, layout files); the signal-name grammar | scientific data, plot semantics, plugin science |
 | `zlc-core` Runtime / SafeActions | publications, generations, history leases; Stop all's safe actions | names, drafts, panels |
 | `zlc-plot` document (desktop science worker) | each panel's authored target, controls, fronts, fit | panel order, layout files |
-| plugin host (line A) | plugin processes, their lanes, block leases, safe-action registration for physical outputs | application state: it reports facts as events |
+| plugin host (line A) | plugin processes, their lanes, block leases, safe-action registration for physical outputs, the runs of a processor that follows its source | application state: it reports facts as events |
 | TS UI (line C) | views and unsent edits | everything else: it renders `state` and sends commands |
 
 One owner turn (the desktop event loop) applies every command and every plugin event.
@@ -213,9 +213,13 @@ A measurement or task, once it may launch, records the bench it starts on
 (PLUGIN_PROTOCOL §5): every open device that reports its settings is asked at
 once and the run launches when each has answered (status `reading the bench's
 settings`, at most 2 s); `RunSpec.apparatus` is its run record's `apparatus`.
-A successful processor Restart stops its old run even if its new source has not
-published yet, and waits for that source. Stop cancels checking, construction,
-and queued starts. Acquisition ownership names a concrete child run; it cannot
+A processor's Start is an order to the plugin host to follow its source until Stop
+(PLUGIN_PROTOCOL §5): the host begins a run of it on every run of that source, from
+its first event on, and each is given its number and row here as it is told
+(`Event::Followed`); one that a replaced order had begun is no run of the board. A
+Restart stops the old run at once, whether or not the new source has published. A
+Task that has the board stops no processor from following. Stop cancels checking,
+construction, and queued starts. Acquisition ownership names a concrete child run; it cannot
 stop a later replacement run. Run sequence numbers survive node removal and
 board replacement, so late events cannot address a new run with an old ID. `ready` requires a ready event, whereas `terminal`
 requires successful completion and a source derived from the selected child.
@@ -243,7 +247,7 @@ The parity regression coverage for these boundaries is kept with their owners:
 
 | Boundary | Root correction | Regression coverage |
 | --- | --- | --- |
-| Restart and follow | Prepare before replacing; stop the previous run even when the next source is unpublished | Workbench candidate failure, unpublished source and frozen output tests; real plugin construction failure |
+| Restart and follow | Prepare before replacing; the plugin host runs a following processor, the workbench records the runs of the order that stands | Workbench candidate failure, order, lost follower and frozen output tests; plugin host `follow.rs`; real plugin construction failure |
 | Acquisition | Own concrete run IDs; cancel every pending phase; validate declared ready/terminal and source lineage | Parent/child Stop, parent Restart, replacement child, premature completion and late Ready tests |
 | Draft and device replies | Apply only current tickets, including remove/recreate and selection changes away and back | Refresh, selection, lifecycle replies, device read and role Apply tests |
 | File controls | Reconcile each normal Field independently | Browser check keeps another dirty path and its focus |
@@ -367,7 +371,7 @@ plugin event changes `state` again (use `wait`).
 | `edit_node` | `node`, `values?` (partial), `source_signal?`, `device_keys?` (partial), `artifact_inputs?` (partial), `auto_preview?`, `expected_draft_revision?` | control | Edit fields / connect a source / pick devices / choose files / auto-preview. Each value is checked against its field first (unknown field or invalid value: refused); completeness and cross-field admission become `issues`. Allowed while running: the run keeps its configuration, the row shows `edited`. |
 | `check_node` | `node` | control | Validate / Refresh files: re-reads the chosen files and re-runs admission. |
 | `revert_node` | `node` | control | Revert: the draft becomes the running configuration again. |
-| `start_node` | `node`, `expected_draft_revision?` | control | Start, or Restart when running: admission (`issues` empty, devices open and unclaimed by other kinds of lease); claims; a Task gets its run directory and `start.json`; `run.start` to the instance, a measurement's or task's carrying the bench at Start (`apparatus`). A processor whose source is not published follows it (starts when it publishes, restarts on its next run). With `auto_preview`, declared previews get panels when their signals first publish. |
+| `start_node` | `node`, `expected_draft_revision?` | control | Start, or Restart when running: admission (`issues` empty, devices open and unclaimed by other kinds of lease); claims; a Task gets its run directory and `start.json`; `run.start` to the instance, a measurement's or task's carrying the bench at Start (`apparatus`). A processor follows its source until Stop: it runs on every run of that source from its first event, the one that stands first, and the source need not have published yet. With `auto_preview`, declared previews get panels when their signals first publish. |
 | `stop_node` | `node` | control | Stop: cancels a following processor, a waiting start and an operator request; the run drains, seals, writes `run.json`; claims release at terminal. Never refused. |
 | `remove_node` | `node` | control | Remove: a running node is stopped and removed at its terminal (`phase: removing`). |
 | `answer_request` | `node`, `request`, `response` (object, or null to cancel = Stop) | control | Operator input (`point-selection`, `manual-axis`, any kind a type declares): refused unless `request` is current; a `manual-axis` (a hand moves the knob) is answered only at the window, a client may only cancel it (v2). A request made after Stop is answered as the Stop and never shown. A `point-selection` payload names `output_name` (the image), `points` (`[id, label, x, y]`, x/y on the image's axes) and `confirm_label`; its answer is `{excluded_point_ids}`. The window reviews it in its own window (`review:<node>`, titled with the request, the other windows waiting) on `review-<node>`, an Image panel held on the image's read with the candidates drawn as the review marks them (window commands `open_point_review {node, request}`, `point_review_state {panel, excluded, selected}`, `close_point_review {node}`; closing the window answers null). |

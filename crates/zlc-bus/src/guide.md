@@ -76,9 +76,10 @@ the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wa
 `pulse_fire`. Then `wait {node, until: "terminal"}` and `pulse_stop` if the pulse repeats forever.
 
 Calibration and Seamless Scan run their own acquisition and Pulse: start them once, not the camera by hand.
-Processors (Occupancy, Frame Survival, Derive, ...) can start before their source publishes: they follow
-it (`phase: following`) and run on each new acquisition. `waveform_measurement` does the same for
-waveform devices; read the source's actual axes in `list_signals`. Its `trigger_slope` (`rising`/`falling`,
+Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
+publishes: until stopped they follow it (`phase: following`) and evaluate every acquisition from its first
+shot, a new run each time. `waveform_measurement` is to waveform devices what `camera_measurement` is to
+cameras; read the source's actual axes in `list_signals`. Its `trigger_slope` (`rising`/`falling`,
 default `off`) with `trigger_channel`, `trigger_level` and `trigger_samples` locks a slow free-running source in
 software: each crossing gives one record of that many samples with the crossing in its middle, on a record time
 axis that is zero there. With `repeat` N it keeps the records of N crossings; with 0 each record is the latest.

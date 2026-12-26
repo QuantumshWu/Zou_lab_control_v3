@@ -220,8 +220,34 @@ fn native_scan_reports_source_end_and_cancels_a_quiet_collection() {
         if cancel { assert_eq!(outcome, "stopped", "{error}"); }
         else {
             assert_eq!(outcome, "failed");
-            assert!(error.contains("source signal") && error.contains("ended"), "{error}");
+            assert!(error.contains("the source run ended during collection"), "{error}");
         }
+    }
+}
+
+/// A source nobody starts through the plugin host -- a panel's region value, whose runs the core
+/// begins once the scan's own camera delivers -- is collected from the first shot of its run,
+/// be it the first ever or the one after a run that had ended.
+#[test]
+fn a_source_run_the_core_begins_after_the_scan_is_collected_from_its_first_shot() {
+    for stood in [false, true] {
+        let Some(h) = harness() else { return };
+        let schema = sample_schema(2, 0);
+        if stood {
+            let before = source(&h.runtime, schema.clone(), Storage::Latest);
+            publish(&h.runtime, &before, schema.clone(), 40, None);
+            h.runtime.seal(&before, json!({"status": "completed"})).unwrap();
+        }
+        let run = start(&h, "collect", true);
+        ready(&h, &run);
+        let source = source(&h.runtime, schema.clone(), Storage::Latest);
+        for ordinal in 0..12 { publish(&h.runtime, &source, schema.clone(), ordinal, None); }
+        let (outcome, result, error) = finished(&h, &run);
+        assert_eq!(outcome, "completed", "{error}");
+        assert_eq!(result["written"], 12);
+        let signal = h.runtime.signals().into_iter().find(|signal| &*signal.signal == OUTPUT).unwrap();
+        let latest = h.runtime.read_latest(&signal.generation, OUTPUT).unwrap();
+        assert_eq!((latest.key().ordinal, latest.canonical().unwrap().written_cells()), (Some(11), 24));
     }
 }
 

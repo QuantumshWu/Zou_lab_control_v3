@@ -1,7 +1,7 @@
 //! Core authority for the race between Stop, protected terminal work, and finish.
 //! SDK cleanup executes on its run thread; it receives the outcome decided here.
 use serde_json::{Value, json};
-use crate::{CallError, ErrorKind, HostEvent, Inner};
+use crate::{CallError, ErrorKind, Inner};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Intent { Success, Error, Invalid }
@@ -97,7 +97,7 @@ impl Inner {
         let result = params["result"].clone();
         let error = params.get("error").filter(|error| !error.is_null()).cloned();
         let generation = self.end_run(&instance, &id, outcome, &json!({"result": result, "error": error}));
-        (self.events)(HostEvent::RunFinished { instance, run: id, outcome: outcome.to_owned(), result, error, generation });
+        self.finished(&instance, &id, outcome, result, error, generation);
         Ok(json!({"outcome": outcome}))
     }
 }

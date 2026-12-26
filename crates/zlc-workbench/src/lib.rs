@@ -63,9 +63,14 @@ pub trait Plugins {
     fn call(&mut self, instance: &str, ticket: u64, op: &str, params: &Value);
     fn start(&mut self, run: &RunSpec);
     fn rename(&mut self, _instance: &str, _name: &str) {}
-    /// A processor follows its source (None: no longer): the run started on each new
-    /// generation of it reads that generation from its first commit.
-    fn follow(&mut self, _instance: &str, _signal: Option<&str>) {}
+    /// A processor follows `run`'s source from now on, until `unfollow`: the plugin host itself runs it, as `run`
+    /// says, on every run of that source, the one that stands now first, and reports each ([`Event::Followed`], by
+    /// the order numbered here). It takes the place of the order it had; the run it is in is asked to stop.
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String>;
+    /// It follows nothing any more; the run it is in is asked to stop.
+    fn unfollow(&mut self, instance: &str);
+    /// The run `hosted` that the plugin host began of `instance` is the workbench's `run`.
+    fn adopt(&mut self, run: &str, instance: &str, hosted: &str);
     fn stop(&mut self, run: &str);
     /// The operator's answer to a run's request; `None` cancels it (the run stops).
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>);
@@ -140,6 +145,8 @@ pub enum Event {
     Unanswered { ticket: u64, error: String },
     Log { instance: String, line: String },
     RunStarted { run: String },
+    /// The plugin host began the run `hosted` of a processor that follows its source, by `order`: on a run its source began.
+    Followed { instance: String, order: u64, hosted: String },
     /// A Task's run directory was made (with its `start.json`) by the start, off the owner turn.
     RunDirectory { run: String, directory: PathBuf },
     RunReady { run: String },
@@ -176,6 +183,7 @@ impl Event {
             Event::Unanswered { ticket, error } => json!({"fact": "answered", "ticket": ticket, "error": error}),
             Event::Log { instance, line } => json!({"fact": "log", "instance": instance, "line": line}),
             Event::RunStarted { run } => json!({"fact": "run_started", "run": run}),
+            Event::Followed { instance, order, hosted } => json!({"fact": "followed", "instance": instance, "order": order, "hosted": hosted}),
             Event::RunDirectory { run, directory } => json!({"fact": "run_directory", "run": run, "directory": directory}),
             Event::RunReady { run } => json!({"fact": "run_ready", "run": run}),
             Event::RunProgress { run, message, current, total } => json!({"fact": "run_progress", "run": run, "message": message, "current": current, "total": total}),
@@ -513,6 +521,7 @@ impl Workbench {
             Err(error) => self.replies.push((request, Err(error))),
         }
         self.refresh_stale_bundles(host);
+        self.launch_pending(host);
         self.sync_console_report(host);
     }
 
@@ -664,6 +673,7 @@ impl Workbench {
             }
             Event::Log { instance, line } => self.log_line(&instance, line),
             Event::RunStarted { run } => self.run_started(&run),
+            Event::Followed { instance, order, hosted } => self.run_followed(&instance, order, &hosted),
             Event::RunDirectory { run, directory } => self.run_directory(&run, directory),
             Event::RunReady { run } => self.run_ready(&run),
             Event::RunProgress { run, message, current, total } => {
@@ -676,6 +686,7 @@ impl Workbench {
             Event::RunFinished { run, outcome, error, generation } => self.run_finished(&run, &outcome, error, generation, host),
         }
         self.refresh_stale_bundles(host);
+        self.launch_pending(host);
         self.poll_recipe(host);
         self.sync_console_report(host);
     }
@@ -715,7 +726,7 @@ impl Workbench {
     fn take_answer(&mut self, ticket: u64, result: Result<Value, String>, host: &mut dyn Host) {
         let Some(purpose) = self.tickets.remove(&ticket) else { return };
         match purpose {
-            Ticket::Prepare { node, frozen, origin, acquisition } => self.prepared(&node, ticket, frozen, origin, acquisition, result, host),
+            Ticket::Prepare { node, frozen, origin, acquisition } => self.prepared(&node, ticket, frozen, origin, acquisition, result),
             Ticket::Discard => {},
             Ticket::Query { node, name } => self.query_answered(&node, ticket, &name, result, host),
             Ticket::Estimate { request, .. } => self.replies.push((request, result.or_else(|error| Ok(json!({"status": "unknown", "reason": error}))))),
@@ -779,15 +790,13 @@ impl Workbench {
         }
     }
 
-    /// The Runtime's signal set changed: following processors and previews act
-    /// on it. Whether that started a run or opened a panel.
+    /// The Runtime's signal set changed: source bundles and previews act on it. Whether that opened a panel.
     pub fn on_runtime(&mut self, host: &mut dyn Host) -> bool {
-        let before = (self.runs.len(), self.board.panels.len());
+        let before = self.board.panels.len();
         self.refresh_bundles(host);
-        self.follow_sources(host);
         self.open_previews(host);
         self.sync_console_report(host);
-        before != (self.runs.len(), self.board.panels.len())
+        before != self.board.panels.len()
     }
 
     /// The first apparatus device of a type (draft order).

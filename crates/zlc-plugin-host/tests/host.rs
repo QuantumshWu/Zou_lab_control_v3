@@ -145,9 +145,10 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     // commits it with that event as parent and the same ordinal, then completes.
     host.open("doubler", "doubler", json!({}), json!({})).unwrap();
     let doubled_signal = "@logic/doubler/doubled";
-    let run = host.start_run("doubler", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({}), devices: Default::default(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator,
+    let doubling = RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({}), devices: Default::default(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator,
         resources: json!({}), source_signal: Some(frames_signal.to_owned()), run_directory: None,
-        outputs: [("doubled".to_owned(), doubled_signal.to_owned())].into(), record_devices: false }).unwrap();
+        outputs: [("doubled".to_owned(), doubled_signal.to_owned())].into(), record_devices: false };
+    let run = host.start_run("doubler", doubling.clone()).unwrap();
     let (outcome, result, error, ..) = finished(&run);
     assert_eq!((outcome.as_str(), &result), ("completed", &json!({"evaluated": 1})), "{error:?}");
     let doubled = runtime.signals().into_iter().find(|item| item.signal.as_ref() == doubled_signal).expect("processor output");
@@ -176,22 +177,20 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     assert_eq!(outcome, "completed", "{error:?}");
     assert_eq!(host.registry().holds(&lent), 1);
 
-    // A following processor reads its source's next generation from its first commit,
-    // however late its own run starts: here, after that source has sealed.
-    host.follow("doubler", Some(frames_signal));
-    let run = host.start_run("counter", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({"count": 3, "size": 128}),
-        devices: [("echo".to_owned(), "echo".to_owned())].into(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator, resources: json!({}),
-        source_signal: None, run_directory: None, outputs: [("frames".to_owned(), frames_signal.to_owned())].into(), record_devices: false }).unwrap();
-    assert_eq!(finished(&run).0, "completed");
-    let run = host.start_run("doubler", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({}), devices: Default::default(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator,
-        resources: json!({}), source_signal: Some(frames_signal.to_owned()), run_directory: None,
-        outputs: [("doubled".to_owned(), doubled_signal.to_owned())].into(), record_devices: false }).unwrap();
+    // A processor that follows its source is run by the host itself, on the run that stands first.
+    let order = host.follow("doubler", doubling).unwrap();
+    let run = loop {
+        if let HostEvent::Followed { instance, order: given, run } = events.recv_timeout(Duration::from_secs(60)).expect("its first run") {
+            assert_eq!((instance.as_str(), given), ("doubler", order));
+            break run;
+        }
+    };
     let (outcome, result, error, ..) = finished(&run);
-    assert_eq!((outcome.as_str(), &result), ("completed", &json!({"evaluated": 3})), "{error:?}");
+    assert_eq!((outcome.as_str(), &result), ("completed", &json!({"evaluated": 1})), "{error:?}");
     // Its block went back to its owner; in the one plugin process the doubler's next
     // output may already be in it.
     assert!(frame.upgrade().is_none());
-    host.follow("doubler", None);
+    host.unfollow("doubler");
 
     // Every instance, devices and nodes, is in the one plugin process.
     let pids: std::collections::BTreeSet<u32> = host.instances().into_iter().map(|(.., pid)| pid).collect();

@@ -1,0 +1,232 @@
+//! A processor that follows its source (`PluginHost::follow`): a run of it on every run of the
+//! source, each from that run's first event, whatever the application is doing meanwhile. The
+//! source is begun in the Runtime itself, the processor in a plugin process (needs ZLC_PLUGIN_PYTHON).
+mod support;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use zlc_core::control::{Origin, SafeActions};
+use zlc_core::dataset::{DataBlock, Validity};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage};
+use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
+use zlc_core::{AnyBuffer, DType, OwnedBuffer};
+use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
+
+const FRAMES: &str = "@logic/camera/frames";
+const DOUBLED: &str = "@logic/doubler/doubled";
+const LONG: Duration = Duration::from_secs(60);
+
+struct Bench { host: PluginHost, runtime: Runtime, events: mpsc::Receiver<HostEvent> }
+
+impl Drop for Bench { fn drop(&mut self) { self.host.shutdown(); } }
+
+/// `hears` is called with every event on the host's own thread, as the application is.
+fn bench(hears: impl Fn(&HostEvent) + Send + Sync + 'static) -> Option<Bench> {
+    let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else {
+        eprintln!("ZLC_PLUGIN_PYTHON is not set: skipping the plugin process test");
+        return None;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config = HostConfig { python: python.into(), python_path: vec![root.join("../../science/src"), root.join("tests/plugins")],
+        packages: vec!["zlc_test_plugins".into()], memory_limit_mib: Some(3072) };
+    let (runtime, (sender, events)) = (Runtime::new(), mpsc::channel());
+    let sender = Mutex::new(sender);
+    let host = PluginHost::new(config, runtime.clone(), SafeActions::new(), move |event| { hears(&event); let _ = sender.lock().unwrap().send(event); }).unwrap();
+    support::install(&host).unwrap();
+    host.open("doubler", "doubler", json!({}), json!({})).unwrap();
+    Some(Bench { host, runtime, events })
+}
+
+fn schema() -> Arc<DatasetSchema> {
+    static SCHEMA: OnceLock<Arc<DatasetSchema>> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let (one, value) = (Domain::new(vec![1], vec![], vec![]).unwrap(), Axis::new("zlc_data.scalar".into(), "value".into(), "scalar".into(),
+            Coordinates::Numeric(OwnedBuffer::from_vec(vec![0_i64]).into()), None, None, None, None).unwrap());
+        DatasetSchema::new(one.clone(), one, Domain::dense(vec![1], vec![value]).unwrap(), ValueSchema::new(DType::U16, Some("count".into()), None, ValidityContract::Value).unwrap()).unwrap()
+    }).clone()
+}
+
+fn doubling() -> RunRequest {
+    RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(), values: json!({}), devices: Default::default(),
+        shared: Default::default(), reads: Default::default(), origin: Origin::Operator, resources: json!({}), source_signal: Some(FRAMES.into()),
+        run_directory: None, outputs: [("doubled".to_owned(), DOUBLED.to_owned())].into(), record_devices: false }
+}
+
+impl Bench {
+    /// A run of the source, with these many shots so far.
+    fn camera(&self, shots: u64) -> Generation {
+        let run = self.runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(), storage: Storage::Latest }], json!({"count": shots})).unwrap();
+        for ordinal in 0..shots { self.shot(&run, ordinal); }
+        run
+    }
+    fn shot(&self, run: &Generation, ordinal: u64) {
+        let data = DataBlock::new(schema(), OwnedBuffer::from_vec(vec![ordinal as u16]).into(), Validity::Uniform(true), None).unwrap();
+        self.runtime.commit(run, &Bundle { inputs: vec![Input::Event { signal: FRAMES.into(), ordinal, data, origin: None, shot_time: None }],
+            metadata: json!({}), parents: vec![] }).unwrap();
+    }
+    fn end(&self, run: Generation) -> Generation { self.runtime.seal(&run, json!({"status": "completed"})).unwrap(); run }
+    fn output(&self) -> Follower { self.runtime.follow(DOUBLED, false, ReadMode::Event, DeliveryPolicy::Follow, Start::Next).unwrap() }
+    fn next(&self, timeout: Duration) -> Option<HostEvent> {
+        loop { match self.events.recv_timeout(timeout) { Ok(HostEvent::CatalogChanged) => {} answer => return answer.ok() } }
+    }
+    /// The order and the run of the next round.
+    fn followed(&self) -> (u64, String) {
+        match self.next(LONG).expect("a round") {
+            HostEvent::Followed { instance, order, run } => { assert_eq!(instance, "doubler"); (order, run) }
+            event => panic!("instead of a round: {event:?}"),
+        }
+    }
+    fn finished(&self, run: &str) -> (String, Value, String) {
+        match self.next(LONG).expect("its end") {
+            HostEvent::RunFinished { run: id, outcome, result, error, .. } => { assert_eq!(id, run); (outcome, result, error.map(|error| error.to_string()).unwrap_or_default()) }
+            event => panic!("instead of the end of the round: {event:?}"),
+        }
+    }
+    fn quiet(&self) { if let Some(event) = self.next(Duration::from_millis(700)) { panic!("nothing was to come: {event:?}"); } }
+}
+
+/// The next run of the processor's output that `output` hands over, to its end or its `count`th event:
+/// the source event each was made of, and its value.
+fn doubled(output: &Follower, count: usize) -> Vec<(GenerationId, u64, u32)> {
+    let run = output.next(LONG).unwrap().expect("a run of its output");
+    let mut events = Vec::new();
+    while events.len() < count {
+        match run.next(LONG) {
+            Ok(Some(delivery)) => for event in delivery.publications.iter() {
+                let AnyBuffer::U32(values) = event.data().unwrap().values() else { panic!("dtype") };
+                let [parent] = &event.event().parents[..] else { panic!("one source event") };
+                assert_eq!(event.key().ordinal, parent.key.ordinal);
+                events.push((parent.key.generation, parent.key.ordinal.unwrap(), values.as_slice()[0]));
+            },
+            Ok(None) => panic!("its output stopped after {} events", events.len()),
+            Err(RuntimeError::Sealed | RuntimeError::UnknownGeneration) => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    events
+}
+
+fn shots(run: &Generation, count: u64) -> Vec<(GenerationId, u64, u32)> { (0..count).map(|ordinal| (run.id(), ordinal, 2 * ordinal as u32)).collect() }
+
+/// Runs of the source that come and go while the application is busy are each evaluated from
+/// their first event, in order; one that published nothing has no run of the processor.
+#[test]
+fn every_run_of_the_source_is_evaluated_from_its_first_event_however_busy_the_application_is() {
+    // The application takes its time over the end of each run, and is not to hear of the next one before it is done.
+    let (busy, early) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
+    let overlapped = early.clone();
+    let Some(bench) = bench(move |event| match event {
+        HostEvent::RunFinished { .. } => { busy.store(true, Ordering::SeqCst); std::thread::sleep(Duration::from_millis(400)); busy.store(false, Ordering::SeqCst); }
+        HostEvent::Followed { .. } if busy.load(Ordering::SeqCst) => overlapped.store(true, Ordering::SeqCst),
+        _ => {}
+    }) else { return };
+    let output = bench.output();
+    // The source need not exist yet.
+    let order = bench.host.follow("doubler", doubling()).unwrap();
+    bench.quiet();
+    let first = bench.end(bench.camera(3));
+    let second = bench.end(bench.camera(2));
+    bench.end(bench.camera(0));
+    let last = bench.camera(1);
+    for (run, count) in [(&first, 3), (&second, 2)] {
+        let (given, round) = bench.followed();
+        assert_eq!(given, order);
+        assert_eq!(bench.finished(&round), ("completed".into(), json!({"evaluated": count}), String::new()));
+        assert_eq!(doubled(&output, usize::MAX), shots(run, count));
+    }
+    let (_, live) = bench.followed();
+    assert_eq!(doubled(&output, 1), shots(&last, 1), "the run that is under way");
+    assert!(!early.load(Ordering::SeqCst), "a round began before the end of the last was told");
+    // It follows no longer: the round ends stopped, and the source's next run is none of its business.
+    bench.host.unfollow("doubler");
+    assert_eq!(bench.finished(&live).0, "stopped");
+    bench.end(last);
+    bench.camera(1);
+    bench.quiet();
+}
+
+/// Lost with its process, it goes on once it is open again, by the same order and under its
+/// name; what it could not hold of a source run that passed meanwhile fails that run alone.
+#[test]
+fn a_processor_lost_with_its_process_goes_on_with_what_its_source_does_next() {
+    let Some(bench) = bench(|_| {}) else { return };
+    bench.host.open("echo", "test.echo", json!({}), json!({})).unwrap();
+    bench.host.set_node_name("doubler", "Twice the frames");
+    let output = bench.output();
+    let order = bench.host.follow("doubler", doubling()).unwrap();
+    let first = bench.camera(1);
+    bench.followed();
+    assert_eq!(doubled(&output, 1), shots(&first, 1));
+    assert!(bench.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+    loop {
+        match bench.next(LONG).expect("the loss") {
+            HostEvent::Failed { instances, .. } => { assert!(instances.iter().any(|name| name == "doubler"), "{instances:?}"); break; }
+            event => assert!(!matches!(event, HostEvent::Followed { .. } | HostEvent::RunFinished { .. }), "{event:?}"),
+        }
+    }
+    // Far more than is kept for one that does not come: the bound is the run's, not the next one's.
+    bench.end(first);
+    bench.end(bench.camera(2000));
+    let second = bench.camera(2);
+    bench.quiet();
+    bench.host.open("doubler", "doubler", json!({}), json!({})).unwrap();
+    let (given, flooded) = bench.followed();
+    assert_eq!(given, order);
+    let (outcome, _, error) = bench.finished(&flooded);
+    assert!(outcome == "failed" && error.contains("processor input"), "{outcome}: {error}");
+    let (_, live) = bench.followed();
+    assert_eq!(doubled(&output, 2), shots(&second, 2));
+    let signal = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap();
+    assert_eq!(bench.runtime.read_latest(&signal.generation, DOUBLED).unwrap().run().metadata["node_name"], "Twice the frames");
+    // A close is meant: it follows no longer.
+    bench.host.close("doubler").unwrap();
+    assert_eq!(bench.finished(&live).0, "stopped");
+    bench.host.open("doubler", "doubler", json!({}), json!({})).unwrap();
+    bench.end(second);
+    bench.camera(1);
+    bench.quiet();
+}
+
+/// Another order takes the place of the one before it, whose run is stopped; a Stop that comes
+/// while a run is being started is that run's; a run prepared for an order that goes is let go.
+#[test]
+fn an_order_ends_with_its_run_and_what_was_prepared_for_it() {
+    let (stopping, host) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::<PluginHost>::new()));
+    let (stops, held) = (stopping.clone(), host.clone());
+    // The application stops it the moment it hears of the run, before the plugin has.
+    let Some(bench) = bench(move |event| if matches!(event, HostEvent::Followed { .. }) && stops.swap(false, Ordering::SeqCst) { held.get().unwrap().unfollow("doubler"); }) else { return };
+    let _ = host.set(bench.host.clone());
+    let output = bench.output();
+    let prepare = || bench.host.call("doubler", "query", json!({"name": "prepare_run", "values": {}, "resources": {}, "devices": {}, "source_signal": FRAMES}), LONG)
+        .unwrap().value["prepared"].as_str().unwrap().to_owned();
+    let source = bench.camera(1);
+    let one = bench.host.follow("doubler", RunRequest { prepared: Some(prepare()), ..doubling() }).unwrap();
+    let (given, round) = bench.followed();
+    assert_eq!(given, one);
+    assert_eq!(doubled(&output, 1), shots(&source, 1));
+    let two = bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!(bench.finished(&round).0, "stopped");
+    let (given, round) = bench.followed();
+    assert!(given == two && two != one);
+    assert_eq!(doubled(&output, 1), shots(&source, 1), "from the run that stands");
+    bench.host.unfollow("doubler");
+    assert_eq!(bench.finished(&round).0, "stopped");
+    stopping.store(true, Ordering::SeqCst);
+    bench.host.follow("doubler", doubling()).unwrap();
+    let (_, round) = bench.followed();
+    assert_eq!(bench.finished(&round).0, "stopped");
+    // Followed and let go with nothing to follow: the prepared run goes with the order.
+    bench.runtime.withdraw("camera").unwrap();
+    let unused = prepare();
+    bench.host.follow("doubler", RunRequest { prepared: Some(unused.clone()), ..doubling() }).unwrap();
+    bench.quiet();
+    bench.host.unfollow("doubler");
+    bench.camera(1);
+    std::thread::sleep(Duration::from_secs(1));
+    let gone = bench.host.start_run("doubler", RunRequest { prepared: Some(unused), ..doubling() }).unwrap_err();
+    assert!(gone.message.contains("discarded"), "{gone}");
+}

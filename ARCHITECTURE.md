@@ -39,7 +39,10 @@ A source commits complete events to the runtime (`crates/zlc-core`), which owns
 identity, values, validity, geometry, lineage and history. Logic nodes and
 processors use their declared delivery policy. Exact inputs retain events within
 their configured bounds and fail explicitly on overflow; Latest inputs coalesce
-updates. A finite source can replay its retained committed events.
+updates. A finite source can replay its retained committed events. Whatever reads a
+signal over the runs of its source -- a processor, a scan, a panel's region --
+follows it by name in the runtime, which keeps each new run from its first event; the
+plugin host runs a processor on it, and the window only records those runs.
 
 Panels show data at their own update interval, as in v2: a panel takes the newest
 published data when it is due, and its fit, readouts and the values it publishes are

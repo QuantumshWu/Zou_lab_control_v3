@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, Delivery, DeliveryPolicy, Front, Generation, Input, Publication, Read, Runtime, RuntimeError, Start, Storage, Subscription};
+use zlc_core::runtime::{Bundle, Declaration, Delivery, DeliveryPolicy, Front, Generation, Input, Publication, Read, ReadMode, Runtime, RuntimeError, Start, Storage, Subscription};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
 use zlc_core::{DType, OwnedBuffer};
 
@@ -155,6 +155,44 @@ fn a_caught_up_consumer_keeps_its_source_with_its_own_consumers_shot() {
         commit(&second, "survival", ordinal, vec![delivery.publications[0].clone()]);
         assert!(second_feed.next(Duration::ZERO).unwrap().is_none());
         assert_eq!(board(), vec![Some(ordinal); 3], "together");
+    }
+}
+
+/// A consumer that follows its source across that source's runs (a scan) is its member through
+/// each of them: a restart leaves no run's pictures waiting for a feed that ended with the last.
+#[test]
+fn a_consumer_that_follows_its_source_owes_each_run_only_its_shot() {
+    let (plane, schema) = (Runtime::new(), schema());
+    let declare = |signal: &str| vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }];
+    let block = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![0.0]).into(), Validity::Uniform(true), None).unwrap();
+    let commit = |run: &Generation, signal: &str, ordinal: u64, parents: Vec<Arc<Publication>>|
+        plane.commit(run, &Bundle { inputs: vec![Input::Event { signal: signal.into(), ordinal, data: block.clone(), origin: None, shot_time: None }], metadata: json!({}), parents }).unwrap();
+    let follower = plane.follow("frames", false, ReadMode::Event, FOLLOW, Start::Current).unwrap();
+    let scan = plane.begin_consuming("scan", declare("scan"), json!({}), "frames".into(), None).unwrap();
+    plane.bind_consumer(&scan, follower.ticket()).unwrap();
+    let mut front = Front::default();
+    let mut board = |source: &Generation| {
+        let requests = [(source.clone(), Arc::<str>::from("frames"), None), (scan.clone(), Arc::<str>::from("scan"), None)];
+        plane.read_coherent_views(&requests, &mut front).iter().map(|read| read.as_ref().ok().and_then(|read| read.key().ordinal)).collect::<Vec<_>>()
+    };
+    for round in 0..3u64 {
+        let source = plane.begin("camera", declare("frames"), json!({})).unwrap();
+        for ordinal in 0..3 { commit(&source, "frames", ordinal, vec![]); }
+        assert_eq!(board(&source)[0], Some(2), "round {round}: behind by more than the newest, it holds nothing back");
+        let feed = follower.next(Duration::ZERO).unwrap().expect("this run");
+        for ordinal in 0..3 {
+            let delivery = feed.next(Duration::ZERO).unwrap().expect("a delivery");
+            commit(&scan, "scan", 3 * round + ordinal, vec![delivery.publications[0].clone()]);
+        }
+        assert!(feed.next(Duration::ZERO).unwrap().is_none());
+        assert_eq!(board(&source), [Some(2), Some(3 * round + 2)], "round {round}: caught up");
+        // One shot more, in its hands: the pair waits for the answer.
+        commit(&source, "frames", 3, vec![]);
+        assert_eq!(board(&source), [Some(2), Some(3 * round + 2)], "round {round}: it owes the newest alone");
+        assert!(feed.next(Duration::ZERO).unwrap().is_some());
+        assert!(feed.next(Duration::ZERO).unwrap().is_none());
+        assert_eq!(board(&source)[0], Some(3), "round {round}: answered with nothing, it owes nothing");
+        plane.seal(&source, json!({})).unwrap();
     }
 }
 
