@@ -1414,10 +1414,10 @@ impl Workbench {
         Ok(())
     }
 
-    /// The fields a tune waited for (`tune_device`) are read: it is judged by them now.
+    /// The fields a tune waited for (`tune_device`) are read: it is judged by them now, or by a reading its row has had since.
     pub(crate) fn fields_to_tune(&mut self, id: &str, tune: &Value, request: u64, read: Result<Value, String>) {
         let judged = read.and_then(|fields| {
-            if let Some(live) = self.devices.get_mut(id) { live.fields = Some(fields); }
+            if let Some(live) = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open) { live.fields.get_or_insert(fields); }
             self.tune_device(tune, request)
         });
         if let Err(error) = judged { self.replies.push((request, Err(error))); }
