@@ -315,7 +315,7 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], run
     };
     let signal = call.params["signal"].as_str().map(|signal| {
         let newest = runtime.newest(signal);
-        // One of a run still to start is known by its node.
+        // One still to begin is known by what will publish it.
         let known = newest.is_some() || publisher(signal, live, viewers).is_some() || runtime.signals().iter().any(|held| &*held.signal == signal);
         known.then(|| (signal.to_owned(), newest)).ok_or_else(|| format!("No signal {signal:?} (list_signals names the signals)"))
     }).transpose()?;
@@ -342,10 +342,11 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], run
 /// Which publication of a signal it is, as read_signal names it.
 fn publication(key: &PublicationKey) -> Value { json!({"generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal}) }
 
-/// The row of the node that publishes `signal`, on whichever board it is.
+/// The row of what publishes `signal`, on whichever board it is: a node, or a panel whose region or fit it is of.
 fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<&'a Value> {
-    std::iter::once(live).chain(viewers.iter().map(|(_, state)| *state)).flat_map(|state| state["logic"].as_array().into_iter().flatten())
-        .find(|row| row["outputs"].as_array().into_iter().flatten().any(|output| output["signal"] == signal))
+    std::iter::once(live).chain(viewers.iter().map(|(_, state)| *state)).flat_map(|state| [&state["logic"], &state["board"]["panels"]])
+        .flat_map(|rows| rows.as_array().into_iter().flatten())
+        .find(|row| row["outputs"].as_array().into_iter().flatten().any(|output| output["signal"] == signal && output["published"] != false))
 }
 
 /// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
@@ -574,6 +575,14 @@ mod tests {
         check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
         assert_eq!(again.try_recv().unwrap().unwrap().json["reached"], true);
         assert!(ask(json!({"signal": "@logic/gone/frames"}), &live, &[], &runtime).0.err().unwrap().contains("list_signals"));
+        // A panel's region just drawn: what it publishes is known before its first; what its board keeps back is none.
+        let outputs = json!([{"signal": "@logic/panel-1/roi_frame", "published": true}, {"signal": "@logic/panel-1/roi_sum", "published": false}]);
+        let board = json!({"panels": [], "logic": [], "board": {"panels": [{"panel": "panel-1", "outputs": outputs}]}});
+        let figure = [("figure-viewer-1".to_owned(), &board)];
+        for (live, viewers) in [(&board, &[][..]), (&live, &figure[..])] {
+            assert!(ask(json!({"signal": "@logic/panel-1/roi_frame"}), live, viewers, &runtime).0.is_ok());
+            assert!(ask(json!({"signal": "@logic/panel-1/roi_sum"}), live, viewers, &runtime).0.is_err());
+        }
     }
 
     /// A panel command answers with what its panels are now, not with their forms.

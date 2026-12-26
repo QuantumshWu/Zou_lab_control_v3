@@ -30,7 +30,7 @@ use apparatus::Reread;
 
 pub use bench::SNAPSHOT_WAIT;
 pub use choices::viewer_signal_tree;
-pub use layout::INTERVALS;
+pub use layout::{INTERVALS, panel_outputs};
 pub use port_restart::{PortRestart, REFUSED, SerialFault};
 pub use types::{TypeCatalog, TypeDescriptor};
 pub use workspace::Workspace;

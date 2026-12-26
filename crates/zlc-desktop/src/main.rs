@@ -184,12 +184,15 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
         .map(|item| (text(&item["id"]), text(&item["owner"]), text(&item["shape"]))).collect();
     let shown: Vec<(String, String)> = rows.iter().map(|row| (text(&row["id"]), text(&row["binding"]["signal"]))).collect();
     let tree = |panel: &str| zlc_workbench::viewer_signal_tree(panel, shown.iter().find(|(id, _)| id == panel).map_or("", |(_, signal)| signal.as_str()), &signals, &shown);
+    let outputs = |panel: &str| zlc_workbench::panel_outputs(panel, &rows.iter().find(|row| row["id"] == panel).map(workbench_host::outputs).unwrap_or_default(),
+        &serde_json::Map::new(), |signal| signals.iter().find(|(id, ..)| id == signal).map(|(.., shape)| shape.clone()));
     let mut ordered = rows.clone();
     ordered.sort_by_key(|row| board.iter().position(|entry| row["id"] == entry.panel.as_str()).unwrap_or(usize::MAX));
     state["panels"] = Value::Array(ordered);
     state["board"] = json!({"panels": board.iter().map(|entry| json!({"panel": entry.panel, "title": entry.title,
             "name": entry.title.clone().or_else(|| panels::viewer_caption(&entry.panel)).unwrap_or_default(), "interval_ms": entry.interval_ms,
-            "overlay_signal": entry.overlay, "published_outputs": {}, "outputs": [], zlc_core::rows::FORM: {"signal_tree": tree(&entry.panel)}})).collect::<Vec<_>>(),
+            "overlay_signal": entry.overlay, "published_outputs": {}, "outputs": outputs(&entry.panel),
+            zlc_core::rows::FORM: {"signal_tree": tree(&entry.panel)}})).collect::<Vec<_>>(),
         "paused": false, "selectors": true, "active_task": null, "frozen": {}});
 }
 
@@ -2509,6 +2512,17 @@ mod tests {
         let (fourth, text) = message(&mut viewer, 4);
         assert!(fourth["changes"].as_array().unwrap().iter().any(|change| change[0] == json!(["record", "info"]) && change.as_array().unwrap().len() == 1), "{text}");
         assert!(viewer["document"].get("info").is_none(), "no part appears in a document without it: {viewer}");
+    }
+
+    /// A Figure Viewer's board says what its panels publish, as the live board does.
+    #[test]
+    fn a_viewers_board_says_what_its_panels_publish() {
+        let mut state = json!({"signals": [{"id": "@logic/figure-1-1/roi_frame", "owner": "figure-1-1/roi", "shape": "(1) × (1) × (9 × 7)"}],
+            "panels": [{"id": "figure-1-1", "kind": "image", "binding": {"signal": "@figure/1/data"}, "selection_outputs": [["roi_frame", "ROI frame"], ["roi_sum", "Sum"]], "fit": {"selected": ""}}]});
+        settle_board(&mut Vec::new(), &mut state);
+        assert_eq!(state["board"]["panels"][0]["outputs"], json!([
+            {"name": "roi_frame", "label": "ROI frame", "live": true, "shape": "(1) × (1) × (9 × 7)", "signal": "@logic/figure-1-1/roi_frame", "published": true},
+            {"name": "roi_sum", "label": "Sum", "live": false, "shape": null, "signal": "@logic/figure-1-1/roi_sum", "published": true}]));
     }
 
     /// A page made again (a reload) holds nothing: its first state has the record whole.

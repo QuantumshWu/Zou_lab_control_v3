@@ -21,6 +21,16 @@ const KEPT: [&str; 2] = ["selector", "crosshair"];
 /// The contract of a per-point status signal paired with an image (zlc_data.point_overlay).
 const OVERLAY_CONTRACT: &str = "zlc_plot.image-point-overlay-status";
 
+/// A panel's row of what it can publish (`outputs`, name and label: its region's and its fit's), each with the board's
+/// switch (`published`; absent = on) and, while it is there, its signal's shape.
+pub fn panel_outputs(panel: &str, outputs: &[(String, String)], published: &Map<String, Value>, shape: impl Fn(&str) -> Option<String>) -> Vec<Value> {
+    outputs.iter().map(|(name, label)| {
+        let signal = signal_key(panel, name);
+        let shape = shape(&signal);
+        json!({"name": name, "label": label, "live": shape.is_some(), "shape": shape, "signal": signal, "published": published.get(name) != Some(&Value::Bool(false))})
+    }).collect()
+}
+
 pub struct BoardPanel {
     pub panel: String,
     /// The operator's name; `None` is automatic (the signal, spelled with node names).
@@ -545,17 +555,6 @@ impl Workbench {
         Ok(json!({"panel": panel, "published_outputs": published}))
     }
 
-    /// A panel's ROI/fit outputs (v2 `_panel_publisher_fields`): what its surface and fit can
-    /// publish, each with the board's switch (absent = on) and, while it is published, its signal's shape.
-    fn panel_outputs(&self, entry: &BoardPanel, content: Option<&crate::PanelContent>, signals: &[crate::SignalInfo]) -> Vec<Value> {
-        content.map(|content| content.outputs.as_slice()).unwrap_or_default().iter().map(|(name, label)| {
-            let signal = signal_key(&entry.panel, name);
-            let live = signals.iter().find(|info| info.name == signal);
-            json!({"name": name, "label": label, "signal": signal, "shape": live.map(|info| info.shape.clone()), "live": live.is_some(),
-                "published": entry.published_outputs.get(name) != Some(&Value::Bool(false))})
-        }).collect()
-    }
-
     pub(crate) fn board_state(&self, contents: &[crate::PanelContent], signals: &[crate::SignalInfo]) -> Value {
         let frozen: Map<String, Value> = contents.iter()
             .filter_map(|content| self.panel_frozen(&content.panel, &content.signal).map(|reason| (content.panel.clone(), json!(reason)))).collect();
@@ -566,7 +565,8 @@ impl Workbench {
                 "name": entry.title.clone().or_else(|| content.map(|content| self.signal_label(&content.signal))),
                 "interval_ms": entry.interval_ms, "overlay_signal": entry.overlay_signal,
                 "published_outputs": entry.published_outputs,
-                "outputs": self.panel_outputs(entry, content, signals),
+                "outputs": panel_outputs(&entry.panel, content.map_or(&[], |content| &content.outputs), &entry.published_outputs,
+                    |signal| signals.iter().find(|info| info.name == signal).map(|info| info.shape.clone())),
                 // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
                 crate::FORM: {"signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
                     "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals)}})}).collect::<Vec<_>>(),
