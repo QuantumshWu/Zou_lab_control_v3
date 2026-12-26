@@ -2,7 +2,7 @@
 //! admitted plot result, not an independent subscriber solving every source shot.
 use std::{collections::{BTreeMap,BTreeSet}, sync::{Arc,Weak,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use serde_json::{Value,json};
-use zlc_core::{schema::DatasetSchema,runtime::{Runtime,Read,ReadKind,PublicationKey,Generation,GenerationId,
+use zlc_core::{schema::DatasetSchema,runtime::{Runtime,Read,ReadKind,PublicationKey,Generation,
     Declaration,Storage,Bundle,Input,Follower,Subscription,DeliveryPolicy,ReadMode,Start,RuntimeError}};
 use zlc_core::store::Snapshot;
 use zlc_plot::roi::RoiPlan;
@@ -18,13 +18,14 @@ pub fn output_prefix(panel:&str)->String {format!("@logic/{panel}/")}
 
 struct Output {
     runtime:Runtime,owner:String,prefix:String,generation:Option<Generation>,coherent:bool,
-    source_identity:Option<(GenerationId,Arc<str>)>,records:bool,definition:Value,
-    last_source:Option<PublicationKey>,schemas:BTreeMap<String,Arc<DatasetSchema>>,
+    records:bool,definition:Value,schemas:BTreeMap<String,Arc<DatasetSchema>>,
+    /// The read it answered last.
+    last_source:Option<PublicationKey>,
 }
 impl Output {
     fn new(runtime:&Runtime,owner:String,prefix:String,coherent:bool)->Self {
-        Self {runtime:runtime.clone(),owner,prefix,generation:None,coherent,source_identity:None,
-            records:false,definition:Value::Null,last_source:None,schemas:BTreeMap::new()}
+        Self {runtime:runtime.clone(),owner,prefix,generation:None,coherent,
+            records:false,definition:Value::Null,schemas:BTreeMap::new(),last_source:None}
     }
     fn publish(&mut self,source:&Read,values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
                authority:&BindingAuthority)->Result<bool,String> {
@@ -33,16 +34,15 @@ impl Output {
         if !*allowed {return Ok(false);}
         let records=records || source.key().ordinal.is_none();
         let schemas=values.iter().map(|(name,data)|(name.clone(),data.schema().clone())).collect::<BTreeMap<_,_>>();
-        let identity=(source.key().generation,source.key().signal.clone());
         let ended=self.generation.as_ref().is_some_and(|token|
             self.runtime.outcome(token).map_or(true,|outcome|outcome.is_some()));
-        let reconfigured=self.last_source.as_ref().is_some_and(|last|
-            last.generation==source.key().generation && last.revision>=source.key().revision);
+        // Of another run of a source, or of a read answered before.
+        let anew=self.last_source.as_ref().is_none_or(|last|last.signal!=source.key().signal
+            || last.generation!=source.key().generation || last.revision>=source.key().revision);
         // A result cut from a history window keeps its generation while only its coordinates move (v2).
         let held=self.schemas.len()==schemas.len() && self.schemas.iter().zip(&schemas)
             .all(|((name,pinned),(other,schema))|name==other && pinned.holds(schema));
-        if self.source_identity.as_ref()!=Some(&identity) || !held || self.records!=records
-            || self.definition!=metadata || self.generation.is_none() || ended || reconfigured {
+        if anew || !held || self.records!=records || self.definition!=metadata || self.generation.is_none() || ended {
             if let Some(token)=&self.generation {
                 match self.runtime.seal(token,json!({"reason":"replaced"})) {
                     Ok(())|Err(RuntimeError::UnknownGeneration)=>{},Err(error)=>return Err(error.to_string()),
@@ -53,9 +53,9 @@ impl Output {
             self.generation=Some(match self.runtime.begin_derived(self.owner.clone(),outputs,metadata.clone(),source.key(),self.coherent) {
                 Ok(token)=>token,Err(RuntimeError::SourceSuperseded)=>return Ok(false),Err(error)=>return Err(error.to_string()),
             });
-            self.source_identity=Some(identity);self.schemas=schemas;self.records=records;
-            self.definition=metadata.clone();self.last_source=None;
+            self.schemas=schemas;self.records=records;self.definition=metadata.clone();
         }
+        self.last_source=Some(source.key().clone());
         let inputs=values.into_iter().map(|(name,snapshot)| {
             let signal=format!("{}{}",self.prefix,name).into();
             if records {return Ok(Input::Dataset {signal,ordinal:source.key().ordinal,snapshot});}
@@ -72,14 +72,14 @@ impl Output {
         };
         crate::trace::point("derived.accepted",||json!({"owner":self.owner,"source":crate::trace::key(source.key()),
             "outputs":accepted.publications.iter().map(|event|crate::trace::key(event.key())).collect::<Vec<_>>()}));
-        self.last_source=Some(source.key().clone());Ok(true)
+        Ok(true)
     }
     fn seal(&self) {
         if let Some(token)=&self.generation {let _=self.runtime.seal(token,json!({}));}
     }
-    /// The source's run `over` has ended and was read to its end: what was derived from it last has ended too.
-    fn seal_of(&self,over:Option<GenerationId>) {
-        if over.is_some() && self.last_source.as_ref().map(|last|last.generation)==over {self.seal();}
+    /// It ends with the run it is of: once nothing is to follow the read it answered last.
+    fn end_with_source(&self) {
+        if self.last_source.as_ref().is_some_and(|last|self.runtime.is_last(last)) {self.seal();}
     }
 }
 impl Drop for Output {
@@ -117,7 +117,7 @@ impl RoiWorker {
                 // The newest source read not answered yet, waiting for the beat.
                 let mut newest:Option<Read>=None;
                 // The source's run it reads now, and the last one it has read to its end.
-                let (mut run,mut over):(Option<Subscription>,Option<GenerationId>)=(None,None);
+                let mut run:Option<Subscription>=None;
                 // What the board publishes of it, as it is now.
                 let publishes=||->Vec<&str> {
                     let published=published.published.lock().unwrap_or_else(|error|error.into_inner());
@@ -146,8 +146,8 @@ impl RoiWorker {
                             Ok(None)=>match &last { Some(read) if newest.is_none() && answered!=Some(publishes())=>read.clone(), _=>continue },
                             // Its run ended: a read of it that waits is its last, and waits no longer.
                             Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>{
-                                over=run.take().map(|run|run.generation());
-                                let Some(read)=newest.take() else {output.seal_of(over);continue;};
+                                run=None;
+                                let Some(read)=newest.take() else {output.end_with_source();continue;};
                                 read
                             }
                             Err(RuntimeError::Closed)=>return Ok(()),Err(error)=>return Err(error.to_string()),
@@ -165,7 +165,7 @@ impl RoiWorker {
                     if stopped.load(Ordering::Acquire) {return Ok(());}
                     if !output.publish(&current,data,current.is_complete_dataset(),metadata.clone(),&authority)?
                         && !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
-                    output.seal_of(over);
+                    output.end_with_source();
                 }
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
@@ -189,23 +189,23 @@ fn wanted(published:&Value,panel:&str,name:&str)->bool {!crate::panels::is_edit(
 
 struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,Output>>,published:Mutex<Value>}
 impl FitOutputs {
-    /// A fit ends with the run it is of: once that has ended and its last read is fitted, or another run stands in its
-    /// place. Like a region it stands until its panel has made the next one; it leaves with its source's signal.
+    /// The runs the fits are of may have ended, or been replaced. Like a region, a fit stands until its panel has made
+    /// the next one; it leaves with its source's signal.
     fn sync_sources(&self) {
         let sources=self.runtime.signals();
         self.outputs.lock().unwrap_or_else(|error|error.into_inner()).retain(|_,output| {
-            let Some((generation,signal))=&output.source_identity else{return true;};
-            let Some(source)=sources.iter().find(|item|item.signal==*signal) else{return false;};
-            let over=source.generation.id()!=*generation || source.sealed
-                && self.runtime.read_views(&[(source.generation.clone(),signal.clone(),None)]).remove(0).is_ok_and(|read|output.last_source.as_ref()==Some(read.key()));
-            if over {output.seal();}
-            true
+            output.end_with_source();
+            output.last_source.as_ref().is_none_or(|last|sources.iter().any(|item|item.signal==last.signal))
         });
     }
-    /// Its panel could not show `source`: a fit of another run is of nothing the panel reads any more.
+    /// Its panel answered `source` with no fit: one of an earlier read of the same run stands, one of another run is of
+    /// nothing the panel reads any more.
     fn unfitted(&self,panel:&str,source:&Read) {
         let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
-        if outputs.get(panel).and_then(|output|output.source_identity.as_ref()).is_some_and(|(generation,_)|*generation!=source.key().generation) {outputs.remove(panel);}
+        let Some(output)=outputs.get_mut(panel) else{return;};
+        if output.last_source.as_ref().is_some_and(|last|last.generation!=source.key().generation) {outputs.remove(panel);return;}
+        output.last_source=Some(source.key().clone());
+        output.end_with_source();
     }
     fn publish(&self,panel:&str,source:&Read,mut values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
                authority:&BindingAuthority)->Result<bool,String> {
@@ -218,9 +218,7 @@ impl FitOutputs {
         if values.is_empty() {outputs.remove(panel);return Ok(false);}
         let output=outputs.entry(panel.into()).or_insert_with(||Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),false));
         let accepted=output.publish(source,values,records,metadata,authority)?;
-        if self.runtime.signals().iter().any(|item|item.signal==source.key().signal && item.generation.id()==source.key().generation && item.sealed) {
-            output.seal();
-        }
+        output.end_with_source();
         Ok(accepted)
     }
 }
@@ -378,29 +376,44 @@ mod tests {
         let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
         let fits=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
         let publisher=fits.publisher([("panel-1".to_owned(),Arc::new(Mutex::new(true)) as BindingAuthority)].into());
-        let show=|run:&Generation,ordinal,fitted:bool| {
+        let shot=|run:&Generation,ordinal| {
             runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();
-            let Effect::Roi {source,plan,..}=region(&runtime,run) else {unreachable!()};
+            region(&runtime,run)
+        };
+        let answer=|shot:Effect,fitted:bool| {
+            let Effect::Roi {source,plan,..}=shot else {unreachable!()};
             if !fitted {return publisher.unfitted("panel-1",&source);}
             let value=plan.derive(&source.read,&["roi_mean"]).unwrap().remove("roi_mean").unwrap();
             publisher.publish("panel-1",&source,[("center".to_owned(),value)].into(),false,json!({"operation":"plot-fit"})).unwrap();
         };
-        // Whether it stands, has ended, and is of its source's last run.
-        let stands=|| {fits.sync_sources();(runtime.signals().iter().find(|info|&*info.signal==FIT).map(|info|info.sealed),runtime.settled(FIT))};
+        // Whether it stands and has ended, and whether it is the last until something begins anew.
+        let stands=||(runtime.signals().iter().find(|info|&*info.signal==FIT).map(|info|info.sealed),runtime.settled(FIT));
         let first=begin();
-        show(&first,1,true);
+        answer(shot(&first,1),true);
         assert_eq!(stands(),(Some(false),false),"its source goes on");
-        show(&first,2,false);
+        answer(shot(&first,2),false);
         assert_eq!(stands(),(Some(false),false),"one shot its panel could not show");
-        show(&first,3,true);
+        let (third,last)=(shot(&first,3),shot(&first,4));
         runtime.seal(&first,json!({})).unwrap();
+        answer(third,true);
+        assert_eq!(stands(),(Some(false),false),"its source has ended, with a shot not answered yet");
+        answer(last,true);
         assert_eq!(stands(),(Some(true),true));
+        // The next run, which ends after its last shot is answered: the next picture tells.
         let second=begin();
         assert_eq!(stands(),(Some(true),false),"the one before stands until the next is made");
-        show(&second,1,true);
+        answer(shot(&second,1),true);
         runtime.seal(&second,json!({})).unwrap();
+        fits.sync_sources();
         assert_eq!(stands(),(Some(true),true));
-        show(&begin(),1,false);
+        // One whose last shot its panel cannot show ends all the same.
+        let third=begin();
+        answer(shot(&third,1),true);
+        let last=shot(&third,2);
+        runtime.seal(&third,json!({})).unwrap();
+        answer(last,false);
+        assert_eq!(stands(),(Some(true),true));
+        answer(shot(&begin(),1),false);
         assert_eq!(stands(),(None,true),"none can be made");
     }
 }

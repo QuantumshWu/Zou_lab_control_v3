@@ -1492,6 +1492,13 @@ impl Runtime {
         descriptions
     }
 
+    /// Whether nothing is to follow `publication` in its run: that has ended with it, or stands no more.
+    pub fn is_last(&self, publication: &PublicationKey) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        state.signals.get(&publication.signal).filter(|id| **id == publication.generation).and_then(|id| state.runs.get(id))
+            .is_none_or(|run| run.sealed && run.signals[&publication.signal].latest.as_ref().is_some_and(|latest| latest.key == *publication))
+    }
+
     /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
     /// what is derived (`begin_derived`), and so made again of every run of its source, is of the one that stands.
     pub fn settled(&self, signal: &str) -> bool { settled(&self.inner.state.lock().unwrap(), signal) }
@@ -2829,6 +2836,23 @@ mod tests {
         judge(&newer);
         judge(&new);
         assert_eq!(taken(),None,"nor is one that is gone");
+    }
+
+    /// A publication is the last of its run once that has ended with it, or stands no more.
+    #[test]
+    fn a_publication_is_the_last_of_a_run_that_ended_with_it() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let run=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let first=plane.read_latest(&run,"image").unwrap();
+        assert!(!plane.is_last(first.key()),"more may come");
+        plane.commit(&run,&bundle(&schema,&["image"],1)).unwrap();
+        let second=plane.read_latest(&run,"image").unwrap();
+        plane.seal(&run,json!({})).unwrap();
+        assert_eq!([&first,&second].map(|read|plane.is_last(read.key())),[false,true]);
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        assert_eq!([&first,&second].map(|read|plane.is_last(read.key())),[true;2],"another run stands in its place");
+        plane.retire(&next).unwrap();
+        assert!(plane.is_last(second.key()));
     }
 
     /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
