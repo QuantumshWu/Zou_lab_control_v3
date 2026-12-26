@@ -249,7 +249,8 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
     Ok((read, chosen.sealed))
 }
 
-/// The most of a signal one message hands over, laid out: it is held whole, here and by its client, more than once.
+/// The most of a signal one message hands over, laid out. As the message's text it is a third larger, and a process it
+/// goes through holds that twice at a time (the text itself, and the message it is sent in): under 700 MiB for one read.
 const WHOLE_MIB: usize = 256;
 
 /// All of what a read names, for a client's program, as a saved Figure's archive holds its data.

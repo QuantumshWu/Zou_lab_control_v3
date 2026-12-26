@@ -281,12 +281,17 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
         _ if method.starts_with("notifications/") => return (None, None),
         _ => fixed(method, &params),
     };
-    let id = match id { Some(id) => id, None => return (None, new_session) };
-    let reply = match result {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-    };
-    (Some(reply), new_session)
+    (id.map(|id| answered(id, result)), new_session)
+}
+
+/// The message that answers request `id`. The result goes into it as it is, not copied: it may be a signal's whole data.
+pub(crate) fn answered(id: Value, result: Result<Value, (i64, String)>) -> Value {
+    let mut reply = json!({"jsonrpc": "2.0", "id": id});
+    match result {
+        Ok(result) => reply["result"] = result,
+        Err((code, message)) => reply["error"] = json!({"code": code, "message": message}),
+    }
+    reply
 }
 
 /// What a read-only endpoint tells its clients.
@@ -345,7 +350,9 @@ dataset, as read_signal has them."})
 fn read_resource(uri: &str, caller: &Caller) -> Result<Value, String> {
     let read = signal_named(uri)?;
     let archive = caller.ask(|host| host.signal_archive(&read))?;
-    Ok(json!({"contents": [{"uri": uri, "mimeType": ARCHIVE_TYPE, "blob": base64(&archive)}]}))
+    let mut said = json!({"contents": [{"uri": uri, "mimeType": ARCHIVE_TYPE}]});
+    said["contents"][0]["blob"] = Value::String(base64(&archive));
+    Ok(said)
 }
 
 /// What a signal's URI names, as read_signal's arguments say it.

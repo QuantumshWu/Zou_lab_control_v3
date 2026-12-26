@@ -287,11 +287,7 @@ impl Proxy {
             _ if method.starts_with("notifications/") => return None,
             _ => mcp::fixed(method, &params),
         };
-        let id = id?;
-        Some(match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err((code, text)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
-        })
+        Some(mcp::answered(id?, result))
     }
 
     fn call(&self, params: &Value) -> Value {
