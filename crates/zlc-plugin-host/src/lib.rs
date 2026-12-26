@@ -1036,7 +1036,11 @@ impl PluginHost {
             let mut state = self.inner.state.lock().unwrap();
             match order {
                 Some(_) if state.closed => return Err(CallError::lost("the plugin host is closed")),
-                Some(order) => { state.orders.insert(instance.to_owned(), order); }
+                Some(order) => {
+                    // What was prepared in an instance lost meanwhile went with it (`forget`).
+                    if !state.instances.contains_key(instance) { order.prepared.lock().unwrap().take(); }
+                    state.orders.insert(instance.to_owned(), order);
+                }
                 None => { state.orders.remove(instance); }
             }
             state.instances.get_mut(instance).and_then(|entry| {

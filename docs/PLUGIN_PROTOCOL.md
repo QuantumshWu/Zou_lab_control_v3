@@ -582,7 +582,8 @@ latest as declared.
   before it, and before anything else of this one), which gives the run its name
   and row; no run waits for that, so nothing the window does or leaves undone
   costs an event. A run that fails ends alone. A node lost with its process goes
-  on once the application has opened it again.
+  on, once the application has opened it again, with the runs its source began
+  after the one it was lost in.
 
 Each delivery is the request `run.deliver {run, kind: "data", inputs:
 {member: read}, anchor, schemas?, run_records?, refs_reset?}`. A delivery's read is a `runtime.read` answer
