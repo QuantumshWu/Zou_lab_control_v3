@@ -249,16 +249,15 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
     Ok((read, chosen.sealed))
 }
 
-/// The most of a signal one message hands over: it is held whole, here and by its client, more than once.
+/// The most of a signal one message hands over, laid out: it is held whole, here and by its client, more than once.
 const WHOLE_MIB: usize = 256;
 
 /// All of what a read names, for a client's program, as a saved Figure's archive holds its data.
 pub fn signal_archive(runtime: &Runtime, asked: &ReadSignal) -> Result<Vec<u8>, String> {
     let (read, _) = reading(runtime, asked)?;
-    let schema = read.schema();
-    let mib = schema.value_len().saturating_mul(zlc_archive::npdtype::numeric_size(schema.dtype())) >> 20;
+    let mib = zlc_archive::manifest::materialized_bytes(&Source::of_read(&read)?) >> 20;
     if mib >= WHOLE_MIB {
-        return Err(format!("{} is {mib} MiB, and one read hands over less than {WHOLE_MIB} MiB: save a panel of it (save) and read the file", asked.signal));
+        return Err(format!("{} is {mib} MiB with its validity and errors, and one read hands over less than {WHOLE_MIB} MiB: save a panel of it (save) and read the file", asked.signal));
     }
     zlc_plot::figure::data_archive(&read, &asked.signal).map_err(|error| format!("{}: {}", asked.signal, error.message))
 }
@@ -411,6 +410,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(whole(&runtime, json!({"signal": "@logic/none/frames"})).unwrap_err().contains("has not published"));
         assert!(whole(&runtime, json!({"signal": FRAMES, "generation": "another"})).unwrap_err().contains("no longer that generation"));
+        // Its size is what it takes laid out: each shot's values, and which of them were taken.
+        let laid_out = |asked: Value| zlc_archive::manifest::materialized_bytes(&Source::of_read(&reading(&runtime, &serde_json::from_value(asked).unwrap()).unwrap().0).unwrap());
+        assert_eq!([laid_out(json!({"signal": FRAMES, "dataset": true})), laid_out(json!({"signal": FRAMES}))], [3 * 8 + 3, 8]);
         // 200 frames of 2 MiB are not one message; the latest of them is.
         let large = camera(200, 1024);
         let refused = whole(&large, json!({"signal": FRAMES, "dataset": true})).unwrap_err();
