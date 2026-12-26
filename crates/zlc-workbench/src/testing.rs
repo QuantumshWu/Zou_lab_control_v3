@@ -3370,6 +3370,27 @@ mod tests {
         assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[])["phase"],"idle");
     }
 
+    /// A Task that has the board takes nothing of a processor started before it: one that is not of its chain goes
+    /// on with every run of its source, though no Start of it would be accepted now.
+    #[test]
+    fn a_processor_outside_a_tasks_chain_goes_on_while_the_task_runs() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        let (_root,mut wb,calls,mut host)=rig("follow-task",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/other_camera/frames"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"seamless_scan","values":{"acquisition_logic":"camera_measurement"},"source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        apply(&mut wb,&mut host,"start_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunStarted{run:"seamless_scan#1".into()},&mut host);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!(["occupancy#2","seamless_scan#1"].map(|run|wb.run(run).unwrap().state.clone()),["running","running"]);
+        assert_eq!((count(&calls,"follow occupancy @logic/other_camera/frames"),count(&calls,"unfollow node/occupancy")),(1,0));
+        assert!(apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).is_err());
+        assert_eq!((wb.run("occupancy#2").unwrap().state.as_str(),count(&calls,"unfollow node/occupancy")),("running",0),"nor does that refusal end it");
+    }
+
     /// A following processor whose process is lost goes on with its source once it is open again, unasked;
     /// one that does not open follows nothing, and says why.
     #[test]
