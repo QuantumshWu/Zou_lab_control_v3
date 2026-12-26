@@ -198,8 +198,9 @@ pub fn get_state(params: &Value, live: &Value, viewers: &[(String, &Value)], mad
     for ((what, section, key), id) in NAMED.into_iter().zip([&asked.node, &asked.device, &asked.panel]) {
         let Some(id) = id else { continue };
         let named = |document: &Value| {
-            let row = document[section].as_array()?.iter().find(|row| row[key] == id.as_str())?;
-            let mut told = Map::from_iter([(section.to_owned(), json!([row]))]);
+            let row = document[section].as_array().into_iter().flatten().find(|row| row[key] == id.as_str());
+            if !(if section == "panels" { has_panel(document, id) } else { row.is_some() }) { return None; }
+            let mut told = Map::from_iter([(section.to_owned(), row.into_iter().cloned().collect())]);
             if section == "panels" { told.insert("board".into(), board(&document["board"], Some(id))); }
             Some(told)
         };
@@ -243,6 +244,13 @@ fn board(board: &Value, panel: Option<&str>) -> Value {
         ("panels", None) => rows::facts(value),
         _ => value.clone(),
     })).collect()
+}
+
+/// Whether a document has the panel. Its board has it from when it is added; its row among `panels` is made with its
+/// first drawing, after a command that loaded it has answered (an Edit's copy has that row alone).
+fn has_panel(document: &Value, panel: &str) -> bool {
+    let named = |rows: &Value, key: &str| rows.as_array().is_some_and(|rows| rows.iter().any(|row| row[key] == panel));
+    named(&document["board"]["panels"], "panel") || named(&document["panels"], "id")
 }
 
 fn panel_ids(accepted: &Value) -> BTreeSet<String> {
@@ -331,7 +339,7 @@ fn settled(run: &Value, until: &str) -> bool { reached(run, until) || terminal(r
 /// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
 pub fn waiter(id: u64, call: &RemoteCall, live: &Value, viewers: &[(String, &Value)]) -> Result<Waiter, String> {
     let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
-    let holds = |state: &Value| panel.is_none_or(|panel| panel_ids(state).contains(panel)) && node.is_none_or(|node| node_row(state, node).is_some());
+    let holds = |state: &Value| panel.is_none_or(|panel| has_panel(state, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
     let (viewer, accepted) = if holds(live) { (None, live) } else {
         viewers.iter().find(|(_, state)| holds(state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
             (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
@@ -527,6 +535,23 @@ mod tests {
             (json!({"panel": "figure-1-1", "node": "camera"}), "No board has both the panel \"figure-1-1\" and the logic node \"camera\"")] {
             assert_eq!(ask(4, params, &live, &[(window.clone(), &figure)]).0.err().unwrap(), refused);
         }
+    }
+
+    /// What a layout or a recipe loads is on the board before it is drawn: a client that asks for the panel it was just
+    /// told of is told its board entry, and a wait on it ends with its first picture.
+    #[test]
+    fn a_panel_just_loaded_is_there_before_it_is_drawn() {
+        let (mut live, _) = held();
+        let entry = json!({"panel": "panel-3", "interval_ms": 100, "form": {"signal_tree": []}});
+        live["board"]["panels"].as_array_mut().unwrap().push(entry.clone());
+        assert_eq!(get_state(&json!({"panel": "panel-3"}), &live, &[], |_| None).unwrap(), json!({"panels": [], "board": {"panels": [entry], "paused": false}}));
+        let (wait, drawn) = ask(1, json!({"panel": "panel-3"}), &live, &[]);
+        let mut waiters = vec![wait.unwrap()];
+        check_waiters(&live, &[], &mut waiters, None);
+        assert!(drawn.try_recv().is_err());
+        live["panels"].as_array_mut().unwrap().push(json!({"id": "panel-3", "frame": {"sequence": 1}}));
+        check_waiters(&live, &[], &mut waiters, None);
+        assert_eq!(drawn.try_recv().unwrap().unwrap().json["reached"], true);
     }
 
     /// A panel command answers with what its panels are now, not with their forms.

@@ -55,7 +55,8 @@ their choices, units and limits, a picker's tree, an editor's model
 (`zlc_core::rows::FORM`). Each fact stands in one of the two. Pages are sent both.
 
 `get_state` tells the rows without their forms. A row named in the request (`node`,
-`device`, `panel`) is told whole, alone or beside the `sections` named with it. Its
+`device`, `panel`) is told whole, alone or beside the `sections` named with it; a panel a
+layout or a recipe has just loaded is its `board` entry alone until it is first drawn. Its
 sections (`zlc_bus::catalog::StateSection`; another name is refused with their list):
 
 - what the instrument is and does, told when none is named: `workspace`, `apparatus`,
