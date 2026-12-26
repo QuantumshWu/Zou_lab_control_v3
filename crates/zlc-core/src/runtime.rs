@@ -1109,8 +1109,6 @@ fn release_demands(run: &mut Run, requests: &[ReadRequest], ticket: u64, garbage
 #[derive(Default)]
 struct Garbage { publications: Vec<Arc<Publication>>, deliveries: Vec<Arc<Delivery>>, heads: Vec<Arc<PayloadLineage>>, subscribers: Vec<Subscriber> }
 
-/// One event, under the lock. `newest`: the newest of what is committed together,
-/// the one a Latest subscriber takes.
 /// A run as the journal names it: its owner and the start of its generation's id.
 fn journal_run(generation: &Generation) -> (String, String) {
     (generation.owner.to_string(), generation.id.as_uuid().simple().to_string()[..8].to_owned())
