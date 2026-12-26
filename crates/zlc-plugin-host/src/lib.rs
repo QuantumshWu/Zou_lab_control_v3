@@ -1120,6 +1120,9 @@ impl PluginHost {
         Ok(run)
     }
 
+    /// Let go of a run `instance` has built already (`prepare_run`) and that is not to start.
+    pub fn discard(&self, instance: &str, prepared: String) { self.inner.discard(instance, Some(prepared)); }
+
     /// Answer a plugin's `HostEvent::Request` (operator input, artifact, acquisition, core command).
     /// The answer is queued for the plugin's writer and never waited for (the window's turn answers).
     pub fn respond(&self, ticket: u64, result: Result<Value, CallError>) {
@@ -2169,9 +2172,11 @@ impl Inner {
         self.told(instance, &run);
     }
 
-    /// Let go of a run its plugin built and nothing started.
+    /// Let go of a run its plugin built and nothing is to start. Nobody waits for that: a plugin that did not
+    /// answer a start does not answer this one either.
     fn discard(&self, instance: &str, prepared: Option<String>) {
-        if let Some(token) = prepared { let _ = self.call(instance, "run.discard", json!({"prepared": token}), CALL_DEADLINE); }
+        let process = self.state.lock().unwrap().instances.get(instance).and_then(|entry| entry.serving.process().cloned());
+        if let (Some(token), Some(process)) = (prepared, process) { process.ask("run.discard", json!({"instance": instance, "prepared": token})); }
     }
 
     /// The application has been told that `run` ended: a processor that follows can go into its next one,

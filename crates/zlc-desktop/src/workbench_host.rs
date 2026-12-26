@@ -829,7 +829,7 @@ impl Plugins for Builtin {
                     Event::RunStarted { run: ours }
                 }
                 Err(error) => {
-                    if let Some(token) = prepared { let _ = host.call(&node, "run.discard", json!({"prepared": token}), CALL); }
+                    if let Some(token) = prepared { host.discard(&node, token); }
                     runs.lock().unwrap().starting.remove(&ours);
                     directories.lock().unwrap().remove(&ours);
                     Event::RunFinished { run: ours, outcome: "failed".into(), error: Some(json!({"type": error.kind.name(), "message": error.message})), generation: None }
