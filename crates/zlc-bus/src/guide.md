@@ -26,8 +26,13 @@ with `wait {node, until}`, `wait_for` (a field of a read command equals a value)
 is lost or uncertain, read the state before doing anything again; never repeat a Start, Fire or Apply on a
 guess. `batch` runs steps you have already decided, in order, and stops at the first refusal.
 
+Which experiment. Every call goes to the ZLC running on this computer; none is attached to, and none is
+started by a call. `list_experiments` names what runs: `experiment` (its number), `kind`, `workspace`, whether you
+may operate it or only look. With several experiments running, or for a Figure Viewer or Pulse Editor run by itself,
+give `experiment` with each call.
+
 Topics: setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files, recipes,
-lifetime, slm, errors; `type:<type_id>` is one plugin type's descriptor.
+lifetime, slm, errors.
 
 ## setup
 
@@ -264,4 +269,5 @@ never refused.
 `wait {node, until, run?}` answers with `reached` and the run row; a request answers a ready or terminal wait
 early (`reached: false`). `timed_out` only ends the watching, never the run. `batch` stops at an error, a
 refusal, an unmet `expect`, a timed-out or unmatched wait, or a run that stopped or failed; what ran stays
-done. `health` answers even while the instrument is busy.
+done. `list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and
+`seconds_since_answer` since it last answered one.

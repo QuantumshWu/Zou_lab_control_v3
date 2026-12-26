@@ -620,8 +620,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     rayon::ThreadPoolBuilder::new().thread_name(|index| format!("zlc-pool-{index}")).build_global()?;
     let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--headless] [--mcp-read-only]";
     let (mut initial_path, mut workspace_root) = (None, std::env::var_os("ZLC_WORKSPACE").map(PathBuf::from));
-    // v2's MCP switch: AI clients may drive the instrument as the operator does,
-    // unless it starts with --mcp-read-only (then they only read).
+    // AI clients may drive the instrument as the operator does, unless it starts
+    // with --mcp-read-only (then they only read).
     let mut mcp_control = true;
     let mut mode = Mode::Experiment;
     // Without windows: the whole experiment, driven by AI clients alone; nothing of it comes on screen.
@@ -841,12 +841,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Workbench command {missing} is not in the catalogue").into());
     }
     let mut pending_targets: std::collections::BTreeMap<String, Value> = Default::default();
-    // What a client that asks only whether the instrument answers is told while it closes.
+    // Whether it is closing: a client that asks only what runs here is told so.
     let ending: Arc<std::sync::atomic::AtomicBool> = Default::default();
     presentation.mark(present::Owner::Workbench);
     let remote_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let root = workbench.workspace().root.clone();
-    let (endpoint, connection_record) = remote::start_endpoint(move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
+    let kind = match mode { Mode::Experiment => zlc_bus::door::Kind::Experiment, Mode::FigureViewer(_) => zlc_bus::door::Kind::FigureViewer, Mode::PulseEditor(_) => zlc_bus::door::Kind::PulseEditor };
+    remote::open_door(kind, move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
         .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, ending.clone(), root.clone(), runtime.clone())?;
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
@@ -861,7 +862,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Whoever started it and reads its output knows it is up.
     println!("{}", json!({"type": "started", "pid": std::process::id()}));
     event_loop.run(move |event, target, flow| {
-        let _keep_alive = &endpoint;
         *flow = ControlFlow::Wait;
         let error_request = match &event {
             Event::UserEvent(AppEvent::Command { command, .. }) => command.get("id").cloned(),
@@ -1916,7 +1916,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::InvalidMessage(error)) => return Err(format!("Invalid UI command: {error}")),
                 Event::UserEvent(AppEvent::DerivationError(error)) => return Err(format!("Scientific derivation: {error}")),
                 Event::UserEvent(AppEvent::Remote(call)) => {
-                    let answer = |result: Result<zlc_bus::mcp::ToolOutput, String>| { let _ = call.reply.send(result); };
+                    let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
                     if closing { answer(Err("The instrument is closing".into())); return Ok(()); }
                     match call.name.as_str() {
                         "get_state" => {
@@ -1928,10 +1928,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 StateSection::Share => Some(share.state()),
                                 StateSection::Windows => Some(listed_windows(&windows, &viewers)),
                                 _ => None,
-                            }).map(|json| zlc_bus::mcp::ToolOutput { json, png: None }));
+                            }).map(|json| zlc_bus::door::ToolOutput { json, png: None }));
                         }
-                        "list_signals" => answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"signals": remote::signals(&runtime)}), png: None })),
-                        "fit_models" => answer(Ok(zlc_bus::mcp::ToolOutput { json: run_fit::fit_models(), png: None })),
+                        "list_signals" => answer(Ok(zlc_bus::door::ToolOutput { json: json!({"signals": remote::signals(&runtime)}), png: None })),
+                        "fit_models" => answer(Ok(zlc_bus::door::ToolOutput { json: run_fit::fit_models(), png: None })),
                         "save_image" | "get_window_image" => {
                             // The same picture the window's Save image… writes; the reply carries it too
                             // (get_window_image: only the reply, v2 lab_screenshot).
@@ -1943,7 +1943,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             };
                             let reply = call.reply.clone();
                             let captured = windows.capture(&shown, move |png| {
-                                let _ = reply.send(png.and_then(|png| Ok(zlc_bus::mcp::ToolOutput { json: match path {
+                                let _ = reply.send(png.and_then(|png| Ok(zlc_bus::door::ToolOutput { json: match path {
                                     Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
                                     None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
                                 }, png: Some(png) })));
@@ -1960,7 +1960,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                                    unsaved.join(", "))));
                                 return Ok(());
                             }
-                            answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"closing": true}), png: None }));
+                            answer(Ok(zlc_bus::door::ToolOutput { json: json!({"closing": true}), png: None }));
                             let _ = self_proxy.send_event(AppEvent::Close("close_experiment".into()));
                         }
                         "get_panel_image" => {
@@ -1972,7 +1972,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                             .and_then(|rows| rows.iter().find(|row| row["id"] == panel)).map(|row| row["frame"]["sequence"].clone())))});
                                     // Encoded off this thread (pixels::off_thread).
                                     let (front, reply) = (front.clone(), call.reply.clone());
-                                    pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::mcp::ToolOutput { png: Some(png), json: facts })); });
+                                    pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::door::ToolOutput { png: Some(png), json: facts })); });
                                 }
                                 None => answer(Err(format!("{panel} has no accepted picture yet"))),
                             }
@@ -2402,8 +2402,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         // The turn at which a held panel may take its new data, or the windows are next told what is pending.
         beat.arm([cadence.wake_at(), presentation.wake_at().filter(|_| !closing)].into_iter().flatten().min());
         if *flow == ControlFlow::Exit {
-            // No client can reach this instrument any more.
-            let _ = std::fs::remove_file(&connection_record);
             share.stop();
             // Whichever way it ends, a board close begun is waited for (the board SAFE before the process
             // goes) and every plugin closes: at once when the close sequence has already closed them.

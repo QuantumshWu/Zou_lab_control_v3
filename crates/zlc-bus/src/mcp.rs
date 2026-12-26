@@ -1,497 +1,359 @@
-//! The Model Context Protocol endpoint: the same catalogue the window uses,
-//! served to AI clients over Streamable HTTP on the loopback interface only.
+//! What `zlc-mcp` says to the AI client that started it: the Model Context
+//! Protocol on stdin and stdout, a JSON message a line.
 //!
-//! Every tool call is validated against the command's schema and then run by
-//! the instrument exactly as the window's command would be. Requests need the
-//! bearer token the instrument wrote at start; browsers are refused by Origin.
-//! With control off (v2 `allow_control=False`, `--mcp-read-only`) a client is
-//! offered, and may call, only the tools that read.
+//! It keeps nothing from one call to the next. The tools are the catalogue's,
+//! the same whichever program runs, or none; a call is for the program it names,
+//! or for the only experiment running (door.rs). All that a client's model needs
+//! to know stands in the replies, as text: the one thing every client passes on.
+//!
+//! In the protocol's revision 2026-07-28 each request says itself which client
+//! makes it; the earlier ones begin with `initialize`. Both are answered in one
+//! shape: a client leaves what its revision does not know in a result unread.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
-use zlc_core::control::Origin;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
 
-use crate::catalog::{self, COMMANDS};
+use crate::catalog::{self, Answered, COMMANDS, CommandSpec, GuideTopic};
+use crate::compose::{self, Answer, Wanted};
+use crate::door::{self, Found, Kind, Lost};
+use crate::guide;
 
-/// What a tool call returns: its reply, optionally a picture (PNG, or JPEG by its bytes).
-#[derive(Debug, Default)]
-pub struct ToolOutput { pub json: Value, pub png: Option<Vec<u8>> }
+const REVISION: &str = "2026-07-28";
+/// The revisions that begin with `initialize`, the newest last.
+const EARLIER: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-/// The instrument side of the endpoint.
-pub trait Host: Send + Sync + 'static {
-    /// Run one validated command for `origin`.
-    fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String>;
-    /// Facts about the instrument that never wait for it (`health`, connection records): workspace, closing.
-    fn identity(&self) -> Value { json!({}) }
-}
+/// How long a client may keep what is the same for as long as this process runs; an update brings another.
+const KEPT_MILLISECONDS: u64 = 3_600_000;
 
-/// One client's calls: validated, checked against control, and either composed here or run by the instrument.
-#[derive(Clone)]
-pub struct Caller { pub host: Arc<dyn Host>, pub control: bool, client: String, sessions: Arc<Sessions> }
+/// How long a program may take to say what it is, which it does without waiting for anything.
+const INTRODUCTION: Duration = Duration::from_secs(3);
 
-impl Caller {
-    /// A command as the client sent it.
-    pub fn dispatch(&self, name: &str, arguments: Value) -> Result<ToolOutput, String> {
-        let spec = catalog::find(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
-        spec.validate(&arguments).map_err(|error| format!("invalid arguments for {name}: {error}"))?;
-        if !self.control && !spec.read_only { return Err(format!("{name} changes the instrument. {READ_ONLY}")); }
-        if spec.endpoint { return crate::compose::run(self, name, arguments); }
-        self.instrument(name, arguments)
-    }
+/// The argument that names the program a call is for (its number); the program never sees it.
+const EXPERIMENT: &str = "experiment";
 
-    /// Run a command on the instrument for this client. A reply is an object, as the protocol has it: what is
-    /// not one (a list, a device command's number, nothing) stands in it as `result`, here, so that whoever
-    /// reads a reply -- the client, a `batch`, a `wait_for` -- finds it in one place.
-    pub fn instrument(&self, name: &str, arguments: Value) -> Result<ToolOutput, String> {
-        let output = self.ask(|host| host.call(Origin::Remote(self.client.clone()), name, arguments))?;
-        Ok(ToolOutput { json: if output.json.is_object() { output.json } else { json!({"result": output.json}) }, png: output.png })
-    }
+/// A JSON-RPC error.
+fn error(code: i64, message: impl Into<String>) -> Value { json!({"code": code, "message": message.into()}) }
 
-    /// What the instrument answers `question`, a call in flight until it does.
-    fn ask<T>(&self, question: impl FnOnce(&dyn Host) -> T) -> T {
-        self.sessions.in_flight.fetch_add(1, Ordering::AcqRel);
-        let answer = question(&*self.host);
-        self.sessions.in_flight.fetch_sub(1, Ordering::AcqRel);
-        *self.sessions.answered.lock().unwrap() = Some(Instant::now());
-        answer
-    }
+/// The client of this process, and the programs behind `doors` that it can reach.
+struct Entry { doors: String, client: Mutex<String> }
 
-    pub fn calls_in_flight(&self) -> u64 { self.sessions.in_flight.load(Ordering::Acquire) }
-    pub fn seconds_since_answer(&self) -> Option<f64> { self.sessions.answered.lock().unwrap().map(|at| at.elapsed().as_secs_f64()) }
-}
+impl Entry {
+    fn new(doors: &str) -> Self { Self { doors: doors.to_owned(), client: Mutex::new("mcp-client".into()) } }
 
-/// A recipe offered as an MCP prompt.
-pub struct Recipe { pub name: &'static str, pub description: &'static str, pub text: &'static str }
-
-pub static RECIPES: &[Recipe] = &[
-    Recipe {
-        name: "camera_roi_profile_fit",
-        description: "Image a cloud, cut a region of interest, plot its profile and fit a Gaussian.",
-        text: "1. list_signals and get_state. 2. start_camera {exposure_seconds: 0.1}; wait {produced: 2}. \
-3. In the image panel, configure {panel, selectors: [{kind: \"area\", value: {x: [x0, x1], y: [y0, y1]}, facet_index: null}]} \
-with bounds in pixels around the cloud (get_panel_image shows it). 4. list_signals again: the ROI publishes \"@logic/<panel>/roi_frame\". \
-5. add_panel {signal: \"@logic/<panel>/roi_frame\", kind: \"curve\"}; configure it so one spatial axis is x and the rest reduce \
-(get_state {panel}: the semantic controls of its form). 6. configure {panel, fit: {model: \"gaussian_offset\"}}. 7. get_state {panel}: fit.computed holds \
-the parameters with uncertainties; get_panel_image to confirm the fit drawn on the data.",
-    },
-    Recipe {
-        name: "shot_history_facets",
-        description: "Watch the last N shots side by side and fit each.",
-        text: "1. Have an ROI signal (see camera_roi_profile_fit). 2. add_panel {signal, kind: \"facet_grid\"}; configure \
-{panel, binding: {window: 40}} so it reads 40 shots, with the shot axis as facet. 3. configure {panel, fit: {model, fit_all_facets: true}}. \
-4. focus {panel, index} opens one cell; focus {panel, index: null} returns. get_state lists each cell's fit.",
-    },
-];
-
-#[derive(Default)]
-struct Sessions { clients: Mutex<BTreeMap<String, String>>, next: AtomicU64, in_flight: AtomicU64, answered: Mutex<Option<Instant>> }
-
-/// A running endpoint; dropping it stops accepting connections.
-pub struct Server { pub address: SocketAddr, pub token: String, pub control: bool, stop: Arc<AtomicBool>, worker: Option<std::thread::JoinHandle<()>> }
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(200));
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
-    }
-}
-
-/// Serve on 127.0.0.1:`port` (0 picks a free port); `control`: whether clients may change anything.
-pub fn serve(host: Arc<dyn Host>, control: bool, port: u16, token: String) -> std::io::Result<Server> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let address = listener.local_addr()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let (flag, secret, shared) = (stop.clone(), token.clone(), Arc::new(Sessions::default()));
-    let worker = std::thread::Builder::new().name("zlc-mcp".into()).spawn(move || {
-        for stream in listener.incoming() {
-            if flag.load(Ordering::Acquire) { break; }
-            let Ok(stream) = stream else { continue };
-            let (host, sessions, secret) = (host.clone(), shared.clone(), secret.clone());
-            let _ = std::thread::Builder::new().name("zlc-mcp-connection".into()).spawn(move || {
-                let _ = connection(stream, &host, control, &sessions, &secret);
-            });
+    /// The result of a request, or its error; `wanted`: whether the client still waits for it.
+    fn answer(&self, method: &str, params: &Value, wanted: Wanted) -> Result<Value, Value> {
+        let said = |field: &str| &params["_meta"][format!("io.modelcontextprotocol/{field}")];
+        if let Some(revision) = said("protocolVersion").as_str().filter(|revision| *revision != REVISION) {
+            let mut refused = error(-32022, format!("Unsupported protocol version {revision}"));
+            refused["data"] = json!({"supported": [REVISION], "requested": revision});
+            return Err(refused);
         }
-    })?;
-    Ok(Server { address, token, control, stop, worker: Some(worker) })
-}
-
-struct Request { method: String, path: String, headers: BTreeMap<String, String>, body: Vec<u8> }
-
-fn read_request(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>> {
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 { return Ok(None); }
-    let mut parts = line.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 { return Ok(None); }
-        let header = header.trim_end();
-        if header.is_empty() { break; }
-        if let Some((name, value)) = header.split_once(':') { headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned()); }
-    }
-    let length: usize = headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
-    if length > 16 << 20 { return Err(std::io::Error::other("request too large")); }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, headers, body }))
-}
-
-fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8]) -> std::io::Result<()> {
-    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
-    for (name, value) in headers { head.push_str(&format!("{name}: {value}\r\n")); }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
-fn loopback_origin(origin: &str) -> bool {
-    ["http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost"]
-        .iter().any(|allowed| origin == *allowed || origin.strip_prefix(allowed).is_some_and(|rest| rest.starts_with(':')))
-}
-
-fn connection(stream: TcpStream, host: &Arc<dyn Host>, control: bool, sessions: &Arc<Sessions>, token: &str) -> std::io::Result<()> {
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    while let Some(request) = read_request(&mut reader)? {
-        if request.path.split('?').next() != Some("/mcp") {
-            respond(&mut writer, "404 Not Found", &[], b"")?;
-            continue;
-        }
-        if request.headers.get("origin").is_some_and(|origin| !loopback_origin(origin)) {
-            respond(&mut writer, "403 Forbidden", &[], b"cross-origin requests are refused")?;
-            continue;
-        }
-        if request.headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {token}")) {
-            respond(&mut writer, "401 Unauthorized", &[("WWW-Authenticate", "Bearer".into())], b"missing or wrong bearer token")?;
-            continue;
-        }
-        match request.method.as_str() {
-            "POST" => {}
-            "DELETE" => {
-                if let Some(session) = request.headers.get("mcp-session-id") { sessions.clients.lock().unwrap().remove(session); }
-                respond(&mut writer, "200 OK", &[], b"")?;
-                continue;
+        let server = json!({"name": "zlc-mcp", "version": env!("CARGO_PKG_VERSION")});
+        match method {
+            "initialize" => {
+                if let Some(name) = params["clientInfo"]["name"].as_str() { *self.client.lock().unwrap() = name.to_owned(); }
+                let revision = EARLIER.iter().find(|known| params["protocolVersion"].as_str() == Some(**known)).unwrap_or(&EARLIER[EARLIER.len() - 1]);
+                Ok(json!({"protocolVersion": revision, "capabilities": {"tools": {}}, "serverInfo": server, "instructions": catalog::instructions()}))
             }
-            _ => { respond(&mut writer, "405 Method Not Allowed", &[("Allow", "POST, DELETE".into())], b"")?; continue; }
+            "server/discover" => Ok(json!({"resultType": "complete", "supportedVersions": [REVISION], "capabilities": {"tools": {}}, "instructions": catalog::instructions(),
+                "ttlMs": KEPT_MILLISECONDS, "cacheScope": "public", "_meta": {"io.modelcontextprotocol/serverInfo": server}})),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"resultType": "complete", "tools": COMMANDS.iter().map(tool).collect::<Vec<_>>(), "ttlMs": KEPT_MILLISECONDS, "cacheScope": "public"})),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let spec = catalog::find(name).ok_or_else(|| error(-32602, format!("Unknown tool {name:?}")))?;
+                let arguments = match &params["arguments"] {
+                    Value::Null => Map::new(),
+                    Value::Object(arguments) => arguments.clone(),
+                    _ => return Err(error(-32602, format!("The arguments of {name} are an object"))),
+                };
+                let client = said("clientInfo")["name"].as_str().map_or_else(|| self.client.lock().unwrap().clone(), str::to_owned);
+                Ok(result(self.call(spec, &client, arguments, wanted)))
+            }
+            _ => Err(error(-32601, format!("Method not found: {method}"))),
         }
-        let message: Value = match serde_json::from_slice(&request.body) {
-            Ok(message) => message,
-            Err(error) => {
-                let body = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": error.to_string()}});
-                respond(&mut writer, "400 Bad Request", &[("Content-Type", "application/json".into())], body.to_string().as_bytes())?;
-                continue;
+    }
+
+    fn call(&self, spec: &CommandSpec, client: &str, mut arguments: Map<String, Value>, wanted: Wanted) -> Result<Answer, String> {
+        if spec.answered == Answered::Entry {
+            return Ok(match spec.name {
+                "guide" => guide::guide(told::<GuideTopic>(spec, arguments)?.topic.as_deref().unwrap_or("overview"))?,
+                _ => { told::<catalog::Empty>(spec, arguments)?; json!({"experiments": self.experiments()}) }
+            }.into());
+        }
+        let door = self.meant(arguments.remove(EXPERIMENT))?;
+        let ask = |tool: &str, arguments: Value| asked(&door, client, tool, arguments);
+        match spec.name {
+            "wait_for" => compose::wait_for(told(spec, arguments)?, &ask, wanted),
+            "batch" => compose::batch(told(spec, arguments)?, &ask, wanted),
+            name => ask(name, Value::Object(arguments)),
+        }
+    }
+
+    /// The program a call is for: the one it names, or the only experiment running.
+    fn meant(&self, named: Option<Value>) -> Result<Found, String> {
+        let mut found = door::found(&self.doors);
+        let why = match named.filter(|named| !named.is_null()) {
+            Some(named) => { found.retain(|door| named == door.number); format!("No experiment {named} is running") }
+            None => {
+                found.retain(|door| door.kind == Kind::Experiment);
+                (if found.is_empty() { "No experiment is running on this computer (its operator starts ZLC)" } else { "Several experiments are running: name one with `experiment`" }).to_owned()
             }
         };
-        let session = request.headers.get("mcp-session-id").cloned();
-        let client = session.as_ref().and_then(|id| sessions.clients.lock().unwrap().get(id).cloned());
-        let (reply, new_session) = handle(&message, client, host, control, sessions);
-        let mut headers = vec![("Content-Type", "application/json".to_owned())];
-        if let Some(id) = new_session { headers.push(("Mcp-Session-Id", id)); }
-        match reply {
-            Some(body) => respond(&mut writer, "200 OK", &headers, body.to_string().as_bytes())?,
-            None => respond(&mut writer, "202 Accepted", &headers, b"")?,
+        <[Found; 1]>::try_from(found).map(|[door]| door).map_err(|_| {
+            let running: Vec<String> = self.experiments().iter().map(|row| format!("{} ({}, {})", row[EXPERIMENT], row["kind"].as_str().unwrap_or_default(), row["workspace"].as_str().unwrap_or("not answering"))).collect();
+            format!("{why}. Nothing was done. Running now: {}.", if running.is_empty() { "none".to_owned() } else { running.join(", ") })
+        })
+    }
+
+    /// What each program running says of itself; one that says nothing in time is named all the same.
+    fn experiments(&self) -> Vec<Value> {
+        let found = door::found(&self.doors);
+        let mut rows: Vec<Value> = found.iter().map(|door| json!({EXPERIMENT: door.number, "kind": door.kind.word(), "answers": false})).collect();
+        let (told, said) = mpsc::channel();
+        for (index, door) in found.into_iter().enumerate() {
+            let told = told.clone();
+            std::thread::spawn(move || told.send((index, door.ask(&json!({})))));
+        }
+        drop(told);
+        let until = Instant::now() + INTRODUCTION;
+        while let Ok((index, answer)) = said.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match answer {
+                Ok(mut facts) => rows[index] = facts["reply"].take(),
+                Err(Lost::Denied) => rows[index]["clients_may"] = json!("nothing: it is another Windows user's"),
+                Err(Lost::Gone | Lost::Unanswered) => rows[index] = Value::Null,
+            }
+        }
+        rows.retain(|row| !row.is_null());
+        rows
+    }
+}
+
+/// A command as the client's model reads it.
+fn tool(spec: &CommandSpec) -> Value {
+    let mut schema = spec.input_schema();
+    if spec.answered != Answered::Entry { schema["properties"][EXPERIMENT] = json!({"type": "integer"}); }
+    json!({"name": spec.name, "description": spec.summary, "inputSchema": schema, "annotations": {"readOnlyHint": spec.read_only}})
+}
+
+/// The arguments of a command answered here.
+fn told<T: DeserializeOwned>(spec: &CommandSpec, arguments: Map<String, Value>) -> Result<T, String> {
+    serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("invalid arguments for {}: {error}", spec.name))
+}
+
+/// What the program behind `door` answers one call.
+fn asked(door: &Found, client: &str, tool: &str, arguments: Value) -> Result<Answer, String> {
+    let mut said = door.ask(&json!({"client": client, "tool": tool, "arguments": arguments})).map_err(|lost| match lost {
+        Lost::Gone => format!("Experiment {} has ended; {tool} was not asked of it.", door.number),
+        Lost::Denied => format!("Experiment {} is another Windows user's; {tool} was not asked of it.", door.number),
+        Lost::Unanswered => format!("Experiment {} ended before it answered {tool}. Whether that was done is not known: read the state before doing it again.", door.number),
+    })?;
+    if let Some(refused) = said["refused"].as_str() { return Err(refused.to_owned()); }
+    Ok(Answer { reply: said["reply"].take(), pictures: said.get_mut("picture").map(Value::take).into_iter().collect() })
+}
+
+/// The result of a call: its reply as text and its pictures, or why it was refused.
+fn result(answer: Result<Answer, String>) -> Value {
+    let refused = answer.is_err();
+    let (text, pictures) = match answer { Ok(answer) => (answer.reply.to_string(), answer.pictures), Err(why) => (why, Vec::new()) };
+    let mut content = vec![json!({"type": "text", "text": text})];
+    content.extend(pictures.into_iter().map(|mut picture| { picture["type"] = json!("image"); picture }));
+    json!({"resultType": "complete", "content": content, "isError": refused})
+}
+
+/// Answer the client on stdin and stdout until stdin ends.
+pub fn serve_stdio() -> std::io::Result<()> { serve(door::DOORS, std::io::stdin().lock(), std::io::stdout()) }
+
+/// The requests that still wait for an answer, and where it goes.
+struct Client<W> { entry: Entry, waiting: Mutex<Vec<Value>>, out: Mutex<W> }
+
+impl<W: Write> Client<W> {
+    fn say(&self, id: Value, answer: Result<Value, Value>) {
+        let (key, value) = match answer { Ok(result) => ("result", result), Err(error) => ("error", error) };
+        let mut out = self.out.lock().unwrap();
+        // A client that has gone reads no more, and ends stdin.
+        let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, key: value})).and_then(|()| out.flush());
+    }
+}
+
+/// Each request on a thread of its own, so that a long wait holds up no other.
+fn serve(doors: &str, messages: impl BufRead, out: impl Write + Send + 'static) -> std::io::Result<()> {
+    let client = Arc::new(Client { entry: Entry::new(doors), waiting: Mutex::new(Vec::new()), out: Mutex::new(out) });
+    for line in messages.split(b'\n') {
+        let line = line?;
+        if line.iter().all(u8::is_ascii_whitespace) { continue; }
+        let mut message: Value = match serde_json::from_slice(&line) {
+            Ok(message) => message,
+            Err(why) => { client.say(Value::Null, Err(error(-32700, why.to_string()))); continue; }
+        };
+        match (message.get("id").cloned(), message["method"].as_str().map(str::to_owned)) {
+            (Some(id), Some(method)) => {
+                client.waiting.lock().unwrap().push(id.clone());
+                let (client, params) = (client.clone(), message.get_mut("params").map(Value::take).unwrap_or_default());
+                std::thread::spawn(move || {
+                    let answer = client.entry.answer(&method, &params, &|| client.waiting.lock().unwrap().contains(&id));
+                    let wanted = { let mut waiting = client.waiting.lock().unwrap(); waiting.iter().position(|one| *one == id).map(|at| waiting.swap_remove(at)) };
+                    if let Some(id) = wanted { client.say(id, answer); }
+                });
+            }
+            (None, Some(note)) => if note == "notifications/cancelled" { client.waiting.lock().unwrap().retain(|id| *id != message["params"]["requestId"]); },
+            (id, None) => client.say(id.unwrap_or_default(), Err(error(-32600, "Not a request"))),
         }
     }
     Ok(())
 }
 
-/// One JSON-RPC message (or batch) to its reply; notifications have none.
-fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control: bool, sessions: &Arc<Sessions>)
-              -> (Option<Value>, Option<String>) {
-    if let Some(batch) = message.as_array() {
-        let mut new_session = None;
-        let replies: Vec<Value> = batch.iter().filter_map(|item| {
-            let (reply, session) = handle(item, client.clone(), host, control, sessions);
-            new_session = new_session.take().or(session);
-            reply
-        }).collect();
-        return ((!replies.is_empty()).then(|| Value::Array(replies)), new_session);
+/// The longest a call may take, in seconds, for a client that has a limit: a wait of 1800 s, and some.
+const CALL_SECONDS: u64 = 1860;
+
+/// How `client` is told of this program.
+pub fn client_config(client: &str) -> Result<String, String> {
+    let command = std::env::current_exe().map_err(|error| error.to_string())?.display().to_string();
+    match client {
+        "claude" => Ok(serde_json::to_string_pretty(&json!({"mcpServers": {"zlc": {"type": "stdio", "command": command, "args": []}}})).unwrap()),
+        "codex" => Ok(format!("[mcp_servers.zlc]\ncommand = {}\nargs = []\ntool_timeout_sec = {CALL_SECONDS}\n", Value::from(command))),
+        _ => Err("client is claude or codex".into()),
     }
-    let id = message.get("id").cloned();
-    let method = message["method"].as_str().unwrap_or("");
-    let params = message.get("params").cloned().unwrap_or(json!({}));
-    let caller = Caller { host: host.clone(), control, client: client.unwrap_or_else(|| "mcp-client".into()), sessions: sessions.clone() };
-    let mut new_session = None;
-    let result: Result<Value, (i64, String)> = match method {
-        "initialize" => {
-            let name = params["clientInfo"]["name"].as_str().unwrap_or("mcp-client").to_owned();
-            let session = format!("zlc-{}", sessions.next.fetch_add(1, Ordering::Relaxed) + 1);
-            sessions.clients.lock().unwrap().insert(session.clone(), name);
-            new_session = Some(session);
-            let version = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
-            Ok(json!({"protocolVersion": version, "capabilities": capabilities(),
-                      "serverInfo": {"name": "zlc-v3", "version": env!("CARGO_PKG_VERSION")},
-                      "instructions": if control { catalog::instructions() } else { format!("{READ_ONLY} {}", catalog::instructions()) }}))
-        }
-        "tools/list" => Ok(json!({"tools": COMMANDS.iter().filter(|spec| control || spec.read_only).map(|spec| json!({
-            "name": spec.name, "description": spec.summary, "inputSchema": spec.input_schema(),
-            "annotations": {"readOnlyHint": spec.read_only}})).collect::<Vec<_>>()})),
-        "tools/call" => Ok(tool_result(caller.dispatch(params["name"].as_str().unwrap_or(""),
-                                                       params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}))))),
-        _ if method.starts_with("notifications/") => return (None, None),
-        _ => fixed(method, &params),
-    };
-    (id.map(|id| answered(id, result)), new_session)
-}
-
-/// The message that answers request `id`.
-pub(crate) fn answered(id: Value, result: Result<Value, (i64, String)>) -> Value {
-    let mut reply = json!({"jsonrpc": "2.0", "id": id});
-    match result {
-        Ok(result) => reply["result"] = result,
-        Err((code, message)) => reply["error"] = json!({"code": code, "message": message}),
-    }
-    reply
-}
-
-/// What a read-only endpoint tells its clients.
-const READ_ONLY: &str = "This endpoint is read-only: the instrument was started with --mcp-read-only, so only the tools that read are offered.";
-
-/// What this endpoint, and `zlc-mcp` before it, offers a client.
-pub(crate) fn capabilities() -> Value { json!({"tools": {"listChanged": true}, "prompts": {}}) }
-
-/// What is answered alike whichever experiment runs, and before any does (a client asks as it begins, and once).
-pub(crate) fn fixed(method: &str, params: &Value) -> Result<Value, (i64, String)> {
-    match method {
-        "ping" => Ok(json!({})),
-        "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
-        "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
-            Some(recipe) => Ok(json!({"description": recipe.description,
-                "messages": [{"role": "user", "content": {"type": "text", "text": recipe.text}}]})),
-            None => Err((-32602, "unknown prompt".into())),
-        },
-        _ => Err((-32601, format!("method not found: {method}"))),
-    }
-}
-
-/// A tool call's result: the reply -- as text too, which the protocol asks for the clients that read only that -- and
-/// its picture, or why it was refused.
-pub(crate) fn tool_result(answer: Result<ToolOutput, String>) -> Value {
-    match answer {
-        Ok(output) => {
-            let mut content = vec![json!({"type": "text", "text": output.json.to_string()})];
-            if let Some(image) = output.png {
-                let mime = if image.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { "image/png" };
-                content.push(json!({"type": "image", "mimeType": mime, "data": base64(&image)}));
-            }
-            json!({"content": content, "structuredContent": output.json, "isError": false})
-        }
-        Err(error) => json!({"content": [{"type": "text", "text": error}], "isError": true}),
-    }
-}
-
-/// Standard base64 with padding.
-pub fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
-        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            text.push(if index <= chunk.len() { TABLE[(n >> shift & 63) as usize] as char } else { '=' });
-        }
-    }
-    text
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Read};
+
+    use zlc_core::control::Origin;
+
     use super::*;
+    use crate::door::{Host, ToolOutput, open, tests::doors};
 
-    struct Echo;
-    impl Host for Echo {
+    /// A program that names its workspace in every reply, and whose run takes its time.
+    struct Bench(&'static str);
+    impl Host for Bench {
         fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
-            Ok(ToolOutput { json: json!({"origin": origin.to_string(), "name": name, "params": params}),
-                            png: (name == "get_panel_image").then(|| vec![137, 80, 78, 71]) })
+            if name == "wait" { std::thread::sleep(Duration::from_millis(400)); }
+            if name == "get_fit" { panic!("the program ends"); }
+            Ok(ToolOutput { json: json!({"bench": self.0, "tool": name, "params": params, "origin": origin.to_string()}), png: (name == "get_panel_image").then(|| b"\x89PNG".to_vec()) })
+        }
+        fn identity(&self) -> Map<String, Value> { Map::from_iter([("workspace".to_owned(), json!(self.0))]) }
+    }
+
+    fn call(entry: &Entry, tool: &str, arguments: Value) -> Value {
+        entry.answer("tools/call", &json!({"name": tool, "arguments": arguments}), &|| true).unwrap()
+    }
+    fn reply(answer: &Value) -> Value { assert_eq!(answer["isError"], false, "{answer}"); serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap() }
+    fn refusal(answer: &Value) -> &str { assert_eq!(answer["isError"], true, "{answer}"); answer["content"][0]["text"].as_str().unwrap() }
+
+    #[test]
+    fn a_call_is_for_the_program_it_names_or_the_only_experiment_running() {
+        let doors = doors("meant");
+        let entry = Entry::new(&doors);
+        assert_eq!(reply(&call(&entry, "list_experiments", json!({}))), json!({"experiments": []}));
+        assert!(reply(&call(&entry, "guide", json!({})))["content"].as_str().unwrap().contains("node_id"), "the guide needs no program");
+        assert_eq!(refusal(&call(&entry, "get_state", json!({}))), "No experiment is running on this computer (its operator starts ZLC). Nothing was done. Running now: none.");
+        // A Figure Viewer by itself is no experiment: it is asked by its number alone.
+        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), true).unwrap();
+        assert!(refusal(&call(&entry, "get_state", json!({}))).ends_with("Running now: 5 (figure-viewer, C:/figures)."));
+        open(&doors, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), true).unwrap();
+        assert_eq!(reply(&call(&entry, "get_state", json!({"node": "scan"}))), json!({"bench": "C:/lab", "tool": "get_state", "params": {"node": "scan"}, "origin": "remote client 'mcp-client'"}));
+        assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 5})))["bench"], "C:/figures");
+        // Two of them: a call has to say which.
+        open(&doors, Kind::Experiment, 9, Arc::new(Bench("C:/other")), false).unwrap();
+        assert_eq!(refusal(&call(&entry, "stop_all", json!({}))), "Several experiments are running: name one with `experiment`. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
+        assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))).starts_with("No experiment 8 is running."));
+        assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("--mcp-read-only"));
+        let steps = reply(&call(&entry, "batch", json!({"experiment": 9, "calls": [{"tool": "get_state"}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["bench"], "equals": "C:/other"}}, {"tool": "stop_all"}]})));
+        assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["matched"].clone()), (json!(2), json!(true)), "{steps}");
+        let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
+        assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
+        // One that ends over a call: what became of it is not known.
+        assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 7, "panel": "p"}))).contains("Whether that was done is not known"));
+        for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_camera", json!({"experiment": 7}))] {
+            assert!(refusal(&call(&entry, tool, arguments)).starts_with(&format!("invalid arguments for {tool}: ")), "{tool}");
         }
     }
 
-    fn post(address: SocketAddr, token: &str, session: Option<&str>, body: &Value) -> (String, Value) {
-        let mut stream = TcpStream::connect(address).unwrap();
-        let body = body.to_string();
-        let mut request = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n", body.len());
-        if let Some(session) = session { request.push_str(&format!("Mcp-Session-Id: {session}\r\n")); }
-        request.push_str("\r\n");
-        request.push_str(&body);
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        reader.read_line(&mut status).unwrap();
-        let mut length = 0; let mut session_id = String::new();
-        loop {
-            let mut line = String::new(); reader.read_line(&mut line).unwrap();
-            let line = line.trim_end();
-            if line.is_empty() { break; }
-            if let Some((n, v)) = line.split_once(':') {
-                if n.eq_ignore_ascii_case("content-length") { length = v.trim().parse().unwrap(); }
-                if n.eq_ignore_ascii_case("mcp-session-id") { session_id = v.trim().to_owned(); }
+    #[test]
+    fn each_revision_of_the_protocol_is_answered() {
+        let doors = doors("revisions");
+        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), true).unwrap();
+        let entry = Entry::new(&doors);
+        let ask = |method: &str, params: Value| entry.answer(method, &params, &|| true);
+        // Before 2026-07-28: `initialize`, whose client is every later call's.
+        for (asked, spoken) in [("2024-11-05", "2024-11-05"), ("2025-06-18", "2025-06-18"), ("2031-01-01", "2025-11-25")] {
+            let begun = ask("initialize", json!({"protocolVersion": asked, "clientInfo": {"name": "assistant"}, "capabilities": {}})).unwrap();
+            assert_eq!((begun["protocolVersion"].clone(), begun["capabilities"].clone(), begun["serverInfo"]["name"].clone()), (json!(spoken), json!({"tools": {}}), json!("zlc-mcp")));
+            assert!(begun["instructions"].as_str().unwrap().contains("list_experiments"));
+        }
+        assert_eq!(ask("ping", Value::Null).unwrap(), json!({}));
+        assert_eq!(reply(&ask("tools/call", json!({"name": "get_state"})).unwrap())["origin"], "remote client 'assistant'");
+        // Since: each request says who asks, in which revision.
+        let meta = |revision: &str| json!({"io.modelcontextprotocol/protocolVersion": revision, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "codex"}});
+        let found = ask("server/discover", json!({"_meta": meta(REVISION)})).unwrap();
+        assert_eq!((found["resultType"].clone(), found["supportedVersions"].clone(), found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].clone()), (json!("complete"), json!([REVISION]), json!("zlc-mcp")));
+        let image = ask("tools/call", json!({"_meta": meta(REVISION), "name": "get_panel_image", "arguments": {"panel": "p"}})).unwrap();
+        assert_eq!(reply(&image)["origin"], "remote client 'codex'");
+        assert_eq!((image["content"][1].clone(), image["resultType"].clone()), (json!({"type": "image", "mimeType": "image/png", "data": "iVBORw=="}), json!("complete")));
+        assert!(image.get("structuredContent").is_none(), "with it, a client drops the picture");
+        let refused = ask("tools/list", json!({"_meta": meta("2027-01-01")})).unwrap_err();
+        assert_eq!((refused["code"].clone(), refused["data"].clone()), (json!(-32022), json!({"supported": [REVISION], "requested": "2027-01-01"})));
+        for (method, params, code) in [("resources/list", json!({}), -32601), ("tools/call", json!({"name": "stop_everything"}), -32602), ("tools/call", json!({"name": "get_state", "arguments": [1]}), -32602)] {
+            assert_eq!(ask(method, params).unwrap_err()["code"], code, "{method}");
+        }
+        // The tools are all there, whatever runs; each but those answered here can name its program.
+        let listed = ask("tools/list", json!({})).unwrap()["tools"].as_array().unwrap().clone();
+        let here: Vec<&str> = listed.iter().filter(|tool| tool["inputSchema"]["properties"]["experiment"].is_null()).map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!((listed.len(), here), (COMMANDS.len(), vec!["guide", "list_experiments"]));
+        assert!(listed.iter().all(|tool| tool["annotations"]["readOnlyHint"] == catalog::find(tool["name"].as_str().unwrap()).unwrap().read_only));
+    }
+
+    /// Bytes from the one side of a channel to the other.
+    struct Lines(mpsc::Receiver<Vec<u8>>);
+    impl Read for Lines {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(line) = self.0.recv() else { return Ok(0) };
+            buffer[..line.len()].copy_from_slice(&line);
+            Ok(line.len())
+        }
+    }
+    struct Said(mpsc::Sender<Vec<u8>>);
+    impl Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { let _ = self.0.send(bytes.to_vec()); Ok(bytes.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn requests_are_answered_as_they_are_done_and_one_taken_back_is_not() {
+        let doors = doors("stdio");
+        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), true).unwrap();
+        let ((ask, asked), (tell, told)) = (mpsc::channel(), mpsc::channel());
+        let server = std::thread::spawn(move || serve(&doors, BufReader::new(Lines(asked)), Said(tell)));
+        let send = |line: &str| ask.send(format!("{line}\r\n").into_bytes()).unwrap();
+        let mut said = Vec::new();
+        let mut next = || loop {
+            if let Some(end) = said.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = said.drain(..=end).collect();
+                return serde_json::from_slice::<Value>(&line).unwrap();
             }
+            said.extend(told.recv_timeout(Duration::from_secs(10)).unwrap());
+        };
+        send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        send("");
+        send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"node":"scan"}}}"#);
+        send(r#"{"jsonrpc":"2.0","id":"two","method":"tools/call","params":{"name":"wait","arguments":{"node":"scan"}}}"#);
+        send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"two","reason":"enough"}}"#);
+        send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stop_all"}}"#);
+        // The stop is answered while the waits go on; the one taken back never is.
+        assert_eq!([next()["id"].clone(), next()["id"].clone()], [json!(3), json!(1)]);
+        for (line, id, code) in [("{", Value::Null, -32700), ("[]", Value::Null, -32600), (r#"{"jsonrpc":"2.0","id":4}"#, json!(4), -32600), (r#"{"id":5,"method":"nothing"}"#, json!(5), -32601)] {
+            send(line);
+            let answer = next();
+            assert_eq!((answer["id"].clone(), answer["error"]["code"].clone()), (id, json!(code)), "{line}");
         }
-        let mut payload = vec![0; length];
-        reader.read_exact(&mut payload).unwrap();
-        (format!("{} {session_id}", status.trim()), serde_json::from_slice(&payload).unwrap_or(Value::Null))
-    }
-
-    #[test]
-    fn a_client_initializes_lists_and_calls() {
-        let server = serve(Arc::new(Echo), true, 0, "secret".into()).unwrap();
-        let (status, reply) = post(server.address, "secret", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "assistant"}, "capabilities": {}}}));
-        let session = status.split_whitespace().last().unwrap().to_owned();
-        assert!(status.starts_with("HTTP/1.1 200") && session.starts_with("zlc-"), "{status}");
-        assert!(reply["result"]["instructions"].as_str().unwrap().contains("get_state"));
-        let (status, _) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        assert!(status.starts_with("HTTP/1.1 202"));
-        let (_, tools) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), COMMANDS.len());
-        let (_, called) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "add_panel", "arguments": {"signal": "camera/frames", "kind": "image"}}}));
-        assert_eq!(called["result"]["isError"], false);
-        assert_eq!(called["result"]["structuredContent"]["origin"], "remote client 'assistant'");
-        let (_, image) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "get_panel_image", "arguments": {"panel": "panel-1"}}}));
-        assert_eq!(image["result"]["content"][1]["data"], base64(&[137, 80, 78, 71]));
-        let (_, invalid) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-            "params": {"name": "add_panel", "arguments": {"signal": "camera/frames"}}}));
-        assert_eq!(invalid["result"]["isError"], true);
-        let (_, stop) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {"name": "stop_all", "arguments": {}}}));
-        assert_eq!(stop["result"]["isError"], false);
-        let (status, _) = post(server.address, "wrong", Some(&session), &json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
-        assert!(status.starts_with("HTTP/1.1 401"));
-    }
-
-    #[test]
-    fn with_control_off_a_client_only_reads() {
-        let server = serve(Arc::new(Echo), false, 0, "secret".into()).unwrap();
-        let (status, reply) = post(server.address, "secret", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "assistant"}, "capabilities": {}}}));
-        let session = status.split_whitespace().last().unwrap().to_owned();
-        assert!(reply["result"]["instructions"].as_str().unwrap().contains("read-only"));
-        let (_, tools) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        let listed = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), COMMANDS.iter().filter(|spec| spec.read_only).count());
-        assert!(listed.iter().all(|tool| tool["annotations"]["readOnlyHint"] == true));
-        let (_, state) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "get_state", "arguments": {}}}));
-        assert_eq!(state["result"]["isError"], false);
-        let (_, refused) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "start_camera", "arguments": {"exposure_seconds": 0.1}}}));
-        assert_eq!(refused["result"]["isError"], true);
-        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("--mcp-read-only"));
-    }
-
-    /// A node that runs after start_node and is running from the third state read on.
-    struct Lab { reads: AtomicU64, started: AtomicBool }
-    impl Host for Lab {
-        fn call(&self, _: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
-            match name {
-                "start_node" if params["node"] == "missing" => Err("No logic node \"missing\"".into()),
-                "start_node" => { self.started.store(true, Ordering::Release); Ok(ToolOutput { json: json!({"run": {"run": "camera#1"}}), png: None }) }
-                "get_state" => {
-                    let reads = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
-                    let phase = if self.started.load(Ordering::Acquire) && reads >= 3 { "running" } else { "idle" };
-                    Ok(ToolOutput { json: json!({"logic": [{"node_id": "camera", "phase": phase}]}), png: None })
-                }
-                "list_plugins" => Ok(ToolOutput { json: json!({"types": [{"type_id": params["type_id"]}]}), png: None }),
-                _ => Ok(ToolOutput { json: json!({"name": name, "params": params}), png: None }),
-            }
-        }
-        fn identity(&self) -> Value { json!({"workspace": "C:/lab"}) }
-    }
-
-    fn call(address: SocketAddr, session: &str, id: u64, name: &str, arguments: Value) -> Value {
-        post(address, "secret", Some(session), &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}})).1["result"].clone()
-    }
-
-    fn session(address: SocketAddr) -> String {
-        let (status, _) = post(address, "secret", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "assistant"}, "capabilities": {}}}));
-        status.split_whitespace().last().unwrap().to_owned()
-    }
-
-    #[test]
-    fn the_endpoint_composes_guide_health_wait_for_and_batch() {
-        let server = serve(Arc::new(Lab { reads: AtomicU64::new(0), started: AtomicBool::new(false) }), true, 0, "secret".into()).unwrap();
-        let session = session(server.address);
-        let overview = call(server.address, &session, 2, "guide", json!({}));
-        assert!(overview["structuredContent"]["content"].as_str().unwrap().contains("node_id"));
-        assert!(overview["structuredContent"]["topics"].as_array().unwrap().iter().any(|topic| topic == "lifetime"));
-        let typed = call(server.address, &session, 3, "guide", json!({"topic": "type:occupancy"}));
-        assert_eq!(typed["structuredContent"]["descriptor"]["types"][0]["type_id"], "occupancy");
-        assert_eq!(call(server.address, &session, 4, "guide", json!({"topic": "recipe"}))["isError"], true);
-        let health = call(server.address, &session, 5, "health", json!({}))["structuredContent"].clone();
-        assert_eq!((health["service"].clone(), health["workspace"].clone(), health["control_enabled"].clone()), (json!("running"), json!("C:/lab"), json!(true)));
-        // The wait sees the state change; a write cannot be waited on.
-        let steps = call(server.address, &session, 6, "batch", json!({"calls": [
-            {"tool": "start_node", "arguments": {"node": "camera"}, "expect": {}},
-            {"tool": "wait_for", "arguments": {"tool": "get_state", "arguments": {"sections": ["logic"]}, "path": ["logic", 0, "phase"],
-                                               "equals": "running", "timeout_seconds": 5}},
-            {"tool": "fit", "arguments": {"panel": {"$result": [0, "run", "run"]}}},
-        ]}))["structuredContent"].clone();
-        assert_eq!(steps["completed"], true, "{steps}");
-        assert_eq!(steps["results"][1]["result"]["matched"], true);
-        assert_eq!(steps["results"][2]["result"]["params"]["panel"], "camera#1");
-        assert_eq!(call(server.address, &session, 7, "wait_for", json!({"tool": "start_node", "path": ["x"], "equals": 1}))["isError"], true);
-        // The first refusal stops the batch; what ran stays.
-        let stopped = call(server.address, &session, 8, "batch", json!({"calls": [
-            {"tool": "fit", "arguments": {"panel": "panel-1"}},
-            {"tool": "start_node", "arguments": {"node": "missing"}},
-            {"tool": "fit", "arguments": {"panel": "panel-2"}},
-        ]}))["structuredContent"].clone();
-        assert_eq!((stopped["completed"].clone(), stopped["stopped_at"].clone()), (json!(false), json!(1)), "{stopped}");
-        assert!(stopped["results"][1]["error"].as_str().unwrap().contains("missing"));
-        assert_eq!(stopped["results"].as_array().unwrap().len(), 2);
-        let unmet = call(server.address, &session, 9, "batch", json!({"calls": [{"tool": "fit", "arguments": {"panel": "p"}, "expect": {"name": "configure"}}]}));
-        assert_eq!(unmet["structuredContent"]["completed"], false);
-        assert_eq!(call(server.address, &session, 10, "batch", json!({"calls": [{"tool": "batch", "arguments": {"calls": []}}]}))["isError"], true);
-    }
-
-    /// An instrument whose device answers a number, a list or nothing.
-    struct Counter;
-    impl Host for Counter {
-        fn call(&self, _: Origin, _: &str, params: Value) -> Result<ToolOutput, String> {
-            Ok(ToolOutput { json: match params["command"].as_str() { Some("read") => json!(5), Some("gates") => json!([0.1, 0.2]), _ => Value::Null }, png: None })
-        }
-    }
-
-    #[test]
-    fn a_reply_is_an_object_whatever_a_command_answers() {
-        let server = serve(Arc::new(Counter), true, 0, "secret".into()).unwrap();
-        let session = session(server.address);
-        let gates = call(server.address, &session, 2, "device_query", json!({"device": "counter", "command": "gates"}));
-        assert_eq!(gates["structuredContent"], json!({"result": [0.1, 0.2]}));
-        assert_eq!(gates["content"][0]["text"], r#"{"result":[0.1,0.2]}"#, "the same, as text");
-        assert_eq!(call(server.address, &session, 3, "device_command", json!({"device": "counter", "command": "clear"}))["structuredContent"], json!({"result": null}));
-        // What the client is told is what the endpoint's own commands read.
-        let seen = call(server.address, &session, 4, "wait_for", json!({"tool": "device_query", "arguments": {"device": "counter", "command": "read"}, "path": ["result"], "equals": 5}));
-        assert_eq!(seen["structuredContent"], json!({"matched": true, "timed_out": false, "result": {"result": 5}}));
-    }
-
-    #[test]
-    fn a_read_only_endpoint_offers_no_batch() {
-        let server = serve(Arc::new(Lab { reads: AtomicU64::new(0), started: AtomicBool::new(false) }), false, 0, "secret".into()).unwrap();
-        let session = session(server.address);
-        let (_, tools) = post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"guide") && names.contains(&"wait_for") && names.contains(&"read_file") && !names.contains(&"batch"));
-        assert_eq!(call(server.address, &session, 3, "batch", json!({"calls": [{"tool": "get_state"}]}))["isError"], true);
-    }
-
-    #[test]
-    fn base64_matches_the_standard_alphabet() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        drop(ask);
+        server.join().unwrap().unwrap();
+        assert!(client_config("claude").unwrap().contains("mcpServers") && client_config("codex").unwrap().starts_with("[mcp_servers.zlc]\ncommand = \"") && client_config("other").is_err());
     }
 }

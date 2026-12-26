@@ -7,7 +7,7 @@
 //! page with the same messages: the state as a server-sent event stream (each
 //! message carries only the sections that changed), every new plot picture as
 //! a PNG of exactly its pixels. A shared viewer changes nothing -- the
-//! instrument is driven at the instrument, or by MCP clients with their token
+//! instrument is driven at the instrument, or by AI clients on its computer
 //! -- so no command is taken from a browser at all.
 //!
 //! Off by default (Start sharing in the Device Manager). Every browser waits

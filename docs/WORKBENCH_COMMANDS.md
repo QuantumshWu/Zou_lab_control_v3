@@ -25,7 +25,7 @@ blocks the turn: plugin work is a request whose completion is an event.
 
 - **Device instance** `instance_id`: stable identity and claim key, unique, v2's rule
   only: non-empty text with no surrounding space and no `/` (`n100_COM3`, as v2's scan
-  names it). Its commands' MCP tool names are spelled from it (PLUGIN_PROTOCOL §8).
+  names it).
   Minted from the family: `camera`, `camera2`, ... **Role**: display label, unique,
   editable (v2 `role`).
 - **Logic node** `node_id`: minted once from the type, never changed: `occupancy`,
@@ -364,8 +364,8 @@ is off: kept, not validated); `"problem"` (this field's own admission note);
 
 ## 4. Commands (catalogue additions)
 
-Every command is a `zlc_bus::catalog` entry: same schema for the window and MCP.
-`Access` is `read` (offered to a read-only MCP client too, §5) or `control`. The result is the settled state's
+Every command is a `zlc_bus::catalog` entry: same schema for the window and an AI client.
+`Access` is `read` (all that a client that may only look can call, §5) or `control`. The result is the settled state's
 affected rows plus the named fields; `accepted` means the command was applied, a later
 plugin event changes `state` again (use `wait`). A result is an object (a device command's:
 PLUGIN_PROTOCOL §8).
@@ -478,11 +478,9 @@ refused when none has them.
 
 - The operator at the window: everything, with no arming step (Init/Apply, tune,
   On Pulse, pulse play work as in v2).
-- MCP/AI clients: the loopback endpoint with its token and Origin check, plus v2's one
-  switch `allow_control`: on by default, off when the instrument starts with
-  `--mcp-read-only` (recorded as `control_enabled` in `mcp.json`). With it off a client
-  is offered, and may call, only the `read` commands and the device commands declared
-  `read_only`; with it on it drives the instrument as the operator does.
+- AI clients of this Windows user on this computer (the program's door, `zlc_bus::door`):
+  what the operator may do, or, when the instrument starts with `--mcp-read-only`, only the
+  `read` commands.
 - What protects a running experiment is the run's claims: owners and protected fields
   (`tune_device`, Device Control's Accept risk), and the claims check on a run's
   `pulse_*` commands.
@@ -657,7 +655,7 @@ written off the turn too, and `get_run` answers the record it wrote.
 
 `crates/zlc-workbench`: the model, admission, layout/apparatus/run-directory codecs,
 the `Plugins` trait; pure Rust, tested without a window. `crates/zlc-bus`: the
-catalogue entries above, and the MCP endpoint.
+catalogue entries above, the program's door and `zlc-mcp`, which AI clients start.
 `crates/zlc-desktop`: routes these commands to the workbench on its event loop
 (`main.rs`), drives the plugin host and forwards its facts (`workbench_host.rs`),
 and adds the state sections to every `state` message.

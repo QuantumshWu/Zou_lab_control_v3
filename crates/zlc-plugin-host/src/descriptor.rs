@@ -10,7 +10,7 @@ pub struct PhysicalOutput { pub name: String }
 pub struct CommandDescriptor {
     pub name: String,
     pub summary: String,
-    /// Only reads: offered to a read-only MCP client too.
+    /// Only reads: a client that may only look can call it.
     #[serde(default)]
     pub read_only: bool,
     /// Commands the device itself: refused while a run claims it.

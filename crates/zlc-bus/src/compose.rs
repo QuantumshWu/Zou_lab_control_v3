@@ -1,62 +1,25 @@
-//! Catalogue commands the MCP endpoint answers itself, from other commands or
-//! its own facts: `guide`, `health`, `wait_for`, `batch`. The instrument never
-//! receives them; each inner command goes through the same validation and
-//! control check as a client's own call.
+//! What `zlc-mcp` makes of several calls: `wait_for` and `batch`. The program is
+//! asked one call at a time and checks each as a client's own; between two of them
+//! a client that waits no longer is noticed, and no more are made.
 
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::catalog::{self, Batch, GuideTopic, PathStep, WaitFor};
-use crate::mcp::{Caller, ToolOutput};
+use crate::catalog::{self, Answered, Batch, PathStep, WaitFor};
 
-/// The operator guide: `## <topic>` sections.
-const GUIDE: &str = include_str!("guide.md");
+/// What a call answered: its reply, and its pictures as the program gave them.
+#[derive(Clone, Debug, Default)]
+pub struct Answer { pub reply: Value, pub pictures: Vec<Value> }
 
-fn sections() -> impl Iterator<Item = (&'static str, &'static str)> {
-    GUIDE.split("\n## ").skip(1).map(|section| {
-        let (name, body) = section.split_once('\n').unwrap_or((section, ""));
-        (name.trim(), body.trim())
-    })
-}
+impl From<Value> for Answer { fn from(reply: Value) -> Self { Self { reply, pictures: Vec::new() } } }
 
-pub fn run(caller: &Caller, name: &str, arguments: Value) -> Result<ToolOutput, String> {
-    let json = match name {
-        "guide" => guide(caller, parse(arguments)?)?,
-        "health" => health(caller),
-        "wait_for" => wait_for(caller, parse(arguments)?)?,
-        "batch" => batch(caller, parse(arguments)?)?,
-        _ => return Err(format!("{name} is not composed by the endpoint")),
-    };
-    Ok(ToolOutput { json, png: None })
-}
+/// The program the calls are for, asked one of them.
+pub type Ask<'a> = &'a dyn Fn(&str, Value) -> Result<Answer, String>;
+/// Whether the client still waits for the answer.
+pub type Wanted<'a> = &'a dyn Fn() -> bool;
 
-fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, String> {
-    T::deserialize(arguments).map_err(|error| error.to_string())
-}
-
-fn guide(caller: &Caller, request: GuideTopic) -> Result<Value, String> {
-    let topic = request.topic.unwrap_or_else(|| "overview".into());
-    let topics: Vec<&str> = sections().map(|(name, _)| name).collect();
-    // A plugin type's own words are its descriptor (v2 `node:<api_name>`).
-    if let Some(type_id) = topic.strip_prefix("type:").or_else(|| topic.strip_prefix("node:")) {
-        let descriptor = caller.instrument("list_plugins", json!({"type_id": type_id}))?.json;
-        return Ok(json!({"topic": topic, "descriptor": descriptor, "topics": topics}));
-    }
-    let (_, content) = sections().find(|(name, _)| *name == topic)
-        .ok_or_else(|| format!("No guide topic {topic:?}; topics: {}, or type:<type_id>", topics.join(", ")))?;
-    // A checkout may carry CRLF; the text is the same.
-    Ok(json!({"topic": topic, "content": content.replace('\r', ""), "topics": topics}))
-}
-
-fn health(caller: &Caller) -> Value {
-    let mut facts = json!({"service": "running", "pid": std::process::id(), "control_enabled": caller.control,
-        "calls_in_flight": caller.calls_in_flight(), "seconds_since_instrument_answer": caller.seconds_since_answer()});
-    if let (Some(facts), Value::Object(identity)) = (facts.as_object_mut(), caller.host.identity()) { facts.extend(identity); }
-    facts
-}
+const LEFT: &str = "The client waits for this no longer.";
 
 fn field<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
     path.iter().try_fold(value, |value, step| match step {
@@ -65,10 +28,10 @@ fn field<'a>(value: &'a Value, path: &[PathStep]) -> Option<&'a Value> {
     })
 }
 
-fn wait_for(caller: &Caller, request: WaitFor) -> Result<Value, String> {
+pub fn wait_for(request: WaitFor, ask: Ask, wanted: Wanted) -> Result<Answer, String> {
     let timeout = request.timeout_seconds.unwrap_or(30.0);
     if !(0.0..=1800.0).contains(&timeout) { return Err("timeout_seconds must be between 0 and 1800".into()); }
-    if matches!(request.tool.as_str(), "wait" | "wait_for" | "batch") || !catalog::find(&request.tool).is_some_and(|spec| spec.read_only) {
+    if request.tool == "wait" || !catalog::find(&request.tool).is_some_and(|spec| spec.read_only && spec.answered == Answered::Program) {
         return Err(format!("wait_for re-reads a command that only reads; {} is not one (use wait for runs and frames)", request.tool));
     }
     let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -76,13 +39,14 @@ fn wait_for(caller: &Caller, request: WaitFor) -> Result<Value, String> {
     // Each read is a whole projection on the instrument's turn: quick at first, then backing off.
     let mut delay = Duration::from_millis(20);
     loop {
-        let result = caller.dispatch(&request.tool, arguments.clone())?.json;
+        let result = ask(&request.tool, arguments.clone())?.reply;
         let value = field(&result, &request.path)
             .ok_or_else(|| format!("{} has no field {} in its reply", request.tool, serde_json::to_string(&path_json(&request.path)).unwrap_or_default()))?;
-        if *value == request.equals { return Ok(json!({"matched": true, "timed_out": false, "result": result})); }
+        if *value == request.equals { return Ok(json!({"matched": true, "timed_out": false, "result": result}).into()); }
         let now = Instant::now();
-        if now >= deadline { return Ok(json!({"matched": false, "timed_out": true, "result": result})); }
+        if now >= deadline { return Ok(json!({"matched": false, "timed_out": true, "result": result}).into()); }
         std::thread::sleep(delay.min(deadline - now));
+        if !wanted() { return Err(LEFT.into()); }
         delay = (delay * 3 / 2).min(Duration::from_millis(250));
     }
 }
@@ -93,7 +57,7 @@ fn path_json(path: &[PathStep]) -> Value {
 
 /// Whether one reply reports the step done: not a refusal (those are errors), not a device command that
 /// answered false, not an unmet wait, not a run that stopped or failed while it was waited on.
-pub fn succeeded(result: &Value) -> bool {
+fn succeeded(result: &Value) -> bool {
     let Some(object) = result.as_object() else { return true };
     if ["result", "accepted", "matched", "reached"].iter().any(|key| object.get(*key) == Some(&Value::Bool(false))) { return false; }
     if object.get("timed_out") == Some(&Value::Bool(true)) { return false; }
@@ -120,59 +84,105 @@ fn bind(value: &Value, completed: &[Value]) -> Result<Value, String> {
     }
 }
 
-const BATCH_SECONDS: f64 = 30.0;
-
-fn batch(caller: &Caller, request: Batch) -> Result<Value, String> {
+pub fn batch(request: Batch, ask: Ask, wanted: Wanted) -> Result<Answer, String> {
     if !(1..=16).contains(&request.calls.len()) { return Err("batch takes 1 to 16 calls".into()); }
     for call in &request.calls {
-        if call.tool == "batch" { return Err("A batch cannot contain a batch".into()); }
-        if catalog::find(&call.tool).is_none() { return Err(format!("unknown tool {:?}", call.tool)); }
+        match catalog::find(&call.tool) {
+            None => return Err(format!("unknown tool {:?}", call.tool)),
+            Some(spec) if spec.answered != Answered::Program && call.tool != "wait_for" => return Err(format!("{} is not for a batch: call it by itself", call.tool)),
+            Some(_) => {}
+        }
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(BATCH_SECONDS);
-    let (mut results, mut replies) = (Vec::new(), Vec::new());
+    let (mut results, mut replies, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
     for (index, call) in request.calls.iter().enumerate() {
-        let outcome = bind(&Value::Object(call.arguments.clone().unwrap_or_default()), &replies).and_then(|arguments| {
-            // On its own thread: an expired deadline answers the batch while the call finishes.
-            let (sender, answer) = mpsc::channel();
-            let (inner, tool) = (caller.clone(), call.tool.clone());
-            std::thread::Builder::new().name("zlc-mcp-batch".into())
-                .spawn(move || { let _ = sender.send(inner.dispatch(&tool, arguments)); }).map_err(|error| error.to_string())?;
-            match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(reply) => reply.map(|output| output.json),
-                Err(_) => Err("The batch's 30 s ran out; this call may have started. Read the state before any retry.".into()),
-            }
+        if !wanted() { return Err(LEFT.into()); }
+        let answer = bind(&Value::Object(call.arguments.clone().unwrap_or_default()), &replies).and_then(|arguments| match call.tool.as_str() {
+            "wait_for" => wait_for(serde_json::from_value(arguments).map_err(|error| format!("invalid arguments for wait_for: {error}"))?, ask, wanted),
+            tool => ask(tool, arguments),
         });
-        let completed = match outcome {
-            Ok(result) => {
-                let mut ok = succeeded(&result);
-                if let Some(expect) = &call.expect {
-                    ok &= expect.iter().all(|(key, value)| result.get(key) == Some(value));
-                }
-                results.push(json!({"tool": call.tool, "result": result, "completed": ok}));
-                replies.push(result);
-                ok
+        let completed = match answer {
+            Ok(answer) => {
+                let completed = succeeded(&answer.reply) && call.expect.iter().flatten().all(|(key, value)| answer.reply.get(key) == Some(value));
+                results.push(json!({"tool": call.tool, "result": answer.reply, "completed": completed}));
+                replies.push(answer.reply);
+                pictures.extend(answer.pictures);
+                completed
             }
             Err(error) => { results.push(json!({"tool": call.tool, "error": error, "completed": false})); false }
         };
         if !completed {
-            return Ok(json!({"completed": false, "stopped_at": index, "results": results,
-                "note": "Earlier effects remain. Read this reply and the state; do not replay the whole batch."}));
+            return Ok(Answer { reply: json!({"completed": false, "stopped_at": index, "results": results,
+                "note": "Earlier effects remain. Read this reply and the state; do not replay the whole batch."}), pictures });
         }
     }
-    Ok(json!({"completed": true, "results": results}))
+    Ok(Answer { reply: json!({"completed": true, "results": results}), pictures })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
 
+    fn picture(panel: &Value) -> Value { json!({"mimeType": "image/png", "data": panel}) }
+
+    /// A program with a run that is done once it has been read three times.
+    fn asked<'a>(reads: &'a Cell<u32>, calls: &'a RefCell<Vec<String>>) -> impl Fn(&str, Value) -> Result<Answer, String> + 'a {
+        move |tool, arguments| {
+            calls.borrow_mut().push(tool.to_owned());
+            match tool {
+                "get_state" => { reads.set(reads.get() + 1); Ok(json!({"logic": [{"state": if reads.get() >= 3 { "completed" } else { "running" }}]}).into()) }
+                "start_node" => Ok(json!({"run": {"run": "scan#1"}}).into()),
+                "wait" if arguments["run"] == "scan#1" => Ok(json!({"timed_out": false, "reached": true, "run": {"state": "completed"}}).into()),
+                "get_panel_image" => Ok(Answer { reply: json!({"width": 2}), pictures: vec![picture(&arguments["panel"])] }),
+                _ => Err(format!("{tool} is refused: {arguments}")),
+            }
+        }
+    }
+
+    fn told<T: serde::de::DeserializeOwned>(value: Value) -> T { serde_json::from_value(value).unwrap() }
+
     #[test]
-    fn every_guide_topic_the_catalogue_names_exists() {
-        let topics: Vec<&str> = sections().map(|(name, _)| name).collect();
-        let named = catalog::find("guide").unwrap().input_schema()["properties"]["topic"]["description"].as_str().unwrap().to_owned();
-        for topic in &topics { assert!(named.contains(topic), "guide topic {topic} is not named in the guide command"); }
-        assert_eq!(topics[0], "overview");
-        assert!(sections().all(|(_, body)| !body.is_empty()));
+    fn a_wait_reads_until_the_field_is_so_or_nobody_waits() {
+        let (reads, calls) = (Cell::new(0), RefCell::new(Vec::new()));
+        let ask = asked(&reads, &calls);
+        let done = json!({"tool": "get_state", "path": ["logic", 0, "state"], "equals": "completed"});
+        let answer = wait_for(told(done.clone()), &ask, &|| true).unwrap().reply;
+        assert_eq!((answer["matched"].clone(), answer["result"]["logic"][0]["state"].clone(), reads.get()), (json!(true), json!("completed"), 3));
+        reads.set(0);
+        assert_eq!(wait_for(told(done), &ask, &|| false).unwrap_err(), LEFT);
+        assert_eq!(reads.get(), 1, "it is not read again for nobody");
+        let timed = wait_for(told(json!({"tool": "get_state", "path": ["logic", 0, "state"], "equals": "gone", "timeout_seconds": 0})), &ask, &|| true).unwrap().reply;
+        assert_eq!((timed["matched"].clone(), timed["timed_out"].clone()), (json!(false), json!(true)));
+        assert!(wait_for(told(json!({"tool": "get_state", "path": ["gone"], "equals": 1})), &ask, &|| true).unwrap_err().contains("no field [\"gone\"]"));
+        for tool in ["start_node", "wait", "wait_for", "batch", "guide", "nothing"] {
+            assert!(wait_for(told(json!({"tool": tool, "path": [], "equals": 1})), &ask, &|| true).unwrap_err().contains("is not one"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_batch_goes_on_while_each_call_is_done_and_somebody_waits() {
+        let (reads, calls) = (Cell::new(0), RefCell::new(Vec::new()));
+        let ask = asked(&reads, &calls);
+        let answer = batch(told(json!({"calls": [{"tool": "start_node", "arguments": {"node": "scan"}}, {"tool": "wait", "arguments": {"node": "scan", "run": {"$result": [0, "run", "run"]}}},
+            {"tool": "get_panel_image", "arguments": {"panel": "p"}}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["logic", 0, "state"], "equals": "completed"}}]})), &ask, &|| true).unwrap();
+        assert_eq!((answer.reply["completed"].clone(), answer.reply["results"].as_array().unwrap().len()), (json!(true), 4), "{}", answer.reply);
+        assert_eq!(answer.pictures, [picture(&json!("p"))], "a picture asked for on the way is there");
+        // It stops at what was refused, or is not as expected; what ran before is said.
+        let stopped = batch(told(json!({"calls": [{"tool": "get_panel_image", "arguments": {"panel": "p"}}, {"tool": "stop_all"}, {"tool": "get_state"}]})), &ask, &|| true).unwrap().reply;
+        assert_eq!((stopped["completed"].clone(), stopped["stopped_at"].clone(), stopped["results"].as_array().unwrap().len()), (json!(false), json!(1), 2), "{stopped}");
+        assert!(stopped["results"][1]["error"].as_str().unwrap().contains("refused"));
+        let unmet = batch(told(json!({"calls": [{"tool": "get_panel_image", "arguments": {}, "expect": {"width": 3}}, {"tool": "stop_all"}]})), &ask, &|| true).unwrap().reply;
+        assert_eq!(unmet["stopped_at"], 0);
+        // Nobody waits any more after the first call: the second is not made.
+        calls.borrow_mut().clear();
+        let left = Cell::new(2);
+        let wanted = || { left.set(left.get() - 1); left.get() > 0 };
+        assert_eq!(batch(told(json!({"calls": [{"tool": "start_node"}, {"tool": "start_node"}]})), &ask, &wanted).unwrap_err(), LEFT);
+        assert_eq!(*calls.borrow(), ["start_node"]);
+        for calls in [json!([]), json!([{"tool": "batch"}]), json!([{"tool": "guide"}]), json!([{"tool": "nothing"}])] {
+            assert!(batch(told(json!({"calls": calls})), &ask, &|| true).is_err());
+        }
     }
 
     #[test]

@@ -494,14 +494,13 @@ impl Builtin {
         }
         let (reply, answer) = std::sync::mpsc::channel();
         let arguments = params.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-        let call = crate::remote::RemoteCall { origin: Origin::Operator, name, params: arguments, reply };
+        let call = crate::remote::RemoteCall { origin: Origin::Operator, name: name.clone(), params: arguments, reply };
         let host = self.0.borrow().host.clone();
         let sent = (self.0.borrow().core)(call);
         match (sent, host) {
             (Ok(()), Some(host)) => {
                 let _ = std::thread::Builder::new().name("zlc-plugin-draft-core".into()).spawn(move || {
-                    let result = answer.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("the application did not answer".into()));
-                    host.respond(ticket, result.map(|output| output.json).map_err(refused));
+                    host.respond(ticket, crate::remote::answered(&name, &answer).map(|output| output.json).map_err(refused));
                 });
             }
             (Err(error), _) => self.respond(ticket, Err(error)),
@@ -567,14 +566,14 @@ impl Builtin {
                 let mut arguments = params.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
                 arguments["_run"] = json!(run);
                 arguments["_plugin_run"] = json!(hosted);
-                let call = crate::remote::RemoteCall { origin, name: params["command"].as_str().unwrap_or("").to_owned(), params: arguments, reply };
+                let name = params["command"].as_str().unwrap_or("").to_owned();
+                let call = crate::remote::RemoteCall { origin, name: name.clone(), params: arguments, reply };
                 let host = self.0.borrow().host.clone();
                 let sent = (self.0.borrow().core)(call);
                 match (sent, host) {
                     (Ok(()), Some(host)) => {
                         let _ = std::thread::Builder::new().name("zlc-plugin-core".into()).spawn(move || {
-                            let result = answer.recv_timeout(Duration::from_secs(900)).unwrap_or_else(|_| Err("the application did not answer".into()));
-                            host.respond(ticket, result.map(|output| output.json).map_err(refused));
+                            host.respond(ticket, crate::remote::answered(&name, &answer).map(|output| output.json).map_err(refused));
                         });
                     }
                     (Err(error), _) => self.respond(ticket, Err(error)),

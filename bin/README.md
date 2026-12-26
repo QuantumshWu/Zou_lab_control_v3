@@ -34,8 +34,8 @@ in. An engine still running is never replaced: the download waits in
   installation.exe's as `zlc-desktop --installer`), `zlc-pulse-server.exe` (the
   board on this computer, also the FPGA build's `fpga` command). The UI is served
   from `apps\desktop\ui`, whose compiled `dist\` is tracked in git.
-- `bin\ai\zlc-mcp.exe` (downloaded with the engine): for AI clients only (MCP over stdio,
-  `zlc-mcp --client-config claude`).
+- `bin\ai\zlc-mcp.exe` (downloaded with the engine): what an AI client starts to reach the
+  experiments running on this computer (`zlc-mcp --client-config claude` or `codex`).
 - `bin\scripts\*.bat`: every step for scripting and automation, the same
   `tools\*.ps1` installation.exe runs. Each runs from any folder and pauses on
   an error (set `ZLC_NO_PAUSE=1` for automation).

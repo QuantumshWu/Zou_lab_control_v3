@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zlc_bus::mcp::ToolOutput;
+use zlc_bus::door::ToolOutput;
 use zlc_core::control::{Origin, SafeActions, node_instance};
 use zlc_core::runtime::Runtime;
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost};

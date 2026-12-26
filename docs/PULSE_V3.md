@@ -161,7 +161,7 @@ still play.
 ## SAFE
 
 - The operator plays a pulse with no arming step, as in v2 (On Pulse, pulse play);
-  an MCP client does when the endpoint allows control (v2 `allow_control`). A run's
+  an AI client does so too, unless AI clients may only read. A run's
   `pulse_run`, `pulse_wait_done` and `pulse_stop` need the sequencer claimed by
   that run; the operator's need it free of other runs.
 - On connect the host registers the board's SAFE as Stop all's safe action for

@@ -1,7 +1,7 @@
 //! Every action a client can take, with its parameter schema, its purpose and
-//! whether it only reads. The window and remote (MCP/AI) clients submit the same
-//! commands through the same queue; nothing either can do is missing from the
-//! other's vocabulary.
+//! whether it only reads. The window and the AI clients submit the same commands
+//! through the same queue; nothing either can do is missing from the other's
+//! vocabulary.
 
 use std::collections::BTreeMap;
 
@@ -130,7 +130,7 @@ pub struct CloseExperiment {
 #[serde(deny_unknown_fields)]
 pub struct GuideTopic {
     /// overview (default), setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files,
-    /// recipes, lifetime, slm, errors; or type:<type_id> for that plugin type's descriptor.
+    /// recipes, lifetime, slm, errors.
     pub topic: Option<String>,
 }
 
@@ -166,7 +166,7 @@ pub struct Batch {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatchCall {
-    /// Any command but batch.
+    /// Any command but batch, guide and list_experiments.
     pub tool: String,
     pub arguments: Option<Map<String, Value>>,
     /// Top-level reply fields that must equal these values for the batch to go on.
@@ -1060,17 +1060,27 @@ pub struct PulseStep {
     pub delta: i64,
 }
 
+/// Who answers a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answered {
+    /// The program, through its door (door.rs).
+    Program,
+    /// `zlc-mcp`, by calls of the program (compose.rs).
+    Calls,
+    /// `zlc-mcp`, whichever program runs, or none (mcp.rs).
+    Entry,
+}
+
 /// What a command is, for every client.
 pub struct CommandSpec {
     pub name: &'static str,
     /// One line: what it does and when to use it.
     pub summary: &'static str,
-    /// Only reads: offered to every MCP client (v2 `allow_control` off offers only these).
+    /// Only reads: all that an AI client that may only look can call.
     pub read_only: bool,
     /// Answered from instrument state without entering the work queue.
     pub query: bool,
-    /// Composed by the MCP endpoint from other commands (or its own facts); the instrument never receives it.
-    pub endpoint: bool,
+    pub answered: Answered,
     schema: fn() -> Value,
     validate: fn(&Value) -> Result<(), String>,
 }
@@ -1092,22 +1102,23 @@ fn check<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<(), String> {
 
 macro_rules! command {
     ($name:literal, $ty:ty, read, $query:literal, $summary:literal) => {
-        CommandSpec { name: $name, summary: $summary, read_only: true, query: $query, endpoint: false, schema: schema::<$ty>, validate: check::<$ty> }
+        CommandSpec { name: $name, summary: $summary, read_only: true, query: $query, answered: Answered::Program, schema: schema::<$ty>, validate: check::<$ty> }
     };
     ($name:literal, $ty:ty, control, $query:literal, $summary:literal) => {
-        CommandSpec { name: $name, summary: $summary, read_only: false, query: $query, endpoint: false, schema: schema::<$ty>, validate: check::<$ty> }
+        CommandSpec { name: $name, summary: $summary, read_only: false, query: $query, answered: Answered::Program, schema: schema::<$ty>, validate: check::<$ty> }
     };
-    (endpoint $name:literal, $ty:ty, $read:literal, $summary:literal) => {
-        CommandSpec { name: $name, summary: $summary, read_only: $read, query: true, endpoint: true, schema: schema::<$ty>, validate: check::<$ty> }
+    ($answered:ident $name:literal, $ty:ty, $read:literal, $summary:literal) => {
+        CommandSpec { name: $name, summary: $summary, read_only: $read, query: true, answered: Answered::$answered, schema: schema::<$ty>, validate: check::<$ty> }
     };
 }
 
 /// The catalogue, in the order a reader learns it.
 pub static COMMANDS: &[CommandSpec] = &[
-    command!(endpoint "guide", GuideTopic, true,
-        "How the instrument's workflows go, by topic (start with overview); type:<type_id> is that plugin type's full descriptor. Changes nothing."),
-    command!(endpoint "health", Empty, true,
-        "Whether this endpoint and the instrument answer: pid, workspace, seconds since the instrument last answered, calls in flight, control. Answers even while the instrument is busy; not device readiness."),
+    command!(Entry "guide", GuideTopic, true,
+        "How the instrument's workflows go, by topic (start with overview). Changes nothing."),
+    command!(Entry "list_experiments", Empty, true,
+        "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
+        Starts nothing. Every other command goes to the one experiment running; with several, or for a Figure Viewer or Pulse Editor run by itself, name it with `experiment`."),
     command!("get_state", GetState, read, true,
         "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its axes, frame and computed fit), the pulse board, Figure Viewers, windows. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
@@ -1125,12 +1136,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
         "A workspace file: text a page of bytes at a time, a PNG/JPEG as an image, a Figure archive (.npz) as a summary of its datasets, sections and members."),
-    command!(endpoint "wait_for", WaitFor, true,
+    command!(Calls "wait_for", WaitFor, true,
         "Re-read a read command until one field of its reply equals a value, at most timeout_seconds; answers matched or timed_out with the last reply."),
-    command!(endpoint "batch", Batch, false,
-        "Run already-decided commands in order (at most 16, 30 s); stops at the first error, refusal, unmet wait or unmet expect; earlier effects stay."),
+    command!(Calls "batch", Batch, false,
+        "Run already-decided commands in order (at most 16); stops at the first error, refusal, unmet wait or unmet expect; earlier effects stay."),
     command!("close_experiment", CloseExperiment, control, false,
-        "Close the experiment as the window's close button does: stop every run, close the devices, end this endpoint."),
+        "Close the experiment as the window's close button does: stop every run, close the devices, end the program."),
     command!("show_window", ShowWindow, control, false,
         "Show a window in front by the name get_state windows lists it under (devices, task-console, figure-viewer-<n>, control:<device>, review:<node>, ...); answers once it is on screen -- a window just made once its page has drawn its first whole state (a control: its device read) -- or with an error if it closes or is hidden first."),
     command!("open_recorded_pulse", OpenRecordedPulse, control, false,
@@ -1302,7 +1313,8 @@ pub fn instructions() -> String {
         "ZLC v3 runs a neutral-atom experiment: devices, Pulse timing, camera and waveform acquisition, Calibration, \
          Occupancy, Frame Survival, Derive, Seamless Scan, SLM tasks, live plot/facet/fit panels and saved Figure \
          archives. The window and you send the same commands: what you do shows on screen, the operator's edits show \
-         in get_state.\nStart with guide (topic overview) and list_plugins; neither needs devices. The workspace's \
+         in get_state.\nCalls go to the experiment running on this computer; when several run, list_experiments names \
+         them and `experiment` in a call says which.\nStart with guide (topic overview) and list_plugins. The workspace's \
          EXPERIMENT_CONTEXT.md (read_file), when present, holds this apparatus's settings.\nAddress logic nodes by \
          node_id; name is the operator's label and may change. Signals are @logic/<node_id>/<output>.\nThe native \
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \

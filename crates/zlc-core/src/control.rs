@@ -1,10 +1,9 @@
 //! Who sent a command, and what Stop all makes safe.
 //!
-//! The operator at the window and a remote (MCP/AI) client send the same
-//! commands; whether a remote client may change anything is the endpoint's one
-//! switch (v2 `allow_control`), not a property of the instrument. Outputs
-//! register how they go safe; Stop all runs every one of them and is never
-//! refused.
+//! The operator at the window and an AI client send the same commands; whether
+//! the client may change anything is decided where its commands come in
+//! (`zlc_bus::door`), not a property of the instrument. Outputs register how
+//! they go safe; Stop all runs every one of them and is never refused.
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -579,7 +579,7 @@ const OVERDUE_GRACE: Duration = Duration::from_secs(5);
 /// The key of the one plugin process every type shares unless it is `isolated`.
 const SHARED: &str = "plugins";
 
-/// An instance is named as its apparatus or board names it; only its commands' tool names are spelled for MCP.
+/// An instance is named as its apparatus or board names it.
 fn named(instance: &str) -> Result<(), CallError> {
     if instance.is_empty() { Err(CallError::new(ErrorKind::Invalid, "An instance needs a name")) } else { Ok(()) }
 }

@@ -40,7 +40,6 @@ pub fn local_root() -> PathBuf {
 }
 
 /// One subfolder of [`local_root`]: `webview2` (the windows' browser profile),
-/// `mcp` (the MCP token and this checkout's running-instrument records),
 /// `logs` (zlc-desktop's output when nobody redirected it),
 /// `vivado` (the pulse server's JTAG session), and the plugins' `simulation`,
 /// `slm_gpu_cache` and `cupy` caches.

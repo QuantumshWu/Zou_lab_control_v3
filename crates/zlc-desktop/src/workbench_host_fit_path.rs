@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use zlc_bus::mcp::ToolOutput;
+use zlc_bus::door::ToolOutput;
 use zlc_core::control::SafeActions;
 use zlc_plugin_host::HostConfig;
 

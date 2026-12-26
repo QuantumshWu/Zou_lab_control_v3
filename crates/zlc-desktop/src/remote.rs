@@ -1,24 +1,22 @@
-//! Remote (MCP/AI) clients on the instrument's one command queue.
+//! AI clients on the instrument's one command queue.
 //!
-//! A tool call becomes the same command event the window sends, marked with
-//! its origin; the window's validation, queue and completion
-//! path then run unchanged, and the call is answered when the instrument
-//! state reports that request settled. Queries are answered from the accepted
-//! state, the runtime and the last accepted front of each panel.
+//! A call that comes through the door (`zlc_bus::door`) becomes the same command
+//! event the window sends, marked with its origin; the window's validation, queue
+//! and completion path then run unchanged, and the call is answered when the
+//! instrument state reports that request settled. Queries are answered from the
+//! accepted state, the runtime and the last accepted front of each panel.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use zlc_bus::catalog::{GetState, StateSection};
-use zlc_bus::mcp::{self, Host, ToolOutput};
+use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows;
 use zlc_core::runtime::Runtime;
 use zlc_core::schema::{DatasetSchema, DomainRole};
-
 
 /// First request id given to remote commands; the window counts up from 1.
 pub const FIRST_REMOTE_REQUEST: u64 = 8_000_000_000_000_000;
@@ -28,6 +26,11 @@ pub type Reply = mpsc::Sender<Result<ToolOutput, String>>;
 /// One tool call travelling into the event loop.
 pub struct RemoteCall { pub origin: Origin, pub name: String, pub params: Value, pub reply: Reply }
 
+/// What the application answers the call `name`, however long that takes: whoever asked decides how long to wait.
+pub fn answered(name: &str, answer: &mpsc::Receiver<Result<ToolOutput, String>>) -> Result<ToolOutput, String> {
+    answer.recv().unwrap_or_else(|_| Err(format!("{name} was dropped without an answer; whether it was done is not known: read the state before doing it again.")))
+}
+
 /// The longest a wait may watch (v2 `lab_wait`).
 pub const WAIT_SECONDS: f64 = 1800.0;
 
@@ -35,8 +38,9 @@ pub const WAIT_SECONDS: f64 = 1800.0;
 struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime }
 
 impl Host for DesktopHost {
-    fn identity(&self) -> Value {
-        json!({"workspace": self.root, "service": if self.ending.load(Ordering::Acquire) { "closing" } else { "running" }})
+    fn identity(&self) -> Map<String, Value> {
+        let closing = self.ending.load(Ordering::Acquire).then(|| ("closing".to_owned(), json!(true)));
+        [("workspace".to_owned(), json!(self.root))].into_iter().chain(closing).collect()
     }
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
         // Files, signal pages and the plot tables are read here, never on the window's turn.
@@ -48,46 +52,16 @@ impl Host for DesktopHost {
             _ => {}
         }
         let (reply, answer) = mpsc::channel();
-        let limit = if name == "wait" {
-            params["timeout_seconds"].as_f64().unwrap_or(30.0).clamp(0.0, WAIT_SECONDS) + 10.0
-        } else { 900.0 };
         (self.send.lock().map_err(|_| "instrument is shutting down")?)(RemoteCall { origin, name: name.to_owned(), params, reply })?;
-        answer.recv_timeout(Duration::from_secs_f64(limit))
-            .map_err(|_| format!("the instrument did not answer {name} within {limit:.0} s"))?
+        answered(name, &answer)
     }
 }
 
-/// Start the loopback endpoint and record where it is, its token and whether
-/// clients may change anything (`control`, v2 `control_enabled`).
-pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
-                      -> Result<(mcp::Server, PathBuf), String> {
-    // The token and this instrument's connection record, in the checkout's .local\mcp.
-    let directory = zlc_bus::proxy::records_directory();
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let record = directory.join("mcp.json");
-    // The token is kept across launches so a registered client keeps working;
-    // deleting the file revokes every client.
-    let token = std::fs::read_to_string(&record).ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value["token"].as_str().map(str::to_owned))
-        .filter(|token| token.len() >= 32)
-        .unwrap_or_else(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
-    let port: u16 = std::env::var("ZLC_V3_MCP_PORT").ok().and_then(|text| text.parse().ok()).unwrap_or(8767);
-    let workspace = root.display().to_string();
-    let host: Arc<dyn Host> = Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime });
-    let server = mcp::serve(host.clone(), control, port, token.clone())
-        .or_else(|_| mcp::serve(host, control, 0, token.clone()))
-        .map_err(|error| format!("MCP endpoint: {error}"))?;
-    let url = format!("http://{}/mcp", server.address);
-    std::fs::write(&record, serde_json::to_string_pretty(&json!({"url": url, "token": token, "pid": std::process::id(), "control_enabled": control,
-        "register": format!("claude mcp add --transport http zlc {url} --header \"Authorization: Bearer {token}\""),
-        "register_any": "zlc-mcp --client-config claude (one entry point for every experiment running on this computer)"})).unwrap())
-        .map_err(|error| error.to_string())?;
-    // This instrument among the others running on this computer (zlc-mcp lists them); removed at exit.
-    let connection = directory.join(format!("connection-{}-{}.json", std::process::id(), server.address.port()));
-    std::fs::write(&connection, serde_json::to_string_pretty(&json!({"url": url, "token": token, "pid": std::process::id(),
-        "workspace": workspace, "control_enabled": control})).unwrap()).map_err(|error| error.to_string())?;
-    Ok((server, connection))
+/// Open this program's door to AI clients; `control`: whether they may change anything.
+pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
+                 -> Result<(), String> {
+    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime }), control)
+        .map_err(|error| format!("The door for AI clients: {error}"))
 }
 
 /// A remote client's relative file paths are the workspace's (v2: workspace-relative), as the workbench reads its own.
