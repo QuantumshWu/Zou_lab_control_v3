@@ -18,8 +18,7 @@ from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, NodeKind, No
 FRAMES = DatasetOutputDeclaration("frames", "camera.frames")
 SCHEMA = AuthoringSchema((
     AuthoringField("path", "str", "Fixture NPZ", "", required=True),
-    # Followers subscribe from the current event on: the first cycle is held so
-    # they can join before the rest arrives.
+    # For a test whose processors are started while this one runs.
     AuthoringField("hold_seconds", "float", "Hold after the first cycle", 0.0, minimum=0.0),
 ))
 
