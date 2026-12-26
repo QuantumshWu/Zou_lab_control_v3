@@ -97,10 +97,11 @@ A call reaches the program through its door (`crates/zlc-bus/src/door.rs`), the 
 `\\.\pipe\zou-lab-control.<kind>.<process number>`. It is there while the program is, for this
 Windows user on this computer alone; there is no port, no token and no file about what runs.
 `list_experiments` names what runs: `experiment` (the number), `kind`, `workspace`, what
-clients may do, and whether it answers its callers. A call goes to the only experiment
-running; with several, or for a Figure Viewer or a Pulse Editor run by itself, it names one:
-`experiment`. A program that ends over a call is told to the client as that: what became of
-the call is not known, and the state is to be read before it is made again.
+clients may do, and whether it answers its callers. Every other call but `guide` says which
+program it is for, `experiment`; one that says none, or one no longer running, is refused with
+what runs now. So a call never reaches a program its caller did not mean: another workspace's,
+or one started since. A program that ends over a call is told to the client as that: what became
+of the call is not known, and the state is to be read before it is made again.
 
 Every catalogue command is a tool. What a client needs to know is said in the replies, as
 text, a picture beside it (`get_panel_image`: exactly the shown pixels), for that is what every

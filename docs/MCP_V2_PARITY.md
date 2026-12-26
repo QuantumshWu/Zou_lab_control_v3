@@ -54,7 +54,7 @@ v2, with the reason).
 | `lab_batch(calls ≤16, 30 s)` | Already-decided calls in order with `expect`; `{"$result": [i, ...path]}` reads an earlier reply; stops at the first error/refusal/unmet wait; no rollback or replay. | `batch {calls}`: the same rules over the catalogue (control class). | added |
 | `lab_handles`, `lab_api`, `lab_call`, `lab_intent` (developer profile) | Reflection over the live Python owners' public methods and Qt signals. | — | different: v3 has no second path (WORKBENCH_COMMANDS §8.2); every owner action is a schema'd command, device methods a plugin declares are run by `device_command` |
 | proxy `lab_connections` | List this workspace's running experiments and which are live, without tokens. | `list_experiments`: every program running on this computer. | added |
-| proxy `lab_connect(connection)` | Attach the AI connection to one running experiment; tool list changes. | — | different: nothing is attached to. A call is for the only experiment running, or names one with `experiment`; the tools are the same whichever runs. |
+| proxy `lab_connect(connection)` | Attach the AI connection to one running experiment; tool list changes. | — | different: nothing is attached to. Every call names the program it is for, `experiment`; the tools are the same whichever runs. |
 | `--client-config codex/claude` | Print the client registration. | `zlc-mcp --client-config claude/codex`. | added |
 | `--tools operator/developer` | Two tool profiles. | One profile. | different: no reflection tools to hide |
 

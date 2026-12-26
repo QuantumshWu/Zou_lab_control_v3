@@ -26,10 +26,10 @@ with `wait {node, until}`, `wait_for` (a field of a read command equals a value)
 is lost or uncertain, read the state before doing anything again; never repeat a Start, Fire or Apply on a
 guess. `batch` runs steps you have already decided, in order, and stops at the first refusal.
 
-Which experiment. Every call goes to the ZLC running on this computer; none is attached to, and none is
-started by a call. `list_experiments` names what runs: `experiment` (its number), `kind`, `workspace`, whether you
-may operate it or only look. With several experiments running, or for a Figure Viewer or Pulse Editor run by itself,
-give `experiment` with each call.
+Which experiment. `list_experiments` names the programs that run on this computer: `experiment` (its number), `kind`
+(an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`, whether you may operate it or only
+look. Every other call but `guide` gives that number, `experiment`: the program it is for. No call starts a program.
+A number that no longer runs is refused, naming what does: ZLC was closed or started anew, so read the state again.
 
 Topics: setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files, recipes,
 lifetime, slm, errors.

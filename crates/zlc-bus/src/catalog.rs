@@ -1101,7 +1101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "How the instrument's workflows go, by topic (start with overview). Changes nothing."),
     command!(Entry "list_experiments", Empty, true,
         "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
-        Starts nothing. Every other command goes to the one experiment running; with several, or for a Figure Viewer or Pulse Editor run by itself, name it with `experiment`."),
+        Starts nothing. Every other tool but guide takes that number as `experiment`: the program the call is for."),
     command!("get_state", GetState, read, true,
         "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its axes, frame and computed fit), the pulse board, Figure Viewers, windows. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
@@ -1292,8 +1292,8 @@ pub fn instructions() -> String {
         "ZLC v3 runs a neutral-atom experiment: devices, Pulse timing, camera and waveform acquisition, Calibration, \
          Occupancy, Frame Survival, Derive, Seamless Scan, SLM tasks, live plot/facet/fit panels and saved Figure \
          archives. The window and you send the same commands: what you do shows on screen, the operator's edits show \
-         in get_state.\nCalls go to the experiment running on this computer; when several run, list_experiments names \
-         them and `experiment` in a call says which.\nStart with guide (topic overview) and list_plugins. The workspace's \
+         in get_state.\nlist_experiments names the programs running on this computer; every call says which it is for, \
+         `experiment`.\nStart with guide (topic overview) and list_plugins. The workspace's \
          EXPERIMENT_CONTEXT.md (read_file), when present, holds this apparatus's settings.\nAddress logic nodes by \
          node_id; name is the operator's label and may change. Signals are @logic/<node_id>/<output>.\nThe native \
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \

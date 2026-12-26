@@ -2,9 +2,9 @@
 //! Protocol on stdin and stdout, a JSON message a line.
 //!
 //! It keeps nothing from one call to the next. The tools are the catalogue's,
-//! the same whichever program runs, or none; a call is for the program it names,
-//! or for the only experiment running (door.rs). All that a client's model needs
-//! to know stands in the replies, as text: the one thing every client passes on.
+//! the same whichever program runs, or none; a call is for the program it names
+//! (door.rs). All that a client's model needs to know stands in the replies, as
+//! text: the one thing every client passes on.
 //!
 //! In the protocol's revision 2026-07-28 each request says itself which client
 //! makes it; the earlier ones begin with `initialize`. Both are answered in one
@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{self, Answered, COMMANDS, CommandSpec, GuideTopic};
 use crate::compose::{self, Answer, Wanted};
-use crate::door::{self, Found, Kind, Lost};
+use crate::door::{self, Found, Lost};
 use crate::guide;
 
 const REVISION: &str = "2026-07-28";
@@ -85,7 +85,7 @@ impl Entry {
                 _ => { told::<catalog::Empty>(spec, arguments)?; json!({"experiments": self.experiments()}) }
             }.into());
         }
-        let door = self.meant(arguments.remove(EXPERIMENT))?;
+        let door = self.named(arguments.remove(EXPERIMENT))?;
         let ask = |tool: &str, arguments: Value| asked(&door, client, tool, arguments);
         match spec.name {
             "wait_for" => compose::wait_for(told(spec, arguments)?, &ask, wanted),
@@ -94,20 +94,14 @@ impl Entry {
         }
     }
 
-    /// The program a call is for: the one it names, or the only experiment running.
-    fn meant(&self, named: Option<Value>) -> Result<Found, String> {
-        let mut found = door::found(&self.doors);
-        let why = match named.filter(|named| !named.is_null()) {
-            Some(named) => { found.retain(|door| named == door.number); format!("No experiment {named} is running") }
-            None => {
-                found.retain(|door| door.kind == Kind::Experiment);
-                (if found.is_empty() { "No experiment is running on this computer (its operator starts ZLC)" } else { "Several experiments are running: name one with `experiment`" }).to_owned()
-            }
-        };
-        <[Found; 1]>::try_from(found).map(|[door]| door).map_err(|_| {
-            let running: Vec<String> = self.experiments().iter().map(|row| format!("{} ({}, {})", row[EXPERIMENT], row["kind"].as_str().unwrap_or_default(), row["workspace"].as_str().unwrap_or("not answering"))).collect();
-            format!("{why}. Nothing was done. Running now: {}.", if running.is_empty() { "none".to_owned() } else { running.join(", ") })
-        })
+    /// The program a call names. One that names none is refused, however few run: the one running now need not be
+    /// the one the caller has in mind (that has ended, and another workspace's runs).
+    fn named(&self, number: Option<Value>) -> Result<Found, String> {
+        let number = number.unwrap_or_default();
+        if let Some(door) = door::found(&self.doors).into_iter().find(|door| number == door.number) { return Ok(door); }
+        let why = if number.is_null() { "Say which experiment this is for: `experiment`, its number".to_owned() } else { format!("No experiment {number} is running") };
+        let running: Vec<String> = self.experiments().iter().map(|row| format!("{} ({}, {})", row[EXPERIMENT], row["kind"].as_str().unwrap_or_default(), row["workspace"].as_str().unwrap_or("not answering"))).collect();
+        Err(format!("{why}. Nothing was done. Running now: {}.", if running.is_empty() { "none (its operator starts ZLC)".to_owned() } else { running.join(", ") }))
     }
 
     /// What each program running says of itself; one that says nothing in time is named all the same.
@@ -136,7 +130,11 @@ impl Entry {
 /// A command as the client's model reads it.
 fn tool(spec: &CommandSpec) -> Value {
     let mut schema = spec.input_schema();
-    if spec.answered != Answered::Entry { schema["properties"][EXPERIMENT] = json!({"type": "integer"}); }
+    if spec.answered != Answered::Entry {
+        schema["properties"][EXPERIMENT] = json!({"type": "integer"});
+        if schema["required"].is_null() { schema["required"] = json!([]); }
+        schema["required"].as_array_mut().expect("a list").push(json!(EXPERIMENT));
+    }
     json!({"name": spec.name, "description": spec.summary, "inputSchema": schema, "annotations": {"readOnlyHint": spec.read_only}})
 }
 
@@ -227,7 +225,7 @@ mod tests {
     use zlc_core::control::Origin;
 
     use super::*;
-    use crate::door::{Host, ToolOutput, open, tests::doors};
+    use crate::door::{Host, Kind, ToolOutput, open, tests::doors};
 
     /// A program that names its workspace in every reply, and whose run takes its time.
     struct Bench(&'static str);
@@ -247,22 +245,20 @@ mod tests {
     fn refusal(answer: &Value) -> &str { assert_eq!(answer["isError"], true, "{answer}"); answer["content"][0]["text"].as_str().unwrap() }
 
     #[test]
-    fn a_call_is_for_the_program_it_names_or_the_only_experiment_running() {
-        let doors = doors("meant");
+    fn a_call_is_for_the_program_it_names() {
+        let doors = doors("named");
         let entry = Entry::new(&doors);
         assert_eq!(reply(&call(&entry, "list_experiments", json!({}))), json!({"experiments": []}));
         assert!(reply(&call(&entry, "guide", json!({})))["content"].as_str().unwrap().contains("node_id"), "the guide needs no program");
-        assert_eq!(refusal(&call(&entry, "get_state", json!({}))), "No experiment is running on this computer (its operator starts ZLC). Nothing was done. Running now: none.");
-        // A Figure Viewer by itself is no experiment: it is asked by its number alone.
-        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), true).unwrap();
-        assert!(refusal(&call(&entry, "get_state", json!({}))).ends_with("Running now: 5 (figure-viewer, C:/figures)."));
+        assert_eq!(refusal(&call(&entry, "get_state", json!({}))), "Say which experiment this is for: `experiment`, its number. Nothing was done. Running now: none (its operator starts ZLC).");
+        // With one running too: it need not be the one the caller has in mind.
         open(&doors, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), true).unwrap();
-        assert_eq!(reply(&call(&entry, "get_state", json!({"node": "scan"}))), json!({"bench": "C:/lab", "tool": "get_state", "params": {"node": "scan"}, "origin": "remote client 'mcp-client'"}));
-        assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 5})))["bench"], "C:/figures");
-        // Two of them: a call has to say which.
+        assert!(refusal(&call(&entry, "stop_all", json!({}))).ends_with("Nothing was done. Running now: 7 (experiment, C:/lab)."));
+        assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 7, "node": "scan"}))), json!({"bench": "C:/lab", "tool": "get_state", "params": {"node": "scan"}, "origin": "remote client 'mcp-client'"}));
+        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), true).unwrap();
         open(&doors, Kind::Experiment, 9, Arc::new(Bench("C:/other")), false).unwrap();
-        assert_eq!(refusal(&call(&entry, "stop_all", json!({}))), "Several experiments are running: name one with `experiment`. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
-        assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))).starts_with("No experiment 8 is running."));
+        assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 5})))["bench"], "C:/figures");
+        assert_eq!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))), "No experiment 8 is running. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
         assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("--mcp-read-only"));
         let steps = reply(&call(&entry, "batch", json!({"experiment": 9, "calls": [{"tool": "get_state"}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["bench"], "equals": "C:/other"}}, {"tool": "stop_all"}]})));
         assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["matched"].clone()), (json!(2), json!(true)), "{steps}");
@@ -288,12 +284,12 @@ mod tests {
             assert!(begun["instructions"].as_str().unwrap().contains("list_experiments"));
         }
         assert_eq!(ask("ping", Value::Null).unwrap(), json!({}));
-        assert_eq!(reply(&ask("tools/call", json!({"name": "get_state"})).unwrap())["origin"], "remote client 'assistant'");
+        assert_eq!(reply(&ask("tools/call", json!({"name": "get_state", "arguments": {"experiment": 3}})).unwrap())["origin"], "remote client 'assistant'");
         // Since: each request says who asks, in which revision.
         let meta = |revision: &str| json!({"io.modelcontextprotocol/protocolVersion": revision, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "codex"}});
         let found = ask("server/discover", json!({"_meta": meta(REVISION)})).unwrap();
         assert_eq!((found["resultType"].clone(), found["supportedVersions"].clone(), found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].clone()), (json!("complete"), json!([REVISION]), json!("zlc-mcp")));
-        let image = ask("tools/call", json!({"_meta": meta(REVISION), "name": "get_panel_image", "arguments": {"panel": "p"}})).unwrap();
+        let image = ask("tools/call", json!({"_meta": meta(REVISION), "name": "get_panel_image", "arguments": {"experiment": 3, "panel": "p"}})).unwrap();
         assert_eq!(reply(&image)["origin"], "remote client 'codex'");
         assert_eq!((image["content"][1].clone(), image["resultType"].clone()), (json!({"type": "image", "mimeType": "image/png", "data": "iVBORw=="}), json!("complete")));
         assert!(image.get("structuredContent").is_none(), "with it, a client drops the picture");
@@ -302,9 +298,10 @@ mod tests {
         for (method, params, code) in [("resources/list", json!({}), -32601), ("tools/call", json!({"name": "stop_everything"}), -32602), ("tools/call", json!({"name": "get_state", "arguments": [1]}), -32602)] {
             assert_eq!(ask(method, params).unwrap_err()["code"], code, "{method}");
         }
-        // The tools are all there, whatever runs; each but those answered here can name its program.
+        // The tools are all there, whatever runs; each but those answered here names its program.
         let listed = ask("tools/list", json!({})).unwrap()["tools"].as_array().unwrap().clone();
-        let here: Vec<&str> = listed.iter().filter(|tool| tool["inputSchema"]["properties"]["experiment"].is_null()).map(|tool| tool["name"].as_str().unwrap()).collect();
+        let names = |tool: &Value| tool["inputSchema"]["properties"]["experiment"]["type"] == "integer" && tool["inputSchema"]["required"].as_array().is_some_and(|required| required.contains(&json!("experiment")));
+        let here: Vec<&str> = listed.iter().filter(|tool| !names(tool)).map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!((listed.len(), here), (COMMANDS.len(), vec!["guide", "list_experiments"]));
         assert!(listed.iter().all(|tool| tool["annotations"]["readOnlyHint"] == catalog::find(tool["name"].as_str().unwrap()).unwrap().read_only));
     }
@@ -341,10 +338,10 @@ mod tests {
         };
         send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         send("");
-        send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"node":"scan"}}}"#);
-        send(r#"{"jsonrpc":"2.0","id":"two","method":"tools/call","params":{"name":"wait","arguments":{"node":"scan"}}}"#);
+        send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"experiment":3,"node":"scan"}}}"#);
+        send(r#"{"jsonrpc":"2.0","id":"two","method":"tools/call","params":{"name":"wait","arguments":{"experiment":3,"node":"scan"}}}"#);
         send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"two","reason":"enough"}}"#);
-        send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stop_all"}}"#);
+        send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stop_all","arguments":{"experiment":3}}}"#);
         // The stop is answered while the waits go on; the one taken back never is.
         assert_eq!([next()["id"].clone(), next()["id"].clone()], [json!(3), json!(1)]);
         for (line, id, code) in [("{", Value::Null, -32700), ("[]", Value::Null, -32600), (r#"{"jsonrpc":"2.0","id":4}"#, json!(4), -32600), (r#"{"id":5,"method":"nothing"}"#, json!(5), -32601)] {
