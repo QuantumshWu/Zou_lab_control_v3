@@ -25,9 +25,14 @@ pub struct Draft {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instance { Opening, Open, Failed(String) }
 
-/// A start that waits for the runs holding its devices (or its own last run) to end.
+/// A start that waits for the runs holding its devices (or its own last run) to end, `frozen` what it was accepted with.
 #[derive(Clone, Debug)]
-pub struct PendingStart { pub origin: String, pub acquisition: Option<(String, u64, String)>, pub prepared: Option<String> }
+pub struct PendingStart { pub frozen: Frozen, pub origin: String, pub acquisition: Option<(String, u64, String)>, pub prepared: Option<String> }
+
+/// A processor started on a source that comes and goes keeps following it: the order the plugin host does it by, what
+/// each run of it is started with, and the configuration that is of.
+#[derive(Clone, Debug)]
+pub struct Following { pub order: u64, pub spec: RunSpec, pub frozen: Frozen }
 
 pub struct Node {
     pub id: String,
@@ -41,16 +46,11 @@ pub struct Node {
     pub check: u64,
     /// The check of the operator's last Check: nothing asked before it stands for it.
     pub rechecked: u64,
-    /// The configuration the current run, follow or pending start uses.
-    pub running: Option<Draft>,
-    /// The answers that configuration was started with.
-    pub frozen: Option<Frozen>,
     /// The current, else the last, run.
     pub run: Option<String>,
     /// A refused Start or a failed run; cleared by the next draft change.
     pub error: Option<String>,
-    /// A processor started on a source that comes and goes keeps following it: the order the plugin host does it by, and what each run of it is started with.
-    pub follow: Option<(u64, RunSpec)>,
+    pub follow: Option<Following>,
     pub pending: Option<PendingStart>,
     pub preparing: Option<u64>,
     pub removing: bool,
@@ -119,7 +119,7 @@ impl Node {
     /// catalogue's) until its own process answers its draft.
     pub(crate) fn new(id: String, name: String, type_id: String, draft: Draft, auto_preview: bool, descriptor: Option<&TypeDescriptor>) -> Self {
         let answers = descriptor.map(|item| item.node().answers.iter().map(|(query, answer)| (query.clone(), ((0, 0), Ok(answer.clone())))).collect()).unwrap_or_default();
-        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, running: None, frozen: None, run: None, error: None, follow: None,
+        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, run: None, error: None, follow: None,
                pending: None, preparing: None, removing: false, preview_panels: BTreeMap::new(), instance: Instance::Opening, answers, asks: BTreeMap::new(), resources: Map::new(), resource_issues: Vec::new(),
                missing_artifacts: Vec::new(), reading: None, start_reading: None, start_read: None, start_after_check: None }
     }
@@ -346,6 +346,13 @@ impl Workbench {
     /// The node's current run, if it has not ended.
     pub(crate) fn active_run(&self, node: &Node) -> Option<&Run> { node.run.as_deref().and_then(|id| self.run(id)).filter(|run| !run.terminal()) }
 
+    /// What the node runs by: the start that waits for its turn, else its following, else the run it is in. On saved
+    /// data what completed last stands as the configuration it came from: an edit reads "edited" until it runs again.
+    fn configured<'a>(&'a self, node: &'a Node) -> Option<&'a Frozen> {
+        let run = || node.run.as_deref().and_then(|id| self.run(id)).filter(|run| !run.terminal() || !self.follows_sources && run.state == "completed");
+        node.pending.as_ref().map(|pending| &pending.frozen).or_else(|| node.follow.as_ref().map(|following| &following.frozen)).or_else(|| run().map(|run| &run.frozen))
+    }
+
     /// The Task that has the board (v2 task takeover): running, or accepted and waiting to start.
     pub(crate) fn active_task(&self) -> Option<&Node> {
         self.nodes.iter().find(|node| (self.active_run(node).is_some() || node.starting())
@@ -359,7 +366,7 @@ impl Workbench {
         while let Some(id) = pending.pop() {
             let Some(node) = self.node(&id).filter(|_| allowed.insert(id.clone())) else { continue };
             let Some(descriptor) = self.catalog.get(&node.type_id) else { continue };
-            let draft = node.running.as_ref().unwrap_or(&node.draft);
+            let draft = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
             let effective = fields::effective(&descriptor.parameters, &draft.values);
             let acquisition = descriptor.node().acquisition_input.as_ref().filter(|field| descriptor.parameters.iter()
                 .find(|item| &item.name == *field).is_none_or(|item| fields::enabled(item, &effective)));
@@ -1097,8 +1104,10 @@ impl Workbench {
 
     pub(crate) fn revert_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
         self.task_gate("changing a logic draft")?;
+        let node = self.node(id).ok_or_else(|| format!("No logic node {id:?}"))?;
+        let running = self.configured(node).map(|frozen| frozen.draft.clone())
+            .ok_or_else(|| format!("{} is not running; there is no running configuration to return to", node.name))?;
         let node = self.node_mut(id)?;
-        let running = node.running.clone().ok_or_else(|| format!("{} is not running; there is no running configuration to return to", node.name))?;
         let before = node.revision;
         if node.draft != running {
             let moved = changed_fields(&node.draft.values, &running.values);
@@ -1298,7 +1307,7 @@ impl Workbench {
         let reopened = self.reopen_failed(id);
         let node = self.node(id).unwrap();
         let signals = host.signals();
-        let running = acquisition.as_ref().and(node.running.clone());
+        let running = acquisition.as_ref().and(self.configured(node)).cloned();
         if running.is_none() || reopened {
             let issues = self.issues_from(node, &signals, Some(from), host);
             // The plugin has not answered for this draft yet: Start once it has.
@@ -1317,9 +1326,7 @@ impl Workbench {
             }
         }
         let node = self.node(id).unwrap();
-        let frozen = if let Some(draft) = running {
-            node.frozen.as_ref().filter(|frozen| frozen.draft == draft).cloned().ok_or("the running configuration is missing")?
-        } else {
+        let frozen = if let Some(running) = running { running } else {
             let values = self.draft_values(node);
             // Start is a boundary at which named files are read again: off the turn, the Start
             // waiting for them as it waits for the draft's check.
@@ -1395,25 +1402,24 @@ impl Workbench {
         self.stop_run_of(id, RESTARTED, by.as_deref(), host);
         for holder in holders { self.stop_run_of(&holder, "another start needs its devices", by.as_deref(), host); }
         let node = self.node_mut(id).unwrap();
-        node.error = None; node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen);
-        node.pending = Some(PendingStart { origin, acquisition, prepared: Some(token) });
+        node.error = None;
+        node.pending = Some(PendingStart { frozen, origin, acquisition, prepared: Some(token) });
     }
 
     fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
 
     /// The node follows its source from now on: the plugin host runs it on each run of that, and says so (`run_followed`).
     fn follow_source(&mut self, id: &str, pending: PendingStart) -> Result<(), String> {
-        let frozen = self.node(id).and_then(|node| node.frozen.as_ref()).ok_or("the accepted configuration is missing")?;
-        let spec = self.run_spec(id, frozen, &pending.origin)?;
+        let spec = self.run_spec(id, &pending.frozen, &pending.origin)?;
         let order = self.plugins.follow(&RunSpec { prepared: pending.prepared, ..spec.clone() })?;
-        self.node_mut(id)?.follow = Some((order, spec));
+        self.node_mut(id)?.follow = Some(Following { order, spec, frozen: pending.frozen });
         Ok(())
     }
 
     /// The node a node reads: by the Start under way, else as it runs or is drafted.
     fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> {
         let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
-        let draft = starting.or(node.running.as_ref().filter(|_| node.start_after_check.is_none())).unwrap_or(&node.draft);
+        let draft = starting.or_else(|| self.configured(node).filter(|_| node.start_after_check.is_none()).map(|frozen| &frozen.draft)).unwrap_or(&node.draft);
         self.producer(&draft.source_signal, host)
     }
 
@@ -1438,16 +1444,14 @@ impl Workbench {
     }
 
     /// The source a node starting on saved data waits for yet: a region's or a fit's result is made again after what it is of.
-    fn unsettled<'a>(&self, node: &'a Node, host: &dyn Host) -> Option<&'a str> {
-        let source = node.running.as_ref().unwrap_or(&node.draft).source_signal.as_str();
+    fn unsettled<'a>(&'a self, node: &'a Node, host: &dyn Host) -> Option<&'a str> {
+        let source = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft).source_signal.as_str();
         (!self.follows_sources && !host.settled(source)).then_some(source)
     }
 
     /// The node follows its source no more; the run it is in, if any, is asked to stop.
     fn unfollow(&mut self, id: &str) {
-        let Ok(node) = self.node_mut(id) else { return };
-        if node.follow.take().is_some() { self.plugins.unfollow(&node_instance(id)); }
-        if self.node(id).and_then(|node| self.active_run(node)).is_none() { let node = self.node_mut(id).unwrap(); node.running = None; node.frozen = None; }
+        if self.node_mut(id).is_ok_and(|node| node.follow.take().is_some()) { self.plugins.unfollow(&node_instance(id)); }
     }
 
     fn discard_prepared(&mut self, id: &str, prepared: &str) {
@@ -1459,7 +1463,7 @@ impl Workbench {
         let candidates: Vec<String> = self.nodes.iter().filter(|node| {
             let frozen = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket {
                 Ticket::Prepare { frozen, .. } => Some(frozen), _ => None,
-            }).or_else(|| node.pending.as_ref().and(node.frozen.as_ref()));
+            }).or_else(|| node.pending.as_ref().map(|pending| &pending.frozen));
             frozen.is_some_and(|frozen| frozen.draft.device_keys.values().any(|key| key == id) || frozen.named.iter().any(|claim| claim.device == id))
                 || (node.start_after_check.is_some() && node.draft.device_keys.values().any(|key| key == id))
         }).map(|node| node.id.clone()).collect();
@@ -1476,11 +1480,6 @@ impl Workbench {
             self.plugins.acquired(&parent, ticket, Err(reason.to_owned()));
         }
         if let Some(token) = pending.and_then(|pending| pending.prepared) { self.discard_prepared(id, &token); }
-        let active = self.node(id).and_then(|node| self.active_run(node)).map(|run| run.frozen.clone());
-        if let Ok(node) = self.node_mut(id) {
-            if let Some(frozen) = active { node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen); }
-            else if node.follow.is_none() { node.running = None; node.frozen = None; }
-        }
     }
 
     fn stop_acquisitions(&mut self, parent: &str, reason: &str, host: &dyn Host) {
@@ -1509,11 +1508,11 @@ impl Workbench {
         let follows = self.follows_sources && self.is_processor(node);
         // The plugin host begins a processor's next run once its last has ended.
         if !follows && self.active_run(node).is_some() || !self.awaited(id, host).is_empty() || self.unsettled(node, host).is_some() { return false; }
-        if node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
+        let pending = node.pending.as_ref().unwrap();
+        if pending.acquisition.as_ref().is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
             self.cancel_start(id, "the acquisition parent ended"); return true;
         }
-        let draft = node.running.clone().unwrap_or_else(|| node.draft.clone());
-        let claims = node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default();
+        let claims = self.frozen_claims(&node.type_id, &pending.frozen);
         if let Some(error) = self.outside_use(&claims) {
             self.cancel_start(id, &error);
             self.node_mut(id).unwrap().error = Some(error);
@@ -1532,11 +1531,10 @@ impl Workbench {
         let pending = self.node_mut(id).unwrap().pending.take().unwrap();
         let parent = pending.acquisition.clone();
         let token = pending.prepared.clone();
-        let started = if follows { self.follow_source(id, pending) } else { self.launch(id, draft, claims, pending, host) };
+        let started = if follows { self.follow_source(id, pending) } else { self.launch(id, claims, pending, host) };
         if let Err(error) = started {
             if let Some(token) = token { self.discard_prepared(id, &token); }
             if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
-            self.unfollow(id);
             self.node_mut(id).unwrap().error = Some(error);
         }
         true
@@ -1591,17 +1589,17 @@ impl Workbench {
     }
 
     /// Start the node's accepted configuration: its run's row, then its plugin.
-    fn launch(&mut self, id: &str, draft: Draft, claims: Vec<Claim>, pending: PendingStart, host: &mut dyn Host) -> Result<(), String> {
+    fn launch(&mut self, id: &str, claims: Vec<Claim>, pending: PendingStart, host: &mut dyn Host) -> Result<(), String> {
         let node = self.node(id).unwrap();
         let descriptor = self.node_type(&node.type_id)?;
         let task = descriptor.node().node_kind == "task";
-        let frozen = node.frozen.as_ref().filter(|frozen| frozen.draft == draft).ok_or("the accepted configuration is missing")?.clone();
+        let frozen = pending.frozen;
         let mut spec = self.run_spec(id, &frozen, &pending.origin)?;
         let values = spec.values.clone();
         let artifacts = spec.artifacts.clone();
         let resolved = frozen.resolved.clone();
         let started_at = workspace::utc_now();
-        let input = json!({"authored": values, "source_signal": draft.source_signal,
+        let input = json!({"authored": values, "source_signal": frozen.draft.source_signal,
             "devices": claims.iter().map(|claim| (claim.argument.clone(), json!({"instance_id": claim.device,
                 "capability": descriptor.node().devices.iter().find(|requirement| requirement.argument == claim.argument).map(|requirement| requirement.capability.clone())})))
                 .collect::<Map<String, Value>>(),
@@ -1627,7 +1625,7 @@ impl Workbench {
     /// of an order that stands no more was asked to stop, and is no run of this board.
     pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str) {
         let Some(node) = instance.strip_prefix(NODE_INSTANCE).and_then(|id| self.node(id)) else { return };
-        let Some((mut spec, frozen)) = node.follow.as_ref().filter(|(stands, _)| *stands == order).map(|(_, spec)| spec.clone()).zip(node.frozen.clone()) else { return };
+        let Some(Following { mut spec, frozen, .. }) = node.follow.clone().filter(|following| following.order == order) else { return };
         let claims = self.frozen_claims(&node.type_id, &frozen);
         // What its previews' signals may show already is of the runs before it.
         let before = self.runs.iter().rev().filter(|run| run.node == node.id).find_map(|run| run.generation.clone());
@@ -1652,7 +1650,7 @@ impl Workbench {
         self.run_sequences.insert(id.clone(), sequence);
         self.runs.push(Run { id: spec.run.clone(), node: id.clone(), state: "starting".into(), ready: false,
             started_at, ended_at: None, progress: None, request: None, directory: None, artifacts: Vec::new(), generation: None, stop_reason: None,
-            source_lost: None, error: None, claims, frozen: frozen.clone(), start_record: spec.folder.as_ref().map(|folder| folder.record.clone()),
+            source_lost: None, error: None, claims, frozen, start_record: spec.folder.as_ref().map(|folder| folder.record.clone()),
             previewed: BTreeSet::new(), preview_baseline: baseline, preview_panels: Vec::new(),
             acquisition, children: Vec::new(), snapshot_owner, bench: None, record: None });
         self.trim_runs();
@@ -1660,7 +1658,6 @@ impl Workbench {
         // is (`selection_restore`): removing the region still gives back the node's own value.
         let node = self.node_mut(&id)?;
         node.run = Some(spec.run.clone());
-        node.running = Some(frozen.draft);
         // v2 _activate_candidate: said when a run starts, however it was asked for (Start, a
         // run of the source it follows, a task's acquisition).
         let started = (format!("{} started", node.name), "task");
@@ -1728,7 +1725,6 @@ impl Workbench {
         self.cancel_start(id, "the operator pressed Stop");
         self.stop_run_of(id, "the operator pressed Stop", None, host);
         let active = self.node(id).and_then(|node| self.active_run(node)).is_some();
-        if !active { let node = self.node_mut(id)?; node.running = None; node.frozen = None; }
         Ok(json!({"node": id, "stopping": active}))
     }
 
@@ -1991,8 +1987,6 @@ impl Workbench {
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
         if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
-        // On saved data what completed stands as the configuration it came from: an edit reads "edited" until it runs again.
-        let stands = !self.follows_sources && outcome == "completed";
         let failure = failed.then(|| {
             let message = message.clone().unwrap_or_else(|| "the run failed".into());
             match cause { Some(cause) => format!("{message} ({cause})"), None => message }
@@ -2010,7 +2004,6 @@ impl Workbench {
             if let Some(message) = failure {
                 node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {message}") } else { message });
             }
-            if node.follow.is_none() && node.pending.is_none() && !stands { node.running = None; node.frozen = None; }
             if node.removing { self.retire_node(&node_id); }
         }
         self.close_released();
@@ -2119,8 +2112,9 @@ impl Workbench {
         let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && (issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN)))).collect();
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
-        let edited = node.running.as_ref().is_some_and(|running| *running != node.draft);
-        let source = node.running.as_ref().map(|draft| draft.source_signal.clone()).unwrap_or_else(|| node.draft.source_signal.clone());
+        let running = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
+        let edited = *running != node.draft;
+        let source = &running.source_signal;
         let editor_facts = node.answers.get(EDITOR_FACTS).map(|(_, answer)| answer);
         let sources = self.source_choices(node, signals);
         let bundle = descriptor.and_then(|item| item.node().inputs.first()).is_some_and(|input| input.select_bundle);
@@ -2146,16 +2140,16 @@ impl Workbench {
             ("waiting", "running", "building the candidate run".to_owned())
         } else if node.start_after_check.is_some() {
             ("waiting", "running", "starting once the draft is checked".to_owned())
-        } else if node.pending.is_some() {
-            let holders: BTreeSet<String> = self.conflicting_nodes(&node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default())
+        } else if let Some(pending) = &node.pending {
+            let holders: BTreeSet<String> = self.conflicting_nodes(&self.frozen_claims(&node.type_id, &pending.frozen))
                 .into_iter().filter(|holder| *holder != node.id).filter_map(|holder| self.node(&holder).map(|other| other.name.clone()))
                 .chain(self.awaited(&node.id, host).into_iter().map(|other| other.name.clone())).collect();
             let holders = if holders.is_empty() { self.unsettled(node, host).map(|source| self.signal_label(source)).into_iter().collect() } else { holders };
             ("waiting", "running", if holders.is_empty() { "restart queued".to_owned() } else { format!("waiting for {}", holders.into_iter().collect::<Vec<_>>().join(", ")) })
         } else if node.follow.is_some() {
-            let sealed = signals.iter().any(|signal| signal.name == source && signal.sealed);
+            let sealed = signals.iter().any(|signal| signal.name == *source && signal.sealed);
             ("following", if node.error.is_some() { "warning" } else { "running" },
-             node.error.clone().unwrap_or_else(|| format!("following {} ({})", self.signal_label(&source), if sealed { "source stopped" } else { "waiting for the signal" })))
+             node.error.clone().unwrap_or_else(|| format!("following {} ({})", self.signal_label(source), if sealed { "source stopped" } else { "waiting for the signal" })))
         } else if let Some(error) = &node.error {
             ("idle", "error", error.clone())
         } else if let Some(first) = issues.first() {

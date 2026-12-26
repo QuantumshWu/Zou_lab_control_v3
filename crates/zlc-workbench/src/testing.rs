@@ -222,7 +222,7 @@ mod tests {
 
     /// The plugin host runs a following processor on the next run of its source: its run here.
     fn round(workbench: &mut Workbench, node: &str, host: &mut FakeHost) -> String {
-        let order = workbench.node(node).unwrap().follow.as_ref().unwrap_or_else(|| panic!("{node} follows nothing")).0;
+        let order = workbench.node(node).unwrap().follow.as_ref().unwrap_or_else(|| panic!("{node} follows nothing")).order;
         event(workbench, Event::Followed { instance: node_instance(node), order, hosted: format!("host-{node}") }, host);
         workbench.node(node).unwrap().run.clone().unwrap()
     }
@@ -3357,7 +3357,7 @@ mod tests {
         assert_eq!((wb.runs.len(),wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["phase"].clone()),(0,json!("following")));
         assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#1");
         assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"adopt host-occupancy occupancy#1")),("running",1));
-        let first=wb.node("occupancy").unwrap().follow.as_ref().unwrap().0;
+        let first=wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
         apply(&mut wb,&mut host,"edit_node",json!({"node":"occupancy","source_signal":"@logic/next_camera/frames"})).unwrap();
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
         assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
@@ -3369,12 +3369,43 @@ mod tests {
         assert_eq!(wb.runs.len(),1);
         assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
         assert_eq!(wb.run("occupancy#2").unwrap().frozen.draft.source_signal,"@logic/next_camera/frames");
-        let second=wb.node("occupancy").unwrap().follow.as_ref().unwrap().0;
+        let second=wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
         apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
         event(&mut wb,Event::RunFinished{run:"occupancy#2".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
         event(&mut wb,late(second),&mut host);
         assert_eq!((wb.runs.len(),count(&calls,"adopt late occupancy#3")),(2,0));
         assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["phase"],"idle");
+    }
+
+    /// What a following processor runs by is its order's, whatever run it is in: the one before still stops when a new
+    /// Start is refused, or when its process is lost, and neither is what its row says it runs by, what Revert goes back
+    /// to, or what the next run the plugin host begins by that order is of.
+    #[test]
+    fn a_follower_runs_by_its_order_while_the_run_before_still_stops() {
+        for lost in [false,true] {
+            let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+            let (_root,mut wb,_calls,mut host)=rig(if lost {"follow-order-lost"} else {"follow-order-refused"},catalog);
+            add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+            apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#1");
+            apply(&mut wb,&mut host,"edit_node",json!({"node":"occupancy","source_signal":"@logic/next_camera/frames"})).unwrap();
+            apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
+            if lost {
+                event(&mut wb,Event::Failed{instance:node_instance("occupancy"),error:"the plugin process exited".into()},&mut host);
+                event(&mut wb,Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+            } else {
+                wb.apply("start_node",&json!({"node":"occupancy"}),&Origin::Operator,20,&mut host);
+                let ticket=wb.node("occupancy").unwrap().preparing.unwrap();
+                event(&mut wb,Event::Answered{ticket,result:Err("not now".into())},&mut host);
+            }
+            assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["edited"],false,"lost: {lost}");
+            apply(&mut wb,&mut host,"revert_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(wb.node("occupancy").unwrap().draft.source_signal,"@logic/next_camera/frames","lost: {lost}");
+            event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+            assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+            assert_eq!(wb.run("occupancy#2").unwrap().frozen.draft.source_signal,"@logic/next_camera/frames","lost: {lost}");
+        }
     }
 
     /// A Task that has the board takes nothing of a processor started before it: one that is not of its chain goes
@@ -3601,6 +3632,29 @@ mod tests {
         host.panels[1].signal="@logic/fit/fitted".into();
         settle(&mut wb,&mut host);
         assert_eq!((begun("derive"),begun("fit")),(3,3),"{:?}",status(&wb,&host));
+    }
+
+    /// On saved data what completed last stands: a draft edited since is told from it, and goes back to it, also once a
+    /// Start of that draft was taken back.
+    #[test]
+    fn on_saved_data_what_completed_stands_after_a_start_is_taken_back() {
+        let mut catalog=catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id":"derive","kind":"node","label":"derive","parameters":[{"name":"order","type":"int","label":"Order","default":1}],
+            "node":{"node_kind":"processor","inputs":[{"name":"signal","delivery":"exact"}],"outputs":[{"name":"derived"}]}}));
+        let mut wb=Workbench::document(&scratch("saved-stands"),Box::new(FakePlugins{calls:Rc::default(),catalog})).unwrap();
+        let mut host=FakeHost::default();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"derive","source_signal":"@figure/1/data","values":{"order":2}}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"derive"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"derive#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","values":{"order":3}})).unwrap();
+        let status=|wb:&Workbench|wb.node_row(wb.node("derive").unwrap(),&[],&FakeHost::default())["status"].clone();
+        assert_eq!(status(&wb),"completed · edited");
+        wb.apply("start_node",&json!({"node":"derive"}),&Origin::Operator,20,&mut host);
+        assert!(wb.node("derive").unwrap().preparing.is_some());
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"derive"})).unwrap();
+        assert_eq!(status(&wb),"completed · edited");
+        apply(&mut wb,&mut host,"revert_node",json!({"node":"derive"})).unwrap();
+        assert_eq!((wb.node("derive").unwrap().draft.values["order"].clone(),status(&wb)),(json!(2),json!("completed")));
     }
 
     /// A board waits for a start under way as it does for a run, and replaces the current one when that is given up.
