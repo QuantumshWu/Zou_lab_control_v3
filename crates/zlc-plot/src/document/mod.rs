@@ -102,6 +102,8 @@ pub(crate) struct PanelStatus {
     pub edit_error: Option<String>,
     /// The edits made while the panel had no read.
     pub queue: Option<Queue>,
+    /// The signal, the window and the layout of the read it was last given to show, whether it could or not.
+    pub given: Option<(String, i64, Arc<zlc_core::schema::DatasetSchema>)>,
 }
 
 /// What a panel's front shows (`panel_sources[key]`).

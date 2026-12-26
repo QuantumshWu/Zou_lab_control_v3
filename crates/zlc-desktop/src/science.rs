@@ -363,6 +363,49 @@ mod tests {
         assert_eq!(drawn(7, "image", number(), json!({})), (true, vec![]));
     }
 
+    /// A region stands while its panel shows what it reads. A read of another layout that the panel cannot show takes it
+    /// away, once; shown again as it was, inside its update interval, the panel neither has it back nor loses the error.
+    /// The next picture has it again.
+    #[test]
+    fn a_region_goes_with_a_read_its_panel_cannot_show() {
+        let runtime = Runtime::new();
+        let mut panels = Panels::new();
+        panels.add(&runtime, "frames", "image").unwrap();
+        let mut document = FigureDocument::new(crate::pulse_host::services(), None);
+        let all: BTreeSet<String> = ["panel-1".to_owned()].into();
+        document.execute(r#"{"id": 0, "action": "ready", "dpr": 1.0}"#, Default::default(), None, None).unwrap();
+        document.finish_presentation(&all, &all);
+        let targets = json!({"panel-1": {"semantic": {"kind": "image"}, "selectors": [{"kind": "area",
+            "value": {"x": [-0.5, 2.5], "y": [-0.5, 1.5]}, "revision": 1, "facet_index": null}]}});
+        // The board drawn of what the source has: whether the panel says an error, and what becomes of its region.
+        let mut draw = |held: bool| -> (bool, Vec<&'static str>) {
+            panels.sync_generations(&runtime);
+            let input = panels.capture(&runtime, &targets, &json!({"panels": [], "plot_kinds": []}), &Default::default()).remove(0);
+            let read = HostRead::new(input.read.clone().expect("the board shows it")).unwrap();
+            let command = json!({"id": 0, "action": "sync_panels", "held": if held { json!(["panel-1"]) } else { json!([]) }, "targets": targets,
+                "inputs": [{"panel": "panel-1", "kind": "image", "window": 1, "signal": "frames", "epoch": input.epoch}]});
+            let execution = document.execute(&command.to_string(), [("panel-1".to_owned(), read)].into(), None, None).unwrap();
+            document.finish_presentation(&all, &execution.fronts.keys().cloned().collect());
+            (execution.state["panels"][0]["error"].is_string(), execution.effects.iter().filter_map(|effect| match effect {
+                Effect::Roi { .. } => Some("made"), Effect::Remove { output, .. } if output == "roi" => Some("gone"), _ => None }).collect())
+        };
+        let run = |schema| {
+            let run = runtime.begin("camera", latest("frames", &schema), json!({})).unwrap();
+            runtime.commit(&run, &event(&schema, "frames", 0, vec![])).unwrap();
+            runtime.seal(&run, json!({})).unwrap();
+        };
+        run(image_schema());
+        assert_eq!(draw(false), (false, vec!["made"]));
+        run(image_schema());
+        assert_eq!(draw(false), (false, vec![]), "it goes on with the next run by itself");
+        run(number());
+        assert_eq!(draw(false), (true, vec!["gone"]));
+        assert_eq!(draw(true), (true, vec![]));
+        assert_eq!(draw(false), (true, vec![]));
+        run(image_schema());
+        assert_eq!(draw(false), (false, vec!["made"]));
+    }
+
     /// The document draws what the board captured: once the camera and its Occupancy have
     /// both ended, every later sync (held or not) shows the same last shot with its rings,
     /// and across a restart the new run's picture comes only with its judgement.

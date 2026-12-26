@@ -221,12 +221,16 @@ impl<R: DocumentRead> FigureDocument<R> {
                 let selector = [SelectorKind::Area, SelectorKind::XRange].into_iter().find_map(|kind| selectors.iter().find(|item| item.kind() == kind).copied());
                 (subject, selector)
             };
-            let binding = self.panel_status.get(&key).and_then(|status| status.binding.clone());
+            let (binding, given) = self.panel_status.get(&key).map_or((None, None), |status| (status.binding.clone(), status.given.clone()));
             let shown = self.panel_sources.get(&key);
             let shown_pair = (shown.map(|source| source.signal.clone()), shown.map_or(1, |source| source.window));
             let binding_pair = (binding.as_ref().map(|binding| binding.signal.clone()), binding.as_ref().map_or(1, |binding| binding.window));
-            if shown_pair != binding_pair { continue; }
             let schema = read.source().schema.clone();
+            // A region is planned on the picture of what the panel reads. Until its binding has given it that, it stands;
+            // of a read the panel could not show, of another signal or layout than its picture, it derives nothing and goes.
+            let missed = given.is_some_and(|(signal, window, given)| (Some(signal), window) == binding_pair && (shown_pair != binding_pair || !schema.holds(&given)));
+            if missed && self.roi_keys.remove(&key).is_some() { effects.push(Effect::Remove { panel: key.clone(), output: "roi".into() }); }
+            if missed || shown_pair != binding_pair { continue; }
             let identity = selector.as_ref().map(|selector| RoiKey {
                 signal: binding_pair.0.clone(), window: binding_pair.1, schema: schema.clone(), subject: subject_json(&subject),
                 kind: selector.kind().value().to_owned(), value: selector_json(selector)["value"].clone(),

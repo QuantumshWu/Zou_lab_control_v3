@@ -107,7 +107,8 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
         let resolution = job.panel.resolve(shared, binding, &read, job.target.as_ref(), command, None, monotonic())?;
         job.target = Some(Value::Map(resolution.configuration.target()?).to_json());
         job.panel.apply(shared, &read, resolution.configuration, resolution.changed, live_data, publisher, resolution.shown)?;
-        job.panel.status_mut().error = None;
+        // What it shows, shown again, says nothing of a later read it could not show.
+        if !job.held { job.panel.status_mut().error = None; }
         Ok(())
     })();
     if let Err(error) = outcome {

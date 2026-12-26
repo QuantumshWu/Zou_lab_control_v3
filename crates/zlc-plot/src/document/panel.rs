@@ -112,6 +112,10 @@ impl<R: DocumentRead> Panel<R> {
     pub(crate) fn resolve(&mut self, shared: &Shared<'_>, binding: &Binding, read: &R, target: Option<&Json>, command: &Json,
                           interaction_updates: Option<InteractionUpdates>, at: f64) -> Result<Resolution> {
         self.read_overlay = if self.initial_overlay.is_some() { None } else { read.image_overlay() };
+        // What it shows, read again inside its update interval, is nothing new given to it.
+        if self.input.as_ref().is_none_or(|input| SnapshotRef::of(input.source()) != SnapshotRef::of(read.source())) {
+            self.status_mut().given = Some((binding.signal.clone(), binding.window, read.source().schema.clone()));
+        }
         let queue = self.status_mut().queue.take();
         let pointer =if queue.is_some() && command.get("action").and_then(Json::as_str) == Some("pointer") { vec![(command.clone(), at)] } else { Vec::new() };
         let own = Edit::of(&self.key, binding, command, interaction_updates, pointer)?;
