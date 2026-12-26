@@ -209,16 +209,21 @@ impl Viewer {
         if derived != self.derived { self.derived = derived; self.pending = true; }
     }
 
-    /// Whether nothing of it is left to draw: no job of it is being done or waits, and it has seen all its signals came to.
-    fn drawn(&self, number: u32, queue: &VecDeque<Value>) -> bool {
-        self.drawing == 0 && !self.pending && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
+    /// Whether it is to be drawn again: what its panels read has moved on.
+    fn due(&self) -> bool { self.pending && !self.closing && !self.bindings.is_empty() }
+
+    /// Whether nothing of it is left to draw: no job of it is being done or waits, and it is drawn of all its signals have
+    /// come to by now.
+    fn drawn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>) -> bool {
+        self.follow_derived(number, &runtime.signals());
+        self.drawing == 0 && !self.due() && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
     }
 
     /// Its logic with the signals this Viewer offers in reach: `work`, then whatever it makes known goes to the page.
     fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
                   work: impl FnOnce(&mut viewer_logic::Logic, &mut viewer_logic::Scope)) -> Result<(), String> {
-        let drawn = self.drawn(number, queue);
         let Some(mut logic) = self.logic.take() else { return Ok(()) };
+        let drawn = self.drawn(number, runtime, queue);
         let (archive, manual) = (self.archive.clone(), self.drafts.offered());
         let offers = move |signal: &str| viewer_offers(number, archive.as_deref(), &manual, signal);
         let panels = || workbench_host::panel_contents(&self.bindings, &self.state, &self.targets);
@@ -2054,10 +2059,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 // What its nodes wait for may be there now, or be made of another panel's region and drawn next.
                 Event::UserEvent(AppEvent::Drawn(number)) => if let Some(viewer) = viewers.get_mut(&number) {
                     viewer.drawing -= 1;
-                    if !closing && viewer.logic.is_some() {
-                        viewer.follow_derived(number, &runtime.signals());
-                        viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?;
-                    }
+                    if !closing { viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?; }
                 },
                 // A device editor's draft, told by its device: its window's state (an SLM Editor's, and its pictures).
                 Event::UserEvent(AppEvent::Plugin(zlc_plugin_host::HostEvent::Notice { instance, name, value, lent })) => {
@@ -2266,8 +2268,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 // v2 Pause freezes only the picture: the live board's new data waits (pending stays set) until Resume.
                 let live = !closing && !workbench.paused() && pending.load(Ordering::Acquire);
                 // A Viewer whose panels read what has moved on (a node's result, a region's).
-                let viewer_due = viewers.iter().filter(|_| !closing).find(|(_, viewer)| viewer.pending && !viewer.closing && !viewer.bindings.is_empty())
-                    .map(|(number, _)| *number);
+                let viewer_due = viewers.iter().filter(|_| !closing).find(|(_, viewer)| viewer.due()).map(|(number, _)| *number);
                 let board = if !live || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
                     pending.store(false, Ordering::Release);
                     presentation.mark(present::Owner::Signals);
@@ -2448,23 +2449,29 @@ mod tests {
         assert_eq!(run("@logic/figure-2-derive/derived"), [false; 4]);
     }
 
-    /// A Viewer is drawn when nothing of it is being done, waits or has moved on. Another's work is not its own, nor is a
-    /// pointer resting on it work.
+    /// A Viewer is drawn when nothing of it is being done, waits or has moved on, be that told or not yet. Another's work
+    /// is not its own, nor is a pointer resting on it work, and without a panel there is nothing to draw.
     #[test]
     fn a_viewer_is_drawn_when_nothing_of_it_is_left_to_draw() {
+        let (runtime, schema) = (Runtime::new(), zlc_plot::host::fixtures::image_schema());
         let mut viewer = Viewer::new(1);
+        let panel = viewer.bindings.add(&runtime, "", "image").unwrap();
         let mut queue: VecDeque<Value> = [json!({"action": "configure", "_document": 2}), json!({"action": "configure"}),
             json!({"action": "pointer", "event": "move", "button": null, "_document": 1})].into();
-        assert!(viewer.drawn(1, &queue) && !viewer.drawn(2, &queue));
+        assert!(viewer.drawn(1, &runtime, &queue) && !viewer.drawn(2, &runtime, &queue));
         queue.push_back(json!({"action": "pointer", "event": "move", "button": null, "buttons": ["left"], "_document": 1}));
-        assert!(!viewer.drawn(1, &queue), "a region is being drawn");
+        assert!(!viewer.drawn(1, &runtime, &queue), "a region is being drawn");
         queue.clear();
-        viewer.pending = true;
-        assert!(!viewer.drawn(1, &queue));
+        let region = runtime.begin("figure-1-1/roi", zlc_plot::host::fixtures::latest("@logic/figure-1-1/roi_mean", &schema), json!({})).unwrap();
+        assert!(!viewer.drawn(1, &runtime, &queue), "what it makes has moved on");
         (viewer.pending, viewer.drawing) = (false, 1);
-        assert!(!viewer.drawn(1, &queue));
+        assert!(!viewer.drawn(1, &runtime, &queue));
         viewer.drawing = 0;
-        assert!(viewer.drawn(1, &queue));
+        assert!(viewer.drawn(1, &runtime, &queue));
+        // Its last panel closes, and what that made leaves.
+        viewer.bindings.remove(&panel);
+        runtime.retire(&region).unwrap();
+        assert!(viewer.drawn(1, &runtime, &queue));
     }
 
     /// Beside a board whose data is always due, a waiting pointer and a Viewer's drawing each go every other time; any other
