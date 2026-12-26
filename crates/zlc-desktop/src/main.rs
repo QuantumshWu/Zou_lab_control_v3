@@ -190,6 +190,15 @@ impl Viewer {
 
     fn settle_board(&mut self) { settle_board(&mut self.board, &mut self.state); }
 
+    /// It is drawn again when a signal of its own moved on: another run, its first publication, or its end, which a
+    /// panel's fit of it ends with.
+    fn follow_derived(&mut self, number: u32, sources: &[zlc_core::runtime::SignalDescription]) {
+        let prefix = format!("@logic/{}-", panels::viewer_prefix(number));
+        let derived: Vec<String> = sources.iter().filter(|source| source.signal.starts_with(&prefix))
+            .map(|source| format!("{}#{:?}#{}#{}", source.signal, source.generation.id(), source.published, source.sealed)).collect();
+        if derived != self.derived { self.derived = derived; self.pending = true; }
+    }
+
     /// Its logic with the signals this Viewer offers in reach: `work`, then whatever it makes known goes to the page.
     fn logic_turn(&mut self, number: u32, runtime: &Runtime, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
                   work: impl FnOnce(&mut viewer_logic::Logic, &mut viewer_logic::Scope)) -> Result<(), String> {
@@ -2004,10 +2013,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if viewers.values().any(|viewer| !viewer.closing && !viewer.bindings.is_empty()) {
                         let sources = runtime.signals();
                         for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| !viewer.closing && !viewer.bindings.is_empty()) {
-                            let prefix = format!("@logic/{}-", panels::viewer_prefix(*number));
-                            let owned: Vec<String> = sources.iter().filter(|source| source.signal.starts_with(&prefix))
-                                .map(|source| format!("{}#{:?}#{}", source.signal, source.generation.id(), source.published)).collect();
-                            if owned != viewer.derived { viewer.derived = owned; viewer.pending = true; }
+                            viewer.follow_derived(*number, &sources);
                         }
                     }
                     if !closing {
@@ -2388,6 +2394,26 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Figure Viewer is drawn again when a signal of its own begins anew, publishes and ends, and for nothing else.
+    #[test]
+    fn a_viewer_is_drawn_again_when_a_signal_of_its_own_moves_on() {
+        use zlc_core::runtime::{Declaration, Storage};
+        let (runtime, schema) = (Runtime::new(), zlc_plot::host::fixtures::image_schema());
+        let mut viewer = Viewer::new(1);
+        let mut drawn = || { viewer.follow_derived(1, &runtime.signals()); std::mem::take(&mut viewer.pending) };
+        // After each step of a run that publishes `signal` once.
+        let mut run = |signal: &str| {
+            let run = runtime.begin(signal, vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+            let begun = drawn();
+            runtime.commit(&run, &zlc_plot::host::fixtures::event(&schema, signal, 0, Vec::new())).unwrap();
+            let published = drawn();
+            runtime.seal(&run, json!({})).unwrap();
+            [begun, published, drawn(), drawn()]
+        };
+        for _ in 0..2 { assert_eq!(run("@logic/figure-1-derive/derived"), [true, true, true, false]); }
+        assert_eq!(run("@logic/figure-2-derive/derived"), [false; 4]);
+    }
 
     /// A Figure Viewer's page reads a save's answer where the Task Console's does: the
     /// message's own `saved` section, not inside `viewer`; the viewer's document keeps it.
