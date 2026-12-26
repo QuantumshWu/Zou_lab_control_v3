@@ -1788,10 +1788,11 @@ impl Workbench {
         Ok(())
     }
 
-    /// A plugin instance opened: a node's (named `node/<id>`) or a device's.
+    /// A plugin instance opened: a node's (named `node/<id>`) or a device's. One lost since it answered has failed
+    /// already, and stays so until it is opened again.
     pub(crate) fn instance_opened(&mut self, instance: &str, working_point: Value, host: &mut dyn Host) {
         if let Some(id) = instance.strip_prefix(NODE_INSTANCE) {
-            if let Ok(node) = self.node_mut(id) {
+            if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id && node.instance == Instance::Opening) {
                 node.instance = Instance::Open;
                 // Nothing is asked of an instance just opened: what was in flight was the last one's.
                 for ask in node.asks.values_mut() { ask.flying = None; }

@@ -1154,8 +1154,9 @@ impl Workbench {
     }
 
     pub(crate) fn device_opened(&mut self, id: &str, mut working_point: Value) -> bool {
+        let Some(live) = self.devices.get(id).filter(|live| live.state != LiveState::Failed) else { return false };
         // What its open says for the Init or Apply line (`note`): the local board came up over JTAG under Auto.
-        if let (Some(live), Some(note)) = (self.devices.get(id), working_point["note"].as_str().map(str::trim).filter(|note| !note.is_empty())) {
+        if let Some(note) = working_point["note"].as_str().map(str::trim).filter(|note| !note.is_empty()) {
             self.found.push(format!("{}: {note}", live.entry.role));
         }
         let Some(live) = self.devices.get_mut(id) else { return false };

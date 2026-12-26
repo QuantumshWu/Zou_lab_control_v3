@@ -3712,6 +3712,20 @@ mod tests {
         assert_eq!(wb.node("camera_measurement").unwrap().instance,crate::logic::Instance::Open);
     }
 
+    /// An instance lost before the answer to its open is heard has failed: that answer does not open it.
+    #[test]
+    fn what_was_lost_since_it_opened_is_not_open() {
+        let (_root, mut wb, _calls, mut host) = rig("lost-as-opened", catalog());
+        apply(&mut wb, &mut host, "add_node", json!({"type_id": "camera_measurement"})).unwrap();
+        let node = node_instance("camera_measurement");
+        for instance in [node.as_str(), "mot_camera"] {
+            event(&mut wb, Event::Failed { instance: instance.into(), error: "the plugin process exited".into() }, &mut host);
+            event(&mut wb, Event::Opened { instance: instance.into(), working_point: json!({}) }, &mut host);
+        }
+        assert_eq!(wb.node("camera_measurement").unwrap().instance, crate::logic::Instance::Failed("the plugin process exited".into()));
+        assert_eq!(wb.devices["mot_camera"].error.as_deref(), Some("the plugin process exited"));
+    }
+
     #[test]
     fn a_failed_device_close_is_visible_and_apply_retries_close_before_open() {
         let (_root,mut wb,calls,mut host)=rig("failed-close",catalog());
