@@ -150,7 +150,7 @@ impl SlmHost {
         let panel = panel_of(device, "target");
         let editor = self.editors.get(device).ok_or_else(|| format!("{device} has no open SLM Editor"))?;
         let axis = editor.panels.iter().find(|row| row["id"] == panel.as_str())
-            .and_then(|row| row["axes"].as_array()?.iter().find(|axis| axis["role"] == "image").cloned())
+            .and_then(|row| row[zlc_core::rows::FORM]["axes"].as_array()?.iter().find(|axis| axis["role"] == "image").cloned())
             .ok_or("The target is not drawn yet")?;
         let axis = axis_from_wire(&axis).map_err(|error| error_text(&error))?;
         let mut points = Vec::new();

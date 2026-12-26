@@ -663,7 +663,7 @@ export class PanelView {
         body.append(surface);
         this.buildSettings();
         this.root.append(heading, body, this.settings);
-        this.pointer = new CanvasPointer(this.canvas, id, command => this.board.send(command), () => this.state?.axes || [], () => this.drawnSequence, () => this.board.interactive && !this.board.quiet.has(this.id));
+        this.pointer = new CanvasPointer(this.canvas, id, command => this.board.send(command), () => this.state?.form?.axes ?? [], () => this.drawnSequence, () => this.board.interactive && !this.board.quiet.has(this.id));
     }
     buildSettings() {
         // FluentOverlayFrame: a frame inside the board, beside Setting, with its
@@ -838,8 +838,7 @@ export class PanelView {
             this.canvas.style.visibility = "hidden";
         }
         this.state = { ...panel, form: panel.form ?? this.state?.form, fit: panel.fit ?? this.state?.fit,
-            axes: panel.axes ?? this.state?.axes, structure: panel.structure ?? this.state?.structure,
-            source_signal: panel.source_signal ?? this.state?.source_signal };
+            structure: panel.structure ?? this.state?.structure, source_signal: panel.source_signal ?? this.state?.source_signal };
         this.updateHeader(this.state);
         // The card body reserves no status row: the dot rides the title strip and
         // the message travels as its tooltip, and in full in the Setting frame.

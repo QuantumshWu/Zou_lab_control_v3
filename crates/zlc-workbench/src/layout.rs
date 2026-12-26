@@ -565,10 +565,10 @@ impl Workbench {
                 "name": entry.title.clone().or_else(|| content.map(|content| self.signal_label(&content.signal))),
                 "interval_ms": entry.interval_ms, "overlay_signal": entry.overlay_signal,
                 "published_outputs": entry.published_outputs,
-                "outputs": panel_outputs(&entry.panel, content.map_or(&[], |content| &content.outputs), &entry.published_outputs,
-                    |signal| signals.iter().find(|info| info.name == signal).map(|info| info.shape.clone())),
-                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
-                crate::FORM: {"signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
+                // Setting's Signal and Overlay pickers (v2 keyed_choice), the trees they open; its publisher's switches.
+                crate::FORM: {"outputs": panel_outputs(&entry.panel, content.map_or(&[], |content| &content.outputs), &entry.published_outputs,
+                        |signal| signals.iter().find(|info| info.name == signal).map(|info| info.shape.clone())),
+                    "signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
                     "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals)}})}).collect::<Vec<_>>(),
             "paused": self.board.paused, "selectors": self.board.selectors,
             "report": {"text": self.console_report.0, "severity": self.console_report.1},

@@ -369,7 +369,7 @@ pub struct Pointer {
     pub x: Option<f64>,
     /// Canvas position as a fraction of its height (0 = top).
     pub y: Option<f64>,
-    /// The axes entry from the panel's "axes" in get_state that the gesture acts on.
+    /// The one of the panel's form.axes (get_state {panel}) that the gesture acts on.
     pub axes: Option<Map<String, Value>>,
     pub button: Option<String>,
     pub buttons: Option<Vec<String>>,
@@ -1151,7 +1151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
         Starts nothing. Every other tool but guide takes that number as `experiment`: the program the call is for."),
     command!("get_state", GetState, read, true,
-        "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its axes, frame and computed fit), the pulse board, Figure Viewers, windows. \
+        "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its settings and fit), the pulse board, Figure Viewers, windows. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
     command!("get_panel_image", PanelRef, read, true,
         "The panel's current picture as a PNG, exactly the pixels the window shows."),

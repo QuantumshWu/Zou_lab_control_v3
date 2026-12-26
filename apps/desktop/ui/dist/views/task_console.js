@@ -247,7 +247,7 @@ export class TaskConsoleView {
     /** Each board panel as its publisher row: the outputs it can publish. */
     publishers(board) {
         return (board?.panels ?? []).map(entry => {
-            const outputs = entry.outputs;
+            const outputs = entry.form.outputs;
             const name = entry.title ?? entry.name;
             return {
                 projection: { id: `panel:${entry.panel}`, name, details: [entry.panel], kind: "panel_publisher", state: "idle", status: "", canStart: false, canStop: false,

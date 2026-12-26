@@ -314,9 +314,9 @@ run: …`, `waiting for A, B`, `restart queued: …`, suffix ` · edited`.
 {"panels": [{"panel": "panel-1", "title": null, "name": "Camera measurement/frames", "interval_ms": 100,
              "overlay_signal": "@logic/occupancy/occupied",
              "published_outputs": {"amplitude": true, "center": false},
-             "outputs": [{"name": "amplitude", "label": "amplitude", "signal": "@logic/panel-1/amplitude", "shape": "(1) × (1) × (1)", "published": true},
-                         {"name": "center", "label": "center", "signal": "@logic/panel-1/center", "shape": null, "published": false}],
-             "form": {"signal_tree": [...], "overlay_tree": [...]}}],   // Setting's Signal and Overlay pickers
+             "form": {"signal_tree": [...], "overlay_tree": [...],   // Setting's Signal and Overlay pickers
+                      "outputs": [{"name": "amplitude", "label": "A", "signal": "@logic/panel-1/amplitude", "shape": "(1) × (1) × (1)", "live": true, "published": true},
+                                  {"name": "center", "label": "x0", "signal": "@logic/panel-1/center", "shape": null, "live": false, "published": false}]}}],
  "paused": false, "selectors": false,
  "active_task": "seamless_scan" | null,
  "frozen": {"panel-3": "Seamless scan is running: this panel's source and fates are fixed until it stops"}}

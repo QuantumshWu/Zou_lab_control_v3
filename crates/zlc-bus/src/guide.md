@@ -205,8 +205,9 @@ value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell.
 `get_fit {panel}`: `status` (`current` matches the display; `lagging` rows are earlier but usable; `pending`,
 `not_enabled`), `parameter_names`/`parameter_units`, `sample_axes`, and per cell `coordinates`, `values`,
 `standard_errors`, `valid`, `error_valid`, `fixed_parameters`, `message`; paged by `offset`/`limit`. The
-fit's parameters are published as signals (`board.panels[i].outputs`, `publish_panel_outputs`), each with
-its uncertainty, so another panel can plot e.g. `decay_time` per site.
+fit's parameters are published as signals, each with its uncertainty, so another panel can plot e.g.
+`@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them (`get_state {panel}`: the board row's
+`form.outputs`).
 
 A cloud's size and place: draw an area around it on its image panel (see plot); `add_panel {signal:
 "@logic/<panel>/roi_frame", kind: "curve"}` is the area's profile along x, averaged over its other axes; then

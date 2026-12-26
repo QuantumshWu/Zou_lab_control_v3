@@ -470,7 +470,7 @@ mod tests {
         service.execute(json!({"id": 2, "action": "run", "owner": "scan", "seal": {}}));
         let placed = service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "curve",
             "target": {"semantic": {"kind": "curve", "fate:point:scan.a": "x", "fate:cell_data:axis": "group"}, "parameters": {}, "size": "2x4"}}));
-        let axes = placed.message["panels"][0]["axes"][0].clone();
+        let axes = placed.message["panels"][0]["form"]["axes"][0].clone();
         let mut id = 10;
         let mut drag = |service: &mut Service, y1: f64| -> Value {
             let mut told = Value::Null;

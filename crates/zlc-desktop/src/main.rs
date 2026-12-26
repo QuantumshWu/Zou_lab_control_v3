@@ -44,6 +44,7 @@ use serde_json::{Map, Value, json};
 use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}};
 use wry::WebContext;
 use zlc_bus::catalog::StateSection;
+use zlc_core::rows::FORM;
 use zlc_core::runtime::Runtime;
 use reply::Reply;
 
@@ -191,8 +192,7 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
     state["panels"] = Value::Array(ordered);
     state["board"] = json!({"panels": board.iter().map(|entry| json!({"panel": entry.panel, "title": entry.title,
             "name": entry.title.clone().or_else(|| panels::viewer_caption(&entry.panel)).unwrap_or_default(), "interval_ms": entry.interval_ms,
-            "overlay_signal": entry.overlay, "published_outputs": {}, "outputs": outputs(&entry.panel),
-            zlc_core::rows::FORM: {"signal_tree": tree(&entry.panel)}})).collect::<Vec<_>>(),
+            "overlay_signal": entry.overlay, "published_outputs": {}, FORM: {"signal_tree": tree(&entry.panel), "outputs": outputs(&entry.panel)}})).collect::<Vec<_>>(),
         "paused": false, "selectors": true, "active_task": null, "frozen": {}});
 }
 
@@ -1742,11 +1742,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                         let old=previous.iter().find(|old|old["id"]==id);
                                         // Keep authored controls, but every visible
                                         // fact continues to describe the old front.
-                                        for field in ["axes","structure","source_signal","focus","frame","data_binding_epoch","kind"] {
+                                        for field in ["structure","source_signal","focus","frame","data_binding_epoch","kind"] {
                                             if let Some(old)=old {panel[field]=old[field].clone();}
-                                            else if field=="axes" {panel[field]=json!([]);}
                                             else if field!="kind" {panel[field]=Value::Null;}
                                         }
+                                        panel["axes"]=old.map(|row|row[FORM]["axes"].clone()).unwrap_or_else(||json!([]));
                                         panel["fit"]["computed"]=old.map(|row|row["fit"]["computed"].clone()).unwrap_or_else(||json!({}));
                                     }
                                     retained.push(panel);
@@ -2520,7 +2520,7 @@ mod tests {
         let mut state = json!({"signals": [{"id": "@logic/figure-1-1/roi_frame", "owner": "figure-1-1/roi", "shape": "(1) × (1) × (9 × 7)"}],
             "panels": [{"id": "figure-1-1", "kind": "image", "binding": {"signal": "@figure/1/data"}, "selection_outputs": [["roi_frame", "ROI frame"], ["roi_sum", "Sum"]], "fit": {"selected": ""}}]});
         settle_board(&mut Vec::new(), &mut state);
-        assert_eq!(state["board"]["panels"][0]["outputs"], json!([
+        assert_eq!(state["board"]["panels"][0]["form"]["outputs"], json!([
             {"name": "roi_frame", "label": "ROI frame", "live": true, "shape": "(1) × (1) × (9 × 7)", "signal": "@logic/figure-1-1/roi_frame", "published": true},
             {"name": "roi_sum", "label": "Sum", "live": false, "shape": null, "signal": "@logic/figure-1-1/roi_sum", "published": true}]));
     }

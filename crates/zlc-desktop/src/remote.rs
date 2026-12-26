@@ -344,9 +344,9 @@ fn publication(key: &PublicationKey) -> Value { json!({"generation": key.generat
 
 /// The row of what publishes `signal`, on whichever board it is: a node, or a panel whose region or fit it is of.
 fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<&'a Value> {
+    let named = |outputs: &Value| outputs.as_array().into_iter().flatten().any(|output| output["signal"] == signal && output["published"] != false);
     std::iter::once(live).chain(viewers.iter().map(|(_, state)| *state)).flat_map(|state| [&state["logic"], &state["board"]["panels"]])
-        .flat_map(|rows| rows.as_array().into_iter().flatten())
-        .find(|row| row["outputs"].as_array().into_iter().flatten().any(|output| output["signal"] == signal && output["published"] != false))
+        .flat_map(|rows| rows.as_array().into_iter().flatten()).find(|row| named(&row["outputs"]) || named(&row[rows::FORM]["outputs"]))
 }
 
 /// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
@@ -577,7 +577,7 @@ mod tests {
         assert!(ask(json!({"signal": "@logic/gone/frames"}), &live, &[], &runtime).0.err().unwrap().contains("list_signals"));
         // A panel's region just drawn: what it publishes is known before its first; what its board keeps back is none.
         let outputs = json!([{"signal": "@logic/panel-1/roi_frame", "published": true}, {"signal": "@logic/panel-1/roi_sum", "published": false}]);
-        let board = json!({"panels": [], "logic": [], "board": {"panels": [{"panel": "panel-1", "outputs": outputs}]}});
+        let board = json!({"panels": [], "logic": [], "board": {"panels": [{"panel": "panel-1", "form": {"outputs": outputs}}]}});
         let figure = [("figure-viewer-1".to_owned(), &board)];
         for (live, viewers) in [(&board, &[][..]), (&live, &figure[..])] {
             assert!(ask(json!({"signal": "@logic/panel-1/roi_frame"}), live, viewers, &runtime).0.is_ok());

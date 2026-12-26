@@ -221,9 +221,9 @@ export class TaskConsoleView implements View {
   }
 
   /** Each board panel as its publisher row: the outputs it can publish. */
-  private publishers(board: Board | undefined): { projection: NodeProjection; outputs: Board["panels"][number]["outputs"]; locked: string }[] {
+  private publishers(board: Board | undefined): { projection: NodeProjection; outputs: Board["panels"][number]["form"]["outputs"]; locked: string }[] {
     return (board?.panels ?? []).map(entry => {
-      const outputs = entry.outputs;
+      const outputs = entry.form.outputs;
       const name = entry.title ?? entry.name;
       return {
         projection: { id: `panel:${entry.panel}`, name, details: [entry.panel], kind: "panel_publisher", state: "idle", status: "", canStart: false, canStop: false,
