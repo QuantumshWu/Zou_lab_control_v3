@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
         // One that ends over a call: what became of it is not known.
         assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 7, "panel": "p"}))).contains("Whether that was done is not known"));
-        for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_camera", json!({"experiment": 7}))] {
+        for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_node", json!({"experiment": 7}))] {
             assert!(refusal(&call(&entry, tool, arguments)).starts_with(&format!("invalid arguments for {tool}: ")), "{tool}");
         }
     }

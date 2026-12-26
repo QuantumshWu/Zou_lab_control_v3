@@ -53,7 +53,6 @@ export type State = {
   panels?: Panel[];
   signals?: Signal[];
   plot_kinds?: PlotKind[];
-  acquisition?: { state: "idle" | "starting" | "running" | "stopping" | "stopped" | "error"; produced?: number; error?: string };
   /** The Figure Viewer's own document: the opened archive, its panels and the Data it offers. */
   viewer?: { document: { path: string; title: string }; panels: Panel[]; signals: Signal[]; plot_kinds?: PlotKind[]; error?: string | null;
     /** Its processors' rows (the same as a Logic page's), and the types its chooser offers. */

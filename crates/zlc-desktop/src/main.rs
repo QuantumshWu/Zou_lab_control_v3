@@ -53,7 +53,7 @@ enum AppEvent { Command { window: Option<windows::Kind>, command: Value }, Compl
     /// A Figure Viewer's node's plugin call answered (viewer_logic.rs).
     ViewerWorkbench { viewer: u32, event: zlc_workbench::Event },
     CatalogReady, RuntimeChanged, RebaseNeeded, WorkerError(String), InvalidMessage(String), DerivationError(String),
-    Remote(remote::RemoteCall), WaitExpired(u64), Title { window: windows::Kind, title: String },
+    Remote(remote::RemoteCall), Title { window: windows::Kind, title: String },
     /// A Figure's record has been read on its own thread: its tabs can be shown.
     RecordRead { document: u32, saved: Arc<archive::SavedRecord> },
     /// The page-drawn title bar's buttons: hover, press, maximized (frame.rs).
@@ -707,8 +707,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?);
     // The live document as every page is told it; a reply rides only on the message that answers (reply.rs).
-    let mut accepted = json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[],
-        "acquisition":{"state":"idle","produced":0}});
+    let mut accepted = json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[]});
     // The live document's panel rows as its last accepted job answered them, before they were decorated.
     let mut answered_rows = Value::Null;
     // The sections of the live board's last answer (present::replace_answer).
@@ -753,7 +752,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     // The operator agreed to discard the Pulse Editor's drafts: its close goes ahead.
     let mut discard_pulse = false;
-    let mut reset_document = false;
     let mut pending_archive:Option<PendingArchive>=None;
     // What Stop all drives safe: the pulse board and every open device's outputs.
     let safe_actions = zlc_core::control::SafeActions::new();
@@ -801,7 +799,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (reply_proxy, core_proxy) = (std::sync::Mutex::new(event_loop.create_proxy()), std::sync::Mutex::new(event_loop.create_proxy()));
     let core_calls: Arc<dyn Fn(remote::RemoteCall) -> Result<(), String> + Send + Sync> = Arc::new(move |call| core_proxy.lock().map_err(|_| "instrument closing".to_owned())?
         .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()));
-    let builtin = workbench_host::Builtin::new(runtime.clone(), plugins.as_ref().ok().cloned(), Arc::new(move |event| {
+    let builtin = workbench_host::Builtin::new(plugins.as_ref().ok().cloned(), Arc::new(move |event| {
         if let Ok(proxy) = reply_proxy.lock() { let _ = proxy.send_event(AppEvent::Workbench(event)); }
     }), core_calls.clone());
     // No science environment: the Device Manager says so for every plugin family.
@@ -1054,7 +1052,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             queue: &mut queue, targets: &mut pending_targets };
                         workbench.stop_all(&mut host);
                         workbench_host::deliver(&mut workbench, &builtin, &mut host);
-                        accepted["acquisition"] = builtin.acquisition();
                         // Every output is asked at once, off this turn; the command is answered when each has answered.
                         accepted["stop_all"] = json!({"state": "making_safe"});
                         presentation.mark(present::Owner::Workbench);
@@ -1224,7 +1221,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             if viewer.logic.is_none() {
                                 if zlc_workbench::Plugins::discovering(&builtin) { return Err("The plugin types are still being discovered".into()); }
                                 let proxy = std::sync::Mutex::new(self_proxy.clone());
-                                viewer.logic = Some(viewer_logic::Logic::new(runtime.clone(), plugins.as_ref().map_err(Clone::clone)?.clone(), &root, Arc::new(move |event| {
+                                viewer.logic = Some(viewer_logic::Logic::new(plugins.as_ref().map_err(Clone::clone)?.clone(), &root, Arc::new(move |event| {
                                     if let Ok(proxy) = proxy.lock() { let _ = proxy.send_event(AppEvent::ViewerWorkbench { viewer: number, event }); }
                                 }), core_calls.clone())?);
                             }
@@ -1233,7 +1230,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 |logic, scope| logic.command(number, &action, &params, &origin, request, scope));
                         }
                     }
-                    if matches!(action.as_str(), "start_camera" | "stop_camera") || zlc_workbench::Workbench::handles(&action) {
+                    if zlc_workbench::Workbench::handles(&action) {
                         if let Some((title, filter, save, start, home)) = workbench.file_dialog(&action).filter(|_| command["path"].is_null()) {
                             let ask = dialog::Ask::new(from.clone(), command);
                             // The save dialog asked before replacing a file: it may replace one not read in full.
@@ -1241,15 +1238,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file(title, filter, save, start, home), ask, origin.is_operator());
                         }
                         let request = command["id"].as_u64().unwrap_or(0);
-                        if action == "start_camera" && builtin.active() { return Err("Camera acquisition is already active".into()); }
-                        if action == "start_camera" { reset_document = bindings.is_empty(); }
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                             queue: &mut queue, targets: &mut pending_targets };
-                        let alias = match action.as_str() {
-                            "start_camera" => Some(workbench_host::start_camera(&mut workbench, &builtin, &command, &origin, &mut host)),
-                            "stop_camera" => Some(workbench_host::stop_camera(&mut workbench, &builtin, &origin, &mut host)),
-                            _ => { workbench_host::run(&mut workbench, &builtin, &action, &remote::parameters(&command), &origin, request, &mut host); None }
-                        };
+                        workbench_host::run(&mut workbench, &builtin, &action, &remote::parameters(&command), &origin, request, &mut host);
                         if workbench.on_runtime(&mut host) { workbench_host::deliver(&mut workbench, &builtin, &mut host); }
                         tell_editor_claims(&mut pulse, &workbench);
                         presentation.mark(present::Owner::Pulse);
@@ -1260,14 +1251,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if action == "set_panel_overlay" { pending.store(true, Ordering::Release); }
                         // What the panels publish, the worker is told with every job: with this one, whatever is drawn or not.
                         if action == "publish_panel_outputs" { queue.push_back(json!({"id":0,"action":"describe"})); }
-                        accepted["acquisition"] = builtin.acquisition();
-                        let mut replies = Vec::new();
-                        if let Some(result) = alias { result?; replies.push(Reply::done(&command["id"])); }
-                        let answered = workbench_replies(&mut workbench);
+                        let replies = workbench_replies(&mut workbench);
                         // A device command handed to its device changes nothing here until the device
                         // answers (an SLM Editor's paint stroke is one): no state goes out for it now.
-                        if answered.is_empty() && action == "device_command" { return Ok(()); }
-                        replies.extend(answered);
+                        if replies.is_empty() && action == "device_command" { return Ok(()); }
                         presentation.mark(present::Owner::Workbench);
                         for reply in replies { presentation.reply(reply); }
                         return Ok(());
@@ -1729,17 +1716,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             if superseded && completion.request != 0 { state["error"] = json!(superseded_error); }
-                            if !in_viewer {
-                                state["acquisition"] = accepted["acquisition"].clone();
-                                state["share"] = share.state();
-                                for (_,read) in &completion.publications {
-                                    if builtin.generation()==Some(read.generation) {
-                                        if let Some(ordinal)=read.ordinal {
-                                            state["acquisition"]["produced"] = json!((ordinal+1).max(state["acquisition"]["produced"].as_u64().unwrap_or(0)));
-                                        }
-                                    }
-                                }
-                            }
+                            if !in_viewer { state["share"] = share.state(); }
                             // Each document offers its own data: the opened Figure's, or the apparatus's.
                             bindings.decorate(&mut state,&runtime,|signal| if in_viewer { viewer_offers(document, archive.as_deref(), &manual_data, signal) }
                                 else { !archive::viewer_owned(signal) });
@@ -1978,17 +1955,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         "wait" => {
-                            next_remote += 1;
-                            match remote::waiter(next_remote, &call, &accepted, &viewer_states(&viewers)) {
-                                Ok(waiter) => {
-                                    let (id, seconds) = (waiter.id, call.params["timeout_seconds"].as_f64().unwrap_or(30.0).clamp(0.0, remote::WAIT_SECONDS));
-                                    waiters.push(waiter);
-                                    let timer = self_proxy.clone();
-                                    std::thread::Builder::new().name("zlc-mcp-wait".into()).spawn(move || {
-                                        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
-                                        let _ = timer.send_event(AppEvent::WaitExpired(id));
-                                    }).map_err(|error| error.to_string())?;
-                                }
+                            // As the state now stands: a node just started is not one at rest.
+                            build_live(&presentation.take_stale(), &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
+                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), &runtime) {
+                                Ok(waiter) => waiters.push(waiter),
                                 Err(error) => answer(Err(error)),
                             }
                         }
@@ -2005,7 +1975,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Event::UserEvent(AppEvent::WaitExpired(id)) => remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, Some(id)),
                 Event::UserEvent(AppEvent::RecordRead { document, saved }) => {
                     // Unless another Figure has replaced it meanwhile.
                     if let Some(viewer) = viewers.get_mut(&document) {
@@ -2128,7 +2097,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     for event in events { workbench.on_event(event, &mut host); }
                     workbench_host::deliver(&mut workbench, &builtin, &mut host);
                     workbench.on_runtime(&mut host);
-                    accepted["acquisition"] = builtin.acquisition();
                     presentation.mark(present::Owner::Workbench);
                     let replies = workbench_replies(&mut workbench);
                     if !closing { for reply in replies { presentation.reply(reply); } }
@@ -2322,7 +2290,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         pending.store(false, Ordering::Release);
                         bindings.follow_runs(&runtime, &accepted, &workbench.panel_overlays());
                         inputs = bindings.capture(&runtime,&command["targets"],&accepted,&workbench.panel_overlays());
-                        command["reset_document"] = json!(std::mem::take(&mut reset_document));
                     } else if !matches!(command["action"].as_str(),Some("describe"|"save"|"open"|"close"|"close_panel"|"ready"|"get_fit")) {
                         if let Some(panel)=command["panel"].as_str() {
                             let overlays = if in_viewer { Default::default() } else { workbench.panel_overlays() };
@@ -2384,7 +2351,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, None); }
+        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now()); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {
@@ -2399,8 +2366,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => *flow = ControlFlow::Exit,
             }
         }
-        // The turn at which a held panel may take its new data, or the windows are next told what is pending.
-        beat.arm([cadence.wake_at(), presentation.wake_at().filter(|_| !closing)].into_iter().flatten().min());
+        // The turn at which a held panel may take its new data, the windows are next told what is pending, or a client's wait is up.
+        beat.arm([cadence.wake_at(), presentation.wake_at().filter(|_| !closing)].into_iter().flatten().chain(waiters.iter().map(|waiter| waiter.until)).min());
         if *flow == ControlFlow::Exit {
             share.stop();
             // Whichever way it ends, a board close begun is waited for (the board SAFE before the process

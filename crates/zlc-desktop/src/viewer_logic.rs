@@ -55,9 +55,9 @@ impl Host for Scope<'_> {
 pub struct Logic { workbench: Workbench, builtin: Builtin, refused: Vec<(u64, Result<Value, String>)> }
 
 impl Logic {
-    pub fn new(runtime: Runtime, host: PluginHost, root: &Path, reply: Arc<dyn Fn(Event) + Send + Sync>,
+    pub fn new(host: PluginHost, root: &Path, reply: Arc<dyn Fn(Event) + Send + Sync>,
                core: Arc<dyn Fn(RemoteCall) -> Result<(), String> + Send + Sync>) -> Result<Self, String> {
-        let builtin = Builtin::new(runtime, Some(host), reply, core);
+        let builtin = Builtin::new(Some(host), reply, core);
         builtin.catalog_ready();
         let workbench = Workbench::document(root, Box::new(builtin.clone()))?;
         Ok(Self { workbench, builtin, refused: Vec::new() })

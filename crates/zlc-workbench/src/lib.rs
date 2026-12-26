@@ -806,11 +806,6 @@ impl Workbench {
         before != self.board.panels.len()
     }
 
-    /// The first apparatus device of a type (draft order).
-    pub fn instance_of(&self, type_id: &str) -> Option<String> {
-        self.apparatus.draft.iter().find(|entry| entry.type_id == type_id).map(|entry| entry.instance_id.clone())
-    }
-
     /// What a device is called (v2 session.device_labels): its role, else its instance id.
     pub fn device_label(&self, instance: &str) -> String {
         self.devices.get(instance).map(|live| live.entry.role.clone()).filter(|role| !role.is_empty()).unwrap_or_else(|| instance.to_owned())
@@ -819,11 +814,6 @@ impl Workbench {
     /// The units an open device's apparatus entry keeps (field -> spelling): none for a field never picked.
     pub fn device_units(&self, instance: &str) -> BTreeMap<String, String> {
         self.devices.get(instance).map(|live| live.entry.units.clone()).unwrap_or_default()
-    }
-
-    /// The first logic node of a type (board order).
-    pub fn node_of(&self, type_id: &str) -> Option<String> {
-        self.nodes.iter().find(|node| node.type_id == type_id).map(|node| node.id.clone())
     }
 
     /// `stop_all`: every run is stopped (the desktop then drives the outputs safe).

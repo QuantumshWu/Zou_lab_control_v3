@@ -200,11 +200,11 @@ mod tests {
     #[test]
     fn a_board_answer_keeps_the_presented_sections_until_they_are_made_again() {
         let mut answered = BTreeSet::new();
-        let mut document = json!({"type": "state", "panels": [], "acquisition": {}, "logic": [1], "diagnostics": {}});
-        replace_answer(&mut document, json!({"type": "state", "panels": [1], "saved": {"path": "a"}, "acquisition": {"produced": 1}}), &mut answered);
-        assert_eq!(document, json!({"type": "state", "panels": [1], "saved": {"path": "a"}, "acquisition": {"produced": 1}, "logic": [1], "diagnostics": {}}));
+        let mut document = json!({"type": "state", "panels": [], "document": {}, "logic": [1], "diagnostics": {}});
+        replace_answer(&mut document, json!({"type": "state", "panels": [1], "saved": {"path": "a"}, "document": {"produced": 1}}), &mut answered);
+        assert_eq!(document, json!({"type": "state", "panels": [1], "saved": {"path": "a"}, "document": {"produced": 1}, "logic": [1], "diagnostics": {}}));
         // A section the last answer had and this one lacks goes; the presented ones stay.
-        replace_answer(&mut document, json!({"type": "state", "panels": [2], "acquisition": {"produced": 2}}), &mut answered);
-        assert_eq!(document, json!({"type": "state", "panels": [2], "acquisition": {"produced": 2}, "logic": [1], "diagnostics": {}}));
+        replace_answer(&mut document, json!({"type": "state", "panels": [2], "document": {"produced": 2}}), &mut answered);
+        assert_eq!(document, json!({"type": "state", "panels": [2], "document": {"produced": 2}, "logic": [1], "diagnostics": {}}));
     }
 }

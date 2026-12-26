@@ -436,9 +436,7 @@ PLUGIN_PROTOCOL §8).
 `path?` may be omitted only by the window (file dialog). Existing panel commands keep
 their schema except that `add_panel`'s `signal` is optional (v2 adds a blank panel whose
 signal is chosen in its Setting); `configure` is refused for the semantic part of a
-`board.frozen` panel. `start_camera`/`stop_camera` are aliases: they put the Virtual MOT
-camera in the apparatus (device `mot_camera`), apply it, and start/stop a
-`camera_measurement` node; the node commands do the same directly.
+`board.frozen` panel.
 
 Panel Edit (v2 PanelEditorView: an exact revision held still to edit, fit and save):
 `edit_panel {panel}` opens the board panel's Edit, `edit-<panel>`, a panel of the live
@@ -470,9 +468,11 @@ without `overwrite: true` is refused naming every file there.
 ### 4.5 `wait` (extended)
 `wait {node, until: "ready" | "terminal" | "request", timeout_seconds}` answers when
 that node's run reaches it (immediately if it already has) with its `RunRow`; a run
-that ends before `ready` answers too. `produced`/`panel` waits are unchanged. A wait is on
-the board that has the panel and node it names, the live one or a Figure Viewer's, and is
-refused when none has them.
+that ends before `ready` answers too. `wait {signal}` answers when the signal has data newer
+than when it was asked, of a run still to start too; once the node that publishes it is at
+rest it answers with `reached` false and that node's run. `wait {panel}` answers with a newer
+frame. A wait is on the board that has the panel and node it names, the live one or a Figure
+Viewer's, and is refused when none has them.
 
 ## 5. Who may change things (v2's model)
 

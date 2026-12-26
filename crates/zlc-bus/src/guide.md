@@ -267,7 +267,9 @@ draft (`edited` is true), `revert_node` puts the running configuration back. `st
 never refused.
 
 `wait {node, until, run?}` answers with `reached` and the run row; a request answers a ready or terminal wait
-early (`reached: false`). `timed_out` only ends the watching, never the run. `batch` stops at an error, a
+early (`reached: false`). `wait {signal}` is for data newer than the signal has when it is asked, also of a run still
+to start; with the node that publishes it at rest it answers at once (`reached: false`, and that node's run).
+`timed_out` only ends the watching, never the run. `batch` stops at an error, a
 refusal, an unmet `expect`, a timed-out or unmatched wait, or a run that stopped or failed; what ran stays
 done. `list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and
 `seconds_since_answer` since it last answered one.

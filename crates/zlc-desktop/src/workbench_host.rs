@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zlc_core::control::{NODE_INSTANCE, Origin};
 use zlc_core::rows::FORM;
-use zlc_core::runtime::{Generation, GenerationId, Runtime};
+use zlc_core::runtime::Runtime;
 use zlc_plugin_host::{HostEvent, Lent, PluginHost, RunRequest};
 use zlc_workbench::{Event, Host, Lane, PanelContent, Plugins, RunSpec, SerialFault, SignalInfo, TypeCatalog, Work, Workbench};
 
@@ -149,7 +149,6 @@ pub fn decorate(workbench: &Workbench, runtime: &Runtime, bindings: &Panels, tar
 /// processes (line A): every call runs off the window's turn and its answer
 /// comes back as a workbench event.
 pub struct Stand {
-    runtime: Runtime,
     host: Option<PluginHost>,
     /// Why there is no plugin host (no science environment): every plugin family says it.
     missing: Option<String>,
@@ -168,9 +167,6 @@ pub struct Stand {
     /// A run's `core` request goes on the bus as a remote call does.
     core: Arc<dyn Fn(crate::remote::RemoteCall) -> Result<(), String> + Send + Sync>,
     events: Vec<Event>,
-    /// The latest Camera measurement run, the signal it publishes, and its state.
-    camera: Option<(String, Arc<str>)>,
-    acquisition: Value,
     /// Device types the core implements itself (the pulse board): their
     /// descriptors and where their open/close/calls go.
     native: Option<(Vec<Value>, Rc<dyn Fn(NativeRequest)>)>,
@@ -218,7 +214,6 @@ impl Runs {
     fn hosted(&self, ours: &str) -> Option<(String, String)> {
         self.mapped.iter().find(|(_, (_, run))| run == ours).map(|(hosted, (instance, _))| (hosted.clone(), instance.clone()))
     }
-    fn ours(&self, ours: &str) -> bool { self.starting.contains_key(ours) || self.mapped.values().any(|(_, run)| run == ours) }
 }
 
 /// One instance's open/close turns: a board replaced by one with the same node closes it and
@@ -256,7 +251,6 @@ pub enum NativeRequest {
 #[derive(Clone)]
 pub struct Builtin(Rc<RefCell<Stand>>);
 
-const CAMERA_MEASUREMENT: &str = "camera_measurement";
 const CALL: Duration = Duration::from_secs(120);
 
 /// A plugin host type as the workbench reads descriptors.
@@ -341,11 +335,10 @@ fn save_figure(params: &Value, lent: &Lent, directory: Option<std::path::PathBuf
 }
 
 impl Builtin {
-    pub fn new(runtime: Runtime, host: Option<PluginHost>, reply: Arc<dyn Fn(Event) + Send + Sync>,
+    pub fn new(host: Option<PluginHost>, reply: Arc<dyn Fn(Event) + Send + Sync>,
                core: Arc<dyn Fn(crate::remote::RemoteCall) -> Result<(), String> + Send + Sync>) -> Self {
-        Self(Rc::new(RefCell::new(Stand { runtime, host, missing: None, catalog_ready: false, reply, instances: BTreeMap::new(), runs: Arc::default(),
-            unmapped: Vec::new(), directories: Arc::default(), requests: BTreeMap::new(), core, events: Vec::new(), camera: None,
-            acquisition: json!({"state": "idle", "produced": 0}), native: None, native_instances: BTreeMap::new(), bench: None, scanning: Arc::default(), lifecycles: BTreeMap::new(),
+        Self(Rc::new(RefCell::new(Stand { host, missing: None, catalog_ready: false, reply, instances: BTreeMap::new(), runs: Arc::default(),
+            unmapped: Vec::new(), directories: Arc::default(), requests: BTreeMap::new(), core, events: Vec::new(), native: None, native_instances: BTreeMap::new(), bench: None, scanning: Arc::default(), lifecycles: BTreeMap::new(),
             fits: zlc_plugin_host::workers::Workers::new("zlc-plugin-fit"), artifacts: Arc::default(), files: FileLane::new("files"), exports: FileLane::new("export") })))
     }
     /// Native device types (their descriptors) and the handler their instances' requests go to.
@@ -367,40 +360,6 @@ impl Builtin {
     /// Discovery finished: the host's catalogue no longer blocks.
     pub fn catalog_ready(&self) { self.0.borrow_mut().catalog_ready = true; }
     pub fn take_events(&self) -> Vec<Event> { std::mem::take(&mut self.0.borrow_mut().events) }
-
-    /// Whether the latest Camera measurement run is still running.
-    pub fn active(&self) -> bool {
-        let stand = self.0.borrow();
-        stand.camera.as_ref().is_some_and(|(run, _)| stand.runs.lock().unwrap().ours(run))
-    }
-
-    /// The latest camera run's generation, from the signal it publishes.
-    fn camera_generation(stand: &Stand) -> Option<Generation> {
-        stand.camera.as_ref().and_then(|(_, signal)| stand.runtime.signals().into_iter().find(|item| item.signal == *signal).map(|item| item.generation))
-    }
-    pub fn generation(&self) -> Option<GenerationId> { Self::camera_generation(&self.0.borrow()).map(|token| token.id()) }
-
-    /// The camera summary the window's camera bar and `wait {produced}` read:
-    /// the latest Camera measurement run, its count read from the Runtime.
-    pub fn acquisition(&self) -> Value {
-        let stand = self.0.borrow();
-        let mut summary = stand.acquisition.clone();
-        if let (Some((_, signal)), Some(generation)) = (&stand.camera, Self::camera_generation(&stand)) {
-            if let Ok(latest) = stand.runtime.read_latest(&generation, signal) {
-                let count = latest.key().ordinal.map(|ordinal| ordinal + 1)
-                    .or_else(|| latest.canonical().map(|snapshot| snapshot.segment_count() as u64));
-                if let Some(count) = count { summary["produced"] = json!(count); }
-            }
-        }
-        summary
-    }
-
-    fn camera_fact(&self, run: &str, state: &str, error: Option<&Value>) {
-        let mut stand = self.0.borrow_mut();
-        if stand.camera.as_ref().is_none_or(|(camera, _)| camera != run) { return; }
-        if stand.acquisition["state"] != "stopping" || state != "running" { stand.acquisition["state"] = json!(state); }
-        if let Some(error) = error { stand.acquisition["error"] = error["message"].clone(); }
-    }
 
     /// Ask every plugin run to stop, one still starting as soon as it has, and let none follow its source any more
     /// (closing the window).
@@ -450,10 +409,10 @@ impl Builtin {
             HostEvent::Failed { instance, reason } => vec![Event::Failed { instance, error: reason }],
             HostEvent::Displaced { instance, reason } => vec![Event::Displaced { instance, error: reason }],
             HostEvent::Followed { instance, order, run } => vec![Event::Followed { instance, order, hosted: run }],
-            HostEvent::RunReady { .. } => { self.camera_fact(&ours, "running", None); vec![Event::RunReady { run: ours }] }
+            HostEvent::RunReady { .. } => vec![Event::RunReady { run: ours }],
             HostEvent::RunProgress { message, current, total, .. } => vec![Event::RunProgress { run: ours, message, current, total }],
             HostEvent::RunFinished { run, outcome, error, generation, .. } => {
-                self.over(&run, &ours, if outcome == "failed" { "error" } else { "stopped" }, error.as_ref());
+                self.over(&run, &ours);
                 vec![Event::RunFinished { run: ours, outcome, error, generation }]
             }
             HostEvent::Request { run: hosted, ticket, op, params, origin, lent, .. } => self.request(ours, hosted, ticket, &op, params, origin, lent),
@@ -466,8 +425,7 @@ impl Builtin {
     }
 
     /// A run is over: nothing is kept for it.
-    fn over(&self, hosted: &str, ours: &str, state: &str, error: Option<&Value>) {
-        self.camera_fact(ours, state, error);
+    fn over(&self, hosted: &str, ours: &str) {
         let mut stand = self.0.borrow_mut();
         stand.runs.lock().unwrap().mapped.remove(hosted);
         stand.artifacts.retire(ours);
@@ -796,13 +754,6 @@ impl Plugins for Builtin {
         self.rename(&run.instance, &run.node_name);
         let (runs, directories, reply) = { let stand = self.0.borrow(); (stand.runs.clone(), stand.directories.clone(), stand.reply.clone()) };
         runs.lock().unwrap().starting.insert(run.run.clone(), false);
-        {
-            let mut stand = self.0.borrow_mut();
-            if let (CAMERA_MEASUREMENT, Some(signal)) = (run.type_id.as_str(), run.outputs.get("frames")) {
-                stand.camera = Some((run.run.clone(), signal.as_str().into()));
-                stand.acquisition = json!({"state": "starting", "produced": 0});
-            }
-        }
         let (node, ours, mut request) = (run.instance.clone(), run.run.clone(), self.run_request(run));
         let (prepared, folder) = (run.prepared.clone(), run.folder.clone());
         let started = self.spawn("start", move |host| {
@@ -851,7 +802,6 @@ impl Plugins for Builtin {
         self.0.borrow().runs.lock().unwrap().mapped.insert(hosted.to_owned(), (instance.to_owned(), run.to_owned()));
     }
     fn stop(&mut self, run: &str) {
-        if self.0.borrow().camera.as_ref().is_some_and(|(camera, _)| camera == run) { self.0.borrow_mut().acquisition["state"] = json!("stopping"); }
         let hosted = {
             let stand = self.0.borrow();
             let mut runs = stand.runs.lock().unwrap();
@@ -977,43 +927,6 @@ pub fn deliver(workbench: &mut Workbench, builtin: &Builtin, host: &mut dyn Host
         if events.is_empty() { break; }
         for event in events { workbench.on_event(event, host); }
     }
-}
-
-/// `start_camera`, kept for the window's camera bar and MCP recipes: the
-/// Virtual MOT camera as an apparatus device and a Camera measurement node.
-pub fn start_camera(workbench: &mut Workbench, builtin: &Builtin, command: &Value, origin: &Origin, host: &mut dyn Host) -> Result<(), String> {
-    let mut step = |workbench: &mut Workbench, name: &str, params: Value| -> Result<Value, String> {
-        run(workbench, builtin, name, &params, origin, 0, host);
-        workbench.take_replies().into_iter().map(|(_, result)| result).last().unwrap_or(Ok(Value::Null))
-    };
-    let roi = command["roi_xywh"].as_array();
-    let mut settings = json!({"exposure_seconds": command["exposure_seconds"]});
-    if let Some(shape) = command.get("frame_shape_yx").filter(|shape| !shape.is_null()) { settings["frame_shape_yx"] = shape.clone(); }
-    for (index, name) in ["roi_x", "roi_y", "roi_width", "roi_height"].into_iter().enumerate() {
-        settings[name] = roi.and_then(|roi| roi.get(index)).cloned().unwrap_or(Value::Null);
-    }
-    let device = workbench.instance_of("camera.virtual_mot");
-    let device = match device {
-        Some(device) => { step(workbench, "edit_device", json!({"device": device, "parameters": settings}))?; device }
-        None => step(workbench, "add_device", json!({"type_id": "camera.virtual_mot", "instance_id": "mot_camera", "parameters": settings}))?["device"]
-            .as_str().unwrap_or("mot_camera").to_owned(),
-    };
-    // The simulated world's seed makes the frames reproducible.
-    if let Some(seed) = command["seed"].as_u64() { step(workbench, "edit_simulation", json!({"values": {"seed": seed}}))?; }
-    step(workbench, "apply_devices", json!({}))?;
-    let values = json!({"repeat": command["frames"].as_u64().unwrap_or(0), "exposure_seconds": null});
-    let node = match workbench.node_of("camera_measurement") {
-        Some(node) => { step(workbench, "edit_node", json!({"node": node, "values": values, "device_keys": {"camera": device}}))?; node }
-        None => step(workbench, "add_node", json!({"type_id": "camera_measurement", "values": values, "device_keys": {"camera": device}}))?["node"]
-            .as_str().unwrap_or("camera_measurement").to_owned(),
-    };
-    step(workbench, "start_node", json!({"node": node})).map(|_| ())
-}
-
-pub fn stop_camera(workbench: &mut Workbench, builtin: &Builtin, origin: &Origin, host: &mut dyn Host) -> Result<(), String> {
-    let node = workbench.node_of("camera_measurement").ok_or("Camera acquisition is not active")?;
-    run(workbench, builtin, "stop_node", &json!({"node": node}), origin, 0, host);
-    workbench.take_replies().into_iter().map(|(_, result)| result).last().unwrap_or(Ok(Value::Null)).map(|_| ())
 }
 
 #[cfg(test)]

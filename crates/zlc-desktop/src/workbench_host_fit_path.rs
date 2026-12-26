@@ -33,7 +33,7 @@ fn stage() -> Option<Stage> {
         assert_eq!(call.name, "fit_models");
         call.reply.send(Ok(ToolOutput { json: crate::run_fit::fit_models(), png: None })).map_err(|error| error.to_string())
     });
-    let builtin = Builtin::new(runtime.clone(), Some(host.clone()), Arc::new(|_| {}), core);
+    let builtin = Builtin::new(Some(host.clone()), Arc::new(|_| {}), core);
     Some(Stage { host, runtime, builtin, events, ended: RefCell::default() })
 }
 
@@ -153,11 +153,9 @@ fn a_run_the_host_begins_is_the_windows_to_its_end() {
     stage.runtime.seal(&first, json!({})).unwrap();
     let ended = stage.finish(&["doubler#1"], Duration::from_secs(60));
     assert_eq!((ended["doubler#1"].0.as_str(), kept()), ("completed", (0, 0)), "{:?}", ended["doubler#1"].1);
-    // Lost with its process: it is told over as any run is, and the camera bar reads it so.
+    // Lost with its process: it is told over as any run is.
     let second = camera();
     followed(order, Some("doubler#2"));
-    stage.builtin.0.borrow_mut().camera = Some(("doubler#2".into(), doubled.into()));
-    assert!(stage.builtin.active());
     assert!(stage.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
     let mut lost = false;
     let over = loop {
@@ -168,7 +166,7 @@ fn a_run_the_host_begins_is_the_windows_to_its_end() {
         }
     };
     assert_eq!((lost, over), (true, ("doubler#2".into(), "failed".into(), json!("PluginLost"))));
-    assert_eq!((stage.builtin.active(), kept(), stage.builtin.acquisition()["state"].as_str()), (false, (0, 0), Some("error")));
+    assert_eq!(kept(), (0, 0));
     // It goes on once it is open again; the window has given its order up meanwhile and names no run of it.
     stage.host.open(&node, "doubler", json!({}), json!({})).unwrap();
     stage.runtime.seal(&second, json!({})).unwrap();

@@ -157,7 +157,7 @@ fn stage(python: std::ffi::OsString, file: &Path, out: Option<PathBuf>) -> Stage
     });
     host.catalog().unwrap();
     let workspace = std::env::temp_dir().join(format!("zlc-viewer-logic-{}", std::process::id()));
-    let logic = Logic::new(runtime.clone(), host.clone(), &workspace, Arc::new(move |event: Event| { let _ = sender.lock().unwrap().send(event); }), core).unwrap();
+    let logic = Logic::new(host.clone(), &workspace, Arc::new(move |event: Event| { let _ = sender.lock().unwrap().send(event); }), core).unwrap();
     Stage { host, runtime, archive, logic: Some(logic), science, out, events, replies, next_request: 0, answers: BTreeMap::new(), longest: Duration::ZERO }
 }
 

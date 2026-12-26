@@ -59,13 +59,13 @@ mod tests {
 
     #[test]
     fn a_reply_rides_on_its_message_and_leaves_the_state_as_it_was() {
-        let mut state = json!({"type": "state", "panels": [1], "acquisition": {"state": "idle"}});
+        let mut state = json!({"type": "state", "panels": [1], "apparatus": {"dirty": false}});
         let before = state.clone();
         let said = Reply::to(&json!(7), Ok(json!({"node": "camera"}))).send(&mut state, |message| message.clone());
         assert_eq!((&said["request"], &said["result"]["node"], said.get("error")), (&json!(7), &json!("camera"), None));
         assert_eq!(Reply::done(&json!(4)).send(&mut state, |message| message.clone())["result"], Value::Null, "a done request's result is null");
         assert_eq!(state, before, "the state holds no reply after it is sent");
-        assert_eq!(state.as_object().unwrap().keys().collect::<Vec<_>>(), ["type", "panels", "acquisition"], "and keeps its order");
+        assert_eq!(state.as_object().unwrap().keys().collect::<Vec<_>>(), ["type", "panels", "apparatus"], "and keeps its order");
         // Request 0 answers nothing; its error is still said.
         assert_eq!(Reply::done(&json!(0)), Reply::default());
         let error = Reply::to(&json!(0), Err("no".into())).send(&mut state, |message| message.clone());

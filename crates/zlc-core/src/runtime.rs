@@ -1530,6 +1530,12 @@ impl Runtime {
         signal_ref(&state, generation.id, signal)?.latest.clone().ok_or(RuntimeError::NoData)
     }
 
+    /// The newest publication of `signal`, of the run that holds the name now.
+    pub fn newest(&self, signal: &str) -> Option<PublicationKey> {
+        let state = self.inner.state.lock().unwrap();
+        Some(state.runs.get(state.signals.get(signal)?)?.signals.get(signal)?.latest.as_ref()?.key.clone())
+    }
+
     pub fn schema(&self, generation: &Generation, signal: &str) -> Result<Arc<DatasetSchema>> {
         let state = self.inner.state.lock().unwrap();
         Ok(signal_ref(&state,generation.id,signal)?.schema.clone())

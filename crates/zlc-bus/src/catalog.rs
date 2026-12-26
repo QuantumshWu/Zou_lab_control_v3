@@ -38,24 +38,6 @@ pub struct Save {
     pub overwrite: Option<bool>,
 }
 
-/// Start the camera (the virtual MOT camera on this build).
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StartCamera {
-    /// Exposure time in seconds (> 0).
-    pub exposure_seconds: f64,
-    /// Acquire exactly this many frames and stop; omitted or null runs until stopped.
-    pub frames: Option<u64>,
-    /// Frame size [rows, columns] of the virtual camera.
-    pub frame_shape_yx: Option<[u64; 2]>,
-    /// Sensor region [x, y, width, height].
-    pub roi_xywh: Option<[u64; 4]>,
-    /// Simulation seed (reproducible frames).
-    pub seed: Option<u64>,
-    /// Frames the driver may buffer before the instrument reads them.
-    pub buffer_frame_count: Option<u64>,
-}
-
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
@@ -380,14 +362,14 @@ pub struct Pointer {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StateSection {
-    Workspace, Apparatus, Devices, Logic, Board, Panels, Signals, Acquisition, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
+    Workspace, Apparatus, Devices, Logic, Board, Panels, Signals, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
     DeviceTypes, NodeTypes, PlotKinds,
 }
 
 impl StateSection {
     /// What the instrument is and does: what is read when nothing is named. The others list what could be added to it.
-    pub const STATE: [StateSection; 14] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
-        StateSection::Board, StateSection::Panels, StateSection::Signals, StateSection::Acquisition, StateSection::Pulse, StateSection::Viewers,
+    pub const STATE: [StateSection; 13] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
+        StateSection::Board, StateSection::Panels, StateSection::Signals, StateSection::Pulse, StateSection::Viewers,
         StateSection::Windows, StateSection::Share, StateSection::StopAll, StateSection::Diagnostics];
 
     /// Its key in the state.
@@ -425,8 +407,9 @@ pub struct GetFit {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wait {
-    /// Wait until the camera has produced at least this many frames in this run.
-    pub produced: Option<u64>,
+    /// Wait until this signal has data newer than it has now, also of a run still to start; answered at once with
+    /// reached false when the node that publishes it is at rest.
+    pub signal: Option<String>,
     /// Wait until this panel shows a frame newer than `after_sequence` (default: its current one).
     pub panel: Option<String>,
     pub after_sequence: Option<u64>,
@@ -1147,15 +1130,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("open_recorded_pulse", OpenRecordedPulse, control, false,
         "Open the pulse a run of the opened Figure played (open {path} opens one) in the Pulse Editor as an unsaved draft."),
     command!("list_signals", Empty, read, true,
-        "Live signals that panels can plot: name, shape (axes and sizes), latest revision."),
+        "Live signals that panels can plot: name, shape (axes and sizes), newest publication."),
     command!("get_fit", GetFit, read, false,
         "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors, validity, reduced chi-square and any failure message."),
     command!("wait", Wait, read, true,
-        "Block until a node's run is ready or terminal (or asks the operator), frames have been produced, or a panel shows a newer frame, at most timeout_seconds."),
-    command!("start_camera", StartCamera, control, false,
-        "Start acquiring from the camera; a first image panel appears if there is none."),
-    command!("stop_camera", Empty, control, false,
-        "Stop acquiring; the last data stays for ROI, fits and saving."),
+        "Block until a node's run is ready or terminal (or asks the operator), a signal has newer data, or a panel shows a newer frame, at most timeout_seconds."),
     command!("stop_all", Empty, control, false,
         "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state. Never refused."),
     command!("add_panel", AddPanel, control, false,
@@ -1337,13 +1316,12 @@ mod tests {
             assert_eq!(schema["type"], "object", "{}", spec.name);
         }
         let ok = [
-            ("start_camera", json!({"exposure_seconds": 0.1})),
             ("add_panel", json!({"signal": "camera/frames", "kind": "image"})),
             ("configure", json!({"panel": "panel-1", "parameters": {"colormap": "viridis"},
                                  "selectors": [{"kind": "area", "value": {"x": [1, 2], "y": [3, 4]}, "facet_index": null}],
                                  "viewport": null, "fit": {"model": "gaussian_offset"}})),
             ("focus", json!({"panel": "panel-3", "index": null})),
-            ("wait", json!({"produced": 10, "timeout_seconds": 5})),
+            ("wait", json!({"signal": "@logic/camera_measurement/frames", "timeout_seconds": 5})),
             ("stop_all", json!({})),
             ("edit_node", json!({"node": "occupancy", "values": {"model_kind": "default"}, "expected_draft_revision": 3})),
             ("answer_request", json!({"node": "calibration", "request": "calibration#1:1", "response": null})),
@@ -1355,7 +1333,7 @@ mod tests {
         ];
         for (name, params) in ok { find(name).unwrap().validate(&params).unwrap_or_else(|e| panic!("{name}: {e}")); }
         let bad = [
-            ("start_camera", json!({})),
+            ("start_node", json!({})),
             ("add_panel", json!({"signal": "camera/frames", "kind": "scatter"})),
             ("configure", json!({"panel": "panel-1", "colour": "red"})),
             ("configure", json!({"panel": "panel-1", "selectors": [{"kind": "lasso", "value": 1, "facet_index": null}]})),
