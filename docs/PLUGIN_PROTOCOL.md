@@ -1119,7 +1119,8 @@ read-only MCP client (`--mcp-read-only`) is offered only those. When an instance
 `<instance>__<command>` with the `input_schema` the SDK generated
 from its `params` (section 2's field grammar). The core validates parameters
 against that schema and sends
-`command {name, params}` to the instance's lane; the reply is the tool result.
+`command {name, params}` to the instance's lane; the reply is the tool result, which is an
+object: a reply that is none (a number, a list, nothing) stands in one as `result`.
 The catalogue changes when instances open and close (MCP `tools/list_changed`).
 UI and MCP use the same entries; there is no second plugin registry.
 Ids are not restricted (an instance is named as its apparatus names it, `n100_COM3`);

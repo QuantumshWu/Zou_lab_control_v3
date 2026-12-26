@@ -587,10 +587,10 @@ impl Workbench {
         self.plugins.work(ticket, crate::Lane::Files, Box::new(move || match name {
             Some(name) => read_recipe(&folder, &name, parameters.as_ref()).map(|(recipe, layout, defaults)| json!({"recipe": recipe, "defaults": defaults, "layout": layout})),
             // Recipe by recipe: one that cannot be read is listed with why, beside the others.
-            None => Ok(Value::Array(recipe_paths(&folder).into_iter().map(|(name, _)| match read_recipe(&folder, &name, None) {
+            None => Ok(json!({"recipes": recipe_paths(&folder).into_iter().map(|(name, _)| match read_recipe(&folder, &name, None) {
                 Ok((recipe, _, _)) => json!({"name": recipe["name"], "title": recipe["title"], "description": recipe["description"], "requirements": recipe["requirements"]}),
                 Err(problem) => json!({"name": name, "problem": problem}),
-            }).collect())),
+            }).collect::<Vec<_>>()})),
         }));
     }
 

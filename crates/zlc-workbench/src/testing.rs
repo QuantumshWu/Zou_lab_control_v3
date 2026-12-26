@@ -940,7 +940,7 @@ mod tests {
         let recipe = apply(&mut workbench, &mut host, "list_recipes", json!({"name": "trap_lifetime"}));
         assert!(recipe.is_ok(), "{recipe:?}");
         let listed = apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap();
-        assert_eq!(listed[0]["name"], "trap_lifetime", "{listed}");
+        assert_eq!(listed["recipes"][0]["name"], "trap_lifetime", "{listed}");
         let recipe = apply(&mut workbench, &mut host, "list_recipes", json!({"name": "trap_lifetime"})).unwrap();
         assert_eq!(recipe["defaults"]["repeats"], 20);
         assert_eq!(recipe["defaults"]["panel_semantic"]["fate:cell_data:calibration.site"], "facet");
@@ -952,7 +952,7 @@ mod tests {
         let text = std::fs::read_to_string(bundled.join("trap_lifetime.recipe.json")).unwrap().replace("Per-site trap lifetime", "Lifetime here");
         std::fs::write(root.join("recipes/trap_lifetime.recipe.json"), text).unwrap();
         std::fs::copy(bundled.join("trap_lifetime.layout.json"), root.join("recipes/trap_lifetime.layout.json")).unwrap();
-        assert_eq!(apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap()[0]["title"], "Lifetime here");
+        assert_eq!(apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap()["recipes"][0]["title"], "Lifetime here");
     }
 
     #[test]

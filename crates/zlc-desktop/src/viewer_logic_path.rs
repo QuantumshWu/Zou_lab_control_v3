@@ -309,7 +309,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     assert_eq!(parameter(&stage.runtime, FREQUENCY).1.len(), 5);
     let request = stage.command("list_runs", json!({"node": NODE}));
     let runs = stage.answer(request, "the runs").unwrap();
-    let states: Vec<&str> = runs.as_array().unwrap().iter().filter_map(|run| run["state"].as_str()).collect();
+    let states: Vec<&str> = runs["runs"].as_array().unwrap().iter().filter_map(|run| run["state"].as_str()).collect();
     assert_eq!(states[..2], ["completed", "stopped"], "the replaced run stopped, newest first");
 
     // A failure is its own: the row says it, the opened data is as it was.

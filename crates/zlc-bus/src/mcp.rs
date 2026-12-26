@@ -19,7 +19,7 @@ use zlc_core::control::Origin;
 
 use crate::catalog::{self, COMMANDS};
 
-/// What a tool call returns: structured state as text, optionally a picture (PNG, or JPEG by its bytes).
+/// What a tool call returns: its reply, optionally a picture (PNG, or JPEG by its bytes).
 #[derive(Debug, Default)]
 pub struct ToolOutput { pub json: Value, pub png: Option<Vec<u8>> }
 
@@ -56,13 +56,16 @@ impl Caller {
         self.instrument(name, arguments)
     }
 
-    /// Run a command on the instrument for this client.
+    /// Run a command on the instrument for this client. A reply is an object, as the protocol has it: what is
+    /// not one (a list, a device command's number, nothing) stands in it as `result`, here, so that whoever
+    /// reads a reply -- the client, a `batch`, a `wait_for` -- finds it in one place.
     pub fn instrument(&self, name: &str, arguments: Value) -> Result<ToolOutput, String> {
         self.sessions.in_flight.fetch_add(1, Ordering::AcqRel);
         let result = self.host.call(Origin::Remote(self.client.clone()), name, arguments);
         self.sessions.in_flight.fetch_sub(1, Ordering::AcqRel);
         *self.sessions.answered.lock().unwrap() = Some(Instant::now());
-        result
+        let output = result?;
+        Ok(ToolOutput { json: if output.json.is_object() { output.json } else { json!({"result": output.json}) }, png: output.png })
     }
 
     pub fn calls_in_flight(&self) -> u64 { self.sessions.in_flight.load(Ordering::Acquire) }
@@ -246,6 +249,7 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
     let id = message.get("id").cloned();
     let method = message["method"].as_str().unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(json!({}));
+    let caller = Caller { host: host.clone(), control, client: client.unwrap_or_else(|| "mcp-client".into()), sessions: sessions.clone() };
     let mut new_session = None;
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => {
@@ -254,8 +258,7 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
             sessions.clients.lock().unwrap().insert(session.clone(), name);
             new_session = Some(session);
             let version = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
-            Ok(json!({"protocolVersion": version,
-                      "capabilities": {"tools": {"listChanged": true}, "prompts": {"listChanged": false}},
+            Ok(json!({"protocolVersion": version, "capabilities": capabilities(),
                       "serverInfo": {"name": "zlc-v3", "version": env!("CARGO_PKG_VERSION")},
                       "instructions": if control { catalog::instructions() } else { format!("{READ_ONLY} {}", catalog::instructions()) }}))
         }
@@ -263,8 +266,8 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
         "tools/list" => Ok(json!({"tools": COMMANDS.iter().filter(|spec| control || spec.read_only).map(|spec| json!({
             "name": spec.name, "description": spec.summary, "inputSchema": spec.input_schema(),
             "annotations": {"readOnlyHint": spec.read_only}})).chain(host.tools().into_iter().filter(|tool| control || reads(tool))).collect::<Vec<_>>()})),
-        "tools/call" => Ok(call_tool(&params, &Caller { host: host.clone(), control, client: client.unwrap_or_else(|| "mcp-client".into()),
-                                                         sessions: sessions.clone() })),
+        "tools/call" => Ok(tool_result(caller.dispatch(params["name"].as_str().unwrap_or(""),
+                                                       params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}))))),
         "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
         "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
             Some(recipe) => Ok(json!({"description": recipe.description,
@@ -287,12 +290,15 @@ const READ_ONLY: &str = "This endpoint is read-only: the instrument was started 
 
 fn reads(tool: &Value) -> bool { tool["annotations"]["readOnlyHint"] == true }
 
-fn call_tool(params: &Value, caller: &Caller) -> Value {
-    let name = params["name"].as_str().unwrap_or("");
-    let arguments = params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}));
-    match caller.dispatch(name, arguments) {
+/// What this endpoint, and `zlc-mcp` before it, offers a client.
+pub(crate) fn capabilities() -> Value { json!({"tools": {"listChanged": true}, "prompts": {}}) }
+
+/// A tool call's result: the reply -- as text too, which the protocol asks for the clients that read only that -- and
+/// its picture, or why it was refused.
+pub(crate) fn tool_result(answer: Result<ToolOutput, String>) -> Value {
+    match answer {
         Ok(output) => {
-            let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&output.json).unwrap_or_default()})];
+            let mut content = vec![json!({"type": "text", "text": output.json.to_string()})];
             if let Some(image) = output.png {
                 let mime = if image.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { "image/png" };
                 content.push(json!({"type": "image", "mimeType": mime, "data": base64(&image)}));
@@ -468,6 +474,31 @@ mod tests {
         let unmet = call(server.address, &session, 9, "batch", json!({"calls": [{"tool": "fit", "arguments": {"panel": "p"}, "expect": {"name": "configure"}}]}));
         assert_eq!(unmet["structuredContent"]["completed"], false);
         assert_eq!(call(server.address, &session, 10, "batch", json!({"calls": [{"tool": "batch", "arguments": {"calls": []}}]}))["isError"], true);
+    }
+
+    /// An instrument whose device answers a number, a list or nothing.
+    struct Counter;
+    impl Host for Counter {
+        fn call(&self, _: Origin, name: &str, _: Value) -> Result<ToolOutput, String> {
+            Ok(ToolOutput { json: match name { "counter__read" => json!(5), "counter__gates" => json!([0.1, 0.2]), _ => Value::Null }, png: None })
+        }
+        fn tools(&self) -> Vec<Value> {
+            [("counter__read", true), ("counter__gates", true), ("counter__clear", false)].map(|(name, reads)|
+                json!({"name": name, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": reads}})).into()
+        }
+    }
+
+    #[test]
+    fn a_reply_is_an_object_whatever_a_command_answers() {
+        let server = serve(Arc::new(Counter), true, 0, "secret".into()).unwrap();
+        let session = session(server.address);
+        let gates = call(server.address, &session, 2, "counter__gates", json!({}));
+        assert_eq!(gates["structuredContent"], json!({"result": [0.1, 0.2]}));
+        assert_eq!(gates["content"][0]["text"], r#"{"result":[0.1,0.2]}"#, "the same, as text");
+        assert_eq!(call(server.address, &session, 3, "counter__clear", json!({}))["structuredContent"], json!({"result": null}));
+        // What the client is told is what the endpoint's own commands read.
+        let seen = call(server.address, &session, 4, "wait_for", json!({"tool": "counter__read", "path": ["result"], "equals": 5}));
+        assert_eq!(seen["structuredContent"], json!({"matched": true, "timed_out": false, "result": {"result": 5}}));
     }
 
     #[test]

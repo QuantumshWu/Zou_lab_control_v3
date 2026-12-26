@@ -363,7 +363,8 @@ is off: kept, not validated); `"problem"` (this field's own admission note);
 Every command is a `zlc_bus::catalog` entry: same schema for the window and MCP.
 `Access` is `read` (offered to a read-only MCP client too, §5) or `control`. The result is the settled state's
 affected rows plus the named fields; `accepted` means the command was applied, a later
-plugin event changes `state` again (use `wait`).
+plugin event changes `state` again (use `wait`). A result is an object (a device command's:
+PLUGIN_PROTOCOL §8).
 
 ### 4.1 Queries (`read`, answered without the work queue)
 | Command | Parameters | Result |
@@ -372,10 +373,10 @@ plugin event changes `state` again (use `wait`).
 | `list_plugins` | `type_id?` | full type descriptors (PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
-| `list_runs` | `node?`, `limit?` | `RunRow[]` |
+| `list_runs` | `node?`, `limit?` | `{runs: RunRow[]}` |
 | `get_run` | `run` | `RunRow` + `start` (start.json) + `record` (run.json) |
 | `read_layout` | `path` | what `load_layout` would produce (nodes, panels, notes), changing nothing |
-| `list_recipes` | `name?` | v2 `zlc.experiment-recipe` list or one recipe with defaults: the workbench's bundled recipes (`crates/zlc-workbench/recipes`, v2's trap_lifetime), a workspace `recipes/` one of the same name replacing it |
+| `list_recipes` | `name?` | `{recipes: [...]}`, each v2 `zlc.experiment-recipe`'s name, title, description and requirements, or the one named with its defaults: the workbench's bundled recipes (`crates/zlc-workbench/recipes`, v2's trap_lifetime), a workspace `recipes/` one of the same name replacing it |
 
 ### 4.2 Apparatus and devices (v2 Device Manager + Device Control)
 | Command | Parameters | Access | v2 action → effect |

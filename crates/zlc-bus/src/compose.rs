@@ -99,11 +99,11 @@ fn path_json(path: &[PathStep]) -> Value {
     Value::Array(path.iter().map(|step| match step { PathStep::Key(key) => json!(key), PathStep::Index(index) => json!(index) }).collect())
 }
 
-/// Whether one reply reports the step done: not a refusal (those are errors), not an unmet wait, not a
-/// run that stopped or failed while it was waited on.
+/// Whether one reply reports the step done: not a refusal (those are errors), not a device command that
+/// answered false, not an unmet wait, not a run that stopped or failed while it was waited on.
 pub fn succeeded(result: &Value) -> bool {
-    let Some(object) = result.as_object() else { return *result != Value::Bool(false) };
-    if ["accepted", "matched", "reached"].iter().any(|key| object.get(*key) == Some(&Value::Bool(false))) { return false; }
+    let Some(object) = result.as_object() else { return true };
+    if ["result", "accepted", "matched", "reached"].iter().any(|key| object.get(*key) == Some(&Value::Bool(false))) { return false; }
     if object.get("timed_out") == Some(&Value::Bool(true)) { return false; }
     !(object.contains_key("timed_out") && matches!(object.get("run").and_then(|run| run["state"].as_str()), Some("stopped" | "failed")))
 }
@@ -187,7 +187,8 @@ mod tests {
 
     #[test]
     fn a_reply_succeeds_unless_it_says_otherwise() {
-        assert!(succeeded(&json!({"panels": []})));
+        assert!(succeeded(&json!({"panels": []})) && succeeded(&json!({"result": null})) && succeeded(&json!({"result": 0})));
+        assert!(!succeeded(&json!({"result": false})));
         assert!(!succeeded(&json!({"matched": false, "timed_out": true})));
         assert!(!succeeded(&json!({"timed_out": false, "reached": false, "run": {"state": "running"}})));
         assert!(!succeeded(&json!({"timed_out": false, "run": {"state": "failed"}})));

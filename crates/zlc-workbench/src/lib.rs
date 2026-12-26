@@ -579,7 +579,7 @@ impl Workbench {
                 Ok(Some(json!({"device": device, "lines": self.device_log(device, lines)})))
             }
             "estimate_node" => self.estimate_node(text(params, "node")?, request).map(|()| None),
-            "list_runs" => Ok(Some(self.list_runs(params["node"].as_str(), params["limit"].as_u64().unwrap_or(50).min(200) as usize))),
+            "list_runs" => Ok(Some(json!({"runs": self.list_runs(params["node"].as_str(), params["limit"].as_u64().unwrap_or(50).min(200) as usize)}))),
             "get_run" => self.get_run(text(params, "run")?).map(Some),
             "read_layout" => { let path = self.workspace.resolve(text(params, "path")?); self.read_layout_file(&path, request, None); Ok(None) }
             "list_recipes" => { self.read_recipes(params["name"].as_str(), None, None, request); Ok(None) }

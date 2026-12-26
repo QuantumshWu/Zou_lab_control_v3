@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::mcp::{self, ToolOutput};
+
 /// Where this checkout's running instruments record their endpoints (and keep the MCP token): `<checkout>\.local\mcp`.
 pub fn records_directory() -> PathBuf { zlc_core::checkout::local("mcp") }
 
@@ -158,6 +160,9 @@ pub struct Proxy {
 
 const RELEASED: &str = "No operation was replayed; read the experiment's state before retrying a write.";
 
+/// JSON-RPC's code for what no other says.
+const FAILED: i64 = -32603;
+
 impl Proxy {
     pub fn new(directories: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static, notify: Arc<dyn Fn(&Value) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self { directories: Box::new(directories), client: Mutex::new("mcp-client".into()), attached: Mutex::new(None), generation: Arc::new(AtomicU64::new(0)),
@@ -234,12 +239,13 @@ impl Proxy {
         });
     }
 
-    fn forward(&self, method: &str, params: &Value) -> Result<Value, String> {
+    /// What the attached experiment answers, its refusal (code, words) as it gave it.
+    fn forward(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         let (record, session) = {
             let attached = self.attached.lock().unwrap();
             match attached.as_ref() {
                 Some(attached) => (attached.record.clone(), attached.session.clone()),
-                None => { drop(attached); self.connect(None)?; return self.forward(method, params); }
+                None => { drop(attached); self.connect(None).map_err(|error| (FAILED, error))?; return self.forward(method, params); }
             }
         };
         // A wait answers when it is done: give it its own time and some.
@@ -248,9 +254,16 @@ impl Proxy {
         self.forwarding.fetch_add(1, Ordering::AcqRel);
         let result = post(&record, Some(&session), &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}), Duration::from_secs_f64(seconds));
         self.forwarding.fetch_sub(1, Ordering::AcqRel);
-        let (_, reply) = result.map_err(|error| format!("The experiment connection is closed ({error}); connect again, then read its state. {RELEASED}"))?;
-        match reply.get("error") { Some(error) => Err(error["message"].as_str().unwrap_or("error").to_owned()), None => Ok(reply["result"].clone()) }
+        let (_, mut reply) = result.map_err(|error| (FAILED, format!("The experiment connection is closed ({error}); connect again, then read its state. {RELEASED}")))?;
+        match reply.get("error") {
+            Some(error) => Err((error["code"].as_i64().unwrap_or(FAILED), error["message"].as_str().unwrap_or("error").to_owned())),
+            None => Ok(reply["result"].take()),
+        }
     }
+
+    /// The attached experiment's list, under its name `of`. A client asks for one as it begins, when no experiment
+    /// may be attached yet: none, then.
+    fn listed(&self, method: &str, of: &str) -> Value { self.forward(method, &json!({})).unwrap_or_else(|_| json!({of: []})) }
 
     /// One client message to its reply (None for notifications).
     pub fn handle(&self, message: &Value) -> Option<Value> {
@@ -261,7 +274,7 @@ impl Proxy {
             "initialize" => {
                 if let Some(name) = params["clientInfo"]["name"].as_str() { *self.client.lock().unwrap() = name.to_owned(); }
                 Ok(json!({"protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                          "capabilities": {"tools": {"listChanged": true}},
+                          "capabilities": mcp::capabilities(),
                           "serverInfo": {"name": "zlc-mcp", "version": env!("CARGO_PKG_VERSION")},
                           "instructions": format!("{} This connection reaches the experiments running on this computer: \
                               list_connections names them, connect attaches to one (with one running, the first call attaches by itself). \
@@ -270,12 +283,12 @@ impl Proxy {
             "ping" => Ok(json!({})),
             "tools/list" => {
                 let mut tools = self.tools();
-                if let Ok(remote) = self.forward("tools/list", &json!({})) { tools.extend(remote["tools"].as_array().cloned().unwrap_or_default()); }
+                tools.extend(self.listed(method, "tools")["tools"].as_array().cloned().unwrap_or_default());
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => Ok(self.call(&params)),
-            "prompts/list" => Ok(self.forward("prompts/list", &json!({})).unwrap_or_else(|_| json!({"prompts": []}))),
-            "prompts/get" => self.forward("prompts/get", &params).map_err(|error| (-32602, error)),
+            "prompts/list" => Ok(self.listed(method, "prompts")),
+            "prompts/get" => self.forward(method, &params),
             _ if method.starts_with("notifications/") => return None,
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -287,13 +300,11 @@ impl Proxy {
     }
 
     fn call(&self, params: &Value) -> Value {
-        let answer = |value: Value| json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()}],
-                                           "structuredContent": value, "isError": false});
-        let failed = |text: String| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        let own = |answer: Result<Value, String>| mcp::tool_result(answer.map(|json| ToolOutput { json, png: None }));
         match params["name"].as_str().unwrap_or("") {
-            "list_connections" => answer(json!({"connections": self.connections().into_iter().map(|(_, row)| row).collect::<Vec<_>>()})),
-            "connect" => match self.connect(params["arguments"]["connection"].as_str()) { Ok(row) => answer(row), Err(error) => failed(error) },
-            _ => match self.forward("tools/call", params) { Ok(result) => result, Err(error) => failed(error) },
+            "list_connections" => own(Ok(json!({"connections": self.connections().into_iter().map(|(_, row)| row).collect::<Vec<_>>()}))),
+            "connect" => own(self.connect(params["arguments"]["connection"].as_str())),
+            _ => self.forward("tools/call", params).unwrap_or_else(|(_, error)| own(Err(error))),
         }
     }
 }
@@ -334,7 +345,7 @@ pub fn client_config(client: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::{self, Host, ToolOutput};
+    use crate::mcp::Host;
     use zlc_core::control::Origin;
 
     /// One experiment: it names its workspace in every reply.
