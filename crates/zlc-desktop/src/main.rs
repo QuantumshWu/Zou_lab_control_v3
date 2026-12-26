@@ -1246,6 +1246,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some((instance, facts)) = pulse.device_facts() { let _ = self_proxy.send_event(AppEvent::Workbench(zlc_workbench::Event::Facts { instance, facts })); }
                         // A changed Overlay redraws the picture it is of, data or not.
                         if action == "set_panel_overlay" { pending.store(true, Ordering::Release); }
+                        // What the panels publish, the worker is told with every job: with this one, whatever is drawn or not.
+                        if action == "publish_panel_outputs" { queue.push_back(json!({"id":0,"action":"describe"})); }
                         accepted["acquisition"] = builtin.acquisition();
                         let mut replies = Vec::new();
                         if let Some(result) = alias { result?; replies.push(Reply::done(&command["id"])); }

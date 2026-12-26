@@ -30,11 +30,18 @@ impl Output {
         Self {runtime:runtime.clone(),owner,prefix,generation:None,follower,
             records:false,definition:Value::Null,schemas:BTreeMap::new(),last_source:None}
     }
+    /// `values` are what it publishes of `source`: with none its signals go, their names free again. False: the binding
+    /// it was made for, or the run `source` is of, stands no more, and what it published stays as it is.
     fn publish(&mut self,source:&Read,values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
                authority:&BindingAuthority)->Result<bool,String> {
         let _span=crate::trace::span("derived.commit",||json!({"owner":self.owner,"source":crate::trace::key(source.key()),"records":records}));
         let allowed=authority.lock().unwrap_or_else(|error|error.into_inner());
         if !*allowed {return Ok(false);}
+        if values.is_empty() {
+            self.withdraw();
+            self.last_source=Some(source.key().clone());
+            return Ok(true);
+        }
         let records=records || source.key().ordinal.is_none();
         let schemas=values.iter().map(|(name,data)|(name.clone(),data.schema().clone())).collect::<BTreeMap<_,_>>();
         let ended=self.generation.as_ref().is_some_and(|token|
@@ -96,9 +103,13 @@ impl Output {
         self.last_source=Some(source.clone());
         if let Some(token)=&self.generation {let _=self.runtime.answered(token,source);}
     }
+    fn withdraw(&mut self) {
+        if let Some(token)=self.generation.take() {let _=self.runtime.retire(&token);}
+        self.schemas.clear();
+    }
 }
 impl Drop for Output {
-    fn drop(&mut self) {if let Some(token)=self.generation.take() {let _=self.runtime.retire(&token);}}
+    fn drop(&mut self) {self.withdraw();}
 }
 
 /// A panel's region outputs, published under its own owner, of the runs `follower` hands over.
@@ -175,11 +186,10 @@ impl RoiWorker {
                     if !source_schema.holds(current.schema()) {notify();return Ok(());}
                     let wanted=publishes();
                     last=Some(current.clone());answered=Some(wanted.clone());answered_at=Some(Instant::now());
-                    // Nothing published: the region's signals go (their names are free again).
-                    if wanted.is_empty() {output=roi_output(&runtime,&panel,&follower);continue;}
                     let _span=crate::trace::span("roi.apply",||json!({"owner":owner,"source":crate::trace::key(current.key())}));
                     // Native cut and reductions, no interpreter: every output in the plan's schemas.
-                    let data=plan.derive(&current,&wanted).map_err(|error|format!("{}: {error}",error.kind.python_name()))?;
+                    let data=if wanted.is_empty() {BTreeMap::new()}
+                        else {plan.derive(&current,&wanted).map_err(|error|format!("{}: {error}",error.kind.python_name()))?};
                     if stopped.load(Ordering::Acquire) {return Ok(());}
                     if !output.publish(&current,data,current.is_complete_dataset(),metadata.clone(),&authority)?
                         && !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
@@ -204,28 +214,49 @@ impl Drop for RoiWorker {fn drop(&mut self) {if let Err(error)=self.finish() {ep
 /// A panel's Edit, or a point review, publishes nothing: its frozen fit and ROI are its own.
 fn wanted(published:&Value,panel:&str,name:&str)->bool {!crate::panels::is_edit(panel) && !crate::panels::is_review(panel) && published[panel][name]!=Value::Bool(false)}
 
-struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,Output>>,published:Mutex<Value>}
+/// A fit of a panel's: every parameter it gave of a read, for the panel as it was bound then.
+struct Fit {source:Read,values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,authority:BindingAuthority}
+/// What stands of a panel's fits: the last one, and what the board publishes of it.
+struct PanelFit {output:Output,standing:Option<Fit>}
+
+struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,PanelFit>>,published:Mutex<Value>}
 impl FitOutputs {
     /// Its panel could not show `source`: a fit of an earlier read of the same run stands, one of another signal or run
     /// is of nothing the panel reads any more.
     fn unfitted(&self,panel:&str,source:&Read) {
         let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
-        let Some(output)=outputs.get_mut(panel) else{return;};
+        let Some(PanelFit {output,..})=outputs.get_mut(panel) else{return;};
         let now=source.key();
         if output.last_source.as_ref().is_some_and(|last|last.generation==now.generation && last.signal==now.signal) {output.answered(now);}
         else {outputs.remove(panel);}
     }
-    fn publish(&self,panel:&str,source:&Read,mut values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
-               authority:&BindingAuthority)->Result<bool,String> {
-        let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
-        {
+    /// `output` publishes what the board does of `fit`.
+    fn answer(&self,panel:&str,output:&mut Output,fit:&Fit)->Result<bool,String> {
+        let values={
             let published=self.published.lock().unwrap_or_else(|error|error.into_inner());
-            values.retain(|name,_|wanted(&published,panel,name));
-        }
-        // Nothing this panel publishes: its fit signals go away.
-        if values.is_empty() {outputs.remove(panel);return Ok(false);}
-        let output=outputs.entry(panel.into()).or_insert_with(||Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),None));
-        output.publish(source,values,records,metadata,authority)
+            fit.values.iter().filter(|(name,_)|wanted(&published,panel,name)).map(|(name,value)|(name.clone(),value.clone())).collect()
+        };
+        output.publish(&fit.source,values,fit.records,fit.metadata.clone(),&fit.authority)
+    }
+    fn publish(&self,panel:&str,fit:Fit)->Result<bool,String> {
+        let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
+        let PanelFit {output,standing}=outputs.entry(panel.into())
+            .or_insert_with(||PanelFit {output:Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),None),standing:None});
+        let accepted=self.answer(panel,output,&fit)?;
+        if accepted {*standing=Some(fit);}
+        Ok(accepted)
+    }
+    /// The board publishes others of the panels' outputs: each fit that stands is answered again with those.
+    fn answer_again(&self)->Vec<String> {
+        let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
+        outputs.iter_mut().filter_map(|(panel,PanelFit {output,standing})| {
+            let fit=standing.as_ref()?;
+            // Its panel may have had later reads, of which nothing came.
+            let answered=output.last_source.clone();
+            let result=self.answer(panel,output,fit);
+            if let Some(answered)=answered {output.answered(&answered);}
+            result.err().map(|error|format!("{panel}/fit: {error}"))
+        }).collect()
     }
 }
 
@@ -236,7 +267,7 @@ impl zlc_plot::document::FitPublisher<HostRead> for FitPublisher {
     fn publish(&self,panel:&str,read:&HostRead,values:BTreeMap<String,Snapshot>,records:bool,metadata:Value)->Result<(),String> {
         let Some(authority)=self.authorities.get(panel) else{return Ok(());};
         let names=values.keys().map(|name|format!("{}{name}",output_prefix(panel))).collect::<Vec<_>>();
-        if self.outputs.publish(panel,&read.read,values,records,metadata,authority)? {
+        if self.outputs.publish(panel,Fit {source:read.read.clone(),values,records,metadata,authority:authority.clone()})? {
             self.published.lock().unwrap_or_else(|error|error.into_inner()).extend(names);
         }
         Ok(())
@@ -270,8 +301,9 @@ impl Derivations {
         if *held==*published {return;}
         *held=published.clone();
         drop(held);
-        // Each region answers again with what it now publishes.
+        // Each region and each fit answers again with what it now publishes.
         for worker in self.workers.values() {if let Some(follower)=worker.follower.upgrade() {let _=follower.wake();}}
+        for error in self.fits.answer_again() {(self.report)(error);}
     }
     /// A panel's ROI reads `source`; refuse a chain of panels that reaches itself.
     fn dependency(&mut self,panel:&str,source:&str)->Result<(),String> {
@@ -301,7 +333,7 @@ impl Derivations {
                 self.workers.insert(owner,worker);
             },
             Effect::Fit{panel,source,values,records,metadata}=>{
-                if let Some(authority)=authority {self.fits.publish(&panel,&source.read,values,records,metadata,&authority)?;}
+                if let Some(authority)=authority {self.fits.publish(&panel,Fit {source:source.read,values,records,metadata,authority})?;}
             },
             // A region's meaning to its producer is the application's (Science routes it).
             Effect::Selection{..}=>{},
@@ -480,6 +512,37 @@ mod tests {
         assert_eq!(stands(),(both(1,true),true));
         panel.cannot_show(&panel.shot(&panel.begin(),1));
         assert_eq!(stands(),(Vec::new(),true),"none can be made");
+    }
+
+    /// The board's choice of a fit's outputs holds at once, for the fit that stands: nothing has to be drawn for it. What
+    /// it publishes then ends with its source like any fit of it.
+    #[test]
+    fn a_fit_is_answered_again_when_the_board_publishes_others_of_it() {
+        let panel=Fitted::new();
+        let choose=|choice:Value| {panel.fits.set_published(&json!({"panel-1":choice}));panel.stands()};
+        let camera=panel.begin();
+        panel.fit(&panel.shot(&camera,1));
+        let run=panel.run();
+        // Another panel's choice, and an answer refused because the panel was bound anew, change nothing of it.
+        panel.fits.set_published(&json!({"panel-2":{"center":false}}));
+        *panel.authority.lock().unwrap()=false;
+        let last=panel.shot(&camera,2);
+        panel.fit(&last);
+        assert_eq!((panel.run(),panel.stands()),(run,both(1,false)));
+        *panel.authority.lock().unwrap()=true;
+        assert_eq!(choose(json!({"width":false})),[("center",1,false)]);
+        // The camera's last shot its panel cannot show.
+        panel.cannot_show(&last);
+        panel.runtime.seal(&camera,json!({})).unwrap();
+        assert_eq!(panel.stands(),[("center",1,true)]);
+        assert_eq!(choose(json!({"center":false})),[("width",1,true)]);
+        assert_eq!(choose(json!({"center":false,"width":false})),[]);
+        assert_eq!(choose(Value::Null),both(1,true));
+        // Of a run that has been replaced no other is made: it stands until its panel has the next, which is as the board has it.
+        let next=panel.begin();
+        assert_eq!(choose(json!({"width":false})),both(1,true));
+        panel.fit(&panel.shot(&next,5));
+        assert_eq!(panel.stands(),[("center",5,false)]);
     }
 
     /// A picture made again of a read, with the answer that stands of it, begins no run of the fit: a Viewer, drawn again
