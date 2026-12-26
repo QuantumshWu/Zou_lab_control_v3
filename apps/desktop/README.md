@@ -124,6 +124,19 @@ tools that read (`readOnlyHint`) and refuses the rest; `mcp.json` says
 `control_enabled`. `stop_all` stops every run and drives every registered output
 (the pulse board, device outputs) safe; it is never refused.
 
+## Without windows
+
+`bin\engine\zlc-desktop.exe --headless [--workspace <folder>]` runs the same instrument with nothing on the
+screen, for AI clients and programs alone: a robot's bench, a test. Its commands, states and pictures are the ones
+the windows have; no page is loaded, so pictures are drawn at a device ratio of 1, and `show_window`,
+`get_window_image` and `save_image` say there is no window. `{"type":"started","pid":N}` on its standard output says
+it is up.
+
+It ends by `close_experiment`, or with the program that started it: a pipe given to it as standard input closes when
+that program ends (or closes it), and the instrument then closes as by the window's ×. With no such pipe (a console,
+`NUL`) it runs until `close_experiment`. Beside another instrument give it folders of its own: `--workspace`, and
+`ZLC_V3_LOCAL` for its logs and local data.
+
 ## Other computers of the lab (v2's Remote and Browser sharing)
 
 Both are off until they are turned on in the Device Manager (or by an MCP

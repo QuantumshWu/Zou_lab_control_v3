@@ -41,7 +41,7 @@ use zlc_shell::{chrome, delta, frame, pixels, trace};
 
 use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,mpsc,atomic::Ordering}};
 use serde_json::{Map, Value, json};
-use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}, platform::windows::WindowExtWindows};
+use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}};
 use wry::WebContext;
 use zlc_bus::catalog::StateSection;
 use zlc_core::runtime::Runtime;
@@ -64,6 +64,8 @@ enum AppEvent { Command { window: Option<windows::Kind>, command: Value }, Compl
     Drawn(u32),
     /// A window's ×, or close_window {window}: what closing it means is its kind's (v2's rules).
     CloseWindow(windows::Kind),
+    /// The experiment closes: who asked it (the journal's `app ended` says it).
+    Close(String),
     /// Save image… finished: the window's request and where the picture went.
     ImageSaved { request: u64, result: Result<Value, String> },
     /// Stop all's outputs have each answered: the request, and those that did not report safe.
@@ -522,7 +524,7 @@ fn panel_ids(state: &Value) -> Vec<String> {
 
 /// What every window of a run is made with: the WebView2 profile in the checkout's .local, the
 /// page, the browser's arguments and, for automated runs, where the windows are parked.
-fn window_setup() -> Result<(WebContext, windows::Setup), Box<dyn std::error::Error>> {
+fn window_setup(headless: bool) -> Result<(WebContext, windows::Setup), Box<dyn std::error::Error>> {
     let profile = zlc_core::checkout::local("webview2");
     std::fs::create_dir_all(&profile)?;
     let context = WebContext::new(Some(profile));
@@ -554,7 +556,7 @@ fn window_setup() -> Result<(WebContext, windows::Setup), Box<dyn std::error::Er
     }
     // An instrument window, not a browser: F5/Ctrl+R/Ctrl+F/Ctrl+P/F12 would
     // reload or decorate the page (editing and clipboard keys still work).
-    Ok((context, windows::Setup { ui_root, browser_args, devtools: debug_port.is_some(), parked }))
+    Ok((context, windows::Setup { ui_root, browser_args, devtools: debug_port.is_some(), parked, headless }))
 }
 
 fn main() {
@@ -563,7 +565,7 @@ fn main() {
         return;
     }
     trace::point("startup.main", || json!({"created_ns": trace::process_created_ns()}));
-    let installer = std::env::args().any(|arg| arg == "--installer");
+    let (installer, headless) = (std::env::args().any(|arg| arg == "--installer"), std::env::args().any(|arg| arg == "--headless"));
     let routed = diagnostics::route(if installer { "installation" } else { "zlc-desktop" });
     // The application keeps its flight journal from its first moment; the installer has nothing to keep.
     if !installer {
@@ -587,7 +589,7 @@ fn main() {
         Err(panic) => panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string())).unwrap_or_default(),
     };
     journal_ended("failed", json!({"error": error}));
-    routed.fatal(&error);
+    routed.fatal(&error, headless);
     std::process::exit(1);
 }
 
@@ -616,12 +618,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // One bounded pool for every panel, fit, projection and raster band:
     // panels run side by side and none waits on another's interpreter.
     rayon::ThreadPoolBuilder::new().thread_name(|index| format!("zlc-pool-{index}")).build_global()?;
-    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--mcp-read-only]";
+    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--headless] [--mcp-read-only]";
     let (mut initial_path, mut workspace_root) = (None, std::env::var_os("ZLC_WORKSPACE").map(PathBuf::from));
     // v2's MCP switch: AI clients may drive the instrument as the operator does,
     // unless it starts with --mcp-read-only (then they only read).
     let mut mcp_control = true;
     let mut mode = Mode::Experiment;
+    // Without windows: the whole experiment, driven by AI clients alone; nothing of it comes on screen.
+    let mut headless = false;
     let mut installing = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(flag) = args.next() {
@@ -631,6 +635,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--figure-viewer" => mode = Mode::FigureViewer(args.next_if(|arg| !arg.starts_with("--"))),
             "--pulse-editor" => mode = Mode::PulseEditor(args.next_if(|arg| !arg.starts_with("--"))),
             "--installer" => installing = true,
+            "--headless" => headless = true,
             "--workspace" => workspace_root = Some(PathBuf::from(args.next().ok_or(usage)?)),
             "--mcp-read-only" => mcp_control = false,
             _ => return Err(usage.into()),
@@ -638,7 +643,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     // installation.exe: its window alone, no instrument behind it.
-    if installing { let (context, setup) = window_setup()?; return installer::run(event_loop, context, setup, log); }
+    if installing { let (context, setup) = window_setup(false)?; return installer::run(event_loop, context, setup, log); }
+    // Without windows there is no × to close it by: close_experiment does, and the end of whoever started it with a pipe.
+    if headless {
+        let starter = event_loop.create_proxy();
+        diagnostics::when_starter_ends(move || { let _ = starter.send_event(AppEvent::Close("the program that started it".into())); })?;
+    }
     // The plugins' interpreter (installation.exe's resolver answers) is asked while the first window is made.
     std::thread::spawn(|| { let _ = zlc_plugin_host::plugin_python(); });
     let proxy = event_loop.create_proxy();
@@ -678,8 +688,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let mut worker = Some(worker);
-    let (context, setup) = window_setup()?;
-    let debug_port = std::env::var("ZLC_V3_DEBUG_PORT").ok();
+    let (context, setup) = window_setup(headless)?;
     // Browser sharing serves the same page, read-only, to the lab network (off until Start sharing).
     let share_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let share = share::Share::new(setup.ui_root.clone(), move || { if let Ok(proxy) = share_proxy.lock() { let _ = proxy.send_event(AppEvent::ShareChanged); } });
@@ -836,7 +845,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     presentation.mark(present::Owner::Workbench);
     let remote_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let root = workbench.workspace().root.clone();
-    let (endpoint, endpoint_record, connection_record) = remote::start_endpoint(move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
+    let (endpoint, connection_record) = remote::start_endpoint(move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
         .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, tools.clone(), root.clone(), runtime.clone())?;
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
@@ -845,11 +854,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut waiters: Vec<remote::Waiter> = Vec::new();
     let mut latest_fronts: std::collections::BTreeMap<String, science::Front> = Default::default();
     let mut next_remote = remote::FIRST_REMOTE_REQUEST;
-    let first = &windows.get(&match &mode { Mode::Experiment => windows::Kind::Devices, Mode::FigureViewer(_) => windows::Kind::FigureViewer(1), Mode::PulseEditor(_) => windows::Kind::PulseEditor })
-        .expect("the first window").window;
-    println!("{}", json!({"type":"native-window", "hwnd":first.hwnd(), "dpr":first.scale_factor(),
-        "inner_size":[first.inner_size().width,first.inner_size().height], "debug_port":debug_port,
-        "mcp":{"url":format!("http://{}/mcp", endpoint.address), "record":endpoint_record}}));
+    // Whoever started it and reads its output knows it is up.
+    println!("{}", json!({"type": "started", "pid": std::process::id()}));
     event_loop.run(move |event, target, flow| {
         let _keep_alive = &endpoint;
         *flow = ControlFlow::Wait;
@@ -935,7 +941,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // Devices and TaskConsole close the experiment (v2 close guards).
                         _ => {}
                     }
-                    closed_by.get_or_insert_with(|| format!("{window} window closed"));
+                    let _ = self_proxy.send_event(AppEvent::Close(format!("{window} window closed")));
+                }
+                Event::UserEvent(AppEvent::Close(by)) => {
+                    closed_by.get_or_insert(by);
                     if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
                     if !closing {
                         closing = true;
@@ -967,7 +976,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if matches!(action.as_str(), "map_ready"|"frame_consumed"|"mappings_released") {
                         // A page's own mappings: they are its window's.
-                        return match from.as_ref().and_then(|kind| windows.get_mut(kind)) { Some(window) => window.pixels.acknowledge(&command), None => Ok(()) };
+                        return match &from { Some(kind) => windows.acknowledge(kind, &command), None => Ok(()) };
                     }
                     if action == "frontend_error" {
                         let error = format!("Frontend: {}", command["error"].as_str().unwrap_or("unknown presentation error"));
@@ -1036,11 +1045,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if action == "close_window" {
                         if !origin.is_operator() { return Err("Name the window to close".into()); }
-                        closed_by.get_or_insert_with(|| "close_window".into());
-                        closing = true;
-                        builtin.stop_all();
-                        pulse.shutdown();
-                        queue.clear(); command = json!({"id":0,"action":"close"});
+                        return self_proxy.send_event(AppEvent::Close("close_window".into())).map_err(|_| "event loop closed".to_owned());
                     }
                     if action == "stop_all" {
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
@@ -1074,6 +1079,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     if action == "show_window" {
+                        if windows.headless() { return Err(windows::NO_WINDOWS.into()); }
                         let kind = command["window"].as_str().and_then(windows::Kind::parse)
                             .ok_or("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, slm-editor:<device>, addressing-editor:<device> or review:<node>")?;
                         match &kind {
@@ -1141,7 +1147,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         };
                         let saved = self_proxy.clone();
-                        return windows.get(&shown).ok_or_else(|| format!("The {} window is not open", shown.title()))?.pixels.capture(move |png| {
+                        return windows.capture(&shown, move |png| {
                             let result = png.and_then(|png| write_image(&path, &png));
                             let _ = saved.send_event(AppEvent::ImageSaved { request, result });
                         });
@@ -1479,7 +1485,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // v2's review window: a screen fit titled with the request's words; the others wait for it.
                         let kind = windows::Kind::Review(node.to_owned());
                         windows.show(&kind, target)?;
-                        if let Some(window) = windows.get(&kind) { window.window.set_title(request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review")); }
+                        windows.set_title(&kind, request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review"));
                         windows.set_modal(&kind, true);
                         command = json!({"id": command["id"], "action": "sync_panels"});
                     }
@@ -1558,7 +1564,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // The live document at the end of this turn: the page holds nothing, and is told every section it reads.
                         presentation.now();
                         // Its title bar: the window's width and whether it is maximized.
-                        if let Some(caption) = windows.get(&kind).and_then(|shown| frame::caption(&shown.window)) { windows.send_to(&kind, &caption)?; }
+                        if let Some(caption) = windows.caption(&kind) { windows.send_to(&kind, &caption)?; }
                         if let Some(message) = editors.get(&kind) { windows.send_to(&kind, message)?; }
                         if let windows::Kind::Editor(windows::Editor::Slm, device) = &kind {
                             windows.send_to(&kind, &slm.message(device))?;
@@ -1935,15 +1941,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 answer(Err("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device> or log:<device>".into())); return Ok(());
                             };
                             let reply = call.reply.clone();
-                            let captured = match windows.get(&shown) {
-                                Some(window) => window.pixels.capture(move |png| {
-                                    let _ = reply.send(png.and_then(|png| Ok(zlc_bus::mcp::ToolOutput { json: match path {
-                                        Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
-                                        None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
-                                    }, png: Some(png) })));
-                                }),
-                                None => Err(format!("The {} window is not open", shown.title())),
-                            };
+                            let captured = windows.capture(&shown, move |png| {
+                                let _ = reply.send(png.and_then(|png| Ok(zlc_bus::mcp::ToolOutput { json: match path {
+                                    Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
+                                    None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
+                                }, png: Some(png) })));
+                            });
                             if let Err(error) = captured { answer(Err(error)); }
                         }
                         "close_experiment" => {
@@ -1957,14 +1960,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 return Ok(());
                             }
                             answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"closing": true}), png: None }));
-                            closed_by.get_or_insert_with(|| "close_experiment".into());
-                            if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
-                            closing = true;
-                            tools.set_closing();
-                            builtin.stop_all();
-                            pulse.shutdown();
-                            queue.clear();
-                            queue.push_back(json!({"id":0,"action":"close"}));
+                            let _ = self_proxy.send_event(AppEvent::Close("close_experiment".into()));
                         }
                         "get_panel_image" => {
                             let panel = call.params["panel"].as_str().unwrap_or("");
@@ -2029,7 +2025,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     dialog::Answered::Reply { window: Some(window), reply } => windows.send_to(&window, &reply)?,
                     dialog::Answered::Reply { window: None, reply } => windows.send(&reply)?,
                 },
-                Event::UserEvent(AppEvent::Title { window, title }) => if let Some(shown) = windows.get(&window) { shown.window.set_title(&title); },
+                Event::UserEvent(AppEvent::Title { window, title }) => windows.set_title(&window, &title),
                 Event::UserEvent(AppEvent::Caption { window, message }) => { windows.send_to(&window, &message)?; }
                 Event::UserEvent(AppEvent::Activate(window)) => windows.activate(&window),
                 Event::UserEvent(AppEvent::PageLoaded(window)) => windows.loaded(&window),

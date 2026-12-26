@@ -76,7 +76,7 @@ impl Host for DesktopHost {
 /// Start the loopback endpoint and record where it is, its token and whether
 /// clients may change anything (`control`, v2 `control_enabled`).
 pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, tools: Tools, root: PathBuf, runtime: Runtime)
-                      -> Result<(mcp::Server, PathBuf, PathBuf), String> {
+                      -> Result<(mcp::Server, PathBuf), String> {
     // The token and this instrument's connection record, in the checkout's .local\mcp.
     let directory = zlc_bus::proxy::records_directory();
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -104,7 +104,7 @@ pub fn start_endpoint(send: impl Fn(RemoteCall) -> Result<(), String> + Send + '
     let connection = directory.join(format!("connection-{}-{}.json", std::process::id(), server.address.port()));
     std::fs::write(&connection, serde_json::to_string_pretty(&json!({"url": url, "token": token, "pid": std::process::id(),
         "workspace": workspace, "control_enabled": control})).unwrap()).map_err(|error| error.to_string())?;
-    Ok((server, record, connection))
+    Ok((server, connection))
 }
 
 /// A remote client's relative file paths are the workspace's (v2: workspace-relative), as the workbench reads its own.
