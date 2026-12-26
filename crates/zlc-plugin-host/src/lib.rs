@@ -920,14 +920,14 @@ impl PluginHost {
         let process = match serving {
             Serving::Process(process) => process,
             // Another core's device: no run is in it.
-            Serving::Remote(endpoint) => { let _ = inner.forget(instance, 0, why); endpoint.close(); return Ok(()); }
+            Serving::Remote(endpoint) => { let _ = inner.forget(instance, 0, why, None); endpoint.close(); return Ok(()); }
         };
         self.refuse_waits(instance);
         // A refused/failed close still owns its handle. Keep the host entry so
         // another Init cannot open over it; a later Close retries that owner.
         process.request("close", json!({"instance": instance}), deadline)?;
         // Its plugin ends the run it is in before it answers; one it left behind is over with it.
-        if let Some(run) = inner.forget(instance, process.pid(), why) { inner.run_lost(instance, run, why); }
+        if let Some(run) = inner.forget(instance, process.pid(), why, None) { inner.run_lost(instance, run, why); }
         // A node closed (removed, or its layout replaced) takes its signals with it (v2 retire).
         if !descriptor.is_device() { let _ = inner.runtime.withdraw(public_instance(instance)); }
         process.instances.lock().unwrap().remove(instance);
@@ -1406,8 +1406,8 @@ impl Inner {
     /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all and
     /// its commands the catalogue with it; the run it was in has failed. That run is what this answers: its end is
     /// told (`run_lost`) once its instance's own has been. None: the instance had left already, and who took it out
-    /// tells of it.
-    fn forget(&self, instance: &str, pid: u32, why: &str) -> Option<Option<Ended>> {
+    /// tells of it. `lets_go`: its process still holds it, and is to have let it go by then; no Open of it comes in between.
+    fn forget(&self, instance: &str, pid: u32, why: &str, lets_go: Option<Instant>) -> Option<Option<Ended>> {
         let (entry, run) = {
             // A run its source began is told of first (`rounds`), then its end.
             let mut state = self.settled.wait_while(self.state.lock().unwrap(), |state| state.instances.get(instance)
@@ -1415,6 +1415,7 @@ impl Inner {
             if state.instances.get(instance)?.serving.pid() != pid { return None; }
             let run = state.leave(instance);
             let entry = state.instances.remove(instance)?;
+            if let (Some(until), Some(process)) = (lets_go, entry.serving.process()) { process.releasing(instance, until); }
             for output in &entry.descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
             (entry, run)
         };
@@ -1445,20 +1446,17 @@ impl Inner {
     /// with the others, and fails; the process has [`LOST_RELEASE`] to let it go (`released`), else
     /// it is ended ([`Inner::end_to_release`]); it can be opened again.
     fn unresponsive(&self, process: &Arc<PluginProcess>, instance: &str) {
-        let held = self.state.lock().unwrap().instances.get(instance).filter(|entry| entry.serving.pid() == process.pid()).map(|entry| entry.descriptor.clone());
-        let Some(descriptor) = held else { return };
+        let Some(descriptor) = self.state.lock().unwrap().instances.get(instance).map(|entry| entry.descriptor.clone()) else { return };
         let reason = format!("{instance} did not answer within its deadline; its plugin process lets it go within {} s or is ended, which releases it",
             LOST_RELEASE.as_secs());
-        // Before it is told: it may let go, and say so, at once.
-        process.releasing(instance, Instant::now() + LOST_RELEASE);
+        // Closed, or gone with its process, meanwhile: there is nothing left to let go.
+        let Some(run) = self.forget(instance, process.pid(), &reason, Some(Instant::now() + LOST_RELEASE)) else { return };
         eprintln!("Plugin {}:{}: {reason}", process.key, process.pid());
         if descriptor.is_device() {
             zlc_core::journal::lifecycle("plugins", "device_unresponsive", json!({"instance": instance, "type_id": descriptor.type_id,
                 "pid": process.pid(), "reason": reason}));
         }
         let _ = process.event("abandon", json!({"instance": instance}));
-        // Closed, or gone with its process, meanwhile.
-        let Some(run) = self.forget(instance, process.pid(), &reason) else { return };
         process.instances.lock().unwrap().remove(instance);
         (self.events)(HostEvent::Failed { instance: instance.to_owned(), reason: reason.clone() });
         self.run_lost(instance, run, &reason);
@@ -1567,7 +1565,7 @@ impl Inner {
         let why = if ended_for.is_empty() { detail } else {
             format!("its plugin process was ended to release {}, which did not answer; it opens again", ended_for.join(", "))
         };
-        let left: Vec<_> = names.into_iter().filter_map(|name| { let run = self.forget(&name, process.pid(), &why)?; Some((name, run)) }).collect();
+        let left: Vec<_> = names.into_iter().filter_map(|name| { let run = self.forget(&name, process.pid(), &why, None)?; Some((name, run)) }).collect();
         let released: Vec<_> = {
             self.processes.lock().unwrap().remove(&process.pid());
             let mut state = self.state.lock().unwrap();
