@@ -29,8 +29,10 @@ export type Panel = {
   caption_id?: string;
   structure?: [string, number][][];
   axes?: Axis[];
-  controls?: Control[];
-  fit?: { models: { key: string; label: string; parameters?: [string, string][] }[]; selected: string | null; expression: string; configuration: Record<string, unknown>; error?: string; unavailable?: string };
+  fit?: { selected: string | null; expression: string; configuration: Record<string, unknown>; error?: string; unavailable?: string };
+  /** What only its card's Setting needs: its fields, the size presets it offers (zlc_plot PANEL_PRESETS)
+   * and the models it can be fitted with. */
+  form?: { controls?: Control[]; size_choices?: string[]; models?: { key: string; label: string; parameters?: [string, string][] }[] };
   error?: string;
   message?: string;
   authoring_pending?: boolean;
@@ -38,9 +40,8 @@ export type Panel = {
   frame?: { width: number; height: number; sequence: number };
   /** Authored logical dimensions for an empty panel, before a raster exists. */
   display_size?: { width: number; height: number };
-  /** The size preset the panel draws at, and the presets it offers (zlc_plot PANEL_PRESETS). */
+  /** The size preset the panel draws at. */
   size?: string | null;
-  size_choices?: string[];
   /** A point review's candidates: id, label, x, y on the image's axes, and where each
    * stands on the picture (canvas fractions, null before it is drawn). */
   review?: { node: string; points: [string, string, number, number, number | null, number | null][] };

@@ -41,7 +41,7 @@ impl Stage {
     fn turn(&mut self, work: impl FnOnce(&mut Logic, &mut Scope)) {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        let mut scope = Scope { runtime: &self.runtime, offers: &offers };
+        let mut scope = Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new, drawn: true };
         let started = Instant::now();
         let logic = self.logic.as_mut().expect("open");
         work(&mut *logic, &mut scope);
@@ -52,7 +52,7 @@ impl Stage {
     fn rows(&self) -> Value {
         let archive = self.archive.clone();
         let offers = move |signal: &str| Self::offered(&archive, signal);
-        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers })
+        self.logic.as_ref().expect("open").rows(&Scope { runtime: &self.runtime, offers: &offers, panels: &Vec::new, drawn: true })
     }
 
     fn command(&mut self, name: &str, params: Value) -> u64 {
@@ -111,7 +111,7 @@ impl Stage {
         command["published_outputs"] = json!({});
         // As the window: a save and a page's ready read nothing anew.
         let inputs = if command["action"] == "sync_panels" { bindings.capture(&self.runtime, &command["targets"], shown, &Default::default()) } else { Vec::new() };
-        let job = Job { ticket, command, inputs, authorities: bindings.authorities(), intents: bindings.intent_authorities(), archive: None, document: 1 };
+        let job = Job { ticket, command, inputs, authorities: bindings.authorities(), intents: bindings.intent_authorities(), archive: None, document: 1, drawing: None };
         let mut completion = self.science.execute(&job);
         let (mut state, fronts) = std::mem::replace(&mut completion.result, Err(String::new())).expect("the document drew");
         let targets: BTreeSet<String> = panels.into_iter().collect();
@@ -168,10 +168,22 @@ fn a_hosts_facts_go_to_the_viewer_of_their_node() {
     assert_eq!(viewer_of_event(&ready("node/figure-2-derive")), Some(2));
     assert_eq!(viewer_of_event(&ready("node/derive")), None);
     assert_eq!(viewer_of_event(&ready("figure-2-derive")), None);
-    let failed = |instances: &[&str]| HostEvent::Failed { instances: instances.iter().map(|name| (*name).to_owned()).collect(), reason: "lost".to_owned() };
-    assert!(split_failed(&failed(&["node/figure-2-a", "node/figure-2-b"])).is_none());
-    let split = split_failed(&failed(&["node/figure-2-a", "node/occupancy"])).expect("told apart");
-    assert_eq!(split.iter().map(viewer_of_event).collect::<Vec<_>>(), [Some(2), None]);
+    let failed = |instance: &str| HostEvent::Failed { instance: instance.to_owned(), reason: "lost".to_owned() };
+    assert_eq!(["node/figure-2-a", "node/occupancy"].map(|instance| viewer_of_event(&failed(instance))), [Some(2), None]);
+}
+
+/// What a panel makes is there to read once the Viewer has nothing left to draw: before that, what stands is of an earlier
+/// picture, or none does yet. Anything else is as the Runtime says.
+#[test]
+fn what_a_panel_makes_is_settled_once_the_viewer_is_drawn() {
+    let runtime = Runtime::new();
+    let panel = |panel: &str| zlc_workbench::PanelContent { panel: panel.into(), signal: "@figure/1/data".into(), kind: "image".into(), window: 1, target: Value::Null, outputs: Vec::new() };
+    let panels = || vec![panel("figure-1-1")];
+    let settled = |drawn: bool| ["figure-1-1/roi_mean", "figure-1-11/roi_mean", "figure-1-derive/derived"]
+        .map(|signal| Scope { runtime: &runtime, offers: &|_| true, panels: &panels, drawn }.settled(&format!("@logic/{signal}")));
+    assert_eq!((settled(false), settled(true)), ([false, true, true], [true; 3]));
+    runtime.begin("figure-1-1/roi", zlc_plot::host::fixtures::latest("@logic/figure-1-1/roi_mean", &zlc_plot::host::fixtures::image_schema()), json!({})).unwrap();
+    assert_eq!(settled(true), [false, true, true], "it is being made");
 }
 
 /// ZLC_VIEWER_FILE: from the Viewer's Add to the saved result reopened. The whole path, in the order the operator goes it.
@@ -202,17 +214,17 @@ fn a_viewers_processor_fits_the_saved_figure() {
     // Added: the same row the main window's card draws, its Inputs the dataset.
     let request = stage.command("add_node", json!({"type_id": "derive", "source_signal": dataset}));
     assert_eq!(stage.answer(request, "the add").unwrap()["node"], NODE);
-    let row = stage.until("its process answers the draft, the dataset in its Inputs", Duration::from_secs(60), |row| row["editor_facts"]["inputs"][0]["name"] == "data");
-    assert!(row["editor_facts"]["inputs"][0]["axes"].to_string().contains("rabi.duration"), "{}", row["editor_facts"]["inputs"]);
+    let row = stage.until("its process answers the draft, the dataset in its Inputs", Duration::from_secs(60), |row| row["form"]["editor_facts"]["inputs"][0]["name"] == "data");
+    assert!(row["form"]["editor_facts"]["inputs"][0]["axes"].to_string().contains("rabi.duration"), "{}", row["form"]["editor_facts"]["inputs"]);
     assert_eq!(row["source_signal"], dataset.as_str());
     stage.dump("rows_added", &row);
 
     // Edited: Derive's cards, its fit's models asked by `fit_models` from the draft query.
     let request = stage.command("edit_node", json!({"node": NODE, "values": {"variables": variables(50)}}));
     stage.answer(request, "the edit").unwrap();
-    let row = stage.until("the variables are typed", Duration::from_secs(60), |row| row["can_start"] == true && row["editor_facts"]["cards"].as_array().is_some_and(|cards| cards.len() == 2)
-        && row["editor_facts"]["cards"][1]["statistic"]["publishes"].as_array().is_some_and(|publishes| !publishes.is_empty()));
-    assert!(row["editor_facts"]["cards"][1]["statistic"]["models"].as_array().unwrap().iter().any(|model| model[0] == "damped_sine"), "{}", row["editor_facts"]["cards"][1]["statistic"]);
+    let row = stage.until("the variables are typed", Duration::from_secs(60), |row| row["can_start"] == true && row["form"]["editor_facts"]["cards"].as_array().is_some_and(|cards| cards.len() == 2)
+        && row["form"]["editor_facts"]["cards"][1]["statistic"]["publishes"].as_array().is_some_and(|publishes| !publishes.is_empty()));
+    assert!(row["form"]["editor_facts"]["cards"][1]["statistic"]["models"].as_array().unwrap().iter().any(|model| model[0] == "damped_sine"), "{}", row["form"]["editor_facts"]["cards"][1]["statistic"]);
     stage.dump("rows_edited", &row);
 
     // The first evaluation, over the saved data, off the window's turn.
@@ -248,7 +260,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     if let Some(out) = &stage.out { std::fs::write(out.join("panel.png"), crate::remote::png(&front).unwrap()).unwrap(); }
     let mut board = Vec::new();
     crate::settle_board(&mut board, &mut state);
-    assert!(state["board"]["panels"][0]["signal_tree"].to_string().contains(FREQUENCY), "the signal tree offers it: {}", state["board"]["panels"][0]["signal_tree"]);
+    assert!(state["board"]["panels"][0]["form"]["signal_tree"].to_string().contains(FREQUENCY), "the signal tree offers it: {}", state["board"]["panels"][0]["form"]["signal_tree"]);
     state["logic"] = json!([row]);
     state["document"]["path"] = json!(stage.archive.path());
     state["processor_types"] = added.clone();
@@ -309,7 +321,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     assert_eq!(parameter(&stage.runtime, FREQUENCY).1.len(), 5);
     let request = stage.command("list_runs", json!({"node": NODE}));
     let runs = stage.answer(request, "the runs").unwrap();
-    let states: Vec<&str> = runs.as_array().unwrap().iter().filter_map(|run| run["state"].as_str()).collect();
+    let states: Vec<&str> = runs["runs"].as_array().unwrap().iter().filter_map(|run| run["state"].as_str()).collect();
     assert_eq!(states[..2], ["completed", "stopped"], "the replaced run stopped, newest first");
 
     // A failure is its own: the row says it, the opened data is as it was.
@@ -339,7 +351,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     let logic = stage.logic.take().unwrap();
     let archive = stage.archive.clone();
     let offers = move |signal: &str| Stage::offered(&archive, signal);
-    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers });
+    logic.close(&mut Scope { runtime: &stage.runtime, offers: &offers, panels: &Vec::new, drawn: true });
     let deadline = Instant::now() + Duration::from_secs(30);
     while !stage.host.instances().is_empty() || stage.runtime.signals().iter().any(|signal| signal.signal.starts_with("@logic/figure-1-derive")) {
         assert!(Instant::now() < deadline, "closed: {:?}", stage.host.instances());

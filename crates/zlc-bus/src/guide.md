@@ -8,7 +8,12 @@ Figures. You drive it with the same commands the window sends; `tools/list` give
 Read first, without devices: `list_plugins` (every device and node type: purpose, fields with choices and
 units, inputs, outputs, device needs; `{type_id}` for one), `plot_catalog` (plot kinds, axis roles,
 reductions, fit models), `list_recipes`, and the workspace's `EXPERIMENT_CONTEXT.md` (`read_file`) when it
-exists. `get_state` is the whole instrument; `{sections: [...]}` or `{node}`/`{panel}` keeps it small.
+exists.
+
+State. `get_state` is what the instrument is and does now: what each device field reads, what each node is set
+to and how its latest run stands, what each panel shows; `{sections: [...]}` keeps it small. What a setting may
+be is not in it: name the row, `{node}`, `{device}` or `{panel}`, and it comes whole, with its `form`: every
+setting it takes, with its choices, units, limits and problems. Earlier runs are in `list_runs`.
 
 Names. A device has an `instance_id` (its key everywhere) and a `role` (its label). A logic node has a
 `node_id` that never changes and a `name` the operator may change at any time: address nodes by `node_id`;
@@ -32,9 +37,9 @@ layouts), `data/<YYYY_MM_DD>/` (runs, saved figures, screenshots), `recipes/`. `
 
 1. Devices: `load_apparatus {path}` or `add_device`, then `apply_devices` (Init). See devices.
 2. Nodes: `add_node {type_id, values, source_signal, device_keys, artifact_inputs}` adds a stopped draft.
-   Its row in `get_state logic` has `controls` (each field with its choices, unit and problem),
-   `source_choices`, `device_choices`, `issues` and `can_start`. `edit_node` changes the draft;
-   `start_node` starts it once `issues` is empty.
+   Its row in `get_state` `logic` says what it is set to, its `issues` and `can_start`; `get_state {node}`
+   adds its `form`: `controls` (each field with its choices, unit and problem), `source_choices`,
+   `device_choices`. `edit_node` changes the draft; `start_node` starts it once `issues` is empty.
 3. Panels: `add_panel {signal, kind}` and `configure`. See plot and fit.
 
 `save_layout {path: "layouts/<name>.json"}` keeps the board (node drafts and panels); `load_layout {path}` brings it back
@@ -47,22 +52,32 @@ it is refused while the Pulse Editor holds unsaved changes unless `discard_chang
 ## devices
 
 `add_device {type_id, instance_id?, role?, parameters?}` adds a draft row (its Init settings in
-`parameters`; the row's `controls` list them). `apply_devices` opens what the draft adds or changes and
-closes what it removes; `apparatus.action` says whether it would Init, Apply or Shut down. Opening is
-asynchronous: wait for `devices[i].state` to be `open` (or `failed`, with `error`), e.g.
-`wait_for {tool: "get_state", arguments: {sections: ["devices"]}, path: ["devices", 0, "state"], equals: "open"}`.
+`parameters`; `get_state {device}` lists them in `form.controls`). `apply_devices` opens what the draft adds or
+changes and closes what it removes; `apparatus.action` says whether it would Init, Apply or Shut down. Opening is
+asynchronous: wait for the row's `state` to be `open` (or `failed`, with `error`), e.g.
+`wait_for {tool: "get_state", arguments: {device: "camera"}, path: ["devices", 0, "state"], equals: "open"}`.
 A failed device does not stop the others; the operator may keep rows that cannot open here on purpose.
 `disconnected` is an open device whose instrument stopped answering (`error`): nothing starts on it, and nothing
 opens it again by itself. `reconnect_device {device}` does, once the instrument is back: `apparatus.report` says
 which settings it has not kept (its power was off); they are not set for you.
 `use_template {template: "virtual"}` fills the draft with the simulated bench.
 
-Device Control: `read_device {device}` reads `devices[i].fields` (readback, limits, `editable` and the
-`reason` when not). `tune_device {device, field, value, unit?}` applies one field; its reply holds the
-readback. A field a running node protects is refused; an unprotected live-safe field of a held device needs
-the operator's `accept_device_risk`. `read_device {units: {field: "MHz"}}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's unit;
-with `reread: false` it answers from the last reading, asking the instrument nothing. A reading asks for everything again, however slow
-the instrument (about ten seconds for a SUIN TFG2934A); with `unasked: true` one that takes over a second answers as it was last read or set.
+To change a setting, call `tune_device {device, field, value, unit?}` and nothing else: it is Device Control's
+Apply. The instrument is set and read back within that one call, so the reply's `readback` is what it reads after
+the change, not an earlier reading; nothing has to be read before it or again after it. The call lasts as long as the
+instrument takes. What must not be changed is refused with the reason: a field a running node protects, a value the
+device does not take. An unprotected live-safe field of a held device needs the operator's `accept_device_risk`.
+
+`devices[i].fields` is what each field read last (null: nobody has read them yet), in its `unit`, and whether it can
+be tuned now (`editable`, else the `reason`); its limits and other units are in `get_state {device}` (`fields[].form`). `read_device {device}` reads
+them all from the instrument again, however slow it is (about ten seconds for a SUIN TFG2934A): for a change made at
+its front panel, not for one of yours. With `reread: false` it answers from the last reading, asking the instrument
+nothing; with `unasked: true` an instrument that takes over a second answers as it was last read or set.
+`units: {field: "MHz"}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's.
+
+No run is not no output. What is put out now: `get_state` `pulse` (`running`, the `held_point`, `claimed_by`) for the
+pulse board, and each source's output field in `devices[i].fields`. `stop_all` drives every one safe.
+
 Commands a device type declares appear as `<instance>__<command>` tools while it is open
 (an id outside letters, digits and `_` is spelled `<letters>-<hash>`; `get_state` devices list each row's tool names).
 `get_device_log {device}` is its plugin's log.
@@ -76,9 +91,10 @@ the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wa
 `pulse_fire`. Then `wait {node, until: "terminal"}` and `pulse_stop` if the pulse repeats forever.
 
 Calibration and Seamless Scan run their own acquisition and Pulse: start them once, not the camera by hand.
-Processors (Occupancy, Frame Survival, Derive, ...) can start before their source publishes: they follow
-it (`phase: following`) and run on each new acquisition. `waveform_measurement` does the same for
-waveform devices; read the source's actual axes in `list_signals`. Its `trigger_slope` (`rising`/`falling`,
+Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
+publishes: until stopped they follow it (`phase: following`) and evaluate every acquisition from its first
+shot, a new run each time. `waveform_measurement` is to waveform devices what `camera_measurement` is to
+cameras; read the source's actual axes in `list_signals`. Its `trigger_slope` (`rising`/`falling`,
 default `off`) with `trigger_channel`, `trigger_level` and `trigger_samples` locks a slow free-running source in
 software: each crossing gives one record of that many samples with the crossing in its middle, on a record time
 axis that is zero there. With `repeat` N it keeps the records of N crossings; with 0 each record is the latest.
@@ -104,7 +120,7 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
 
 `calibration` captures (or rereads) frames, finds the trap sites and writes a calibration file with its
 report figures in the run directory (`logic[].run.directory`, `.artifacts`). Fill its camera, sequencer,
-pulse and readout fields from its controls, then start it once; it plays its own pulse. To calibrate again
+pulse and readout fields from its form, then start it once; it plays its own pulse. To calibrate again
 from saved frames, set `frame_source` to `saved` and `saved_frames_path` to the `figures` folder of a run
 that saved frames: it then uses no camera or sequencer.
 
@@ -121,7 +137,7 @@ Occupancy (`occupancy`) reads camera frames with calibrations and publishes `cou
 `frame_judged`. Its `calibrations` artifact input is a list of rows `{path, frames}`: `["rest"]` reads every
 frame; frames taken at another exposure get their own row, e.g. `[{"path": LOAD, "frames": ["first"]},
 {"path": READOUT, "frames": ["rest"]}]`. Frame words: numbers from 0, `first`, `last`, `rest`. A row with
-`frames: []` is kept and not read. The row's `editor_facts` say which frames each file reads. With
+`frames: []` is kept and not read. Its `form.editor_facts` say which frames each file reads. With
 `post_selection: true` (off by default) counts and occupied are valid only where a condition on two frames
 holds (`mode: relation` with `frame_a`, `frame_b`, `relation`; or `mode: values` with `value_a`/`value_b`
 true, false or any); a cycle without those frames keeps nothing (published invalid, said once).
@@ -139,25 +155,25 @@ optionally with a pick `at` (an axis or a domain) and `labels` (a list; `first`/
 every term after the first has `op` (`+ - * /`, comparisons, `and`, `or`, `and not`, `where`, `where not`).
 Example: `{"name": "survived", "terms": [{"of": "occupied", "at": "frame", "labels": ["last"]},
 {"op": "where", "of": "occupied", "at": "frame", "labels": ["0"]}], "statistic": "mean", "over": ["Site"]}`.
-The row's `editor_facts` list the members, axes and labels; issues read `<name> · term k: <reason>`.
+Its `form.editor_facts` list the members, axes and labels; issues read `<name> · term k: <reason>`.
 
 ## scan
 
 Seamless Scan (`seamless_scan`) plays a pulse over a scan plan, restarting its acquisition node itself, and
 publishes `@logic/<node>/scan` from its source signal. `plan` is JSON text `{"axes": [{"port": ...,
 "values": [...], "unit": ...}]}`; the ports (`pulse:param:<field_id>`, `api:<field_id>`, device fields) are
-in the row's `editor_facts`. Every listed axis is scanned. `repeats` are complete sweeps;
+in its `form.editor_facts`. Every listed axis is scanned. `repeats` are complete sweeps;
 `shots_per_point` repeat one point before the next. `estimate_node {node}` gives the plan's Pulse time
 before Start. Configure the result panel and its fit before Start: the first sweep already gives a curve.
 
 ## plot
 
 `add_panel {signal, kind}` (`image`, `curve`, `histogram`, `rolling`, `facet_grid`, `point_map`; a blank panel without
-`signal`, bound later with `configure {binding: {signal}}`); its reply's `added_panels` names it. Its row in
-`get_state panels` has `controls`:
-section `semantic` (`kind`, `cell_kind`, `reduction`, and one `fate:<domain>:<axis>` per data axis),
-`display` (colormap, limits, bins, uncertainty, ...). `configure {panel, semantic: {...}, parameters: {...},
-size, binding: {window}}` sets them with exactly the values the controls list.
+`signal`, bound later with `configure {binding: {signal}}`); its reply's `added_panels` names it.
+`get_state {panel}` has its `form`: `size_choices` and the `controls` of section `semantic` (`kind`, `cell_kind`,
+`reduction`, and one `fate:<domain>:<axis>` per data axis) and `display` (colormap, limits, bins, uncertainty,
+...). `configure {panel, semantic: {...}, parameters: {...}, size, binding: {window}}` sets them with exactly the
+values the controls list.
 
 `point_map` colours sites by the selected signal's value in their recorded calibration geometry.
 Use the panel's axis controls to select or reduce extra dimensions.
@@ -174,9 +190,9 @@ x1], y: [y0, y1]}, facet_index: null}]}`; an image's area publishes `@logic/<pan
 
 ## fit
 
-`configure {panel, fit: {model, fixed?, initial?, bounds?, fit_all_facets?}}` with a model from the
-panel's `fit.models` (`plot_catalog {details: true}` gives formulas and parameters). A fixed value is not
-optimised. In a facet grid, `fit_all_facets: true` fits every cell. Live fits follow new data.
+`configure {panel, fit: {model, fixed?, initial?, bounds?, fit_all_facets?}}` with the key of one of the
+panel's `form.models` (`get_state {panel}`; `plot_catalog {details: true}` gives formulas and parameters). A fixed
+value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell. Live fits follow new data.
 
 `get_fit {panel}`: `status` (`current` matches the display; `lagging` rows are earlier but usable; `pending`,
 `not_enabled`), `parameter_names`/`parameter_units`, `sample_axes`, and per cell `coordinates`, `values`,
@@ -195,9 +211,18 @@ the workspace root too, except resource fields (a pulse), which name a file in t
 `save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its Figure archive
 (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is refused, naming
 it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`) writes its held
-snapshot. `open {path}` shows an archive in the Figure Viewer (`get_state viewer`). `read_signal {signal}`
-reads a published signal's numbers with validity and axes, a page at a time; `dataset: true` reads a finite
-run's dataset or a monitor's retained history.
+snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document, panels and
+signals; how the data was taken is in the file, `read_file`).
+
+`read_signal {signal}` reads a published signal's numbers with validity and axes, a page at a time;
+`dataset: true` reads a finite run's dataset so far or a monitor's retained history. That is for looking. A
+program that computes takes all of it in one read, and none of it goes through the conversation: the MCP
+resource `zlc://signal/<signal>`, e.g. `zlc://signal/@logic/occupancy/counts?dataset=true` (`dataset` and
+`generation` as `read_signal` has them; a space in a name is `%20`). It answers base64 of a NumPy archive like
+a saved Figure's `.npz`: `data` (repeat, point, then the value's own axes), with `data.validity` and
+`data.sigma` where there are such. `numpy.load` opens it for the numbers; `zlc_data.figure_archive.read_archive`
+(the checkout's `science/src`) gives its axes, units and how it was taken as well. Less than 256 MiB at a time;
+`save` a panel of what is larger and read its file.
 
 ## recipes
 
@@ -227,8 +252,8 @@ real atom survival.
 
 ## errors
 
-A refused command answers an error saying why; nothing changed. Unknown fields or values: read that node's
-`controls` or that panel's controls. Issues and run errors name fields by their labels on screen.
+A refused command answers an error saying why; nothing changed. Unknown fields or values: read that row's
+form (`get_state {node}`, `{device}` or `{panel}`). Issues and run errors name fields by their labels on screen.
 
 A node's row: `phase` (idle, following, waiting, starting, running, stopping, removing), `state`/`status`
 (the window's words), `issues` (what blocks Start), `run` (state, ready, progress, request, error,

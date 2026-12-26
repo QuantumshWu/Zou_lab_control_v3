@@ -1,13 +1,15 @@
 //! What remote clients read without the window's turn: the workspace's files
 //! (confined to the workspace, v2 `lab_files`/`lab_artifact`), a published
-//! signal's numbers (v2 `lab_signal`) and what plots can do (v2 `lab_catalog`'s
-//! plot section). Each answer comes from the file system, the Runtime or the
-//! plot crate's own tables; nothing here changes the instrument.
+//! signal's numbers (v2 `lab_signal`: a page of them to look at, or all of them
+//! for a program) and what plots can do (v2 `lab_catalog`'s plot section). Each
+//! answer comes from the file system, the Runtime or the plot crate's own
+//! tables; nothing here changes the instrument.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use zlc_bus::catalog::ReadSignal;
 use zlc_bus::mcp::ToolOutput;
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::restrict::Source;
@@ -224,14 +226,12 @@ fn valid_at(block: &DataBlock, local: usize, rp: usize, cell: usize) -> bool {
     }
 }
 
-pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, String> {
-    let name = params["signal"].as_str().ok_or("signal is required")?;
-    let offset = params["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = page(params, "limit", 256, 1..=4096)?;
-    let dataset = params["dataset"] == true;
-    // The live run's signal, else the newest that published.
+/// What a read of a signal names, and whether its run has ended: the latest publication of the live run, else of
+/// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it.
+fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String> {
+    let name = asked.signal.as_str();
     let candidates: Vec<_> = runtime.signals().into_iter().filter(|signal| signal.signal.as_ref() == name && signal.published).collect();
-    let chosen = match params["generation"].as_str() {
+    let chosen = match asked.generation.as_deref() {
         Some(generation) => candidates.into_iter().find(|signal| signal.generation.id().as_uuid().to_string() == generation)
             .ok_or("This signal's run is no longer that generation; read the current one before using this result")?,
         None => candidates.iter().position(|signal| !signal.sealed).or(candidates.len().checked_sub(1))
@@ -239,13 +239,35 @@ pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, Stri
             .ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?,
     };
     let latest = runtime.read_latest(&chosen.generation, name).map_err(|error| format!("{name}: {error}"))?;
-    let read = if !dataset { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? }
+    let read = if asked.dataset != Some(true) { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? }
         else if latest.canonical().is_some() { Read::from_canonical(latest.clone()) }
         else if chosen.retained_events > 1 {
             Read::from_window(runtime.read_window(&chosen.generation, name, chosen.retained_events).map_err(|error| format!("{name}: {error}"))?)
         } else if latest.storage() == Storage::Latest {
             return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
         } else { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? };
+    Ok((read, chosen.sealed))
+}
+
+/// The most of a signal one message hands over, laid out. As the message's text it is a third larger, and a process it
+/// goes through holds that twice at a time (the text itself, and the message it is sent in): under 700 MiB for one read.
+const WHOLE_MIB: usize = 256;
+
+/// All of what a read names, for a client's program, as a saved Figure's archive holds its data.
+pub fn signal_archive(runtime: &Runtime, asked: &ReadSignal) -> Result<Vec<u8>, String> {
+    let (read, _) = reading(runtime, asked)?;
+    let mib = zlc_archive::manifest::materialized_bytes(&Source::of_read(&read)?) >> 20;
+    if mib >= WHOLE_MIB {
+        return Err(format!("{} is {mib} MiB with its validity and errors, and one read hands over less than {WHOLE_MIB} MiB: save a panel of it (save) and read the file", asked.signal));
+    }
+    zlc_plot::figure::data_archive(&read, &asked.signal).map_err(|error| format!("{}: {}", asked.signal, error.message))
+}
+
+pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, String> {
+    let asked: ReadSignal = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    let limit = page(params, "limit", 256, 1..=4096)?;
+    let (name, offset, dataset) = (&asked.signal, asked.offset.unwrap_or(0) as usize, asked.dataset == Some(true));
+    let (read, sealed) = reading(runtime, &asked)?;
     let source = Source::of_read(&read)?;
     let schema = source.schema().clone();
     let (repeats, points, cells) = (schema.domain(DomainRole::Repeat).size(), schema.domain(DomainRole::Point).size(), schema.domain(DomainRole::Cell).size());
@@ -307,7 +329,7 @@ pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, Stri
         "validity": match value.validity() { ValidityContract::Value => json!("value"), ValidityContract::Components(ids) => json!({"components": ids.iter().map(|id| id.as_ref()).collect::<Vec<_>>()}) }}));
     let key = read.key();
     Ok(output(json!({"signal": name, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
-        "scope": if dataset { "dataset" } else { "publication" }, "sealed": chosen.sealed, "shape": physical, "schema": described,
+        "scope": if dataset { "dataset" } else { "publication" }, "sealed": sealed, "shape": physical, "schema": described,
         "offset": offset, "returned": flat.len(), "total": total, "next_offset": (end < total).then_some(end),
         "flat_indices": flat, "physical_indices": flat.iter().map(|index| unravel(*index)).collect::<Vec<_>>(),
         "values": values, "valid": valid, "sigma": if any_sigma { Value::Array(sigma) } else { Value::Null },
@@ -336,4 +358,66 @@ pub fn plot_catalog(params: &Value) -> Result<ToolOutput, String> {
         "reductions": zlc_plot::kinds::Reduction::ALL.iter().map(|reduction| reduction.value()).collect::<Vec<_>>(),
         "sizes": zlc_plot::layout::PANEL_PRESETS.iter().map(|preset| preset.0).collect::<Vec<_>>(), "fit_models": models,
         "bound": "A panel's own controls (get_state {panel}) list the axes, choices and compatible fit models of its signal."})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zlc_core::runtime::{Bundle, Declaration, Input};
+    use zlc_core::schema::{Axis, Coordinates, Domain, ValueSchema};
+    use zlc_core::{DType, OwnedBuffer};
+
+    const FRAMES: &str = "@logic/camera/frames";
+
+    /// Frames of `size` × `size` pixels, `shots` of them.
+    fn schema(shots: usize, size: usize) -> Arc<DatasetSchema> {
+        let axis = |name: &str, role: &str, size: usize| Axis::new(name.into(), name.into(), role.into(), Coordinates::Index { origin: 0, len: size }, None, None, None, None).unwrap();
+        DatasetSchema::new(Domain::dense(vec![shots], vec![axis("shot", "repeat", shots)]).unwrap(), Domain::new(vec![1], vec![], vec![]).unwrap(),
+            Domain::dense(vec![size, size], vec![axis("y", "coordinate", size), axis("x", "coordinate", size)]).unwrap(),
+            ValueSchema::new(DType::U16, Some("count".into()), None, ValidityContract::Value).unwrap()).unwrap()
+    }
+
+    /// A finite run of `shots` frames with two of them taken, each full of its number (from 1).
+    fn camera(shots: usize, size: usize) -> Runtime {
+        let runtime = Runtime::new();
+        let run = runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(shots, size), storage: Storage::Finite }], json!({"exposure": 0.1})).unwrap();
+        for shot in 0..2usize {
+            let data = DataBlock::new(schema(1, size), OwnedBuffer::from_vec(vec![shot as u16 + 1; size * size]).into(), Validity::Uniform(true), None).unwrap();
+            runtime.commit(&run, &Bundle { inputs: vec![Input::Event { signal: FRAMES.into(), ordinal: shot as u64, data, origin: Some([shot, 0]), shot_time: None }],
+                metadata: json!({}), parents: vec![] }).unwrap();
+        }
+        runtime
+    }
+
+    fn whole(runtime: &Runtime, asked: Value) -> Result<Vec<u8>, String> { signal_archive(runtime, &serde_json::from_value(asked).unwrap()) }
+
+    #[test]
+    fn a_whole_signal_is_the_dataset_so_far_or_its_latest_publication() {
+        let runtime = camera(3, 2);
+        let path = std::env::temp_dir().join(format!("zlc-whole-signal-{}.npz", std::process::id()));
+        let read = |asked: Value| {
+            std::fs::write(&path, whole(&runtime, asked).unwrap()).unwrap();
+            zlc_archive::read_archive(&path).unwrap()
+        };
+        let values = |archive: &zlc_archive::FigureArchive| { let data = archive.array("data").unwrap();
+            (data.shape.clone(), data.data_bytes().chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>()) };
+        // The shot not taken yet is there, and says so.
+        let dataset = read(json!({"signal": FRAMES, "dataset": true}));
+        assert_eq!(values(&dataset), (vec![3, 1, 2, 2], vec![1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]));
+        let held = &dataset.dataset("data").unwrap().snapshot;
+        assert_eq!((held.written_cells(), held.total_cells()), (2, 3));
+        assert_eq!(dataset.info.to_serde()["sections"]["lineage"]["nodes"][0]["record"], json!({"exposure": 0.1}), "how it was taken");
+        assert_eq!(values(&read(json!({"signal": FRAMES}))), (vec![1, 1, 2, 2], vec![2, 2, 2, 2]));
+        let _ = std::fs::remove_file(&path);
+        assert!(whole(&runtime, json!({"signal": "@logic/none/frames"})).unwrap_err().contains("has not published"));
+        assert!(whole(&runtime, json!({"signal": FRAMES, "generation": "another"})).unwrap_err().contains("no longer that generation"));
+        // Its size is what it takes laid out: each shot's values, and which of them were taken.
+        let laid_out = |asked: Value| zlc_archive::manifest::materialized_bytes(&Source::of_read(&reading(&runtime, &serde_json::from_value(asked).unwrap()).unwrap().0).unwrap());
+        assert_eq!([laid_out(json!({"signal": FRAMES, "dataset": true})), laid_out(json!({"signal": FRAMES}))], [3 * 8 + 3, 8]);
+        // 200 frames of 2 MiB are not one message; the latest of them is.
+        let large = camera(200, 1024);
+        let refused = whole(&large, json!({"signal": FRAMES, "dataset": true})).unwrap_err();
+        assert!(refused.contains("400 MiB") && refused.contains("save"), "{refused}");
+        assert!(whole(&large, json!({"signal": FRAMES})).is_ok());
+    }
 }

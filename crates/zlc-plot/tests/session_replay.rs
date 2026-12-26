@@ -635,6 +635,7 @@ impl FitPublisher<CorpusRead> for Publisher {
         self.published.lock().unwrap().push(json!({"panel": panel, "records": records, "metadata": metadata, "values": datasets_json(&values)}));
         Ok(())
     }
+    fn unfitted(&self, _: &str, _: &CorpusRead) {}
     fn read(&self, signal: &str, window: usize, records: bool) -> std::result::Result<Option<CorpusRead>, String> {
         let _outside = outside();
         Ok(self.fresh.get(&(signal.to_owned(), window, records)).cloned().flatten())

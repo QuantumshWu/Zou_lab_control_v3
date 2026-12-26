@@ -13,6 +13,7 @@ use zlc_core::runtime::Runtime;
 use zlc_plugin_host::{HostEvent, PluginHost};
 use zlc_workbench::{Event, Host, PanelContent, SignalInfo, Workbench};
 
+use crate::derivation::output_prefix;
 use crate::remote::RemoteCall;
 use crate::workbench_host::{self, Builtin};
 
@@ -24,38 +25,30 @@ fn viewer_of_instance(instance: &str) -> Option<u32> {
     instance.strip_prefix(NODE_INSTANCE).and_then(crate::panels::viewer_of)
 }
 
-/// The Viewer whose node a host fact is of. A process lost with several instances is told one instance at a time (`split_failed`).
+/// The Viewer whose node a host fact is of.
 pub fn viewer_of_event(event: &HostEvent) -> Option<u32> {
     match event {
-        HostEvent::RunReady { instance, .. } | HostEvent::RunProgress { instance, .. } | HostEvent::RunFinished { instance, .. } | HostEvent::Request { instance, .. } => viewer_of_instance(instance),
-        HostEvent::Failed { instances, .. } | HostEvent::Displaced { instances, .. } => instances.first().and_then(|instance| viewer_of_instance(instance)),
+        HostEvent::Failed { instance, .. } | HostEvent::Displaced { instance, .. } | HostEvent::RunReady { instance, .. } | HostEvent::RunProgress { instance, .. }
+            | HostEvent::RunFinished { instance, .. } | HostEvent::Request { instance, .. } => viewer_of_instance(instance),
         _ => None,
     }
 }
 
-/// A lost (or displaced) process's instances, when they are not all one document's: each told apart.
-pub fn split_failed(event: &HostEvent) -> Option<Vec<HostEvent>> {
-    let (HostEvent::Failed { instances, reason } | HostEvent::Displaced { instances, reason }) = event else { return None };
-    let first = instances.first().map(|instance| viewer_of_instance(instance))?;
-    if instances.iter().all(|instance| viewer_of_instance(instance) == first) { return None; }
-    let displaced = matches!(event, HostEvent::Displaced { .. });
-    Some(instances.iter().map(|instance| {
-        let (instances, reason) = (vec![instance.clone()], reason.clone());
-        if displaced { HostEvent::Displaced { instances, reason } } else { HostEvent::Failed { instances, reason } }
-    }).collect())
-}
-
-/// What a Viewer's workbench sees of the application: the signals that Viewer offers, and no panels
+/// What a Viewer's workbench sees of the application: the signals that Viewer offers, and its panels
 /// (its nodes open none; the operator binds their outputs through the Viewer's own signal tree).
-pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool }
+/// `drawn`: they are drawn of all that was asked of them and of all they read, and what they make is made of that.
+pub struct Scope<'a> { pub runtime: &'a Runtime, pub offers: &'a dyn Fn(&str) -> bool, pub panels: &'a dyn Fn() -> Vec<PanelContent>, pub drawn: bool }
 
 impl Host for Scope<'_> {
     fn plot_kind(&self, kind: &str) -> Option<zlc_workbench::PlotKindFacts> { workbench_host::plot_kind(kind) }
     fn signals(&self) -> Vec<SignalInfo> { workbench_host::offered_signals(self.runtime, self.offers) }
-    fn panels(&self) -> Vec<PanelContent> { Vec::new() }
+    fn panels(&self) -> Vec<PanelContent> { (self.panels)() }
     fn reserve_panel_ids(&mut self, _: usize) -> Vec<String> { Vec::new() }
     fn add_panel(&mut self, _: &str, _: &str, _: &str, _: u64, _: Value) -> Result<String, String> { Err("A Figure Viewer's node opens no panel of its own".into()) }
     fn close_panel(&mut self, _: &str) {}
+    fn settled(&self, signal: &str) -> bool {
+        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.settled(signal)
+    }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { workbench_host::schemas(self.runtime, signal) }
 }
 
@@ -92,7 +85,8 @@ impl Logic {
 
     fn settle(&mut self, scope: &mut Scope) {
         workbench_host::deliver(&mut self.workbench, &self.builtin, scope);
-        if self.workbench.on_runtime(scope) { workbench_host::deliver(&mut self.workbench, &self.builtin, scope); }
+        self.workbench.on_runtime(scope);
+        workbench_host::deliver(&mut self.workbench, &self.builtin, scope);
     }
 
     /// What its plugin calls answered (workbench_host's threads); facts held for a start's answer follow it.

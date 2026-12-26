@@ -17,8 +17,8 @@ thread_local! {
 pub fn handed() -> (Vec<(u64, Lane, Work)>, Vec<Event>) { HANDED.with(|handed| std::mem::take(&mut *handed.borrow_mut())) }
 
 #[derive(Default)]
-/// What the fake plugin host was asked: calls in words, runs started, queries and calls with their
-/// arguments, acquisitions answered, and every open with the parameters it was handed.
+/// What the fake plugin host was asked: calls in words, runs started and orders to follow, queries and calls
+/// with their arguments, acquisitions answered, and every open with the parameters it was handed.
 pub struct Calls(pub Vec<String>, pub Vec<RunSpec>, pub Vec<(String, u64, Value)>, pub Vec<(String, u64, Result<Value, String>)>, pub Vec<(String, Value)>);
 
 pub struct FakePlugins { pub calls: Rc<RefCell<Calls>>, pub catalog: Value }
@@ -36,6 +36,9 @@ impl Plugins for LatePlugins {
     fn query(&mut self, instance: &str, ticket: u64, name: &str, args: &Value) { self.plugins.query(instance, ticket, name, args) }
     fn call(&mut self, instance: &str, ticket: u64, op: &str, params: &Value) { self.plugins.call(instance, ticket, op, params) }
     fn start(&mut self, run: &RunSpec) { self.plugins.start(run) }
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String> { self.plugins.follow(run) }
+    fn unfollow(&mut self, instance: &str) { self.plugins.unfollow(instance) }
+    fn adopt(&mut self, run: &str, instance: &str, hosted: &str) { self.plugins.adopt(run, instance, hosted) }
     fn stop(&mut self, run: &str) { self.plugins.stop(run) }
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>) { self.plugins.answer(run, request, response) }
     fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>) { self.plugins.acquired(run, ticket, result) }
@@ -75,6 +78,15 @@ impl Plugins for FakePlugins {
             HANDED.with(|handed| handed.borrow_mut().1.push(made));
         }
     }
+    /// Its number: how many orders were given.
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String> {
+        let mut calls = self.calls.borrow_mut();
+        calls.0.push(format!("follow {} {}", run.node_id, run.source_signal));
+        calls.1.push(run.clone());
+        Ok(calls.0.iter().filter(|call| call.starts_with("follow ")).count() as u64)
+    }
+    fn unfollow(&mut self, instance: &str) { self.calls.borrow_mut().0.push(format!("unfollow {instance}")); }
+    fn adopt(&mut self, run: &str, _: &str, hosted: &str) { self.calls.borrow_mut().0.push(format!("adopt {hosted} {run}")); }
     fn stop(&mut self, run: &str) { self.calls.borrow_mut().0.push(format!("stop {run}")); }
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>) { self.calls.borrow_mut().0.push(format!("answer {run} {request} {}", response.is_some())); }
     fn acquired(&mut self, run: &str, ticket: u64, result: Result<Value, String>) {
@@ -99,7 +111,7 @@ impl Plugins for FakePlugins {
 
 #[derive(Default)]
 pub struct FakeHost { pub signals: Vec<SignalInfo>, pub panels: Vec<PanelContent>, pub next: u64,
-                      pub schemas: std::collections::BTreeMap<String, (Value, Value)> }
+                      pub schemas: std::collections::BTreeMap<String, (Value, Value)>, pub unsettled: Vec<String> }
 
 impl Host for FakeHost {
     /// The application's table, as the plotting owner states it (`zlc_plot` HANDLERS).
@@ -121,6 +133,7 @@ impl Host for FakeHost {
         Ok(panel)
     }
     fn close_panel(&mut self, panel: &str) { self.panels.retain(|content| content.panel != panel); }
+    fn settled(&self, signal: &str) -> bool { !self.unsettled.iter().any(|unsettled| unsettled == signal) }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { self.schemas.get(signal).cloned() }
 }
 
@@ -162,6 +175,7 @@ pub fn catalog() -> Value {
 
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use crate::{Event, Workbench, workspace};
     use zlc_core::control::node_instance;
     use zlc_core::control::Origin;
@@ -205,6 +219,16 @@ mod tests {
         workbench.on_event(event, host);
         settle(workbench, host);
     }
+
+    /// The plugin host runs a following processor on the next run of its source: its run here.
+    fn round(workbench: &mut Workbench, node: &str, host: &mut FakeHost) -> String {
+        let order = workbench.node(node).unwrap().follow.as_ref().unwrap_or_else(|| panic!("{node} follows nothing")).order;
+        event(workbench, Event::Followed { instance: node_instance(node), order, hosted: format!("host-{node}") }, host);
+        workbench.node(node).unwrap().run.clone().unwrap()
+    }
+
+    /// Where a call in these words stands among all of them.
+    fn at(calls: &Rc<RefCell<Calls>>, line: &str) -> Option<usize> { calls.borrow().0.iter().position(|call| call == line) }
 
     #[test]
     fn an_apparatus_read_before_discovery_answers_says_only_what_is_true() {
@@ -251,7 +275,7 @@ mod tests {
             apply(&mut workbench, &mut host, "add_node", json!({"type_id": type_id})).unwrap();
         }
         let control = |workbench: &Workbench, id: &str| {
-            workbench.node_row(workbench.node(id).unwrap(), &[])["controls"][0].clone()
+            workbench.node_row(workbench.node(id).unwrap(), &[], &FakeHost::default())["form"]["controls"][0].clone()
         };
         let scan = control(&workbench, "seamless_scan");
         assert_eq!(scan["kind"], "choice");
@@ -275,7 +299,7 @@ mod tests {
             let scan = control(&workbench, "seamless_scan");
             assert_eq!(scan["value"], selected);
             assert_eq!(scan["choices"][2], json!([selected, format!("{selected} (unavailable)")]));
-            assert!(workbench.node_row(workbench.node("seamless_scan").unwrap(), &[])["issues"].as_array().unwrap()
+            assert!(workbench.node_row(workbench.node("seamless_scan").unwrap(), &[], &FakeHost::default())["issues"].as_array().unwrap()
                 .iter().any(|issue| issue.as_str().unwrap().contains("reports ready")));
         }
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "feedback", "values": {"mode": "camera", "acquisition_logic": "removed_camera"}})).unwrap();
@@ -360,7 +384,8 @@ mod tests {
         assert_eq!(record["status"]["stop_reason"], "the operator pressed Stop");
         let state = workbench.state(&host);
         assert_eq!(state["logic"][1]["status"], "Draft: Seamless scan needs a sequencer.streamer and this apparatus has none open");
-        assert_eq!((state["runs"][0]["run"].as_str(), state["runs"][1]["state"].as_str()), (Some("camera_measurement#1"), Some("stopped")));
+        let runs = workbench.list_runs(None, 50);
+        assert_eq!((runs[0]["run"].as_str(), runs[1]["state"].as_str()), (Some("camera_measurement#1"), Some("stopped")));
     }
 
     /// A scan's device axes: the editor is offered the bench's tunable devices; a Start
@@ -394,14 +419,26 @@ mod tests {
         let (_, ticket, _) = asked("resolve_device_claims");
         event(&mut workbench,Event::Answered { ticket, result: Ok(json!({"tunable:rf": {"instance": "rf", "fields": ["frequency"]}})) }, &mut host);
         let state = workbench.state(&host);
-        assert_eq!((&state["logic"][0]["editor_facts"]["ports"][0]["port"], &state["logic"][0]["can_start"]), (&json!("device:rf:frequency"), &json!(true)));
+        assert_eq!((&state["logic"][0]["form"]["editor_facts"]["ports"][0]["port"], &state["logic"][0]["can_start"]), (&json!("device:rf:frequency"), &json!(true)));
         apply(&mut workbench, &mut host, "start_node", json!({"node": "device_scan"})).unwrap();
         assert_eq!(calls.borrow().1.last().unwrap().devices["tunable:rf"], "rf");
         let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": "frequency", "value": 1.0}));
         assert_eq!(refused.unwrap_err(), "frequency: Protected by device_scan");
         assert_eq!(calls.borrow().1.last().unwrap().device_labels["rf"], "Trap RF");
-        let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": "amplitude", "value": 1.0}));
-        assert!(refused.unwrap_err().starts_with("amplitude: Stop the active Logic"), "an unnamed field is claimed, not protected");
+        // An unnamed field is claimed, not protected: whether it is live-safe, and what it is coupled to, the device
+        // says with its fields, which nobody has read yet. The tune asks for them itself and is judged by them.
+        workbench.apply("tune_device", &json!({"device": "rf", "field": "amplitude", "value": 1.0}), &Origin::Operator, 90, &mut host);
+        assert!(workbench.take_replies().is_empty(), "not refused for what is not known");
+        let (_, ticket, args) = asked("fields");
+        assert_eq!(args, json!({"units": {}, "reread": false}));
+        let row = |name: &str, live: bool, group: Value| json!({"field": {"name": name, "type": "float", "default": 0.0}, "current": 1.0, "live_write": live, "dependency_group": group});
+        event(&mut workbench, Event::Answered { ticket, result: Ok(json!([row("frequency", true, json!(["frequency", "phase"])), row("phase", true, json!([])),
+            row("amplitude", true, json!([])), row("load", false, json!([]))])) }, &mut host);
+        assert_eq!(workbench.take_replies(), [(90, Err("amplitude: Accept risk to edit this unclaimed live-safe field".into()))]);
+        for (field, why) in [("phase", "phase: Protected by device_scan"), ("load", "load: Stop the active Logic; this field is not live-writable"),
+            ("power", "rf has no field \"power\"")] {
+            assert_eq!(apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": field, "value": 1.0})).unwrap_err(), why);
+        }
     }
 
     /// The unit the operator picks for a field in Device Control is the apparatus's: kept on the
@@ -449,7 +486,7 @@ mod tests {
             {"field": {"name": "ch1_power", "type": "float", "label": "CH1 Power", "default": null, "unit": "mVpp"}, "current": 40.0, "live_write": true, "dependency_group": ["ch1_power"]},
             {"field": {"name": "ch1_frequency", "type": "float", "label": "CH1 Frequency", "default": null, "unit": "Hz"}, "current": 8.0e7, "live_write": true, "dependency_group": ["ch1_frequency"]}])) }, &mut host);
         let fields = workbench.device_rows()[0]["fields"].clone();
-        assert_eq!((&fields[0]["unit_kept"], &fields[1]["unit_kept"]), (&json!(true), &json!(false)));
+        assert_eq!((&fields[0]["form"]["unit_kept"], &fields[1]["form"]["unit_kept"]), (&json!(true), &json!(false)));
         // The scan editor's proxy and a run's are told the kept units.
         apply(&mut workbench, &mut host, "add_node", json!({"type_id": "device_scan", "values": {"plan": "device:rf_1:ch1_power"}})).unwrap();
         event(&mut workbench, Event::Opened { instance: node_instance("device_scan"), working_point: Value::Null }, &mut host);
@@ -492,7 +529,7 @@ mod tests {
         let drawn = |workbench: &Workbench, host: &FakeHost| {
             let state = workbench.state(host);
             let row = &state["logic"][0];
-            (row["controls"][1].clone(), row["status"].clone(), row["can_start"].clone())
+            (row["form"]["controls"][1].clone(), row["status"].clone(), row["can_start"].clone())
         };
         let answer = |mut workbench: &mut Workbench, host: &mut FakeHost| for (name, result) in [("resolve_defaults", json!({"window": "short"})),
             ("resolve_field_choices", choices.clone())] {
@@ -730,12 +767,12 @@ mod tests {
         workbench.on_runtime(&mut host);
         let state = workbench.state(&host);
         let derive = state["logic"].as_array().unwrap().iter().find(|row| row["type_id"] == "derive").unwrap();
-        assert_eq!(derive["source_choices"], json!([
+        assert_eq!(derive["form"]["source_choices"], json!([
             ["@logic/camera_measurement/frames", "camera_measurement/frames"],
             ["@logic/survey/occupied", "survey/counts, occupied"],
             ["@logic/panel-1/roi_frame", "panel-1/roi_frame, roi_sum"],
             ["@logic/panel-1/center", "panel-1/center"]]));
-        assert_eq!(derive["source_tree"], Value::Null, "a bundle is offered flat");
+        assert_eq!(derive["form"]["source_tree"], Value::Null, "a bundle is offered flat");
     }
 
     #[test]
@@ -781,8 +818,9 @@ mod tests {
         assert_eq!(workbench.board.get("panel-12").unwrap().title.as_deref(), Some("ROI"));
         // The Overlay offers the judgements of the image's measurement, and only those.
         let board = &workbench.state(&host)["board"];
-        assert_eq!((&board["panels"][0]["overlay_signal"], &board["panels"][0]["overlay_choices"]),
-                   (&json!("@logic/occupancy/occupied"), &json!([["@logic/occupancy/occupied", "Occupancy/occupied"]])));
+        assert_eq!((&board["panels"][0]["overlay_signal"], &board["panels"][0]["form"]["overlay_tree"]),
+                   (&json!("@logic/occupancy/occupied"), &json!([{"heading": "Occupancy", "leaves": [
+                       {"key": "@logic/occupancy/occupied", "label": "occupied · —", "text": "Occupancy/occupied"}]}])));
         assert!(apply(&mut workbench, &mut host, "set_panel_overlay", json!({"panel": "panel-11", "signal": "@logic/camera_measurement/frames"}))
             .unwrap_err().contains("judges no sites"));
         // Which kinds take an Overlay is the plotting owner's fact, read through the host: a curve takes none.
@@ -885,7 +923,7 @@ mod tests {
             assert!(apply(&mut workbench, &mut host, command, params).unwrap_err().contains("published on the bench fabric"), "{command}");
         }
         apply(&mut workbench, &mut host, "add_node", json!({"type_id": "camera_measurement", "device_keys": {"camera": "mot_camera"}})).unwrap();
-        let issues = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[])["issues"].clone();
+        let issues = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[], &FakeHost::default())["issues"].clone();
         assert!(issues.as_array().unwrap().iter().any(|issue| issue.as_str().unwrap().contains("published on the bench fabric")), "{issues}");
         // Remote off: back here.
         workbench.apply("publish_device", &json!({"device": "mot_camera", "published": false}), &Origin::Operator, 10, &mut host);
@@ -903,7 +941,7 @@ mod tests {
         let recipe = apply(&mut workbench, &mut host, "list_recipes", json!({"name": "trap_lifetime"}));
         assert!(recipe.is_ok(), "{recipe:?}");
         let listed = apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap();
-        assert_eq!(listed[0]["name"], "trap_lifetime", "{listed}");
+        assert_eq!(listed["recipes"][0]["name"], "trap_lifetime", "{listed}");
         let recipe = apply(&mut workbench, &mut host, "list_recipes", json!({"name": "trap_lifetime"})).unwrap();
         assert_eq!(recipe["defaults"]["repeats"], 20);
         assert_eq!(recipe["defaults"]["panel_semantic"]["fate:cell_data:calibration.site"], "facet");
@@ -915,7 +953,7 @@ mod tests {
         let text = std::fs::read_to_string(bundled.join("trap_lifetime.recipe.json")).unwrap().replace("Per-site trap lifetime", "Lifetime here");
         std::fs::write(root.join("recipes/trap_lifetime.recipe.json"), text).unwrap();
         std::fs::copy(bundled.join("trap_lifetime.layout.json"), root.join("recipes/trap_lifetime.layout.json")).unwrap();
-        assert_eq!(apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap()[0]["title"], "Lifetime here");
+        assert_eq!(apply(&mut workbench, &mut host, "list_recipes", json!({})).unwrap()["recipes"][0]["title"], "Lifetime here");
     }
 
     #[test]
@@ -1092,13 +1130,13 @@ mod tests {
         let edited = apply(&mut workbench, &mut host, "edit_node", json!({"node": "camera_measurement", "device_keys": {"camera": "gone"}})).unwrap();
         assert_eq!(edited["draft_revision_before"].as_u64().unwrap() + 1, edited["draft_revision"].as_u64().unwrap(), "an edit says the revision it started from and the one it left");
         assert!(apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).is_err());
-        let row = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[]);
+        let row = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[], &FakeHost::default());
         assert_eq!(row["state"], "warning");
         assert!(row["status"].as_str().unwrap().contains("Restart refused:"));
         assert_eq!(row["run"]["state"], "running", "the refused restart leaves the old run running");
         assert_eq!(calls.borrow().1.len(), 1);
         let reverted = apply(&mut workbench, &mut host, "revert_node", json!({"node": "camera_measurement"})).unwrap();
-        let row = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[]);
+        let row = workbench.node_row(workbench.node("camera_measurement").unwrap(), &[], &FakeHost::default());
         assert_eq!(reverted["draft_revision"], row["draft_revision"], "a revert says the revision it left, as an edit does");
         assert_eq!(reverted["draft_revision_before"], edited["draft_revision"], "and the one it started from");
         assert_eq!(row["state"], "running");
@@ -1288,18 +1326,18 @@ mod tests {
         let row = workbench.state(&host)["logic"][0].clone();
         assert!(row["issues"].to_string().contains("sequencer.streamer"), "{}", row["issues"]);
         // The device the switch turns on stands under the switch, with the channel; both are drawn while it is on.
-        assert_eq!(row["device_gates"], json!({"trigger_source": "trigger_by_channel"}));
-        assert!(row["controls"].as_array().unwrap().iter().all(|control| control.get("hidden").is_none()));
+        assert_eq!(row["form"]["device_gates"], json!({"trigger_source": "trigger_by_channel"}));
+        assert!(row["form"]["controls"].as_array().unwrap().iter().all(|control| control.get("hidden").is_none()));
         // On, Frames per cycle stays, held: the switch decides it, it is not one of the switch's own rows.
-        let frames = |row: &Value| row["controls"].as_array().unwrap().iter().find(|control| control["name"] == "frames_per_cycle").unwrap().clone();
+        let frames = |row: &Value| row["form"]["controls"].as_array().unwrap().iter().find(|control| control["name"] == "frames_per_cycle").unwrap().clone();
         assert_eq!(frames(&row)["enabled"], false);
         apply(&mut workbench, &mut host, "edit_node", json!({"node": node, "values": {"trigger_by_channel": false}})).unwrap();
         let row = workbench.state(&host)["logic"][0].clone();
         let issues = row["issues"].to_string();
         assert!(!issues.contains("sequencer") && !issues.contains("trigger_source"), "{issues}");
         // Off, the switch's rows are not drawn: no device row is offered, the channel is hidden.
-        assert!(row["device_choices"].get("trigger_source").is_none());
-        let channel = row["controls"].as_array().unwrap().iter().find(|control| control["name"] == "trigger_channel").unwrap();
+        assert!(row["form"]["device_choices"].get("trigger_source").is_none());
+        let channel = row["form"]["controls"].as_array().unwrap().iter().find(|control| control["name"] == "trigger_channel").unwrap();
         assert_eq!(channel["hidden"], true);
         assert_eq!((frames(&row)["enabled"].clone(), frames(&row).get("hidden").cloned()), (json!(true), None));
         // On again, the field shows the count the node says the lane makes; the typed 1 stays in the draft.
@@ -1326,13 +1364,13 @@ mod tests {
         let (_root, mut workbench, _calls, mut host) = rig("switched-input", catalog);
         add_open_node(&mut workbench, &mut host, json!({"type_id": "calibration", "device_keys": {"camera": "mot_camera"}}));
         let issues = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["issues"].to_string();
-        let picker = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["source_label"].clone();
+        let picker = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["form"]["source_label"].clone();
         assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
         assert_eq!(picker(&workbench, &host), Value::Null, "off, no source row is drawn");
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "values": {"roi_from_dataset": true}})).unwrap();
         assert!(issues(&workbench, &host).contains("ROI must be selected"), "{}", issues(&workbench, &host));
         assert_eq!(picker(&workbench, &host), "ROI", "on, the source row asks for it");
-        assert_eq!(workbench.state(&host)["logic"][0]["source_gate"], "roi_from_dataset", "and stands under the switch");
+        assert_eq!(workbench.state(&host)["logic"][0]["form"]["source_gate"], "roi_from_dataset", "and stands under the switch");
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "source_signal": "@logic/frames_panel/roi_frame"})).unwrap();
         assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
     }
@@ -1390,7 +1428,7 @@ mod tests {
         let row = device(&workbench, "mot_camera");
         assert_eq!((&row["state"], &row["error"], &row["publishable"]), (&json!("disconnected"), &json!(why), &json!(false)));
         let field = &row["fields"][0];
-        assert_eq!((&field["current"], &field["editable"], &field["status"]), (&json!(1.0), &json!(false), &json!("Disconnected")), "what was read stays, locked");
+        assert_eq!((&field["current"], &field["editable"], &field["form"]["status"]), (&json!(1.0), &json!(false), &json!("Disconnected")), "what was read stays, locked");
         assert_eq!(workbench.apparatus_state()["report"], json!({"text": format!("mot_camera disconnected: {why}"), "severity": "error"}));
         assert!(workbench.device_log("mot_camera", 1)[0].contains("disconnected at values: OSError: the handle is dead"), "{:?}", workbench.device_log("mot_camera", 1));
         assert_eq!(device(&workbench, "sequencer")["state"], "open");
@@ -1511,7 +1549,7 @@ mod tests {
             workbench.apply("tune_device", &asked, &Origin::Operator, 3, host);
             event(workbench, Event::Answered { ticket: last(&calls, "tune").1, result: Ok(json!(readback)) }, host);
             let row = workbench.device_rows().into_iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
-            row["fields"][0]["current_text"].clone()
+            row["fields"][0]["form"]["current_text"].clone()
         };
         assert_eq!(tune(&mut workbench, &mut host, json!({"device": "mot_camera", "field": "gain", "value": 2.0}), 2.5), "2.5 dB");
         assert_eq!(last(&calls, "fields").2, json!({"units": {}, "reread": false}));
@@ -2224,6 +2262,36 @@ mod tests {
                    "gain: Protected by camera_measurement");
     }
 
+    /// A row says at its own level what its thing is and does, and keeps what only its window needs, to draw it,
+    /// under `form`: a new key of a row is put on one side or the other. A reading's reply is what the rows say.
+    #[test]
+    fn a_row_keeps_its_windows_form_apart_from_what_it_says() {
+        let (_root, mut workbench, calls, mut host) = rig("row-forms", catalog());
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        workbench.take_replies();
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 2, &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "fields"), result: Ok(json!([
+            {"field": {"name": "gain", "type": "float", "label": "Gain", "default": null, "minimum": 0.0, "unit": "dB"}, "current": 2.0, "live_write": true, "dependency_group": ["gain"]}])) }, &mut host);
+        let state = workbench.state(&host);
+        let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>();
+        let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        let node = &state["logic"][0];
+        assert_eq!(keys(node), named(&["node_id", "name", "type_id", "node_kind", "label", "draft_revision", "values", "source_signal", "device_keys", "artifact_inputs",
+            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "state", "status", "phase", "run", "form"]));
+        assert_eq!(keys(&node["form"]), named(&["description", "source_label", "source_gate", "source_choices", "source_tree", "device_choices", "device_labels", "device_gates",
+            "artifact_specs", "selector_fields", "preview_offered", "editor_facts", "editor_facts_error", "editor_facts_pending", "controls"]));
+        let device = state["devices"].as_array().unwrap().iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
+        assert_eq!(keys(&device["form"]), named(&["controls", "control_window", "policy"]));
+        let field = &device["fields"][0];
+        assert_eq!(zlc_core::rows::facts(field), json!({"name": "gain", "label": "Gain", "current": 2.0, "unit": "dB", "editable": true, "reason": ""}));
+        assert!(keys(&field["form"]).iter().all(|key| field.get(key).is_none()), "said once: {field}");
+        assert_eq!((&field["form"]["kind"], &field["form"]["minimum"]), (&json!("number"), &json!(0.0)));
+        // The types that could be added are a list of their own, and what the reading answered is what the rows say.
+        assert!(state["device_types"].as_array().unwrap().iter().any(|item| item["type_id"] == "camera.virtual_mot") && state["apparatus"].get("types").is_none());
+        let reply = workbench.take_replies().into_iter().find(|(request, _)| *request == 2).unwrap().1.unwrap();
+        assert_eq!(reply, json!({"device": "mot_camera", "fields": [zlc_core::rows::facts(field)]}));
+    }
+
     /// A derived field (a stage's state) is a reading: Device Control shows it and never tunes it.
     #[test]
     fn a_derived_device_field_is_read_only() {
@@ -2236,9 +2304,9 @@ mod tests {
              "current": 12.0, "live_write": true, "dependency_group": ["position"]}])) }, &mut host);
         let row = workbench.device_rows().into_iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
         let fields = row["fields"].as_array().unwrap();
-        assert_eq!((&fields[0]["current_text"], &fields[0]["editable"], &fields[0]["reason"], &fields[0]["status"]),
+        assert_eq!((&fields[0]["form"]["current_text"], &fields[0]["editable"], &fields[0]["reason"], &fields[0]["form"]["status"]),
                    (&json!("READY from MOVING"), &json!(false), &json!("Read from the device"), &json!("Read only")));
-        assert_eq!((&fields[1]["editable"], &fields[1]["status"]), (&json!(true), &json!("Ready")));
+        assert_eq!((&fields[1]["editable"], &fields[1]["form"]["status"]), (&json!(true), &json!("Ready")));
         assert_eq!(apply(&mut workbench, &mut host, "tune_device", json!({"device": "mot_camera", "field": "state", "value": "READY"})).unwrap_err(),
                    "state: Read from the device");
     }
@@ -2437,13 +2505,14 @@ mod tests {
         add_open_node(&mut wb,&mut host,json!({"type_id":"dynamic","source_signal":"@logic/camera_measurement/frames"}));
         event(&mut wb,Event::Answered{ticket:asked(&calls,"declare_outputs"),result:Ok(json!([{"name":"old"}]))},&mut host);
         apply(&mut wb,&mut host,"start_node",json!({"node":"dynamic"})).unwrap();
-        event(&mut wb,Event::RunStarted{run:"dynamic#1".into()},&mut host);
+        assert_eq!(round(&mut wb,"dynamic",&mut host),"dynamic#1");
         apply(&mut wb,&mut host,"edit_node",json!({"node":"dynamic","values":{"output":"new"}})).unwrap();
         event(&mut wb,Event::Answered{ticket:asked(&calls,"declare_outputs"),result:Ok(json!([{"name":"new"}]))},&mut host);
         event(&mut wb,Event::RunFinished{run:"dynamic#1".into(),outcome:"completed".into(),error:None,generation:None},&mut host);
-        host.signals[0].generation="g2".into(); wb.follow_sources(&mut host); settle(&mut wb, &mut host);
-        let spec=calls.borrow().1.last().unwrap().clone();
-        assert_eq!(spec.values["output"],"old"); assert_eq!(spec.outputs.keys().collect::<Vec<_>>(),["old"]);
+        assert_eq!(round(&mut wb,"dynamic",&mut host),"dynamic#2");
+        let frozen=&wb.run("dynamic#2").unwrap().frozen;
+        assert_eq!(frozen.values["output"],"old"); assert_eq!(frozen.outputs.keys().collect::<Vec<_>>(),["old"]);
+        assert_eq!(count(&calls,"follow dynamic @logic/camera_measurement/frames"),1,"an edit gives no order");
     }
 
     #[test]
@@ -2482,9 +2551,9 @@ mod tests {
         // still being checked, and the Check's own is asked then.
         event(&mut wb,Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
         let fresh=asked(&calls,"editor_facts");assert_ne!(old,fresh);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts_pending"],true);
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[],&FakeHost::default())["form"]["editor_facts_pending"],true);
         event(&mut wb,Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts"]["marker"],"fresh");
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[],&FakeHost::default())["form"]["editor_facts"]["marker"],"fresh");
     }
     #[test]
     fn a_row_says_while_its_editor_model_is_of_an_older_draft() {
@@ -2493,13 +2562,13 @@ mod tests {
         add_open_node(&mut wb,&mut host,json!({"type_id":"seamless_scan"}));
         let first=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:first,result:Ok(json!({"marker":"first"}))},&mut host);
-        let row=|wb:&Workbench|wb.node_row(wb.node("seamless_scan").unwrap(),&[]);
-        assert_eq!(row(&wb)["editor_facts_pending"],false);
+        let row=|wb:&Workbench|wb.node_row(wb.node("seamless_scan").unwrap(),&[],&FakeHost::default());
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"],false);
         apply(&mut wb,&mut host,"edit_node",json!({"node":"seamless_scan","values":{"acquisition_logic":"camera_measurement"}})).unwrap();
-        assert_eq!((&row(&wb)["editor_facts_pending"],&row(&wb)["editor_facts"]["marker"]),(&json!(true),&json!("first")));
+        assert_eq!((&row(&wb)["form"]["editor_facts_pending"],&row(&wb)["form"]["editor_facts"]["marker"]),(&json!(true),&json!("first")));
         let second=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:second,result:Ok(json!({"marker":"second"}))},&mut host);
-        assert_eq!((&row(&wb)["editor_facts_pending"],&row(&wb)["editor_facts"]["marker"]),(&json!(false),&json!("second")));
+        assert_eq!((&row(&wb)["form"]["editor_facts_pending"],&row(&wb)["form"]["editor_facts"]["marker"]),(&json!(false),&json!("second")));
     }
     #[test]
     fn old_reply_cannot_touch_recreated_node() {
@@ -2512,7 +2581,7 @@ mod tests {
         let fresh=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
         event(&mut wb,Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts"]["marker"],"fresh");
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[],&FakeHost::default())["form"]["editor_facts"]["marker"],"fresh");
     }
 
     /// The rig with a node `lanes` open on it: a measurement on the rig's sequencer, an output
@@ -2557,8 +2626,8 @@ mod tests {
         }
         assert_eq!(sent(&calls), answered.get(), "each question sent is answered");
         let node = wb.node("lanes").unwrap();
-        assert!(wb.issues(node, &[]).is_empty(), "{:?}", wb.issues(node, &[]));
-        assert_eq!(wb.node_row(node, &[])["editor_facts_pending"], false);
+        assert!(wb.issues(node, &[], &FakeHost::default()).is_empty(), "{:?}", wb.issues(node, &[], &FakeHost::default()));
+        assert_eq!(wb.node_row(node, &[], &FakeHost::default())["form"]["editor_facts_pending"], false);
     }
 
     /// The plugin refuses the editor's question (`refused`: its queue is full): that is no answer.
@@ -2568,13 +2637,13 @@ mod tests {
     fn a_refused_editor_question_keeps_the_model_it_had() {
         let (_root, mut wb, calls, mut host) = lanes_rig("refused-editor", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({"marker": "first"}))); }
-        let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[]);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("first"), &json!(false)));
+        let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default());
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("first"), &json!(false)));
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(3) }, &mut host);
         let refused = asked(&calls, "editor_facts");
         event(&mut wb, Event::Unanswered { ticket: refused, error: "PluginError: node/lanes already has 64 queued calls".into() }, &mut host);
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"]["marker"], &shown["editor_facts_error"], &shown["editor_facts_pending"]),
+        assert_eq!((&shown["form"]["editor_facts"]["marker"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]),
                    (&json!("first"), &Value::Null, &json!(true)));
         assert!(!shown["issues"].to_string().contains("queued calls"), "{}", shown["issues"]);
         assert_eq!(asked(&calls, "editor_facts"), refused, "not asked again until the plugin answers");
@@ -2585,7 +2654,7 @@ mod tests {
         let facts = calls.borrow().2.iter().find(|(_, ticket, _)| *ticket == again).unwrap().2.clone();
         assert_eq!(facts["devices"]["sequencer"]["facts"], trigger_lanes(3));
         event(&mut wb, Event::Answered { ticket: again, result: Ok(json!({"marker": "second"})) }, &mut host);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("second"), &json!(false)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("second"), &json!(false)));
     }
 
     /// A failure of the plugin's own code is its answer, as it was: the model goes, its error is
@@ -2596,8 +2665,8 @@ mod tests {
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({"marker": "first"}))); }
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(3) }, &mut host);
         event(&mut wb, Event::Answered { ticket: asked(&calls, "editor_facts"), result: Err("ValueError: the plan names no port".into()) }, &mut host);
-        let row = wb.node_row(wb.node("lanes").unwrap(), &[]);
-        assert_eq!((&row["editor_facts"], &row["editor_facts_error"], &row["editor_facts_pending"]),
+        let row = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default());
+        assert_eq!((&row["form"]["editor_facts"], &row["form"]["editor_facts_error"], &row["form"]["editor_facts_pending"]),
                    (&Value::Null, &json!("ValueError: the plan names no port"), &json!(false)));
         assert!(row["issues"].as_array().unwrap().contains(&json!("editor_facts: ValueError: the plan names no port")), "{}", row["issues"]);
     }
@@ -2609,9 +2678,9 @@ mod tests {
     fn a_bench_change_keeps_the_draft_revision_an_edit_moves() {
         let (_root, mut wb, calls, mut host) = lanes_rig("bench-revision", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({}))); }
-        let revision = wb.node_row(wb.node("lanes").unwrap(), &[])["draft_revision"].as_u64().unwrap();
+        let revision = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["draft_revision"].as_u64().unwrap();
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(3) }, &mut host);
-        assert_eq!(wb.node_row(wb.node("lanes").unwrap(), &[])["draft_revision"], revision);
+        assert_eq!(wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["draft_revision"], revision);
         let started = apply(&mut wb, &mut host, "start_node", json!({"node": "lanes", "expected_draft_revision": revision})).unwrap();
         assert_eq!(started["phase"], "checking", "it waits for the new check");
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({}))); }
@@ -2637,7 +2706,7 @@ mod tests {
         assert_eq!(wb.node("lanes").unwrap().check, 2, "checked again at each change");
         assert_eq!(calls.borrow().2.len(), before, "asked nothing");
         let node = wb.node("lanes").unwrap();
-        assert!(wb.issues(node, &[]).is_empty(), "{:?}", wb.issues(node, &[]));
+        assert!(wb.issues(node, &[], &FakeHost::default()).is_empty(), "{:?}", wb.issues(node, &[], &FakeHost::default()));
         apply(&mut wb, &mut host, "check_node", json!({"node": "lanes"})).unwrap();
         assert_eq!(calls.borrow().2.len(), before + 2, "the operator's Check asks each again");
     }
@@ -2652,7 +2721,7 @@ mod tests {
     fn a_refused_question_with_nothing_else_in_flight_is_asked_again_by_a_start() {
         let (_root, mut wb, calls, mut host) = lanes_rig("stranded", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({}))); }
-        let revision = wb.node_row(wb.node("lanes").unwrap(), &[])["draft_revision"].as_u64().unwrap();
+        let revision = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["draft_revision"].as_u64().unwrap();
         let before = calls.borrow().2.len();
         event(&mut wb, Event::Facts { instance: "mot_camera".into(), facts: json!({"temperature": 21}) }, &mut host);
         assert_eq!(asked_since(&calls, before), ["editor_facts"]);
@@ -2690,7 +2759,7 @@ mod tests {
     fn a_bench_change_that_brings_back_the_standing_answer_starts_a_waiting_start() {
         let (_root, mut wb, calls, mut host) = lanes_rig("restamped", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({}))); }
-        let revision = wb.node_row(wb.node("lanes").unwrap(), &[])["draft_revision"].as_u64().unwrap();
+        let revision = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["draft_revision"].as_u64().unwrap();
         event(&mut wb, Event::Facts { instance: "mot_camera".into(), facts: json!({"temperature": 21}) }, &mut host);
         let refused = |wb: &mut Workbench, host: &mut FakeHost| event(wb, Event::Unanswered { ticket: asked(&calls, "editor_facts"),
             error: "refused: the plugin has too many pending calls".into() }, host);
@@ -2716,7 +2785,7 @@ mod tests {
     fn a_start_waiting_through_bench_changes_goes_within_one_round_trip() {
         let (_root, mut wb, calls, mut host) = lanes_rig("storm-start", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({}))); }
-        let revision = wb.node_row(wb.node("lanes").unwrap(), &[])["draft_revision"].as_u64().unwrap();
+        let revision = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["draft_revision"].as_u64().unwrap();
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(1) }, &mut host);
         let started = apply(&mut wb, &mut host, "start_node", json!({"node": "lanes", "expected_draft_revision": revision})).unwrap();
         assert_eq!(started["phase"], "checking");
@@ -2740,13 +2809,13 @@ mod tests {
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(1) }, &mut host);
         let restarted = apply(&mut wb, &mut host, "start_node", json!({"node": "lanes", "expected_draft_revision": edited["draft_revision"]})).unwrap();
         assert_eq!(restarted["phase"], "checking");
-        let row = wb.node_row(wb.node("lanes").unwrap(), &[]);
+        let row = wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default());
         assert_eq!((&row["phase"], &row["can_stop"]), (&json!("waiting"), &json!(true)), "{}", row["status"]);
         assert!(row["status"].as_str().unwrap().ends_with("restarting once the draft is checked · edited"), "{}", row["status"]);
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(2) }, &mut host);
         for ticket in flights(&wb, "lanes") { event(&mut wb, Event::Answered { ticket, result: Ok(json!({})) }, &mut host); }
         assert_eq!(count(&calls, "stop lanes#1"), 1, "the run makes way for its Restart");
-        assert_eq!(wb.node_row(wb.node("lanes").unwrap(), &[])["phase"], "stopping");
+        assert_eq!(wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default())["phase"], "stopping");
     }
 
     /// A bench change is no boundary of the draft: the file it names is not read again, its row can
@@ -2772,7 +2841,7 @@ mod tests {
         add_open_node(&mut wb, &mut host, json!({"type_id": "player", "values": {"pulse": "a.json"}}));
         for kind in ["resolve_defaults", "editor_facts"] { answer_asked(&mut wb, &mut host, &calls, "player", kind, |_| Ok(json!({}))); }
         assert_eq!(read(), 1);
-        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[]);
+        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[], &FakeHost::default());
         let before = calls.borrow().2.len();
         wb.on_event(Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(2) }, &mut host);
         assert!(handed().0.is_empty(), "nothing is read");
@@ -2911,14 +2980,14 @@ mod tests {
         let stale = flight_of(&wb, "lanes", "editor_facts").unwrap();
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(2) }, &mut host);
         event(&mut wb, Event::Answered { ticket: stale, result: Err("RuntimeError: the board is between points".into()) }, &mut host);
-        let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[]);
+        let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[], &FakeHost::default());
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"]["marker"], &shown["editor_facts_error"], &shown["editor_facts_pending"]), (&json!("first"), &Value::Null, &json!(true)));
+        assert_eq!((&shown["form"]["editor_facts"]["marker"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]), (&json!("first"), &Value::Null, &json!(true)));
         let fresh = flight_of(&wb, "lanes", "editor_facts").unwrap();
         assert_eq!(told_to(&calls, fresh)["devices"]["sequencer"]["facts"], trigger_lanes(2));
         event(&mut wb, Event::Answered { ticket: fresh, result: Err("RuntimeError: the plan names no port".into()) }, &mut host);
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"], &shown["editor_facts_error"], &shown["editor_facts_pending"]),
+        assert_eq!((&shown["form"]["editor_facts"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]),
                    (&Value::Null, &json!("RuntimeError: the plan names no port"), &json!(false)));
     }
 
@@ -2957,7 +3026,7 @@ mod tests {
         for kind in ["resolve_defaults", "editor_facts"] { answer_asked(&mut wb, &mut host, &calls, "player", kind, |_| Ok(json!({}))); }
         apply(&mut wb, &mut host, "start_node", json!({"node": "player"})).unwrap();
         event(&mut wb, Event::RunStarted { run: "player#1".into() }, &mut host);
-        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[]);
+        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[], &FakeHost::default());
         wb.apply("edit_node", &json!({"node": "player", "values": {"plan": "x"}}), &Origin::Operator, 5, &mut host);
         let edited = wb.take_replies().pop().unwrap().1.unwrap();
         assert!(wb.node("player").unwrap().reading.is_some(), "the edit reads the file again");
@@ -2988,12 +3057,12 @@ mod tests {
     fn a_node_whose_plugin_is_opening_says_its_editor_model_is_not_its_drafts() {
         let (_root, mut wb, calls, mut host) = rig("opening-pending", sketch_catalog());
         apply(&mut wb, &mut host, "add_node", json!({"type_id": "sketch"})).unwrap();
-        let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[]);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("catalogue"), &json!(true)));
+        let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[], &FakeHost::default());
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("catalogue"), &json!(true)));
         event(&mut wb, Event::Opened { instance: node_instance("sketch"), working_point: Value::Null }, &mut host);
-        assert_eq!(row(&wb)["editor_facts_pending"], true);
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"], true);
         answer_asked(&mut wb, &mut host, &calls, "sketch", "editor_facts", |_| Ok(json!({"marker": "own"})));
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("own"), &json!(false)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("own"), &json!(false)));
     }
 
     /// A node whose plugin failed keeps the model of its last answer: still its draft's until the
@@ -3003,11 +3072,11 @@ mod tests {
         let (_root, mut wb, calls, mut host) = rig("failed-pending", sketch_catalog());
         add_open_node(&mut wb, &mut host, json!({"type_id": "sketch"}));
         answer_asked(&mut wb, &mut host, &calls, "sketch", "editor_facts", |_| Ok(json!({"marker": "own"})));
-        let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[]);
+        let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[], &FakeHost::default());
         event(&mut wb, Event::Failed { instance: node_instance("sketch"), error: "the plugin process exited".into() }, &mut host);
-        assert_eq!(row(&wb)["editor_facts_pending"], false, "still the answer for its draft");
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"], false, "still the answer for its draft");
         apply(&mut wb, &mut host, "edit_node", json!({"node": "sketch", "values": {"plan": "x"}})).unwrap();
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("own"), &json!(true)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("own"), &json!(true)));
     }
 
     /// A discard is a call: every failure of it comes back as an answer, a refusal or a loss too,
@@ -3145,7 +3214,7 @@ mod tests {
         wb.on_event(Event::Answered{ticket,result:Err("build failed".into())},&mut host);
         assert_eq!(wb.run("camera_measurement#1").unwrap().state,"running");
         assert_eq!(count(&calls,"stop camera_measurement#1"),0);
-        assert_eq!(wb.node_row(wb.node("camera_measurement").unwrap(),&[])["state"],"warning");
+        assert_eq!(wb.node_row(wb.node("camera_measurement").unwrap(),&[],&FakeHost::default())["state"],"warning");
     }
     /// Who holds a board while another client of its own pulse server does (its `held_by` fact) is the
     /// Device Manager's line and its row's, and its return is said too.
@@ -3247,9 +3316,14 @@ mod tests {
         for (signal,owner) in [("@logic/camera_measurement/frames","camera_measurement"),("@logic/occupancy/occupied","occupancy"),("@logic/survival/survival","survival")] {
             host.signals.push(SignalInfo{name:signal.into(),owner:owner.into(),generation:format!("{owner}-1"),published:true,sealed:false,shape:"".into()});
         }
-        for node in ["occupancy","survival","reader"] {
+        // One reads a panel's region of occupancy's sites.
+        let panel=host.add_panel("","@logic/occupancy/occupied","image",1,Value::Null).unwrap();
+        let region=format!("@logic/{panel}/roi_mean");
+        host.signals.push(SignalInfo{name:region.clone(),owner:format!("{panel}/roi"),generation:"region-1".into(),published:true,sealed:false,shape:"".into()});
+        add_open_node(&mut wb,&mut host,json!({"type_id":"reader","node_id":"beside","source_signal":region}));
+        for node in ["occupancy","survival","reader","beside"] {
             if let Err(error)=apply(&mut wb,&mut host,"start_node",json!({"node":node})) { panic!("{node}: {error}"); }
-            event(&mut wb,Event::RunStarted{run:format!("{node}#1")},&mut host);
+            round(&mut wb,node,&mut host);
         }
         // The operator restarts occupancy: survival's source run is replaced, and so, through it, the reader's.
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
@@ -3257,36 +3331,346 @@ mod tests {
         event(&mut wb,Event::RunFinished{run:"survival#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"reader#1".into(),outcome:"failed".into(),
             error:Some(json!({"message":"the source run ended during collection; a scan's source cannot change once collection began"})),generation:None},&mut host);
-        assert_eq!(wb.run("survival#1").unwrap().error.as_ref().unwrap()["cause"],"occupancy was restarted");
+        event(&mut wb,Event::RunFinished{run:"beside#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
+        for run in ["survival#1","beside#1"] { assert_eq!(wb.run(run).unwrap().error.as_ref().unwrap()["cause"],"occupancy was restarted","{run}"); }
         let error=|wb:&Workbench,node:&str|wb.node(node).unwrap().error.clone().unwrap();
         assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was restarted)"),"{}",error(&wb,"survival"));
         assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was restarted)"),"{}",error(&wb,"reader"));
         // A failure no upstream end explains says only what it says.
         apply(&mut wb,&mut host,"start_node",json!({"node":"reader"})).unwrap();
-        let again=wb.node("reader").unwrap().run.clone().unwrap();
-        event(&mut wb,Event::RunStarted{run:again.clone()},&mut host);
+        let again=round(&mut wb,"reader",&mut host);
         event(&mut wb,Event::RunFinished{run:again.clone(),outcome:"failed".into(),error:Some(json!({"message":"bad input"})),generation:None},&mut host);
         assert!(error(&wb,"reader").ends_with("bad input"),"{}",error(&wb,"reader"));
     }
 
+    /// A following processor's runs are the plugin host's, begun by the order that stands: a restart stops the
+    /// run it is in and follows its new source at once, published or not; Stop ends it; what an order that
+    /// stands no more had begun meanwhile is no run of the board.
     #[test]
-    fn restart_to_an_unpublished_source_stops_the_previous_run() {
+    fn a_followers_runs_are_those_of_the_order_that_stands() {
         let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
-        let (_root,mut wb,calls,mut host)=rig("restart-waiting",catalog);
+        let (_root,mut wb,calls,mut host)=rig("follow-orders",catalog);
         add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
         add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement", "node_id":"next_camera"}));
-        host.signals.push(SignalInfo{name:"@logic/camera_measurement/frames".into(),owner:"camera_measurement".into(),generation:"g1".into(),published:true,sealed:false,shape:"".into()});
         add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
-        event(&mut wb,Event::RunStarted{run:"occupancy#1".into()},&mut host);
+        assert_eq!((wb.runs.len(),wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["phase"].clone()),(0,json!("following")));
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#1");
+        assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"adopt host-occupancy occupancy#1")),("running",1));
+        let first=wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
         apply(&mut wb,&mut host,"edit_node",json!({"node":"occupancy","source_signal":"@logic/next_camera/frames"})).unwrap();
         apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
         assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
-        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
-        assert_eq!(calls.borrow().1.iter().filter(|run|run.node_id=="occupancy").count(),1);
-        host.signals.push(SignalInfo{name:"@logic/next_camera/frames".into(),owner:"next_camera".into(),generation:"g2".into(),published:true,sealed:false,shape:"".into()});
-        wb.follow_sources(&mut host); settle(&mut wb,&mut host);
         assert_eq!(calls.borrow().1.last().unwrap().source_signal,"@logic/next_camera/frames");
+        // The order it had began one more before it was taken back.
+        let late=|order|Event::Followed{instance:node_instance("occupancy"),order,hosted:"late".into()};
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        event(&mut wb,late(first),&mut host);
+        assert_eq!(wb.runs.len(),1);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!(wb.run("occupancy#2").unwrap().frozen.draft.source_signal,"@logic/next_camera/frames");
+        let second=wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"occupancy#2".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        event(&mut wb,late(second),&mut host);
+        assert_eq!((wb.runs.len(),count(&calls,"adopt late occupancy#3")),(2,0));
+        assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["phase"],"idle");
+    }
+
+    /// What a following processor runs by is its order's, whatever run it is in: the one before still stops when a new
+    /// Start is refused, or when its process is lost, and neither is what its row says it runs by, what Revert goes back
+    /// to, or what the next run the plugin host begins by that order is of.
+    #[test]
+    fn a_follower_runs_by_its_order_while_the_run_before_still_stops() {
+        for lost in [false,true] {
+            let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+            let (_root,mut wb,_calls,mut host)=rig(if lost {"follow-order-lost"} else {"follow-order-refused"},catalog);
+            add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+            apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#1");
+            apply(&mut wb,&mut host,"edit_node",json!({"node":"occupancy","source_signal":"@logic/next_camera/frames"})).unwrap();
+            apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
+            if lost {
+                event(&mut wb,Event::Failed{instance:node_instance("occupancy"),error:"the plugin process exited".into()},&mut host);
+                event(&mut wb,Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+            } else {
+                wb.apply("start_node",&json!({"node":"occupancy"}),&Origin::Operator,20,&mut host);
+                let ticket=wb.node("occupancy").unwrap().preparing.unwrap();
+                event(&mut wb,Event::Answered{ticket,result:Err("not now".into())},&mut host);
+            }
+            assert_eq!(wb.node_row(wb.node("occupancy").unwrap(),&[],&FakeHost::default())["edited"],false,"lost: {lost}");
+            apply(&mut wb,&mut host,"revert_node",json!({"node":"occupancy"})).unwrap();
+            assert_eq!(wb.node("occupancy").unwrap().draft.source_signal,"@logic/next_camera/frames","lost: {lost}");
+            event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+            assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+            assert_eq!(wb.run("occupancy#2").unwrap().frozen.draft.source_signal,"@logic/next_camera/frames","lost: {lost}");
+        }
+    }
+
+    /// A Task that has the board takes nothing of a processor started before it: one that is not of its chain goes
+    /// on with every run of its source, though no Start of it would be accepted now.
+    #[test]
+    fn a_processor_outside_a_tasks_chain_goes_on_while_the_task_runs() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        let (_root,mut wb,calls,mut host)=rig("follow-task",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/other_camera/frames"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"seamless_scan","values":{"acquisition_logic":"camera_measurement"},"source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        apply(&mut wb,&mut host,"start_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunStarted{run:"seamless_scan#1".into()},&mut host);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!(["occupancy#2","seamless_scan#1"].map(|run|wb.run(run).unwrap().state.clone()),["running","running"]);
+        assert_eq!((count(&calls,"follow occupancy @logic/other_camera/frames"),count(&calls,"unfollow node/occupancy")),(1,0));
+        assert!(apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).is_err());
+        assert_eq!((wb.run("occupancy#2").unwrap().state.as_str(),count(&calls,"unfollow node/occupancy")),("running",0),"nor does that refusal end it");
+    }
+
+    /// A following processor whose process is lost goes on with its source once it is open again, unasked;
+    /// one that does not open follows nothing, and says why.
+    #[test]
+    fn a_lost_follower_goes_on_once_it_is_open_again() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        let (_root,mut wb,calls,mut host)=rig("follow-lost",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        let lost=|error:&str|Event::Failed{instance:node_instance("occupancy"),error:error.into()};
+        // The host tells the end of the run it was in after it, as any run's.
+        let over=|run:&str|Event::RunFinished{run:run.into(),outcome:"failed".into(),error:Some(json!({"type":"PluginLost","message":"the plugin process exited"})),generation:None};
+        event(&mut wb,lost("the plugin process exited"),&mut host);
+        event(&mut wb,over("occupancy#1"),&mut host);
+        assert_eq!((wb.run("occupancy#1").unwrap().state.as_str(),count(&calls,"open node/occupancy occupancy")),("failed",2));
+        event(&mut wb,Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+        assert_eq!(round(&mut wb,"occupancy",&mut host),"occupancy#2");
+        assert_eq!((count(&calls,"follow occupancy @logic/camera_measurement/frames"),count(&calls,"unfollow node/occupancy")),(1,0),"its order stood");
+        event(&mut wb,lost("the plugin process exited"),&mut host);
+        event(&mut wb,over("occupancy#2"),&mut host);
+        event(&mut wb,lost("No module named numpy"),&mut host);
+        assert_eq!(count(&calls,"unfollow node/occupancy"),1);
+        let node=wb.node("occupancy").unwrap();
+        assert!(node.follow.is_none()&&node.error.as_deref()==Some("No module named numpy"),"{:?}",node.error);
+    }
+
+    /// The previews of a run the plugin host began open on what that run publishes, not on what the one before it left.
+    #[test]
+    fn a_followed_run_opens_its_previews_on_its_own_data() {
+        let mut catalog=catalog(); catalog["types"][3]["node"]["artifact_inputs"]=json!([]);
+        catalog["types"][3]["node"]["previews"]=json!([{"output":"occupied","plot_kind":"curve"}]);
+        let (_root,mut wb,_calls,mut host)=rig("follow-preview",catalog);
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames"}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"occupancy"})).unwrap();
+        round(&mut wb,"occupancy",&mut host);
+        host.signals.push(SignalInfo{name:"@logic/occupancy/occupied".into(),owner:"occupancy".into(),generation:"g1".into(),published:true,sealed:false,shape:"".into()});
+        assert!(wb.on_runtime(&mut host)&&host.panels.len()==1);
+        event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        host.panels.clear();
+        round(&mut wb,"occupancy",&mut host);
+        assert!(!wb.on_runtime(&mut host),"the run before it left this");
+        host.signals[0].generation="g2".into();
+        assert!(wb.on_runtime(&mut host)&&host.panels.len()==1);
+    }
+
+    /// Nodes started one after another take effect in that order: a processor still reading its files is in place
+    /// before anything of its chain runs -- what feeds it, and what is fed through it, by a panel's region too -- however
+    /// fast that comes.
+    #[test]
+    fn a_start_waits_for_the_processors_of_its_chain_that_are_still_starting() {
+        let mut catalog=catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id":"survival","kind":"node","label":"survival","parameters":[],
+            "node":{"node_kind":"processor","inputs":[{"name":"occupied","delivery":"exact"}],"outputs":[{"name":"survival"}]}}));
+        let (root,mut wb,calls,mut host)=rig("follow-first",catalog);
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames",
+            "artifact_inputs":{"calibrations":[{"path":"calibration.json","frames":["rest"]}]}}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"survival","source_signal":"@logic/occupancy/occupied"}));
+        let panel=host.add_panel("","@logic/survival/survival","curve",1,Value::Null).unwrap();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"seamless_scan","values":{"acquisition_logic":"camera_measurement"},"source_signal":format!("@logic/{panel}/roi_mean")}));
+        settle(&mut wb,&mut host);
+        // Asked for at once, by one who does not wait: occupancy's files are read meanwhile.
+        let prepare=|wb:&mut Workbench,host:&mut FakeHost,node:&str| {
+            let ticket=wb.node(node).unwrap().preparing.unwrap_or_else(||panic!("{node} is not being prepared"));
+            wb.on_event(Event::Answered{ticket,result:Ok(json!({"prepared":format!("run-{node}")}))},host);
+        };
+        for (request,node) in ["occupancy","survival","seamless_scan"].into_iter().enumerate() {
+            wb.apply("start_node",&json!({"node":node}),&Origin::Operator,10+request as u64,&mut host);
+        }
+        assert!(wb.take_replies().iter().all(|(_,reply)|reply.is_ok()));
+        let reading=handed().0;
+        prepare(&mut wb,&mut host,"survival");
+        prepare(&mut wb,&mut host,"seamless_scan");
+        assert!(at(&calls,"follow survival @logic/occupancy/occupied").is_some(),"what it follows need not be there");
+        assert_eq!((at(&calls,"start seamless_scan#1"),&wb.node_row(wb.node("seamless_scan").unwrap(),&[],&host)["status"]),(None,&json!("waiting for occupancy")));
+        for (ticket,_,work) in reading { wb.on_event(Event::Answered{ticket,result:work()},&mut host); }
+        prepare(&mut wb,&mut host,"occupancy");
+        let order=["follow occupancy @logic/camera_measurement/frames","start seamless_scan#1"].map(|call|at(&calls,call));
+        assert!(order.iter().all(Option::is_some)&&order.is_sorted(),"{order:?} of {:?}",calls.borrow().0);
+        // A processor given up is waited for no longer.
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"seamless_scan#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        wb.apply("start_node",&json!({"node":"occupancy"}),&Origin::Operator,20,&mut host);
+        wb.apply("start_node",&json!({"node":"camera_measurement"}),&Origin::Operator,21,&mut host);
+        prepare(&mut wb,&mut host,"camera_measurement");
+        assert_eq!(at(&calls,"start camera_measurement#1"),None);
+        wb.apply("stop_node",&json!({"node":"occupancy"}),&Origin::Operator,22,&mut host);
+        assert!(at(&calls,"start camera_measurement#1").is_some());
+        settle(&mut wb,&mut host);
+    }
+
+    /// A recipe's nodes start in its order, each once the one before it has started: a follower that reads a file
+    /// first is not passed by, and refused for, the Task the recipe ends with. One that does not start ends it, and says so.
+    #[test]
+    fn a_recipe_starts_each_node_once_the_one_before_it_has() {
+        let (root,mut wb,calls,mut host)=rig("recipe-order",catalog());
+        let node=|id:&str,source:&str,values:Value,devices:Value,artifacts:Value|json!({"node_id":id,"api_name":id,"values":values,"source_signal":source,
+            "device_keys":devices,"artifact_inputs":artifacts,"auto_preview":false});
+        let layout=json!({"format":"zlc.console-board","panels":[],"logic":[
+            node("camera_measurement","",json!({}),json!({"camera":"mot_camera"}),json!({})),
+            node("occupancy","@logic/camera_measurement/frames",json!({}),json!({}),json!({"calibrations":[{"path":"calibration.json","frames":["rest"]}]})),
+            node("seamless_scan","@logic/occupancy/occupied",json!({"acquisition_logic":"camera_measurement"}),json!({"sequencer":"sequencer"}),json!({}))]});
+        let recipe=json!({"format":"zlc.experiment-recipe","name":"short","title":"","description":"","layout":"short.layout.json","parameters":{},
+            "followers":["occupancy"],"entry_node":"seamless_scan","result_panels":[],"requirements":[],"completion":"","save":""});
+        std::fs::create_dir_all(root.join("recipes")).unwrap();
+        std::fs::write(root.join("recipes/short.recipe.json"),recipe.to_string()).unwrap();
+        std::fs::write(root.join("recipes/short.layout.json"),layout.to_string()).unwrap();
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        let run=|wb:&mut Workbench,host:&mut FakeHost| {
+            apply(wb,host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+            for node in ["camera_measurement","occupancy","seamless_scan"] { event(wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},host); }
+        };
+        run(&mut wb,&mut host);
+        let order=["follow occupancy @logic/camera_measurement/frames","start seamless_scan#1"].map(|call|at(&calls,call));
+        assert!(order.iter().all(Option::is_some)&&order.is_sorted(),"{order:?} of {:?}; {:?}",calls.borrow().0,wb.notes);
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"seamless_scan#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
+        // The file goes between the check and the Start.
+        std::fs::remove_file(root.join("calibration.json")).unwrap();
+        run(&mut wb,&mut host);
+        assert_eq!(calls.borrow().1.iter().filter(|run|run.node_id=="seamless_scan").count(),1);
+        assert!(wb.notes.iter().any(|note|note.starts_with("recipe: ")&&note.contains("calibration.json does not exist")),"{:?}",wb.notes);
+        // The node it waits for is taken away.
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        apply(&mut wb,&mut host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+        for node in ["camera_measurement","seamless_scan"] { event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host); }
+        wb.on_event(Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+        for (ticket,_,read) in handed().0 { wb.on_event(Event::Answered{ticket,result:read()},&mut host); }
+        assert!(wb.node("occupancy").unwrap().starting());
+        wb.apply("remove_node",&json!({"node":"occupancy"}),&Origin::Operator,30,&mut host);
+        let ended=|wb:&Workbench|wb.board.recipe_start.is_none()&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed");
+        assert!(ended(&wb),"{:?}",wb.notes);
+        settle(&mut wb,&mut host);
+        // Or before any is asked: one of the same name added later starts nothing.
+        wb.notes.clear();
+        apply(&mut wb,&mut host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+        apply(&mut wb,&mut host,"remove_node",json!({"node":"occupancy"})).unwrap();
+        assert!(ended(&wb),"{:?}",wb.notes);
+        let begun=calls.borrow().1.len();
+        apply(&mut wb,&mut host,"add_node",json!({"type_id":"occupancy","node_id":"occupancy","source_signal":"@logic/camera_measurement/frames",
+            "artifact_inputs":{"calibrations":[{"path":"calibration.json","frames":["rest"]}]}})).unwrap();
+        for node in ["camera_measurement","occupancy","seamless_scan"] { event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host); }
+        assert_eq!(calls.borrow().1.len(),begun);
+    }
+
+    /// On saved data, where a processor's run is of what stands, one that reads another starts once that is done,
+    /// whichever was asked for first; and one that reads what a panel makes of another's, once that is made again.
+    #[test]
+    fn on_saved_data_a_processor_waits_for_the_one_it_reads() {
+        let mut catalog=catalog();
+        for (name,output) in [("derive","derived"),("fit","fitted")] {
+            catalog["types"].as_array_mut().unwrap().push(json!({"type_id":name,"kind":"node","label":name,"parameters":[],
+                "node":{"node_kind":"processor","inputs":[{"name":"signal","delivery":"exact"}],"outputs":[{"name":output}]}}));
+        }
+        let calls=Rc::new(RefCell::new(Calls::default()));
+        let mut wb=Workbench::document(&scratch("saved-order"),Box::new(FakePlugins{calls:calls.clone(),catalog})).unwrap();
+        let mut host=FakeHost::default();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"derive","source_signal":"@figure/1/data"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"fit","source_signal":"@logic/derive/derived"}));
+        for (request,node) in ["fit","derive"].into_iter().enumerate() {
+            wb.apply("start_node",&json!({"node":node}),&Origin::Operator,10+request as u64,&mut host);
+        }
+        settle(&mut wb,&mut host);
+        assert!(at(&calls,"start derive#1").is_some()&&at(&calls,"start fit#1").is_none(),"{:?}",calls.borrow().0);
+        assert_eq!(wb.node_row(wb.node("fit").unwrap(),&[],&host)["status"],"waiting for derive");
+        event(&mut wb,Event::RunFinished{run:"derive#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        assert!(at(&calls,"start fit#1").is_some());
+        event(&mut wb,Event::RunFinished{run:"fit#1".into(),outcome:"completed".into(),error:None,generation:Some("g2".into())},&mut host);
+        // Neither can wait for the other: a node made from its own output does not start, and says so.
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":"@logic/fit/fitted"})).unwrap();
+        let refused=apply(&mut wb,&mut host,"start_node",json!({"node":"derive"})).unwrap_err();
+        assert_eq!(refused,"Draft: fit/fitted is made from derive's own output");
+        // Through a panel's region.
+        let of=|output:&str|PanelContent{panel:"panel-1".into(),signal:output.into(),kind:"curve".into(),window:1,target:Value::Null,outputs:Vec::new()};
+        const REGION:&str="@logic/panel-1/roi_mean";
+        host.panels=vec![of("@logic/fit/fitted")];
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":REGION})).unwrap();
+        let refused=apply(&mut wb,&mut host,"start_node",json!({"node":"derive"})).unwrap_err();
+        assert_eq!(refused,"Draft: panel-1/roi_mean is made from derive's own output");
+        host.panels=vec![of("@logic/derive/derived")];
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":"@figure/1/data"})).unwrap();
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"fit","source_signal":REGION})).unwrap();
+        for node in ["fit","derive"] { wb.apply("start_node",&json!({"node":node}),&Origin::Operator,20,&mut host); }
+        settle(&mut wb,&mut host);
+        let begun=|node:&str|calls.borrow().1.iter().filter(|run|run.node_id==node).count();
+        let status=|wb:&Workbench,host:&FakeHost|wb.node_row(wb.node("fit").unwrap(),&[],host)["status"].clone();
+        assert_eq!((begun("derive"),begun("fit"),status(&wb,&host)),(2,1,json!("waiting for derive")));
+        host.unsettled.push(REGION.into());
+        event(&mut wb,Event::RunFinished{run:"derive#2".into(),outcome:"completed".into(),error:None,generation:Some("g3".into())},&mut host);
+        assert_eq!((begun("fit"),status(&wb,&host)),(1,json!("waiting for panel-1/roi_mean")));
+        host.unsettled.clear();
+        wb.on_runtime(&mut host);
+        assert_eq!(begun("fit"),2);
+        event(&mut wb,Event::RunFinished{run:"fit#2".into(),outcome:"completed".into(),error:None,generation:Some("g4".into())},&mut host);
+        // Two that come to read each other while they start, a panel between them given another signal, wait for neither.
+        host.panels=vec![of("@logic/derive/derived"),PanelContent{panel:"panel-2".into(),..of("@figure/1/data")}];
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":"@logic/panel-2/roi_mean"})).unwrap();
+        for node in ["fit","derive"] { wb.apply("start_node",&json!({"node":node}),&Origin::Operator,30,&mut host); }
+        host.panels[1].signal="@logic/fit/fitted".into();
+        settle(&mut wb,&mut host);
+        assert_eq!((begun("derive"),begun("fit")),(3,3),"{:?}",status(&wb,&host));
+    }
+
+    /// On saved data what completed last stands: a draft edited since is told from it, and goes back to it, also once a
+    /// Start of that draft was taken back.
+    #[test]
+    fn on_saved_data_what_completed_stands_after_a_start_is_taken_back() {
+        let mut catalog=catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id":"derive","kind":"node","label":"derive","parameters":[{"name":"order","type":"int","label":"Order","default":1}],
+            "node":{"node_kind":"processor","inputs":[{"name":"signal","delivery":"exact"}],"outputs":[{"name":"derived"}]}}));
+        let mut wb=Workbench::document(&scratch("saved-stands"),Box::new(FakePlugins{calls:Rc::default(),catalog})).unwrap();
+        let mut host=FakeHost::default();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"derive","source_signal":"@figure/1/data","values":{"order":2}}));
+        apply(&mut wb,&mut host,"start_node",json!({"node":"derive"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"derive#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","values":{"order":3}})).unwrap();
+        let status=|wb:&Workbench|wb.node_row(wb.node("derive").unwrap(),&[],&FakeHost::default())["status"].clone();
+        assert_eq!(status(&wb),"completed · edited");
+        wb.apply("start_node",&json!({"node":"derive"}),&Origin::Operator,20,&mut host);
+        assert!(wb.node("derive").unwrap().preparing.is_some());
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"derive"})).unwrap();
+        assert_eq!(status(&wb),"completed · edited");
+        apply(&mut wb,&mut host,"revert_node",json!({"node":"derive"})).unwrap();
+        assert_eq!((wb.node("derive").unwrap().draft.values["order"].clone(),status(&wb)),(json!(2),json!("completed")));
+    }
+
+    /// A board waits for a start under way as it does for a run, and replaces the current one when that is given up.
+    #[test]
+    fn a_board_replaced_waits_for_no_start_that_was_given_up() {
+        let (_root,mut wb,_calls,mut host)=rig("replace-start",catalog());
+        for node in ["camera_measurement","camera_measurement"] { add_open_node(&mut wb,&mut host,json!({"type_id":node})); }
+        let nodes:Vec<String>=wb.nodes.iter().map(|node|node.id.clone()).collect();
+        apply(&mut wb,&mut host,"start_node",json!({"node":nodes[0]})).unwrap();
+        assert_eq!(apply(&mut wb,&mut host,"clear_board",json!({"stop_running":true})).unwrap()["replaced"],false);
+        wb.apply("start_node",&json!({"node":nodes[1]}),&Origin::Operator,10,&mut host);
+        wb.on_event(Event::RunFinished{run:format!("{}#1",nodes[0]),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        assert_eq!(wb.nodes.len(),2,"the other is being started");
+        wb.apply("stop_node",&json!({"node":nodes[1]}),&Origin::Operator,11,&mut host);
+        assert!(wb.nodes.is_empty()&&wb.console_report.0=="board cleared","{:?}",wb.console_report);
+        settle(&mut wb,&mut host);
     }
 
     #[test]
@@ -3380,6 +3764,20 @@ mod tests {
         wb.on_event(Event::Lifecycle{current:current.clone(),revision:2,event:Box::new(opened())},&mut host);
         wb.on_event(Event::Lifecycle{current,revision:1,event:Box::new(Event::Failed{instance:node_instance("camera_measurement"),error:"old open failed".into()})},&mut host);
         assert_eq!(wb.node("camera_measurement").unwrap().instance,crate::logic::Instance::Open);
+    }
+
+    /// An instance lost before the answer to its open is heard has failed: that answer does not open it.
+    #[test]
+    fn what_was_lost_since_it_opened_is_not_open() {
+        let (_root, mut wb, _calls, mut host) = rig("lost-as-opened", catalog());
+        apply(&mut wb, &mut host, "add_node", json!({"type_id": "camera_measurement"})).unwrap();
+        let node = node_instance("camera_measurement");
+        for instance in [node.as_str(), "mot_camera"] {
+            event(&mut wb, Event::Failed { instance: instance.into(), error: "the plugin process exited".into() }, &mut host);
+            event(&mut wb, Event::Opened { instance: instance.into(), working_point: json!({}) }, &mut host);
+        }
+        assert_eq!(wb.node("camera_measurement").unwrap().instance, crate::logic::Instance::Failed("the plugin process exited".into()));
+        assert_eq!(wb.devices["mot_camera"].error.as_deref(), Some("the plugin process exited"));
     }
 
     #[test]
@@ -3502,7 +3900,7 @@ mod tests {
         host.signals.push(SignalInfo { name: "@logic/camera_measurement/frames".into(), generation: "g1".into(), owner: "camera_measurement".into(),
             published: true, sealed: false, shape: String::new() });
         apply(&mut workbench, &mut host, "start_node", json!({"node": "occupancy"})).unwrap();
-        assert_eq!(calls.borrow().1.last().unwrap().run, "occupancy#1");
+        assert_eq!(round(&mut workbench, "occupancy", &mut host), "occupancy#1");
         assert!(!calls.borrow().1.last().unwrap().record_devices);
         assert_eq!(snapshot_calls(&calls).len(), before);
 
@@ -3656,8 +4054,8 @@ mod tests {
         }));
         wb.apply("add_node", &json!({"type_id": "player", "values": {"pulse": "a.json"}}), &Origin::Operator, 1, &mut host);
         wb.on_event(Event::Opened { instance: node_instance("player"), working_point: Value::Null }, &mut host);
-        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[]);
-        assert!(wb.issues(wb.node("player").unwrap(), &[]).contains(&crate::logic::READING.to_owned()));
+        let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[], &FakeHost::default());
+        assert!(wb.issues(wb.node("player").unwrap(), &[], &FakeHost::default()).contains(&crate::logic::READING.to_owned()));
         assert_eq!(row(&wb)["can_start"], true, "{}", row(&wb));
         let (works, _) = handed();
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is read on the turn");

@@ -1,7 +1,7 @@
 //! Core authority for the race between Stop, protected terminal work, and finish.
 //! SDK cleanup executes on its run thread; it receives the outcome decided here.
 use serde_json::{Value, json};
-use crate::{CallError, ErrorKind, HostEvent, Inner};
+use crate::{CallError, ErrorKind, Inner};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Intent { Success, Error, Invalid }
@@ -74,7 +74,6 @@ impl RunLifecycle {
 impl Inner {
     pub(crate) fn lifecycle_request(&self, pid: u32, op: &str, params: &Value) -> Result<Value, CallError> {
         let instance = params["instance"].as_str().unwrap_or("").to_owned();
-        let id = params["run"].as_str().unwrap_or("").to_owned();
         let mut state = self.state.lock().unwrap();
         if state.instances.get(&instance).is_none_or(|entry| entry.serving.pid() != pid) {
             return Err(CallError::new(ErrorKind::StaleRun, "the run does not belong to this plugin process"));
@@ -93,11 +92,13 @@ impl Inner {
         if op != "run.finish" { return Err(CallError::new(ErrorKind::UnknownOp, "unknown run lifecycle operation")); }
         let token = params["token"].as_str().ok_or_else(|| CallError::new(ErrorKind::Invalid, "run.finish needs its terminal token"))?;
         let outcome = run.lifecycle.finish(token)?;
+        // Taken out as its outcome is decided: nothing else ends it with another.
+        let run = state.leave(&instance).expect("the run it is in");
         drop(state);
         let result = params["result"].clone();
         let error = params.get("error").filter(|error| !error.is_null()).cloned();
-        let generation = self.end_run(&instance, &id, outcome, &json!({"result": result, "error": error}));
-        (self.events)(HostEvent::RunFinished { instance, run: id, outcome: outcome.to_owned(), result, error, generation });
+        let ended = self.end(run, outcome, &json!({"result": result, "error": error}));
+        self.finished(&instance, ended, outcome, result, error);
         Ok(json!({"outcome": outcome}))
     }
 }

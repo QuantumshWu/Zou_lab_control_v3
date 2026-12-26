@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, schema_for};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The plot kinds a live signal can be shown as.
@@ -227,8 +227,8 @@ pub struct PlotCatalog {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRecordedPulse {
-    /// The played pulse's key, from the Figure's Devices rows (`pulse:<key>` actions).
-    pub key: String,
+    /// The played pulse's key, where the open Figures' runs played several (the refusal then lists them).
+    pub key: Option<String>,
     /// Replace an unsaved Pulse Editor draft.
     pub discard_changes: Option<bool>,
 }
@@ -237,7 +237,7 @@ pub struct OpenRecordedPulse {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FitTarget {
-    /// Model key from the panel's fit.models in get_state (e.g. "gaussian_offset"); null or "" removes the fit.
+    /// A model's key from the panel's form.models (get_state {panel}), e.g. "gaussian_offset"; null or "" removes the fit.
     pub model: Option<String>,
     /// Custom model expression when the model accepts one; "" for none.
     pub expression: Option<String>,
@@ -307,15 +307,15 @@ pub struct Viewport {
 pub struct Configure {
     /// Panel id from get_state.
     pub panel: String,
-    /// Semantic edits, keyed by the panel's controls with section "semantic" in get_state:
+    /// Semantic edits, keyed by the controls of section "semantic" in the panel's form (get_state {panel}):
     /// "kind", "cell_kind", "reduction", and one "fate:<domain>:<axis>" row per data axis whose
     /// value is a role ("x", "y", "group", "facet"), "reduce", "pool" or a scope pin.
     pub semantic: Option<Map<String, Value>>,
-    /// Display parameters keyed by the controls with section "display" (e.g. "colormap",
+    /// Display parameters, keyed by that form's controls of section "display" (e.g. "colormap",
     /// "relim_mode", "color_min", "bin_count", "uncertainty"); choices and bounds are listed there.
     pub parameters: Option<Map<String, Value>>,
     pub fit: Option<FitTarget>,
-    /// Panel size preset, one of the panel's size_choices (e.g. "2x2").
+    /// Panel size preset, one of the form's size_choices (e.g. "2x2").
     pub size: Option<String>,
     pub binding: Option<Binding>,
     /// The complete selector set after the edit (replaces the panel's selectors); [] clears them.
@@ -373,15 +373,38 @@ pub struct Pointer {
     pub displayed_sequence: Option<u64>,
 }
 
-/// Read the instrument state, optionally for one panel.
+/// A section of the state.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StateSection {
+    Workspace, Apparatus, Devices, Logic, Board, Panels, Signals, Acquisition, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
+    DeviceTypes, NodeTypes, PlotKinds,
+}
+
+impl StateSection {
+    /// What the instrument is and does: what is read when nothing is named. The others list what could be added to it.
+    pub const STATE: [StateSection; 14] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
+        StateSection::Board, StateSection::Panels, StateSection::Signals, StateSection::Acquisition, StateSection::Pulse, StateSection::Viewers,
+        StateSection::Windows, StateSection::Share, StateSection::StopAll, StateSection::Diagnostics];
+
+    /// Its key in the state.
+    pub fn key(self) -> String { serde_json::to_value(self).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default() }
+}
+
+/// Read the instrument's state: what each thing is and does now. A row named here (node, device, panel) also has
+/// its `form`: every setting it takes, with the choices, units and limits.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetState {
+    /// This panel's row (the board's or an open Figure Viewer's), with its form.
     pub panel: Option<String>,
-    /// Only this logic node's row in logic.
+    /// This logic node's row, with its form.
     pub node: Option<String>,
-    /// Only these top-level sections (e.g. ["logic", "devices"]); omitted returns everything.
-    pub sections: Option<Vec<String>>,
+    /// This device's row, with its form and its fields'.
+    pub device: Option<String>,
+    /// These sections, beside the rows named. Omitted: the rows named alone, or with none named every section but
+    /// device_types, node_types and plot_kinds (what could be added; list_plugins and plot_catalog say more of them).
+    pub sections: Option<Vec<StateSection>>,
 }
 
 /// Read the accepted fit results of a panel, a page at a time.
@@ -622,11 +645,11 @@ pub struct RenameNode { pub node: String, pub name: String }
 #[serde(deny_unknown_fields)]
 pub struct EditNode {
     pub node: String,
-    /// Changed authoring values by field name (the node's controls in get_state).
+    /// Changed authoring values by field name (the controls of its form: get_state {node}).
     pub values: Option<Map<String, Value>>,
-    /// The signal it reads, one of its source_choices.
+    /// The signal it reads, one of its form's source_choices.
     pub source_signal: Option<String>,
-    /// Changed device arguments -> device instance ids (its device_choices).
+    /// Changed device arguments -> device instance ids (its form's device_choices).
     pub device_keys: Option<Map<String, Value>>,
     /// Changed artifact inputs: a path, or a list of {path, frames} for frame claims.
     pub artifact_inputs: Option<Map<String, Value>>,
@@ -682,7 +705,8 @@ pub struct PanelInterval {
 #[serde(deny_unknown_fields)]
 pub struct PanelOverlay {
     pub panel: String,
-    /// One of the panel's overlay_choices in get_state's board (e.g. "@logic/occupancy/occupied"); null or "" draws no rings.
+    /// A judgement of the panel's overlay_tree (get_state {panel}: the form of its board entry), e.g.
+    /// "@logic/occupancy/occupied"; null or "" draws no rings.
     pub signal: Option<String>,
 }
 
@@ -1057,7 +1081,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!(endpoint "health", Empty, true,
         "Whether this endpoint and the instrument answer: pid, workspace, seconds since the instrument last answered, calls in flight, control. Answers even while the instrument is busy; not device readiness."),
     command!("get_state", GetState, read, true,
-        "Read everything shown: workspace, apparatus, devices, logic rows and runs, board, document, acquisition, and each panel's kind, authored target, editable controls (with choices and current values), axes geometry, frame and computed fit results."),
+        "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its axes, frame and computed fit), the pulse board, Figure Viewers, windows. \
+        Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
     command!("get_panel_image", PanelRef, read, true,
         "The panel's current picture as a PNG, exactly the pixels the window shows."),
     command!("get_window_image", WindowRef, read, false,
@@ -1067,7 +1092,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("close_window", CloseWindow, control, false,
         "Close a window as its × does (a Figure Viewer drops its Figure); get_state windows names them."),
     command!("read_signal", ReadSignal, read, true,
-        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset."),
+        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset. A program reads all of it at once as the resource zlc://signal/<signal> (guide files)."),
     command!("list_files", ListFiles, read, true,
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
@@ -1081,7 +1106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("show_window", ShowWindow, control, false,
         "Show a window in front by the name get_state windows lists it under (devices, task-console, figure-viewer-<n>, control:<device>, review:<node>, ...); answers once it is on screen -- a window just made once its page has drawn its first whole state (a control: its device read) -- or with an error if it closes or is hidden first."),
     command!("open_recorded_pulse", OpenRecordedPulse, control, false,
-        "Open the pulse a run of the opened Figure played (its Devices row) in the Pulse Editor as an unsaved draft."),
+        "Open the pulse a run of the opened Figure played (open {path} opens one) in the Pulse Editor as an unsaved draft."),
     command!("list_signals", Empty, read, true,
         "Live signals that panels can plot: name, shape (axes and sizes), latest revision."),
     command!("get_fit", GetFit, read, false,
@@ -1137,8 +1162,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("shut_down_devices", Empty, control, false, "Stop every run and close every device. Never refused."),
     command!("restart_serial_port", DevicePort, control, false,
         "Restart the USB device behind a serial port this computer's device found refused by its driver (refused_ports; Windows asks to allow it), then open that device again."),
-    command!("read_device", ReadDevice, read, false, "Read an open device's tunable fields: current readback, limits, whether a running node protects them; units reads fields in another spelling (MHz, mW)."),
-    command!("tune_device", TuneDevice, control, false, "Apply one tunable field to an open device; the reply holds the readback."),
+    command!("read_device", ReadDevice, read, false,
+        "Read an open device's fields from its instrument: what each reads, in which unit, whether it can be tuned now and why not; units reads fields in another spelling (MHz, mW). Not needed before or after tune_device."),
+    command!("tune_device", TuneDevice, control, false,
+        "Set one field of an open device, as Device Control's Apply does. The instrument is set and read back within the call: `readback` is what it reads after the change, never an earlier reading. \
+        A field a run protects and a value the device does not take are refused with the reason, so nothing has to be checked first."),
     command!("accept_device_risk", DeviceRisk, control, false,
         "Device Control's Accept risk: allow tuning live-safe fields of a device a running node holds."),
     command!("publish_device", PublishDevice, control, false,
@@ -1160,7 +1188,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("stop_node", NodeRef, control, false, "Stop a node's run (its data is kept and sealed; a processor's signals are withdrawn, as v2). Never refused."),
     command!("remove_node", NodeRef, control, false, "Remove a node; a running one stops first."),
     command!("answer_request", AnswerRequest, control, false, "Answer the operator request a running node is waiting on."),
-    command!("list_runs", ListRuns, read, true, "Runs of this session, newest first."),
+    command!("list_runs", ListRuns, read, true, "Runs of this session, newest first (get_state has each node's latest on its row)."),
     command!("get_run", RunRef, read, true, "One run: state, progress, artifacts, and its start.json/run.json records."),
     // Workbench: board and layouts.
     command!("order_panels", OrderPanels, control, false, "Reorder the board's panels."),
@@ -1246,7 +1274,8 @@ pub fn instructions() -> String {
          EXPERIMENT_CONTEXT.md (read_file), when present, holds this apparatus's settings.\nAddress logic nodes by \
          node_id; name is the operator's label and may change. Signals are @logic/<node_id>/<output>.\nThe native \
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \
-         Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts.\n\
+         Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts. A \
+         program that needs a signal's data whole reads it as a resource (guide files).\n\
          A reply means the command was applied, not that a run or the hardware finished: wait {node, until} or \
          wait_for a field. Never replay an uncertain Start, Fire or Apply: read get_state first. batch runs \
          already-decided steps and stops at the first refusal. stop_all is never refused.")
@@ -1275,6 +1304,7 @@ mod tests {
             ("edit_node", json!({"node": "occupancy", "values": {"model_kind": "default"}, "expected_draft_revision": 3})),
             ("answer_request", json!({"node": "calibration", "request": "calibration#1:1", "response": null})),
             ("wait", json!({"node": "calibration", "until": "terminal"})),
+            ("get_state", json!({"device": "rf", "sections": ["pulse", "stop_all"]})),
         ];
         for (name, params) in ok { find(name).unwrap().validate(&params).unwrap_or_else(|e| panic!("{name}: {e}")); }
         let bad = [
@@ -1285,6 +1315,8 @@ mod tests {
             ("stop_all", json!({"now": true})),
             ("use_template", json!({"template": "lab"})),
             ("publish_panel_outputs", json!({"panel": "panel-1", "outputs": {"center": "yes"}})),
+            // Not a section: list_runs has them.
+            ("get_state", json!({"sections": ["runs"]})),
         ];
         for (name, params) in bad { assert!(find(name).unwrap().validate(&params).is_err(), "{name} {params}"); }
     }

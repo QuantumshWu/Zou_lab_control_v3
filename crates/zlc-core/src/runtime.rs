@@ -1,7 +1,7 @@
 //! One atomic publication owner. Reads own immutable data; history is a lease,
 //! not a plot feature, and display coalescing never rewrites scientific order.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, Weak, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}};
 use std::time::{Duration, Instant};
 use serde_json::Value;
 use uuid::Uuid;
@@ -36,14 +36,20 @@ pub struct SignalDescription {
     pub history_capable: bool, pub history_capacity: usize, pub retained_events: usize,
 }
 
+/// The handle of one run. What the run is made of goes with it: a derived run leaves with its source, and whoever has
+/// a result of it on its way is told that, not that there never was such a run.
 #[derive(Clone)]
-pub struct Generation { id: GenerationId, owner: Arc<str> }
+pub struct Generation { id: GenerationId, owner: Arc<str>, source: Option<Arc<DerivedSource>> }
 impl Generation {
     pub fn id(&self) -> GenerationId { self.id }
     pub fn owner(&self) -> &str { &self.owner }
 }
 
 pub struct RunRecord { pub generation: GenerationId, pub owner: Arc<str>, pub metadata: Value,
+    /// Its place among the runs of this Runtime, in the order they began.
+    begun: u64,
+    /// The signal it was declared to be made of (`begin_derived`, `begin_consuming`).
+    source: Option<Arc<DerivedSource>>,
     /// Set on a run that stands for a saved Figure (`begin_imported`).
     pub imported: Option<Arc<dyn ImportedRun>> }
 /// The field of a provenance's run record that holds an imported run's saved history.
@@ -134,14 +140,9 @@ pub struct Bundle {
     pub parents: Vec<Arc<Publication>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum DeliveryKind { Data, Sealed { outcome: Arc<Value> }, Retired }
-
 pub struct Delivery {
-    pub kind: DeliveryKind,
     pub generation: GenerationId,
-    /// Data has its commit revision, or None for a current snapshot. Lifecycle
-    /// markers carry the run's final revision without inventing a publication.
+    /// Its commit's revision, or None for a current snapshot.
     pub revision: Option<u64>,
     pub publications: Arc<[Arc<Publication>]>,
     /// Reads are frozen under the commit lock, not resolved when dequeued.
@@ -154,6 +155,7 @@ pub enum RuntimeError {
     Sealed, UnknownSignal(String), NoData, SchemaChanged(String), OutOfOrder(String),
     EmptyBundle, DuplicateSignal(String), InvalidMetadata, CounterExhausted,
     HistoryNotRetained, PublicationExpired, InvalidWindow,
+    /// The run of its source that something derived is of stands no more: that began anew, or its signal left.
     SourceSuperseded,
     SubscriptionOverflow { events: usize, referenced_bytes: usize }, InvalidLayout(String), Closed,
 }
@@ -252,7 +254,7 @@ impl Read {
     /// Scientific shot identity for presentation cohorts. A history read is
     /// anchored at its newest event, not every retained row of the window.
     pub fn shot_roots(&self) -> HashSet<EventIdentity> {
-        causal_events(&self.anchor().key,&self.anchor().event,true)
+        causal_events(self.anchor(),true)
     }
     pub fn schema(&self) -> &Arc<DatasetSchema> {
         match &self.kind {
@@ -587,15 +589,41 @@ fn dataset_read(event:Arc<Publication>) -> Read {
 
 pub type EventIdentity=(GenerationId,u64);
 fn event_identity(key:&PublicationKey) -> EventIdentity {(key.generation,key.revision)}
-fn causal_events(key:&PublicationKey,event:&EventRecord,roots_only:bool) -> HashSet<EventIdentity> {
-    let mut seen=HashSet::new();let mut result=HashSet::new();let mut pending=vec![(key,event)];
-    while let Some((key,event))=pending.pop() {
-        let identity=event_identity(key);
-        if !seen.insert(identity) {continue;}
-        if !roots_only || event.parents.is_empty() {result.insert(identity);}
-        pending.extend(event.parents.iter().map(|parent|(&parent.key,parent.event.as_ref())));
+/// Every event a publication stems from, itself among them, once each: its key, its run and its record.
+fn visit_causes(publication:&Publication,mut visit:impl FnMut(&PublicationKey,&RunRecord,&EventRecord)) {
+    let mut seen=HashSet::new();let mut pending=vec![(&publication.key,&*publication.run,&*publication.event)];
+    while let Some((key,run,event))=pending.pop() {
+        if !seen.insert(event_identity(key)) {continue;}
+        visit(key,run,event);
+        pending.extend(event.parents.iter().map(|parent|(&parent.key,&*parent.run,&*parent.event)));
     }
+}
+fn causal_events(publication:&Publication,roots_only:bool) -> HashSet<EventIdentity> {
+    let mut result=HashSet::new();
+    visit_causes(publication,|key,_,event|if !roots_only || event.parents.is_empty() {result.insert(event_identity(key));});
     result
+}
+/// What a read is made of: the signals the runs it stems from were declared to be of, and the newest shot of each source,
+/// by the source's owner: the run, in the order they began, and the event in it.
+struct Origin {signals:HashSet<Arc<str>>,newest:HashMap<Arc<str>,(u64,u64)>}
+fn origin(read:&Read) -> Origin {
+    let mut origin=Origin {signals:HashSet::new(),newest:HashMap::new()};
+    visit_causes(read.anchor(),|key,run,event| {
+        // Not the parents its events name: of a source's outputs a result names whichever came to it first.
+        origin.signals.extend(run.source.as_ref().map(|source|source.signal.clone()));
+        if event.parents.is_empty() {
+            let shot=origin.newest.entry(run.owner.clone()).or_insert((0,0));
+            *shot=(*shot).max((run.begun,key.revision));
+        }
+    });
+    origin
+}
+/// Whether `next` is what `shown` is, made of the same signals, of an older shot of one of its sources: of the same run,
+/// or of one before.
+fn goes_back(shown:&Read,next:&Read) -> bool {
+    let (shown,next)=(origin(shown),origin(next));
+    shown.signals==next.signals
+        && next.newest.iter().any(|(source,shot)|shown.newest.get(source).is_some_and(|shown|shot<shown))
 }
 
 fn ancestry(publication:&Arc<Publication>) -> Option<HashMap<Arc<str>,Read>> {
@@ -605,7 +633,7 @@ fn ancestry(publication:&Arc<Publication>) -> Option<HashMap<Arc<str>,Read>> {
     } else {candidates.insert(publication.key.signal.clone(),vec![publication.clone()]);}
     candidates.into_iter().map(|(name,values)| {
         let chosen=if values.len()==1 {values.first()} else {values.iter().find(|candidate| {
-            let reachable=causal_events(&candidate.key,&candidate.event,false);
+            let reachable=causal_events(candidate,false);
             values.iter().all(|value|reachable.contains(&event_identity(&value.key)))
         })}?;
         Some((name,dataset_read(chosen.clone())))
@@ -650,15 +678,7 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         let names=Arc::new(run.signals.iter().filter(|(_,signal)|!run.sealed || signal.latest.is_some())
             .map(|(name,_)|name.clone()).collect::<HashSet<_>>());
         for name in names.iter() {bundle_of.insert(name.clone(),names.clone());}
-        // Membership is declared, not read off run state: a consumer bound to a run of its
-        // source (a processor's subscription, a panel's derivation) is a member of that
-        // signal's group from its begin until its owner releases the route or leaves,
-        // whether it has published, ended, or is of a replaced source run -- its group
-        // then has no newer complete shot and keeps the one it showed. A run following
-        // the signal across runs is one only while it runs (v2: only a processor stays a
-        // route once ended).
-        let route=run.source.as_ref().filter(|source|source.coherent && source.declared
-            && (source.generation.is_some() || !run.sealed) && owes_its_group(state,run,source));
+        let route=run.source().filter(|source|joins_its_source(state,run,source));
         for (name,signal) in &run.signals {
             retained.insert(name.clone(),signal);
             if let Some(event)=&signal.latest {
@@ -705,7 +725,7 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         // A panel's window of a member is anchored in what that window retains.
         let at_shot=|name:&Arc<str>,shot:&HashSet<EventIdentity>| latest.get(name).filter(|read:&&Read|read.shot_roots()==*shot).cloned().or_else(|| {
             let signal:&Signal=retained.get(name)?;
-            let same_shot=|event:&&Arc<Publication>|causal_events(&event.key,&event.event,true)==*shot;
+            let same_shot=|event:&&Arc<Publication>|causal_events(event,true)==*shot;
             let kept=if windowed.contains(name) {signal.history.iter().rev().find(same_shot)} else {signal.recent.as_ref()?.iter().rev().find(same_shot)};
             kept.map(|event|dataset_read(event.clone()))
         });
@@ -728,13 +748,12 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         // group's newest complete shot is still the previous run's while a member has no
         // result of the new one.
         coherent &= required.iter().all(|name|joined.contains_key(name));
-        // A board never goes back to an older shot of a source run than it showed (a panel
-        // never regresses): a group behind it -- a member that joined late, a processor
-        // replaying its source's run -- keeps what it showed until it has caught up.
-        if let Some(shot)=shot.as_ref().filter(|_|coherent) {
-            coherent &= !previous.selected.iter().filter(|(name,_)|component.contains(*name)).any(|(_,read)|
-                read.shot_roots().iter().any(|shown|shot.iter().any(|root|root.0==shown.0 && root.1<shown.1)));
-        }
+        // A board never goes back to an older shot of a source than it showed, nor to an
+        // earlier run of it (a panel never regresses): a group behind it -- a member that
+        // joined late, a processor replaying its source's run or still at the one before --
+        // keeps what it showed until it has caught up. What is made of other signals than it
+        // was (a region begun anew on another signal) is another thing, and no older one.
+        coherent=coherent && !required.iter().any(|name|previous.selected.get(name).is_some_and(|shown|goes_back(shown,&joined[name])));
         // No newer complete shot: each member keeps what it showed (v2 previous_front), of
         // whichever runs and shots: they stood apart until a consumer came to owe this group.
         // A member that never had a result has none to keep; one whose signal left the
@@ -754,16 +773,69 @@ struct Run {
     token: Generation, record: Arc<RunRecord>, sealed: bool, revision: u64,
     signals: HashMap<Arc<str>, Signal>, outcome: Option<Arc<Value>>,
     subscribers: Arc<[u64]>,
-    source: Option<DerivedSource>,
+    /// When what it publishes was acquired, by the ticket of that acquisition's begin: its own, or, of a run made of
+    /// one run of its source, that one's.
+    acquired: u64,
+    /// Of a derived run (`begin_derived`), the publication of its source it answered last: with what it committed, or
+    /// with nothing (`Runtime::answered`).
+    answered: Option<PublicationKey>,
+}
+impl Run { fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() } }
+/// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
+/// it knows. One nobody reads is older than any that stands.
+fn acquired_with(state: &State, source: GenerationId) -> u64 {
+    state.runs.get(&source).map(|run| run.acquired)
+        .or_else(|| state.subscribers.values().find(|subscriber| subscriber.generation == source).map(|subscriber| subscriber.acquired))
+        .unwrap_or(0)
+}
+/// [`Runtime::settled`]. A run of its source that ended with nothing published replaces nothing derived of the one before.
+fn settled(state: &State, signal: &str) -> bool {
+    let standing = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
+    let Some(run) = standing(signal) else { return true };
+    run.sealed && run.source().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
+        Some(now) if Some(now.token.id) == source.generation => settled(state, &source.signal),
+        Some(now) => now.sealed && now.signals[&source.signal].latest.is_none(),
+        None => true,
+    })
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
-/// owner's: it ends when that source run is replaced. A declared route is a member
-/// of its source's same-shot group until its owner releases it (`release_route`).
+/// owner's: it ends with that source run (`end_with_source`), and leaves with the signal.
 struct DerivedSource {
-    signal: Arc<str>, generation: Option<GenerationId>, coherent: bool, guarded: bool, declared: bool,
-    /// The subscription that feeds it, when it is told (`bind_consumer`): what says it owes the newest shot.
-    consumer: Option<u64>,
+    signal: Arc<str>, generation: Option<GenerationId>, guarded: bool,
+    /// The follower of the signal whose runs it is made of, when that is told.
+    follower: Option<u64>,
+}
+impl DerivedSource {
+    /// Whether what it makes is ever shown at its source's shot. A derived run of no follower is not: it is made of
+    /// the picture shown (a fit).
+    fn grouped(&self) -> bool {!self.guarded || self.follower.is_some()}
+    fn following<'a>(&self,state:&'a State) -> Option<&'a Following> {state.followers.get(&self.follower?)}
+    /// How much it has yet to finish, and by which policy it takes it: of the one run of its
+    /// source it is of, or of all its follower has -- its source starting again changes nothing
+    /// of what its group is. None when nobody says so (any more).
+    fn owed(&self,state:&State) -> Option<(DeliveryPolicy,usize)> {
+        let following=self.following(state)?;
+        let mut runs=following.runs().filter_map(|ticket|state.subscribers.get(ticket));
+        let owed=match self.generation {
+            Some(of)=>runs.find(|run|run.generation==of)?.owed(),
+            None=>runs.map(Subscriber::owed).sum(),
+        };
+        Some((following.policy,owed))
+    }
+}
+
+/// Whether a run is a member of its source's same-shot group (`coherent_front`): it has answered
+/// the source's newest shot, or somebody is to, and the two are then shown together. While it
+/// consumes its source that is the run itself, as far as it keeps up. Once it has ended -- and
+/// for what a panel derives, at the pace of the display, all along -- it is the follower it was
+/// made for, while that has a run of the source in hand or waiting: a picture and its judgement
+/// go from one run of the source to the next together, and nothing waits for a follower that is
+/// gone.
+fn joins_its_source(state:&State,run:&Run,source:&DerivedSource) -> bool {
+    if !source.grouped() {return false;}
+    if !run.sealed && !source.guarded {return owes_its_group(state,run,source);}
+    source.following(state).is_some_and(|following|following.runs().next().is_some()) || answered_newest(state,run,&source.signal)
 }
 
 /// Whether a consumer's group waits for it. A consumer with work for the newest source
@@ -773,16 +845,14 @@ struct DerivedSource {
 /// the source -- or it owes no shot (it answered the last with nothing, as a group of
 /// repeats does until it closes). With more it is catching up. Then its source goes on
 /// showing its newest, and the consumer what it has answered. A consumer that takes only
-/// the newest is never behind. One whose feed is not known, or has gone, keeps its group
-/// as a declared member does.
+/// the newest is never behind. One whose follower is not told, or has gone, keeps its group
+/// until it ends.
 fn owes_its_group(state:&State,run:&Run,source:&DerivedSource) -> bool {
-    let Some(subscriber)=source.consumer.and_then(|ticket|state.subscribers.get(&ticket)) else {return true};
-    let queued=subscriber.queue.iter().filter(|delivery|matches!(delivery.kind,DeliveryKind::Data)).take(2).count();
-    let owed=usize::from(subscriber.in_hand)+subscriber.replay.len().saturating_add(queued);
-    match owed {
-        0 => answered_newest(state,run,&source.signal),
-        _ if matches!(subscriber.policy,DeliveryPolicy::Latest) => true,
-        owed => owed==1,
+    match source.owed(state) {
+        None => true,
+        Some((_,0)) => answered_newest(state,run,&source.signal),
+        Some((DeliveryPolicy::Latest,_)) => true,
+        Some((_,owed)) => owed==1,
     }
 }
 
@@ -793,8 +863,28 @@ fn answered_newest(state:&State,run:&Run,signal:&Arc<str>) -> bool {
     run.signals.values().filter_map(|signal|signal.latest.as_ref())
         .any(|event|event.event.parents.iter().any(|parent|parent.key==newest.key))
 }
+/// A standing order for one signal (`Runtime::follow`): each run of it is subscribed for it,
+/// under the lock that run begins in.
+struct Following {
+    signal: Arc<str>, bundle: bool, mode: ReadMode, policy: DeliveryPolicy,
+    /// The subscriptions of the runs that began and wait for their turn, oldest first, and
+    /// the one handed over last.
+    waiting: VecDeque<u64>, taken: Option<u64>,
+    /// Shared with those subscriptions, as `interrupted` is: one consumer waits for the next
+    /// run or on the run it took.
+    changed: Arc<Condvar>, interrupted: bool,
+    /// The first acquisition whose runs it takes (`Run::acquired`): a processor may still be at one before it.
+    since: u64,
+}
+impl Following {
+    /// The subscriptions of the runs it has yet to go through, the one in hand first.
+    fn runs(&self) -> impl Iterator<Item=&u64> {self.taken.iter().chain(&self.waiting)}
+}
 struct Subscriber {
-    generation: Option<GenerationId>, follow_owner: Option<Arc<str>>,
+    /// The run it reads, and when that was acquired (`Run::acquired`).
+    generation: GenerationId, acquired: u64,
+    /// Whose standing order it serves, when it was not asked for this one run alone.
+    follower: Option<u64>,
     requests: Vec<ReadRequest>, policy: DeliveryPolicy,
     queue: VecDeque<Arc<Delivery>>, bytes: u128, terminal: Option<RuntimeError>,
     blocks: HashMap<usize, (Arc<DataBlock>, usize)>,
@@ -802,11 +892,35 @@ struct Subscriber {
     first: Option<u128>,
     /// A finite run's committed events, delivered before the queue; its store holds them.
     replay: VecDeque<Arc<Delivery>>,
-    changed: Arc<Condvar>, interrupted: bool,
-    /// A data delivery taken by `next` and not finished: the next `next` says it is.
+    changed: Arc<Condvar>,
+    /// A delivery taken by `next` and not finished: the next `next` says it is.
     in_hand: bool,
 }
 impl Subscriber {
+    fn new(run: &Run, follower: Option<u64>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, changed: Arc<Condvar>) -> Self {
+        Self { generation: run.token.id, acquired: run.acquired, follower, requests, policy, queue: VecDeque::new(), bytes: 0, terminal: None,
+            blocks: HashMap::new(), first: None, replay: VecDeque::new(), changed, in_hand: false }
+    }
+
+    /// The events it has not finished: the one in hand and those behind it.
+    fn owed(&self) -> usize { usize::from(self.in_hand) + self.replay.len() + self.queue.len() }
+
+    fn take(&mut self) -> Option<Arc<Delivery>> {
+        let delivery = self.replay.pop_front().or_else(|| {
+            let delivery = self.queue.pop_front()?;
+            self.account(&delivery, false);
+            Some(delivery)
+        })?;
+        self.in_hand = true;
+        Some(delivery)
+    }
+
+    /// Its run ended or left: what it has queued is still taken, then this says so.
+    fn end(&mut self, why: RuntimeError) {
+        self.terminal.get_or_insert(why);
+        self.changed.notify_all();
+    }
+
     /// The blocks an event pins itself: its own, or a Snapshot replacement's
     /// independent ones. A finite event's run prefix is its store's, not the queue's.
     fn account_publication(&mut self, publication: &Publication, add: bool) {
@@ -852,24 +966,13 @@ impl Subscriber {
         self.blocks.clear(); self.bytes = 0;
     }
 
-    fn enqueue(&mut self, delivery: Arc<Delivery>, garbage: &mut Vec<Arc<Delivery>>) -> Result<()> {
-        if matches!(self.policy, DeliveryPolicy::Latest) {
-            if delivery.kind == DeliveryKind::Data
-                || self.queue.back().is_some_and(|old|old.generation!=delivery.generation) {
-                self.clear_queue(garbage);
-            } else {
-                // Seal/retire follows the last Data; it must not erase the
-                // final frame. At most Data + Sealed + Retired are pending.
-                let mut retained=VecDeque::new();
-                for old in self.queue.drain(..) {
-                    if old.kind==delivery.kind {garbage.push(old);} else {retained.push_back(old);}
-                }
-                self.queue=retained;
-            }
-        }
+    /// `ahead`: the events and bytes its follower's earlier runs hold, waiting for their turn
+    /// too (`ahead_of`): what waits shares one bound.
+    fn enqueue(&mut self, delivery: Arc<Delivery>, ahead: (usize, u128), garbage: &mut Vec<Arc<Delivery>>) -> Result<()> {
+        if matches!(self.policy, DeliveryPolicy::Latest) { self.clear_queue(garbage); }
         let before = self.bytes;
         self.account(&delivery, true);
-        if !delivery.reads.is_empty() { self.first.get_or_insert(self.bytes - before); }
+        self.first.get_or_insert(self.bytes - before);
         self.queue.push_back(delivery);
         let bound = match self.policy {
             DeliveryPolicy::Latest => None,
@@ -877,22 +980,20 @@ impl Subscriber {
             DeliveryPolicy::Follow => Some((FOLLOW_EVENTS, FOLLOW_BYTES.max(FOLLOW_FIRST_EVENTS * self.first.unwrap_or(0)))),
         };
         if let Some((max_events, max_bytes)) = bound {
-            if self.queue.len() > max_events || self.bytes > max_bytes {
-                let error = RuntimeError::SubscriptionOverflow {
-                    events: self.queue.len(), referenced_bytes: self.bytes.min(usize::MAX as u128) as usize,
-                };
+            let (events, bytes) = (ahead.0 + self.queue.len(), ahead.1 + self.bytes);
+            if events > max_events || bytes > max_bytes {
+                let error = RuntimeError::SubscriptionOverflow { events, referenced_bytes: bytes.min(usize::MAX as u128) as usize };
                 self.terminal = Some(error.clone());
                 self.clear_queue(garbage);
                 self.changed.notify_all();
                 return Err(error);
             }
         }
-        self.changed.notify_one();
+        self.changed.notify_all();
         Ok(())
     }
 
-    fn attach(&mut self, run: &mut Run, ticket: u64, start: Start,
-              garbage: &mut Vec<Arc<Delivery>>, publications: &mut Vec<Arc<Publication>>) -> Result<()> {
+    fn attach(&mut self, run: &mut Run, ticket: u64, start: Start, garbage: &mut Garbage) -> Result<()> {
         for request in &self.requests {
             let signal = run.signals.get(&request.signal).ok_or_else(|| RuntimeError::UnknownSignal(request.signal.to_string()))?;
             if let ReadMode::Window(width) = request.mode { validate_retention(signal,width)?; }
@@ -914,39 +1015,74 @@ impl Subscriber {
         let result = (|| {
             for (revision,publications) in replayed {
                 let reads = capture_reads(run,&self.requests,&publications)?;
-                self.replay.push_back(Arc::new(Delivery {kind:DeliveryKind::Data,generation:run.token.id,
+                self.replay.push_back(Arc::new(Delivery {generation:run.token.id,
                     revision:Some(revision),publications:publications.into(),reads}));
             }
             if !current.is_empty() {
                 let reads = capture_reads(run,&self.requests,&current)?;
-                self.enqueue(Arc::new(Delivery {kind:DeliveryKind::Data,generation:run.token.id,
-                    revision:None,publications:current.into(),reads}),garbage)?;
-            }
-            if run.sealed {
-                self.end_run(run,DeliveryKind::Sealed {outcome:run.outcome.clone().unwrap()},garbage)?;
+                self.enqueue(Arc::new(Delivery {generation:run.token.id,
+                    revision:None,publications:current.into(),reads}),(0,0),&mut garbage.deliveries)?;
             }
             Ok(())
         })();
         if let Err(error) = result {
-            release_demands(run,&self.requests,ticket,publications);
+            release_demands(run,&self.requests,ticket,&mut garbage.publications);
             return Err(error);
         }
-        self.generation = Some(run.token.id);
+        if run.sealed { self.end(RuntimeError::Sealed); }
         let mut ids = run.subscribers.to_vec(); ids.push(ticket); run.subscribers = ids.into();
         Ok(())
     }
+}
 
-    fn end_run(&mut self, run: &Run, kind: DeliveryKind, garbage: &mut Vec<Arc<Delivery>>) -> Result<()> {
-        if self.follow_owner.is_some() {
-            if matches!(kind,DeliveryKind::Retired) { self.generation = None; }
-            self.enqueue(Arc::new(Delivery {kind,generation:run.token.id,revision:Some(run.revision),
-                publications:Arc::from([]),reads:Arc::from([])}),garbage)
-        } else {
-            self.terminal = Some(if matches!(kind,DeliveryKind::Sealed {..}) {RuntimeError::Sealed} else {RuntimeError::UnknownGeneration});
-            self.changed.notify_all();
-            Ok(())
-        }
+/// What the runs a follower has yet to take hold before the one `ticket` names, which waits
+/// behind them: events and bytes. The run it took is bounded alone, as one asked for by itself is.
+fn ahead_of(followers: &HashMap<u64, Following>, subscribers: &HashMap<u64, Subscriber>, ticket: u64) -> (usize, u128) {
+    let waiting = subscribers.get(&ticket).and_then(|subscriber| followers.get(&subscriber.follower?)).map(|following| &following.waiting);
+    let Some((waiting, turn)) = waiting.and_then(|waiting| Some((waiting, waiting.iter().position(|id| *id == ticket)?))) else { return (0, 0) };
+    waiting.iter().take(turn).filter_map(|id| subscribers.get(id))
+        .fold((0, 0), |(events, bytes), earlier| (events + earlier.queue.len(), bytes + earlier.bytes))
+}
+
+/// Subscribe `run` for a follower, before anything else can be committed to it. A run that
+/// cannot be read as asked is handed over in its turn too, and says why.
+fn admit(state: &mut State, follower: u64, ticket: u64, run: &mut Run, start: Start, garbage: &mut Garbage) -> Result<()> {
+    let following = &state.followers[&follower];
+    let mut signals: Vec<Arc<str>> = if following.bundle { run.signals.keys().cloned().collect() } else { vec![following.signal.clone()] };
+    signals.sort_unstable();
+    let requests = signals.into_iter().map(|signal| ReadRequest { signal, mode: following.mode }).collect();
+    let mut subscriber = Subscriber::new(run, Some(follower), requests, following.policy, following.changed.clone());
+    let attached = subscriber.attach(run, ticket, start, garbage);
+    if let Err(error) = &attached { subscriber.terminal = Some(error.clone()); }
+    // One that takes only the newest is owed, of the runs that went by, the last one's last event.
+    if matches!(following.policy, DeliveryPolicy::Latest) {
+        let owed = |id: &u64| state.subscribers.get(id).is_some_and(|earlier| earlier.owed() > 0);
+        let last = following.waiting.iter().rev().copied().find(owed);
+        let passed: Vec<u64> = following.waiting.iter().copied().filter(|id| Some(*id) != last).collect();
+        for id in passed { detach(state, id, garbage); }
     }
+    state.subscribers.insert(ticket, subscriber);
+    let following = state.followers.get_mut(&follower).expect("the follower admitted for");
+    following.waiting.push_back(ticket);
+    following.changed.notify_all();
+    attached
+}
+
+/// Take a subscription away: its run feeds it no more and keeps no history for it.
+fn detach(state: &mut State, ticket: u64, garbage: &mut Garbage) {
+    let Some(subscriber) = state.subscribers.remove(&ticket) else { return };
+    if let Some(run) = state.runs.get_mut(&subscriber.generation) {
+        run.subscribers = run.subscribers.iter().copied().filter(|id| *id != ticket).collect();
+        release_demands(run, &subscriber.requests, ticket, &mut garbage.publications);
+        if subscriber.requests.iter().any(|request| matches!(request.mode, ReadMode::Window(_))) { notify_changes(state); }
+    }
+    if let Some(following) = subscriber.follower.and_then(|follower| state.followers.get_mut(&follower)) {
+        following.waiting.retain(|id| *id != ticket);
+        following.taken = following.taken.filter(|id| *id != ticket);
+        // What it was to answer, nobody may be now (`joins_its_source`).
+        notify_changes(state);
+    }
+    garbage.subscribers.push(subscriber);
 }
 
 fn capture_reads(run: &mut Run, requests: &[ReadRequest], publications: &[Arc<Publication>]) -> Result<Arc<[Read]>> {
@@ -971,10 +1107,8 @@ fn release_demands(run: &mut Run, requests: &[ReadRequest], ticket: u64, garbage
 }
 /// What commits release, dropped outside the state lock.
 #[derive(Default)]
-struct Garbage { publications: Vec<Arc<Publication>>, deliveries: Vec<Arc<Delivery>>, heads: Vec<Arc<PayloadLineage>> }
+struct Garbage { publications: Vec<Arc<Publication>>, deliveries: Vec<Arc<Delivery>>, heads: Vec<Arc<PayloadLineage>>, subscribers: Vec<Subscriber> }
 
-/// One event, under the lock. `newest`: the newest of what is committed together,
-/// the one a Latest subscriber takes.
 /// A run as the journal names it: its owner and the start of its generation's id.
 fn journal_run(generation: &Generation) -> (String, String) {
     (generation.owner.to_string(), generation.id.as_uuid().simple().to_string()[..8].to_owned())
@@ -1063,7 +1197,8 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         parents: bundle.parents.iter().map(|p| ParentRecord {
             key: p.key.clone(), run: p.run.clone(), event: p.event.clone(),
         }).collect() });
-    if let Some(source)=state.runs.get(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.source.as_ref().filter(|source|source.guarded) {
+    // Asked before the run itself, which leaves with its source (`leave_with_source`).
+    if let Some(source)=generation.source.as_ref().filter(|source|source.guarded) {
         if state.signals.get(&source.signal)!=source.generation.as_ref() {return Err(RuntimeError::SourceSuperseded);}
         if !bundle.parents.first().is_some_and(|parent|Some(parent.key.generation)==source.generation
             && parent.key.signal==source.signal) {
@@ -1152,7 +1287,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
     // link, so forty ROI samples do not pin forty full camera frames.
     let head=Arc::new_cyclic(|weak| {
         let mut closure=HashMap::new();
-        if run.source.as_ref().is_some_and(|source|source.coherent) {
+        if generation.source.as_deref().is_some_and(DerivedSource::grouped) {
             for parent in &bundle.parents {
                 if let Some(lineage)=parent.lineage.upgrade() {
                     closure.extend(lineage.publications.iter().map(|(key,value)|(key.clone(),value.clone())));
@@ -1187,14 +1322,17 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         signal.views.clear();
     }
     run.revision = revision;
+    let derived = run.source().is_some_and(|source| source.guarded);
+    if derived { run.answered = bundle.parents.first().map(|parent| parent.key.clone()); }
     let subscriber_ids = run.subscribers.clone();
     let reads = publications.iter().cloned().map(|event|if event.data.is_some() {
         Read::from_event(event).expect("actual event")
     } else {Read::from_canonical(event)}).collect();
-    let committed = Arc::new(Delivery { kind:DeliveryKind::Data, generation: generation.id, revision: Some(revision), publications, reads });
-    let State { runs, subscribers, .. } = &mut *state;
+    let committed = Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads });
+    let State { runs, subscribers, followers, .. } = &mut *state;
     let run = runs.get_mut(&generation.id).unwrap();
     for ticket in subscriber_ids.iter() {
+        let ahead = ahead_of(followers, subscribers, *ticket);
         let Some(subscriber) = subscribers.get_mut(ticket).filter(|s| s.terminal.is_none()) else { continue; };
         if !newest && matches!(subscriber.policy, DeliveryPolicy::Latest) { continue; }
         let publications: Arc<[_]> = committed.publications.iter().filter(|p|
@@ -1202,7 +1340,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
                 && (!matches!(request.mode,ReadMode::Event) || p.data.is_some()))).cloned().collect();
         if publications.is_empty() { continue; }
         let result = capture_reads(run,&subscriber.requests,&publications).and_then(|reads|
-            subscriber.enqueue(Arc::new(Delivery { kind:DeliveryKind::Data, generation: generation.id, revision: Some(revision), publications, reads }), &mut garbage.deliveries));
+            subscriber.enqueue(Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads }), ahead, &mut garbage.deliveries));
         if let Err(error) = result {
             subscriber.terminal = Some(error);
             subscriber.clear_queue(&mut garbage.deliveries);
@@ -1210,6 +1348,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
             subscriber.changed.notify_all();
         }
     }
+    if derived { end_with_source(state); }
     Ok(committed)
 }
 
@@ -1217,7 +1356,7 @@ struct State {
     /// What is kept of recent publications (`Runtime::keep_recent`); None while nothing is asked to be.
     recent: Option<Recent>,
     runs: HashMap<GenerationId, Run>, owners: HashMap<Arc<str>, GenerationId>,
-    signals: HashMap<Arc<str>, GenerationId>, subscribers: HashMap<u64, Subscriber>, next_ticket: u64, closed: bool,
+    signals: HashMap<Arc<str>, GenerationId>, subscribers: HashMap<u64, Subscriber>, followers: HashMap<u64, Following>, next_ticket: u64, closed: bool,
     watches: HashMap<u64, (SyncSender<()>, Arc<AtomicBool>)>,
 }
 struct Inner { state: Mutex<State> }
@@ -1230,7 +1369,7 @@ impl Runtime {
         Self { inner: Arc::new(Inner { state: Mutex::new(State {
             recent: None,
             runs: HashMap::new(), owners: HashMap::new(), signals: HashMap::new(),
-            subscribers: HashMap::new(), next_ticket: 1, closed: false, watches: HashMap::new(),
+            subscribers: HashMap::new(), followers: HashMap::new(), next_ticket: 1, closed: false, watches: HashMap::new(),
         }) }) }
     }
 
@@ -1253,35 +1392,30 @@ impl Runtime {
         self.begin_run(owner.into(),outputs,metadata,None,Some(imported))
     }
 
-    /// Declare an actual causal route, not a naming convention. Presentation
-    /// followers keep lineage but do not hold their source's coherent front.
+    /// What a panel derives of the read `source`: an actual causal route, not a naming
+    /// convention. It is of that one run of the signal: it ends with that, once the last of it is
+    /// answered or another run stands in its place, and leaves with the signal. `follower`:
+    /// whose runs of the signal it is made of; its source's pictures wait for what is made of
+    /// them while that has any (`joins_its_source`). Without one -- a fit, made of the picture
+    /// shown -- it holds nothing back.
     pub fn begin_derived(&self, owner: impl Into<Arc<str>>, outputs: Vec<Declaration>, metadata: Value,
-                         source:&PublicationKey, coherent:bool) -> Result<Generation> {
+                         source:&PublicationKey, follower:Option<FollowerTicket>) -> Result<Generation> {
         self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source.signal.clone(),
-            generation:Some(source.generation),coherent,guarded:true,declared:true,consumer:None}),None)
+            generation:Some(source.generation),guarded:true,follower:follower.map(|ticket|ticket.0)}),None)
     }
 
     /// A plugin run that consumes `source` and commits each result with the
     /// source event it is of: a same-shot route of that signal like a derived
     /// owner (v2 processors and source-reading producers), so a picture and a
     /// judgement of it are selected as one shot whoever else consumes either.
-    /// It is bound to the one run of `source` it subscribed (`generation`): a member
-    /// of that signal's group until it is released (`release_route`) or leaves,
-    /// whatever its runs' states; or follows the signal across its runs (None), a
-    /// member while it runs. It keeps committing a replaced run's remaining queue.
+    /// It is of one run of `source` (`generation`), whose remaining queue it keeps
+    /// committing when that is replaced, or follows the signal across its runs (None).
+    /// `follower`: who hands it its source's runs, one delivery at a time. Its group waits for
+    /// it for the shot it owes alone, and, once it has ended, for that follower's next run
+    /// (`joins_its_source`).
     pub fn begin_consuming(&self, owner: impl Into<Arc<str>>, outputs: Vec<Declaration>, metadata: Value,
-                           source: Arc<str>, generation: Option<GenerationId>) -> Result<Generation> {
-        self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source,generation,coherent:true,guarded:false,declared:true,consumer:None}),None)
-    }
-
-    /// The subscription that feeds this consuming run, one delivery at a time: from now
-    /// on its group waits for it only for the shot it owes (`owes_its_group`).
-    pub fn bind_consumer(&self, generation: &Generation, consumer: SubscriptionTicket) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
-        let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
-        if let Some(source) = run.source.as_mut() { source.consumer = Some(consumer.0); }
-        notify_changes(&state);
-        Ok(())
+                           source: Arc<str>, generation: Option<GenerationId>, follower: Option<FollowerTicket>) -> Result<Generation> {
+        self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source,generation,guarded:false,follower:follower.map(|ticket|ticket.0)}),None)
     }
 
     fn begin_run(&self, owner:Arc<str>, outputs:Vec<Declaration>, metadata:Value,
@@ -1296,14 +1430,14 @@ impl Runtime {
                 return Err(RuntimeError::InvalidDeclaration("Output names must be canonical and unique".into()));
             }
         }
-        let token = Generation { id: GenerationId(Uuid::new_v4()), owner: owner.clone() };
-        let old;
-        let mut deliveries = Vec::new();
-        let mut garbage = Vec::new();
+        let token = Generation { id: GenerationId(Uuid::new_v4()), owner: owner.clone(), source: source.map(Arc::new) };
+        let source = token.source.as_deref();
+        let mut old = Vec::new();
+        let mut garbage = Garbage::default();
         {
             let mut state = self.inner.state.lock().unwrap();
             if state.closed { return Err(RuntimeError::Closed); }
-            if let Some((signal,generation))=source.as_ref().filter(|source|source.guarded).and_then(|source|Some((&source.signal,source.generation?))) {
+            if let Some((signal,generation))=source.filter(|source|source.guarded).and_then(|source|Some((&source.signal,source.generation?))) {
                 if state.signals.get(signal)!=Some(&generation) {return Err(RuntimeError::SourceSuperseded);}
                 let run=state.runs.get(&generation).ok_or(RuntimeError::SourceSuperseded)?;
                 if run.token.owner==owner {return Err(RuntimeError::InvalidDeclaration("A derived owner cannot follow itself".into()));}
@@ -1315,7 +1449,12 @@ impl Runtime {
                     return Err(RuntimeError::SignalOwned(name.to_string()));
                 }
             }
-            old = previous.and_then(|id| remove_run(&mut state, id, &mut deliveries));
+            let begun = take_ticket(&mut state)?;
+            let acquired = source.and_then(|source| source.generation).map_or(begun, |source| acquired_with(&state, source));
+            let followers: Vec<u64> = state.followers.iter()
+                .filter(|(_, following)| names.contains(&following.signal) && acquired >= following.since).map(|(id, _)| *id).collect();
+            let followers = followers.into_iter().map(|follower| Ok((follower, take_ticket(&mut state)?))).collect::<Result<Vec<_>>>()?;
+            old.extend(previous.and_then(|id| remove_run(&mut state, id)));
             let signals = outputs.into_iter().map(|output| {
                 // Axis identity belongs to the logical signal, not to a run.
                 // A deterministic namespace needs no forever-growing registry.
@@ -1325,33 +1464,30 @@ impl Runtime {
                 state.signals.insert(output.signal.clone(), token.id);
                 let store = matches!(output.storage,Storage::Finite).then(|| DatasetStore::new(output.schema.clone()));
                 (output.signal, Signal { schema: output.schema, latest: None, last_ordinal:None, head:None, history: VecDeque::new(),
-                    demands: BTreeMap::new(), recent: source.as_ref().filter(|source|source.coherent).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
+                    demands: BTreeMap::new(), recent: source.filter(|source|source.grouped()).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
                     window_schemas: HashMap::new(), history_axis, time_axis, stamped: None, store,
                     history_capable: matches!(output.storage,Storage::Latest), events: Vec::new() })
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, imported }), outcome: None, subscribers: Arc::from([]),source };
-            // Explicit followers and their retention are installed before the
-            // producer can commit its first event, without a notification race.
-            for (&ticket,subscriber) in state.subscribers.iter_mut().filter(|(_,subscriber)|
-                subscriber.follow_owner.as_ref()==Some(&owner) && subscriber.terminal.is_none()) {
-                if let Err(error) = subscriber.attach(&mut run,ticket,Start::Next,&mut deliveries,&mut garbage) {
-                    subscriber.terminal=Some(error);
-                    subscriber.changed.notify_all();
-                }
-            }
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, source: token.source.clone(), imported }),
+                outcome: None, subscribers: Arc::from([]),acquired,answered:None };
+            // Whoever follows a signal of it has its subscription, and what that retains,
+            // before the producer can commit the first event: nobody races the run's start.
+            for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
             crate::journal::note_with("runtime", "begin", || {
                 let (owner, id) = journal_run(&token);
                 let mut signals: Vec<&str> = run.signals.keys().map(|name| &**name).collect();
                 signals.sort_unstable();
                 serde_json::json!({"owner": owner, "run": id, "signals": signals,
-                    "source": run.source.as_ref().map(|source| source.signal.to_string())})
+                    "source": source.map(|source| source.signal.to_string())})
             });
             state.runs.insert(token.id,run);
+            leave_with_source(&mut state,&mut old);
+            end_with_source(&mut state);
             notify_changes(&state);
         }
-        drop((old,deliveries,garbage)); // Large buffers are released outside the state lock.
+        drop((old,garbage)); // Large buffers are released outside the state lock.
         Ok(token)
     }
 
@@ -1409,6 +1545,23 @@ impl Runtime {
         descriptions.sort_unstable_by(|left,right|left.signal.cmp(&right.signal));
         descriptions
     }
+
+    /// Nothing came of `publication`, a read of its source, for a derived run: that is answered all the same, and the run
+    /// ends with its source if it was the last.
+    pub fn answered(&self, generation: &Generation, publication: &PublicationKey) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
+        if !run.source().is_some_and(|source| source.guarded && source.generation == Some(publication.generation) && source.signal == publication.signal) {
+            return Err(RuntimeError::InvalidLayout("A derived run answers its declared source alone".into()));
+        }
+        run.answered = Some(publication.clone());
+        end_with_source(&mut state);
+        Ok(())
+    }
+
+    /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
+    /// what is derived (`begin_derived`), and so made again of every run of its source, is of the one that stands.
+    pub fn settled(&self, signal: &str) -> bool { settled(&self.inner.state.lock().unwrap(), signal) }
 
     /// Acquire a group under one lock, so panels of one signal cannot mix shots
     /// just because another publication arrived halfway through their reads.
@@ -1513,87 +1666,72 @@ impl Runtime {
         self.subscribe_reads(generation, signals.into_iter().map(|signal| ReadRequest {signal, mode:ReadMode::Event}).collect(),policy,start)
     }
 
+    /// Subscribe one run. It ends with that run; a signal's every run is [`Runtime::follow`]'s.
     pub fn subscribe_reads(&self, generation: &Generation, requests: Vec<ReadRequest>, policy: DeliveryPolicy, start: Start) -> Result<Subscription> {
-        self.subscribe_source(Some(generation.id),None,requests,policy,start)
-    }
-
-    /// Follow one explicitly named owner across runs. Lifecycle markers count
-    /// toward the same exact queue bounds as data; no future run is polled.
-    pub fn follow_reads(&self, owner: impl Into<Arc<str>>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, start: Start) -> Result<Subscription> {
-        let owner=owner.into();
-        if owner.is_empty() || owner.trim()!=owner.as_ref() {
-            return Err(RuntimeError::InvalidDeclaration("A canonical owner is required".into()));
-        }
-        self.subscribe_source(None,Some(owner),requests,policy,start)
-    }
-
-    fn subscribe_source(&self, generation: Option<GenerationId>, follow_owner: Option<Arc<str>>,
-                        requests: Vec<ReadRequest>, policy: DeliveryPolicy, start: Start) -> Result<Subscription> {
         if requests.is_empty() { return Err(RuntimeError::EmptyBundle); }
         let mut seen = HashMap::new();
         let mut unique = Vec::new();
         for request in requests {
-            if request.signal.is_empty() || request.signal.trim()!=request.signal.as_ref() {
-                return Err(RuntimeError::InvalidDeclaration("A canonical signal is required".into()));
-            }
-            if let ReadMode::Window(width)=request.mode { validate_window(width)?; }
+            validate_request(&request.signal,request.mode)?;
             match seen.insert(request.signal.clone(),request.mode) {
                 None => unique.push(request),
                 Some(mode) if mode == request.mode => {},
                 Some(_) => return Err(RuntimeError::InvalidDeclaration("Each subscribed signal requires exactly one read mode".into())),
             }
         }
-        if let DeliveryPolicy::Exact { max_events, max_referenced_bytes } = policy {
-            if max_events == 0 || max_referenced_bytes == 0 { return Err(RuntimeError::InvalidWindow); }
-        }
-        let mut garbage = Vec::new();
-        let mut deliveries = Vec::new();
+        validate_policy(policy)?;
+        let mut garbage = Garbage::default();
         let result = (|| {
             let mut state = self.inner.state.lock().unwrap();
             if state.closed { return Err(RuntimeError::Closed); }
             let ticket = take_ticket(&mut state)?;
-            let generation = follow_owner.as_ref().and_then(|owner|state.owners.get(owner).copied()).or(generation);
-            let mut subscriber = Subscriber { generation:None, follow_owner, requests: unique, policy,
-                queue: VecDeque::new(), bytes: 0, terminal:None, blocks:HashMap::new(),first:None,replay:VecDeque::new(),
-                changed: Arc::new(Condvar::new()), interrupted: false, in_hand: false };
-            if let Some(generation)=generation {
-                let run=state.runs.get_mut(&generation).ok_or(RuntimeError::UnknownGeneration)?;
-                subscriber.attach(run,ticket,start,&mut deliveries,&mut garbage)?;
-            }
-            let has_demand = subscriber.generation.is_some() && subscriber.requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_)));
+            let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
+            let mut subscriber = Subscriber::new(run,None,unique,policy,Arc::new(Condvar::new()));
+            subscriber.attach(run,ticket,start,&mut garbage)?;
+            let has_demand = subscriber.requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_)));
             state.subscribers.insert(ticket,subscriber);
             if has_demand { notify_changes(&state); }
-            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket })
+            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket, generation: generation.id })
         })();
-        drop((garbage,deliveries));
+        drop(garbage);
+        result
+    }
+
+    /// Follow a signal across its runs, the one that stands now (read from `start`) and every
+    /// later one, each from its first event however busy the follower is when it begins: see
+    /// [`Follower`]. `bundle`: with the signal, every signal its run declares, as they commit
+    /// together.
+    pub fn follow(&self, signal: impl Into<Arc<str>>, bundle: bool, mode: ReadMode, policy: DeliveryPolicy, start: Start) -> Result<Follower> {
+        let signal = signal.into();
+        validate_request(&signal,mode)?;
+        validate_policy(policy)?;
+        let mut garbage = Garbage::default();
+        let result = (|| {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.closed { return Err(RuntimeError::Closed); }
+            let (follower,ticket) = (take_ticket(&mut state)?,take_ticket(&mut state)?);
+            let standing = state.signals.get(&signal).copied();
+            state.followers.insert(follower,Following { signal, bundle, mode, policy, waiting: VecDeque::new(), taken: None,
+                changed: Arc::new(Condvar::new()), interrupted: false, since: 0 });
+            if let Some(mut run) = standing.and_then(|id|state.runs.remove(&id)) {
+                let admitted = admit(&mut state,follower,ticket,&mut run,start,&mut garbage);
+                state.runs.insert(run.token.id,run);
+                if let Err(error) = admitted { dismiss(&mut state,follower,&mut garbage); return Err(error); }
+                if matches!(mode,ReadMode::Window(_)) { notify_changes(&state); }
+            }
+            Ok(Follower { inner: Arc::downgrade(&self.inner), ticket: follower })
+        })();
+        drop(garbage);
         result
     }
 
     pub fn seal(&self, generation: &Generation, outcome: Value) -> Result<()> {
         if !outcome.is_object() { return Err(RuntimeError::InvalidMetadata); }
-        let mut garbage=Vec::new();
-        let mut deliveries=Vec::new();
         let mut state = self.inner.state.lock().unwrap();
-        let State {runs,subscribers,..}=&mut *state;
-        let run = runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
-        if !run.sealed {
-            crate::journal::note_with("runtime", "seal", || {
-                let (owner, id) = journal_run(generation);
-                serde_json::json!({"owner": owner, "run": id, "status": outcome.get("status")})
-            });
-            run.sealed = true; run.outcome = Some(Arc::new(outcome));
-            let ids = run.subscribers.clone();
-            for ticket in ids.iter() {
-                if let Some(subscriber) = subscribers.get_mut(ticket).filter(|s| s.terminal.is_none()) {
-                    if subscriber.end_run(run,DeliveryKind::Sealed {outcome:run.outcome.clone().unwrap()},&mut deliveries).is_err() {
-                        release_demands(run,&subscriber.requests,*ticket,&mut garbage);
-                    }
-                }
-            }
-            notify_changes(&state);
+        if !state.runs.get(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.sealed {
+            seal_run(&mut state, generation.id, outcome);
+            end_with_source(&mut state);
         }
-        drop(state);
-        drop((garbage,deliveries));
         Ok(())
     }
 
@@ -1637,27 +1775,16 @@ impl Runtime {
     /// Withdraw an owner's run, ended or not (v2 withdraw_owner): its signals leave.
     pub fn withdraw(&self, owner: &str) -> Result<()> { self.remove(|state| state.owners.get(owner).copied()) }
 
-    /// The owner no longer consumes its source (a processor no longer following it):
-    /// its run keeps its signals and their lineage, but is no member of its source's
-    /// same-shot group any more. Its next consuming run declares itself again.
-    pub fn release_route(&self, owner: &str) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
-        let id = state.owners.get(owner).copied().ok_or(RuntimeError::UnknownGeneration)?;
-        if let Some(source) = state.runs.get_mut(&id).and_then(|run| run.source.as_mut()) { source.declared = false; }
-        notify_changes(&state);
-        Ok(())
-    }
-
     fn remove(&self, run: impl FnOnce(&State) -> Option<GenerationId>) -> Result<()> {
-        let old;
-        let mut deliveries=Vec::new();
+        let mut old = Vec::new();
         {
             let mut state = self.inner.state.lock().unwrap();
             let id = run(&state).ok_or(RuntimeError::UnknownGeneration)?;
-            old = remove_run(&mut state, id, &mut deliveries).ok_or(RuntimeError::UnknownGeneration)?;
+            old.push(remove_run(&mut state, id).ok_or(RuntimeError::UnknownGeneration)?);
+            leave_with_source(&mut state, &mut old);
             notify_changes(&state);
         }
-        drop((old,deliveries));
+        drop(old);
         Ok(())
     }
 
@@ -1681,6 +1808,7 @@ impl Runtime {
                 subscriber.clear_queue(&mut deliveries);
                 subscriber.changed.notify_all();
             }
+            for following in state.followers.values() { following.changed.notify_all(); }
             notify_changes(&state);
             state.watches.clear();
         }
@@ -1717,17 +1845,52 @@ fn signal_mut<'a>(state: &'a mut State, generation: GenerationId, signal: &str) 
     state.runs.get_mut(&generation).ok_or(RuntimeError::UnknownGeneration)?.signals.get_mut(signal)
         .ok_or_else(|| RuntimeError::UnknownSignal(signal.into()))
 }
-fn remove_run(state: &mut State, id: GenerationId, garbage: &mut Vec<Arc<Delivery>>) -> Option<Run> {
+fn remove_run(state: &mut State, id: GenerationId) -> Option<Run> {
     let run = state.runs.remove(&id)?;
     crate::journal::note_with("runtime", "retire", || { let (owner, id) = journal_run(&run.token); serde_json::json!({"owner": owner, "run": id}) });
     state.owners.remove(&run.token.owner);
     for name in run.signals.keys() { state.signals.remove(name); }
     for ticket in run.subscribers.iter() {
-        if let Some(subscriber) = state.subscribers.get_mut(ticket).filter(|s| s.terminal.is_none()) {
-            let _=subscriber.end_run(&run,DeliveryKind::Retired,garbage);
-        }
+        if let Some(subscriber) = state.subscribers.get_mut(ticket) { subscriber.end(RuntimeError::UnknownGeneration); }
     }
     Some(run)
+}
+/// A run ends: nothing is committed to it any more, and whoever reads it is told so behind what it has left for them.
+fn seal_run(state: &mut State, id: GenerationId, outcome: Value) {
+    let State { runs, subscribers, .. } = &mut *state;
+    let Some(run) = runs.get_mut(&id) else { return };
+    crate::journal::note_with("runtime", "seal", || {
+        let (owner, id) = journal_run(&run.token);
+        serde_json::json!({"owner": owner, "run": id, "status": outcome.get("status")})
+    });
+    run.sealed = true; run.outcome = Some(Arc::new(outcome));
+    for ticket in run.subscribers.iter() {
+        if let Some(subscriber) = subscribers.get_mut(ticket) { subscriber.end(RuntimeError::Sealed); }
+    }
+    notify_changes(state);
+}
+/// Whether a derived run (`begin_derived`) is over: the run it is of has been replaced, or has ended with the publication
+/// it answered last.
+fn is_over(state: &State, run: &Run) -> bool {
+    run.source().filter(|source| source.guarded).is_some_and(|source| source.generation.and_then(|id| state.runs.get(&id))
+        .is_none_or(|of| of.sealed && of.signals[&source.signal].latest.as_ref().map(|latest| &latest.key) == run.answered.as_ref()))
+}
+/// What is derived of a run ends with it, and what is derived of that.
+fn end_with_source(state: &mut State) {
+    while let Some(id) = state.runs.iter().find(|(_, run)| !run.sealed && is_over(state, run)).map(|(id, _)| *id) {
+        seal_run(state, id, serde_json::json!({}));
+    }
+}
+/// What was derived (`begin_derived`) of a signal goes with it, and what was derived of that.
+fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
+    let sourceless = |state: &State| state.runs.iter().find(|(_, run)| run.source()
+        .is_some_and(|source| source.guarded && !state.signals.contains_key(&source.signal))).map(|(id, _)| *id);
+    while let Some(id) = sourceless(state) { gone.extend(remove_run(state, id)); }
+}
+/// A standing order goes, with the runs it had yet to take: what was to answer them, nobody is now (`joins_its_source`).
+fn dismiss(state: &mut State, follower: u64, garbage: &mut Garbage) {
+    for ticket in state.followers.remove(&follower).into_iter().flat_map(|following| following.waiting) { detach(state, ticket, garbage); }
+    notify_changes(state);
 }
 fn take_ticket(state: &mut State) -> Result<u64> {
     let ticket = state.next_ticket;
@@ -1736,6 +1899,17 @@ fn take_ticket(state: &mut State) -> Result<u64> {
 }
 fn validate_window(width: usize) -> Result<()> {
     if width == 0 || width > i64::MAX as usize { Err(RuntimeError::InvalidWindow) } else { Ok(()) }
+}
+fn validate_request(signal: &str, mode: ReadMode) -> Result<()> {
+    if signal.is_empty() || signal.trim() != signal { return Err(RuntimeError::InvalidDeclaration("A canonical signal is required".into())); }
+    if let ReadMode::Window(width) = mode { validate_window(width)?; }
+    Ok(())
+}
+fn validate_policy(policy: DeliveryPolicy) -> Result<()> {
+    if let DeliveryPolicy::Exact { max_events, max_referenced_bytes } = policy {
+        if max_events == 0 || max_referenced_bytes == 0 { return Err(RuntimeError::InvalidWindow); }
+    }
+    Ok(())
 }
 
 pub struct HistoryLease { inner: Weak<Inner>, generation: GenerationId, signal: Arc<str>, ticket: u64 }
@@ -1774,28 +1948,33 @@ impl Drop for HistoryLease {
     }
 }
 
-pub struct Subscription { inner: Weak<Inner>, ticket: u64 }
-/// Which subscription feeds a consuming run (`Runtime::bind_consumer`).
-#[derive(Clone, Copy, Debug)]
-pub struct SubscriptionTicket(u64);
-impl Subscription {
-    pub fn ticket(&self) -> SubscriptionTicket { SubscriptionTicket(self.ticket) }
+fn deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now().checked_add(timeout).ok_or_else(|| RuntimeError::InvalidDeclaration("Timeout exceeds the monotonic clock range".into()))
+}
+/// Let go of the lock until something `changed`; None once the deadline has passed.
+fn wait_changed<'a>(state: MutexGuard<'a, State>, changed: &Condvar, deadline: Instant) -> Option<MutexGuard<'a, State>> {
+    let remaining = deadline.checked_duration_since(Instant::now()).filter(|remaining| !remaining.is_zero())?;
+    Some(changed.wait_timeout(state, remaining).unwrap().0)
+}
 
-    /// Interrupt one wait for control work without consuming an exact delivery.
-    pub fn wake(&self) -> Result<()> {
-        let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
-        let mut state = inner.state.lock().unwrap();
-        if state.closed { return Err(RuntimeError::Closed); }
-        let subscriber = state.subscribers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
-        subscriber.interrupted = true;
-        subscriber.changed.notify_all();
-        Ok(())
+/// What one run commits, in order, until it ends: `Sealed` (or `UnknownGeneration`, a run that
+/// left unsealed) once all of it is taken.
+pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId }
+impl Subscription {
+    /// The run it is of.
+    pub fn generation(&self) -> GenerationId { self.generation }
+
+    /// The next delivery; None at the timeout, or at a wake of the follower that handed it over.
+    pub fn next(&self, timeout: Duration) -> Result<Option<Arc<Delivery>>> { self.wait(timeout, Subscriber::take) }
+
+    /// Whether there is a delivery to take, which stays to be taken: false when `next` would answer None.
+    pub fn ready(&self, timeout: Duration) -> Result<bool> {
+        Ok(self.wait(timeout, |subscriber| (subscriber.owed() > 0).then_some(()))?.is_some())
     }
 
-    pub fn next(&self, timeout: Duration) -> Result<Option<Arc<Delivery>>> {
+    fn wait<T>(&self, timeout: Duration, mut ask: impl FnMut(&mut Subscriber) -> Option<T>) -> Result<Option<T>> {
         let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
-        let deadline = Instant::now().checked_add(timeout)
-            .ok_or_else(|| RuntimeError::InvalidDeclaration("Timeout exceeds the monotonic clock range".into()))?;
+        let deadline = deadline(timeout)?;
         let mut state = inner.state.lock().unwrap();
         let subscriber = state.subscribers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
         let changed = subscriber.changed.clone();
@@ -1803,22 +1982,80 @@ impl Subscription {
         // board learns here that the source need not wait.
         if std::mem::take(&mut subscriber.in_hand) { notify_changes(&state); }
         loop {
-            let subscriber = state.subscribers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
-            if std::mem::take(&mut subscriber.interrupted) { return Ok(None); }
-            let taken = subscriber.replay.pop_front().or_else(|| {
-                let delivery = subscriber.queue.pop_front()?;
-                subscriber.account(&delivery, false);
-                Some(delivery)
-            });
-            if let Some(delivery) = taken {
-                subscriber.in_hand = matches!(delivery.kind, DeliveryKind::Data);
-                return Ok(Some(delivery));
-            }
+            let State { subscribers, followers, .. } = &mut *state;
+            let subscriber = subscribers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
+            let following = subscriber.follower.and_then(|follower| followers.get_mut(&follower));
+            if following.is_some_and(|following| std::mem::take(&mut following.interrupted)) { return Ok(None); }
+            if let Some(answer) = ask(subscriber) { return Ok(Some(answer)); }
             if let Some(error) = &subscriber.terminal { return Err(error.clone()); }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return Ok(None); };
-            if remaining.is_zero() { return Ok(None); }
-            state = changed.wait_timeout(state, remaining).unwrap().0;
+            match wait_changed(state, &changed, deadline) { Some(woken) => state = woken, None => return Ok(None) }
         }
+    }
+}
+
+/// A signal's runs, one after another (`Runtime::follow`), each as the [`Subscription`] it was
+/// given when it began. The runs that begin while another is being read wait for their turn:
+/// nothing of them is missed, and nobody has to notice them in time. A follower that takes only
+/// the newest is kept, of the runs that went by, the last that had anything.
+pub struct Follower { inner: Weak<Inner>, ticket: u64 }
+/// Which [`Follower`]'s runs something is made of (`Runtime::begin_consuming`, `Runtime::begin_derived`).
+#[derive(Clone, Copy, Debug)]
+pub struct FollowerTicket(u64);
+impl Follower {
+    pub fn ticket(&self) -> FollowerTicket { FollowerTicket(self.ticket) }
+
+    /// The next run, as soon as it has begun; None at the timeout or a wake.
+    pub fn next(&self, timeout: Duration) -> Result<Option<Subscription>> {
+        let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
+        let deadline = deadline(timeout)?;
+        let mut state = inner.state.lock().unwrap();
+        loop {
+            if state.closed { return Err(RuntimeError::Closed); }
+            let State { subscribers, followers, .. } = &mut *state;
+            let following = followers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
+            if std::mem::take(&mut following.interrupted) { return Ok(None); }
+            if let Some(ticket) = following.waiting.pop_front() {
+                following.taken = Some(ticket);
+                return Ok(Some(Subscription { inner: self.inner.clone(), ticket, generation: subscribers[&ticket].generation }));
+            }
+            let changed = following.changed.clone();
+            match wait_changed(state, &changed, deadline) { Some(woken) => state = woken, None => return Ok(None) }
+        }
+    }
+
+    /// Let go of every run that has begun and was not taken, and of what processors are still to make of what was
+    /// acquired so far: the next handed over is of an acquisition that begins after this.
+    pub fn skip(&self) -> Result<()> {
+        let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
+        let mut garbage = Garbage::default();
+        {
+            let mut state = inner.state.lock().unwrap();
+            let since = state.next_ticket;
+            let following = state.followers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
+            following.since = since;
+            for ticket in std::mem::take(&mut following.waiting) { detach(&mut state, ticket, &mut garbage); }
+        }
+        drop(garbage);
+        Ok(())
+    }
+
+    /// Interrupt one wait, for the next run or on the run taken, for control work: nothing is consumed.
+    pub fn wake(&self) -> Result<()> {
+        let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
+        let mut state = inner.state.lock().unwrap();
+        if state.closed { return Err(RuntimeError::Closed); }
+        let following = state.followers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
+        following.interrupted = true;
+        following.changed.notify_all();
+        Ok(())
+    }
+}
+impl Drop for Follower {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        let mut garbage = Garbage::default();
+        dismiss(&mut inner.state.lock().unwrap(), self.ticket, &mut garbage);
+        drop(garbage);
     }
 }
 
@@ -2085,12 +2322,13 @@ mod tests {
         let camera=plane.begin("camera",declaration("image"),json!({})).unwrap();
         let shot0=plane.commit(&camera,&bundle(&schema,&["image"],0)).unwrap();
         let camera0=Arc::downgrade(shot0.publications[0].data().unwrap());
-        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),shot0.reads[0].key(),true).unwrap();
+        let regions=["image","roi"].map(|of|follow_newest(&plane,of));
+        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),shot0.reads[0].key(),Some(regions[0].ticket())).unwrap();
         let roi_history=plane.retain_history(&roi,"roi",4).unwrap();
         plane.commit(&roi,&Bundle {parents:vec![shot0.reads[0].anchor().clone()],..bundle(&schema,&["roi"],0)}).unwrap();
         drop(shot0);
         let nested_input=plane.read_views(&[(roi.clone(),"roi".into(),None)]).pop().unwrap().unwrap();
-        let nested=plane.begin_derived("nested",declaration("nested"),json!({}),nested_input.key(),true).unwrap();
+        let nested=plane.begin_derived("nested",declaration("nested"),json!({}),nested_input.key(),Some(regions[1].ticket())).unwrap();
         let shot1=plane.commit(&camera,&bundle(&schema,&["image"],1)).unwrap();
         let front=plane.read_coherent_views(&[(camera.clone(),"image".into(),None),(roi.clone(),"roi".into(),None)],&mut board);
         assert!(front.iter().all(|read|read.as_ref().unwrap().key().ordinal==Some(0)));
@@ -2117,7 +2355,7 @@ mod tests {
         drop((front,new_input,roi_history));
         // Presentation-paced fit followers must not hold the raw component.
         let current=plane.read_views(&[(camera.clone(),"image".into(),None)]).pop().unwrap().unwrap();
-        let fit=plane.begin_derived("fit",declaration("fit"),json!({}),current.key(),false).unwrap();
+        let fit=plane.begin_derived("fit",declaration("fit"),json!({}),current.key(),None).unwrap();
         plane.commit(&fit,&Bundle {parents:vec![current.anchor().clone()],..bundle(&schema,&["fit"],2)}).unwrap();
         plane.commit(&camera,&bundle(&schema,&["image"],3)).unwrap();
         let front=plane.read_coherent_views(&[(camera.clone(),"image".into(),None),(fit,"fit".into(),None)],&mut board);
@@ -2125,7 +2363,7 @@ mod tests {
         assert_eq!(front[1].as_ref().unwrap().key().ordinal,Some(2));
         plane.seal(&camera,json!({})).unwrap();
         let final_shot=plane.read_views(&[(camera.clone(),"image".into(),None)]).pop().unwrap().unwrap();
-        let terminal=plane.begin_derived("terminal",declaration("terminal"),json!({}),final_shot.key(),true).unwrap();
+        let terminal=plane.begin_derived("terminal",declaration("terminal"),json!({}),final_shot.key(),None).unwrap();
         let terminal_bundle=Bundle {parents:vec![final_shot.anchor().clone()],..bundle(&schema,&["terminal"],3)};
         plane.commit(&terminal,&terminal_bundle).unwrap();
         let mismatched=Bundle {parents:vec![plane.read_latest(&roi,"roi").unwrap()],..bundle(&schema,&["terminal"],4)};
@@ -2136,7 +2374,7 @@ mod tests {
         // Ownership is checked inside the same lock as the actual mutation:
         // both an old pending commit and a new old-source route are superseded.
         assert!(matches!(plane.commit(&terminal,&terminal_bundle),Err(RuntimeError::SourceSuperseded)));
-        assert!(matches!(plane.begin_derived("expired",declaration("expired"),json!({}),final_shot.key(),true),Err(RuntimeError::SourceSuperseded)));
+        assert!(matches!(plane.begin_derived("expired",declaration("expired"),json!({}),final_shot.key(),None),Err(RuntimeError::SourceSuperseded)));
         assert_eq!(plane.read_latest(&terminal,"terminal").unwrap().key.ordinal,Some(3));
         // A region bound to the replaced run is still its panel's derivation: the picture keeps
         // the last shot it showed until the region answers the next run, then both move on.
@@ -2144,7 +2382,7 @@ mod tests {
         assert_eq!((front[0].as_ref().unwrap().key().generation,front[0].as_ref().unwrap().key().ordinal),(camera.id(),Some(3)));
         let next0=plane.read_latest(&next_camera,"image").unwrap();
         plane.seal(&roi,json!({"reason":"replaced"})).unwrap();
-        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),next0.key(),true).unwrap();
+        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),next0.key(),Some(regions[0].ticket())).unwrap();
         plane.commit(&roi,&Bundle {parents:vec![next0.clone()],..bundle(&schema,&["roi"],0)}).unwrap();
         let front=plane.read_coherent_views(&[(next_camera.clone(),"image".into(),None),(roi,"roi".into(),None)],&mut board);
         assert!(front.iter().all(|read|read.as_ref().unwrap().shot_roots().iter().all(|root|root.0==next_camera.id())
@@ -2163,9 +2401,10 @@ mod tests {
         let of=|source:&Arc<Publication>,names:&[&str],ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,names,ordinal)};
         let ordinals=|reads:Vec<Result<Read>>|reads.into_iter().map(|read|read.unwrap().key().ordinal.unwrap()).collect::<Vec<_>>();
         let camera=plane.begin("camera",declaration(&["frames"]),json!({})).unwrap();
-        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(camera.id())).unwrap();
-        let survival=plane.begin_consuming("survival",declaration(&["survival"]),json!({}),"occupied".into(),Some(occupancy.id())).unwrap();
-        let derive=plane.begin_consuming("derive",declaration(&["scaled"]),json!({}),"counts".into(),Some(occupancy.id())).unwrap();
+        let [judging,cutting]=[(),()].map(|_|follow_newest(&plane,"frames"));
+        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(camera.id()),Some(judging.ticket())).unwrap();
+        let survival=plane.begin_consuming("survival",declaration(&["survival"]),json!({}),"occupied".into(),Some(occupancy.id()),None).unwrap();
+        let derive=plane.begin_consuming("derive",declaration(&["scaled"]),json!({}),"counts".into(),Some(occupancy.id()),None).unwrap();
         // One shot through the camera, Occupancy and Derive: (frames, occupied).
         let shot=|ordinal| {
             let frames=plane.commit(&camera,&bundle(&schema,&["frames"],ordinal)).unwrap().publications[0].clone();
@@ -2176,8 +2415,8 @@ mod tests {
         let survive=|occupied:&Arc<Publication>,ordinal| {plane.commit(&survival,&of(occupied,&["survival"],ordinal)).unwrap();};
         let (frames0,occupied0)=shot(0);
         survive(&occupied0,0);
-        let roi=plane.begin_derived("roi",declaration(&["roi_mean"]),json!({}),frames0.key(),true).unwrap();
-        let fit=plane.begin_derived("fit",declaration(&["amplitude"]),json!({}),frames0.key(),false).unwrap();
+        let roi=plane.begin_derived("roi",declaration(&["roi_mean"]),json!({}),frames0.key(),Some(cutting.ticket())).unwrap();
+        let fit=plane.begin_derived("fit",declaration(&["amplitude"]),json!({}),frames0.key(),None).unwrap();
         plane.commit(&roi,&of(&frames0,&["roi_mean"],0)).unwrap();
         plane.commit(&fit,&of(&frames0,&["amplitude"],0)).unwrap();
         let tree=vec![(camera.clone(),"frames".into(),None),(occupancy.clone(),"occupied".into(),None),(occupancy.clone(),"counts".into(),None),
@@ -2208,8 +2447,8 @@ mod tests {
         assert_eq!(ordinals(plane.read_coherent_views(&with_fit,&mut Front::default())),[2,2,2,2,2,2,3]);
         assert_eq!(ordinals(plane.read_coherent_views(&[tree[0].clone(),tree[1].clone(),tree[4].clone(),tree[5].clone()],&mut Front::default())),[4;4]);
         // A processor is no derived owner: it still commits its replaced source run's
-        // queue. Finished, it is still its source's member: the next run's pictures wait
-        // at the last shot both have until its next run judges one, then move on with it.
+        // queue. Finished, with the next run before it, it is still its source's member: that
+        // run's pictures wait at the last shot both have until it has judged one, then move on with it.
         plane.seal(&camera,json!({})).unwrap();
         let next=plane.begin("camera",declaration(&["frames"]),json!({})).unwrap();
         let next0=plane.commit(&next,&bundle(&schema,&["frames"],0)).unwrap().publications[0].clone();
@@ -2217,7 +2456,7 @@ mod tests {
         plane.seal(&occupancy,json!({})).unwrap();
         let pair=vec![(next.clone(),"frames".into(),None),(occupancy,"occupied".into(),None)];
         assert_eq!(ordinals(plane.read_coherent_views(&pair,&mut board)),[3,5]);
-        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(next.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(next.id()),Some(judging.ticket())).unwrap();
         let pair=vec![(next.clone(),"frames".into(),None),(occupancy.clone(),"occupied".into(),None)];
         assert_eq!(ordinals(plane.read_coherent_views(&pair,&mut board)),[3,5]);
         plane.commit(&occupancy,&of(&next0,&["occupied","counts"],0)).unwrap();
@@ -2235,8 +2474,9 @@ mod tests {
         let latest = plane.subscribe(&generation, vec!["a".into()], DeliveryPolicy::Latest, Start::Next).unwrap();
         let first = plane.commit(&generation, &bundle(&schema, &["a","b"], 0)).unwrap();
         assert!(Arc::ptr_eq(first.publications[0].event(), first.publications[1].event()));
+        let region=follow_newest(&plane,"a");
         let child=plane.begin_derived("child",vec![Declaration {signal:"child".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),first.publications[0].key(),true).unwrap();
+            json!({}),first.publications[0].key(),Some(region.ticket())).unwrap();
         plane.commit(&child,&Bundle {parents:vec![first.publications[0].clone()],..bundle(&schema,&["child"],0)}).unwrap();
         let mut invalid = bundle(&schema, &["a","missing"], 1);
         let same_data=block(&self::schema(),1); // Equal, separately rebuilt schema.
@@ -2299,7 +2539,7 @@ mod tests {
         assert_eq!(prefix.payload_bytes(),12);
         assert_eq!(second.publications[0].canonical().unwrap().payload_bytes(),24);
         // Each event pins its own block and its siblings' (12 bytes each), not its run's prefix.
-        let cross_run = plane.follow_reads("paired",vec![ReadRequest {signal:"a".into(),mode:ReadMode::Dataset}],
+        let cross_run = plane.follow("a",false,ReadMode::Dataset,
             DeliveryPolicy::Exact {max_events:8,max_referenced_bytes:35},Start::Current).unwrap();
         plane.seal(&finite,json!({"reason":"operator stop"})).unwrap();
         assert_eq!(plane.read_latest(&finite,"a").unwrap().canonical().unwrap().written_cells(),2);
@@ -2319,7 +2559,12 @@ mod tests {
         let mut next = bundle(&schema,&["a"],0);
         if let Input::Event {origin,..}=&mut next.inputs[0] {*origin=Some([0,0]);}
         plane.commit(&restarted,&next).unwrap();
-        assert!(matches!(cross_run.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:4,referenced_bytes:36})));
+        // The runs waiting for a follower share its bound: the one over it fails, not the one before it.
+        let (first,second) = (cross_run.next(Duration::ZERO).unwrap().unwrap(),cross_run.next(Duration::ZERO).unwrap().unwrap());
+        assert_eq!((first.generation(),second.generation()),(finite.id(),restarted.id()));
+        assert_eq!(first.next(Duration::ZERO).unwrap().unwrap().reads[0].key().revision,2);
+        assert!(matches!(first.next(Duration::ZERO),Err(RuntimeError::Sealed)));
+        assert!(matches!(second.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:2,referenced_bytes:36})));
 
         // Declared, zero-sample finite data is a real canonical prefix, not
         // a dense invalid shot. Raw event consumers must not receive it.
@@ -2411,9 +2656,10 @@ mod tests {
         let metadata = plane.window_schema(&generation,"value",4).unwrap();
         assert!(Arc::ptr_eq(&plane.schema(&generation,"value").unwrap(),&schema));
         assert!(matches!(plane.read_latest(&generation,"value"),Err(RuntimeError::NoData)));
-        let exact = plane.subscribe(&generation,vec!["value".into()],DeliveryPolicy::Exact {max_events:128,max_referenced_bytes:4096},Start::Next).unwrap();
+        let follower = plane.follow("value",false,ReadMode::Event,DeliveryPolicy::Exact {max_events:128,max_referenced_bytes:4096},Start::Next).unwrap();
+        let exact = follower.next(Duration::ZERO).unwrap().unwrap();
         plane.commit(&generation, &bundle(&schema, &["value"], 0)).unwrap();
-        exact.wake().unwrap(); exact.wake().unwrap();
+        follower.wake().unwrap(); follower.wake().unwrap();
         assert!(exact.next(Duration::ZERO).unwrap().is_none()); // Control wake leaves ordinal 0 queued.
         let producer = plane.clone(); let token = generation.clone();
         let thread = std::thread::spawn(move || {
@@ -2466,8 +2712,6 @@ mod tests {
         drop(overflow);
         plane.seal(&generation,json!({})).unwrap();
         plane.retire(&generation).unwrap();
-        windows.wake().unwrap();
-        assert!(windows.next(Duration::ZERO).unwrap().is_none());
         let mut frozen = None;
         for ordinal in 39..81 {
             let delivery = windows.next(Duration::ZERO).unwrap().unwrap();
@@ -2484,63 +2728,306 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(frozen);
         assert!(weak.upgrade().is_none());
+    }
 
-        let plane=Runtime::new();
-        let follow=plane.follow_reads("camera",vec![ReadRequest {signal:"image".into(),mode:ReadMode::Window(3)}],
-            DeliveryPolicy::Exact {max_events:12,max_referenced_bytes:60},Start::Current).unwrap();
+    /// Run `owner` declaring `signals`, one event per `ordinals`, sealed when `end`.
+    fn run_of(plane:&Runtime,schema:&Arc<DatasetSchema>,owner:&str,signals:&[&str],ordinals:std::ops::Range<u64>,end:bool) -> Generation {
+        let run=plane.begin(owner,signals.iter().map(|name|Declaration {signal:(*name).into(),schema:schema.clone(),storage:Storage::Latest}).collect(),json!({})).unwrap();
+        for ordinal in ordinals {plane.commit(&run,&bundle(schema,signals,ordinal)).unwrap();}
+        if end {plane.seal(&run,json!({})).unwrap();}
+        run
+    }
+    /// The next run a follower has, now.
+    fn taken(follower:&Follower) -> Subscription {follower.next(Duration::ZERO).unwrap().expect("a run")}
+    /// Who is to make something of the newest of `signal`, and has taken nothing of it yet.
+    fn follow_newest(plane:&Runtime,signal:&str) -> Follower {
+        plane.follow(signal,false,ReadMode::Event,DeliveryPolicy::Latest,Start::Current).unwrap()
+    }
+    /// The ordinals of what a run still has for its reader, and how it then ends (None: it is live).
+    fn rest(run:&Subscription) -> (Vec<u64>,Option<RuntimeError>) {
+        let mut ordinals=Vec::new();
+        loop {
+            match run.next(Duration::ZERO) {
+                Ok(Some(delivery)) => {assert_eq!(delivery.generation,run.generation());ordinals.push(delivery.reads[0].key().ordinal.unwrap());}
+                Ok(None) => return (ordinals,None),
+                Err(error) => return (ordinals,Some(error)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_follower_has_every_run_of_its_signal_from_its_first_event() {
+        // However long nobody takes them, and replaced by the next run meanwhile: each run waits
+        // whole behind the one before it, with the window its reads were asked in.
+        let (plane,schema)=(Runtime::new(),schema());
+        let follow=plane.follow("image",false,ReadMode::Window(3),DeliveryPolicy::Exact {max_events:5,max_referenced_bytes:60},Start::Current).unwrap();
         assert!(follow.next(Duration::ZERO).unwrap().is_none());
-        let declaration=|| vec![Declaration {signal:"image".into(),schema:schema.clone(),storage:Storage::Latest}];
-        let first=plane.begin("camera",declaration(),json!({})).unwrap();
+        let first=run_of(&plane,&schema,"camera",&["image"],0..3,true);
         assert_eq!(plane.signals()[0].history_capacity,3);
-        for ordinal in 0..3 { plane.commit(&first,&bundle(&schema,&["image"],ordinal)).unwrap(); }
-        plane.seal(&first,json!({"run":1})).unwrap();
-        let second=plane.begin("camera",declaration(),json!({})).unwrap();
-        assert_eq!(plane.signals()[0].history_capacity,3);
-        for ordinal in 0..2 { plane.commit(&second,&bundle(&schema,&["image"],ordinal)).unwrap(); }
-        plane.seal(&second,json!({"run":2})).unwrap();
-        for (index,(generation,count)) in [(&first,3),(&second,2)].into_iter().enumerate() {
+        let second=run_of(&plane,&schema,"camera",&["image"],0..2,true);
+        for (generation,count) in [(first,3),(second,2)] {
+            let run=taken(&follow);
+            assert_eq!(run.generation(),generation.id);
             for ordinal in 0..count {
-                let delivery=follow.next(Duration::ZERO).unwrap().unwrap();
-                assert_eq!(delivery.kind,DeliveryKind::Data);
-                assert_eq!(delivery.generation,generation.id);
+                assert!(run.ready(Duration::ZERO).unwrap());
+                let delivery=run.next(Duration::ZERO).unwrap().unwrap();
                 let ReadKind::Window(window)=delivery.reads[0].kind() else {panic!("followed window")};
-                assert_eq!(window.latest.ordinal,Some(ordinal));
-                assert_eq!(window.entries().len(),ordinal as usize+1);
+                assert_eq!((window.latest.ordinal,window.entries().len()),(Some(ordinal),ordinal as usize+1));
                 assert!(window.entries().iter().all(|entry|entry.key.generation==generation.id));
             }
-            let sealed=follow.next(Duration::ZERO).unwrap().unwrap();
-            assert_eq!(sealed.generation,generation.id);
-            assert_eq!(sealed.kind,DeliveryKind::Sealed {outcome:Arc::new(json!({"run":index+1}))});
-            assert!(sealed.reads.is_empty() && sealed.publications.is_empty());
-            if index==0 {
-                let retired=follow.next(Duration::ZERO).unwrap().unwrap();
-                assert_eq!(retired.generation,first.id);
-                assert_eq!(retired.kind,DeliveryKind::Retired);
-            }
+            assert!(matches!(run.ready(Duration::ZERO),Err(RuntimeError::Sealed)));
+            assert!(matches!(run.next(Duration::ZERO),Err(RuntimeError::Sealed)));
         }
         assert!(follow.next(Duration::ZERO).unwrap().is_none());
-        drop(follow);
-        assert_eq!(plane.signals()[0].history_capacity,0);
-        let third=plane.begin("camera",declaration(),json!({})).unwrap();
-        plane.commit(&third,&bundle(&schema,&["image"],0)).unwrap();
-        assert_eq!(plane.signals()[0].retained_events,0);
-        let latest=plane.follow_reads("camera",vec![ReadRequest {signal:"image".into(),mode:ReadMode::Event}],
-            DeliveryPolicy::Latest,Start::Current).unwrap();
-        for ordinal in 1..20 {plane.commit(&third,&bundle(&schema,&["image"],ordinal)).unwrap();}
-        plane.seal(&third,json!({})).unwrap();
-        assert_eq!(latest.next(Duration::ZERO).unwrap().unwrap().reads[0].key().ordinal,Some(19));
-        assert!(matches!(latest.next(Duration::ZERO).unwrap().unwrap().kind,DeliveryKind::Sealed {..}));
-        // An unattended Latest follower cannot build a lifecycle FIFO over
-        // repeated restarts. The final Data still precedes that run's seal.
+        // A run waited for from another thread, and what it commits before that thread looks.
+        let waiting=std::thread::spawn(move || {
+            let run=follow.next(Duration::from_secs(10)).unwrap().unwrap();
+            assert_eq!(run.next(Duration::from_secs(10)).unwrap().unwrap().reads[0].key().ordinal,Some(0));
+            follow
+        });
+        let third=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        drop(waiting.join().unwrap());
+        // Nobody follows it any more: no history is kept for it.
+        plane.commit(&third,&bundle(&schema,&["image"],1)).unwrap();
+        assert_eq!((plane.signals()[0].history_capacity,plane.signals()[0].retained_events),(0,0));
+        assert!(plane.inner.state.lock().unwrap().subscribers.is_empty());
+    }
+
+    #[test]
+    fn a_follower_of_a_bundle_takes_what_its_run_commits_together() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let standing=run_of(&plane,&schema,"judge",&["b","a"],0..2,false);
+        let follow=plane.follow("b",true,ReadMode::Event,DeliveryPolicy::Follow,Start::Replay).unwrap();
+        let names=|delivery:&Delivery|delivery.publications.iter().map(|event|event.key.signal.to_string()).collect::<Vec<_>>();
+        let run=taken(&follow);
+        // What stands is read in the order the signals are listed in, a commit in its own.
+        assert_eq!(names(&run.next(Duration::ZERO).unwrap().unwrap()),["a","b"]);
+        plane.commit(&standing,&bundle(&schema,&["b","a"],2)).unwrap();
+        assert_eq!(names(&run.next(Duration::ZERO).unwrap().unwrap()),["b","a"]);
+        plane.seal(&standing,json!({})).unwrap();
+        // Another run of the owner that no longer declares the signal is none of its follower's.
+        run_of(&plane,&schema,"judge",&["a"],0..1,true);
+        assert!(follow.next(Duration::ZERO).unwrap().is_none());
+        // One without an event is handed over all the same, and says it ended with none.
+        let empty=run_of(&plane,&schema,"judge",&["a","b","c"],0..0,false);
+        let run=taken(&follow);
+        assert!(!run.ready(Duration::ZERO).unwrap());
+        plane.seal(&empty,json!({})).unwrap();
+        assert!(matches!(run.ready(Duration::ZERO),Err(RuntimeError::Sealed)));
+    }
+
+    #[test]
+    fn a_follower_of_the_newest_keeps_one_run_of_those_that_went_by() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let standing=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let latest=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Latest,Start::Current).unwrap();
+        for ordinal in 1..20 {plane.commit(&standing,&bundle(&schema,&["image"],ordinal)).unwrap();}
+        plane.seal(&standing,json!({})).unwrap();
+        assert_eq!(rest(&taken(&latest)),(vec![19],Some(RuntimeError::Sealed)));
+        // However often its source starts again, no queue of runs builds up: the last with an
+        // event, whose newest is still owed, and the one that stands.
         for _ in 0..20 {
-            let run=plane.begin("camera",declaration(),json!({})).unwrap();
-            for ordinal in 0..2 {plane.commit(&run,&bundle(&schema,&["image"],ordinal)).unwrap();}
-            plane.seal(&run,json!({})).unwrap();
+            run_of(&plane,&schema,"camera",&["image"],0..2,true);
+            run_of(&plane,&schema,"camera",&["image"],0..0,true);
         }
-        assert_eq!(plane.inner.state.lock().unwrap().subscribers[&latest.ticket].queue.len(),2);
-        assert_eq!(latest.next(Duration::ZERO).unwrap().unwrap().reads[0].key().ordinal,Some(1));
-        assert!(matches!(latest.next(Duration::ZERO).unwrap().unwrap().kind,DeliveryKind::Sealed {..}));
+        run_of(&plane,&schema,"camera",&["image"],0..4,false);
+        assert_eq!(plane.inner.state.lock().unwrap().subscribers.len(),2);
+        assert_eq!(rest(&taken(&latest)),(vec![1],Some(RuntimeError::Sealed)));
+        assert_eq!(rest(&taken(&latest)),(vec![3],None));
         assert!(latest.next(Duration::ZERO).unwrap().is_none());
+    }
+
+    #[test]
+    fn runs_waiting_for_a_follower_share_its_bound_and_only_the_one_over_it_fails() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let bound=DeliveryPolicy::Exact {max_events:3,max_referenced_bytes:1024};
+        let follow=plane.follow("image",false,ReadMode::Event,bound,Start::Next).unwrap();
+        run_of(&plane,&schema,"camera",&["image"],0..3,true);
+        // The run in its reader's hands is bounded alone: the next has the whole bound again.
+        let held=taken(&follow);
+        run_of(&plane,&schema,"camera",&["image"],0..2,true);
+        run_of(&plane,&schema,"camera",&["image"],0..2,true);
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let ended=Some(RuntimeError::Sealed);
+        assert_eq!(rest(&held),(vec![0,1,2],ended.clone()));
+        assert_eq!(rest(&taken(&follow)),(vec![0,1],ended.clone()));
+        assert!(matches!(rest(&taken(&follow)),(ordinals,Some(RuntimeError::SubscriptionOverflow {events:4,..})) if ordinals.is_empty()));
+        assert_eq!(rest(&taken(&follow)),(vec![0],ended));
+    }
+
+    #[test]
+    fn a_follower_can_let_the_runs_that_stand_go_and_be_interrupted() {
+        let (plane,schema)=(Runtime::new(),schema());
+        run_of(&plane,&schema,"camera",&["image"],0..2,true);
+        let follow=plane.follow("image",false,ReadMode::Window(4),DeliveryPolicy::Follow,Start::Current).unwrap();
+        run_of(&plane,&schema,"camera",&["image"],0..2,false);
+        assert_eq!(plane.signals()[0].history_capacity,4);
+        follow.skip().unwrap();
+        assert_eq!(plane.signals()[0].history_capacity,0,"nor is history kept for a run let go");
+        assert!(follow.next(Duration::ZERO).unwrap().is_none());
+        assert!(plane.inner.state.lock().unwrap().subscribers.is_empty());
+        plane.withdraw("camera").unwrap();
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        // A wake ends one wait, for a run or on the one taken, and takes nothing from either.
+        let long=Duration::from_secs(60);
+        follow.wake().unwrap();
+        assert!(follow.next(long).unwrap().is_none());
+        let run=follow.next(long).unwrap().unwrap();
+        assert_eq!(run.generation(),next.id);
+        follow.wake().unwrap(); follow.wake().unwrap();
+        assert!(!run.ready(long).unwrap());
+        assert_eq!(rest(&run),(vec![0],None));
+        plane.close();
+        assert!(matches!(follow.next(long),Err(RuntimeError::Closed)));
+        assert!(matches!(run.next(long),Err(RuntimeError::Closed)));
+        assert!(matches!(follow.wake(),Err(RuntimeError::Closed)));
+    }
+
+    /// A scan that asks for a new acquisition is not handed what a processor makes only then of an old one,
+    /// however many processors its source comes through.
+    #[test]
+    fn what_a_processor_is_late_to_make_of_an_old_acquisition_is_no_new_one() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let of=|owner:&str,signal:&str,source:&str,run:GenerationId| plane.begin_consuming(owner,
+            vec![Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(run),None).unwrap();
+        // Occupancy, and Frame Survival after it, on one run of the camera.
+        let judge=|camera:&Generation| {
+            let occupancy=of("occupancy","occupied","image",camera.id);
+            let survival=of("survival","survival","occupied",occupancy.id);
+            for run in [&occupancy,&survival] {plane.seal(run,json!({})).unwrap();}
+            survival.id
+        };
+        let old=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let scan=plane.follow("survival",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        let taken=|| scan.next(Duration::ZERO).unwrap().map(|run|run.generation());
+        assert_eq!((Some(judge(&old)),None),(taken(),taken()),"unasked, each run is as good as another");
+        scan.skip().unwrap();
+        judge(&old);
+        assert_eq!(taken(),None);
+        // The new acquisition is one, be it replaced by yet another before the processors come to it.
+        let new=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let read=plane.subscribe(&new,vec!["image".into()],DeliveryPolicy::Follow,Start::Current).unwrap();
+        let newer=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!([judge(&new),judge(&newer)].map(Some),[taken(),taken()]);
+        drop(read);
+        scan.skip().unwrap();
+        judge(&newer);
+        judge(&new);
+        assert_eq!(taken(),None,"nor is one that is gone");
+    }
+
+    /// What a panel derives of a run ends with it, by whatever steps, and whoever derives it need not see that end: once the
+    /// last of it is answered, with something or with nothing, or once another run stands in its place.
+    #[test]
+    fn what_is_derived_ends_with_its_source() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let derive=|owner:&str,of:&Arc<Publication>| plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],
+            json!({}),of.key(),None).unwrap();
+        let answer=|run:&Generation,of:&Arc<Publication>| plane.commit(run,&Bundle {parents:vec![of.clone()],..bundle(&schema,&[run.owner()],of.key().ordinal.unwrap())})
+            .unwrap().publications[0].clone();
+        let ended=|runs:[&Generation;3]| runs.map(|run|plane.outcome(run).unwrap().is_some());
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let first=plane.read_latest(&camera,"image").unwrap();
+        let (roi,fit)=(derive("roi",&first),derive("fit",&first));
+        let mean=answer(&roi,&first);
+        let nested=derive("nested",&mean);
+        for (run,of) in [(&fit,&first),(&nested,&mean)] {answer(run,of);}
+        let follower=plane.subscribe(&nested,vec!["nested".into()],DeliveryPolicy::Follow,Start::Next).unwrap();
+        let last=plane.commit(&camera,&bundle(&schema,&["image"],1)).unwrap().publications[0].clone();
+        plane.seal(&camera,json!({})).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[false;3],"the last shot is still to be answered");
+        let mean=answer(&roi,&last);
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,false]);
+        // Nothing came of the last shot for the fit; what is not of its source it cannot have answered.
+        assert!(matches!(plane.answered(&fit,mean.key()),Err(RuntimeError::InvalidLayout(_))));
+        plane.answered(&fit,last.key()).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,true]);
+        answer(&nested,&mean);
+        assert_eq!(rest(&follower),(vec![1],Some(RuntimeError::Sealed)),"who follows it takes the last and is told");
+        // Of a run that has ended, what is made of its last shot ends as it is made.
+        let again=derive("fit",&last);
+        answer(&again,&last);
+        assert!(plane.outcome(&again).unwrap().is_some());
+        // The next run, replaced with its last shot unanswered.
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let first=plane.read_latest(&next,"image").unwrap();
+        let roi=derive("roi",&first);
+        let nested=derive("nested",&answer(&roi,&first));
+        let fit=derive("fit",&first);
+        plane.commit(&next,&bundle(&schema,&["image"],1)).unwrap();
+        plane.seal(&next,json!({})).unwrap();
+        assert_eq!(ended([&roi,&nested,&fit]),[false;3]);
+        run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        assert_eq!(ended([&roi,&nested,&fit]),[true,false,true],"what is of the region has its last answer to make");
+    }
+
+    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
+    #[test]
+    fn what_is_derived_is_settled_once_it_is_of_what_stands() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let derive=|owner:&str,source:&str| {
+            let run=plane.signals().into_iter().find(|item|&*item.signal==source).unwrap().generation;
+            let read=plane.read_latest(&run,source).unwrap();
+            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),None).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
+            made
+        };
+        let settled=|| ["image","roi","nested"].map(|signal|plane.settled(signal));
+        assert_eq!(settled(),[true;3],"nothing of them is to come");
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        for (owner,source) in [("roi","image"),("nested","roi")] {derive(owner,source);}
+        assert_eq!(settled(),[true;3]);
+        // The next run: until it has published, and then until it has ended, what is derived is made anew.
+        let open=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        assert_eq!(settled(),[false;3]);
+        plane.seal(&open,json!({})).unwrap();
+        assert_eq!(settled(),[true;3],"it ended with nothing: what was derived before it stays");
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        derive("roi","image");
+        assert_eq!(settled(),[false;3],"its run goes on, and what is of it");
+        plane.seal(&next,json!({})).unwrap();
+        assert_eq!(settled(),[true,true,false]);
+        derive("nested","roi");
+        assert_eq!(settled(),[true;3]);
+    }
+
+    /// What a panel derives of a signal leaves with it, by whatever steps: the producer withdrawn, or started again
+    /// without that output. A result of it on its way then is told so, as when its source only began anew.
+    #[test]
+    fn what_is_derived_leaves_with_its_source() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let derive=|owner:&str,source:&Generation,signal:&str| {
+            let read=plane.read_latest(source,signal).unwrap();
+            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),None).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
+            made
+        };
+        let stand=|| {let mut names=plane.signals().into_iter().map(|item|item.signal.to_string()).collect::<Vec<_>>();names.sort();names};
+        for again in [false,true] {
+            let camera=run_of(&plane,&schema,"camera",&["image","counts"],0..1,true);
+            let shot=plane.read_latest(&camera,"image").unwrap();
+            let roi=derive("roi",&camera,"image");
+            derive("nested",&roi,"roi");
+            derive("mean",&camera,"counts");
+            let answer=|made:&Generation,name:&str|plane.commit(made,&Bundle {parents:vec![shot.clone()],..bundle(&schema,&[name],1)}).map(|_|());
+            // One its owner took back is not known, however its source stands.
+            let own=derive("own",&camera,"image");
+            plane.retire(&own).unwrap();
+            assert_eq!(answer(&own,"own"),Err(RuntimeError::UnknownGeneration));
+            // What a processor made of it is its own: it stays.
+            let processor=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(camera.id()),None).unwrap();
+            assert_eq!(stand(),["counts","image","mean","nested","occupied","roi"]);
+            if again {
+                run_of(&plane,&schema,"camera",&["counts"],0..1,true);
+                assert_eq!(stand(),["counts","mean","occupied"]);
+            } else {
+                plane.retire(&camera).unwrap();
+                assert_eq!(stand(),["occupied"]);
+            }
+            assert_eq!(answer(&roi,"roi"),Err(RuntimeError::SourceSuperseded));
+            plane.retire(&processor).unwrap();
+        }
     }
 
     /// A finite schema of `points` placements of the test event.
@@ -2556,14 +3043,13 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_is_its_sources_member_while_it_is_declared() {
-        // A processor's subscription declares it a member of its source's group from its
-        // begin, whatever its own or its source's run state: while it has no result of the
+    fn a_processor_is_its_sources_member_while_it_follows_it() {
+        // A processor that follows its source is a member of its group from its begin,
+        // whatever its own or its source's run state: while it has no result of the
         // source's newest shots -- not begun on the new run, not published, still taking a
         // replaced run's queue -- the board keeps the last shot both have; all flip together.
-        // It leaves when it is no longer declared: withdrawn with its signals (v2: a
-        // processor that ends before its source -- failed, stopped -- is), or released
-        // when it no longer follows its source (its completed run keeps its signals).
+        // It leaves when it ends before its source (v2: failed, stopped), its signals with it,
+        // or when nobody follows its source for it any more (its completed run keeps its signals).
         let plane=Runtime::new();let schema=schema();
         let declaration=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
         let of=|source:&Arc<Publication>,ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,&["occupied"],ordinal)};
@@ -2572,9 +3058,11 @@ mod tests {
         let mut shown=|camera:&Generation,occupancy:&Generation| plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),
             (occupancy.clone(),"occupied".into(),None)],&mut board).into_iter()
             .map(|read|read.map(|read|(read.shot_roots().iter().next().unwrap().0==camera.id(),read.key().ordinal.unwrap()))).collect::<Vec<_>>();
+        let follower=follow_newest(&plane,"frames");
+        let judge=|camera:&Generation|plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
         let camera=plane.begin("camera",declaration("frames"),json!({})).unwrap();
         let shot0=frame(&camera,0);
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         plane.commit(&occupancy,&of(&shot0,0)).unwrap();
         let shot1=frame(&camera,1);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
@@ -2582,7 +3070,7 @@ mod tests {
         plane.retire(&occupancy).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
         // Begun again: no result yet, the picture keeps what it shows.
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
         plane.commit(&occupancy,&of(&shot1,1)).unwrap();
@@ -2597,20 +3085,20 @@ mod tests {
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
         plane.seal(&occupancy,json!({"status":"completed"})).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
         plane.commit(&occupancy,&of(&next0,0)).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
         drop(old);
-        // No longer following its source: released, it holds no picture, and keeps its signals.
-        plane.release_route("occupancy").unwrap();
+        // Completed, and no longer following its source: it holds no picture, and keeps its signals.
+        plane.seal(&occupancy,json!({"status":"completed"})).unwrap();
+        drop(follower);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,2)),Ok((true,0))]);
         // Withdrawn (a stopped processor, a removed node): its signals leave.
         plane.withdraw("occupancy").unwrap();
         assert!(plane.signals().iter().all(|signal|signal.signal.as_ref()!="occupied"));
         assert!(matches!(plane.withdraw("occupancy"),Err(RuntimeError::UnknownGeneration)));
-        assert!(matches!(plane.release_route("occupancy"),Err(RuntimeError::UnknownGeneration)));
     }
 
     #[test]
@@ -2621,7 +3109,7 @@ mod tests {
         let plane=Runtime::new();let schema=schema();
         let camera=plane.begin("camera",vec![Declaration {signal:"frames".into(),schema:finite(&schema,300),storage:Storage::Finite}],json!({})).unwrap();
         let occupancy=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),"frames".into(),Some(camera.id())).unwrap();
+            json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         // One event pins 12 bytes; one judgement 24 (itself and its frame).
         let processor=plane.subscribe(&camera,vec!["frames".into()],DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:12},Start::Next).unwrap();
         let survival=plane.subscribe(&occupancy,vec!["occupied".into()],DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:24},Start::Next).unwrap();
@@ -2668,12 +3156,12 @@ mod tests {
         let judge=|run:&Generation,ordinal:usize| {plane.commit(run,&Bundle {parents:vec![shots[ordinal].clone()],..bundle(&schema,&["occupied"],ordinal as u64)}).unwrap();};
         let shown=|board:&mut Front,occupancy:&Generation| plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),
             (occupancy.clone(),"occupied".into(),None)],board).into_iter().map(|read|read.ok().map(|read|read.key().ordinal.unwrap())).collect::<Vec<_>>();
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         judge(&occupancy,3);
         let mut board=Front::default();
         assert_eq!(shown(&mut board,&occupancy),[Some(3),Some(3)]);
         plane.retire(&occupancy).unwrap();
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         // Behind what the board shows, the replay shows nothing new: the board keeps shot 3
         // with the judgement it had of it.
         for ordinal in 0..3 {
@@ -2684,10 +3172,69 @@ mod tests {
         assert_eq!(shown(&mut board,&occupancy),[Some(3),Some(3)]);
         // A board that never showed shot 3 shows the replay as it comes.
         let occupancy=plane.begin_consuming("survival",vec![Declaration {signal:"survival".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),"frames".into(),Some(camera.id())).unwrap();
+            json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         plane.commit(&occupancy,&Bundle {parents:vec![shots[1].clone()],..bundle(&schema,&["survival"],1)}).unwrap();
         let fresh=plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),(occupancy,"survival".into(),None)],&mut Front::default());
         assert!(fresh.iter().all(|read|read.as_ref().unwrap().key().ordinal==Some(1)));
+    }
+
+    /// Only what is made of the same signals is older or newer. A region taken from the camera's picture to a judgement
+    /// of the run before is another thing: both are shown, and nothing before them again.
+    #[test]
+    fn a_region_begun_anew_on_another_signal_is_no_older_one() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let one=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
+        // Occupancy judged both shots of the camera's first run, and follows it no more.
+        let camera=run_of(&plane,&schema,"camera",&["frames"],0..0,false);
+        let occupancy=plane.begin_consuming("occupancy",one("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
+        let judged:Vec<_>=(0..2).map(|ordinal| {
+            let shot=plane.commit(&camera,&bundle(&schema,&["frames"],ordinal)).unwrap().publications[0].clone();
+            plane.commit(&occupancy,&Bundle {parents:vec![shot],..bundle(&schema,&["occupied"],ordinal)}).unwrap().publications[0].clone()
+        }).collect();
+        for run in [&camera,&occupancy] {plane.seal(run,json!({})).unwrap();}
+        let next=run_of(&plane,&schema,"camera",&["frames"],0..1,false);
+        let shot=plane.read_latest(&next,"frames").unwrap();
+        // The panel's region, begun anew at each read of what its panel is bound to.
+        let mut last:Option<(Generation,Follower)>=None;
+        let mut region=|of:&Arc<Publication>| {
+            if let Some((run,_))=last.take() {plane.seal(&run,json!({})).unwrap();}
+            let follower=follow_newest(&plane,&of.key().signal);
+            let roi=plane.begin_derived("panel-1/roi",one("roi"),json!({}),of.key(),Some(follower.ticket())).unwrap();
+            plane.commit(&roi,&Bundle {parents:vec![of.clone()],..bundle(&schema,&["roi"],of.key().ordinal.unwrap())}).unwrap();
+            last=Some((roi.clone(),follower));
+            roi
+        };
+        let mut board=Front::default();
+        let mut shown=|source:&Generation,signal:&str,roi:Generation| plane.read_coherent_views(&[(source.clone(),signal.into(),None),(roi,"roi".into(),None)],&mut board)
+            .into_iter().map(|read|read.ok().map(|read|*read.shot_roots().iter().next().unwrap())).collect::<Vec<_>>();
+        let at=|run:&Generation,ordinal:u64|vec![Some((run.id(),ordinal+1));2];
+        assert_eq!(shown(&next,"frames",region(&shot)),at(&next,0));
+        assert_eq!(shown(&occupancy,"occupied",region(&judged[1])),at(&camera,1));
+        assert_eq!(shown(&occupancy,"occupied",region(&judged[0])),at(&camera,1),"of the same signals it does not go back");
+        assert_eq!(shown(&next,"frames",region(&shot)),at(&next,0));
+    }
+
+    /// Of a source's outputs a processor names one as the parent of a result, whichever came to it first. That says nothing
+    /// of what the result is made of: started again, what it replays is still older than what the board shows.
+    #[test]
+    fn a_replay_is_older_whichever_output_of_its_source_it_names() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let outputs=["kept","survived"];
+        let source=run_of(&plane,&schema,"occupancy",&outputs,0..0,false);
+        let shots:Vec<_>=(0..3).map(|ordinal|plane.commit(&source,&bundle(&schema,&outputs,ordinal)).unwrap().publications.clone()).collect();
+        let begin=||plane.begin_consuming("derive",vec![Declaration {signal:"rate".into(),schema:schema.clone(),storage:Storage::Latest}],
+            json!({}),"kept".into(),Some(source.id()),None).unwrap();
+        let mut board=Front::default();
+        let mut answered=|run:&Generation,ordinal:usize,named:usize| {
+            plane.commit(run,&Bundle {parents:vec![shots[ordinal][named].clone()],..bundle(&schema,&["rate"],ordinal as u64)}).unwrap();
+            plane.read_coherent_views(&[(source.clone(),"survived".into(),None),(run.clone(),"rate".into(),None)],&mut board)
+                .into_iter().map(|read|read.ok().and_then(|read|read.key().ordinal)).collect::<Vec<_>>()
+        };
+        let run=begin();
+        assert_eq!(answered(&run,2,0),[Some(2);2]);
+        plane.retire(&run).unwrap();
+        let run=begin();
+        for ordinal in 0..3 {assert_eq!(answered(&run,ordinal,1),[Some(2);2],"replaying shot {ordinal}");}
     }
 
     /// v2's stamped history: the shot time is an alternative coordinate of the
@@ -2753,21 +3300,9 @@ mod tests {
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            let retired;
-            let mut garbage = Vec::new();
-            {
-                let mut state = inner.state.lock().unwrap();
-                retired = state.subscribers.remove(&self.ticket);
-                if let Some(run) = retired.as_ref().and_then(|subscriber| subscriber.generation.and_then(|generation|state.runs.get_mut(&generation))) {
-                    run.subscribers = run.subscribers.iter().copied().filter(|id| *id != self.ticket).collect();
-                    release_demands(run,&retired.as_ref().unwrap().requests,self.ticket,&mut garbage);
-                    if retired.as_ref().unwrap().requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_))) {
-                        notify_changes(&state);
-                    }
-                }
-            }
-            drop((retired,garbage));
-        }
+        let Some(inner) = self.inner.upgrade() else { return };
+        let mut garbage = Garbage::default();
+        detach(&mut inner.state.lock().unwrap(), self.ticket, &mut garbage);
+        drop(garbage); // Large buffers are released outside the state lock.
     }
 }

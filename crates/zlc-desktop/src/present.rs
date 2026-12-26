@@ -22,7 +22,7 @@ use crate::{reply::Reply, science::Front};
 /// Whose view of the application may have changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// The workbench's sections of the live document (devices, logic, runs, the board,
+    /// The workbench's sections of the live document (devices, logic, the board,
     /// the apparatus): made again (workbench_host::decorate), then sent.
     Workbench,
     /// The live board's signal list while it has no panel (panels::Panels::decorate), then sent.

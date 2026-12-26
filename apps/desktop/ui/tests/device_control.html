@@ -11,6 +11,7 @@ import {DeviceControlView} from '../dist/views/device_control.js';
 import {Field} from '../dist/fluent/form.js';
 import {SpinBox} from '../dist/fluent/spin.js';
 import {deviceControl} from '../dist/views/device_windows.js';
+import {fieldOf} from './rows.js';
 const wait = (ms=100) => new Promise(resolve=>setTimeout(resolve,ms));
 // Headless virtual time draws no frame once the page settles: the number boxes are fitted as their next frame would.
 const fitted = async () => { await wait(); SpinBox.fit(); };
@@ -21,8 +22,9 @@ const check=async(name,test)=>{await test();results.push(name)};
 function setup({live=true,fields=[{}]}={}) {
   const calls=[];
   const ctx={latest:{type:'state'},transport:{send:cmd=>{calls.push({id:calls.length+1,...cmd});return calls.length},pending:new Map(),busyText:()=>'',lastError:'refused'}};
-  let device={instance_id:'audit',role:'audit',type_id:'test',state:'open',control:{owners:[],risk_enabled:false},fields:fields.map((f,i)=>({name:i?'power':'frequency',label:i?'Power':'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:'',...f}))};
-  const view=new DeviceControlView('audit',ctx);document.body.append(view.root);view.update(device);
+  let device={instance_id:'audit',role:'audit',type_id:'test',state:'open',form:{policy:{owners:[],risk_enabled:false}},fields:fields.map((f,i)=>({name:i?'power':'frequency',label:i?'Power':'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:'',...f}))};
+  const told=()=>({...device,fields:device.fields.map(fieldOf)});
+  const view=new DeviceControlView('audit',ctx);document.body.append(view.root);view.update(told());
   const row=(i=0)=>view.root.querySelectorAll('.control-table > div.field')[i];
   const input=(i=0)=>row(i).querySelector('input.number');
   const toggle=(i=0)=>row(i).querySelector('.control-live button').click();
@@ -30,14 +32,14 @@ function setup({live=true,fields=[{}]}={}) {
   const type=(value,i=0,event)=>{input(i).value=value;input(i).dispatchEvent(event??new Event('input',{bubbles:true}))};
   const project=(patch={},request,failed=false,readback)=>{
     device={...device,fields:device.fields.map(f=>({...f,...(patch[f.name]??{})}))};
-    ctx.latest={type:'state',devices:[device]};
-    view.update(device,request,failed,{device:'audit',readback});
+    ctx.latest={type:'state',devices:[told()]};
+    view.update(told(),request,failed,{device:'audit',readback});
   };
   const ack=(id,value,failed=false)=>{const name=calls.find(c=>c.id===id).field;project({[name]:{current:value,desired:value,current_text:String(value)}},id,failed,value)};
   const writes=()=>calls.filter(c=>c.action==='tune_device');
-  const replace=fields=>{device={...device,fields};view.update(device)};
+  const replace=fields=>{device={...device,fields};view.update(told())};
   const apply=(i=0)=>[...row(i).querySelectorAll('button')].find(b=>b.textContent==='Apply');
-  return {view,ctx,calls,row,input,toggle,type,project,ack,writes,apply,replace};
+  return {view,ctx,calls,row,input,toggle,type,project,ack,writes,apply,replace,fields:()=>device.fields};
 }
 try {
  await check('typing sends a valid value without Enter',async()=>{const t=setup();t.type('2');await wait();equal(t.writes().map(c=>c.value),[2],'typing');t.ack(1,2);t.input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));await wait();equal(t.writes().length,1,'Enter repeated the live write')});
@@ -168,14 +170,14 @@ try {
  });
  await check('removing and recreating a field cancels its previous queued edits',async()=>{
    const t=setup();t.type('2');await wait();t.type('3');await wait();
-   t.project();const spec=t.ctx.latest.devices[0].fields[0];t.replace([]);t.replace([{...spec,current:9,desired:9}]);
+   t.project();const [spec]=t.fields();t.replace([]);t.replace([{...spec,current:9,desired:9}]);
    t.project({},1,false,2);await wait();equal(t.writes().map(c=>c.value),[2],'removed row wrote');equal(t.input().value,'9','old reply touched recreated row');
  });
  await check('a failed write keeps the draft and does not retry automatically',async()=>{const t=setup();t.type('2');await wait();t.ack(1,1,true);await wait();equal(t.writes().length,1,'automatic retry');equal(t.input().value,'2','failed draft');assert(!t.apply().disabled,'manual retry disabled')});
  await check('integer fields also respond to typing',async()=>{const t=setup({fields:[{kind:'integer',allow_none:false}]});t.type('2.5');await wait();equal(t.writes().length,0,'fraction sent to integer');t.type('3');await wait();equal(t.writes().map(c=>c.value),[3],'integer typing')});
  await check('the actual control window forwards acknowledgement readback',async()=>{
    const calls=[];
-   const device={instance_id:'window',role:'RF',state:'open',fields:[{name:'frequency',label:'Frequency',kind:'number',current:1,desired:1,editable:true,live_write:true,current_text:'1'}]};
+   const device={instance_id:'window',role:'RF',state:'open',form:{policy:null},fields:[fieldOf({name:'frequency',label:'Frequency',kind:'number',current:1,desired:1,editable:true,live_write:true,current_text:'1'})]};
    const ctx={latest:{type:'state',devices:[device]},transport:{send:c=>{calls.push(c);return calls.length},pending:new Map(),post:()=>{},busyText:()=>'',lastError:''}};
    const windowView=deviceControl('window')(ctx);document.body.append(windowView.root);windowView.update({type:'state'});
    windowView.root.querySelector('.control-live button').click();
@@ -185,7 +187,7 @@ try {
  });
  await check('the control window reads again when brought forward, shown, or let go by a run -- one read at a time, drafts kept',async()=>{
    const calls=[],pending=new Map();
-   const device={instance_id:'again',role:'RF',state:'open',control:null,fields:[{name:'frequency',label:'Frequency',kind:'number',current:1,desired:1,editable:true,live_write:false,current_text:'1'}]};
+   const device={instance_id:'again',role:'RF',state:'open',form:{policy:null},fields:[fieldOf({name:'frequency',label:'Frequency',kind:'number',current:1,desired:1,editable:true,live_write:false,current_text:'1'})]};
    const ctx={latest:{type:'state',devices:[device]},transport:{send:(c,feedback)=>{calls.push(c);if(feedback)pending.set(calls.length,feedback);return calls.length},pending,post:()=>{},busyText:()=>'',lastError:''}};
    const reads=()=>calls.filter(c=>c.action==='read_device'&&c.device==='again').length;
    const answer=request=>{pending.delete(request);windowView.update({type:'state',request})};
@@ -198,8 +200,8 @@ try {
    const input=windowView.root.querySelector('input.number');input.value='5';input.dispatchEvent(new Event('input'));await wait();
    answer(2);windowView.shown();await settled();equal(reads(),3,'shown again');answer(3);
    equal(input.value,'5','a re-read replaced the draft');equal(calls.filter(c=>c.action==='tune_device').length,0,'a re-read applied the draft');
-   device.control={owners:['Scan'],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),3,'a run claiming it');
-   device.control={owners:[],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),4,'the run let it go');answer(4);
+   device.form.policy={owners:['Scan'],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),3,'a run claiming it');
+   device.form.policy={owners:[],reason:'',risk_enabled:false};windowView.update({type:'state'});equal(reads(),4,'the run let it go');answer(4);
    device.state='closed';windowView.update({type:'state'});window.dispatchEvent(new Event('focus'));windowView.shown();await settled();equal(reads(),4,'a closed device read');
    assert(calls.filter(c=>c.action==='read_device').every(c=>c.unasked),'a reading of its own asked a slow instrument for everything');
  });
@@ -270,7 +272,7 @@ try {
    const t=setup();const asked=[];let answer;
    t.ctx.transport.lastError='';
    t.ctx.transport.request=(cmd,feedback)=>{asked.push(cmd);return new Promise(resolve=>{answer=resolve})};
-   const device={instance_id:'audit',role:'audit',type_id:'test',state:'open',control:{owners:[],risk_enabled:false},fields:[{name:'frequency',label:'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:''}],commands:['audit__home','audit__stop']};
+   const device={instance_id:'audit',role:'audit',type_id:'test',state:'open',form:{policy:{owners:[],risk_enabled:false}},fields:[fieldOf({name:'frequency',label:'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:''})],commands:['audit__home','audit__stop']};
    t.view.update(device);
    const buttons=()=>[...t.view.root.querySelectorAll('.device-actions button')];
    equal(buttons().map(b=>b.textContent),['Home','Stop'],'command buttons');
@@ -315,11 +317,11 @@ try {
  });
  await check('a disconnected device keeps its rows as they stood, locked, and says why; back, they are free again',async()=>{
    const t=setup({live:false,fields:[{},{}]});t.ctx.transport.lastError='';
-   const open={instance_id:'audit',role:'audit',type_id:'test',state:'open',error:null,control:{owners:[],reason:'No active Logic uses this device',risk_enabled:false},
+   const open={instance_id:'audit',role:'audit',type_id:'test',state:'open',error:null,form:{policy:{owners:[],reason:'No active Logic uses this device',risk_enabled:false}},
      commands:['audit__home'],fields:t.view.device.fields};
    const why='Disconnected: Reconnect it in the Device Manager';
-   const away={...open,state:'disconnected',error:'OSError: no such device',control:{...open.control,reason:why},
-     fields:open.fields.map(field=>({...field,editable:false,reason:why,status:'Disconnected',severity:'warning'}))};
+   const away={...open,state:'disconnected',error:'OSError: no such device',form:{policy:{...open.form.policy,reason:why}},
+     fields:open.fields.map(field=>({...field,editable:false,reason:why,form:{...field.form,status:'Disconnected',severity:'warning'}}))};
    t.view.update(open);await fitted();
    const height=()=>t.view.root.getBoundingClientRect().height,stood=height(),sent=t.calls.length;
    const strip=()=>t.view.root.querySelector('.card.strip').textContent;

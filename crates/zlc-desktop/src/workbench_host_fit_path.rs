@@ -106,6 +106,83 @@ impl Stage {
     }
 }
 
+/// The runs the plugin host begins of a processor that follows its source are the window's once it names them: an end is
+/// told by that name, and nothing is kept of a run that ended, was lost with its process, or was never named.
+#[test]
+fn a_run_the_host_begins_is_the_windows_to_its_end() {
+    use zlc_core::dataset::{DataBlock, Validity};
+    use zlc_core::runtime::{Bundle, Declaration, Input, Storage};
+    use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
+    use zlc_core::{DType, OwnedBuffer};
+    let Some(stage) = stage() else { return };
+    let (node, frames, doubled) = (zlc_core::control::node_instance("doubler"), "@logic/camera/frames", "@logic/doubler/doubled");
+    let (one, value) = (Domain::new(vec![1], vec![], vec![]).unwrap(), Axis::new("zlc_data.scalar".into(), "value".into(), "scalar".into(),
+        Coordinates::Numeric(OwnedBuffer::from_vec(vec![0_i64]).into()), None, None, None, None).unwrap());
+    let schema = DatasetSchema::new(one.clone(), one, Domain::dense(vec![1], vec![value]).unwrap(),
+        ValueSchema::new(DType::U16, Some("count".into()), None, ValidityContract::Value).unwrap()).unwrap();
+    // A run of the source, with its first shot.
+    let camera = || {
+        let run = stage.runtime.begin("camera", vec![Declaration { signal: frames.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![7_u16]).into(), Validity::Uniform(true), None).unwrap();
+        stage.runtime.commit(&run, &Bundle { inputs: vec![Input::Event { signal: frames.into(), ordinal: 0, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
+        run
+    };
+    // The next host event: the run whose end it is, and what the window hears of it.
+    let next = || {
+        let event = stage.events.recv_timeout(Duration::from_secs(60)).expect("a host event");
+        (match &event { HostEvent::RunFinished { run, .. } => Some(run.clone()), _ => None }, stage.builtin.host_event(event))
+    };
+    let mut window = stage.builtin.clone();
+    let mut followed = |order: u64, ours: Option<&str>| loop {
+        if let Some(Event::Followed { instance, order: given, hosted }) = next().1.pop() {
+            assert_eq!((instance.as_str(), given), (node.as_str(), order));
+            if let Some(ours) = ours { window.adopt(ours, &instance, &hosted); }
+            return hosted;
+        }
+    };
+    let kept = || { let stand = stage.builtin.0.borrow(); let named = stand.runs.lock().unwrap().mapped.len(); (named, stand.unmapped.len()) };
+    stage.host.open(&node, "doubler", json!({}), json!({})).unwrap();
+    stage.host.open("echo", "test.echo", json!({}), json!({})).unwrap();
+    let order = stage.builtin.clone().follow(&RunSpec { prepared: None, node_name: "Doubler".into(), run: String::new(), node_id: "doubler".into(), instance: node.clone(),
+        type_id: "doubler".into(), values: Default::default(), source_signal: frames.into(), devices: BTreeMap::new(), device_labels: BTreeMap::new(), device_units: BTreeMap::new(),
+        shared: Default::default(), reads: Default::default(), artifacts: Default::default(), resources: Default::default(), folder: None,
+        outputs: [("doubled".to_owned(), doubled.to_owned())].into(), origin: "operator".into(), record_devices: false }).unwrap();
+    let first = camera();
+    followed(order, Some("doubler#1"));
+    assert_eq!(kept(), (1, 0));
+    stage.runtime.seal(&first, json!({})).unwrap();
+    let ended = stage.finish(&["doubler#1"], Duration::from_secs(60));
+    assert_eq!((ended["doubler#1"].0.as_str(), kept()), ("completed", (0, 0)), "{:?}", ended["doubler#1"].1);
+    // Lost with its process: it is told over as any run is, and the camera bar reads it so.
+    let second = camera();
+    followed(order, Some("doubler#2"));
+    stage.builtin.0.borrow_mut().camera = Some(("doubler#2".into(), doubled.into()));
+    assert!(stage.builtin.active());
+    assert!(stage.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+    let mut lost = false;
+    let over = loop {
+        match next().1.pop() {
+            Some(Event::Failed { instance, .. }) => lost |= instance == node,
+            Some(Event::RunFinished { run, outcome, error, .. }) => break (run, outcome, error.unwrap()["type"].clone()),
+            _ => {}
+        }
+    };
+    assert_eq!((lost, over), (true, ("doubler#2".into(), "failed".into(), json!("PluginLost"))));
+    assert_eq!((stage.builtin.active(), kept(), stage.builtin.acquisition()["state"].as_str()), (false, (0, 0), Some("error")));
+    // It goes on once it is open again; the window has given its order up meanwhile and names no run of it.
+    stage.host.open(&node, "doubler", json!({}), json!({})).unwrap();
+    stage.runtime.seal(&second, json!({})).unwrap();
+    let third = camera();
+    let nameless = followed(order, None);
+    stage.runtime.seal(&third, json!({})).unwrap();
+    loop {
+        let (ended, heard) = next();
+        if ended.as_ref() == Some(&nameless) { assert!(heard.is_empty(), "{heard:?}"); break; }
+    }
+    assert_eq!(kept(), (0, 0));
+    stage.host.shutdown();
+}
+
 fn group_variables(every: usize, axis: &str) -> Value {
     json!([{"name": "a", "publish": false, "terms": [{"of": "survival"}], "statistic": "mean", "over": ["repeat", "Site"], "by": "repeat", "every": every},
            {"name": "rabi", "terms": [{"of": "a"}], "statistic": "fit", "over": [axis], "model": "damped_sine"}])

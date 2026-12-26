@@ -89,7 +89,7 @@ export class PanelEditView {
     this.saving.update(today, name, Boolean(row.edit && row.frame));
     this.title.text = name;
     // v2: the kind, and a grid's cell kind when one is named.
-    const cell = row.controls?.find(control => control.section === "semantic" && control.name === "cell_kind")?.value;
+    const cell = row.form?.controls?.find(control => control.section === "semantic" && control.name === "cell_kind")?.value;
     const kind = `(${(row.kind || "automatic").replace("_", " ")}${typeof cell === "string" && cell ? ` · ${cell.replace("_", " ")} cells` : ""})`;
     if (this.kind.textContent !== kind) this.kind.textContent = kind;
     // v2 _snapshot_text: Signal, revision, shape, and what Save keeps.
@@ -111,14 +111,14 @@ export class PanelEditView {
     // Its selector-linked draft fields, as the draft holds them, never edited here: each of its
     // editors that manages one draws what it manages (v2: a contribution whose managed fields meet
     // the linked ones), and the form the linked fields no editor draws.
-    const linked = new Set(producer?.selector_fields ?? []);
+    const linked = new Set(producer?.form.selector_fields ?? []);
     // Its model as its Logic page draws it (nodeModel): here read only in any case.
     const model = producer ? nodeModel(producer) : { facts: null, kept: false };
     const editors = this.producerEditors.reconcile(editorModels(model.facts).filter(item => item.manages.some(name => linked.has(name))));
     if (editors.length !== this.producerDrawn.children.length || editors.some((root, index) => this.producerDrawn.children[index] !== root)) this.producerDrawn.replaceChildren(...editors);
     if (producer) this.producerEditors.update(producer, "Shown read only: Open producer to edit it", model.kept);
     const drawn = new Set(this.producerEditors.models.flatMap(model => model.manages));
-    const shown = (producer?.controls ?? []).filter(control => linked.has(control.name) && !drawn.has(control.name));
+    const shown = (producer?.form.controls ?? []).filter(control => linked.has(control.name) && !drawn.has(control.name));
     for (const [name, field] of this.producerFields) if (!shown.some(control => control.name === name)) { field.root.remove(); this.producerFields.delete(name); }
     for (const control of shown) {
       const spec = { ...control, enabled: false };

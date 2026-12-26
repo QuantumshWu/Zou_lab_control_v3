@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use zlc_core::control::Origin;
+use zlc_core::control::{NODE_INSTANCE, Origin};
+use zlc_core::rows::FORM;
 use zlc_core::runtime::{Generation, GenerationId, Runtime};
 use zlc_plugin_host::{HostEvent, Lent, PluginHost, RunRequest};
 use zlc_workbench::{Event, Host, Lane, PanelContent, Plugins, RunSpec, SerialFault, SignalInfo, TypeCatalog, Work, Workbench};
@@ -32,7 +33,7 @@ pub fn offered_signals(runtime: &Runtime, offered: &dyn Fn(&str) -> bool) -> Vec
 
 /// Every bound panel with its authored target: the accepted row's, or the
 /// target a just-added panel waits to be prepared with.
-fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String, Value>) -> Vec<PanelContent> {
+pub fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String, Value>) -> Vec<PanelContent> {
     bindings.describe().into_iter().map(|(panel, signal, window, kind)| {
         let row = accepted["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel.as_str()));
         let target = targets.get(&panel).cloned().or_else(|| row.map(|row| row["target"].clone())).unwrap_or(Value::Null);
@@ -40,8 +41,8 @@ fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String
         // v2 _panel_publisher_fields: its surface's region catalogue, then its accepted fit model's parameters (by symbol).
         let pair = |item: &Value| Some((item[0].as_str()?.to_owned(), item[1].as_str()?.to_owned()));
         let mut outputs: Vec<(String, String)> = row.and_then(|row| row["selection_outputs"].as_array()).into_iter().flatten().filter_map(pair).collect();
-        if let Some(fit) = row.map(|row| &row["fit"]).filter(|fit| fit["selected"].as_str().is_some_and(|model| !model.is_empty())) {
-            let model = fit["models"].as_array().into_iter().flatten().find(|model| model["key"] == fit["selected"]);
+        if let Some(row) = row.filter(|row| row["fit"]["selected"].as_str().is_some_and(|model| !model.is_empty())) {
+            let model = row[FORM]["models"].as_array().into_iter().flatten().find(|model| model["key"] == row["fit"]["selected"]);
             outputs.extend(model.and_then(|model| model["parameters"].as_array()).into_iter().flatten().filter_map(pair)
                 .map(|(name, symbol)| { let label = if symbol.is_empty() { name.clone() } else { symbol }; (name, label) }));
         }
@@ -161,7 +162,7 @@ pub struct Stand {
     instances: BTreeMap<String, String>,
     /// The one map between the workbench's runs and the plugin host's.
     runs: Arc<Mutex<Runs>>,
-    /// Host events of a run whose start reply has not arrived yet.
+    /// Host events of runs this side has no name for, while a start reply that may give one is on its way.
     unmapped: Vec<HostEvent>,
     /// Run directory per workbench run (artifacts must live inside it), made by the run's start.
     directories: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
@@ -404,10 +405,12 @@ impl Builtin {
         if let Some(error) = error { stand.acquisition["error"] = error["message"].clone(); }
     }
 
-    /// Ask every plugin run to stop, one still starting as soon as it has (closing the window).
+    /// Ask every plugin run to stop, one still starting as soon as it has, and let none follow its source any more
+    /// (closing the window).
     pub fn stop_all(&self) {
         let runs: Vec<(String, String)> = {
             let stand = self.0.borrow();
+            if let Some(host) = &stand.host { for node in stand.instances.keys().filter(|instance| instance.starts_with(NODE_INSTANCE)) { host.unfollow(node); } }
             let mut runs = stand.runs.lock().unwrap();
             for asked in runs.starting.values_mut() { *asked = true; }
             runs.mapped.iter().map(|(hosted, (instance, _))| (hosted.clone(), instance.clone())).collect()
@@ -435,22 +438,25 @@ impl Builtin {
         let ours = hosted.as_ref().map(|run| self.0.borrow().runs.lock().unwrap().mapped.get(run).map(|(_, ours)| ours.clone()));
         let Some(ours) = ours.map_or(Some(String::new()), |ours| ours) else {
             let mut stand = self.0.borrow_mut();
+            // With no start on its way it is a run this board does not have: one begun by an order that stood no
+            // more when it was told, already asked to stop.
+            if stand.runs.lock().unwrap().starting.is_empty() {
+                drop(stand);
+                if let HostEvent::Request { ticket, .. } = event { self.respond(ticket, Err("the run was replaced".into())); }
+                return Vec::new();
+            }
             if stand.unmapped.len() >= 1024 { stand.unmapped.remove(0); }
             stand.unmapped.push(event);
             return Vec::new();
         };
         match event {
-            HostEvent::Failed { instances, reason } => instances.into_iter().map(|instance| Event::Failed { instance, error: reason.clone() }).collect(),
-            HostEvent::Displaced { instances, reason } => instances.into_iter().map(|instance| Event::Displaced { instance, error: reason.clone() }).collect(),
+            HostEvent::Failed { instance, reason } => vec![Event::Failed { instance, error: reason }],
+            HostEvent::Displaced { instance, reason } => vec![Event::Displaced { instance, error: reason }],
+            HostEvent::Followed { instance, order, run } => vec![Event::Followed { instance, order, hosted: run }],
             HostEvent::RunReady { .. } => { self.camera_fact(&ours, "running", None); vec![Event::RunReady { run: ours }] }
             HostEvent::RunProgress { message, current, total, .. } => vec![Event::RunProgress { run: ours, message, current, total }],
             HostEvent::RunFinished { run, outcome, error, generation, .. } => {
-                self.camera_fact(&ours, if outcome == "failed" { "error" } else { "stopped" }, error.as_ref());
-                let mut stand = self.0.borrow_mut();
-                stand.runs.lock().unwrap().mapped.remove(&run);
-                stand.artifacts.retire(&ours);
-                stand.directories.lock().unwrap().remove(&ours);
-                stand.requests.retain(|request, _| !request.starts_with(&format!("{ours}:")));
+                self.over(&run, &ours, if outcome == "failed" { "error" } else { "stopped" }, error.as_ref());
                 vec![Event::RunFinished { run: ours, outcome, error, generation }]
             }
             HostEvent::Request { run: hosted, ticket, op, params, origin, lent, .. } => self.request(ours, hosted, ticket, &op, params, origin, lent),
@@ -460,6 +466,16 @@ impl Builtin {
             HostEvent::Disconnected { instance, call, error } => vec![Event::Disconnected { instance, call, error }],
             HostEvent::Reconnected { instance, changed } => vec![Event::Reconnected { instance, changed }],
         }
+    }
+
+    /// A run is over: nothing is kept for it.
+    fn over(&self, hosted: &str, ours: &str, state: &str, error: Option<&Value>) {
+        self.camera_fact(ours, state, error);
+        let mut stand = self.0.borrow_mut();
+        stand.runs.lock().unwrap().mapped.remove(hosted);
+        stand.artifacts.retire(ours);
+        stand.directories.lock().unwrap().remove(ours);
+        stand.requests.retain(|request, _| !request.starts_with(&format!("{ours}:")));
     }
 
     /// Facts held back until their run's start reply: now mappable.
@@ -614,10 +630,29 @@ impl Builtin {
         (entry.0 - 1, entry.1.clone())
     }
 
-    fn spawn(&self, name: &str, work: impl FnOnce(&PluginHost) -> Event + Send + 'static) -> Result<(), String> {
+    fn host(&self) -> Result<PluginHost, String> {
         let stand = self.0.borrow();
-        let host = stand.host.clone().ok_or_else(|| stand.missing.clone().unwrap_or_else(|| zlc_plugin_host::NOT_INSTALLED.to_owned()))?;
-        let reply = stand.reply.clone();
+        stand.host.clone().ok_or_else(|| stand.missing.clone().unwrap_or_else(|| zlc_plugin_host::NOT_INSTALLED.to_owned()))
+    }
+
+    /// `run` as the plugin host is asked for it.
+    fn run_request(&self, run: &RunSpec) -> RunRequest {
+        // A native device (the pulse board) stays claimed here, in the workbench; the
+        // plugin reaches it only through catalogue commands (pulse_run, ...), so the
+        // plugin host is handed only the plugin devices -- and of a native one only its
+        // key, `<argument>_key` as every claimed device's (a run record names the instance).
+        let (devices, native): (Vec<_>, Vec<_>) = { let stand = self.0.borrow(); run.devices.iter()
+            .map(|(argument, instance)| (argument.clone(), instance.clone())).partition(|(_, instance)| !stand.native_instances.contains_key(instance)) };
+        let keys = native.into_iter().map(|(argument, instance)| (format!("{argument}_key"), json!(instance)));
+        RunRequest { prepared: run.prepared.clone(), values: Value::Object(run.values.clone()), devices: devices.into_iter().collect(), device_labels: run.device_labels.clone(), device_units: run.device_units.clone(), shared: run.shared.clone(), reads: run.reads.clone(), origin: origin(&run.origin),
+            // Build arguments beside the values: chosen artifacts and resolved workspace resources.
+            resources: Value::Object(run.artifacts.iter().chain(&run.resources).map(|(key, value)| (key.clone(), value.clone())).chain(keys).collect()), source_signal: (!run.source_signal.is_empty()).then(|| run.source_signal.clone()),
+            run_directory: None, outputs: run.outputs.clone(), record_devices: run.record_devices }
+    }
+
+    fn spawn(&self, name: &str, work: impl FnOnce(&PluginHost) -> Event + Send + 'static) -> Result<(), String> {
+        let host = self.host()?;
+        let reply = self.0.borrow().reply.clone();
         std::thread::Builder::new().name(format!("zlc-plugin-{name}")).spawn(move || reply(work(&host))).map(|_| ()).map_err(|error| error.to_string())
     }
 }
@@ -772,18 +807,7 @@ impl Plugins for Builtin {
                 stand.acquisition = json!({"state": "starting", "produced": 0});
             }
         }
-        let (node, ours) = (run.instance.clone(), run.run.clone());
-        // A native device (the pulse board) stays claimed here, in the workbench; the
-        // plugin reaches it only through catalogue commands (pulse_run, ...), so the
-        // plugin host is handed only the plugin devices -- and of a native one only its
-        // key, `<argument>_key` as every claimed device's (a run record names the instance).
-        let (devices, native): (Vec<_>, Vec<_>) = { let stand = self.0.borrow(); run.devices.iter()
-            .map(|(argument, instance)| (argument.clone(), instance.clone())).partition(|(_, instance)| !stand.native_instances.contains_key(instance)) };
-        let keys = native.into_iter().map(|(argument, instance)| (format!("{argument}_key"), json!(instance)));
-        let mut request = RunRequest { prepared: run.prepared.clone(), values: Value::Object(run.values.clone()), devices: devices.into_iter().collect(), device_labels: run.device_labels.clone(), device_units: run.device_units.clone(), shared: run.shared.clone(), reads: run.reads.clone(), origin: origin(&run.origin),
-            // Build arguments beside the values: chosen artifacts and resolved workspace resources.
-            resources: Value::Object(run.artifacts.iter().chain(&run.resources).map(|(key, value)| (key.clone(), value.clone())).chain(keys).collect()), source_signal: (!run.source_signal.is_empty()).then(|| run.source_signal.clone()),
-            run_directory: None, outputs: run.outputs.clone(), record_devices: run.record_devices };
+        let (node, ours, mut request) = (run.instance.clone(), run.run.clone(), self.run_request(run));
         let (prepared, folder) = (run.prepared.clone(), run.folder.clone());
         let started = self.spawn("start", move |host| {
             // A Task's directory is made here, before the plugin hears of the run: its artifacts live in it.
@@ -805,7 +829,7 @@ impl Plugins for Builtin {
                     Event::RunStarted { run: ours }
                 }
                 Err(error) => {
-                    if let Some(token) = prepared { let _ = host.call(&node, "run.discard", json!({"prepared": token}), CALL); }
+                    if let Some(token) = prepared { host.discard(&node, token); }
                     runs.lock().unwrap().starting.remove(&ours);
                     directories.lock().unwrap().remove(&ours);
                     Event::RunFinished { run: ours, outcome: "failed".into(), error: Some(json!({"type": error.kind.name(), "message": error.message})), generation: None }
@@ -821,9 +845,14 @@ impl Plugins for Builtin {
     fn rename(&mut self, instance: &str, name: &str) {
         if let Some(host) = &self.0.borrow().host { host.set_node_name(instance, name); }
     }
-    fn follow(&mut self, instance: &str, signal: Option<&str>) {
-        // At once, not on a lane: it must be in place before the source's next run.begin.
-        if let Some(host) = &self.0.borrow().host { host.follow(instance, signal); }
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String> {
+        self.rename(&run.instance, &run.node_name);
+        // At once, not on a lane: it is in place before its source's next run begins.
+        self.host()?.follow(&run.instance, self.run_request(run)).map_err(|error| error.to_string())
+    }
+    fn unfollow(&mut self, instance: &str) { if let Some(host) = &self.0.borrow().host { host.unfollow(instance); } }
+    fn adopt(&mut self, run: &str, instance: &str, hosted: &str) {
+        self.0.borrow().runs.lock().unwrap().mapped.insert(hosted.to_owned(), (instance.to_owned(), run.to_owned()));
     }
     fn stop(&mut self, run: &str) {
         if self.0.borrow().camera.as_ref().is_some_and(|(camera, _)| camera == run) { self.0.borrow_mut().acquisition["state"] = json!("stopping"); }

@@ -46,10 +46,10 @@ impl RunContext {
         if unpublished && run.generation.is_some(){return Err(CallError::new(ErrorKind::Refused,"the run has already declared its outputs"));}
         Ok(run.resources.entry(key.to_owned()).or_insert(value).clone())
     }
-    fn input(&self)->Result<(Arc<Mutex<crate::native_input::CoreInput>>,Arc<std::sync::atomic::AtomicBool>),CallError>{
+    fn input(&self)->Result<(Arc<Mutex<crate::native_input::ExactInput>>,Arc<std::sync::atomic::AtomicBool>),CallError>{
         let host=self.host()?;let mut state=host.state.lock().unwrap();
         let run=Inner::run_named(&mut state,&self.instance,&self.run)?;
-        Ok((run.core_input.clone().ok_or_else(||CallError::new(ErrorKind::Invalid,"this run has no core-consumed exact input"))?,run.stop.0.clone()))
+        Ok((run.fed.core_input.clone().ok_or_else(||CallError::new(ErrorKind::Invalid,"this run has no core-consumed exact input"))?,run.stop.0.clone()))
     }
     pub fn input_next(&self,timeout:Duration,terminal_errors:bool)->Result<Option<Read>,CallError>{
         let(input,stop)=self.input()?;let answer=input.lock().unwrap().next(timeout,&stop,terminal_errors)?;
@@ -59,16 +59,14 @@ impl RunContext {
         let(input,stop)=self.input()?;let answer=input.lock().unwrap().drain(quiet,&stop);answer
     }
     pub fn input_await_new_source(&self)->Result<(),CallError>{
-        self.check_running()?;self.input()?.0.lock().unwrap().await_new_source();Ok(())
+        self.check_running()?;self.input()?.0.lock().unwrap().await_new_source()
     }
     pub fn input_generation(&self)->Result<Option<GenerationId>,CallError>{
         let input=self.input()?.0;let result=input.lock().unwrap().generation();Ok(result)
     }
-    /// Bind this exact-input subscription and begin one finite output.
+    /// Begin one finite output of a run that consumes its exact input here.
     pub fn begin_consuming_finite_output(&self,name:&str,schema:Arc<DatasetSchema>,record:Value)->Result<(Generation,Arc<str>),CallError>{
-        self.check_running()?;let host=self.host()?;
-        let ticket=self.input()?.0.lock().unwrap().ticket();
-        {let mut state=host.state.lock().unwrap();Inner::run_named(&mut state,&self.instance,&self.run)?.consumer=ticket;}
+        self.check_running()?;self.input()?;let host=self.host()?;
         let mut params=self.params();params["record"]=record;
         host.begin_outputs(&params,vec![(name.to_owned(),schema,true)])?;
         let mut state=host.state.lock().unwrap();let run=Inner::run_named(&mut state,&self.instance,&self.run)?;

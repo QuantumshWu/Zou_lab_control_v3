@@ -19,6 +19,7 @@ import {TaskConsoleView} from '../dist/views/task_console.js';
 import {PanelBoard} from '../dist/views/board.js';
 import {PanelEditView} from '../dist/views/panel_edit.js';
 import {NodeEditors} from '../dist/views/node_editors/index.js';
+import {nodeOf} from './rows.js';
 import {scanFacts} from './scan_facts.js';
 const assert=(condition,message)=>{if(!condition)throw Error(message)};
 const equal=(actual,expected,message)=>assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
@@ -39,7 +40,7 @@ const api=(tidy=null)=>({fields:[{name:'delay',label:'Delay',kind:'number',unit:
   minimum:0,maximum:1,authored:0.001,value:0.001,unavailable_reason:''}],overrides:[],parked:[],note:'',tidy});
 const model=(text,apiPart=api())=>scanFacts({editor:'scan_plan',manages:['plan','api_values'],families,host_advanced:['api:','device:','manual:'],
   ports:[freq,duration],withheld:{},unoffered:{},summary:'what the plan amounts to',problem:'',api:apiPart},JSON.parse(text).axes,text);
-const rowOf=(node,text,patch={})=>({node_id:node,name:node,type_id:'task.seamless_scan',node_kind:'task',draft_revision:1,
+const rowOf=(node,text,patch={})=>nodeOf({node_id:node,name:node,type_id:'task.seamless_scan',node_kind:'task',draft_revision:1,
   values:{plan:text,api_values:'',pulse_template:'pulse-a.json'},
   controls:[{name:'plan',label:'Plan',kind:'text',value:text},{name:'api_values',label:'API values',kind:'text',value:''}],
   source_signal:null,source_label:null,source_choices:[],device_keys:{},device_choices:{},device_labels:{},artifact_inputs:{},artifact_specs:[],
@@ -168,9 +169,9 @@ try {
    const edit=new PanelEditView('edit-panel-1','panel-1',{views:new Map(),signals:[]},command=>{sent.push(command);return sent.length},()=>{},transport);
    document.getElementById('host').append(edit.root);
    const card=()=>[...edit.root.querySelectorAll('.panel-edit-card')].find(node=>node.querySelector('.section-title')?.textContent==='Direct producer');
-   const panel={id:'edit-panel-1',kind:'curve',frame:{width:12,height:8,sequence:1},controls:[],binding:{signal:'@logic/producer/counts'},
+   const panel={id:'edit-panel-1',kind:'curve',frame:{width:12,height:8,sequence:1},form:{controls:[]},binding:{signal:'@logic/producer/counts'},
      edit:{panel:'panel-1',at_ms:0,revision:3,advanced:false,shape:[2,3],status:'frozen and ready to save'}};
-   const producer=(text,patch)=>({...rowOf('producer',text,patch),selector_fields:['plan']});
+   const producer=(text,patch)=>rowOf('producer',text,{...patch,selector_fields:['plan']});
    const update=row=>edit.update(panel,'Scan counts',[row],'C:\\data');
    update(producer(PLAN,{editor_facts:model(PLAN)}));await settle();
    assert(editor(card()),'the editor');equal(error(card()),'','no error');
@@ -187,7 +188,7 @@ try {
    editors.reconcile([old]);
    const drawn=[],root=document.createElement('div');
    editors.drawn[0].view={root,update:(row,facts,locked)=>drawn.push([row.values.x,locked])};
-   const row=(x,pending)=>({values:{x},controls:[],node_id:'n',type_id:'t',name:'n',editor_facts:old,editor_facts_pending:pending});
+   const row=(x,pending)=>nodeOf({values:{x},controls:[],node_id:'n',type_id:'t',name:'n',editor_facts:old,editor_facts_pending:pending});
    const TASK='A running task owns the console: editing is locked until it ends';
    assert(editors.update(row(1,false),''),'drawn');
    // The operator's edit is being asked again (its model of the older draft) and a Task takes the console over.

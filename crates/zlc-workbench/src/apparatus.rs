@@ -185,6 +185,8 @@ fn holds(live: &Live) -> bool { live.close_failed || matches!(live.state, LiveSt
 /// anything else as itself, both ways.
 /// Why Device Control does not tune a `derived` field: the device reports it.
 const READ_FROM_DEVICE: &str = "Read from the device";
+/// Why a field of a held device that its device does not call live-safe is not tuned.
+const NOT_LIVE: &str = "Stop the active Logic; this field is not live-writable";
 
 fn reading_text(value: &Value, unit: &str, picked: bool, step: Option<f64>) -> (String, String) {
     let number = match value {
@@ -1152,8 +1154,9 @@ impl Workbench {
     }
 
     pub(crate) fn device_opened(&mut self, id: &str, mut working_point: Value) -> bool {
+        let Some(live) = self.devices.get(id).filter(|live| live.state != LiveState::Failed) else { return false };
         // What its open says for the Init or Apply line (`note`): the local board came up over JTAG under Auto.
-        if let (Some(live), Some(note)) = (self.devices.get(id), working_point["note"].as_str().map(str::trim).filter(|note| !note.is_empty())) {
+        if let Some(note) = working_point["note"].as_str().map(str::trim).filter(|note| !note.is_empty()) {
             self.found.push(format!("{}: {note}", live.entry.role));
         }
         let Some(live) = self.devices.get_mut(id) else { return false };
@@ -1393,13 +1396,32 @@ impl Workbench {
             .and_then(|fields| fields.iter().find(|item| item["field"]["name"] == field));
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
         let live_write = row.is_some_and(|item| item["live_write"] == true);
-        self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))?;
+        let policy = self.tune_policy(id, field, live_write, live.risk.as_deref());
+        // Whether a held device's field is live-safe, and what it is coupled to, the device says with its fields: asked
+        // for them where nobody has read them, and the tune is judged by the answer (`fields_to_tune`).
+        if row.is_none() && policy.as_ref().is_err_and(|reason| reason == NOT_LIVE) {
+            if live.fields.is_some() { return Err(format!("{id} has no field {field:?}")); }
+            let call = json!({"units": live.units, "reread": false});
+            let ticket = self.ticket(Ticket::FieldsToTune { device: id.to_owned(), tune: params.clone(), request });
+            self.plugins.call(id, ticket, "fields", &call);
+            return Ok(());
+        }
+        policy.map_err(|reason| format!("{field}: {reason}"))?;
         let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
         let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
         if let Some(unit) = unit { call["unit"] = json!(unit); }
         self.plugins.call(id, ticket, "tune", &call);
         Ok(())
+    }
+
+    /// The fields a tune waited for (`tune_device`) are read: it is judged by them now, or by a reading its row has had since.
+    pub(crate) fn fields_to_tune(&mut self, id: &str, tune: &Value, request: u64, read: Result<Value, String>) {
+        let judged = read.and_then(|fields| {
+            if let Some(live) = self.devices.get_mut(id).filter(|live| live.state == LiveState::Open) { live.fields.get_or_insert(fields); }
+            self.tune_device(tune, request)
+        });
+        if let Err(error) = judged { self.replies.push((request, Err(error))); }
     }
 
     /// v2's Device Control field policy: may `field` of `id` be tuned now (else why not).
@@ -1416,7 +1438,7 @@ impl Workbench {
             .map(|claim| claim.node_name.as_str()).collect();
         if !protected.is_empty() { return Err(format!("Protected by {}", protected.join(", "))); }
         if claims.is_empty() { return Ok(()); }
-        if !live_write { return Err("Stop the active Logic; this field is not live-writable".into()); }
+        if !live_write { return Err(NOT_LIVE.into()); }
         if !risk_covers(claims.iter().map(|claim| claim.run.as_str()), risk) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
         Ok(())
     }
@@ -1435,9 +1457,9 @@ impl Workbench {
     }
 
     /// Device Control rows (WORKBENCH_COMMANDS §3.3 `TunableField`): each tunable field the
-    /// plugin read (`{field, current, live_write, device_limits, dependency_group}`) as a
-    /// Control with its readback and whether it can be tuned now.
-    /// Its readback and the device's own range are written as v2 wrote them
+    /// plugin read (`{field, current, live_write, device_limits, dependency_group}`): what it reads,
+    /// in which unit, and whether it can be tuned now (else why not); as a Control, its form.
+    /// Its readback and the device's own range are written there as v2 wrote them
     /// (`current_text`, `limits_text`: format_quantity in the row's spelling, an
     /// inexact conversion rounded after "≈ "; `current_exact`, `limits_exact`: every digit), a
     /// number with more than one spelling offers them (`units`, re-read by
@@ -1450,7 +1472,7 @@ impl Workbench {
             let live_write = item["live_write"] == true;
             let current = &item["current"];
             let values: Map<String, Value> = [(field.name.clone(), current.clone())].into_iter().collect();
-            let mut row = fields::controls(std::slice::from_ref(&field), &values, "tunable", &[]).pop()?;
+            let mut form = fields::controls(std::slice::from_ref(&field), &values, "tunable", &[]).pop()?;
             // A derived field is a reading (a stage's state): shown, never tuned.
             let policy = if field.derived { Err(READ_FROM_DEVICE.to_owned()) } else { self.tune_policy(id, &field.name, live_write, live.risk.as_deref()) };
             // Editable while a run holds the device: only the accepted risk lets it be, and the row says so where
@@ -1466,15 +1488,19 @@ impl Workbench {
             let (status, severity) = if self.device_lost(id).is_some() { ("Disconnected", "warning") } else if field.derived { ("Read only", "idle") }
                 else if policy.is_err() { ("Protected", "warning") } else if outside { ("Stands outside its bounds", "warning") } else { ("Ready", "idle") };
             let numeric = matches!(field.kind.as_str(), "float" | "int") && field.choices.is_empty();
-            for (key, value) in [("current", current.clone()), ("desired", current.clone()), ("live_write", json!(live_write)),
+            let mut row = json!({"name": field.name, "label": form["label"], "current": current, "unit": unit,
+                "editable": policy.is_ok(), "reason": policy.err().unwrap_or_default()});
+            for (key, value) in [("desired", current.clone()), ("live_write", json!(live_write)),
                 ("device_limits", item["device_limits"].clone()), ("dependency_group", item["dependency_group"].clone()),
                 ("current_text", json!(current_text)), ("current_exact", json!(current_exact)),
                 ("limits_text", json!(limits_text)), ("limits_exact", json!(limits_exact)),
                 ("units", json!(if numeric { unit_choices(unit) } else { Vec::new() })),
                 // Read in the unit the apparatus keeps for it: a window's default does not replace it.
                 ("unit_kept", json!(live.entry.units.contains_key(&field.name))),
-                ("status", json!(status)), ("severity", json!(severity)),
-                ("editable", json!(policy.is_ok())), ("reason", json!(policy.err().unwrap_or_default())), ("note", json!(note))] { row[key] = value; }
+                ("status", json!(status)), ("severity", json!(severity)), ("note", json!(note))] { form[key] = value; }
+            // Said once, by the row itself.
+            if let Some(form) = form.as_object_mut() { form.retain(|key, _| row.get(key).is_none()); }
+            row[crate::FORM] = form;
             Some(row)
         }).collect())
     }
@@ -1579,7 +1605,6 @@ impl Workbench {
         json!({
             "path": self.apparatus.path, "dirty": self.apparatus.dirty(), "unread": self.apparatus.unread,
             "simulation": self.apparatus.simulation,
-            "types": self.catalog.devices().map(crate::TypeDescriptor::summary).collect::<Vec<_>>(),
             "unavailable": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>(),
             "templates": self.catalog.templates.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
             "discovered": self.apparatus.discovered.iter().map(Find::tree).collect::<Vec<_>>(),
@@ -1601,6 +1626,9 @@ impl Workbench {
                     }).or_else(|| (busy > 0).then(|| "applying device changes".to_owned())).map(|words| words + &finding) },
         })
     }
+
+    /// Device types for the Device Manager's Add and each row's Type.
+    pub(crate) fn device_types(&self) -> Vec<Value> { self.catalog.devices().map(crate::TypeDescriptor::summary).collect() }
 
     pub(crate) fn device_rows(&self) -> Vec<Value> {
         let mut ids: Vec<&str> = self.apparatus.draft.iter().map(|entry| entry.instance_id.as_str()).collect();
@@ -1631,7 +1659,6 @@ impl Workbench {
                 "family": kind.map(|item| item.family.as_str()).unwrap_or("Unavailable"),
                 "label": kind.map(crate::TypeDescriptor::label).unwrap_or(&entry.type_id),
                 "parameters": entry.parameters,
-                "controls": descriptor.map(|item| fields::controls(&item.parameters, &entry.parameters, "device", &[])).unwrap_or_default(),
                 "state": state, "pending": pending, "error": live.and_then(|live| live.error.clone()),
                 // Opening, its blank settings being found first (Init's resolve phase).
                 "resolving": live.is_some_and(|live| live.resolving),
@@ -1640,14 +1667,13 @@ impl Workbench {
                 "reconnecting": live.is_some_and(|live| live.reconnecting),
                 // Serial ports its open or search found refused by their driver: each offers its USB device's restart.
                 "refused_ports": self.refused_ports(id),
-                "working_point": live.map(|live| live.working_point.clone()).unwrap_or(Value::Null),
+                // What the open device says of itself: its maker, model, serial number, firmware.
+                "device_info": live.map(|live| live.working_point["device_info"].clone()).unwrap_or(Value::Null),
                 "claimed_by": claims,
                 "physical_outputs": kind.map(|item| item.physical_outputs.iter().map(|output| json!({"name": output.name})).collect::<Vec<_>>()).unwrap_or_default(),
-                "control_window": kind.map(|item| item.control_window.as_str()).unwrap_or(""),
                 "commands": if matches!(state, "open" | "disconnected") { kind.map(|item| item.commands.iter().filter_map(|command| command["name"].as_str())
                     .map(|name| zlc_core::control::tool_name(id, name)).collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() },
                 "fields": live.and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(id, live, read))),
-                "control": live.filter(|live| live.fields.is_some()).map(|live| self.control_policy(id, live)),
                 // Accepted for the run that holds the device now: a risk taken for a run that has ended covers nothing.
                 "risk_accepted": live.is_some_and(|live| risk_covers(self.claims_on(id).iter().map(|claim| claim.run.as_str()), live.risk.as_deref())),
                 // Remote on (v2's switch); `remote`: where a device another computer publishes is.
@@ -1656,6 +1682,12 @@ impl Workbench {
                 "remote": live.map(|live| live.working_point["remote"].clone()).unwrap_or(Value::Null),
                 // Who holds the board of this computer's own pulse server while another of its clients does (its `held_by` fact).
                 "held_by": live.map(|live| live.working_point["facts"]["held_by"].clone()).unwrap_or(Value::Null),
+                // Its settings page, and Device Control's window and policy line.
+                crate::FORM: {
+                    "controls": descriptor.map(|item| fields::controls(&item.parameters, &entry.parameters, "device", &[])).unwrap_or_default(),
+                    "control_window": kind.map(|item| item.control_window.as_str()).unwrap_or(""),
+                    "policy": live.filter(|live| live.fields.is_some()).map(|live| self.control_policy(id, live)),
+                },
             })
         }).collect()
     }

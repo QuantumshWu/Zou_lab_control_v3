@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::mcp::{self, ToolOutput};
+
 /// Where this checkout's running instruments record their endpoints (and keep the MCP token): `<checkout>\.local\mcp`.
 pub fn records_directory() -> PathBuf { zlc_core::checkout::local("mcp") }
 
@@ -158,6 +160,9 @@ pub struct Proxy {
 
 const RELEASED: &str = "No operation was replayed; read the experiment's state before retrying a write.";
 
+/// JSON-RPC's code for what no other says.
+const FAILED: i64 = -32603;
+
 impl Proxy {
     pub fn new(directories: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static, notify: Arc<dyn Fn(&Value) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self { directories: Box::new(directories), client: Mutex::new("mcp-client".into()), attached: Mutex::new(None), generation: Arc::new(AtomicU64::new(0)),
@@ -234,12 +239,13 @@ impl Proxy {
         });
     }
 
-    fn forward(&self, method: &str, params: &Value) -> Result<Value, String> {
+    /// What the attached experiment answers, its refusal (code, words) as it gave it.
+    fn forward(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         let (record, session) = {
             let attached = self.attached.lock().unwrap();
             match attached.as_ref() {
                 Some(attached) => (attached.record.clone(), attached.session.clone()),
-                None => { drop(attached); self.connect(None)?; return self.forward(method, params); }
+                None => { drop(attached); self.connect(None).map_err(|error| (FAILED, error))?; return self.forward(method, params); }
             }
         };
         // A wait answers when it is done: give it its own time and some.
@@ -248,8 +254,11 @@ impl Proxy {
         self.forwarding.fetch_add(1, Ordering::AcqRel);
         let result = post(&record, Some(&session), &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}), Duration::from_secs_f64(seconds));
         self.forwarding.fetch_sub(1, Ordering::AcqRel);
-        let (_, reply) = result.map_err(|error| format!("The experiment connection is closed ({error}); connect again, then read its state. {RELEASED}"))?;
-        match reply.get("error") { Some(error) => Err(error["message"].as_str().unwrap_or("error").to_owned()), None => Ok(reply["result"].clone()) }
+        let (_, mut reply) = result.map_err(|error| (FAILED, format!("The experiment connection is closed ({error}); connect again, then read its state. {RELEASED}")))?;
+        match reply.get("error") {
+            Some(error) => Err((error["code"].as_i64().unwrap_or(FAILED), error["message"].as_str().unwrap_or("error").to_owned())),
+            None => Ok(reply["result"].take()),
+        }
     }
 
     /// One client message to its reply (None for notifications).
@@ -261,39 +270,32 @@ impl Proxy {
             "initialize" => {
                 if let Some(name) = params["clientInfo"]["name"].as_str() { *self.client.lock().unwrap() = name.to_owned(); }
                 Ok(json!({"protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                          "capabilities": {"tools": {"listChanged": true}},
+                          "capabilities": mcp::capabilities(),
                           "serverInfo": {"name": "zlc-mcp", "version": env!("CARGO_PKG_VERSION")},
                           "instructions": format!("{} This connection reaches the experiments running on this computer: \
                               list_connections names them, connect attaches to one (with one running, the first call attaches by itself). \
                               If none is running yet, keep this connection and connect after starting one.", crate::catalog::instructions())}))
             }
-            "ping" => Ok(json!({})),
+            // Before an experiment is attached, its own alone; a change of the list is told once one is.
             "tools/list" => {
                 let mut tools = self.tools();
-                if let Ok(remote) = self.forward("tools/list", &json!({})) { tools.extend(remote["tools"].as_array().cloned().unwrap_or_default()); }
+                if let Ok(attached) = self.forward(method, &json!({})) { tools.extend(attached["tools"].as_array().cloned().unwrap_or_default()); }
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => Ok(self.call(&params)),
-            "prompts/list" => Ok(self.forward("prompts/list", &json!({})).unwrap_or_else(|_| json!({"prompts": []}))),
-            "prompts/get" => self.forward("prompts/get", &params).map_err(|error| (-32602, error)),
+            "resources/read" => self.forward(method, &params),
             _ if method.starts_with("notifications/") => return None,
-            _ => Err((-32601, format!("method not found: {method}"))),
+            _ => mcp::fixed(method, &params),
         };
-        let id = id?;
-        Some(match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err((code, text)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
-        })
+        Some(mcp::answered(id?, result))
     }
 
     fn call(&self, params: &Value) -> Value {
-        let answer = |value: Value| json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()}],
-                                           "structuredContent": value, "isError": false});
-        let failed = |text: String| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        let own = |answer: Result<Value, String>| mcp::tool_result(answer.map(|json| ToolOutput { json, png: None }));
         match params["name"].as_str().unwrap_or("") {
-            "list_connections" => answer(json!({"connections": self.connections().into_iter().map(|(_, row)| row).collect::<Vec<_>>()})),
-            "connect" => match self.connect(params["arguments"]["connection"].as_str()) { Ok(row) => answer(row), Err(error) => failed(error) },
-            _ => match self.forward("tools/call", params) { Ok(result) => result, Err(error) => failed(error) },
+            "list_connections" => own(Ok(json!({"connections": self.connections().into_iter().map(|(_, row)| row).collect::<Vec<_>>()}))),
+            "connect" => own(self.connect(params["arguments"]["connection"].as_str())),
+            _ => self.forward("tools/call", params).unwrap_or_else(|(_, error)| own(Err(error))),
         }
     }
 }
@@ -334,7 +336,7 @@ pub fn client_config(client: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::{self, Host, ToolOutput};
+    use crate::mcp::Host;
     use zlc_core::control::Origin;
 
     /// One experiment: it names its workspace in every reply.
@@ -344,6 +346,9 @@ mod tests {
             Ok(ToolOutput { json: json!({"bench": self.0, "tool": name, "origin": origin.to_string()}), png: None })
         }
         fn identity(&self) -> Value { json!({"workspace": self.0}) }
+        fn signal_archive(&self, read: &crate::catalog::ReadSignal) -> Result<Vec<u8>, String> {
+            if read.signal == "x" { Ok(self.0.as_bytes().to_vec()) } else { Err(format!("{} has not published", read.signal)) }
+        }
     }
 
     fn record(directory: &Path, server: &mcp::Server, workspace: &str) -> String {
@@ -376,13 +381,20 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
         assert!(listed.as_array().unwrap().iter().all(|row| row["live"] == true && row.get("token").is_none()));
         assert!(!directory.join("connection-1-1.json").exists(), "the ended instrument's record is removed");
-        // Two are running: a call needs a choice first.
+        // Two are running: a call needs a choice first; what there is to ask for is told already.
         assert!(call(&proxy, "get_state", json!({}))["content"][0]["text"].as_str().unwrap().contains("Several experiments"));
+        let asked = |method: &str| proxy.handle(&json!({"jsonrpc": "2.0", "id": 4, "method": method})).unwrap()["result"].clone();
+        assert!(!asked("prompts/list")["prompts"].as_array().unwrap().is_empty());
+        assert_eq!(asked("resources/templates/list")["resourceTemplates"].as_array().unwrap().len(), 1);
         let attached = call(&proxy, "connect", json!({"connection": file_b}));
         assert_eq!(attached["structuredContent"]["workspace"], "C:/lab/b");
         assert!(notes.lock().unwrap().iter().any(|note| note["method"] == "notifications/tools/list_changed"));
         let state = call(&proxy, "get_state", json!({}))["structuredContent"].clone();
         assert_eq!((state["bench"].clone(), state["origin"].clone()), (json!("C:/lab/b"), json!("remote client 'assistant'")));
+        // A signal's data, and why there is none, come from the experiment as it gives them.
+        let read = |uri: &str| proxy.handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}})).unwrap();
+        assert_eq!(read("zlc://signal/x")["result"]["contents"][0]["blob"], mcp::base64(b"C:/lab/b"));
+        assert_eq!((read("zlc://signal/y")["error"]["code"].clone(), read("zlc://signal/y")["error"]["message"].clone()), (json!(-32002), json!("y has not published")));
         let tools = proxy.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap()["result"]["tools"].clone();
         let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.starts_with(&["list_connections", "connect"]) && names.contains(&"get_state"));

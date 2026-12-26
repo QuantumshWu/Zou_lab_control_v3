@@ -9,6 +9,7 @@
 // Headless virtual time draws no frames: a frame here is the next task, as the page's own frames would come.
 import { Shell } from '../dist/shell.js';
 import { deviceControl, deviceLog } from '../dist/views/device_windows.js';
+import { fieldOf } from './rows.js';
 window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
 const wait = (ms = 100) => new Promise(resolve => setTimeout(resolve, ms));
 const assert = (condition, message) => { if (!condition) throw Error(message); };
@@ -36,7 +37,7 @@ function open({ factory = deviceControl('rf'), refuse = null, shared = false, re
     post(command) { sent.push({ id: 0, ...command }); },
     request(command) { sent.push(command); return Promise.resolve({ lines: ['opened'] }); },
   };
-  const row = withFields => ({ instance_id: 'rf', role: 'RF', state: 'open', control: { owners: [], reason: '', risk_enabled: false }, ...(withFields ? { fields: fields(units) } : {}) });
+  const row = withFields => ({ instance_id: 'rf', role: 'RF', state: 'open', form: { policy: { owners: [], reason: '', risk_enabled: false } }, ...(withFields ? { fields: fields(units).map(fieldOf) } : {}) });
   const shell = new Shell(transport, factory);
   const say = state => { if (state.request !== undefined) { pending.delete(state.request); transport.lastError = state.error ?? ''; } shell.accept(state); shell.status(); };
   /** The host answers the read `id` (in the units it asked for), or refuses it. */

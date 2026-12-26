@@ -14,6 +14,7 @@ use zlc_core::{AnyBuffer, Complex128, Complex64, DType, F16, OwnedBuffer};
 use crate::error::{ArchiveError, Result};
 use crate::json::{py_repr, py_repr_names, py_repr_str, Json};
 use crate::figure::Members;
+use crate::npdtype::numeric_size;
 use crate::npy::{NpyArray, NpyData, NpyType};
 use crate::tree::{canonical_text, exact_mapping, integer, schema_from_tree, schema_tree};
 
@@ -161,6 +162,17 @@ pub(crate) fn materialize(source: &Source) -> Planes {
             Planes { schema: schema.clone(), values: values.finish(), mark, sigma: sigma.map(OwnedBuffer::from_vec), placements }
         }
     }
+}
+
+/// The bytes `materialize` holds of a dataset, its planes laid out whole.
+pub fn materialized_bytes(source: &Source) -> usize {
+    let schema = source.schema();
+    let (mask, sigma) = match source {
+        Source::Dense(block) => (matches!(block.validity(), Validity::Mask(_)), block.sigma().is_some()),
+        Source::Placed { segments, .. } => (true, segments.iter().any(|(_, block)| block.sigma().is_some())),
+    };
+    schema.value_len().saturating_mul(numeric_size(schema.dtype()) + if sigma { size_of::<f64>() } else { 0 })
+        .saturating_add(if mask { schema.component_mask_len() } else { 0 })
 }
 
 /// A dataset's complete planes (`DataBlock.materialize()`): values in its

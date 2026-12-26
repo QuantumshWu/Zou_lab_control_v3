@@ -17,7 +17,7 @@ import {
   type FieldSpec, type Value, heldNote, showHeld,
 } from "../fluent/index.js";
 import { queueStatus, type ViewContext } from "../shell.js";
-import type { DeviceRow, TunableField } from "../workbench.js";
+import type { DeviceRow, FieldRow, TunableField } from "../workbench.js";
 
 /** How long a live field waits after an edit before it tunes (v2: 75 ms). */
 const LIVE_DELAY_MS = 75;
@@ -54,6 +54,8 @@ type Row = {
 /** Device limits' tooltip: what the column is. */
 const LIMITS_TIP = "The instrument's own range for this field; the editable window is the tighter of it and the bench policy";
 
+/** A field as its row draws it: what the state's row says and that row's form, as one. */
+const tunable = ({ form, ...said }: FieldRow): TunableField => ({ ...form, ...said });
 /** A draft the field's bounds admit (a whole number for an integer field). */
 const within = (value: Value | undefined, spec: TunableField): boolean => typeof value === "number"
   && (spec.minimum == null || value >= spec.minimum) && (spec.maximum == null || value <= spec.maximum) && (spec.kind !== "integer" || Number.isInteger(value));
@@ -135,13 +137,13 @@ export class DeviceControlView {
     const completed = this.active?.request === request ? this.active : null;
     if (completed) { this.active = null; completed.row.tuning = null; }
     // The owners by the names the console calls them; the policy's reason under them.
-    const control = device.control;
-    this.owner.textContent = `Owner: ${control?.owners.length ? control.owners.join(", ") : "none"}`;
+    const policy = device.form.policy;
+    this.owner.textContent = `Owner: ${policy?.owners.length ? policy.owners.join(", ") : "none"}`;
     this.sayReason();
     setChecked(this.risk, Boolean(device.risk_accepted));
-    this.risk.disabled = !control?.risk_enabled;
+    this.risk.disabled = !policy?.risk_enabled;
     this.showActions(device.commands ?? []);
-    const fields: TunableField[] = device.fields ?? [];
+    const fields = (device.fields ?? []).map(tunable);
     const byReason = new Map<string, string[]>();
     for (const field of fields) if (!field.editable && field.reason) byReason.set(field.reason, [...(byReason.get(field.reason) ?? []), field.label || field.name]);
     this.sharedReasons = new Set([...byReason].filter(([, rows]) => rows.length > 1).map(([reason]) => reason));
@@ -233,7 +235,7 @@ export class DeviceControlView {
     this.status();
     this.drain();
     // A run that held the device let it go: what it moved is back, or wherever it left it.
-    const held = Boolean(control?.owners.length);
+    const held = Boolean(policy?.owners.length);
     if (this.held && !held) this.reread();
     this.held = held;
     // Opened while the device was disconnected, the page read nothing yet.
@@ -265,7 +267,7 @@ export class DeviceControlView {
   private sayReason(): void {
     const transport = this.ctx.transport;
     const refused = !this.device?.fields && this.reading !== -1 && !transport.pending.has(this.reading) && transport.lastError;
-    this.reason.textContent = refused ? `The device was not read: ${transport.lastError}` : this.device?.control?.reason ?? "Reading the device…";
+    this.reason.textContent = refused ? `The device was not read: ${transport.lastError}` : this.device?.form.policy?.reason ?? "Reading the device…";
   }
 
   status(): void {

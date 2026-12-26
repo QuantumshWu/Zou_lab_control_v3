@@ -9,7 +9,7 @@ use zlc_core::{store::Snapshot,
     runtime::{Bundle, Declaration, Generation, ImportedRun, Input, Read, Runtime, Storage}};
 
 use crate::panels::PanelInput;
-use crate::record::Record;
+use crate::record::{PlayedPulse, Record};
 
 static NEXT_ARCHIVE: AtomicU64 = AtomicU64::new(1);
 
@@ -37,7 +37,7 @@ fn dataset_segment(key: &str, index: usize) -> String {
 /// An opened Figure's saved metadata: one, whatever the number of its datasets. Drawing and
 /// working with its panels never touch it. What the viewer's record tabs show of it is built
 /// when they are first looked at, a descendant's saved history when one is saved.
-pub struct SavedRecord { info: Value, lineage: zlc_archive::SavedLineage, read: OnceLock<Record>, asked: AtomicBool }
+pub struct SavedRecord { path: String, info: Value, lineage: zlc_archive::SavedLineage, read: OnceLock<Record>, asked: AtomicBool }
 
 impl SavedRecord {
     fn read(&self) -> &Record {
@@ -50,6 +50,31 @@ impl SavedRecord {
             Ok(None) => crate::record::describe(&self.info),
             Err(error) => crate::record::unreadable(&self.info, &error.message),
         })
+    }
+    /// Read it on a thread of its own, unless something has; `done` is called once it is there.
+    pub fn when_read(self: &Arc<Self>, done: impl FnOnce() + Send + 'static) {
+        let saved = self.clone();
+        std::thread::spawn(move || { saved.read(); done(); });
+    }
+}
+
+/// What `open_recorded_pulse` finds in the records of the open Figures: its pulse, or a record that has to be read
+/// before that can be told.
+pub enum Played<'a> { Pulse(&'a PlayedPulse), Unread(&'a Arc<SavedRecord>) }
+
+/// The pulse of this `key` among those the Figures' runs played; without a key, the only one: several runs may have
+/// played it, and several Figures be of them.
+pub fn played<'a>(figures: &[&'a Arc<SavedRecord>], key: Option<&str>) -> Result<Played<'a>, String> {
+    let all = || figures.iter().flat_map(|figure| figure.read.get().into_iter().flat_map(|record| &record.pulses).map(|pulse| (figure.path.as_str(), pulse)));
+    if let Some((_, pulse)) = all().find(|(_, pulse)| Some(pulse.key.as_str()) == key) { return Ok(Played::Pulse(pulse)); }
+    if let Some(unread) = figures.iter().find(|figure| figure.read.get().is_none()) { return Ok(Played::Unread(unread)); }
+    let mut pulses: Vec<(&str, &PlayedPulse)> = Vec::new();
+    for (figure, pulse) in all() { if !pulses.iter().any(|(_, known)| known.tree == pulse.tree) { pulses.push((figure, pulse)); } }
+    let asked = key.map_or_else(|| "Name the pulse by its key".to_owned(), |key| format!("The open Figures' runs played no pulse {key:?}"));
+    match (key, &pulses[..]) {
+        (None, [(_, pulse)]) => Ok(Played::Pulse(pulse)),
+        (_, []) => Err("The open Figures' runs played no pulse".into()),
+        _ => Err(format!("{asked}: they played {}", pulses.iter().map(|(figure, pulse)| format!("{:?} ({}, in {figure})", pulse.key, pulse.name)).collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -99,7 +124,6 @@ pub struct MountedItem {
 
 pub struct MountedArchive {
     runtime: Runtime,
-    path: String,
     items: Vec<MountedItem>,
     saved: Arc<SavedRecord>,
     /// How its datasets read in the Data chooser.
@@ -142,8 +166,8 @@ impl MountedArchive {
         let sections = &decoded.info["sections"];
         if !sections.get("source").is_none_or(Value::is_object) { return Err("Imported Figure source must be an object".into()); }
         let label = crate::record::label(&sections["source"]);
-        let saved = Arc::new(SavedRecord { info: decoded.info, lineage: decoded.lineage, read: OnceLock::new(), asked: AtomicBool::new(false) });
-        let mut mounted = Self { runtime, path: decoded.path, items: Vec::new(), saved, label };
+        let saved = Arc::new(SavedRecord { path: decoded.path, info: decoded.info, lineage: decoded.lineage, read: OnceLock::new(), asked: AtomicBool::new(false) });
+        let mut mounted = Self { runtime, items: Vec::new(), saved, label };
         let single_dataset = prepared.len() == 1;
         for (index, ((item, kind, window), panel)) in prepared.into_iter().zip(panel_ids).enumerate() {
             // Each dataset is its own sealed producer, as in v2. Independent
@@ -154,7 +178,7 @@ impl MountedArchive {
             if mounted.items.iter().any(|mounted| mounted.signal == signal) { signal = format!("{FIGURE_SIGNALS}{serial}/dataset-{}", index + 1).into(); }
             let overlay_signal: Option<Arc<str>> = item.overlay_plane.as_ref()
                 .map(|_| format!("{signal}/overlay").into());
-            let mut metadata = json!({"operation":"figure-import", "archive":mounted.path, "dataset":item.key});
+            let mut metadata = json!({"operation":"figure-import", "archive":mounted.path(), "dataset":item.key});
             if let Some(geometry) = mounted.saved.info["sections"][SAVED_GEOMETRIES].get(&item.key) {
                 metadata[SAVED_GEOMETRIES] = geometry.clone();
             } else if !single_dataset {
@@ -232,16 +256,18 @@ impl MountedArchive {
     pub fn label(&self, signal: &str) -> Option<&str> {
         (!self.label.is_empty() && self.items.iter().any(|item| &*item.signal == signal)).then_some(self.label.as_str())
     }
-    pub fn path(&self) -> &str { &self.path }
+    pub fn path(&self) -> &str { &self.saved.path }
     /// The record, when something has already read it.
     pub fn record_if_read(&self) -> Option<&Record> { self.saved.read.get() }
     /// The record, read here if nothing has yet.
+    #[cfg(test)]
     pub fn record(&self) -> &Record { self.saved.read() }
+    pub fn saved(&self) -> &Arc<SavedRecord> { &self.saved }
     /// Read the record on a thread of its own, once; `done` is told when it can be shown.
     pub fn read_record(&self, done: impl FnOnce(Arc<SavedRecord>) + Send + 'static) {
         if self.saved.asked.swap(true, Ordering::Relaxed) { return; }
         let saved = self.saved.clone();
-        std::thread::spawn(move || { saved.read(); done(saved); });
+        self.saved.when_read(move || done(saved));
     }
     /// Whether this archive is the one that `saved` is the record of.
     pub fn holds(&self, saved: &Arc<SavedRecord>) -> bool { Arc::ptr_eq(&self.saved, saved) }
@@ -258,5 +284,73 @@ impl MountedArchive {
 impl Drop for MountedArchive {
     fn drop(&mut self) {
         for item in &self.items { let _ = self.runtime.retire(&item.generation); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(path: &str, source: Value, root: Value, nodes: Vec<Value>) -> Arc<SavedRecord> {
+        let info = json!({"members": {}, "sections": {"plot": {}, "source": source, "lineage": {"root": root, "device_settings": [], "nodes": nodes}}});
+        Arc::new(SavedRecord { path: path.into(), info, lineage: Default::default(), read: OnceLock::new(), asked: AtomicBool::new(false) })
+    }
+    /// A Figure of runs that played these pulses (a sequence number and a name each), each made of the one before it.
+    fn figure(path: &str, pulses: &[(u64, &str)]) -> Arc<SavedRecord> {
+        let nodes: Vec<Value> = pulses.iter().enumerate().map(|(index, (sequence, name))| json!({"id": format!("event-{sequence}"), "event_record": {},
+            "parents": index.checked_sub(1).map(|before| format!("event-{}", pulses[before].0)).into_iter().collect::<Vec<_>>(), "signals": ["@logic/camera/frames"],
+            "event": {"generation": "g", "sequence": sequence, "stream": "camera"}, "record": {"node": "camera", "named_devices": {"sequencer": "sequencer"},
+                "device_snapshots": {"sequencer": {"pulse": {"name": name}}}}})).collect();
+        let root = nodes.last().map_or(Value::Null, |node| node["id"].clone());
+        saved(path, json!({}), root, nodes)
+    }
+    /// A Figure a Task saved itself, of a run that played this pulse: its record names no event.
+    fn task_figure(path: &str, pulse: &str) -> Arc<SavedRecord> {
+        let figure = saved(path, json!({"artifact": "report", "run_record": {"node": "calibration", "named_devices": {"sequencer": "sequencer"},
+            "device_snapshots": {"sequencer": {"pulse": {"name": pulse}}}}}), Value::Null, Vec::new());
+        figure.read();
+        figure
+    }
+
+    /// `open_recorded_pulse` reads what it needs itself: whoever asks has looked at no record.
+    #[test]
+    fn a_recorded_pulse_is_found_once_the_figures_record_is_read() {
+        let (one, two) = (figure("one.npz", &[(7, "imaging")]), figure("two.npz", &[(8, "cooling"), (9, "probe")]));
+        let name = |figures: &[&Arc<SavedRecord>], key: Option<&str>| match played(figures, key) {
+            Ok(Played::Pulse(pulse)) => Ok(pulse.name.clone()), Ok(Played::Unread(_)) => Ok("unread".into()), Err(error) => Err(error) };
+        assert_eq!(name(&[&one], None).unwrap(), "unread");
+        let (sender, told) = std::sync::mpsc::channel();
+        one.when_read(move || sender.send(()).unwrap());
+        told.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(name(&[&one], None).unwrap(), "imaging", "the only one there is needs no key");
+        assert_eq!(name(&[&one, &one], None).unwrap(), "imaging", "one Figure twice is one Figure");
+        // The other's record is read only where the answer may be in it.
+        assert_eq!(name(&[&one, &two], Some("camera:7:g:sequencer")).unwrap(), "imaging");
+        assert_eq!(name(&[&one, &two], Some("camera:9:g:sequencer")).unwrap(), "unread");
+        two.read();
+        assert_eq!(name(&[&one, &two], Some("camera:9:g:sequencer")).unwrap(), "probe");
+        let several = name(&[&two], None).unwrap_err();
+        assert!(several.contains("\"camera:8:g:sequencer\" (cooling, in two.npz), \"camera:9:g:sequencer\" (probe, in two.npz)"), "{several}");
+        assert!(name(&[&one], Some("x")).unwrap_err().contains("no pulse \"x\": they played \"camera:7:g:sequencer\""));
+        let none = figure("none.npz", &[]);
+        none.read();
+        assert_eq!(name(&[&none], None).unwrap_err(), "The open Figures' runs played no pulse");
+        assert!(name(&[], None).is_err());
+    }
+
+    /// The pulses of two runs of one Task are two, though its Figures name neither run; the same pulse is one, whoever played it.
+    #[test]
+    fn a_recorded_pulse_is_not_taken_for_another_runs() {
+        let (first, second, third) = (task_figure("first.npz", "imaging"), task_figure("second.npz", "cooling"), task_figure("third.npz", "imaging"));
+        let name = |figures: &[&Arc<SavedRecord>], key: Option<&str>| match played(figures, key)? {
+            Played::Pulse(pulse) => Ok(pulse.name.clone()), Played::Unread(_) => Err("unread".to_owned()) };
+        let refused = name(&[&first, &second, &third], None).unwrap_err();
+        let keys = [&first, &second].map(|figure| figure.read().pulses[0].key.clone());
+        assert_eq!(refused, format!("Name the pulse by its key: they played {:?} (imaging, in first.npz), {:?} (cooling, in second.npz)", keys[0], keys[1]));
+        assert_eq!(keys.map(|key| name(&[&first, &second], Some(&key)).unwrap()), ["imaging", "cooling"]);
+        assert_eq!(name(&[&first, &third], None).unwrap(), "imaging");
+        let played = figure("scan.npz", &[(7, "imaging")]);
+        played.read();
+        assert_eq!(name(&[&first, &played], None).unwrap(), "imaging");
     }
 }

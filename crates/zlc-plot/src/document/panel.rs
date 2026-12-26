@@ -36,6 +36,7 @@ pub(crate) struct Panel<R> {
     pub initial_overlay: Option<Option<Arc<ImagePointOverlay>>>,
     /// The point layer the read being resolved carries (a live image's).
     pub read_overlay: Option<Option<Arc<ImagePointOverlay>>>,
+    /// `key in fit_outputs`: the host has a fit of it.
     pub fit_output: bool,
     pub manual_fits: Vec<Effect<R>>,
 }
@@ -72,7 +73,7 @@ impl<R: DocumentRead> FigureDocument<R> {
         Panel {
             session: self.sessions.get(&key).cloned(), input: self.inputs.get(&key).cloned(), status: self.panel_status.get(&key).cloned(),
             source: self.panel_sources.get(&key).cloned(), configured: self.configurations.get(&key).cloned(), staged: self.staged.get(&key).cloned(),
-            initial_overlay: self.initial_overlays.get(&key).cloned(), read_overlay: None, fit_output: false, manual_fits: Vec::new(), key,
+            initial_overlay: self.initial_overlays.get(&key).cloned(), read_overlay: None, fit_output: self.fit_outputs.contains(&key), manual_fits: Vec::new(), key,
         }
     }
 
@@ -112,6 +113,10 @@ impl<R: DocumentRead> Panel<R> {
     pub(crate) fn resolve(&mut self, shared: &Shared<'_>, binding: &Binding, read: &R, target: Option<&Json>, command: &Json,
                           interaction_updates: Option<InteractionUpdates>, at: f64) -> Result<Resolution> {
         self.read_overlay = if self.initial_overlay.is_some() { None } else { read.image_overlay() };
+        // What it shows, read again inside its update interval, is nothing new given to it.
+        if self.input.as_ref().is_none_or(|input| SnapshotRef::of(input.source()) != SnapshotRef::of(read.source())) {
+            self.status_mut().given = Some((binding.signal.clone(), binding.window, read.source().schema.clone()));
+        }
         let queue = self.status_mut().queue.take();
         let pointer =if queue.is_some() && command.get("action").and_then(Json::as_str) == Some("pointer") { vec![(command.clone(), at)] } else { Vec::new() };
         let own = Edit::of(&self.key, binding, command, interaction_updates, pointer)?;
@@ -333,7 +338,9 @@ impl<R: DocumentRead> Panel<R> {
         let prepared = match shown {
             Some(packet) => packet,
             None => {
-                let same_shown = self.input.as_ref().is_some_and(|input| SnapshotRef::of(input.source()) == SnapshotRef::of(&source));
+                // What it shows, the fit with the picture: one that went with a read the panel could not show is given again.
+                let same_shown = (self.fit_output || configuration.fit_request.is_none())
+                    && self.input.as_ref().is_some_and(|input| SnapshotRef::of(input.source()) == SnapshotRef::of(&source));
                 let presented = self.session.as_ref().and_then(|handle| lock(handle).presented_configuration().cloned());
                 let already = presented.as_ref().is_some_and(|presented| presented.signature == configuration.signature
                     && super::same_target(&presented.target().unwrap_or_default(), &configuration.target().unwrap_or_default()));
@@ -349,10 +356,13 @@ impl<R: DocumentRead> Panel<R> {
             let (values, records) = fit_parameter_data(evaluation, &source)?;
             let metadata = json!({"operation": "plot-fit", "fit": Value::Map(configuration.fit_target.clone()).to_json()});
             match publisher.filter(|_| live_data) {
-                Some(publisher) => publisher.publish(&self.key, read, values, records, metadata).map_err(PlotError::runtime)?,
+                Some(publisher) => {
+                    publisher.publish(&self.key, read, values, records, metadata).map_err(PlotError::runtime)?;
+                    self.fit_output = true;
+                }
+                // Given once its picture is accepted (`finish_presentation`).
                 None => self.manual_fits.push(Effect::Fit { panel: self.key.clone(), source: read.clone(), values, records, metadata }),
             }
-            self.fit_output = true;
         }
         let scene = if shown_now { StagedScene::Shown } else { StagedScene::Prepared(prepared) };
         self.staged = Some(Staged { read: read.clone(), scene, configuration, live_data });

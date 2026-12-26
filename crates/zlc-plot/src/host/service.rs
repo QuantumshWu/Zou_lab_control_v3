@@ -20,7 +20,7 @@ use crate::interaction::gesture::InteractionDefaults;
 use crate::render::panel::NativeRendererFactory;
 use crate::session::{EngineFitLayer, SessionServices};
 
-use crate::host::panels::{authored, spell_numbers, takes_overlay, Panels};
+use crate::host::panels::{authored, split_form, takes_overlay, Panels};
 use crate::session::RgbaFront as Front;
 use crate::host::read::HostRead;
 
@@ -324,7 +324,7 @@ impl Service {
         let mut shown: BTreeSet<String> = BTreeSet::new();
         self.sequence += 1;
         for panel in state["panels"].as_array_mut().into_iter().flatten() {
-            spell_numbers(panel);
+            split_form(panel);
             let Some(id) = panel["id"].as_str().map(str::to_owned) else { continue };
             if let Some(front) = fronts.get(&id) {
                 panel["frame"] = json!({"width": front.width, "height": front.height, "sequence": self.sequence});

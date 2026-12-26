@@ -357,7 +357,7 @@ class SlmEditorWindow implements View {
     // The wavefront takes no gesture (v2 kept its host's interaction off).
     this.board.quiet.add(`slm-${this.device}-wavefront`);
     const target = this.board.views.get(`slm-${this.device}-target`);
-    const choices = (this.ctx.latest.panels as { id: string; size_choices?: string[] }[] | undefined)?.find(row => row.id === target?.id)?.size_choices;
+    const choices = this.ctx.latest.panels?.find(row => row.id === target?.id)?.form?.size_choices;
     if (choices?.length) this.size.setChoices(choices.map(choice => [choice, choice] as [Value, string]));
   }
 

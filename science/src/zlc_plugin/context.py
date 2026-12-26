@@ -400,8 +400,10 @@ class RunContext:
         source signal but is not a processor (a scan that fires the pulse
         driving its own source): the core delivers that signal's events as
         it does a processor's, and the run takes them here. Each is
-        acknowledged as it is taken, so the core sends the next. The end of
-        the source (sealed, retired, failed) ends the wait with an error.
+        acknowledged as it is taken, so the core sends the next. When a run
+        of the source ends, the wait goes on to its next one (the acquisition
+        this node restarts), had from its first event; an input that failed
+        (its queue overflowed) ends the wait with an error.
         """
 
         import queue
@@ -411,12 +413,9 @@ class RunContext:
             identity, params = self._run.deliveries.get(timeout=max(0.0, float(timeout)))
         except queue.Empty:
             return None
-        kind = params.get("kind")
         process.reply(identity, {})
-        if kind != "data":
-            reason = {"sealed": "the source signal ended", "retired": "the source run was replaced"}.get(
-                str(kind), str(params.get("error") or "the input failed"))
-            raise PluginError("failed", f"{reason} during the run")
+        if params.get("kind") != "data":
+            raise PluginError("failed", f"{params.get('error') or 'the input failed'} during the run")
         self._run.refs.adopt(params)
         inputs = DeliveredInputs(params["inputs"], self._run.refs, process.release_lease)
         value = inputs[params["anchor"]]

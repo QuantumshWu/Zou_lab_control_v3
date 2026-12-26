@@ -226,6 +226,7 @@ impl SlmHost {
                 let sequence = editor.sequence;
                 let mut rows: Vec<Value> = state["panels"].as_array().cloned().unwrap_or_default();
                 for row in &mut rows {
+                    crate::science::split_form(row);
                     let id = row["id"].as_str().unwrap_or("").to_owned();
                     row["frame"] = match fronts.get(&id) {
                         Some(front) => json!({"width": front.width, "height": front.height, "sequence": sequence}),

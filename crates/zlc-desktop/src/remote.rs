@@ -10,9 +10,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use zlc_bus::catalog::{GetState, ReadSignal, StateSection};
 use zlc_bus::mcp::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
+use zlc_core::rows;
 use zlc_core::runtime::Runtime;
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
@@ -51,6 +53,7 @@ impl Host for DesktopHost {
         let closing = self.tools.closing.load(std::sync::atomic::Ordering::Acquire);
         json!({"workspace": self.root, "service": if closing { "closing" } else { "running" }})
     }
+    fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> { crate::readers::signal_archive(&self.runtime, read) }
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
         // Files, signal pages and the plot tables are read here, never on the window's turn.
         match name {
@@ -177,6 +180,79 @@ pub fn parameters(command: &Value) -> Value {
 /// `save`: a `save`, whose files already there are a refusal.
 pub struct Pending { pub reply: Reply, pub panel: Option<String>, pub panels_before: BTreeSet<String>, pub workbench: bool, pub save: bool }
 
+/// The sections whose rows are asked for by name: what a row is of, its section, and the key it is named by there.
+const NAMED: [(&str, &str, &str); 3] = [("logic node", "logic", "node_id"), ("device", "devices", "instance_id"), ("panel", "panels", "id")];
+
+/// What a Figure Viewer's document says, beside its rows' forms: not what could be added to it, nor its
+/// Figure's record (`read_file` reads that of the archive, a section at a time).
+const VIEWER: [&str; 6] = ["document", "panels", "board", "signals", "logic", "data"];
+
+/// What `get_state` answers of the state as it is held: the live document (`live`), each open Figure
+/// Viewer's by its window (`viewers`), and what is held elsewhere (`made`, asked only for a section told).
+/// Every row says what its thing is and does; a row named in the request is told whole, with the form its
+/// window draws (`zlc_core::rows`).
+pub fn get_state(params: &Value, live: &Value, viewers: &[(String, &Value)], made: impl Fn(StateSection) -> Option<Value>) -> Result<Value, String> {
+    let asked: GetState = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    let mut state = Map::new();
+    let mut holding: Vec<(&str, Map<String, Value>)> = Vec::new();
+    for ((what, section, key), id) in NAMED.into_iter().zip([&asked.node, &asked.device, &asked.panel]) {
+        let Some(id) = id else { continue };
+        let named = |document: &Value| {
+            let row = document[section].as_array().into_iter().flatten().find(|row| row[key] == id.as_str());
+            if !(if section == "panels" { has_panel(document, id) } else { row.is_some() }) { return None; }
+            let mut told = Map::from_iter([(section.to_owned(), row.into_iter().cloned().collect())]);
+            if section == "panels" { told.insert("board".into(), board(&document["board"], Some(id))); }
+            Some(told)
+        };
+        if let Some(told) = named(live) { state.extend(told); continue; }
+        let (window, told) = viewers.iter().find_map(|(window, document)| Some((window.as_str(), named(document)?))).ok_or_else(|| format!("No {what} {id:?}"))?;
+        match holding.iter_mut().find(|(held, _)| *held == window) { Some((_, held)) => held.extend(told), None => holding.push((window, told)) }
+    }
+    let in_window = |window: &str, mut told: Map<String, Value>| { told.insert("window".into(), json!(window)); Value::Object(told) };
+    if !holding.is_empty() { state.insert("viewers".into(), Value::Array(holding.into_iter().map(|(window, told)| in_window(window, told)).collect())); }
+    let sections = match &asked.sections { Some(sections) => &sections[..], None if state.is_empty() => &StateSection::STATE, None => &[] };
+    for section in sections {
+        let key = section.key();
+        // The rows named are what is asked of their section.
+        if state.contains_key(&key) { continue; }
+        let told = match section {
+            StateSection::Viewers => Value::Array(viewers.iter().map(|(window, document)| in_window(window, VIEWER.into_iter()
+                .filter_map(|key| document.get(key).map(|value| (key.to_owned(), facts(key, value)))).collect())).collect()),
+            section => made(*section).unwrap_or_else(|| facts(&key, &live[&key])),
+        };
+        // Nothing to say (no Stop all was asked): said only to who asks for it.
+        if asked.sections.is_some() || !told.is_null() { state.insert(key, told); }
+    }
+    Ok(Value::Object(state))
+}
+
+/// A section's facts: its rows' without their forms, a Figure's document without its record.
+fn facts(section: &str, value: &Value) -> Value {
+    match section {
+        "logic" | "devices" | "panels" => rows::facts(value),
+        "board" => board(value, None),
+        "document" => value.as_object().map_or(Value::Null, |said| said.iter().filter(|(key, _)| !matches!(key.as_str(), "info" | "flow")).map(|(key, value)| (key.clone(), value.clone())).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// The board, its panels' entries without their forms; for `panel`, its own entry alone, with its form.
+fn board(board: &Value, panel: Option<&str>) -> Value {
+    let Some(said) = board.as_object() else { return Value::Null };
+    said.iter().map(|(key, value)| (key.clone(), match (key.as_str(), panel) {
+        ("panels", Some(panel)) => value.as_array().into_iter().flatten().filter(|entry| entry["panel"] == panel).cloned().collect(),
+        ("panels", None) => rows::facts(value),
+        _ => value.clone(),
+    })).collect()
+}
+
+/// Whether a document has the panel. Its board has it from when it is added; its row among `panels` is made with its
+/// first drawing, after a command that loaded it has answered (an Edit's copy has that row alone).
+fn has_panel(document: &Value, panel: &str) -> bool {
+    let named = |rows: &Value, key: &str| rows.as_array().is_some_and(|rows| rows.iter().any(|row| row[key] == panel));
+    named(&document["board"]["panels"], "panel") || named(&document["panels"], "id")
+}
+
 fn panel_ids(accepted: &Value) -> BTreeSet<String> {
     accepted["panels"].as_array().into_iter().flatten().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect()
 }
@@ -213,7 +289,7 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
     let mut shown: BTreeSet<String> = added.iter().cloned().collect();
     shown.extend(entry.panel.into_iter().filter(|panel| now.contains(panel)));
     let panels: Vec<Value> = accepted["panels"].as_array().into_iter().flatten()
-        .filter(|row| row["id"].as_str().is_some_and(|id| shown.contains(id))).cloned().collect();
+        .filter(|row| row["id"].as_str().is_some_and(|id| shown.contains(id))).map(rows::facts).collect();
     let mut reply = json!({"request": request, "acquisition": accepted["acquisition"], "panel_ids": now, "added_panels": added, "panels": panels,
                          "result": accepted["result"]});
     // A save answers with the files it wrote (the document's `saved`).
@@ -222,18 +298,27 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
 }
 
 /// A remote wait for data, a newer frame or a node's run milestone (`run`: only that run of the node;
-/// `past`: the node's ended run when the wait began while a new one was still to start).
-pub struct Waiter { pub id: u64, pub produced: Option<u64>, pub panel: Option<(String, u64)>, pub node: Option<(String, String)>,
+/// `past`: the node's ended run when the wait began while a new one was still to start). `viewer`: the
+/// window of the Figure Viewer whose board holds what it names, None for the live board.
+pub struct Waiter { pub id: u64, viewer: Option<String>, pub produced: Option<u64>, pub panel: Option<(String, u64)>, pub node: Option<(String, String)>,
                     pub run: Option<String>, past: Option<Value>, pub reply: Reply }
+
+impl Waiter {
+    /// The state of the board it waits on; None once its Figure Viewer has closed.
+    fn board<'a>(&self, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<&'a Value> {
+        let Some(window) = &self.viewer else { return Some(live) };
+        viewers.iter().find(|(open, _)| open == window).map(|(_, state)| *state)
+    }
+}
 
 fn frame_sequence(accepted: &Value, panel: &str) -> Option<u64> {
     accepted["panels"].as_array()?.iter().find(|row| row["id"] == panel)?["frame"]["sequence"].as_u64()
 }
 
+fn node_row<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> { accepted["logic"].as_array()?.iter().find(|row| row["node_id"] == node) }
+
 /// The node's run row, from the logic section of the accepted state.
-fn node_run<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> {
-    accepted["logic"].as_array()?.iter().find(|row| row["node_id"] == node).map(|row| &row["run"]).filter(|run| run.is_object())
-}
+fn node_run<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> { node_row(accepted, node).map(|row| &row["run"]).filter(|run| run.is_object()) }
 
 /// The run a wait watches: the node's run, unless it is the one that had ended before the wait began.
 fn watched<'a>(accepted: &'a Value, waiter: &Waiter) -> Option<&'a Value> {
@@ -251,8 +336,18 @@ fn reached(run: &Value, until: &str) -> bool {
 /// releases the wait so it can be answered).
 fn settled(run: &Value, until: &str) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
 
-pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, String> {
-    let panel = match call.params["panel"].as_str() {
+/// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
+pub fn waiter(id: u64, call: &RemoteCall, live: &Value, viewers: &[(String, &Value)]) -> Result<Waiter, String> {
+    let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
+    let holds = |state: &Value| panel.is_none_or(|panel| has_panel(state, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
+    let (viewer, accepted) = if holds(live) { (None, live) } else {
+        viewers.iter().find(|(_, state)| holds(state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
+            (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
+            (Some(panel), None) => format!("No panel {panel:?}"),
+            (None, node) => format!("No logic node {:?}", node.unwrap_or_default()),
+        })?
+    };
+    let panel = match panel {
         Some(panel) => {
             let after = call.params["after_sequence"].as_u64().or_else(|| frame_sequence(accepted, panel)).unwrap_or(0);
             Some((panel.to_owned(), after))
@@ -260,12 +355,11 @@ pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, St
         None => None,
     };
     let produced = call.params["produced"].as_u64();
-    let node = call.params["node"].as_str().map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
+    let node = node.map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
     let run = call.params["run"].as_str().map(str::to_owned);
     let mut past = None;
     if let Some((node, _)) = &node {
-        let row = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node.as_str()))
-            .ok_or_else(|| format!("No logic node {node:?}"))?;
+        let row = node_row(accepted, node).expect("the board that holds it");
         if let Some(run) = &run {
             if node_run(accepted, node).is_none_or(|current| current["run"] != run.as_str()) {
                 return Err(format!("{run} is not {node}'s current run; read get_state {{node}} for the run it has now"));
@@ -277,35 +371,43 @@ pub fn waiter(id: u64, call: &RemoteCall, accepted: &Value) -> Result<Waiter, St
         }
     } else if run.is_some() { return Err("run names one run of node; give node too".into()); }
     if panel.is_none() && produced.is_none() && node.is_none() { return Err("wait needs produced, panel and/or node".into()); }
-    Ok(Waiter { id, produced, panel, node, run, past, reply: call.reply.clone() })
+    Ok(Waiter { id, viewer, produced, panel, node, run, past, reply: call.reply.clone() })
 }
 
-fn wait_report(accepted: &Value, waiter: &Waiter, timed_out: bool) -> ToolOutput {
+/// Whether the camera has produced what a wait asks for: the live acquisition's, whichever board the wait is on.
+fn produced(acquisition: &Value, waiter: &Waiter) -> bool { waiter.produced.is_none_or(|count| acquisition["produced"].as_u64().unwrap_or(0) >= count) }
+
+fn wait_report(acquisition: &Value, accepted: &Value, waiter: &Waiter, timed_out: bool) -> ToolOutput {
     let run = watched(accepted, waiter);
     let current = waiter.run.as_ref().is_none_or(|named| run.is_some_and(|run| run["run"] == named.as_str()));
     let done = !timed_out && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, until)))
-        && waiter.produced.is_none_or(|count| accepted["acquisition"]["produced"].as_u64().unwrap_or(0) >= count)
+        && produced(acquisition, waiter)
         && waiter.panel.as_ref().is_none_or(|(panel, after)| frame_sequence(accepted, panel).is_some_and(|now| now > *after));
-    ToolOutput { json: json!({"timed_out": timed_out, "reached": done, "still_current": current, "acquisition": accepted["acquisition"],
+    ToolOutput { json: json!({"timed_out": timed_out, "reached": done, "still_current": current, "acquisition": acquisition,
         "frame_sequence": waiter.panel.as_ref().and_then(|(panel, _)| frame_sequence(accepted, panel)),
         "run": run.cloned()}), png: None }
 }
 
-/// Answer the waits the accepted state now satisfies (or all of them, expired).
-pub fn check_waiters(accepted: &Value, waiters: &mut Vec<Waiter>, expired: Option<u64>) {
+/// Answer the waits that the board each is on now satisfies (`live`, or an open Figure Viewer's), and the one that `expired`.
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], waiters: &mut Vec<Waiter>, expired: Option<u64>) {
+    let acquisition = &live["acquisition"];
     waiters.retain(|waiter| {
-        let produced_ok = waiter.produced.is_none_or(|count| accepted["acquisition"]["produced"].as_u64().unwrap_or(0) >= count);
+        let Some(accepted) = waiter.board(live, viewers) else {
+            let _ = waiter.reply.send(Err(format!("The window {} was closed", waiter.viewer.as_deref().unwrap_or_default())));
+            return false;
+        };
+        let produced_ok = produced(acquisition, waiter);
         let run = watched(accepted, waiter);
         // Another run of the node replaced the one waited on.
         let replaced = waiter.run.as_ref().is_some_and(|named| run.is_none_or(|run| run["run"] != named.as_str()));
         let frame_ok = waiter.panel.as_ref().is_none_or(|(panel, after)| frame_sequence(accepted, panel).is_some_and(|now| now > *after))
             && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, until)));
-        let stopped = matches!(accepted["acquisition"]["state"].as_str(), Some("stopped" | "error" | "idle")) && waiter.produced.is_some();
+        let stopped = matches!(acquisition["state"].as_str(), Some("stopped" | "error" | "idle")) && waiter.produced.is_some();
         if (produced_ok && frame_ok) || replaced {
-            let _ = waiter.reply.send(Ok(wait_report(accepted, waiter, false)));
+            let _ = waiter.reply.send(Ok(wait_report(acquisition, accepted, waiter, false)));
             false
         } else if expired == Some(waiter.id) || (stopped && !produced_ok) {
-            let _ = waiter.reply.send(Ok(wait_report(accepted, waiter, expired == Some(waiter.id))));
+            let _ = waiter.reply.send(Ok(wait_report(acquisition, accepted, waiter, expired == Some(waiter.id))));
             false
         } else { true }
     });
@@ -342,6 +444,122 @@ mod tests {
         let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, panels_before: BTreeSet::new(), workbench: false, save })]);
         settle(accepted, &mut pending);
         answers.recv().unwrap().map(|output| output.json)
+    }
+
+    /// A state of a node, a device and a board, with a Figure open beside it, each row with its form.
+    fn held() -> (Value, Value) {
+        let form = json!({"controls": [{"name": "x"}]});
+        (json!({"type": "state", "saved": null, "document": {"path": "", "title": "Live sources"}, "workspace": {"root": "C:\\lab"}, "apparatus": {"dirty": false},
+            "devices": [{"instance_id": "rf", "state": "open", "fields": [{"name": "power", "current": -3.0, "form": {"units": ["dBm"]}}], "form": form}],
+            "logic": [{"node_id": "camera", "phase": "running", "form": form}, {"node_id": "occupancy", "phase": "following", "form": form}],
+            "board": {"panels": [{"panel": "panel-1", "interval_ms": 50, "form": {"signal_tree": []}}, {"panel": "panel-2", "interval_ms": 100, "form": {"signal_tree": []}}], "paused": false},
+            "panels": [{"id": "panel-1", "kind": "image", "form": form}, {"id": "panel-2", "kind": "curve", "form": form}],
+            "signals": [], "acquisition": {"state": "idle"}, "diagnostics": {"mib": 64}, "node_types": [1], "device_types": [1], "plot_kinds": [1]}),
+         json!({"type": "state", "document": {"path": "a.npz", "info": {"tabs": [1]}, "flow": {"rows": [1]}}, "signals": [], "data": [], "plot_kinds": [1], "processor_types": [1],
+            "record_unsent": true, "panels": [{"id": "figure-1-1", "kind": "curve", "form": form}],
+            "board": {"panels": [{"panel": "figure-1-1", "form": {"signal_tree": []}}]}}))
+    }
+
+    fn read(params: Value) -> Result<Value, String> {
+        let (live, figure) = held();
+        get_state(&params, &live, &[("figure-viewer-1".into(), &figure)], |section| (section == StateSection::Pulse).then(|| json!({"running": true})))
+    }
+
+    /// Nothing named: what everything is and does, no row's form, and not the lists of what could be added.
+    #[test]
+    fn a_state_read_says_what_each_thing_is_and_does() {
+        let state = read(json!({})).unwrap();
+        assert!(!state.to_string().contains("form"), "{state}");
+        assert_eq!(state.as_object().unwrap().keys().collect::<Vec<_>>(), ["workspace", "apparatus", "devices", "logic", "board", "panels", "signals", "acquisition",
+            "pulse", "viewers", "diagnostics"], "and nothing of what has nothing to say (no Stop all was asked)");
+        assert_eq!(state["devices"], json!([{"instance_id": "rf", "state": "open", "fields": [{"name": "power", "current": -3.0}]}]));
+        assert_eq!(state["viewers"], json!([{"document": {"path": "a.npz"}, "panels": [{"id": "figure-1-1", "kind": "curve"}], "board": {"panels": [{"panel": "figure-1-1"}]},
+            "signals": [], "data": [], "window": "figure-viewer-1"}]), "a Figure's record is its file's");
+        // A list of what could be added, and what has nothing to say, are told when asked for.
+        assert_eq!(read(json!({"sections": ["device_types", "stop_all", "pulse"]})).unwrap(), json!({"device_types": [1], "stop_all": null, "pulse": {"running": true}}));
+        // The sections are one list, the tool's schema's: another name is refused, saying which there are.
+        let refused = read(json!({"sections": ["viewer"]})).unwrap_err();
+        assert!(refused.contains("viewer") && refused.contains("`viewers`") && refused.contains("`logic`"), "{refused}");
+    }
+
+    /// A row named is told whole, its form with it, and alone unless sections are named beside it.
+    #[test]
+    fn a_row_named_is_told_with_its_form() {
+        let (live, figure) = held();
+        assert_eq!(read(json!({"node": "camera"})).unwrap(), json!({"logic": [live["logic"][0]]}));
+        assert_eq!(read(json!({"device": "rf"})).unwrap(), json!({"devices": [live["devices"][0]]}));
+        assert_eq!(read(json!({"panel": "panel-2"})).unwrap(), json!({"panels": [live["panels"][1]], "board": {"panels": [live["board"]["panels"][1]], "paused": false}}));
+        assert_eq!(read(json!({"panel": "figure-1-1"})).unwrap(), json!({"viewers": [{"panels": figure["panels"], "board": figure["board"], "window": "figure-viewer-1"}]}));
+        // Beside it, the sections named: another's rows without their forms, its own section the row alone.
+        let state = read(json!({"node": "camera", "sections": ["logic", "panels"]})).unwrap();
+        assert_eq!((&state["logic"], &state["panels"]), (&json!([live["logic"][0]]), &json!([{"id": "panel-1", "kind": "image"}, {"id": "panel-2", "kind": "curve"}])));
+        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({"device": "gone"}), "No device \"gone\""), (json!({"panel": "panel-9"}), "No panel \"panel-9\"")] {
+            assert_eq!(read(params).unwrap_err(), refused);
+        }
+    }
+
+    fn ask(id: u64, params: Value, live: &Value, viewers: &[(String, &Value)]) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
+        let (reply, answers) = mpsc::channel();
+        (waiter(id, &RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers), answers)
+    }
+
+    /// A wait is on the board that holds what it names, and no other's state answers it: a live node's run is not
+    /// over, nor another's, because a Figure stands open that has no such node; a Figure's panel is waited on in its Viewer.
+    #[test]
+    fn a_wait_is_answered_by_the_board_it_is_on_alone() {
+        let (mut live, mut figure) = held();
+        live["logic"][0]["run"] = json!({"run": "camera#1", "state": "running"});
+        figure["panels"][0]["frame"] = json!({"sequence": 3});
+        let window = "figure-viewer-1".to_owned();
+        let (run, ran) = ask(1, json!({"node": "camera", "run": "camera#1"}), &live, &[(window.clone(), &figure)]);
+        let (frame, drawn) = ask(2, json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)]);
+        let (gone, closed) = ask(3, json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)]);
+        let (mut waiters, mut second) = (vec![run.unwrap(), frame.unwrap()], vec![gone.unwrap()]);
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        assert_eq!(waiters.len(), 2, "neither the run nor the picture has moved on");
+        figure["panels"][0]["frame"] = json!({"sequence": 4});
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        let answer = drawn.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["frame_sequence"], &answer["acquisition"]), (&json!(true), &json!(4), &live["acquisition"]));
+        assert!(ran.try_recv().is_err());
+        live["logic"][0]["run"] = json!({"run": "camera#1", "state": "completed"});
+        check_waiters(&live, &[(window.clone(), &figure)], &mut waiters, None);
+        let answer = ran.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["still_current"], &answer["run"]["state"]), (&json!(true), &json!(true), &json!("completed")));
+        assert!(waiters.is_empty());
+        // A Viewer that closes answers the waits on it.
+        check_waiters(&live, &[], &mut second, None);
+        assert_eq!(closed.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
+        // What no board has is refused, as get_state refuses it.
+        for (params, refused) in [(json!({"panel": "panel-9"}), "No panel \"panel-9\""), (json!({"node": "gone"}), "No logic node \"gone\""),
+            (json!({"panel": "figure-1-1", "node": "camera"}), "No board has both the panel \"figure-1-1\" and the logic node \"camera\"")] {
+            assert_eq!(ask(4, params, &live, &[(window.clone(), &figure)]).0.err().unwrap(), refused);
+        }
+    }
+
+    /// What a layout or a recipe loads is on the board before it is drawn: a client that asks for the panel it was just
+    /// told of is told its board entry, and a wait on it ends with its first picture.
+    #[test]
+    fn a_panel_just_loaded_is_there_before_it_is_drawn() {
+        let (mut live, _) = held();
+        let entry = json!({"panel": "panel-3", "interval_ms": 100, "form": {"signal_tree": []}});
+        live["board"]["panels"].as_array_mut().unwrap().push(entry.clone());
+        assert_eq!(get_state(&json!({"panel": "panel-3"}), &live, &[], |_| None).unwrap(), json!({"panels": [], "board": {"panels": [entry], "paused": false}}));
+        let (wait, drawn) = ask(1, json!({"panel": "panel-3"}), &live, &[]);
+        let mut waiters = vec![wait.unwrap()];
+        check_waiters(&live, &[], &mut waiters, None);
+        assert!(drawn.try_recv().is_err());
+        live["panels"].as_array_mut().unwrap().push(json!({"id": "panel-3", "frame": {"sequence": 1}}));
+        check_waiters(&live, &[], &mut waiters, None);
+        assert_eq!(drawn.try_recv().unwrap().unwrap().json["reached"], true);
+    }
+
+    /// A panel command answers with what its panels are now, not with their forms.
+    #[test]
+    fn a_panel_commands_reply_says_what_its_panels_are() {
+        let (mut live, _) = held();
+        live["request"] = json!(7);
+        assert_eq!(answer(false, &live).unwrap()["panels"], json!([{"id": "panel-1", "kind": "image"}, {"id": "panel-2", "kind": "curve"}]));
     }
 
     /// A remote save onto files already there is refused, naming them and the flag; what it wrote is its reply.

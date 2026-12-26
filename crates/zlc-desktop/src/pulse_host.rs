@@ -599,6 +599,15 @@ impl PulseDesk {
         });
         let desk = self.clone();
         self.0.device.run(move || {
+            // The host is asked now that the run stands among the desk's: an end told before that was heard by nobody
+            // here, and one told from now on finds it.
+            if let (Who::Run { hosted, instance }, Some(plugins)) = (&who, &plugins) {
+                if !plugins.running(instance, hosted) {
+                    desk.ended(hosted);
+                    desk.played(hosted, None, None, None);
+                    return reply(Err("the run is over".into()));
+                }
+            }
             let descriptor = native.as_ref().map(|(request, handle)| json!({"handle": handle, "outer_index": request.outer_index}));
             let mismatch = stage == "fire" && loaded.as_ref().and_then(|value| value.get("native_scan")) != descriptor.as_ref();
             let (mut result, pin, fired, mut loaded) = if mismatch {
@@ -863,6 +872,14 @@ impl PulseHost {
         state["preview"]["axes"] = Value::Array(self.axes.clone());
         state["apparatus_device"] = self.given.as_ref().map_or(Value::Null, |given| json!(given.instance));
         state
+    }
+
+    /// What the board does and what of it is the editor's draft (`Editor::facts`), with the apparatus' device it is:
+    /// the pulse section of a reader who is not the Pulse Editor's page.
+    pub fn facts(&self) -> Value {
+        let mut facts = self.editor.facts();
+        facts["apparatus_device"] = self.given.as_ref().map_or(Value::Null, |given| json!(given.instance));
+        facts
     }
 
     /// The pulse section when something it shows changed since it was last made (and no command's
@@ -2330,27 +2347,28 @@ mod tests {
         let lane = board(&pulse).trigger_lanes()[counts.iter().position(|count| *count > 0).unwrap()].0.clone();
         let (plugins, plugin_events) = watching_host(&pulse, python);
         plugins.open("camera", "watcher", json!({}), json!({})).unwrap();
+        plugins.open("fire", "fire_watcher", json!({}), json!({})).unwrap();
+        claim(&pulse, &["fire"]);
         let run = start(&plugins, "camera", json!({"lane": lane}));
-        let mut fired = None;
-        let (outcome, result, error) = loop {
-            match plugin_events.recv_timeout(Duration::from_secs(30)).expect("a watcher event") {
+        let (mut watched, mut fired) = (None, None);
+        while watched.is_none() || fired.is_none() {
+            match plugin_events.recv_timeout(Duration::from_secs(30)).expect("a run event") {
                 HostEvent::Request { op, params, .. } => panic!("the window was asked {op} {params}: the desk answers the schedule"),
-                // Watching: the board plays again, and nobody asks it what.
-                HostEvent::RunReady { run: id, .. } if id == run => {
-                    fired = run_asks(&pulse, "scan#1", "pulse_run", played(&document, 1)).unwrap()["command_id"].as_u64();
+                // Watching: another run plays the board, and nobody asks it what.
+                HostEvent::RunReady { run: id, .. } if id == run => { start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 1})); }
+                HostEvent::RunFinished { run: id, outcome, result, error, .. } => {
+                    assert_eq!(outcome, "completed", "{error:?}");
+                    *if id == run { &mut watched } else { &mut fired } = Some(result);
                 }
-                HostEvent::RunFinished { run: id, outcome, result, error, .. } if id == run => break (outcome, result, error),
                 HostEvent::Failed { reason, .. } => panic!("plugin failed: {reason}"),
                 _ => {}
             }
-        };
-        assert_eq!(outcome, "completed", "{error:?}");
+        }
+        let (result, fired) = (watched.unwrap(), fired.unwrap());
         assert_eq!(result["states"][0], "done", "answered with what the board held when the watch began");
-        assert_eq!((result["states"].as_array().unwrap().last().unwrap(), result["command_id"].as_u64()), (&json!("playing"), fired), "{result}");
+        assert_eq!((result["states"].as_array().unwrap().last().unwrap(), &result["command_id"]), (&json!("playing"), &fired["command_id"]), "{result} {fired}");
         assert_eq!(result["points"], 1);
         no_watch_left(&pulse);
-        let id = fired.unwrap();
-        run_asks(&pulse, "scan#1", "pulse_wait_done", json!({"command_id": id, "timeout_seconds": 30})).unwrap();
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }
 
@@ -2382,6 +2400,55 @@ mod tests {
         assert_eq!(result["first_done"], false);
         assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled") || error.contains("can no longer report")), "{result}");
         no_watch_left(&pulse);
+        plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
+    }
+
+    /// A run whose process dies while what it fired plays, without end, leaves the board SAFE: its end is told
+    /// as any run's is, by the plugin host.
+    #[test]
+    fn a_run_lost_with_its_process_leaves_the_board_safe() {
+        let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else { return };
+        let (pulse, events, document) = host("lost_fire");
+        claim(&pulse, &["fire"]);
+        let (plugins, plugin_events) = watching_host(&pulse, python);
+        plugins.open("fire", "fire_watcher", json!({}), json!({})).unwrap();
+        plugins.open("echo", "test.echo", json!({}), json!({})).unwrap();
+        let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
+        let next = || plugin_events.recv_timeout(Duration::from_secs(30)).expect("a host event");
+        while !matches!(next(), HostEvent::RunReady { run: id, .. } if id == run) {}
+        let (fire, fate) = board(&pulse).last_fire().unwrap();
+        assert_eq!(fate, Fate::Pending, "it plays");
+        assert!(plugins.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+        let (over, outcome) = loop { if let HostEvent::RunFinished { run, outcome, .. } = next() { break (run, outcome); } };
+        assert_eq!((over, outcome.as_str()), (run, "failed"));
+        loop {
+            if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after fire"), "{line}"); break; }
+        }
+        assert_eq!(board(&pulse).last_fire(), Some((fire, Fate::Safed)));
+        no_watch_left(&pulse);
+        plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
+    }
+
+    /// What a run asked of the board and was not carried out by its end is not carried out after it: here its process
+    /// died while its FIRE waited for the window's claims, which the window then stated before it heard of the end.
+    #[test]
+    fn a_run_that_is_over_fires_nothing_more() {
+        let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else { return };
+        let (pulse, _events, document) = host("late_fire");
+        let (plugins, plugin_events) = watching_host(&pulse, python);
+        plugins.open("fire", "fire_watcher", json!({}), json!({})).unwrap();
+        plugins.open("echo", "test.echo", json!({}), json!({})).unwrap();
+        let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while lock(&pulse.desk.0.held).parked.is_empty() { assert!(std::time::Instant::now() < until, "it asks for its FIRE"); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(plugins.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+        while !matches!(plugin_events.recv_timeout(Duration::from_secs(30)).expect("its end"), HostEvent::RunFinished { run: over, .. } if over == run) {}
+        claim(&pulse, &["fire"]);
+        let (sender, drained) = channel();
+        pulse.desk.device_lane().run(move || { let _ = sender.send(()); });
+        drained.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(board(&pulse).last_fire(), None, "nobody is left to end that pulse");
+        assert!(lock(&pulse.desk.0.runs).is_empty(), "and nothing of it is kept");
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }
 }

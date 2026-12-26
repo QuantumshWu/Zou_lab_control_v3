@@ -30,7 +30,7 @@ const fate=(name,label,index,count)=>({section:'semantic',name,label,kind:'choic
   cycle:{count,index,label:String(index??0),value:['scope-value',index??0]}});
 const accept=(repeat,frame=null,request)=>board.accept({type:'state',request,board:{panels:[],frozen:{},paused:false,selectors:true},
   panels:[{id:'S',kind:'image',display_size:{width:900,height:200},structure:[[['repeat',5]],[['frame',3]],[['spatial-y',372],['spatial-x',460]]],
-    controls:[fate(REPEAT,'repeat',repeat,5),fate(FRAME,'frame',frame,3)]}]});
+    form:{controls:[fate(REPEAT,'repeat',repeat,5),fate(FRAME,'frame',frame,3)]}}]});
 const view=()=>board.views.get('S');
 const select=name=>view().fields.get(`semantic:${name}`).input;
 const face=name=>select(name).querySelector('selectedcontent').textContent;

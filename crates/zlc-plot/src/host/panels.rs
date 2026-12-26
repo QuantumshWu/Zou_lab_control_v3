@@ -318,9 +318,9 @@ impl Panels {
 
     /// Authoring may already name a new kind while the last complete front
     /// still shows the old kind: input intent follows the authored `targets`.
-    /// A panel's Overlay (`overlays`, the board's) is read in the same front,
-    /// so the picture is the one its judgement is of (v2 `_overlay_companions`):
-    /// whenever its signal is in the Runtime, a member of the picture's group.
+    /// A panel's Overlay (`overlays`, the board's) is read in the same front, as
+    /// a member of the picture's group: the picture is the one its judgement is
+    /// of (v2 `_overlay_companions`).
     pub fn capture(&self, runtime: &Runtime, targets: &Value, accepted: &Value, overlays: &BTreeMap<String, String>) -> Vec<PanelInput> {
         let sources = runtime.signals();
         let mut inputs = Vec::with_capacity(self.bindings.len());
@@ -357,8 +357,7 @@ impl Panels {
                 let width = (history_capable && (binding.window > 1 || records)).then_some(binding.window);
                 positions.push((inputs.len(), false));
                 requests.push((binding.generation.as_ref().unwrap().clone(), binding.signal.clone(), width));
-                // The Overlay is a member of the picture's group whatever its run's state: the
-                // Runtime keeps the last shot both have until its judgement of a newer one comes.
+                // The Runtime keeps the last shot both have while a judgement of a newer one is to come.
                 let judgement = overlays.get(panel).filter(|_| width.is_none() && takes_overlay(kind))
                     .and_then(|overlay| sources.iter().find(|source| *source.signal == **overlay));
                 if let Some(judgement) = judgement {
@@ -475,10 +474,15 @@ pub fn authored<'a>(shown: &Value, prepared: impl Iterator<Item = (&'a String, &
     (targets, target_requests)
 }
 
-/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps
-/// the number's own spelling (55.0 stays 55.0), never a spin box.
-pub fn spell_numbers(panel: &mut Value) {
-    for control in panel["controls"].as_array_mut().into_iter().flatten() {
+/// A panel's row as the state holds it, made of the document's description: what the figure is and shows,
+/// and apart, as its form (`zlc_core::rows`), what its Setting is drawn from -- its controls, the sizes and
+/// the fit models it can take. A row split before (kept while its panel's next answer is awaited) stands.
+/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps the number's own spelling
+/// (55.0 stays 55.0), never a spin box.
+pub fn split_form(panel: &mut Value) {
+    let Some(row) = panel.as_object_mut() else { return };
+    let Some(mut controls) = row.remove("controls") else { return };
+    for control in controls.as_array_mut().into_iter().flatten() {
         if control["section"] != "display" || control["kind"] != "number" { continue; }
         control["lossless"] = json!(true);
         let text = match &control["value"] {
@@ -488,6 +492,11 @@ pub fn spell_numbers(panel: &mut Value) {
         };
         if let Some(text) = text { control["text"] = json!(text); }
     }
+    let mut form = Map::new();
+    form.insert("controls".into(), controls);
+    form.insert("size_choices".into(), row.remove("size_choices").unwrap_or(Value::Null));
+    form.insert("models".into(), row.get_mut("fit").and_then(Value::as_object_mut).and_then(|fit| fit.remove("models")).unwrap_or(Value::Null));
+    row.insert(zlc_core::rows::FORM.into(), Value::Object(form));
 }
 
 /// Whether a panel of this plot kind is drawn with a chosen judgement (the plotting owner's table).
@@ -535,7 +544,7 @@ pub(crate) mod tests {
     //! (`Panels::capture`) and builds the image's point layer (`LiveOverlays::layer`).
     use super::*;
     use crate::host::overlay::LiveOverlays;
-    use zlc_core::runtime::{GenerationId, Publication};
+    use zlc_core::runtime::{DeliveryPolicy, Follower, FollowerTicket, GenerationId, Publication, ReadMode, Start, Subscription};
 
     use crate::host::fixtures::{event, geometry, image_schema, latest, status_schema};
 
@@ -569,6 +578,9 @@ pub(crate) mod tests {
         pub overlays: BTreeMap<String, String>,
         layers: LiveOverlays,
         targets: Value,
+        /// What makes something of the board's signals: whom it follows its source by, and that one's run it has in
+        /// hand, from the begin of its own run to its end.
+        makers: BTreeMap<&'static str, (Follower, Option<Subscription>)>,
         runs: Vec<GenerationId>,
         last: Option<((usize, u64), bool)>,
         pub stopped: bool,
@@ -589,8 +601,23 @@ pub(crate) mod tests {
                 panels.add(&runtime, signal, kind).unwrap();
                 targets["panel-2"] = json!({"semantic": {"kind": kind}});
             }
+            let makers = [("occupancy", "frames"), ("survival", "occupied"), ("panel-1/roi", "frames")].map(|(owner, source)|
+                (owner, (runtime.follow(source, false, ReadMode::Event, DeliveryPolicy::Latest, Start::Current).unwrap(), None))).into();
             Self { runtime, panels, overlays: [("panel-1".to_owned(), "occupied".to_owned())].into(), layers: LiveOverlays::default(),
-                targets, runs: Vec::new(), last: None, stopped: false, alone: false, counts: Counts::default(), log: Vec::new() }
+                targets, makers, runs: Vec::new(), last: None, stopped: false, alone: false, counts: Counts::default(), log: Vec::new() }
+        }
+
+        /// `owner` goes into the next run of its source: that run, and whom it follows it by.
+        fn go_on(&mut self, owner: &str) -> (GenerationId, FollowerTicket) {
+            let (follower, run) = self.makers.get_mut(owner).unwrap();
+            let next = run.insert(follower.next(std::time::Duration::ZERO).unwrap().expect("a run of its source"));
+            (next.generation(), follower.ticket())
+        }
+
+        /// It is through with its source's run: its own ends.
+        fn end(&mut self, owner: &str, run: &Generation) {
+            self.runtime.seal(run, json!({"status": "completed"})).unwrap();
+            self.makers.get_mut(owner).unwrap().1 = None;
         }
 
         fn run_index(&mut self, generation: GenerationId) -> usize {
@@ -653,8 +680,9 @@ pub(crate) mod tests {
         judged
     }
     fn camera(board: &Board) -> Generation { board.runtime.begin("camera", latest("frames", &image_schema()), json!({})).unwrap() }
-    fn occupancy(board: &Board, camera: &Generation) -> Generation {
-        board.runtime.begin_consuming("occupancy", latest("occupied", &status_schema()), geometry(), "frames".into(), Some(camera.id())).unwrap()
+    fn occupancy(board: &mut Board) -> Generation {
+        let (camera, follower) = board.go_on("occupancy");
+        board.runtime.begin_consuming("occupancy", latest("occupied", &status_schema()), geometry(), "frames".into(), Some(camera), Some(follower)).unwrap()
     }
 
     /// `shots` camera shots from `from`, each judged by Occupancy `lag` shots later.
@@ -672,10 +700,10 @@ pub(crate) mod tests {
             board.runtime.seal(camera, json!({})).unwrap();
             board.turn("camera sealed");
             for shot in owed { judge(board, occupancy, shot); }
-            board.runtime.seal(occupancy, json!({"status": "completed"})).unwrap();
+            board.end("occupancy", occupancy);
         } else {
             for shot in owed { judge(board, occupancy, shot); }
-            board.runtime.seal(occupancy, json!({"status": "completed"})).unwrap();
+            board.end("occupancy", occupancy);
             board.turn("occupancy sealed");
             board.runtime.seal(camera, json!({})).unwrap();
         }
@@ -692,7 +720,7 @@ pub(crate) mod tests {
         let mut board = Board::new(None);
         let cam = camera(&board);
         let mut shots: Vec<_> = (0..3).map(|ordinal| frame(&mut board, &cam, ordinal)).collect();
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         board.turn("occupancy began");
         for ordinal in 3..5 { shots.push(frame(&mut board, &cam, ordinal)); }
         for shot in &shots { judge(&mut board, &occ, shot); }
@@ -702,7 +730,7 @@ pub(crate) mod tests {
         // Steady running, the judgement one shot behind.
         let mut board = Board::new(None);
         let cam = camera(&board);
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         acquire(&mut board, &cam, &occ, 0, 12, 1);
         done("steady", board);
 
@@ -710,7 +738,7 @@ pub(crate) mod tests {
         for (name, camera_first) in [("stop: camera first", true), ("stop: processor first", false)] {
             let mut board = Board::new(None);
             let cam = camera(&board);
-            let occ = occupancy(&board, &cam);
+            let occ = occupancy(&mut board);
             let shots = acquire(&mut board, &cam, &occ, 0, 6, 1);
             stop(&mut board, &cam, &occ, &shots[5..], camera_first);
             done(name, board);
@@ -719,14 +747,14 @@ pub(crate) mod tests {
         // Restart: a stopped camera starts again; Occupancy's new run begins late, slow at first.
         let mut board = Board::new(None);
         let cam = camera(&board);
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         let shots = acquire(&mut board, &cam, &occ, 0, 4, 1);
         stop(&mut board, &cam, &occ, &shots[3..], true);
         board.stopped = false;
         let cam = camera(&board);
         board.turn("camera began");
         let mut shots: Vec<_> = (0..2).map(|ordinal| frame(&mut board, &cam, ordinal)).collect();
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         board.turn("occupancy began");
         shots.push(frame(&mut board, &cam, 2));
         for shot in &shots { judge(&mut board, &occ, shot); }
@@ -738,25 +766,27 @@ pub(crate) mod tests {
         let roi_signal = "@logic/panel-1/roi_frame";
         let mut board = Board::new(Some((roi_signal, "image")));
         board.overlays.clear();
-        let roi_of = |board: &Board, shot: &Arc<Publication>| board.runtime.begin_derived("panel-1/roi",
-            latest(roi_signal, &image_schema()), json!({}), shot.key(), true).unwrap();
+        let roi_of = |board: &mut Board, shot: &Arc<Publication>| {
+            let (_, follower) = board.go_on("panel-1/roi");
+            board.runtime.begin_derived("panel-1/roi", latest(roi_signal, &image_schema()), json!({}), shot.key(), Some(follower)).unwrap()
+        };
         let answer = |board: &mut Board, roi: &Generation, shot: &Arc<Publication>| {
             board.runtime.commit(roi, &event(&image_schema(), roi_signal, shot.key().ordinal.unwrap(), vec![shot.clone()])).unwrap();
             board.turn(&format!("roi{}", shot.key().ordinal.unwrap()));
         };
         let cam = camera(&board);
         let first = frame(&mut board, &cam, 0);
-        let roi = roi_of(&board, &first);
+        let roi = roi_of(&mut board, &first);
         answer(&mut board, &roi, &first);
         for ordinal in 1..7 { let shot = frame(&mut board, &cam, ordinal); if ordinal % 2 == 0 { answer(&mut board, &roi, &shot); } }
         board.runtime.seal(&cam, json!({})).unwrap();
-        board.runtime.seal(&roi, json!({})).unwrap();
+        board.end("panel-1/roi", &roi);
         board.turn("stopped");
         let cam = camera(&board);
         board.turn("camera began");
         let first = frame(&mut board, &cam, 0);
         frame(&mut board, &cam, 1);
-        let roi = roi_of(&board, &first);
+        let roi = roi_of(&mut board, &first);
         board.turn("roi began");
         answer(&mut board, &roi, &first);
         for ordinal in 2..7 { let shot = frame(&mut board, &cam, ordinal); if ordinal % 2 == 0 { answer(&mut board, &roi, &shot); } }
@@ -769,10 +799,11 @@ pub(crate) mod tests {
             let cam = camera(&board);
             board.turn("camera began");
             let first = frame(&mut board, &cam, 0);
-            let occ = occupancy(&board, &cam);
+            let occ = occupancy(&mut board);
             board.turn("occupancy began");
             let mut judged = vec![judge(&mut board, &occ, &first)];
-            let survival = board.runtime.begin_consuming("survival", latest("survival", &status_schema()), json!({}), "occupied".into(), Some(occ.id())).unwrap();
+            let (of, follower) = board.go_on("survival");
+            let survival = board.runtime.begin_consuming("survival", latest("survival", &status_schema()), json!({}), "occupied".into(), Some(of), Some(follower)).unwrap();
             board.turn("survival began");
             board.runtime.commit(&survival, &event(&status_schema(), "survival", 0, vec![judged[0].clone()])).unwrap();
             board.turn("surv0");
@@ -785,11 +816,11 @@ pub(crate) mod tests {
             }
             board.runtime.seal(&cam, json!({})).unwrap();
             board.turn("camera sealed");
-            board.runtime.seal(&occ, json!({"status": "completed"})).unwrap();
+            board.end("occupancy", &occ);
             board.turn("occupancy sealed");
             board.runtime.commit(&survival, &event(&status_schema(), "survival", 5, vec![judged[5].clone()])).unwrap();
             board.turn("surv5");
-            board.runtime.seal(&survival, json!({"status": "completed"})).unwrap();
+            board.end("survival", &survival);
             board.stopped = true;
             for turn in 0..3 { board.turn(&format!("round {round} stopped {turn}")); }
             board.stopped = false;
@@ -799,7 +830,7 @@ pub(crate) mod tests {
         // The Overlay removed while both run: the picture goes on at once.
         let mut board = Board::new(None);
         let cam = camera(&board);
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         acquire(&mut board, &cam, &occ, 0, 4, 2);
         board.overlays.clear();
         board.alone = true;
@@ -811,7 +842,7 @@ pub(crate) mod tests {
         // picture goes on without it.
         let mut board = Board::new(None);
         let cam = camera(&board);
-        let occ = occupancy(&board, &cam);
+        let occ = occupancy(&mut board);
         acquire(&mut board, &cam, &occ, 0, 4, 2);
         board.runtime.retire(&occ).unwrap();
         board.alone = true;

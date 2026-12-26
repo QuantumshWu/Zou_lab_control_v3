@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use zlc_core::control::node_instance;
 
-use crate::logic::{Draft, Instance, Node, name_problem, name_text, signal_key, split_signal};
+use crate::logic::{Draft, Node, name_problem, name_text, signal_key, split_signal};
 use crate::{Host, Workbench, fields, workspace};
 
 pub const FORMAT: &str = "zlc.console-board";
@@ -42,8 +42,9 @@ pub struct Board {
     pub dirty: bool,
     /// A replacement waiting for the runs it stopped, and what it says when it is done.
     pub pending: Option<(Loaded, &'static str)>,
-    /// A recipe's nodes waiting to start, and who ran it (their runs act for that client).
-    pub recipe_start: Option<(Vec<String>, String)>,
+    /// A recipe's nodes in the order they start, how many of them have been asked to, and who ran it (their runs act
+    /// for that client).
+    pub recipe_start: Option<(Vec<String>, usize, String)>,
 }
 
 impl Default for Board {
@@ -344,7 +345,7 @@ impl Workbench {
     /// v2 _running_logic: the nodes still at work, started or waiting to start (a follower
     /// waiting for its source is not).
     fn anything_runs(&self) -> Vec<String> {
-        self.nodes.iter().filter(|node| self.active_run(node).is_some() || node.pending.is_some() || node.start_after_check.is_some())
+        self.nodes.iter().filter(|node| self.active_run(node).is_some() || node.starting())
             .map(|node| node.name.clone()).collect()
     }
 
@@ -366,13 +367,11 @@ impl Workbench {
         Ok(json!({"replaced": false, "waiting_for": self.anything_runs()}))
     }
 
-    /// A run ended: the waiting board replaces the current one once nothing runs.
-    pub(crate) fn commit_pending_board(&mut self, host: &mut dyn Host) { self.commit_board(host, true); }
-
-    /// Whether the waiting board replaced the current one.
-    fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
+    /// The board that waits replaces the current one once nothing runs (`waited`: it has been said to wait). Whether it did.
+    pub(crate) fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
         if self.board.pending.is_none() || !self.anything_runs().is_empty() { return false; }
         let (loaded, done) = self.board.pending.take().unwrap();
+        self.board.recipe_start = None;
         let said = loaded.notes.clone();
         for panel in std::mem::take(&mut self.board.panels) { host.close_panel(&panel.panel); }
         for node in std::mem::take(&mut self.nodes) { self.plugins.close(&node_instance(&node.id)); }
@@ -566,12 +565,11 @@ impl Workbench {
                 json!({"panel": entry.panel, "title": entry.title,
                 "name": entry.title.clone().or_else(|| content.map(|content| self.signal_label(&content.signal))),
                 "interval_ms": entry.interval_ms, "overlay_signal": entry.overlay_signal,
-                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
-                "signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
-                "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals),
-                "overlay_choices": overlays.into_iter().map(|(signal, label)| json!([signal, label])).collect::<Vec<_>>(),
                 "published_outputs": entry.published_outputs,
-                "outputs": self.panel_outputs(entry, content, signals)})}).collect::<Vec<_>>(),
+                "outputs": self.panel_outputs(entry, content, signals),
+                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
+                crate::FORM: {"signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
+                    "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals)}})}).collect::<Vec<_>>(),
             "paused": self.board.paused, "selectors": self.board.selectors,
             "report": {"text": self.console_report.0, "severity": self.console_report.1},
             "active_task": self.active_task().map(|task| task.id.clone()), "frozen": frozen,
@@ -586,10 +584,10 @@ impl Workbench {
         self.plugins.work(ticket, crate::Lane::Files, Box::new(move || match name {
             Some(name) => read_recipe(&folder, &name, parameters.as_ref()).map(|(recipe, layout, defaults)| json!({"recipe": recipe, "defaults": defaults, "layout": layout})),
             // Recipe by recipe: one that cannot be read is listed with why, beside the others.
-            None => Ok(Value::Array(recipe_paths(&folder).into_iter().map(|(name, _)| match read_recipe(&folder, &name, None) {
+            None => Ok(json!({"recipes": recipe_paths(&folder).into_iter().map(|(name, _)| match read_recipe(&folder, &name, None) {
                 Ok((recipe, _, _)) => json!({"name": recipe["name"], "title": recipe["title"], "description": recipe["description"], "requirements": recipe["requirements"]}),
                 Err(problem) => json!({"name": name, "problem": problem}),
-            }).collect())),
+            }).collect::<Vec<_>>()})),
         }));
     }
 
@@ -622,29 +620,44 @@ impl Workbench {
         let notes = loaded.notes.clone();
         let reply = self.replace_board(loaded, "layout loaded", false, "stop running logic before loading a board", host)?;
         let order: Vec<String> = followers.iter().copied().chain([entry]).map(str::to_owned).collect();
-        if start { self.board.recipe_start = Some((order.clone(), origin.to_owned())); }
+        if start { self.board.recipe_start = Some((order.clone(), 0, origin.to_owned())); }
         self.poll_recipe(host);
         Ok(json!({"recipe": name, "replaced": reply["replaced"], "nodes": order, "notes": notes,
             "result_panels": recipe["result_panels"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|saved| renamed.get(saved)).collect::<Vec<_>>()}))
     }
 
-    /// Start a loaded recipe's nodes once each has opened and answered its draft queries,
-    /// and only when every one of them may start (v2: validated first, then started in order).
+    /// Start a loaded recipe's nodes once each has opened and answered its draft queries, and only when every one of
+    /// them may start (v2: validated first, then started in order: each once the one before it has, or none after it).
+    /// One of them that is taken away, or was asked and does not start, ends it.
     pub(crate) fn poll_recipe(&mut self, host: &mut dyn Host) {
-        let Some((order, origin)) = self.board.recipe_start.clone() else { return };
-        let signals = host.signals();
-        let settled = order.iter().all(|id| self.node(id).is_some_and(|node| node.instance != Instance::Opening
-            && !self.issues(node, &signals).iter().any(|issue| issue == crate::logic::CHECKING || issue == crate::logic::READING || issue.ends_with(crate::logic::STARTING_PLUGIN))));
-        if !settled { return; }
-        self.board.recipe_start = None;
-        let invalid: Vec<String> = order.iter().filter_map(|id| self.node(id)).filter_map(|node| self.issues(node, &signals).first()
-            .map(|issue| format!("{}: {issue}", node.name))).collect();
-        if !invalid.is_empty() {
-            self.notes.push(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; ")));
+        let Some((order, asked, origin)) = self.board.recipe_start.clone() else { return };
+        let ended = order.iter().enumerate().find_map(|(index, id)| match self.node(id) {
+            None => Some((id.as_str(), "it was removed")),
+            Some(node) if index < asked && !node.starting() && node.follow.is_none() => Some((node.name.as_str(), node.error.as_deref().unwrap_or("it was stopped"))),
+            Some(_) => None,
+        }).map(|(name, why)| format!("recipe: {name} did not start: {why}"));
+        if let Some(note) = ended {
+            self.board.recipe_start = None;
+            self.notes.push(note);
             return;
         }
-        for id in order {
-            if let Err(error) = self.start_node(&id, None, &origin, None, host) { self.notes.push(format!("recipe: {id}: {error}")); break; }
+        let nodes: Vec<&Node> = order.iter().filter_map(|id| self.node(id)).collect();
+        if nodes[..asked].iter().any(|node| node.starting()) { return; }
+        if asked == 0 {
+            let signals = host.signals();
+            let issues: Vec<(&str, Vec<String>)> = nodes.iter().map(|node| (node.name.as_str(), self.issues(node, &signals, host))).collect();
+            if issues.iter().flat_map(|(_, issues)| issues).any(|issue| crate::logic::waiting(issue)) { return; }
+            let invalid: Vec<String> = issues.iter().filter_map(|(name, issues)| issues.first().map(|issue| format!("{name}: {issue}"))).collect();
+            if !invalid.is_empty() {
+                self.board.recipe_start = None;
+                self.notes.push(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; ")));
+                return;
+            }
+        }
+        self.board.recipe_start = (asked + 1 < order.len()).then(|| (order.clone(), asked + 1, origin.clone()));
+        if let Err(error) = self.start_node(&order[asked], None, &origin, None, host) {
+            self.board.recipe_start = None;
+            self.notes.push(format!("recipe: {}: {error}", order[asked]));
         }
     }
 }

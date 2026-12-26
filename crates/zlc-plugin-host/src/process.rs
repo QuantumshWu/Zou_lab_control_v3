@@ -100,6 +100,12 @@ impl PluginProcess {
         self.writer.post(message, move |sent| if let Err(error) = sent { failed(error); });
     }
 
+    /// Ask and go on: nobody waits for the answer, which is dropped when it comes.
+    pub fn ask(&self, op: &str, params: Value) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.post(&json!({"t": "req", "id": id, "op": op, "p": params, "blocks": []}), |_| {});
+    }
+
     pub fn event(&self, op: &str, params: Value) -> Result<(), CallError> {
         self.send(&json!({"t": "evt", "op": op, "p": params}))
     }

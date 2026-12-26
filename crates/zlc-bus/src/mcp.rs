@@ -6,6 +6,9 @@
 //! bearer token the instrument wrote at start; browsers are refused by Origin.
 //! With control off (v2 `allow_control=False`, `--mcp-read-only`) a client is
 //! offered, and may call, only the tools that read.
+//!
+//! What a tool answers goes into the client's conversation; a signal's data,
+//! whole, is for the client's program instead, and is a resource (`resources/read`).
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,9 +20,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zlc_core::control::Origin;
 
-use crate::catalog::{self, COMMANDS};
+use crate::catalog::{self, COMMANDS, ReadSignal};
 
-/// What a tool call returns: structured state as text, optionally a picture (PNG, or JPEG by its bytes).
+/// What a tool call returns: its reply, optionally a picture (PNG, or JPEG by its bytes).
 #[derive(Debug, Default)]
 pub struct ToolOutput { pub json: Value, pub png: Option<Vec<u8>> }
 
@@ -32,6 +35,8 @@ pub trait Host: Send + Sync + 'static {
     fn tools(&self) -> Vec<Value> { Vec::new() }
     /// Facts about the instrument that never wait for it (`health`, connection records): workspace, closing.
     fn identity(&self) -> Value { json!({}) }
+    /// All of what `read` names, at once, as a saved Figure's archive holds its data (`.npz`).
+    fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> { Err(format!("{} has not published", read.signal)) }
 }
 
 /// One client's calls: validated, checked against control, and either composed here or run by the instrument.
@@ -56,13 +61,21 @@ impl Caller {
         self.instrument(name, arguments)
     }
 
-    /// Run a command on the instrument for this client.
+    /// Run a command on the instrument for this client. A reply is an object, as the protocol has it: what is
+    /// not one (a list, a device command's number, nothing) stands in it as `result`, here, so that whoever
+    /// reads a reply -- the client, a `batch`, a `wait_for` -- finds it in one place.
     pub fn instrument(&self, name: &str, arguments: Value) -> Result<ToolOutput, String> {
+        let output = self.ask(|host| host.call(Origin::Remote(self.client.clone()), name, arguments))?;
+        Ok(ToolOutput { json: if output.json.is_object() { output.json } else { json!({"result": output.json}) }, png: output.png })
+    }
+
+    /// What the instrument answers `question`, a call in flight until it does.
+    fn ask<T>(&self, question: impl FnOnce(&dyn Host) -> T) -> T {
         self.sessions.in_flight.fetch_add(1, Ordering::AcqRel);
-        let result = self.host.call(Origin::Remote(self.client.clone()), name, arguments);
+        let answer = question(&*self.host);
         self.sessions.in_flight.fetch_sub(1, Ordering::AcqRel);
         *self.sessions.answered.lock().unwrap() = Some(Instant::now());
-        result
+        answer
     }
 
     pub fn calls_in_flight(&self) -> u64 { self.sessions.in_flight.load(Ordering::Acquire) }
@@ -80,7 +93,7 @@ pub static RECIPES: &[Recipe] = &[
 3. In the image panel, configure {panel, selectors: [{kind: \"area\", value: {x: [x0, x1], y: [y0, y1]}, facet_index: null}]} \
 with bounds in pixels around the cloud (get_panel_image shows it). 4. list_signals again: the ROI publishes \"@logic/<panel>/roi_frame\". \
 5. add_panel {signal: \"@logic/<panel>/roi_frame\", kind: \"curve\"}; configure it so one spatial axis is x and the rest reduce \
-(see its semantic controls). 6. configure {panel, fit: {model: \"gaussian_offset\"}}. 7. get_state {panel}: fit.computed holds \
+(get_state {panel}: the semantic controls of its form). 6. configure {panel, fit: {model: \"gaussian_offset\"}}. 7. get_state {panel}: fit.computed holds \
 the parameters with uncertainties; get_panel_image to confirm the fit drawn on the data.",
     },
     Recipe {
@@ -246,6 +259,7 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
     let id = message.get("id").cloned();
     let method = message["method"].as_str().unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(json!({}));
+    let caller = Caller { host: host.clone(), control, client: client.unwrap_or_else(|| "mcp-client".into()), sessions: sessions.clone() };
     let mut new_session = None;
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => {
@@ -254,32 +268,30 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
             sessions.clients.lock().unwrap().insert(session.clone(), name);
             new_session = Some(session);
             let version = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
-            Ok(json!({"protocolVersion": version,
-                      "capabilities": {"tools": {"listChanged": true}, "prompts": {"listChanged": false}},
+            Ok(json!({"protocolVersion": version, "capabilities": capabilities(),
                       "serverInfo": {"name": "zlc-v3", "version": env!("CARGO_PKG_VERSION")},
                       "instructions": if control { catalog::instructions() } else { format!("{READ_ONLY} {}", catalog::instructions()) }}))
         }
-        "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": COMMANDS.iter().filter(|spec| control || spec.read_only).map(|spec| json!({
             "name": spec.name, "description": spec.summary, "inputSchema": spec.input_schema(),
             "annotations": {"readOnlyHint": spec.read_only}})).chain(host.tools().into_iter().filter(|tool| control || reads(tool))).collect::<Vec<_>>()})),
-        "tools/call" => Ok(call_tool(&params, &Caller { host: host.clone(), control, client: client.unwrap_or_else(|| "mcp-client".into()),
-                                                         sessions: sessions.clone() })),
-        "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
-        "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
-            Some(recipe) => Ok(json!({"description": recipe.description,
-                "messages": [{"role": "user", "content": {"type": "text", "text": recipe.text}}]})),
-            None => Err((-32602, "unknown prompt".into())),
-        },
+        "tools/call" => Ok(tool_result(caller.dispatch(params["name"].as_str().unwrap_or(""),
+                                                       params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}))))),
+        "resources/read" => read_resource(params["uri"].as_str().unwrap_or(""), &caller).map_err(|error| (-32002, error)),
         _ if method.starts_with("notifications/") => return (None, None),
-        _ => Err((-32601, format!("method not found: {method}"))),
+        _ => fixed(method, &params),
     };
-    let id = match id { Some(id) => id, None => return (None, new_session) };
-    let reply = match result {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-    };
-    (Some(reply), new_session)
+    (id.map(|id| answered(id, result)), new_session)
+}
+
+/// The message that answers request `id`. The result goes into it as it is, not copied: it may be a signal's whole data.
+pub(crate) fn answered(id: Value, result: Result<Value, (i64, String)>) -> Value {
+    let mut reply = json!({"jsonrpc": "2.0", "id": id});
+    match result {
+        Ok(result) => reply["result"] = result,
+        Err((code, message)) => reply["error"] = json!({"code": code, "message": message}),
+    }
+    reply
 }
 
 /// What a read-only endpoint tells its clients.
@@ -287,12 +299,32 @@ const READ_ONLY: &str = "This endpoint is read-only: the instrument was started 
 
 fn reads(tool: &Value) -> bool { tool["annotations"]["readOnlyHint"] == true }
 
-fn call_tool(params: &Value, caller: &Caller) -> Value {
-    let name = params["name"].as_str().unwrap_or("");
-    let arguments = params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}));
-    match caller.dispatch(name, arguments) {
+/// What this endpoint, and `zlc-mcp` before it, offers a client.
+pub(crate) fn capabilities() -> Value { json!({"tools": {"listChanged": true}, "prompts": {}, "resources": {}}) }
+
+/// What is answered alike whichever experiment runs, and before any does (a client asks as it begins, and once).
+pub(crate) fn fixed(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match method {
+        "ping" => Ok(json!({})),
+        "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
+        "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
+            Some(recipe) => Ok(json!({"description": recipe.description,
+                "messages": [{"role": "user", "content": {"type": "text", "text": recipe.text}}]})),
+            None => Err((-32602, "unknown prompt".into())),
+        },
+        // Any signal is one, by its name; which there are, list_signals says.
+        "resources/list" => Ok(json!({"resources": []})),
+        "resources/templates/list" => Ok(json!({"resourceTemplates": [signal_template()]})),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    }
+}
+
+/// A tool call's result: the reply -- as text too, which the protocol asks for the clients that read only that -- and
+/// its picture, or why it was refused.
+pub(crate) fn tool_result(answer: Result<ToolOutput, String>) -> Value {
+    match answer {
         Ok(output) => {
-            let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&output.json).unwrap_or_default()})];
+            let mut content = vec![json!({"type": "text", "text": output.json.to_string()})];
             if let Some(image) = output.png {
                 let mime = if image.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { "image/png" };
                 content.push(json!({"type": "image", "mimeType": mime, "data": base64(&image)}));
@@ -301,6 +333,51 @@ fn call_tool(params: &Value, caller: &Caller) -> Value {
         }
         Err(error) => json!({"content": [{"type": "text", "text": error}], "isError": true}),
     }
+}
+
+/// A signal's data as a resource: read_signal's `signal`, `dataset` and `generation`, written as a URI.
+const SIGNAL_URI: &str = "zlc://signal/";
+const SIGNAL_TEMPLATE: &str = "zlc://signal/{+signal}{?dataset,generation}";
+const ARCHIVE_TYPE: &str = "application/x-npz";
+
+fn signal_template() -> Value {
+    json!({"uriTemplate": SIGNAL_TEMPLATE, "name": "signal", "mimeType": ARCHIVE_TYPE,
+        "description": "A published signal's data, whole, for a program: a NumPy archive as a saved Figure's (its member `data`). \
+signal: from list_signals, e.g. zlc://signal/@logic/occupancy/counts; the latest publication, or with ?dataset=true the whole \
+dataset, as read_signal has them."})
+}
+
+fn read_resource(uri: &str, caller: &Caller) -> Result<Value, String> {
+    let read = signal_named(uri)?;
+    let archive = caller.ask(|host| host.signal_archive(&read))?;
+    let mut said = json!({"contents": [{"uri": uri, "mimeType": ARCHIVE_TYPE}]});
+    said["contents"][0]["blob"] = Value::String(base64(&archive));
+    Ok(said)
+}
+
+/// What a signal's URI names, as read_signal's arguments say it.
+fn signal_named(uri: &str) -> Result<ReadSignal, String> {
+    let named = uri.strip_prefix(SIGNAL_URI).ok_or_else(|| format!("No resource {uri:?}; a signal's data is {SIGNAL_TEMPLATE}"))?;
+    let (signal, query) = named.split_once('?').unwrap_or((named, ""));
+    let mut read = serde_json::Map::from_iter([("signal".to_owned(), json!(uri_text(signal)?))]);
+    for part in query.split('&').filter(|part| !part.is_empty()) {
+        let (key, value) = part.split_once('=').unwrap_or((part, "true"));
+        let value = match value { "true" => json!(true), "false" => json!(false), text => json!(uri_text(text)?) };
+        if read.insert(uri_text(key)?, value).is_some() { return Err(format!("{uri:?} says {key} twice; a signal's data is {SIGNAL_TEMPLATE}")); }
+    }
+    serde_json::from_value(Value::Object(read)).map_err(|error| format!("{uri:?}: {error}; a signal's data is {SIGNAL_TEMPLATE}"))
+}
+
+/// A URI's part as the text its `%XX` spell.
+fn uri_text(part: &str) -> Result<String, String> {
+    let mut pieces = part.split('%');
+    let mut text = pieces.next().unwrap_or("").as_bytes().to_vec();
+    for piece in pieces {
+        let code = piece.get(..2).and_then(|code| u8::from_str_radix(code, 16).ok()).ok_or_else(|| format!("{part:?} is not a URI's text"))?;
+        text.push(code);
+        text.extend_from_slice(&piece.as_bytes()[2..]);
+    }
+    String::from_utf8(text).map_err(|_| format!("{part:?} does not spell UTF-8"))
 }
 
 /// Standard base64 with padding.
@@ -468,6 +545,56 @@ mod tests {
         let unmet = call(server.address, &session, 9, "batch", json!({"calls": [{"tool": "fit", "arguments": {"panel": "p"}, "expect": {"name": "configure"}}]}));
         assert_eq!(unmet["structuredContent"]["completed"], false);
         assert_eq!(call(server.address, &session, 10, "batch", json!({"calls": [{"tool": "batch", "arguments": {"calls": []}}]}))["isError"], true);
+    }
+
+    /// An instrument whose device answers a number, a list or nothing, and which holds the data of one signal.
+    struct Counter;
+    impl Host for Counter {
+        fn call(&self, _: Origin, name: &str, _: Value) -> Result<ToolOutput, String> {
+            Ok(ToolOutput { json: match name { "counter__read" => json!(5), "counter__gates" => json!([0.1, 0.2]), _ => Value::Null }, png: None })
+        }
+        fn tools(&self) -> Vec<Value> {
+            [("counter__read", true), ("counter__gates", true), ("counter__clear", false)].map(|(name, reads)|
+                json!({"name": name, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": reads}})).into()
+        }
+        fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> {
+            if read.signal != "@logic/camera 1/frames" { return Err(format!("{} has not published", read.signal)); }
+            Ok(format!("{:?} {:?}", read.dataset, read.generation).into_bytes())
+        }
+    }
+
+    #[test]
+    fn a_reply_is_an_object_whatever_a_command_answers() {
+        let server = serve(Arc::new(Counter), true, 0, "secret".into()).unwrap();
+        let session = session(server.address);
+        let gates = call(server.address, &session, 2, "counter__gates", json!({}));
+        assert_eq!(gates["structuredContent"], json!({"result": [0.1, 0.2]}));
+        assert_eq!(gates["content"][0]["text"], r#"{"result":[0.1,0.2]}"#, "the same, as text");
+        assert_eq!(call(server.address, &session, 3, "counter__clear", json!({}))["structuredContent"], json!({"result": null}));
+        // What the client is told is what the endpoint's own commands read.
+        let seen = call(server.address, &session, 4, "wait_for", json!({"tool": "counter__read", "path": ["result"], "equals": 5}));
+        assert_eq!(seen["structuredContent"], json!({"matched": true, "timed_out": false, "result": {"result": 5}}));
+    }
+
+    #[test]
+    fn a_program_reads_a_signal_whole_as_a_resource() {
+        let server = serve(Arc::new(Counter), false, 0, "secret".into()).unwrap();
+        let session = session(server.address);
+        let ask = |method: &str, params: Value| post(server.address, "secret", Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})).1;
+        assert_eq!(ask("resources/templates/list", json!({}))["result"]["resourceTemplates"][0]["uriTemplate"], SIGNAL_TEMPLATE);
+        let uri = "zlc://signal/@logic/camera%201/frames?dataset=true";
+        assert_eq!(ask("resources/read", json!({"uri": uri}))["result"],
+                   json!({"contents": [{"uri": uri, "mimeType": ARCHIVE_TYPE, "blob": base64(b"Some(true) None")}]}));
+        let named = ask("resources/read", json!({"uri": "zlc://signal/@logic/camera%201/frames?dataset=false&generation=ab-1"}));
+        assert_eq!(named["result"]["contents"][0]["blob"], base64(b"Some(false) Some(\"ab-1\")"));
+        // A page is read_signal's, and a client's file is not read here.
+        for (uri, why) in [("zlc://signal/@logic/gone/frames", "has not published"), ("zlc://signal/x?limit=5", SIGNAL_TEMPLATE), ("zlc://signal/%zz", "not a URI"),
+                           ("zlc://signal/x?signal=y", "says signal twice"), ("zlc://signal/x?dataset=false&dataset", "says dataset twice"),
+                           ("file:///c:/lab/x.npz", "No resource")] {
+            let refused = ask("resources/read", json!({"uri": uri}));
+            assert_eq!(refused["error"]["code"], -32002, "{refused}");
+            assert!(refused["error"]["message"].as_str().unwrap().contains(why), "{refused}");
+        }
     }
 
     #[test]

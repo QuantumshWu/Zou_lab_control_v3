@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use zlc_core::control::Origin;
+use zlc_core::rows::FORM;
 
 use apparatus::Reread;
 
@@ -63,9 +64,14 @@ pub trait Plugins {
     fn call(&mut self, instance: &str, ticket: u64, op: &str, params: &Value);
     fn start(&mut self, run: &RunSpec);
     fn rename(&mut self, _instance: &str, _name: &str) {}
-    /// A processor follows its source (None: no longer): the run started on each new
-    /// generation of it reads that generation from its first commit.
-    fn follow(&mut self, _instance: &str, _signal: Option<&str>) {}
+    /// A processor follows `run`'s source from now on, until `unfollow`: the plugin host itself runs it, as `run`
+    /// says, on every run of that source, the one that stands now first, and reports each ([`Event::Followed`], by
+    /// the order numbered here). It takes the place of the order it had; the run it is in is asked to stop.
+    fn follow(&mut self, run: &RunSpec) -> Result<u64, String>;
+    /// It follows nothing any more; the run it is in is asked to stop.
+    fn unfollow(&mut self, instance: &str);
+    /// The run `hosted` that the plugin host began of `instance` is the workbench's `run`.
+    fn adopt(&mut self, run: &str, instance: &str, hosted: &str);
     fn stop(&mut self, run: &str);
     /// The operator's answer to a run's request; `None` cancels it (the run stops).
     fn answer(&mut self, run: &str, request: &str, response: Option<&Value>);
@@ -140,6 +146,8 @@ pub enum Event {
     Unanswered { ticket: u64, error: String },
     Log { instance: String, line: String },
     RunStarted { run: String },
+    /// The plugin host began the run `hosted` of a processor that follows its source, by `order`: on a run its source began.
+    Followed { instance: String, order: u64, hosted: String },
     /// A Task's run directory was made (with its `start.json`) by the start, off the owner turn.
     RunDirectory { run: String, directory: PathBuf },
     RunReady { run: String },
@@ -176,6 +184,7 @@ impl Event {
             Event::Unanswered { ticket, error } => json!({"fact": "answered", "ticket": ticket, "error": error}),
             Event::Log { instance, line } => json!({"fact": "log", "instance": instance, "line": line}),
             Event::RunStarted { run } => json!({"fact": "run_started", "run": run}),
+            Event::Followed { instance, order, hosted } => json!({"fact": "followed", "instance": instance, "order": order, "hosted": hosted}),
             Event::RunDirectory { run, directory } => json!({"fact": "run_directory", "run": run, "directory": directory}),
             Event::RunReady { run } => json!({"fact": "run_ready", "run": run}),
             Event::RunProgress { run, message, current, total } => json!({"fact": "run_progress", "run": run, "message": message, "current": current, "total": total}),
@@ -250,6 +259,9 @@ pub trait Host {
     /// Show a panel under a reserved (or freshly minted, when `panel` is empty) id; returns the id.
     fn add_panel(&mut self, panel: &str, signal: &str, kind: &str, window: u64, target: Value) -> Result<String, String>;
     fn close_panel(&mut self, panel: &str);
+    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::settled`): asked by a
+    /// document's workbench (`Workbench::document`), whose runs are of what stands.
+    fn settled(&self, _signal: &str) -> bool { true }
     /// A signal's dataset schema as `zlc_data.codec` trees: its run's, and its latest
     /// event's (null before one); None while the Runtime has no such signal.
     fn schemas(&self, _signal: &str) -> Option<(Value, Value)> { None }
@@ -273,6 +285,8 @@ pub(crate) enum Ticket {
     Query { node: String, name: String },
     Estimate { node: String, request: u64 },
     Fields { device: String, request: Option<u64> },
+    /// The fields of a held device nobody had read, for the `tune` (its command's parameters) they decide.
+    FieldsToTune { device: String, tune: Value, request: u64 },
     /// One field's Apply, `unit` the one its value is in (None: its own).
     Tune { device: String, field: String, unit: Option<String>, request: u64 },
     /// The operator's Reconnect of a device.
@@ -512,7 +526,16 @@ impl Workbench {
             Ok(reply) => self.replies.push((request, Ok(reply.unwrap_or_else(|| json!({}))))),
             Err(error) => self.replies.push((request, Err(error))),
         }
+        self.proceed(host);
+    }
+
+    /// What waited for something a command or an event may have settled goes on: a board for the runs it replaces, a
+    /// start for its devices, its chain and its node's last run, a recipe for the node it started last.
+    fn proceed(&mut self, host: &mut dyn Host) {
+        self.commit_board(host, true);
         self.refresh_stale_bundles(host);
+        self.launch_pending(host);
+        self.poll_recipe(host);
         self.sync_console_report(host);
     }
 
@@ -567,7 +590,7 @@ impl Workbench {
                 Ok(Some(json!({"device": device, "lines": self.device_log(device, lines)})))
             }
             "estimate_node" => self.estimate_node(text(params, "node")?, request).map(|()| None),
-            "list_runs" => Ok(Some(self.list_runs(params["node"].as_str(), params["limit"].as_u64().unwrap_or(50).min(200) as usize))),
+            "list_runs" => Ok(Some(json!({"runs": self.list_runs(params["node"].as_str(), params["limit"].as_u64().unwrap_or(50).min(200) as usize)}))),
             "get_run" => self.get_run(text(params, "run")?).map(Some),
             "read_layout" => { let path = self.workspace.resolve(text(params, "path")?); self.read_layout_file(&path, request, None); Ok(None) }
             "list_recipes" => { self.read_recipes(params["name"].as_str(), None, None, request); Ok(None) }
@@ -603,7 +626,7 @@ impl Workbench {
             "start_node" => self.start_node(text(params, "node")?, params["expected_draft_revision"].as_u64(), &origin_text, None, host).map(Some),
             "stop_node" => self.stop_node(text(params, "node")?, host).map(Some),
             "remove_node" => self.remove_node(text(params, "node")?, host).map(Some),
-            "answer_request" => self.answer_request(text(params, "node")?, text(params, "request")?, &params["response"], matches!(origin, Origin::Operator)).map(Some),
+            "answer_request" => self.answer_request(text(params, "node")?, text(params, "request")?, &params["response"], matches!(origin, Origin::Operator), host).map(Some),
             "order_panels" => self.order_panels(params["order"].as_array().ok_or("order is required")?, host).map(Some),
             "rename_panel" => self.rename_panel(text(params, "panel")?, params["title"].as_str()).map(Some),
             "set_panel_interval" => self.set_panel_interval(text(params, "panel")?, params["interval_ms"].as_u64().ok_or("interval_ms is required")?).map(Some),
@@ -664,6 +687,7 @@ impl Workbench {
             }
             Event::Log { instance, line } => self.log_line(&instance, line),
             Event::RunStarted { run } => self.run_started(&run),
+            Event::Followed { instance, order, hosted } => self.run_followed(&instance, order, &hosted),
             Event::RunDirectory { run, directory } => self.run_directory(&run, directory),
             Event::RunReady { run } => self.run_ready(&run),
             Event::RunProgress { run, message, current, total } => {
@@ -675,9 +699,7 @@ impl Workbench {
             Event::RunSnapshot { run, ticket, wait } => self.run_snapshot(&run, ticket, wait),
             Event::RunFinished { run, outcome, error, generation } => self.run_finished(&run, &outcome, error, generation, host),
         }
-        self.refresh_stale_bundles(host);
-        self.poll_recipe(host);
-        self.sync_console_report(host);
+        self.proceed(host);
     }
 
     /// One line into a device's log (its Log window, `logs/devices/<instance>.log`), the oldest
@@ -734,8 +756,8 @@ impl Workbench {
                     return;
                 }
                 if let (Some(live), Ok(fields)) = (self.devices.get_mut(&device), &result) { live.fields = Some(fields.clone()); }
-                // The reply is the rows the state shows (TunableField), not the plugin's raw read.
-                let rows = self.devices.get(&device).and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(&device, live, read)));
+                // The reply is what the state's rows say (TunableField), not the plugin's raw read.
+                let rows = self.devices.get(&device).and_then(|live| live.fields.as_ref().map(|read| zlc_core::rows::facts(&self.tunable_rows(&device, live, read))));
                 if let Some(request) = request { self.replies.push((request, result.map(|_| json!({"device": device, "fields": rows})))); }
             }
             Ticket::Command { request } => self.replies.push((request, result)),
@@ -755,6 +777,7 @@ impl Workbench {
             Ticket::DraftFiles { node, key, start } => self.draft_files_read(&node, ticket, key, start, result, host),
             Ticket::Restart { device, port, request } => self.port_restarted(&device, &port, request, result, host),
             Ticket::Reconnect { device, request } => self.reconnect_answered(&device, request, result),
+            Ticket::FieldsToTune { device, tune, request } => self.fields_to_tune(&device, &tune, request, result),
             Ticket::Tune { device, field, unit, request } => {
                 if let Ok(readback) = &result { self.show_readback(&device, &field, unit.as_deref(), readback); }
                 let reply = result.map(|readback| json!({"device": device, "readback": readback}));
@@ -779,15 +802,14 @@ impl Workbench {
         }
     }
 
-    /// The Runtime's signal set changed: following processors and previews act
-    /// on it. Whether that started a run or opened a panel.
+    /// The Runtime's signals changed: source bundles, previews and a start that waits for one act on it. Whether that opened a panel.
     pub fn on_runtime(&mut self, host: &mut dyn Host) -> bool {
-        let before = (self.runs.len(), self.board.panels.len());
+        let before = self.board.panels.len();
         self.refresh_bundles(host);
-        self.follow_sources(host);
         self.open_previews(host);
+        self.launch_pending(host);
         self.sync_console_report(host);
-        before != (self.runs.len(), self.board.panels.len())
+        before != self.board.panels.len()
     }
 
     /// The first apparatus device of a type (draft order).
@@ -824,18 +846,18 @@ impl Workbench {
             "root": self.workspace.root, "data": self.workspace.data(), "today": self.workspace.today(), "pulses": self.workspace.pulses(), "layouts": self.workspace.layouts(),
             "layout": {"path": self.board.path, "dirty": self.board.dirty}, "notes": self.notes}));
         sections.insert("apparatus".into(), self.apparatus_state());
+        sections.insert("device_types".into(), Value::Array(self.device_types()));
         sections.insert("node_types".into(), Value::Array(self.node_types()));
         sections.insert("devices".into(), Value::Array(self.device_rows()));
-        sections.insert("logic".into(), Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals)).collect()));
+        sections.insert("logic".into(), Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals, host)).collect()));
         sections.insert("board".into(), self.board_state(&host.panels(), &signals));
-        sections.insert("runs".into(), Value::Array(self.runs.iter().rev().take(50).map(logic::Run::row).collect()));
         sections
     }
 
     /// The logic nodes' rows alone (what a Figure Viewer's page draws of them).
     pub fn logic_rows(&self, host: &dyn Host) -> Value {
         let signals = host.signals();
-        Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals)).collect())
+        Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals, host)).collect())
     }
 
     /// The node types that can run on saved data, for a Figure Viewer's chooser.

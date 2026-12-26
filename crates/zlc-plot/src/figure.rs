@@ -17,7 +17,8 @@ use zlc_archive::manifest::{dataset_manifest, snapshot_from_manifest, ArchiveDat
 use zlc_archive::npdtype::Kind;
 use zlc_archive::npy::{NpyArray, NpyData};
 use zlc_archive::provenance::capture_figure_provenance;
-use zlc_archive::{open_archive, write_figure_file, ArchiveError, Entry, FigureArchive, SavedLineage};
+use zlc_archive::{open_archive, write_figure_archive, write_figure_file, ArchiveError, Entry, FigureArchive, SavedLineage};
+use zlc_core::runtime::Read;
 use zlc_core::store::Snapshot;
 use zlc_core::AnyBuffer;
 
@@ -368,11 +369,8 @@ impl PreparedFigure {
         durable_makedirs(image_path.parent().unwrap_or(&image_path))?;
         let archive_path = with_suffix(&image_path, ".npz")?;
         let (overlay_arrays, overlay) = overlay_payload(overlay);
-        let site_axes = [DomainRole::Repeat, DomainRole::Point, DomainRole::Cell].into_iter()
-            .flat_map(|domain| data.schema.domain(domain).axes()).filter(|axis| axis.role() == "site")
-            .map(|axis| axis.id().to_owned()).collect();
         Ok(PreparedFigure { image_path, archive_path, data: archive_dataset(data), site_geometry: data.site_geometry.clone(),
-            site_axes, overlay_arrays, overlay, lineage, source })
+            site_axes: site_axes(data), overlay_arrays, overlay, lineage, source })
     }
 
     /// The archive of `recipe`, then the image `image(format)` renders (none
@@ -385,18 +383,11 @@ impl PreparedFigure {
         if let Some(title) = recipe.get("spec").and_then(|spec| spec.get("labels")).and_then(|labels| labels.get("title")).filter(|title| !title.is_null()) {
             if source.get("title").is_none() { source.insert("title", title.clone()); }
         }
-        let mut geometries = Vec::new();
         let map_axis = recipe.get("spec").filter(|spec| spec.get("kind").and_then(Json::as_str) == Some("point_map"))
             .and_then(|spec| spec.get("site")?.get("axis_id")?.as_str());
-        for axis in site_axes {
-            match site_geometry.resolve(&axis) {
-                Ok(geometry) => geometries.push((axis, Json::from_serde(&geometry.document()))),
-                Err(error) if map_axis == Some(&axis) => return Err(PlotError::value(error.message)),
-                Err(_) => {}
-            }
-        }
+        let geometries = saved_geometries(&site_axes, &site_geometry, map_axis)?;
         let mut sections = Json::object([("plot", Json::object([("data", recipe)])), ("lineage", lineage), ("source", source)]);
-        if !geometries.is_empty() { sections.insert(SAVED_GEOMETRIES, Json::object([("data", Json::Object(geometries))])); }
+        if let Some(geometries) = geometries { sections.insert(SAVED_GEOMETRIES, geometries); }
         let image_name = image_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let mut arrays = vec![("data".to_owned(), Entry::Dataset(data))];
         arrays.extend(overlay_arrays);
@@ -413,6 +404,38 @@ impl PreparedFigure {
             "figure archive {} was saved, but image rendering failed: {}", archive_path.display(), error.message)))?;
         Ok((Some(image_path), archive_path))
     }
+}
+
+/// The site axes of `data`.
+fn site_axes(data: &Source) -> Vec<String> {
+    [DomainRole::Repeat, DomainRole::Point, DomainRole::Cell].into_iter()
+        .flat_map(|domain| data.schema.domain(domain).axes()).filter(|axis| axis.role() == "site")
+        .map(|axis| axis.id().to_owned()).collect()
+}
+
+/// Where the sites of each of `axes` are, as the archive keeps it beside the data `data`; an axis whose run did
+/// not record it is left out, unless it is the one the plot is drawn over (`drawn`).
+fn saved_geometries(axes: &[String], geometry: &SiteGeometries, drawn: Option<&str>) -> Result<Option<Json>> {
+    let mut known = Vec::new();
+    for axis in axes {
+        match geometry.resolve(axis) {
+            Ok(geometry) => known.push((axis.clone(), Json::from_serde(&geometry.document()))),
+            Err(error) if drawn == Some(axis.as_str()) => return Err(PlotError::value(error.message)),
+            Err(_) => {}
+        }
+    }
+    Ok((!known.is_empty()).then(|| Json::object([("data", Json::Object(known))])))
+}
+
+/// A read's data as a saved Figure's archive holds it -- the dataset `data`, how it was taken (`lineage`, `source`),
+/// where its sites are -- without a plot of it. `name`: the archive's own.
+pub fn data_archive(read: &Read, name: &str) -> Result<Vec<u8>> {
+    let data = Source::from_read(read).map_err(|error| PlotError::value(error.to_string()))?;
+    let (lineage, source) = capture_figure_provenance(Some(&Json::from_serde(&read.provenance())))?;
+    let mut sections = Json::object([("lineage", lineage), ("source", source)]);
+    if let Some(geometries) = saved_geometries(&site_axes(&data), &data.site_geometry, None)? { sections.insert(SAVED_GEOMETRIES, geometries); }
+    let written = write_figure_archive(std::io::Cursor::new(Vec::new()), name, &[("data".to_owned(), Entry::Dataset(archive_dataset(&data)))], &sections)?;
+    Ok(written.into_inner())
 }
 
 impl FigureWrite for PreparedFigure {

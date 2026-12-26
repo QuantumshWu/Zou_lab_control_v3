@@ -139,11 +139,11 @@ fn a_device_whose_call_never_returns_is_let_go_by_ending_its_process() {
     // Declared lost once overdue past its grace; the process has the bound to let it go.
     let lost = loop {
         match next(Instant::now() + Duration::from_secs(15)) {
-            HostEvent::Failed { instances, reason } => break (instances, reason, Instant::now()),
+            HostEvent::Failed { instance, reason } => break (instance, reason, Instant::now()),
             _ => {}
         }
     };
-    assert_eq!(lost.0, ["wedged"]);
+    assert_eq!(lost.0, "wedged");
     assert!(lost.1.contains("did not answer within its deadline") && lost.1.contains("is ended"), "{}", lost.1);
     // An instance in another process carries on meanwhile.
     host.spi("echo", "frame", json!([2, 1]), json!({}), Duration::from_secs(5)).unwrap();
@@ -152,17 +152,17 @@ fn a_device_whose_call_never_returns_is_let_go_by_ending_its_process() {
     let (mut displaced, mut released) = (None, false);
     while displaced.is_none() || !released {
         match next(lost.2 + bound) {
-            HostEvent::Displaced { instances, reason } => displaced = Some((instances, reason)),
+            HostEvent::Displaced { instance, reason } => displaced = Some((instance, reason)),
             HostEvent::DeviceLog { instance, line } if instance == "wedged" => {
                 assert!(line.contains(&format!("pid {own}")) && line.contains("ended to release it"), "{line}");
                 released = true;
             }
-            HostEvent::Failed { instances, reason } => panic!("{instances:?} failed: {reason}"),
+            HostEvent::Failed { instance, reason } => panic!("{instance} failed: {reason}"),
             _ => {}
         }
     }
-    let (instances, reason) = displaced.unwrap();
-    assert_eq!(instances, ["peer"]);
+    let (instance, reason) = displaced.unwrap();
+    assert_eq!(instance, "peer");
     assert!(reason.contains("ended to release wedged"), "{reason}");
     assert!(lost.2.elapsed() < bound, "ended within the bound: {:?}", lost.2.elapsed());
     assert_eq!((pid("wedged"), pid("peer"), pid("echo")), (None, None, Some(shared)));
@@ -184,11 +184,11 @@ fn a_device_whose_call_never_returns_is_let_go_by_ending_its_process() {
     assert_eq!(wedged.kind, ErrorKind::Timeout, "{wedged}");
     let lost = loop {
         match next(Instant::now() + Duration::from_secs(15)) {
-            HostEvent::Failed { instances, .. } => break (instances, Instant::now()),
+            HostEvent::Failed { instance, .. } => break (instance, Instant::now()),
             _ => {}
         }
     };
-    assert_eq!(lost.0, ["wedged"]);
+    assert_eq!(lost.0, "wedged");
     host.open("wedged", "test.wedged", json!({}), json!({})).unwrap();
     assert!(lost.1.elapsed() < bound, "opened once its process was ended: {:?}", lost.1.elapsed());
     let third = pid("wedged").unwrap();

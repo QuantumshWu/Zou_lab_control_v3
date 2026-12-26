@@ -141,6 +141,33 @@ impl Panel {
 }
 
 #[test]
+fn a_signal_read_whole_is_its_saved_figure_without_the_plot() {
+    let runtime = Runtime::new();
+    let mut panel = Panel::new(parameter(&runtime), json!({"semantic":{"kind":"point_map"},"size":"2x2"}));
+    let folder = std::env::temp_dir().join(format!("zlc-signal-archive-{}",std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (saved, whole) = (folder.join("saved.npz"), folder.join("read.npz"));
+    panel.save(&saved.with_extension("png"));
+    let asked = serde_json::from_value(json!({"signal":PARAMETER})).unwrap();
+    std::fs::write(&whole, crate::readers::signal_archive(&runtime, &asked).unwrap()).unwrap();
+    let [saved, whole] = [saved, whole].map(|path| zlc_archive::read_archive(&path).unwrap());
+    let sections = |archive: &zlc_archive::FigureArchive| {
+        let mut sections = archive.info.to_serde()["sections"].take();
+        let plot = sections.as_object_mut().unwrap().remove("plot");
+        (sections, plot.is_some())
+    };
+    let ((of_saved, plotted), (of_whole, unplotted)) = (sections(&saved), sections(&whole));
+    assert!(plotted && !unplotted);
+    assert_eq!(of_whole, of_saved);
+    // Site positions included, which its parent's run recorded and not its own.
+    assert_eq!(of_whole[SAVED_GEOMETRIES]["data"][SITE]["point_ids"].as_array().unwrap().len(), 35);
+    let members = |archive: &zlc_archive::FigureArchive| archive.arrays.iter()
+        .map(|(name, array)| (name.clone(), array.dtype.str(), array.shape.clone(), array.data_bytes().to_vec())).collect::<Vec<_>>();
+    assert_eq!(members(&whole), members(&saved));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn spatial_parameter_preserves_geometry_in_live_and_reopened_2d_and_3d_figures() {
     let runtime = Runtime::new();
     let mut panel = Panel::new(parameter(&runtime), json!({"semantic":{"kind":"point_map"},"size":"2x2"}));
