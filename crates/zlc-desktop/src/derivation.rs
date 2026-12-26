@@ -118,12 +118,13 @@ impl RoiWorker {
                 let mut newest:Option<Read>=None;
                 // The source's run it reads now, and the last one it has read to its end.
                 let (mut run,mut over):(Option<Subscription>,Option<GenerationId>)=(None,None);
+                // What the board publishes of it, as it is now.
+                let publishes=||->Vec<&str> {
+                    let published=published.published.lock().unwrap_or_else(|error|error.into_inner());
+                    plan.outputs().iter().map(|(name,_)|*name).filter(|name|wanted(&published,&panel,name)).collect()
+                };
                 loop {
                     if stopped.load(Ordering::Acquire) || !*authority.lock().unwrap_or_else(|error|error.into_inner()) {return Ok(());}
-                    let wanted:Vec<&str>={
-                        let published=published.published.lock().unwrap_or_else(|error|error.into_inner());
-                        plan.outputs().iter().map(|(name,_)|*name).filter(|name|wanted(&published,&panel,name)).collect()
-                    };
                     // First answer the exact displayed read on which the box was
                     // drawn; only afterwards catch up to the latest publication.
                     let current=if let Some(read)=initial.take() {read} else {
@@ -142,7 +143,7 @@ impl RoiWorker {
                             // The beat: the newest read is answered.
                             Ok(None) if newest.is_some() && answered_at.is_none_or(|at|at.elapsed()>=beat) => newest.take().expect("a newest read"),
                             // Woken: the published outputs may have changed; the last read is answered again.
-                            Ok(None)=>match &last { Some(read) if newest.is_none() && answered.as_ref()!=Some(&wanted)=>read.clone(), _=>continue },
+                            Ok(None)=>match &last { Some(read) if newest.is_none() && answered!=Some(publishes())=>read.clone(), _=>continue },
                             // Its run ended: a read of it that waits is its last, and waits no longer.
                             Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>{
                                 over=run.take().map(|run|run.generation());
@@ -154,6 +155,7 @@ impl RoiWorker {
                     };
                     // A window whose coordinates only moved keeps its plan (cut anew from them).
                     if !source_schema.holds(current.schema()) {notify();return Ok(());}
+                    let wanted=publishes();
                     last=Some(current.clone());answered=Some(wanted.clone());answered_at=Some(Instant::now());
                     // Nothing published: the region's signals go (their names are free again).
                     if wanted.is_empty() {output=roi_output(&runtime,&panel);continue;}
@@ -334,7 +336,7 @@ mod tests {
 
     /// A run of the source is answered to its last shot, however soon after the one before it that
     /// comes, and the region's own run ends with it: who follows the region sees the end, and each
-    /// later run of the source as a run of the region.
+    /// later run of the source as a run of the region. An answer repeated after the end is no open run.
     #[test]
     fn a_region_ends_with_its_source_and_goes_on_with_the_next_run() {
         let runtime=Runtime::new();let schema=image_schema();
@@ -348,9 +350,13 @@ mod tests {
         shot(&first,2);runtime.seal(&first,json!({})).unwrap();
         let ended=mean(&runtime,|shot,sealed|shot==2 && sealed);
         assert_eq!(ended.generation.id(),answer.generation.id());
+        // What the board publishes changes: the last shot is answered again, of a run that has ended.
+        regions.set_published(&json!({"panel-1":{"roi_frame":false}}));
+        let again=mean(&runtime,|shot,sealed|shot==2 && sealed && runtime.signals().iter().all(|info|&*info.signal!="@logic/panel-1/roi_frame"));
+        assert_ne!(again.generation.id(),ended.generation.id());
         let second=begin();shot(&second,1);
         let next=mean(&runtime,|shot,sealed|shot==1 && !sealed);
-        assert_ne!(next.generation.id(),ended.generation.id());
+        assert_ne!(next.generation.id(),again.generation.id());
         runtime.seal(&second,json!({})).unwrap();
         mean(&runtime,|shot,sealed|shot==1 && sealed);
     }
