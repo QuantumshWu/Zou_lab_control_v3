@@ -598,19 +598,27 @@ fn causal_events(publication:&Publication,roots_only:bool) -> HashSet<EventIdent
     visit_causes(publication,|key,_,event|if !roots_only || event.parents.is_empty() {result.insert(event_identity(key));});
     result
 }
-/// The newest shot a read stems from of each source, by the source's owner: the run, in the order they began, and the event in it.
-fn newest_shots(read:&Read) -> HashMap<Arc<str>,(u64,u64)> {
-    let mut newest=HashMap::new();
-    visit_causes(read.anchor(),|key,run,event|if event.parents.is_empty() {
-        let shot=newest.entry(run.owner.clone()).or_insert((0,0));
-        *shot=(*shot).max((run.begun,key.revision));
+/// What a read is made of: every signal it stems from, its own among them, and the newest shot of each source, by the
+/// source's owner: the run, in the order they began, and the event in it.
+struct Origin {signals:HashSet<Arc<str>>,newest:HashMap<Arc<str>,(u64,u64)>}
+fn origin(read:&Read) -> Origin {
+    let mut origin=Origin {signals:HashSet::from([read.key().signal.clone()]),newest:HashMap::new()};
+    visit_causes(read.anchor(),|key,run,event| {
+        // An event is visited once whichever of its signals were read: each child names those it was made of.
+        origin.signals.extend(event.parents.iter().map(|parent|parent.key.signal.clone()));
+        if event.parents.is_empty() {
+            let shot=origin.newest.entry(run.owner.clone()).or_insert((0,0));
+            *shot=(*shot).max((run.begun,key.revision));
+        }
     });
-    newest
+    origin
 }
-/// Whether `next` is of an older shot of a source than `shown`: of the same run, or of one before.
+/// Whether `next` is what `shown` is, made of the same signals, of an older shot of one of its sources: of the same run,
+/// or of one before.
 fn goes_back(shown:&Read,next:&Read) -> bool {
-    let shown=newest_shots(shown);
-    newest_shots(next).iter().any(|(source,shot)|shown.get(source).is_some_and(|shown|shot<shown))
+    let (shown,next)=(origin(shown),origin(next));
+    shown.signals==next.signals
+        && next.newest.iter().any(|(source,shot)|shown.newest.get(source).is_some_and(|shown|shot<shown))
 }
 
 fn ancestry(publication:&Arc<Publication>) -> Option<HashMap<Arc<str>,Read>> {
@@ -738,7 +746,8 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         // A board never goes back to an older shot of a source than it showed, nor to an
         // earlier run of it (a panel never regresses): a group behind it -- a member that
         // joined late, a processor replaying its source's run or still at the one before --
-        // keeps what it showed until it has caught up.
+        // keeps what it showed until it has caught up. What is made of other signals than it
+        // was (a region begun anew on another signal) is another thing, and no older one.
         coherent=coherent && !required.iter().any(|name|previous.selected.get(name).is_some_and(|shown|goes_back(shown,&joined[name])));
         // No newer complete shot: each member keeps what it showed (v2 previous_front), of
         // whichever runs and shots: they stood apart until a consumer came to owe this group.
@@ -3097,6 +3106,42 @@ mod tests {
         plane.commit(&occupancy,&Bundle {parents:vec![shots[1].clone()],..bundle(&schema,&["survival"],1)}).unwrap();
         let fresh=plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),(occupancy,"survival".into(),None)],&mut Front::default());
         assert!(fresh.iter().all(|read|read.as_ref().unwrap().key().ordinal==Some(1)));
+    }
+
+    /// Only what is made of the same signals is older or newer. A region taken from the camera's picture to a judgement
+    /// of the run before is another thing: both are shown, and nothing before them again.
+    #[test]
+    fn a_region_begun_anew_on_another_signal_is_no_older_one() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let one=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
+        // Occupancy judged both shots of the camera's first run, and follows it no more.
+        let camera=run_of(&plane,&schema,"camera",&["frames"],0..0,false);
+        let occupancy=plane.begin_consuming("occupancy",one("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
+        let judged:Vec<_>=(0..2).map(|ordinal| {
+            let shot=plane.commit(&camera,&bundle(&schema,&["frames"],ordinal)).unwrap().publications[0].clone();
+            plane.commit(&occupancy,&Bundle {parents:vec![shot],..bundle(&schema,&["occupied"],ordinal)}).unwrap().publications[0].clone()
+        }).collect();
+        for run in [&camera,&occupancy] {plane.seal(run,json!({})).unwrap();}
+        let next=run_of(&plane,&schema,"camera",&["frames"],0..1,false);
+        let shot=plane.read_latest(&next,"frames").unwrap();
+        // The panel's region, begun anew at each read of what its panel is bound to.
+        let mut last:Option<(Generation,Follower)>=None;
+        let mut region=|of:&Arc<Publication>| {
+            if let Some((run,_))=last.take() {plane.seal(&run,json!({})).unwrap();}
+            let follower=follow_newest(&plane,&of.key().signal);
+            let roi=plane.begin_derived("panel-1/roi",one("roi"),json!({}),of.key(),Some(follower.ticket())).unwrap();
+            plane.commit(&roi,&Bundle {parents:vec![of.clone()],..bundle(&schema,&["roi"],of.key().ordinal.unwrap())}).unwrap();
+            last=Some((roi.clone(),follower));
+            roi
+        };
+        let mut board=Front::default();
+        let mut shown=|source:&Generation,signal:&str,roi:Generation| plane.read_coherent_views(&[(source.clone(),signal.into(),None),(roi,"roi".into(),None)],&mut board)
+            .into_iter().map(|read|read.ok().map(|read|*read.shot_roots().iter().next().unwrap())).collect::<Vec<_>>();
+        let at=|run:&Generation,ordinal:u64|vec![Some((run.id(),ordinal+1));2];
+        assert_eq!(shown(&next,"frames",region(&shot)),at(&next,0));
+        assert_eq!(shown(&occupancy,"occupied",region(&judged[1])),at(&camera,1));
+        assert_eq!(shown(&occupancy,"occupied",region(&judged[0])),at(&camera,1),"of the same signals it does not go back");
+        assert_eq!(shown(&next,"frames",region(&shot)),at(&next,0));
     }
 
     /// v2's stamped history: the shot time is an alternative coordinate of the
