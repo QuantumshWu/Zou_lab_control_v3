@@ -272,24 +272,14 @@ fn handle(message: &Value, client: Option<String>, host: &Arc<dyn Host>, control
                       "serverInfo": {"name": "zlc-v3", "version": env!("CARGO_PKG_VERSION")},
                       "instructions": if control { catalog::instructions() } else { format!("{READ_ONLY} {}", catalog::instructions()) }}))
         }
-        "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": COMMANDS.iter().filter(|spec| control || spec.read_only).map(|spec| json!({
             "name": spec.name, "description": spec.summary, "inputSchema": spec.input_schema(),
             "annotations": {"readOnlyHint": spec.read_only}})).chain(host.tools().into_iter().filter(|tool| control || reads(tool))).collect::<Vec<_>>()})),
         "tools/call" => Ok(tool_result(caller.dispatch(params["name"].as_str().unwrap_or(""),
                                                        params.get("arguments").cloned().filter(|value| !value.is_null()).unwrap_or(json!({}))))),
-        "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
-        "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
-            Some(recipe) => Ok(json!({"description": recipe.description,
-                "messages": [{"role": "user", "content": {"type": "text", "text": recipe.text}}]})),
-            None => Err((-32602, "unknown prompt".into())),
-        },
-        // Any signal is one, by its name; which there are, list_signals says.
-        "resources/list" => Ok(json!({"resources": []})),
-        "resources/templates/list" => Ok(json!({"resourceTemplates": [signal_template()]})),
         "resources/read" => read_resource(params["uri"].as_str().unwrap_or(""), &caller).map_err(|error| (-32002, error)),
         _ if method.starts_with("notifications/") => return (None, None),
-        _ => Err((-32601, format!("method not found: {method}"))),
+        _ => fixed(method, &params),
     };
     let id = match id { Some(id) => id, None => return (None, new_session) };
     let reply = match result {
@@ -306,6 +296,23 @@ fn reads(tool: &Value) -> bool { tool["annotations"]["readOnlyHint"] == true }
 
 /// What this endpoint, and `zlc-mcp` before it, offers a client.
 pub(crate) fn capabilities() -> Value { json!({"tools": {"listChanged": true}, "prompts": {}, "resources": {}}) }
+
+/// What is answered alike whichever experiment runs, and before any does (a client asks as it begins, and once).
+pub(crate) fn fixed(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match method {
+        "ping" => Ok(json!({})),
+        "prompts/list" => Ok(json!({"prompts": RECIPES.iter().map(|r| json!({"name": r.name, "description": r.description})).collect::<Vec<_>>()})),
+        "prompts/get" => match RECIPES.iter().find(|r| Some(r.name) == params["name"].as_str()) {
+            Some(recipe) => Ok(json!({"description": recipe.description,
+                "messages": [{"role": "user", "content": {"type": "text", "text": recipe.text}}]})),
+            None => Err((-32602, "unknown prompt".into())),
+        },
+        // Any signal is one, by its name; which there are, list_signals says.
+        "resources/list" => Ok(json!({"resources": []})),
+        "resources/templates/list" => Ok(json!({"resourceTemplates": [signal_template()]})),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    }
+}
 
 /// A tool call's result: the reply -- as text too, which the protocol asks for the clients that read only that -- and
 /// its picture, or why it was refused.

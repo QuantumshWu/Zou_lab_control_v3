@@ -261,10 +261,6 @@ impl Proxy {
         }
     }
 
-    /// The attached experiment's list, under its name `of`. A client asks for one as it begins, when no experiment
-    /// may be attached yet: none, then.
-    fn listed(&self, method: &str, of: &str) -> Value { self.forward(method, &json!({})).unwrap_or_else(|_| json!({of: []})) }
-
     /// One client message to its reply (None for notifications).
     pub fn handle(&self, message: &Value) -> Option<Value> {
         let id = message.get("id").cloned();
@@ -280,19 +276,16 @@ impl Proxy {
                               list_connections names them, connect attaches to one (with one running, the first call attaches by itself). \
                               If none is running yet, keep this connection and connect after starting one.", crate::catalog::instructions())}))
             }
-            "ping" => Ok(json!({})),
+            // Before an experiment is attached, its own alone; a change of the list is told once one is.
             "tools/list" => {
                 let mut tools = self.tools();
-                tools.extend(self.listed(method, "tools")["tools"].as_array().cloned().unwrap_or_default());
+                if let Ok(attached) = self.forward(method, &json!({})) { tools.extend(attached["tools"].as_array().cloned().unwrap_or_default()); }
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => Ok(self.call(&params)),
-            "prompts/list" => Ok(self.listed(method, "prompts")),
-            "resources/list" => Ok(self.listed(method, "resources")),
-            "resources/templates/list" => Ok(self.listed(method, "resourceTemplates")),
-            "prompts/get" | "resources/read" => self.forward(method, &params),
+            "resources/read" => self.forward(method, &params),
             _ if method.starts_with("notifications/") => return None,
-            _ => Err((-32601, format!("method not found: {method}"))),
+            _ => mcp::fixed(method, &params),
         };
         let id = id?;
         Some(match result {
@@ -392,8 +385,11 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
         assert!(listed.as_array().unwrap().iter().all(|row| row["live"] == true && row.get("token").is_none()));
         assert!(!directory.join("connection-1-1.json").exists(), "the ended instrument's record is removed");
-        // Two are running: a call needs a choice first.
+        // Two are running: a call needs a choice first; what there is to ask for is told already.
         assert!(call(&proxy, "get_state", json!({}))["content"][0]["text"].as_str().unwrap().contains("Several experiments"));
+        let asked = |method: &str| proxy.handle(&json!({"jsonrpc": "2.0", "id": 4, "method": method})).unwrap()["result"].clone();
+        assert!(!asked("prompts/list")["prompts"].as_array().unwrap().is_empty());
+        assert_eq!(asked("resources/templates/list")["resourceTemplates"].as_array().unwrap().len(), 1);
         let attached = call(&proxy, "connect", json!({"connection": file_b}));
         assert_eq!(attached["structuredContent"]["workspace"], "C:/lab/b");
         assert!(notes.lock().unwrap().iter().any(|note| note["method"] == "notifications/tools/list_changed"));
