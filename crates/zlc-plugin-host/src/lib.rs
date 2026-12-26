@@ -1490,7 +1490,11 @@ impl Inner {
             }
             (ended, processor)
         };
-        let generation = ended.generation.as_ref()?;
+        let Some(generation) = ended.generation.as_ref() else {
+            // It has nothing of this run of its source, whose picture what it made of the one before holds back no more.
+            if processor { let _ = self.runtime.release_route(public_instance(instance)); }
+            return None;
+        };
         let mut sealed = detail.clone();
         sealed["status"] = json!(outcome);
         sealed["run"] = json!(ended.id);

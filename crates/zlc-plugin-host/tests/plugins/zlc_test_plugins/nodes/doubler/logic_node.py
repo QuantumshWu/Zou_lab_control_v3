@@ -11,6 +11,8 @@ DOUBLED = DatasetOutputDeclaration("doubled", "zlc.test.frames")
 class Doubler:
     def describe_run(self, inputs):
         source = inputs["source"]
+        if source.run_record.get("broken"):
+            raise ValueError("nothing can be made of this run")
         return {"source": source.name, "source_count": source.run_record.get("count")}
 
     def evaluate(self, value):

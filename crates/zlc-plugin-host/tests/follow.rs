@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zlc_core::control::{Origin, SafeActions};
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Front, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
 use zlc_core::{AnyBuffer, DType, OwnedBuffer};
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
@@ -58,8 +58,9 @@ fn doubling() -> RunRequest {
 
 impl Bench {
     /// A run of the source, with these many shots so far.
-    fn camera(&self, shots: u64) -> Generation {
-        let run = self.runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(), storage: Storage::Latest }], json!({"count": shots})).unwrap();
+    fn camera(&self, shots: u64) -> Generation { self.recorded(shots, json!({"count": shots})) }
+    fn recorded(&self, shots: u64, record: Value) -> Generation {
+        let run = self.runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(), storage: Storage::Latest }], record).unwrap();
         for ordinal in 0..shots { self.shot(&run, ordinal); }
         run
     }
@@ -189,6 +190,35 @@ fn a_processor_lost_with_its_process_goes_on_with_what_its_source_does_next() {
     bench.end(second);
     bench.camera(1);
     bench.quiet();
+}
+
+/// A run that fails before it has made anything of its source's leaves what the last one made standing: a board
+/// of both goes on with the source alone, and has them together again from the next run on.
+#[test]
+fn a_run_that_fails_at_once_holds_no_picture_of_its_source_back() {
+    let Some(bench) = bench(|_| {}) else { return };
+    let output = bench.output();
+    bench.host.follow("doubler", doubling()).unwrap();
+    let mut front = Front::default();
+    let mut shown = |camera: &Generation| {
+        let made = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap().generation;
+        bench.runtime.read_coherent_views(&[(camera.clone(), FRAMES.into(), None), (made, DOUBLED.into(), None)], &mut front).into_iter()
+            .map(|read| read.unwrap().shot_roots().iter().map(|(run, _)| *run).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let first = bench.end(bench.camera(1));
+    let (_, round) = bench.followed();
+    assert_eq!(bench.finished(&round).0, "completed");
+    assert_eq!(shown(&first), [[first.id()], [first.id()]]);
+    let broken = bench.recorded(2, json!({"broken": true}));
+    let (_, round) = bench.followed();
+    let (outcome, _, error) = bench.finished(&round);
+    assert!(outcome == "failed" && error.contains("nothing can be made"), "{outcome}: {error}");
+    assert_eq!(shown(&broken), [[broken.id()], [first.id()]]);
+    bench.end(broken);
+    let next = bench.camera(1);
+    bench.followed();
+    assert_eq!([doubled(&output, 1), doubled(&output, 1)], [shots(&first, 1), shots(&next, 1)]);
+    assert_eq!(shown(&next), [[next.id()], [next.id()]]);
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes
