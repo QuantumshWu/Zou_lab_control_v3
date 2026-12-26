@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, HistoryLease, Input, Read, ReadKind, SubscriptionTicket,
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
     ReadMode, RunRecord, Runtime, RuntimeError, Start, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
@@ -377,8 +377,9 @@ struct Fed {
     /// The signal its commits derive from, declared at run.begin: one run of it (a processor's),
     /// or the signal across its runs (a run that takes them itself).
     route: Option<(Arc<str>, Option<GenerationId>)>,
-    /// What says how much of it the run has taken: a processor's subscription, a core input's follower.
-    consumer: Option<SubscriptionTicket>,
+    /// The follower that hands over that signal's runs, and says how much of them the run has taken:
+    /// a processor's, a core input's (a plugin takes from its own queue what it has yet to work on).
+    follower: Option<FollowerTicket>,
     /// An exact input consumed by a core service, never encoded for Python.
     core_input: Option<Arc<Mutex<ExactInput>>>,
 }
@@ -475,7 +476,7 @@ impl Following {
     /// Its source's next run, the one that stood first, as soon as it has begun; None at the timeout.
     fn next(&mut self, timeout: Duration) -> Result<Option<Source>, RuntimeError> {
         if let Some(standing) = self.standing.take() { return Ok(Some(standing)); }
-        Ok(self.runs.next(timeout)?.map(|run| Source { generation: run.generation(), feed: Feed::Live(run), input: self.input.clone() }))
+        Ok(self.runs.next(timeout)?.map(|run| Source { generation: run.generation(), feed: Feed::Live(run), follower: self.runs.ticket(), input: self.input.clone() }))
     }
 
     /// Let go of every run of what has been acquired so far, begun or still to come: the next one is of an
@@ -483,8 +484,8 @@ impl Following {
     fn skip(&mut self) -> Result<(), RuntimeError> { self.standing = None; self.runs.skip() }
 }
 
-/// One run of a dataset input's source.
-struct Source { feed: Feed, generation: GenerationId, input: Arc<InputSpec> }
+/// One run of a dataset input's source, and the follower that handed it over.
+struct Source { feed: Feed, generation: GenerationId, follower: FollowerTicket, input: Arc<InputSpec> }
 
 /// Its events as they come, or the whole datasets of a finite run that had sealed
 /// when it was asked for (v2's frozen processor evaluated the dataset as it finished).
@@ -493,8 +494,7 @@ enum Feed { Live(Subscription), Whole(Vec<Read>) }
 impl Source {
     /// How a processor's run over it is fed.
     fn fed(&self, signal: Option<&str>) -> Fed {
-        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))),
-            consumer: match &self.feed { Feed::Live(run) => Some(run.ticket()), Feed::Whole(_) => None }, core_input: None }
+        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))), follower: Some(self.follower), core_input: None }
     }
 
     /// Whether it has anything to evaluate (None: not yet). A run that ended without an event has
@@ -1022,12 +1022,8 @@ impl PluginHost {
         Ok(number)
     }
 
-    /// It no longer follows: the run it is in is asked to stop, and none begins after it. It is no member
-    /// of its source's same-shot group either: what it has published stands, but holds no picture any more.
-    pub fn unfollow(&self, instance: &str) {
-        let _ = self.redirect(instance, None);
-        let _ = self.inner.runtime.release_route(public_instance(instance));
-    }
+    /// It no longer follows: the run it is in is asked to stop, and none begins after it.
+    pub fn unfollow(&self, instance: &str) { let _ = self.redirect(instance, None); }
 
     /// Give `instance` this order in place of the one it had, and ask the run it is in to stop, in one step:
     /// no run of the old order begins after it. Told without waiting for the plugin's channel.
@@ -1081,7 +1077,7 @@ impl PluginHost {
         } else if let Some(signal) = signal.filter(|_| input.is_some_and(|input| input["delivery"] == "exact")) {
             let taken = ExactInput::new(inner.follow_source(input, Some(signal), Start::Current)?);
             fed.route = Some((signal.into(), None));
-            if core { fed.consumer = Some(taken.ticket()); fed.core_input = Some(Arc::new(Mutex::new(taken))); } else { exact = Some(taken); }
+            if core { fed.follower = Some(taken.ticket()); fed.core_input = Some(Arc::new(Mutex::new(taken))); } else { exact = Some(taken); }
         }
         let run = uuid::Uuid::new_v4().to_string();
         let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed)?;
@@ -1494,11 +1490,7 @@ impl Inner {
             }
             (ended, processor)
         };
-        let Some(generation) = ended.generation.as_ref() else {
-            // It has nothing of this run of its source, whose picture what it made of the one before holds back no more.
-            if processor { let _ = self.runtime.release_route(public_instance(instance)); }
-            return None;
-        };
+        let generation = ended.generation.as_ref()?;
         let mut sealed = detail.clone();
         sealed["status"] = json!(outcome);
         sealed["run"] = json!(ended.id);
@@ -1762,10 +1754,9 @@ impl Inner {
         // A run consuming a source commits each result with the event it is of: the
         // Runtime selects a picture and its judgement as one shot through this route.
         let generation = match run.fed.route.clone() {
-            Some((source, of)) => self.runtime.begin_consuming(public_instance(&instance), declarations, record, source, of),
+            Some((source, of)) => self.runtime.begin_consuming(public_instance(&instance), declarations, record, source, of, run.fed.follower),
             None => self.runtime.begin(public_instance(&instance), declarations, record),
         }.map_err(|error| CallError::from(error.to_string()))?;
-        if let Some(consumer) = run.fed.consumer { self.runtime.bind_consumer(&generation, consumer).map_err(|error| CallError::from(error.to_string()))?; }
         let id = generation.id().as_uuid().to_string();
         run.generation = Some(generation);
         run.outputs = outputs;

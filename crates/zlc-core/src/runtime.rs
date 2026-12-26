@@ -44,6 +44,8 @@ impl Generation {
 }
 
 pub struct RunRecord { pub generation: GenerationId, pub owner: Arc<str>, pub metadata: Value,
+    /// Its place among the runs of this Runtime, in the order they began.
+    begun: u64,
     /// Set on a run that stands for a saved Figure (`begin_imported`).
     pub imported: Option<Arc<dyn ImportedRun>> }
 /// The field of a provenance's run record that holds an imported run's saved history.
@@ -247,7 +249,7 @@ impl Read {
     /// Scientific shot identity for presentation cohorts. A history read is
     /// anchored at its newest event, not every retained row of the window.
     pub fn shot_roots(&self) -> HashSet<EventIdentity> {
-        causal_events(&self.anchor().key,&self.anchor().event,true)
+        causal_events(self.anchor(),true)
     }
     pub fn schema(&self) -> &Arc<DatasetSchema> {
         match &self.kind {
@@ -582,15 +584,33 @@ fn dataset_read(event:Arc<Publication>) -> Read {
 
 pub type EventIdentity=(GenerationId,u64);
 fn event_identity(key:&PublicationKey) -> EventIdentity {(key.generation,key.revision)}
-fn causal_events(key:&PublicationKey,event:&EventRecord,roots_only:bool) -> HashSet<EventIdentity> {
-    let mut seen=HashSet::new();let mut result=HashSet::new();let mut pending=vec![(key,event)];
-    while let Some((key,event))=pending.pop() {
-        let identity=event_identity(key);
-        if !seen.insert(identity) {continue;}
-        if !roots_only || event.parents.is_empty() {result.insert(identity);}
-        pending.extend(event.parents.iter().map(|parent|(&parent.key,parent.event.as_ref())));
+/// Every event a publication stems from, itself among them, once each: its key, its run and its record.
+fn visit_causes(publication:&Publication,mut visit:impl FnMut(&PublicationKey,&RunRecord,&EventRecord)) {
+    let mut seen=HashSet::new();let mut pending=vec![(&publication.key,&*publication.run,&*publication.event)];
+    while let Some((key,run,event))=pending.pop() {
+        if !seen.insert(event_identity(key)) {continue;}
+        visit(key,run,event);
+        pending.extend(event.parents.iter().map(|parent|(&parent.key,&*parent.run,&*parent.event)));
     }
+}
+fn causal_events(publication:&Publication,roots_only:bool) -> HashSet<EventIdentity> {
+    let mut result=HashSet::new();
+    visit_causes(publication,|key,_,event|if !roots_only || event.parents.is_empty() {result.insert(event_identity(key));});
     result
+}
+/// The newest shot a read stems from of each source, by the source's owner: the run, in the order they began, and the event in it.
+fn newest_shots(read:&Read) -> HashMap<Arc<str>,(u64,u64)> {
+    let mut newest=HashMap::new();
+    visit_causes(read.anchor(),|key,run,event|if event.parents.is_empty() {
+        let shot=newest.entry(run.owner.clone()).or_insert((0,0));
+        *shot=(*shot).max((run.begun,key.revision));
+    });
+    newest
+}
+/// Whether `next` is of an older shot of a source than `shown`: of the same run, or of one before.
+fn goes_back(shown:&Read,next:&Read) -> bool {
+    let shown=newest_shots(shown);
+    newest_shots(next).iter().any(|(source,shot)|shown.get(source).is_some_and(|shown|shot<shown))
 }
 
 fn ancestry(publication:&Arc<Publication>) -> Option<HashMap<Arc<str>,Read>> {
@@ -600,7 +620,7 @@ fn ancestry(publication:&Arc<Publication>) -> Option<HashMap<Arc<str>,Read>> {
     } else {candidates.insert(publication.key.signal.clone(),vec![publication.clone()]);}
     candidates.into_iter().map(|(name,values)| {
         let chosen=if values.len()==1 {values.first()} else {values.iter().find(|candidate| {
-            let reachable=causal_events(&candidate.key,&candidate.event,false);
+            let reachable=causal_events(candidate,false);
             values.iter().all(|value|reachable.contains(&event_identity(&value.key)))
         })}?;
         Some((name,dataset_read(chosen.clone())))
@@ -645,15 +665,7 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         let names=Arc::new(run.signals.iter().filter(|(_,signal)|!run.sealed || signal.latest.is_some())
             .map(|(name,_)|name.clone()).collect::<HashSet<_>>());
         for name in names.iter() {bundle_of.insert(name.clone(),names.clone());}
-        // Membership is declared, not read off run state: a consumer bound to a run of its
-        // source (a processor's subscription, a panel's derivation) is a member of that
-        // signal's group from its begin until its owner releases the route or leaves,
-        // whether it has published, ended, or is of a replaced source run -- its group
-        // then has no newer complete shot and keeps the one it showed. A run following
-        // the signal across runs is one only while it runs (v2: only a processor stays a
-        // route once ended).
-        let route=run.source.as_ref().filter(|source|source.coherent && source.declared
-            && (source.generation.is_some() || !run.sealed) && owes_its_group(state,run,source));
+        let route=run.source.as_ref().filter(|source|joins_its_source(state,run,source));
         for (name,signal) in &run.signals {
             retained.insert(name.clone(),signal);
             if let Some(event)=&signal.latest {
@@ -700,7 +712,7 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         // A panel's window of a member is anchored in what that window retains.
         let at_shot=|name:&Arc<str>,shot:&HashSet<EventIdentity>| latest.get(name).filter(|read:&&Read|read.shot_roots()==*shot).cloned().or_else(|| {
             let signal:&Signal=retained.get(name)?;
-            let same_shot=|event:&&Arc<Publication>|causal_events(&event.key,&event.event,true)==*shot;
+            let same_shot=|event:&&Arc<Publication>|causal_events(event,true)==*shot;
             let kept=if windowed.contains(name) {signal.history.iter().rev().find(same_shot)} else {signal.recent.as_ref()?.iter().rev().find(same_shot)};
             kept.map(|event|dataset_read(event.clone()))
         });
@@ -723,13 +735,11 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         // group's newest complete shot is still the previous run's while a member has no
         // result of the new one.
         coherent &= required.iter().all(|name|joined.contains_key(name));
-        // A board never goes back to an older shot of a source run than it showed (a panel
-        // never regresses): a group behind it -- a member that joined late, a processor
-        // replaying its source's run -- keeps what it showed until it has caught up.
-        if let Some(shot)=shot.as_ref().filter(|_|coherent) {
-            coherent &= !previous.selected.iter().filter(|(name,_)|component.contains(*name)).any(|(_,read)|
-                read.shot_roots().iter().any(|shown|shot.iter().any(|root|root.0==shown.0 && root.1<shown.1)));
-        }
+        // A board never goes back to an older shot of a source than it showed, nor to an
+        // earlier run of it (a panel never regresses): a group behind it -- a member that
+        // joined late, a processor replaying its source's run or still at the one before --
+        // keeps what it showed until it has caught up.
+        coherent=coherent && !required.iter().any(|name|previous.selected.get(name).is_some_and(|shown|goes_back(shown,&joined[name])));
         // No newer complete shot: each member keeps what it showed (v2 previous_front), of
         // whichever runs and shots: they stood apart until a consumer came to owe this group.
         // A member that never had a result has none to keep; one whose signal left the
@@ -773,13 +783,42 @@ fn settled(state: &State, signal: &str) -> bool {
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
-/// owner's: it ends when that source run is replaced. A declared route is a member
-/// of its source's same-shot group until its owner releases it (`release_route`).
+/// owner's: it ends when that source run is replaced, and leaves with the signal.
 struct DerivedSource {
-    signal: Arc<str>, generation: Option<GenerationId>, coherent: bool, guarded: bool, declared: bool,
-    /// What feeds it, when it is told (`bind_consumer`): the subscription of the one run it
-    /// consumes, or the follower of its signal. It says whether it owes the newest shot.
-    consumer: Option<u64>,
+    signal: Arc<str>, generation: Option<GenerationId>, guarded: bool,
+    /// The follower of the signal whose runs it is made of, when that is told.
+    follower: Option<u64>,
+}
+impl DerivedSource {
+    /// Whether what it makes is ever shown at its source's shot. A derived run of no follower is not: it is made of
+    /// the picture shown (a fit).
+    fn grouped(&self) -> bool {!self.guarded || self.follower.is_some()}
+    fn following<'a>(&self,state:&'a State) -> Option<&'a Following> {state.followers.get(&self.follower?)}
+    /// How much it has yet to finish, and by which policy it takes it: of the one run of its
+    /// source it is of, or of all its follower has -- its source starting again changes nothing
+    /// of what its group is. None when nobody says so (any more).
+    fn owed(&self,state:&State) -> Option<(DeliveryPolicy,usize)> {
+        let following=self.following(state)?;
+        let mut runs=following.runs().filter_map(|ticket|state.subscribers.get(ticket));
+        let owed=match self.generation {
+            Some(of)=>runs.find(|run|run.generation==of)?.owed(),
+            None=>runs.map(Subscriber::owed).sum(),
+        };
+        Some((following.policy,owed))
+    }
+}
+
+/// Whether a run is a member of its source's same-shot group (`coherent_front`): it has answered
+/// the source's newest shot, or somebody is to, and the two are then shown together. While it
+/// consumes its source that is the run itself, as far as it keeps up. Once it has ended -- and
+/// for what a panel derives, at the pace of the display, all along -- it is the follower it was
+/// made for, while that has a run of the source in hand or waiting: a picture and its judgement
+/// go from one run of the source to the next together, and nothing waits for a follower that is
+/// gone.
+fn joins_its_source(state:&State,run:&Run,source:&DerivedSource) -> bool {
+    if !source.grouped() {return false;}
+    if !run.sealed && !source.guarded {return owes_its_group(state,run,source);}
+    source.following(state).is_some_and(|following|following.runs().next().is_some()) || answered_newest(state,run,&source.signal)
 }
 
 /// Whether a consumer's group waits for it. A consumer with work for the newest source
@@ -789,18 +828,10 @@ struct DerivedSource {
 /// the source -- or it owes no shot (it answered the last with nothing, as a group of
 /// repeats does until it closes). With more it is catching up. Then its source goes on
 /// showing its newest, and the consumer what it has answered. A consumer that takes only
-/// the newest is never behind. One whose feed is not known, or has gone, keeps its group
-/// as a declared member does.
+/// the newest is never behind. One whose follower is not told, or has gone, keeps its group
+/// until it ends.
 fn owes_its_group(state:&State,run:&Run,source:&DerivedSource) -> bool {
-    let Some(ticket)=source.consumer else {return true};
-    let owed=|ticket:&u64|state.subscribers.get(ticket).map(|subscriber|(subscriber.policy,subscriber.owed()));
-    // A follower owes what the run it took and those waiting behind it still hold: its
-    // source starting again changes nothing of what its group is.
-    let feed=match state.followers.get(&ticket) {
-        Some(following)=>Some((following.policy,following.taken.iter().chain(&following.waiting).filter_map(owed).map(|(_,owed)|owed).sum())),
-        None=>owed(&ticket),
-    };
-    match feed {
+    match source.owed(state) {
         None => true,
         Some((_,0)) => answered_newest(state,run,&source.signal),
         Some((DeliveryPolicy::Latest,_)) => true,
@@ -827,6 +858,10 @@ struct Following {
     changed: Arc<Condvar>, interrupted: bool,
     /// The first acquisition whose runs it takes (`Run::acquired`): a processor may still be at one before it.
     since: u64,
+}
+impl Following {
+    /// The subscriptions of the runs it has yet to go through, the one in hand first.
+    fn runs(&self) -> impl Iterator<Item=&u64> {self.taken.iter().chain(&self.waiting)}
 }
 struct Subscriber {
     /// The run it reads, and when that was acquired (`Run::acquired`).
@@ -1027,6 +1062,8 @@ fn detach(state: &mut State, ticket: u64, garbage: &mut Garbage) {
     if let Some(following) = subscriber.follower.and_then(|follower| state.followers.get_mut(&follower)) {
         following.waiting.retain(|id| *id != ticket);
         following.taken = following.taken.filter(|id| *id != ticket);
+        // What it was to answer, nobody may be now (`joins_its_source`).
+        notify_changes(state);
     }
     garbage.subscribers.push(subscriber);
 }
@@ -1234,7 +1271,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
     // link, so forty ROI samples do not pin forty full camera frames.
     let head=Arc::new_cyclic(|weak| {
         let mut closure=HashMap::new();
-        if run.source.as_ref().is_some_and(|source|source.coherent) {
+        if run.source.as_ref().is_some_and(DerivedSource::grouped) {
             for parent in &bundle.parents {
                 if let Some(lineage)=parent.lineage.upgrade() {
                     closure.extend(lineage.publications.iter().map(|(key,value)|(key.clone(),value.clone())));
@@ -1336,36 +1373,29 @@ impl Runtime {
         self.begin_run(owner.into(),outputs,metadata,None,Some(imported))
     }
 
-    /// Declare an actual causal route, not a naming convention. Presentation
-    /// followers keep lineage but do not hold their source's coherent front.
+    /// What a panel derives of the read `source`: an actual causal route, not a naming
+    /// convention. It is of that one run of the signal and leaves with the signal. `follower`:
+    /// whose runs of the signal it is made of; its source's pictures wait for what is made of
+    /// them while that has any (`joins_its_source`). Without one -- a fit, made of the picture
+    /// shown -- it holds nothing back.
     pub fn begin_derived(&self, owner: impl Into<Arc<str>>, outputs: Vec<Declaration>, metadata: Value,
-                         source:&PublicationKey, coherent:bool) -> Result<Generation> {
+                         source:&PublicationKey, follower:Option<FollowerTicket>) -> Result<Generation> {
         self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source.signal.clone(),
-            generation:Some(source.generation),coherent,guarded:true,declared:true,consumer:None}),None)
+            generation:Some(source.generation),guarded:true,follower:follower.map(|ticket|ticket.0)}),None)
     }
 
     /// A plugin run that consumes `source` and commits each result with the
     /// source event it is of: a same-shot route of that signal like a derived
     /// owner (v2 processors and source-reading producers), so a picture and a
     /// judgement of it are selected as one shot whoever else consumes either.
-    /// It is bound to the one run of `source` it subscribed (`generation`): a member
-    /// of that signal's group until it is released (`release_route`) or leaves,
-    /// whatever its runs' states; or follows the signal across its runs (None), a
-    /// member while it runs. It keeps committing a replaced run's remaining queue.
+    /// It is of one run of `source` (`generation`), whose remaining queue it keeps
+    /// committing when that is replaced, or follows the signal across its runs (None).
+    /// `follower`: who hands it its source's runs, one delivery at a time. Its group waits for
+    /// it for the shot it owes alone, and, once it has ended, for that follower's next run
+    /// (`joins_its_source`).
     pub fn begin_consuming(&self, owner: impl Into<Arc<str>>, outputs: Vec<Declaration>, metadata: Value,
-                           source: Arc<str>, generation: Option<GenerationId>) -> Result<Generation> {
-        self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source,generation,coherent:true,guarded:false,declared:true,consumer:None}),None)
-    }
-
-    /// What feeds this consuming run, one delivery at a time -- its subscription, or the
-    /// follower that hands it its source's runs: from now on its group waits for it only for
-    /// the shot it owes (`owes_its_group`).
-    pub fn bind_consumer(&self, generation: &Generation, consumer: SubscriptionTicket) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
-        let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
-        if let Some(source) = run.source.as_mut() { source.consumer = Some(consumer.0); }
-        notify_changes(&state);
-        Ok(())
+                           source: Arc<str>, generation: Option<GenerationId>, follower: Option<FollowerTicket>) -> Result<Generation> {
+        self.begin_run(owner.into(),outputs,metadata,Some(DerivedSource {signal:source,generation,guarded:false,follower:follower.map(|ticket|ticket.0)}),None)
     }
 
     fn begin_run(&self, owner:Arc<str>, outputs:Vec<Declaration>, metadata:Value,
@@ -1381,7 +1411,7 @@ impl Runtime {
             }
         }
         let token = Generation { id: GenerationId(Uuid::new_v4()), owner: owner.clone() };
-        let old;
+        let mut old = Vec::new();
         let mut garbage = Garbage::default();
         {
             let mut state = self.inner.state.lock().unwrap();
@@ -1403,7 +1433,7 @@ impl Runtime {
             let followers: Vec<u64> = state.followers.iter()
                 .filter(|(_, following)| names.contains(&following.signal) && acquired >= following.since).map(|(id, _)| *id).collect();
             let followers = followers.into_iter().map(|follower| Ok((follower, take_ticket(&mut state)?))).collect::<Result<Vec<_>>>()?;
-            old = previous.and_then(|id| remove_run(&mut state, id));
+            old.extend(previous.and_then(|id| remove_run(&mut state, id)));
             let signals = outputs.into_iter().map(|output| {
                 // Axis identity belongs to the logical signal, not to a run.
                 // A deterministic namespace needs no forever-growing registry.
@@ -1413,13 +1443,13 @@ impl Runtime {
                 state.signals.insert(output.signal.clone(), token.id);
                 let store = matches!(output.storage,Storage::Finite).then(|| DatasetStore::new(output.schema.clone()));
                 (output.signal, Signal { schema: output.schema, latest: None, last_ordinal:None, head:None, history: VecDeque::new(),
-                    demands: BTreeMap::new(), recent: source.as_ref().filter(|source|source.coherent).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
+                    demands: BTreeMap::new(), recent: source.as_ref().filter(|source|source.grouped()).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
                     window_schemas: HashMap::new(), history_axis, time_axis, stamped: None, store,
                     history_capable: matches!(output.storage,Storage::Latest), events: Vec::new() })
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, imported }), outcome: None, subscribers: Arc::from([]),source,acquired };
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, imported }), outcome: None, subscribers: Arc::from([]),source,acquired };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1431,6 +1461,7 @@ impl Runtime {
                     "source": run.source.as_ref().map(|source| source.signal.to_string())})
             });
             state.runs.insert(token.id,run);
+            leave_with_source(&mut state,&mut old);
             notify_changes(&state);
         }
         drop((old,garbage)); // Large buffers are released outside the state lock.
@@ -1725,23 +1756,13 @@ impl Runtime {
     /// Withdraw an owner's run, ended or not (v2 withdraw_owner): its signals leave.
     pub fn withdraw(&self, owner: &str) -> Result<()> { self.remove(|state| state.owners.get(owner).copied()) }
 
-    /// The owner no longer consumes its source (a processor no longer following it):
-    /// its run keeps its signals and their lineage, but is no member of its source's
-    /// same-shot group any more. Its next consuming run declares itself again.
-    pub fn release_route(&self, owner: &str) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
-        let id = state.owners.get(owner).copied().ok_or(RuntimeError::UnknownGeneration)?;
-        if let Some(source) = state.runs.get_mut(&id).and_then(|run| run.source.as_mut()) { source.declared = false; }
-        notify_changes(&state);
-        Ok(())
-    }
-
     fn remove(&self, run: impl FnOnce(&State) -> Option<GenerationId>) -> Result<()> {
-        let old;
+        let mut old = Vec::new();
         {
             let mut state = self.inner.state.lock().unwrap();
             let id = run(&state).ok_or(RuntimeError::UnknownGeneration)?;
-            old = remove_run(&mut state, id).ok_or(RuntimeError::UnknownGeneration)?;
+            old.push(remove_run(&mut state, id).ok_or(RuntimeError::UnknownGeneration)?);
+            leave_with_source(&mut state, &mut old);
             notify_changes(&state);
         }
         drop(old);
@@ -1815,9 +1836,16 @@ fn remove_run(state: &mut State, id: GenerationId) -> Option<Run> {
     }
     Some(run)
 }
-/// A standing order goes, with the runs it had yet to take.
+/// What was derived (`begin_derived`) of a signal goes with it, and what was derived of that.
+fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
+    let sourceless = |state: &State| state.runs.iter().find(|(_, run)| run.source.as_ref()
+        .is_some_and(|source| source.guarded && !state.signals.contains_key(&source.signal))).map(|(id, _)| *id);
+    while let Some(id) = sourceless(state) { gone.extend(remove_run(state, id)); }
+}
+/// A standing order goes, with the runs it had yet to take: what was to answer them, nobody is now (`joins_its_source`).
 fn dismiss(state: &mut State, follower: u64, garbage: &mut Garbage) {
     for ticket in state.followers.remove(&follower).into_iter().flat_map(|following| following.waiting) { detach(state, ticket, garbage); }
+    notify_changes(state);
 }
 fn take_ticket(state: &mut State) -> Result<u64> {
     let ticket = state.next_ticket;
@@ -1887,12 +1915,7 @@ fn wait_changed<'a>(state: MutexGuard<'a, State>, changed: &Condvar, deadline: I
 /// What one run commits, in order, until it ends: `Sealed` (or `UnknownGeneration`, a run that
 /// left unsealed) once all of it is taken.
 pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId }
-/// What feeds a consuming run (`Runtime::bind_consumer`): a subscription, or a follower.
-#[derive(Clone, Copy, Debug)]
-pub struct SubscriptionTicket(u64);
 impl Subscription {
-    pub fn ticket(&self) -> SubscriptionTicket { SubscriptionTicket(self.ticket) }
-
     /// The run it is of.
     pub fn generation(&self) -> GenerationId { self.generation }
 
@@ -1930,8 +1953,11 @@ impl Subscription {
 /// nothing of them is missed, and nobody has to notice them in time. A follower that takes only
 /// the newest is kept, of the runs that went by, the last that had anything.
 pub struct Follower { inner: Weak<Inner>, ticket: u64 }
+/// Which [`Follower`]'s runs something is made of (`Runtime::begin_consuming`, `Runtime::begin_derived`).
+#[derive(Clone, Copy, Debug)]
+pub struct FollowerTicket(u64);
 impl Follower {
-    pub fn ticket(&self) -> SubscriptionTicket { SubscriptionTicket(self.ticket) }
+    pub fn ticket(&self) -> FollowerTicket { FollowerTicket(self.ticket) }
 
     /// The next run, as soon as it has begun; None at the timeout or a wake.
     pub fn next(&self, timeout: Duration) -> Result<Option<Subscription>> {
@@ -2251,12 +2277,13 @@ mod tests {
         let camera=plane.begin("camera",declaration("image"),json!({})).unwrap();
         let shot0=plane.commit(&camera,&bundle(&schema,&["image"],0)).unwrap();
         let camera0=Arc::downgrade(shot0.publications[0].data().unwrap());
-        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),shot0.reads[0].key(),true).unwrap();
+        let regions=["image","roi"].map(|of|follow_newest(&plane,of));
+        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),shot0.reads[0].key(),Some(regions[0].ticket())).unwrap();
         let roi_history=plane.retain_history(&roi,"roi",4).unwrap();
         plane.commit(&roi,&Bundle {parents:vec![shot0.reads[0].anchor().clone()],..bundle(&schema,&["roi"],0)}).unwrap();
         drop(shot0);
         let nested_input=plane.read_views(&[(roi.clone(),"roi".into(),None)]).pop().unwrap().unwrap();
-        let nested=plane.begin_derived("nested",declaration("nested"),json!({}),nested_input.key(),true).unwrap();
+        let nested=plane.begin_derived("nested",declaration("nested"),json!({}),nested_input.key(),Some(regions[1].ticket())).unwrap();
         let shot1=plane.commit(&camera,&bundle(&schema,&["image"],1)).unwrap();
         let front=plane.read_coherent_views(&[(camera.clone(),"image".into(),None),(roi.clone(),"roi".into(),None)],&mut board);
         assert!(front.iter().all(|read|read.as_ref().unwrap().key().ordinal==Some(0)));
@@ -2283,7 +2310,7 @@ mod tests {
         drop((front,new_input,roi_history));
         // Presentation-paced fit followers must not hold the raw component.
         let current=plane.read_views(&[(camera.clone(),"image".into(),None)]).pop().unwrap().unwrap();
-        let fit=plane.begin_derived("fit",declaration("fit"),json!({}),current.key(),false).unwrap();
+        let fit=plane.begin_derived("fit",declaration("fit"),json!({}),current.key(),None).unwrap();
         plane.commit(&fit,&Bundle {parents:vec![current.anchor().clone()],..bundle(&schema,&["fit"],2)}).unwrap();
         plane.commit(&camera,&bundle(&schema,&["image"],3)).unwrap();
         let front=plane.read_coherent_views(&[(camera.clone(),"image".into(),None),(fit,"fit".into(),None)],&mut board);
@@ -2291,7 +2318,7 @@ mod tests {
         assert_eq!(front[1].as_ref().unwrap().key().ordinal,Some(2));
         plane.seal(&camera,json!({})).unwrap();
         let final_shot=plane.read_views(&[(camera.clone(),"image".into(),None)]).pop().unwrap().unwrap();
-        let terminal=plane.begin_derived("terminal",declaration("terminal"),json!({}),final_shot.key(),true).unwrap();
+        let terminal=plane.begin_derived("terminal",declaration("terminal"),json!({}),final_shot.key(),None).unwrap();
         let terminal_bundle=Bundle {parents:vec![final_shot.anchor().clone()],..bundle(&schema,&["terminal"],3)};
         plane.commit(&terminal,&terminal_bundle).unwrap();
         let mismatched=Bundle {parents:vec![plane.read_latest(&roi,"roi").unwrap()],..bundle(&schema,&["terminal"],4)};
@@ -2302,7 +2329,7 @@ mod tests {
         // Ownership is checked inside the same lock as the actual mutation:
         // both an old pending commit and a new old-source route are superseded.
         assert!(matches!(plane.commit(&terminal,&terminal_bundle),Err(RuntimeError::SourceSuperseded)));
-        assert!(matches!(plane.begin_derived("expired",declaration("expired"),json!({}),final_shot.key(),true),Err(RuntimeError::SourceSuperseded)));
+        assert!(matches!(plane.begin_derived("expired",declaration("expired"),json!({}),final_shot.key(),None),Err(RuntimeError::SourceSuperseded)));
         assert_eq!(plane.read_latest(&terminal,"terminal").unwrap().key.ordinal,Some(3));
         // A region bound to the replaced run is still its panel's derivation: the picture keeps
         // the last shot it showed until the region answers the next run, then both move on.
@@ -2310,7 +2337,7 @@ mod tests {
         assert_eq!((front[0].as_ref().unwrap().key().generation,front[0].as_ref().unwrap().key().ordinal),(camera.id(),Some(3)));
         let next0=plane.read_latest(&next_camera,"image").unwrap();
         plane.seal(&roi,json!({"reason":"replaced"})).unwrap();
-        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),next0.key(),true).unwrap();
+        let roi=plane.begin_derived("roi",declaration("roi"),json!({}),next0.key(),Some(regions[0].ticket())).unwrap();
         plane.commit(&roi,&Bundle {parents:vec![next0.clone()],..bundle(&schema,&["roi"],0)}).unwrap();
         let front=plane.read_coherent_views(&[(next_camera.clone(),"image".into(),None),(roi,"roi".into(),None)],&mut board);
         assert!(front.iter().all(|read|read.as_ref().unwrap().shot_roots().iter().all(|root|root.0==next_camera.id())
@@ -2329,9 +2356,10 @@ mod tests {
         let of=|source:&Arc<Publication>,names:&[&str],ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,names,ordinal)};
         let ordinals=|reads:Vec<Result<Read>>|reads.into_iter().map(|read|read.unwrap().key().ordinal.unwrap()).collect::<Vec<_>>();
         let camera=plane.begin("camera",declaration(&["frames"]),json!({})).unwrap();
-        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(camera.id())).unwrap();
-        let survival=plane.begin_consuming("survival",declaration(&["survival"]),json!({}),"occupied".into(),Some(occupancy.id())).unwrap();
-        let derive=plane.begin_consuming("derive",declaration(&["scaled"]),json!({}),"counts".into(),Some(occupancy.id())).unwrap();
+        let [judging,cutting]=[(),()].map(|_|follow_newest(&plane,"frames"));
+        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(camera.id()),Some(judging.ticket())).unwrap();
+        let survival=plane.begin_consuming("survival",declaration(&["survival"]),json!({}),"occupied".into(),Some(occupancy.id()),None).unwrap();
+        let derive=plane.begin_consuming("derive",declaration(&["scaled"]),json!({}),"counts".into(),Some(occupancy.id()),None).unwrap();
         // One shot through the camera, Occupancy and Derive: (frames, occupied).
         let shot=|ordinal| {
             let frames=plane.commit(&camera,&bundle(&schema,&["frames"],ordinal)).unwrap().publications[0].clone();
@@ -2342,8 +2370,8 @@ mod tests {
         let survive=|occupied:&Arc<Publication>,ordinal| {plane.commit(&survival,&of(occupied,&["survival"],ordinal)).unwrap();};
         let (frames0,occupied0)=shot(0);
         survive(&occupied0,0);
-        let roi=plane.begin_derived("roi",declaration(&["roi_mean"]),json!({}),frames0.key(),true).unwrap();
-        let fit=plane.begin_derived("fit",declaration(&["amplitude"]),json!({}),frames0.key(),false).unwrap();
+        let roi=plane.begin_derived("roi",declaration(&["roi_mean"]),json!({}),frames0.key(),Some(cutting.ticket())).unwrap();
+        let fit=plane.begin_derived("fit",declaration(&["amplitude"]),json!({}),frames0.key(),None).unwrap();
         plane.commit(&roi,&of(&frames0,&["roi_mean"],0)).unwrap();
         plane.commit(&fit,&of(&frames0,&["amplitude"],0)).unwrap();
         let tree=vec![(camera.clone(),"frames".into(),None),(occupancy.clone(),"occupied".into(),None),(occupancy.clone(),"counts".into(),None),
@@ -2374,8 +2402,8 @@ mod tests {
         assert_eq!(ordinals(plane.read_coherent_views(&with_fit,&mut Front::default())),[2,2,2,2,2,2,3]);
         assert_eq!(ordinals(plane.read_coherent_views(&[tree[0].clone(),tree[1].clone(),tree[4].clone(),tree[5].clone()],&mut Front::default())),[4;4]);
         // A processor is no derived owner: it still commits its replaced source run's
-        // queue. Finished, it is still its source's member: the next run's pictures wait
-        // at the last shot both have until its next run judges one, then move on with it.
+        // queue. Finished, with the next run before it, it is still its source's member: that
+        // run's pictures wait at the last shot both have until it has judged one, then move on with it.
         plane.seal(&camera,json!({})).unwrap();
         let next=plane.begin("camera",declaration(&["frames"]),json!({})).unwrap();
         let next0=plane.commit(&next,&bundle(&schema,&["frames"],0)).unwrap().publications[0].clone();
@@ -2383,7 +2411,7 @@ mod tests {
         plane.seal(&occupancy,json!({})).unwrap();
         let pair=vec![(next.clone(),"frames".into(),None),(occupancy,"occupied".into(),None)];
         assert_eq!(ordinals(plane.read_coherent_views(&pair,&mut board)),[3,5]);
-        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(next.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration(&["occupied","counts"]),json!({}),"frames".into(),Some(next.id()),Some(judging.ticket())).unwrap();
         let pair=vec![(next.clone(),"frames".into(),None),(occupancy.clone(),"occupied".into(),None)];
         assert_eq!(ordinals(plane.read_coherent_views(&pair,&mut board)),[3,5]);
         plane.commit(&occupancy,&of(&next0,&["occupied","counts"],0)).unwrap();
@@ -2401,8 +2429,9 @@ mod tests {
         let latest = plane.subscribe(&generation, vec!["a".into()], DeliveryPolicy::Latest, Start::Next).unwrap();
         let first = plane.commit(&generation, &bundle(&schema, &["a","b"], 0)).unwrap();
         assert!(Arc::ptr_eq(first.publications[0].event(), first.publications[1].event()));
+        let region=follow_newest(&plane,"a");
         let child=plane.begin_derived("child",vec![Declaration {signal:"child".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),first.publications[0].key(),true).unwrap();
+            json!({}),first.publications[0].key(),Some(region.ticket())).unwrap();
         plane.commit(&child,&Bundle {parents:vec![first.publications[0].clone()],..bundle(&schema,&["child"],0)}).unwrap();
         let mut invalid = bundle(&schema, &["a","missing"], 1);
         let same_data=block(&self::schema(),1); // Equal, separately rebuilt schema.
@@ -2665,6 +2694,10 @@ mod tests {
     }
     /// The next run a follower has, now.
     fn taken(follower:&Follower) -> Subscription {follower.next(Duration::ZERO).unwrap().expect("a run")}
+    /// Who is to make something of the newest of `signal`, and has taken nothing of it yet.
+    fn follow_newest(plane:&Runtime,signal:&str) -> Follower {
+        plane.follow(signal,false,ReadMode::Event,DeliveryPolicy::Latest,Start::Current).unwrap()
+    }
     /// The ordinals of what a run still has for its reader, and how it then ends (None: it is live).
     fn rest(run:&Subscription) -> (Vec<u64>,Option<RuntimeError>) {
         let mut ordinals=Vec::new();
@@ -2811,7 +2844,7 @@ mod tests {
     fn what_a_processor_is_late_to_make_of_an_old_acquisition_is_no_new_one() {
         let (plane,schema)=(Runtime::new(),schema());
         let of=|owner:&str,signal:&str,source:&str,run:GenerationId| plane.begin_consuming(owner,
-            vec![Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(run)).unwrap();
+            vec![Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(run),None).unwrap();
         // Occupancy, and Frame Survival after it, on one run of the camera.
         let judge=|camera:&Generation| {
             let occupancy=of("occupancy","occupied","image",camera.id);
@@ -2862,7 +2895,7 @@ mod tests {
         let derive=|owner:&str,source:&str| {
             let run=plane.signals().into_iter().find(|item|&*item.signal==source).unwrap().generation;
             let read=plane.read_latest(&run,source).unwrap();
-            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),true).unwrap();
+            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),None).unwrap();
             plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
             made
         };
@@ -2886,6 +2919,38 @@ mod tests {
         assert_eq!(settled(),[true;3]);
     }
 
+    /// What a panel derives of a signal leaves with it, by whatever steps: the producer withdrawn, or started again
+    /// without that output.
+    #[test]
+    fn what_is_derived_leaves_with_its_source() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let derive=|owner:&str,source:&Generation,signal:&str| {
+            let read=plane.read_latest(source,signal).unwrap();
+            let made=plane.begin_derived(owner,vec![Declaration {signal:owner.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),None).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
+            made
+        };
+        let stand=|| {let mut names=plane.signals().into_iter().map(|item|item.signal.to_string()).collect::<Vec<_>>();names.sort();names};
+        for again in [false,true] {
+            let camera=run_of(&plane,&schema,"camera",&["image","counts"],0..1,true);
+            let roi=derive("roi",&camera,"image");
+            derive("nested",&roi,"roi");
+            derive("mean",&camera,"counts");
+            // What a processor made of it is its own: it stays.
+            let processor=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(camera.id()),None).unwrap();
+            assert_eq!(stand(),["counts","image","mean","nested","occupied","roi"]);
+            if again {
+                run_of(&plane,&schema,"camera",&["counts"],0..1,true);
+                assert_eq!(stand(),["counts","mean","occupied"]);
+            } else {
+                plane.retire(&camera).unwrap();
+                assert_eq!(stand(),["occupied"]);
+            }
+            plane.retire(&processor).unwrap();
+        }
+    }
+
     /// A finite schema of `points` placements of the test event.
     fn finite(schema:&Arc<DatasetSchema>,points:usize) -> Arc<DatasetSchema> {
         let axis=Axis::new("scan".into(),"scan".into(),"coordinate".into(),Coordinates::Index {origin:0,len:points},None,None,None,None).unwrap();
@@ -2899,14 +2964,13 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_is_its_sources_member_while_it_is_declared() {
-        // A processor's subscription declares it a member of its source's group from its
-        // begin, whatever its own or its source's run state: while it has no result of the
+    fn a_processor_is_its_sources_member_while_it_follows_it() {
+        // A processor that follows its source is a member of its group from its begin,
+        // whatever its own or its source's run state: while it has no result of the
         // source's newest shots -- not begun on the new run, not published, still taking a
         // replaced run's queue -- the board keeps the last shot both have; all flip together.
-        // It leaves when it is no longer declared: withdrawn with its signals (v2: a
-        // processor that ends before its source -- failed, stopped -- is), or released
-        // when it no longer follows its source (its completed run keeps its signals).
+        // It leaves when it ends before its source (v2: failed, stopped), its signals with it,
+        // or when nobody follows its source for it any more (its completed run keeps its signals).
         let plane=Runtime::new();let schema=schema();
         let declaration=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
         let of=|source:&Arc<Publication>,ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,&["occupied"],ordinal)};
@@ -2915,9 +2979,11 @@ mod tests {
         let mut shown=|camera:&Generation,occupancy:&Generation| plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),
             (occupancy.clone(),"occupied".into(),None)],&mut board).into_iter()
             .map(|read|read.map(|read|(read.shot_roots().iter().next().unwrap().0==camera.id(),read.key().ordinal.unwrap()))).collect::<Vec<_>>();
+        let follower=follow_newest(&plane,"frames");
+        let judge=|camera:&Generation|plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
         let camera=plane.begin("camera",declaration("frames"),json!({})).unwrap();
         let shot0=frame(&camera,0);
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         plane.commit(&occupancy,&of(&shot0,0)).unwrap();
         let shot1=frame(&camera,1);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
@@ -2925,7 +2991,7 @@ mod tests {
         plane.retire(&occupancy).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
         // Begun again: no result yet, the picture keeps what it shows.
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
         plane.commit(&occupancy,&of(&shot1,1)).unwrap();
@@ -2940,20 +3006,20 @@ mod tests {
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
         plane.seal(&occupancy,json!({"status":"completed"})).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=judge(&camera);
         assert_eq!(shown(&camera,&occupancy),[Ok((false,1)),Ok((false,1))]);
         plane.commit(&occupancy,&of(&next0,0)).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
         drop(old);
-        // No longer following its source: released, it holds no picture, and keeps its signals.
-        plane.release_route("occupancy").unwrap();
+        // Completed, and no longer following its source: it holds no picture, and keeps its signals.
+        plane.seal(&occupancy,json!({"status":"completed"})).unwrap();
+        drop(follower);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,2)),Ok((true,0))]);
         // Withdrawn (a stopped processor, a removed node): its signals leave.
         plane.withdraw("occupancy").unwrap();
         assert!(plane.signals().iter().all(|signal|signal.signal.as_ref()!="occupied"));
         assert!(matches!(plane.withdraw("occupancy"),Err(RuntimeError::UnknownGeneration)));
-        assert!(matches!(plane.release_route("occupancy"),Err(RuntimeError::UnknownGeneration)));
     }
 
     #[test]
@@ -2964,7 +3030,7 @@ mod tests {
         let plane=Runtime::new();let schema=schema();
         let camera=plane.begin("camera",vec![Declaration {signal:"frames".into(),schema:finite(&schema,300),storage:Storage::Finite}],json!({})).unwrap();
         let occupancy=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),"frames".into(),Some(camera.id())).unwrap();
+            json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         // One event pins 12 bytes; one judgement 24 (itself and its frame).
         let processor=plane.subscribe(&camera,vec!["frames".into()],DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:12},Start::Next).unwrap();
         let survival=plane.subscribe(&occupancy,vec!["occupied".into()],DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:24},Start::Next).unwrap();
@@ -3011,12 +3077,12 @@ mod tests {
         let judge=|run:&Generation,ordinal:usize| {plane.commit(run,&Bundle {parents:vec![shots[ordinal].clone()],..bundle(&schema,&["occupied"],ordinal as u64)}).unwrap();};
         let shown=|board:&mut Front,occupancy:&Generation| plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),
             (occupancy.clone(),"occupied".into(),None)],board).into_iter().map(|read|read.ok().map(|read|read.key().ordinal.unwrap())).collect::<Vec<_>>();
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         judge(&occupancy,3);
         let mut board=Front::default();
         assert_eq!(shown(&mut board,&occupancy),[Some(3),Some(3)]);
         plane.retire(&occupancy).unwrap();
-        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id())).unwrap();
+        let occupancy=plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         // Behind what the board shows, the replay shows nothing new: the board keeps shot 3
         // with the judgement it had of it.
         for ordinal in 0..3 {
@@ -3027,7 +3093,7 @@ mod tests {
         assert_eq!(shown(&mut board,&occupancy),[Some(3),Some(3)]);
         // A board that never showed shot 3 shows the replay as it comes.
         let occupancy=plane.begin_consuming("survival",vec![Declaration {signal:"survival".into(),schema:schema.clone(),storage:Storage::Latest}],
-            json!({}),"frames".into(),Some(camera.id())).unwrap();
+            json!({}),"frames".into(),Some(camera.id()),None).unwrap();
         plane.commit(&occupancy,&Bundle {parents:vec![shots[1].clone()],..bundle(&schema,&["survival"],1)}).unwrap();
         let fresh=plane.read_coherent_views(&[(camera.clone(),"frames".into(),None),(occupancy,"survival".into(),None)],&mut Front::default());
         assert!(fresh.iter().all(|read|read.as_ref().unwrap().key().ordinal==Some(1)));

@@ -7,14 +7,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zlc_core::{DType, OwnedBuffer};
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Generation, GenerationId, Input, Publication, Read, Runtime, RuntimeError, Start, Storage, Subscription};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, Input, Publication, Read, ReadMode, Runtime, RuntimeError, Start, Storage, Subscription};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValueSchema, ValidityContract};
 use zlc_workbench::scan::execution::{self, Context, Resource};
 
 #[derive(Default)]
 struct State { resources: HashMap<String, Resource>, output: Option<(Generation, Arc<str>)> }
 struct Run {
-    runtime: Runtime, source: Generation, schema: Arc<DatasetSchema>, input: Subscription,
+    runtime: Runtime, source: Generation, schema: Arc<DatasetSchema>, follower: Follower, input: Subscription,
     state: Mutex<State>, active: AtomicBool,
 }
 
@@ -26,8 +26,9 @@ impl Run {
         let schema=DatasetSchema::new(scalar.clone(),Domain::dense(vec![2],vec![axis]).unwrap(),scalar,
             ValueSchema::new(DType::F64,None,None,ValidityContract::Value).unwrap()).unwrap();
         let source=runtime.begin("camera",vec![Declaration{signal:"source".into(),schema:schema.clone(),storage:Storage::Latest}],json!({})).unwrap();
-        let input=runtime.subscribe(&source,vec!["source".into()],DeliveryPolicy::Follow,Start::Current).unwrap();
-        Self{runtime,source,schema,input,state:Mutex::default(),active:AtomicBool::new(true)}
+        let follower=runtime.follow("source",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        let input=follower.next(Duration::ZERO).unwrap().unwrap();
+        Self{runtime,source,schema,follower,input,state:Mutex::default(),active:AtomicBool::new(true)}
     }
     fn publish(&self, ordinal:u64)->Arc<Publication>{
         let data=DataBlock::new(self.schema.clone(),OwnedBuffer::from_vec(vec![ordinal as f64;2]).into(),Validity::Uniform(true),None).unwrap();
@@ -61,8 +62,7 @@ impl Context for Run {
         if state.output.is_some(){return Err("outputs already began".into());}
         let signal:Arc<str>="scan".into();
         let generation=self.runtime.begin_consuming("scan",vec![Declaration{signal:signal.clone(),schema,storage:Storage::Finite}],record,
-            "source".into(),Some(self.source.id())).map_err(|error|error.to_string())?;
-        self.runtime.bind_consumer(&generation,self.input.ticket()).map_err(|error|error.to_string())?;
+            "source".into(),None,Some(self.follower.ticket())).map_err(|error|error.to_string())?;
         state.output=Some((generation.clone(),signal.clone()));
         Ok((generation,signal))
     }

@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap,BTreeSet}, sync::{Arc,Weak,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use serde_json::{Value,json};
 use zlc_core::{schema::DatasetSchema,runtime::{Runtime,Read,ReadKind,PublicationKey,Generation,
-    Declaration,Storage,Bundle,Input,Follower,Subscription,DeliveryPolicy,ReadMode,Start,RuntimeError}};
+    Declaration,Storage,Bundle,Input,Follower,FollowerTicket,Subscription,DeliveryPolicy,ReadMode,Start,RuntimeError}};
 use zlc_core::store::Snapshot;
 use zlc_plot::roi::RoiPlan;
 use crate::panels::BindingAuthority;
@@ -17,14 +17,16 @@ pub type Effect = zlc_plot::document::Effect<HostRead>;
 pub fn output_prefix(panel:&str)->String {format!("@logic/{panel}/")}
 
 struct Output {
-    runtime:Runtime,owner:String,prefix:String,generation:Option<Generation>,coherent:bool,
+    runtime:Runtime,owner:String,prefix:String,generation:Option<Generation>,
+    /// The follower whose runs of the source it answers; a fit, made of the picture shown, has none.
+    follower:Option<FollowerTicket>,
     records:bool,definition:Value,schemas:BTreeMap<String,Arc<DatasetSchema>>,
     /// The read it answered last.
     last_source:Option<PublicationKey>,
 }
 impl Output {
-    fn new(runtime:&Runtime,owner:String,prefix:String,coherent:bool)->Self {
-        Self {runtime:runtime.clone(),owner,prefix,generation:None,coherent,
+    fn new(runtime:&Runtime,owner:String,prefix:String,follower:Option<FollowerTicket>)->Self {
+        Self {runtime:runtime.clone(),owner,prefix,generation:None,follower,
             records:false,definition:Value::Null,schemas:BTreeMap::new(),last_source:None}
     }
     fn publish(&mut self,source:&Read,values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
@@ -50,7 +52,7 @@ impl Output {
             }
             let outputs=schemas.iter().map(|(name,schema)|Declaration {signal:format!("{}{}",self.prefix,name).into(),
                 schema:schema.clone(),storage:if records {Storage::Snapshot}else{Storage::Latest}}).collect();
-            self.generation=Some(match self.runtime.begin_derived(self.owner.clone(),outputs,metadata.clone(),source.key(),self.coherent) {
+            self.generation=Some(match self.runtime.begin_derived(self.owner.clone(),outputs,metadata.clone(),source.key(),self.follower) {
                 Ok(token)=>token,Err(RuntimeError::SourceSuperseded)=>return Ok(false),Err(error)=>return Err(error.to_string()),
             });
             self.schemas=schemas;self.records=records;self.definition=metadata.clone();
@@ -86,8 +88,8 @@ impl Drop for Output {
     fn drop(&mut self) {if let Some(token)=self.generation.take() {let _=self.runtime.retire(&token);}}
 }
 
-/// A panel's region outputs, published under its own owner.
-fn roi_output(runtime:&Runtime,panel:&str)->Output {Output::new(runtime,format!("{panel}/roi"),output_prefix(panel),true)}
+/// A panel's region outputs, published under its own owner, of the runs `follower` hands over.
+fn roi_output(runtime:&Runtime,panel:&str,follower:&Follower)->Output {Output::new(runtime,format!("{panel}/roi"),output_prefix(panel),Some(follower.ticket()))}
 
 struct RoiWorker {cancel:Arc<AtomicBool>,follower:Weak<Follower>,worker:Option<std::thread::JoinHandle<Output>>}
 impl RoiWorker {
@@ -105,7 +107,9 @@ impl RoiWorker {
             .map_err(|error|error.to_string())?);
         let cancel=Arc::new(AtomicBool::new(false));let stopped=cancel.clone();let wake=Arc::downgrade(&follower);
         let source_schema=source.schema().clone();
-        let mut output=previous.unwrap_or_else(||roi_output(runtime,&panel));
+        // What the region before this one made stands until this one has the next.
+        let mut output=previous.unwrap_or_else(||roi_output(runtime,&panel,&follower));
+        output.follower=Some(follower.ticket());
         let runtime=runtime.clone();
         // v2 routes a region's processor the newest source read at each display beat
         // (BoardScheduler.on_tick freezes the plane): one answer per base interval, on the newest read.
@@ -144,12 +148,12 @@ impl RoiWorker {
                             Ok(None) if newest.is_some() && answered_at.is_none_or(|at|at.elapsed()>=beat) => newest.take().expect("a newest read"),
                             // Woken: the published outputs may have changed; the last read is answered again.
                             Ok(None)=>match &last { Some(read) if newest.is_none() && answered!=Some(publishes())=>read.clone(), _=>continue },
-                            // Its run ended: a read of it that waits is its last, and waits no longer.
-                            Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>{
-                                run=None;
-                                let Some(read)=newest.take() else {output.end_with_source();continue;};
-                                read
-                            }
+                            // Its run ended: a read of it that waits is its last, and waits no longer. Then the run
+                            // is let go of, and the source's pictures wait for no more of it.
+                            Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>match newest.take() {
+                                Some(read)=>read,
+                                None=>{output.end_with_source();run=None;continue;}
+                            },
                             Err(RuntimeError::Closed)=>return Ok(()),Err(error)=>return Err(error.to_string()),
                         }
                     };
@@ -158,7 +162,7 @@ impl RoiWorker {
                     let wanted=publishes();
                     last=Some(current.clone());answered=Some(wanted.clone());answered_at=Some(Instant::now());
                     // Nothing published: the region's signals go (their names are free again).
-                    if wanted.is_empty() {output=roi_output(&runtime,&panel);continue;}
+                    if wanted.is_empty() {output=roi_output(&runtime,&panel,&follower);continue;}
                     let _span=crate::trace::span("roi.apply",||json!({"owner":owner,"source":crate::trace::key(current.key())}));
                     // Native cut and reductions, no interpreter: every output in the plan's schemas.
                     let data=plan.derive(&current,&wanted).map_err(|error|format!("{}: {error}",error.kind.python_name()))?;
@@ -170,7 +174,7 @@ impl RoiWorker {
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
             // and with them its source's same-shot group (v2 withdraws a consumer that ends early).
-            if let Err(error)=&result {report(format!("{owner}: {error}"));return roi_output(&runtime,&panel);}
+            if let Err(error)=&result {report(format!("{owner}: {error}"));return roi_output(&runtime,&panel,&follower);}
             output.seal();output
         }).map_err(|error|error.to_string())?;
         Ok(Self {cancel,follower:wake,worker:Some(worker)})
@@ -190,13 +194,9 @@ fn wanted(published:&Value,panel:&str,name:&str)->bool {!crate::panels::is_edit(
 struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,Output>>,published:Mutex<Value>}
 impl FitOutputs {
     /// The runs the fits are of may have ended, or been replaced. Like a region, a fit stands until its panel has made
-    /// the next one; it leaves with its source's signal.
+    /// the next one.
     fn sync_sources(&self) {
-        let sources=self.runtime.signals();
-        self.outputs.lock().unwrap_or_else(|error|error.into_inner()).retain(|_,output| {
-            output.end_with_source();
-            output.last_source.as_ref().is_none_or(|last|sources.iter().any(|item|item.signal==last.signal))
-        });
+        for output in self.outputs.lock().unwrap_or_else(|error|error.into_inner()).values() {output.end_with_source();}
     }
     /// Its panel answered `source` with no fit: one of an earlier read of the same run stands, one of another run is of
     /// nothing the panel reads any more.
@@ -216,7 +216,7 @@ impl FitOutputs {
         }
         // Nothing this panel publishes: its fit signals go away.
         if values.is_empty() {outputs.remove(panel);return Ok(false);}
-        let output=outputs.entry(panel.into()).or_insert_with(||Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),false));
+        let output=outputs.entry(panel.into()).or_insert_with(||Output::new(&self.runtime,format!("{panel}/fit"),output_prefix(panel),None));
         let accepted=output.publish(source,values,records,metadata,authority)?;
         output.end_with_source();
         Ok(accepted)
@@ -364,6 +364,34 @@ mod tests {
         assert_ne!(next.generation.id(),again.generation.id());
         runtime.seal(&second,json!({})).unwrap();
         mean(&runtime,|shot,sealed|shot==1 && sealed);
+    }
+
+    /// A region whose source starts again in another layout derives nothing of that, and the picture waits for it no more.
+    #[test]
+    fn a_picture_goes_on_whose_layout_changed_under_its_region() {
+        let runtime=Runtime::new();
+        let begin=|schema:Arc<DatasetSchema>| {
+            let run=runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
+            runtime.commit(&run,&event(&schema,"frames",1,Vec::new())).unwrap();
+            run
+        };
+        let (told,changed)=std::sync::mpsc::channel();let told=Mutex::new(told);
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(move||{let _=told.lock().unwrap().send(());}));
+        let first=begin(image_schema());
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true)))).unwrap();
+        mean(&runtime,|shot,_|shot==1);
+        let mut board=crate::panels::Panels::new();
+        board.add(&runtime,"frames","image").unwrap();board.add(&runtime,MEAN,"curve").unwrap();
+        let mut shown=|| {
+            board.sync_generations(&runtime);
+            board.capture(&runtime,&json!({}),&json!({"panels":[],"plot_kinds":[]}),&Default::default()).remove(0).read.map(|read|read.key().generation)
+        };
+        assert_eq!(shown(),Some(first.id()));
+        runtime.seal(&first,json!({})).unwrap();
+        let second=begin(zlc_plot::host::fixtures::status_schema());
+        changed.recv_timeout(Duration::from_secs(10)).expect("the window plans it anew");
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while shown()!=Some(second.id()) {assert!(Instant::now()<deadline,"the picture stands still");std::thread::sleep(Duration::from_millis(1));}
     }
 
     /// A fit ends with the run it is of and stands until its panel has the next one, as a region does: who waits for it

@@ -352,8 +352,15 @@ mod tests {
             document.finish_presentation(&all, &fronts);
             (source.key().ordinal.unwrap(), source.key().generation, input.overlay.is_some() && layer.is_some(), changed)
         };
+        use zlc_core::runtime::{DeliveryPolicy, ReadMode, Start};
+        let follower = runtime.follow("frames", false, ReadMode::Event, DeliveryPolicy::Latest, Start::Current).unwrap();
+        // Occupancy on the camera's next run, which it holds until it is through with it.
+        let judges = || {
+            let source = follower.next(std::time::Duration::ZERO).unwrap().expect("a run of the camera");
+            (runtime.begin_consuming("occupancy", latest("occupied", &status), geometry(), "frames".into(), Some(source.generation()), Some(follower.ticket())).unwrap(), source)
+        };
         let camera = runtime.begin("camera", latest("frames", &image), json!({})).unwrap();
-        let occupancy = runtime.begin_consuming("occupancy", latest("occupied", &status), geometry(), "frames".into(), Some(camera.id())).unwrap();
+        let (occupancy, source) = judges();
         let mut shots = Vec::new();
         for ordinal in 0..3u64 {
             shots.push(runtime.commit(&camera, &event(&image, "frames", ordinal, vec![])).unwrap().publications[0].clone());
@@ -363,12 +370,13 @@ mod tests {
         }
         runtime.seal(&camera, json!({})).unwrap();
         runtime.seal(&occupancy, json!({"status": "completed"})).unwrap();
+        drop(source);
         for turn in 0..6 { assert_eq!(sync(turn % 2 == 1), (2, camera.id(), true, false), "stopped turn {turn}"); }
         // Restart: the old picture with its rings stays until the new run's first judgement.
         let next = runtime.begin("camera", latest("frames", &image), json!({})).unwrap();
         let first = runtime.commit(&next, &event(&image, "frames", 0, vec![])).unwrap().publications[0].clone();
         assert_eq!(sync(false), (2, camera.id(), true, false));
-        let occupancy = runtime.begin_consuming("occupancy", latest("occupied", &status), geometry(), "frames".into(), Some(next.id())).unwrap();
+        let (occupancy, _source) = judges();
         runtime.commit(&next, &event(&image, "frames", 1, vec![])).unwrap();
         assert_eq!(sync(false), (2, camera.id(), true, false));
         runtime.commit(&occupancy, &event(&status, "occupied", 0, vec![first])).unwrap();

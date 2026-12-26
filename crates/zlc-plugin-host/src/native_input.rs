@@ -5,7 +5,7 @@
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
-use zlc_core::runtime::{Delivery, GenerationId, Read, RuntimeError, SubscriptionTicket};
+use zlc_core::runtime::{Delivery, FollowerTicket, GenerationId, Read, RuntimeError};
 use crate::{CallError, ErrorKind, Feed, Following, InputSpec, Source};
 
 const CONTROL_SLICE: Duration = Duration::from_millis(20);
@@ -32,7 +32,7 @@ impl ExactInput {
     pub fn spec(&self) -> &InputSpec { &self.following.input }
 
     /// What its consumption is counted by, whichever run of its source it is at.
-    pub fn ticket(&self) -> SubscriptionTicket { self.following.runs.ticket() }
+    pub fn ticket(&self) -> FollowerTicket { self.following.runs.ticket() }
 
     pub fn generation(&self) -> Option<GenerationId> { self.current.as_ref().map(|source| source.generation) }
 
