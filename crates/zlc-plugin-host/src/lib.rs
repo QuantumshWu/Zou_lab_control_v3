@@ -1159,6 +1159,9 @@ impl PluginHost {
         current.map_or_else(|| Arc::new(AtomicBool::new(true)), |current| current.stop.0.clone())
     }
 
+    /// Whether `instance` is in `run`: false from before that run's end is told ([`HostEvent::RunFinished`]).
+    pub fn running(&self, instance: &str, run: &str) -> bool { self.inner.current_run(instance, run) }
+
     /// Tell a run what a core read it watches now says (`ctx.watch`): `watch` names the watch,
     /// `answer` is the read's new answer or its refusal. Refused (StaleRun) once the run has ended, so the teller stops.
     pub fn tell_watch(&self, run: &str, watch: &str, answer: Result<Value, String>) -> Result<(), CallError> {
