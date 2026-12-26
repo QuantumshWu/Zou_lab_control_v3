@@ -107,7 +107,7 @@ impl Stage {
 }
 
 /// The runs the plugin host begins of a processor that follows its source are the window's once it names them: an end is
-/// told by that name, and nothing is kept of a run that ended or was never named.
+/// told by that name, and nothing is kept of a run that ended, was lost with its process, or was never named.
 #[test]
 fn a_run_the_host_begins_is_the_windows_to_its_end() {
     use zlc_core::dataset::{DataBlock, Validity};
@@ -142,6 +142,7 @@ fn a_run_the_host_begins_is_the_windows_to_its_end() {
     };
     let kept = || { let stand = stage.builtin.0.borrow(); let named = stand.runs.lock().unwrap().mapped.len(); (named, stand.unmapped.len()) };
     stage.host.open(&node, "doubler", json!({}), json!({})).unwrap();
+    stage.host.open("echo", "test.echo", json!({}), json!({})).unwrap();
     let order = stage.builtin.clone().follow(&RunSpec { prepared: None, node_name: "Doubler".into(), run: String::new(), node_id: "doubler".into(), instance: node.clone(),
         type_id: "doubler".into(), values: Default::default(), source_signal: frames.into(), devices: BTreeMap::new(), device_labels: BTreeMap::new(), device_units: BTreeMap::new(),
         shared: Default::default(), reads: Default::default(), artifacts: Default::default(), resources: Default::default(), folder: None,
@@ -152,7 +153,17 @@ fn a_run_the_host_begins_is_the_windows_to_its_end() {
     stage.runtime.seal(&first, json!({})).unwrap();
     let ended = stage.finish(&["doubler#1"], Duration::from_secs(60));
     assert_eq!((ended["doubler#1"].0.as_str(), kept()), ("completed", (0, 0)), "{:?}", ended["doubler#1"].1);
-    // The window has given its order up meanwhile and names no run of it.
+    // Lost with its process: the camera bar reads such a run as over, and another can be started.
+    let second = camera();
+    followed(order, Some("doubler#2"));
+    stage.builtin.0.borrow_mut().camera = Some(("doubler#2".into(), doubled.into()));
+    assert!(stage.builtin.active());
+    assert!(stage.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+    while !next().1.iter().any(|event| matches!(event, Event::Failed { instance, .. } if *instance == node)) {}
+    assert_eq!((stage.builtin.active(), kept(), stage.builtin.acquisition()["state"].as_str()), (false, (0, 0), Some("error")));
+    // It goes on once it is open again; the window has given its order up meanwhile and names no run of it.
+    stage.host.open(&node, "doubler", json!({}), json!({})).unwrap();
+    stage.runtime.seal(&second, json!({})).unwrap();
     let third = camera();
     let nameless = followed(order, None);
     stage.runtime.seal(&third, json!({})).unwrap();

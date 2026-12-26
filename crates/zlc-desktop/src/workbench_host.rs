@@ -449,18 +449,13 @@ impl Builtin {
             return Vec::new();
         };
         match event {
-            HostEvent::Failed { instances, reason } => instances.into_iter().map(|instance| Event::Failed { instance, error: reason.clone() }).collect(),
-            HostEvent::Displaced { instances, reason } => instances.into_iter().map(|instance| Event::Displaced { instance, error: reason.clone() }).collect(),
+            HostEvent::Failed { instances, reason } => { self.lost(&instances, &reason); instances.into_iter().map(|instance| Event::Failed { instance, error: reason.clone() }).collect() }
+            HostEvent::Displaced { instances, reason } => { self.lost(&instances, &reason); instances.into_iter().map(|instance| Event::Displaced { instance, error: reason.clone() }).collect() }
             HostEvent::Followed { instance, order, run } => vec![Event::Followed { instance, order, hosted: run }],
             HostEvent::RunReady { .. } => { self.camera_fact(&ours, "running", None); vec![Event::RunReady { run: ours }] }
             HostEvent::RunProgress { message, current, total, .. } => vec![Event::RunProgress { run: ours, message, current, total }],
             HostEvent::RunFinished { run, outcome, error, generation, .. } => {
-                self.camera_fact(&ours, if outcome == "failed" { "error" } else { "stopped" }, error.as_ref());
-                let mut stand = self.0.borrow_mut();
-                stand.runs.lock().unwrap().mapped.remove(&run);
-                stand.artifacts.retire(&ours);
-                stand.directories.lock().unwrap().remove(&ours);
-                stand.requests.retain(|request, _| !request.starts_with(&format!("{ours}:")));
+                self.over(&run, &ours, if outcome == "failed" { "error" } else { "stopped" }, error.as_ref());
                 vec![Event::RunFinished { run: ours, outcome, error, generation }]
             }
             HostEvent::Request { run: hosted, ticket, op, params, origin, lent, .. } => self.request(ours, hosted, ticket, &op, params, origin, lent),
@@ -470,6 +465,23 @@ impl Builtin {
             HostEvent::Disconnected { instance, call, error } => vec![Event::Disconnected { instance, call, error }],
             HostEvent::Reconnected { instance, changed } => vec![Event::Reconnected { instance, changed }],
         }
+    }
+
+    /// A run is over, with its process or by its own end: nothing is kept for it.
+    fn over(&self, hosted: &str, ours: &str, state: &str, error: Option<&Value>) {
+        self.camera_fact(ours, state, error);
+        let mut stand = self.0.borrow_mut();
+        stand.runs.lock().unwrap().mapped.remove(hosted);
+        stand.artifacts.retire(ours);
+        stand.directories.lock().unwrap().remove(ours);
+        stand.requests.retain(|request, _| !request.starts_with(&format!("{ours}:")));
+    }
+
+    /// The runs of instances lost with their process: no end of theirs is told.
+    fn lost(&self, instances: &[String], reason: &str) {
+        let lost: Vec<(String, String)> = self.0.borrow().runs.lock().unwrap().mapped.iter().filter(|(_, (instance, _))| instances.contains(instance))
+            .map(|(hosted, (_, ours))| (hosted.clone(), ours.clone())).collect();
+        for (hosted, ours) in lost { self.over(&hosted, &ours, "error", Some(&json!({"message": reason}))); }
     }
 
     /// Facts held back until their run's start reply: now mappable.
