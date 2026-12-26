@@ -355,7 +355,8 @@ fn signal_named(uri: &str) -> Result<ReadSignal, String> {
     let mut read = serde_json::Map::from_iter([("signal".to_owned(), json!(uri_text(signal)?))]);
     for part in query.split('&').filter(|part| !part.is_empty()) {
         let (key, value) = part.split_once('=').unwrap_or((part, "true"));
-        read.insert(uri_text(key)?, match value { "true" => json!(true), "false" => json!(false), text => json!(uri_text(text)?) });
+        let value = match value { "true" => json!(true), "false" => json!(false), text => json!(uri_text(text)?) };
+        if read.insert(uri_text(key)?, value).is_some() { return Err(format!("{uri:?} says {key} twice; a signal's data is {SIGNAL_TEMPLATE}")); }
     }
     serde_json::from_value(Value::Object(read)).map_err(|error| format!("{uri:?}: {error}; a signal's data is {SIGNAL_TEMPLATE}"))
 }
@@ -581,6 +582,7 @@ mod tests {
         assert_eq!(named["result"]["contents"][0]["blob"], base64(b"Some(false) Some(\"ab-1\")"));
         // A page is read_signal's, and a client's file is not read here.
         for (uri, why) in [("zlc://signal/@logic/gone/frames", "has not published"), ("zlc://signal/x?limit=5", SIGNAL_TEMPLATE), ("zlc://signal/%zz", "not a URI"),
+                           ("zlc://signal/x?signal=y", "says signal twice"), ("zlc://signal/x?dataset=false&dataset", "says dataset twice"),
                            ("file:///c:/lab/x.npz", "No resource")] {
             let refused = ask("resources/read", json!({"uri": uri}));
             assert_eq!(refused["error"]["code"], -32002, "{refused}");
