@@ -36,8 +36,10 @@ pub struct SignalDescription {
     pub history_capable: bool, pub history_capacity: usize, pub retained_events: usize,
 }
 
+/// The handle of one run. What the run is made of goes with it: a derived run leaves with its source, and whoever has
+/// a result of it on its way is told that, not that there never was such a run.
 #[derive(Clone)]
-pub struct Generation { id: GenerationId, owner: Arc<str> }
+pub struct Generation { id: GenerationId, owner: Arc<str>, source: Option<Arc<DerivedSource>> }
 impl Generation {
     pub fn id(&self) -> GenerationId { self.id }
     pub fn owner(&self) -> &str { &self.owner }
@@ -151,6 +153,7 @@ pub enum RuntimeError {
     Sealed, UnknownSignal(String), NoData, SchemaChanged(String), OutOfOrder(String),
     EmptyBundle, DuplicateSignal(String), InvalidMetadata, CounterExhausted,
     HistoryNotRetained, PublicationExpired, InvalidWindow,
+    /// The run of its source that something derived is of stands no more: that began anew, or its signal left.
     SourceSuperseded,
     SubscriptionOverflow { events: usize, referenced_bytes: usize }, InvalidLayout(String), Closed,
 }
@@ -673,7 +676,7 @@ fn coherent_front(state:&State,requests:&[(Generation,Arc<str>,Option<usize>)],p
         let names=Arc::new(run.signals.iter().filter(|(_,signal)|!run.sealed || signal.latest.is_some())
             .map(|(name,_)|name.clone()).collect::<HashSet<_>>());
         for name in names.iter() {bundle_of.insert(name.clone(),names.clone());}
-        let route=run.source.as_ref().filter(|source|joins_its_source(state,run,source));
+        let route=run.source().filter(|source|joins_its_source(state,run,source));
         for (name,signal) in &run.signals {
             retained.insert(name.clone(),signal);
             if let Some(event)=&signal.latest {
@@ -768,11 +771,11 @@ struct Run {
     token: Generation, record: Arc<RunRecord>, sealed: bool, revision: u64,
     signals: HashMap<Arc<str>, Signal>, outcome: Option<Arc<Value>>,
     subscribers: Arc<[u64]>,
-    source: Option<DerivedSource>,
     /// When what it publishes was acquired, by the ticket of that acquisition's begin: its own, or, of a run made of
     /// one run of its source, that one's.
     acquired: u64,
 }
+impl Run { fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() } }
 /// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
 /// it knows. One nobody reads is older than any that stands.
 fn acquired_with(state: &State, source: GenerationId) -> u64 {
@@ -784,7 +787,7 @@ fn acquired_with(state: &State, source: GenerationId) -> u64 {
 fn settled(state: &State, signal: &str) -> bool {
     let standing = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
     let Some(run) = standing(signal) else { return true };
-    run.sealed && run.source.as_ref().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
+    run.sealed && run.source().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
         Some(now) if Some(now.token.id) == source.generation => settled(state, &source.signal),
         Some(now) => now.sealed && now.signals[&source.signal].latest.is_none(),
         None => true,
@@ -1191,7 +1194,8 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         parents: bundle.parents.iter().map(|p| ParentRecord {
             key: p.key.clone(), run: p.run.clone(), event: p.event.clone(),
         }).collect() });
-    if let Some(source)=state.runs.get(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.source.as_ref().filter(|source|source.guarded) {
+    // Asked before the run itself, which leaves with its source (`leave_with_source`).
+    if let Some(source)=generation.source.as_ref().filter(|source|source.guarded) {
         if state.signals.get(&source.signal)!=source.generation.as_ref() {return Err(RuntimeError::SourceSuperseded);}
         if !bundle.parents.first().is_some_and(|parent|Some(parent.key.generation)==source.generation
             && parent.key.signal==source.signal) {
@@ -1280,7 +1284,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
     // link, so forty ROI samples do not pin forty full camera frames.
     let head=Arc::new_cyclic(|weak| {
         let mut closure=HashMap::new();
-        if run.source.as_ref().is_some_and(DerivedSource::grouped) {
+        if generation.source.as_deref().is_some_and(DerivedSource::grouped) {
             for parent in &bundle.parents {
                 if let Some(lineage)=parent.lineage.upgrade() {
                     closure.extend(lineage.publications.iter().map(|(key,value)|(key.clone(),value.clone())));
@@ -1419,13 +1423,14 @@ impl Runtime {
                 return Err(RuntimeError::InvalidDeclaration("Output names must be canonical and unique".into()));
             }
         }
-        let token = Generation { id: GenerationId(Uuid::new_v4()), owner: owner.clone() };
+        let token = Generation { id: GenerationId(Uuid::new_v4()), owner: owner.clone(), source: source.map(Arc::new) };
+        let source = token.source.as_deref();
         let mut old = Vec::new();
         let mut garbage = Garbage::default();
         {
             let mut state = self.inner.state.lock().unwrap();
             if state.closed { return Err(RuntimeError::Closed); }
-            if let Some((signal,generation))=source.as_ref().filter(|source|source.guarded).and_then(|source|Some((&source.signal,source.generation?))) {
+            if let Some((signal,generation))=source.filter(|source|source.guarded).and_then(|source|Some((&source.signal,source.generation?))) {
                 if state.signals.get(signal)!=Some(&generation) {return Err(RuntimeError::SourceSuperseded);}
                 let run=state.runs.get(&generation).ok_or(RuntimeError::SourceSuperseded)?;
                 if run.token.owner==owner {return Err(RuntimeError::InvalidDeclaration("A derived owner cannot follow itself".into()));}
@@ -1438,7 +1443,7 @@ impl Runtime {
                 }
             }
             let begun = take_ticket(&mut state)?;
-            let acquired = source.as_ref().and_then(|source| source.generation).map_or(begun, |source| acquired_with(&state, source));
+            let acquired = source.and_then(|source| source.generation).map_or(begun, |source| acquired_with(&state, source));
             let followers: Vec<u64> = state.followers.iter()
                 .filter(|(_, following)| names.contains(&following.signal) && acquired >= following.since).map(|(id, _)| *id).collect();
             let followers = followers.into_iter().map(|follower| Ok((follower, take_ticket(&mut state)?))).collect::<Result<Vec<_>>>()?;
@@ -1452,13 +1457,13 @@ impl Runtime {
                 state.signals.insert(output.signal.clone(), token.id);
                 let store = matches!(output.storage,Storage::Finite).then(|| DatasetStore::new(output.schema.clone()));
                 (output.signal, Signal { schema: output.schema, latest: None, last_ordinal:None, head:None, history: VecDeque::new(),
-                    demands: BTreeMap::new(), recent: source.as_ref().filter(|source|source.grouped()).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
+                    demands: BTreeMap::new(), recent: source.filter(|source|source.grouped()).map(|_|VecDeque::new()), views: HashMap::new(), view_epoch: 0,
                     window_schemas: HashMap::new(), history_axis, time_axis, stamped: None, store,
                     history_capable: matches!(output.storage,Storage::Latest), events: Vec::new() })
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, imported }), outcome: None, subscribers: Arc::from([]),source,acquired };
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, imported }), outcome: None, subscribers: Arc::from([]),acquired };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1467,7 +1472,7 @@ impl Runtime {
                 let mut signals: Vec<&str> = run.signals.keys().map(|name| &**name).collect();
                 signals.sort_unstable();
                 serde_json::json!({"owner": owner, "run": id, "signals": signals,
-                    "source": run.source.as_ref().map(|source| source.signal.to_string())})
+                    "source": source.map(|source| source.signal.to_string())})
             });
             state.runs.insert(token.id,run);
             leave_with_source(&mut state,&mut old);
@@ -1847,7 +1852,7 @@ fn remove_run(state: &mut State, id: GenerationId) -> Option<Run> {
 }
 /// What was derived (`begin_derived`) of a signal goes with it, and what was derived of that.
 fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
-    let sourceless = |state: &State| state.runs.iter().find(|(_, run)| run.source.as_ref()
+    let sourceless = |state: &State| state.runs.iter().find(|(_, run)| run.source()
         .is_some_and(|source| source.guarded && !state.signals.contains_key(&source.signal))).map(|(id, _)| *id);
     while let Some(id) = sourceless(state) { gone.extend(remove_run(state, id)); }
 }
@@ -2929,7 +2934,7 @@ mod tests {
     }
 
     /// What a panel derives of a signal leaves with it, by whatever steps: the producer withdrawn, or started again
-    /// without that output.
+    /// without that output. A result of it on its way then is told so, as when its source only began anew.
     #[test]
     fn what_is_derived_leaves_with_its_source() {
         let (plane,schema)=(Runtime::new(),schema());
@@ -2942,9 +2947,15 @@ mod tests {
         let stand=|| {let mut names=plane.signals().into_iter().map(|item|item.signal.to_string()).collect::<Vec<_>>();names.sort();names};
         for again in [false,true] {
             let camera=run_of(&plane,&schema,"camera",&["image","counts"],0..1,true);
+            let shot=plane.read_latest(&camera,"image").unwrap();
             let roi=derive("roi",&camera,"image");
             derive("nested",&roi,"roi");
             derive("mean",&camera,"counts");
+            let answer=|made:&Generation,name:&str|plane.commit(made,&Bundle {parents:vec![shot.clone()],..bundle(&schema,&[name],1)}).map(|_|());
+            // One its owner took back is not known, however its source stands.
+            let own=derive("own",&camera,"image");
+            plane.retire(&own).unwrap();
+            assert_eq!(answer(&own,"own"),Err(RuntimeError::UnknownGeneration));
             // What a processor made of it is its own: it stays.
             let processor=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
                 json!({}),"image".into(),Some(camera.id()),None).unwrap();
@@ -2956,6 +2967,7 @@ mod tests {
                 plane.retire(&camera).unwrap();
                 assert_eq!(stand(),["occupied"]);
             }
+            assert_eq!(answer(&roi,"roi"),Err(RuntimeError::SourceSuperseded));
             plane.retire(&processor).unwrap();
         }
     }
