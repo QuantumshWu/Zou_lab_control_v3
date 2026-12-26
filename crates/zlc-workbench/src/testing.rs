@@ -3500,6 +3500,35 @@ mod tests {
         settle(&mut wb,&mut host);
     }
 
+    /// On saved data, where a processor's run is of what stands, one that reads another starts once that is done,
+    /// whichever was asked for first.
+    #[test]
+    fn on_saved_data_a_processor_waits_for_the_one_it_reads() {
+        let mut catalog=catalog();
+        for (name,output) in [("derive","derived"),("fit","fitted")] {
+            catalog["types"].as_array_mut().unwrap().push(json!({"type_id":name,"kind":"node","label":name,"parameters":[],
+                "node":{"node_kind":"processor","inputs":[{"name":"signal","delivery":"exact"}],"outputs":[{"name":output}]}}));
+        }
+        let calls=Rc::new(RefCell::new(Calls::default()));
+        let mut wb=Workbench::document(&scratch("saved-order"),Box::new(FakePlugins{calls:calls.clone(),catalog})).unwrap();
+        let mut host=FakeHost::default();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"derive","source_signal":"@figure/1/data"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"fit","source_signal":"@logic/derive/derived"}));
+        for (request,node) in ["fit","derive"].into_iter().enumerate() {
+            wb.apply("start_node",&json!({"node":node}),&Origin::Operator,10+request as u64,&mut host);
+        }
+        settle(&mut wb,&mut host);
+        assert!(at(&calls,"start derive#1").is_some()&&at(&calls,"start fit#1").is_none(),"{:?}",calls.borrow().0);
+        assert_eq!(wb.node_row(wb.node("fit").unwrap(),&[])["status"],"waiting for derive");
+        event(&mut wb,Event::RunFinished{run:"derive#1".into(),outcome:"completed".into(),error:None,generation:Some("g1".into())},&mut host);
+        assert!(at(&calls,"start fit#1").is_some());
+        event(&mut wb,Event::RunFinished{run:"fit#1".into(),outcome:"completed".into(),error:None,generation:Some("g2".into())},&mut host);
+        // Neither can wait for the other: a node made from its own output does not start, and says so.
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":"@logic/fit/fitted"})).unwrap();
+        let refused=apply(&mut wb,&mut host,"start_node",json!({"node":"derive"})).unwrap_err();
+        assert_eq!(refused,"Draft: fit/fitted is made from derive's own output");
+    }
+
     /// A board waits for a start under way as it does for a run, and replaces the current one when that is given up.
     #[test]
     fn a_board_replaced_waits_for_no_start_that_was_given_up() {

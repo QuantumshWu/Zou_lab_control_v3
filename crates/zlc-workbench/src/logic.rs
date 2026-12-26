@@ -323,6 +323,10 @@ fn artifact_paths(value: &Value) -> Vec<String> {
 
 impl Workbench {
     pub(crate) fn node(&self, id: &str) -> Option<&Node> { self.nodes.iter().find(|node| node.id == id) }
+    /// The node this signal is of: an output of it, or what a panel makes of one.
+    fn producer(&self, signal: &str) -> Option<&Node> {
+        split_signal(signal).and_then(|(producer, _)| self.node(producer.split('/').next().unwrap_or(producer)))
+    }
     fn node_mut(&mut self, id: &str) -> Result<&mut Node, String> { self.nodes.iter_mut().find(|node| node.id == id).ok_or_else(|| format!("No logic node {id:?}")) }
     pub(crate) fn run(&self, id: &str) -> Option<&Run> { self.runs.iter().find(|run| run.id == id) }
     pub(crate) fn run_mut(&mut self, id: &str) -> Option<&mut Run> { self.runs.iter_mut().find(|run| run.id == id) }
@@ -353,11 +357,7 @@ impl Workbench {
             if let Some(chosen) = acquisition.and_then(|field| draft.values.get(field)).and_then(Value::as_str).filter(|chosen| !chosen.trim().is_empty()) {
                 pending.push(chosen.to_owned());
             }
-            let producer = split_signal(&draft.source_signal).map(|(producer, _)| producer.split('/').next().unwrap_or(producer));
-            if let Some(producer) = producer.filter(|producer| self.node(producer).and_then(|other| self.catalog.get(&other.type_id))
-                .is_some_and(|other| other.node().node_kind == "processor")) {
-                pending.push(producer.to_owned());
-            }
+            pending.extend(self.producer(&draft.source_signal).filter(|other| self.is_processor(other)).map(|other| other.id.clone()));
         }
         allowed.remove(&task.id);
         allowed
@@ -1193,6 +1193,9 @@ impl Workbench {
             let label = source_words(input);
             let source = node.draft.source_signal.as_str();
             if source.is_empty() { issues.push(format!("{label} must be selected")); }
+            else if self.chain(self.producer(source)).any(|other| other.id == node.id) {
+                issues.push(format!("{} is made from {}'s own output", self.signal_label(source), node.name));
+            }
             else if let Some(wanted) = &input.contract {
                 let declared = self.nodes.iter().flat_map(|other| self.node_outputs(other)).find(|(signal, _)| signal == source).and_then(|(_, contract)| contract);
                 if declared.as_ref().is_some_and(|contract| contract != wanted) {
@@ -1398,21 +1401,28 @@ impl Workbench {
         Ok(())
     }
 
-    /// The processors being started that the node's run waits for, so that none misses what it is started for: those
-    /// that follow what the node publishes, through other processors too, and, of a node that is none itself, those
-    /// its own source comes through.
+    /// The node a node reads: by the Start under way, else as it runs or is drafted.
+    fn reads(&self, node: &Node) -> Option<&Node> {
+        let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
+        let draft = starting.or(node.running.as_ref().filter(|_| node.start_after_check.is_none())).unwrap_or(&node.draft);
+        self.producer(&draft.source_signal)
+    }
+
+    /// This node, the one it reads if it is a processor, and so on up to the first that is none.
+    fn chain<'a>(&'a self, from: Option<&'a Node>) -> impl Iterator<Item = &'a Node> {
+        std::iter::successors(from, |node| self.is_processor(node).then(|| self.reads(node)).flatten()).take(self.nodes.len())
+    }
+
+    /// The processors the node's run waits for, so that none misses what it is started for: those being started that
+    /// follow what the node publishes, through other processors too, and, of a node that is none itself, those its own
+    /// source comes through. On saved data, where a run is of what stands, those its source comes through, until they are done.
     fn awaited(&self, id: &str) -> Vec<&Node> {
-        // What a node reads: by the Start under way, else as it runs or is drafted.
-        let source = |node: &Node| -> Option<&Node> {
-            let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
-            let draft = starting.or(node.running.as_ref().filter(|_| node.start_after_check.is_none())).unwrap_or(&node.draft);
-            split_signal(&draft.source_signal).and_then(|(producer, _)| self.node(producer.split('/').next().unwrap_or(producer)))
-        };
-        let through = |from: &Node, to: &Node| std::iter::successors(source(from), |node| self.is_processor(node).then(|| source(node)).flatten())
-            .take(self.nodes.len()).any(|node| node.id == to.id);
+        let through = |from: &Node, to: &Node| self.chain(self.reads(from)).any(|node| node.id == to.id);
         let Some(node) = self.node(id) else { return Vec::new() };
-        self.nodes.iter().filter(|other| other.id != id && other.starting() && self.is_processor(other))
-            .filter(|other| through(other, node) || !self.is_processor(node) && through(node, other)).collect()
+        self.nodes.iter().filter(|other| other.id != id && self.is_processor(other)).filter(|other| {
+            if !self.follows_sources { return (other.starting() || self.active_run(other).is_some()) && through(node, other); }
+            other.starting() && (through(other, node) || !self.is_processor(node) && through(node, other))
+        }).collect()
     }
 
     /// The node follows its source no more; the run it is in, if any, is asked to stop.
