@@ -1103,9 +1103,9 @@ impl PluginHost {
         }
         let run = uuid::Uuid::new_v4().to_string();
         let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed, true)?;
-        if let Err((error, ended)) = inner.start(instance, &run, &process, devices, &request) {
+        if let Err(error) = inner.start(instance, &run, &process, devices, &request) {
             // The refusal says its end.
-            if let Some(ended) = ended { inner.told(instance, &ended.run); }
+            if let Some(ended) = inner.end_run(instance, &run, "failed", &json!({"error": error.message})) { inner.told(instance, &ended.run); }
             return Err(error);
         }
         let (weak, name, id) = (Arc::downgrade(inner), instance.to_owned(), run.clone());
@@ -2151,17 +2151,11 @@ impl Inner {
         Ok((process, Value::Object(devices)))
     }
 
-    /// Start the plugin's side of an admitted run. One that does not start is over, and its end is the caller's to
-    /// tell. None: it is lost with its process, which ends it and tells of it (`process_exited`).
-    fn start(&self, instance: &str, run: &str, process: &Arc<PluginProcess>, devices: Value, request: &RunRequest) -> Result<(), (CallError, Option<Ended>)> {
-        let started = process.request("run.start", json!({"instance": instance, "run": run, "values": request.values,
+    /// Start the plugin's side of an admitted run. One that does not start is the caller's to end.
+    fn start(&self, instance: &str, run: &str, process: &Arc<PluginProcess>, devices: Value, request: &RunRequest) -> Result<(), CallError> {
+        process.request("run.start", json!({"instance": instance, "run": run, "values": request.values,
             "devices": devices, "resources": request.resources, "source_signal": request.source_signal, "prepared": request.prepared,
-            "run_directory": request.run_directory, "origin": request.origin.to_string(), "record_devices": request.record_devices}), CALL_DEADLINE);
-        if let Err(error) = started {
-            let here = process.alive.load(Ordering::Acquire);
-            let ended = here.then(|| self.end_run(instance, run, "failed", &json!({"error": error.message}))).flatten();
-            return Err((error, ended));
-        }
+            "run_directory": request.run_directory, "origin": request.origin.to_string(), "record_devices": request.record_devices}), CALL_DEADLINE)?;
         // A Stop asked meanwhile may have come to a plugin that did not know the run yet: it is told again.
         let stopping = Self::run_named(&mut self.state.lock().unwrap(), instance, run).is_ok_and(|run| run.stop.0.load(Ordering::Relaxed));
         if stopping { process.post(&stop_event(instance, run), |_| {}); }
@@ -2236,7 +2230,12 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
         let (error, ended) = match entered {
             Ok((process, devices)) => match inner.start(instance, &run, &process, devices, &request) {
                 Ok(()) => { drop(inner); deliver(weak, instance, &run, &process, source); continue; }
-                Err(failed) => failed,
+                Err(error) => {
+                    // The application knows of it: lost with its process, it is told of with its instance (`process_exited`).
+                    let here = process.alive.load(Ordering::Acquire);
+                    let ended = here.then(|| inner.end_run(instance, &run, "failed", &json!({"error": error.message}))).flatten();
+                    (error, ended)
+                }
             },
             // It was never in it: nobody else tells its end.
             Err(error) => (error, Some(Ended { run, generation: None })),
