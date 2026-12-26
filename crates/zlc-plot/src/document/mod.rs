@@ -58,7 +58,7 @@ pub trait DocumentRead: Clone + Send + Sync + 'static {
 pub trait FitPublisher<R>: Sync {
     fn publish(&self, panel: &str, read: &R, values: BTreeMap<String, zlc_core::store::Snapshot>, records: bool, metadata: Json)
                -> std::result::Result<(), String>;
-    /// The panel has no fit of `read`: it could not show it, or fits nothing to it.
+    /// The panel could not show `read`: there is no fit of it.
     fn unfitted(&self, panel: &str, read: &R);
     fn read(&self, signal: &str, window: usize, records: bool) -> std::result::Result<Option<R>, String>;
 }
@@ -160,6 +160,7 @@ pub struct FigureDocument<R: DocumentRead> {
     pub(crate) panel_sources: OrderedMap<String, PanelSource>,
     pub dpr: f64,
     pub(crate) roi_keys: OrderedMap<String, RoiKey>,
+    /// The panels whose fit the host has been given.
     pub(crate) fit_outputs: BTreeSet<String>,
     pub(crate) staged: OrderedMap<String, Staged<R>>,
     pub(crate) manual_fits: Vec<Effect<R>>,
@@ -289,10 +290,15 @@ impl<R: DocumentRead> FigureDocument<R> {
                 restore(&mut self.configurations, &saved.configurations, key);
                 restore(&mut self.roi_keys, &saved.roi_keys, key);
                 restore(&mut self.panel_status, &saved.panel_status, key);
-                if saved.fit_outputs.contains(key) { self.fit_outputs.insert(key.clone()); } else { self.fit_outputs.remove(key); }
+                // A fit this command took away stands after all; one published while its panel was prepared does so whatever comes of it.
+                if saved.fit_outputs.contains(key) { self.fit_outputs.insert(key.clone()); }
             }
             let candidate = self.configurations.get(key).map(|configured| configured.configuration.clone());
             let promoted = accepted_fronts.contains(key);
+            // A fit of an edit's own is given with its picture.
+            if promoted && accepted_targets.contains(key) && self.staged.get(key).is_some_and(|staged| staged.configuration.fit_request.is_some()) {
+                self.fit_outputs.insert(key.clone());
+            }
             let accepted_unchanged = accepted_targets.contains(key) && !self.offered_fronts.contains(key) && !self.staged.contains_key(key);
             let same = |a: &Option<SessionHandle>, b: &Option<SessionHandle>| matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
             if let Some(current) = &current { lock(current).finish_presentation(promoted || accepted_unchanged, candidate.clone()); }

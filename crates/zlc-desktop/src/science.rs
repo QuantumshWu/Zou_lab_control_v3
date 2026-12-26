@@ -300,6 +300,7 @@ impl Drop for Science {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zlc_core::runtime::GenerationId;
     use zlc_core::schema::{DatasetSchema, Domain};
     use zlc_plot::host::fixtures::{event, geometry, image_schema, latest, status_schema};
     use crate::panels::Panels;
@@ -328,10 +329,10 @@ mod tests {
         science.execute(&job(json!({"id": 0, "action": "ready", "dpr": 1.0}), 0));
     }
 
-    /// Of every shot the board draws it says what was fitted to it: a result, or none, for want of a fit or of a picture.
-    /// What an edit does with the shot is not that.
+    /// Of a shot the board draws it says what was fitted to it, or that it could not show it. What an edit does with the
+    /// shot is not that, and a panel that asks for no fit this version has says nothing.
     #[test]
-    fn the_board_says_of_every_shot_what_was_fitted_to_it() {
+    fn the_board_says_what_it_fitted_to_a_shot_or_that_it_could_not_show_it() {
         #[derive(Default)]
         struct Said(std::sync::Mutex<Vec<bool>>);
         impl zlc_plot::document::FitPublisher<HostRead> for Said {
@@ -362,10 +363,55 @@ mod tests {
         };
         let gaussian = json!({"model": "histogram_gaussian"});
         assert_eq!(drawn(0, "histogram", image_schema(), gaussian.clone()), (false, vec![true]));
-        assert_eq!(drawn(0, "histogram", image_schema(), json!({"model": "a model of a later version"})), (false, vec![false]));
+        assert_eq!(drawn(0, "histogram", image_schema(), json!({"model": "a model of a later version"})), (false, vec![]));
         assert_eq!(drawn(0, "image", number(), json!({})), (true, vec![false]));
         assert_eq!(drawn(7, "histogram", image_schema(), gaussian), (false, vec![]));
         assert_eq!(drawn(7, "image", number(), json!({})), (true, vec![]));
+    }
+
+    /// A fit is there while its panel shows one, from one run of what it reads to the next. Bound by an edit to what it
+    /// cannot show, or edited to ask for no fit this version has, the panel has none. Bound back to what its picture has
+    /// been of all along, it has it again, though there is nothing new to draw.
+    #[test]
+    fn a_fit_is_there_while_its_panel_shows_one() {
+        let runtime = Runtime::new();
+        let mut science = Science::new(runtime.clone(), Arc::new(|said| panic!("{said}")), Arc::new(|| {}), Arc::new(|_| {}));
+        let mut panels = Panels::new();
+        let run = |owner: &str, signal: &str, schema: Arc<DatasetSchema>| {
+            let run = runtime.begin(owner, latest(signal, &schema), json!({})).unwrap();
+            runtime.commit(&run, &event(&schema, signal, 0, vec![])).unwrap();
+            runtime.seal(&run, json!({})).unwrap();
+        };
+        run("camera", "frames", image_schema());
+        run("counter", "count", number());
+        panels.add(&runtime, "frames", "image").unwrap();
+        const MODEL: &str = "radial_gaussian_center";
+        // A job of the board, bound first to `signal`, and all it presents accepted: whether the panel says an error, and
+        // the run its fit then is.
+        let mut job = |signal: &str, mut command: Value| -> (bool, Option<GenerationId>) {
+            panels.configure(&runtime, "panel-1", &json!({"signal": signal})).unwrap();
+            panels.sync_generations(&runtime);
+            command["targets"] = json!({"panel-1": {"semantic": {"kind": "image"}, "fit": {"model": MODEL}}});
+            let inputs = panels.capture(&runtime, &command["targets"], &json!({"panels": [], "plot_kinds": []}), &Default::default());
+            let (state, fronts) = science.execute(&Job { ticket: 1, command, inputs, authorities: panels.authorities(), intents: panels.intent_authorities(),
+                archive: None, document: 0, drawing: None }).result.unwrap();
+            science.finish_presentation(PresentationDecision { targets: ["panel-1".to_owned()].into(), fronts: fronts.into_keys().collect() });
+            (state["panels"][0]["error"].is_string(), runtime.signals().iter().find(|info| info.signal.starts_with("@logic/panel-1/")).map(|info| info.generation.id()))
+        };
+        let sync = |id: u64| json!({"id": id, "action": "sync_panels"});
+        let edit = |model: &str| json!({"id": 9, "action": "configure", "panel": "panel-1", "fit": {"model": model}});
+        let first = job("frames", sync(0));
+        assert!(matches!(first, (false, Some(_))));
+        run("camera", "frames", image_schema());
+        let second = job("frames", sync(0));
+        assert!(matches!(second, (false, Some(_))) && second != first);
+        assert_eq!(job("count", sync(7)), (true, None));
+        assert_eq!(job("count", sync(0)), (true, None));
+        let back = job("frames", sync(8));
+        assert!(matches!(back, (false, Some(_))));
+        assert_eq!(job("frames", sync(0)), back, "nothing new is drawn");
+        assert_eq!(job("frames", edit("a model of a later version")), (false, None));
+        assert!(matches!(job("frames", edit(MODEL)), (false, Some(_))));
     }
 
     /// A region stands while its panel shows what it reads. A read of another layout that the panel cannot show takes it

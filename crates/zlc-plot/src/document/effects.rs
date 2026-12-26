@@ -24,7 +24,7 @@ use crate::roi::RoiPlan;
 use crate::session::evaluation::FitEvaluation;
 use crate::session::projected::{SampleAxis, SnapshotRef};
 
-use super::{lock, DocumentRead, FigureDocument, RoiKey};
+use super::{lock, DocumentRead, FigureDocument, PanelStatus, RoiKey};
 
 /// What a saved figure is made of (`save_figure_artifact`'s arguments).
 pub struct SaveRequest<'a, R> {
@@ -204,12 +204,32 @@ pub fn fit_parameter_data(evaluation: &FitEvaluation, source: &Source) -> Result
 }
 
 impl<R: DocumentRead> FigureDocument<R> {
+    /// Whether a panel was given what it is bound to and could not show it: its picture is of another signal or layout.
+    fn missed(&self, key: &String) -> bool {
+        let Some(PanelStatus { binding: Some(binding), given: Some((signal, window, schema)), .. }) = self.panel_status.get(key) else { return false };
+        let shown = self.panel_sources.get(key).zip(self.inputs.get(key));
+        (signal, *window) == (&binding.signal, binding.window)
+            && !shown.is_some_and(|(source, read)| (&source.signal, source.window) == (signal, *window) && read.source().schema.holds(schema))
+    }
+
     /// `_derivative_effects`: removals, ROI plans of changed selections,
     /// withdrawn fits and this command's manual fit results.
     pub(crate) fn derivative_effects(&mut self) -> Result<Vec<Effect<R>>> {
         let mut effects: Vec<Effect<R>> = std::mem::take(&mut self.removed_outputs).into_iter()
             .map(|(panel, output)| Effect::Remove { panel, output }).collect();
-        let keys: Vec<String> = self.sessions.keys().cloned().collect();
+        // What a panel derives, a region or a fit, is of its picture of what it reads. Until its binding has given it that, it
+        // stands; of a read the panel could not show nothing is derived, and it goes. So does a fit its panel asks for no more.
+        let missed: Vec<String> = self.panel_status.keys().filter(|key| self.missed(key)).cloned().collect();
+        for key in &missed {
+            if self.roi_keys.remove(key).is_some() { effects.push(Effect::Remove { panel: key.clone(), output: "roi".into() }); }
+        }
+        let unasked = |key: &String| self.configurations.get(key).is_some_and(|configured| configured.configuration.fit_request.is_none());
+        let gone: Vec<String> = self.fit_outputs.iter().filter(|key| missed.contains(key) || unasked(key)).cloned().collect();
+        for key in gone {
+            self.fit_outputs.remove(&key);
+            effects.push(Effect::Remove { panel: key, output: "fit".into() });
+        }
+        let keys: Vec<String> = self.sessions.keys().filter(|key| !missed.contains(key)).cloned().collect();
         for key in keys {
             let Some(read) = self.inputs.get(&key).cloned() else { continue };
             let handle = self.sessions.get(&key).cloned().expect("session");
@@ -221,16 +241,12 @@ impl<R: DocumentRead> FigureDocument<R> {
                 let selector = [SelectorKind::Area, SelectorKind::XRange].into_iter().find_map(|kind| selectors.iter().find(|item| item.kind() == kind).copied());
                 (subject, selector)
             };
-            let (binding, given) = self.panel_status.get(&key).map_or((None, None), |status| (status.binding.clone(), status.given.clone()));
+            let binding = self.panel_status.get(&key).and_then(|status| status.binding.clone());
             let shown = self.panel_sources.get(&key);
             let shown_pair = (shown.map(|source| source.signal.clone()), shown.map_or(1, |source| source.window));
             let binding_pair = (binding.as_ref().map(|binding| binding.signal.clone()), binding.as_ref().map_or(1, |binding| binding.window));
+            if shown_pair != binding_pair { continue; }
             let schema = read.source().schema.clone();
-            // A region is planned on the picture of what the panel reads. Until its binding has given it that, it stands;
-            // of a read the panel could not show, of another signal or layout than its picture, it derives nothing and goes.
-            let missed = given.is_some_and(|(signal, window, given)| (Some(signal), window) == binding_pair && (shown_pair != binding_pair || !schema.holds(&given)));
-            if missed && self.roi_keys.remove(&key).is_some() { effects.push(Effect::Remove { panel: key.clone(), output: "roi".into() }); }
-            if missed || shown_pair != binding_pair { continue; }
             let identity = selector.as_ref().map(|selector| RoiKey {
                 signal: binding_pair.0.clone(), window: binding_pair.1, schema: schema.clone(), subject: subject_json(&subject),
                 kind: selector.kind().value().to_owned(), value: selector_json(selector)["value"].clone(),
@@ -261,14 +277,6 @@ impl<R: DocumentRead> FigureDocument<R> {
                     self.status_mut(&key).derivation_error = Some(format!("ROI output: {error}"));
                 }
             }
-        }
-        let withdrawn: Vec<String> = self.configurations.iter()
-            .filter(|(key, configured)| self.fit_outputs.contains(*key) && configured.configuration.fit_target.get("model")
-                .is_none_or(|model| !super::truthy_json(&model.to_json())))
-            .map(|(key, _)| key.clone()).collect();
-        for key in withdrawn {
-            self.fit_outputs.remove(&key);
-            effects.push(Effect::Remove { panel: key, output: "fit".into() });
         }
         effects.append(&mut self.manual_fits);
         Ok(effects)

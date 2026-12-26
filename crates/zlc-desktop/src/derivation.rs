@@ -199,7 +199,7 @@ impl FitOutputs {
     fn sync_sources(&self) {
         for output in self.outputs.lock().unwrap_or_else(|error|error.into_inner()).values() {output.end_with_source();}
     }
-    /// Its panel answered `source` with no fit: one of an earlier read of the same run stands, one of another run is of
+    /// Its panel could not show `source`: a fit of an earlier read of the same run stands, one of another run is of
     /// nothing the panel reads any more.
     fn unfitted(&self,panel:&str,source:&Read) {
         let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
