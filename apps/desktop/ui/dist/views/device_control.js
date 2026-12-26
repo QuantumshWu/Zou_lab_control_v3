@@ -18,9 +18,9 @@ import { queueStatus } from "../shell.js";
 const LIVE_DELAY_MS = 75;
 /** Device limits' tooltip: what the column is. */
 const LIMITS_TIP = "The instrument's own range for this field; the editable window is the tighter of it and the bench policy";
-/** A draft the field's bounds admit (a whole number for an integer field). */
 /** A field as its row draws it: what the state's row says and that row's form, as one. */
 const tunable = ({ form, ...said }) => ({ ...form, ...said });
+/** A draft the field's bounds admit (a whole number for an integer field). */
 const within = (value, spec) => typeof value === "number"
     && (spec.minimum == null || value >= spec.minimum) && (spec.maximum == null || value <= spec.maximum) && (spec.kind !== "integer" || Number.isInteger(value));
 export class DeviceControlView {
