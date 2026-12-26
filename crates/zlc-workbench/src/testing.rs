@@ -3316,7 +3316,12 @@ mod tests {
         for (signal,owner) in [("@logic/camera_measurement/frames","camera_measurement"),("@logic/occupancy/occupied","occupancy"),("@logic/survival/survival","survival")] {
             host.signals.push(SignalInfo{name:signal.into(),owner:owner.into(),generation:format!("{owner}-1"),published:true,sealed:false,shape:"".into()});
         }
-        for node in ["occupancy","survival","reader"] {
+        // One reads a panel's region of occupancy's sites.
+        let panel=host.add_panel("","@logic/occupancy/occupied","image",1,Value::Null).unwrap();
+        let region=format!("@logic/{panel}/roi_mean");
+        host.signals.push(SignalInfo{name:region.clone(),owner:format!("{panel}/roi"),generation:"region-1".into(),published:true,sealed:false,shape:"".into()});
+        add_open_node(&mut wb,&mut host,json!({"type_id":"reader","node_id":"beside","source_signal":region}));
+        for node in ["occupancy","survival","reader","beside"] {
             if let Err(error)=apply(&mut wb,&mut host,"start_node",json!({"node":node})) { panic!("{node}: {error}"); }
             round(&mut wb,node,&mut host);
         }
@@ -3326,7 +3331,8 @@ mod tests {
         event(&mut wb,Event::RunFinished{run:"survival#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"reader#1".into(),outcome:"failed".into(),
             error:Some(json!({"message":"the source run ended during collection; a scan's source cannot change once collection began"})),generation:None},&mut host);
-        assert_eq!(wb.run("survival#1").unwrap().error.as_ref().unwrap()["cause"],"occupancy was restarted");
+        event(&mut wb,Event::RunFinished{run:"beside#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
+        for run in ["survival#1","beside#1"] { assert_eq!(wb.run(run).unwrap().error.as_ref().unwrap()["cause"],"occupancy was restarted","{run}"); }
         let error=|wb:&Workbench,node:&str|wb.node(node).unwrap().error.clone().unwrap();
         assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was restarted)"),"{}",error(&wb,"survival"));
         assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was restarted)"),"{}",error(&wb,"reader"));

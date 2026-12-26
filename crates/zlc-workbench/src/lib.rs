@@ -626,7 +626,7 @@ impl Workbench {
             "start_node" => self.start_node(text(params, "node")?, params["expected_draft_revision"].as_u64(), &origin_text, None, host).map(Some),
             "stop_node" => self.stop_node(text(params, "node")?, host).map(Some),
             "remove_node" => self.remove_node(text(params, "node")?, host).map(Some),
-            "answer_request" => self.answer_request(text(params, "node")?, text(params, "request")?, &params["response"], matches!(origin, Origin::Operator)).map(Some),
+            "answer_request" => self.answer_request(text(params, "node")?, text(params, "request")?, &params["response"], matches!(origin, Origin::Operator), host).map(Some),
             "order_panels" => self.order_panels(params["order"].as_array().ok_or("order is required")?, host).map(Some),
             "rename_panel" => self.rename_panel(text(params, "panel")?, params["title"].as_str()).map(Some),
             "set_panel_interval" => self.set_panel_interval(text(params, "panel")?, params["interval_ms"].as_u64().ok_or("interval_ms is required")?).map(Some),
@@ -737,7 +737,7 @@ impl Workbench {
     fn take_answer(&mut self, ticket: u64, result: Result<Value, String>, host: &mut dyn Host) {
         let Some(purpose) = self.tickets.remove(&ticket) else { return };
         match purpose {
-            Ticket::Prepare { node, frozen, origin, acquisition } => self.prepared(&node, ticket, frozen, origin, acquisition, result),
+            Ticket::Prepare { node, frozen, origin, acquisition } => self.prepared(&node, ticket, frozen, origin, acquisition, result, host),
             Ticket::Discard => {},
             Ticket::Query { node, name } => self.query_answered(&node, ticket, &name, result, host),
             Ticket::Estimate { request, .. } => self.replies.push((request, result.or_else(|error| Ok(json!({"status": "unknown", "reason": error}))))),

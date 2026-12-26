@@ -1366,7 +1366,7 @@ impl Workbench {
         Ok(())
     }
 
-    pub(crate) fn prepared(&mut self, id: &str, ticket: u64, frozen: Frozen, origin: String, acquisition: Option<(String, u64, String)>, result: Result<Value, String>) {
+    pub(crate) fn prepared(&mut self, id: &str, ticket: u64, frozen: Frozen, origin: String, acquisition: Option<(String, u64, String)>, result: Result<Value, String>, host: &dyn Host) {
         let token = result.as_ref().ok().and_then(|result| result["prepared"].as_str()).map(str::to_owned);
         let current = self.node(id).is_some_and(|node| node.preparing == Some(ticket));
         let owner_active = acquisition.as_ref().is_none_or(|(parent, _, _)| self.run(parent).is_some_and(|run| !run.terminal() && run.state != "stopping"));
@@ -1392,8 +1392,8 @@ impl Workbench {
         let mut holders = self.conflicting_nodes(&claims);
         holders.remove(id);
         self.unfollow(id);
-        self.stop_run_of(id, RESTARTED, by.as_deref());
-        for holder in holders { self.stop_run_of(&holder, "another start needs its devices", by.as_deref()); }
+        self.stop_run_of(id, RESTARTED, by.as_deref(), host);
+        for holder in holders { self.stop_run_of(&holder, "another start needs its devices", by.as_deref(), host); }
         let node = self.node_mut(id).unwrap();
         node.error = None; node.running = Some(frozen.draft.clone()); node.frozen = Some(frozen);
         node.pending = Some(PendingStart { origin, acquisition, prepared: Some(token) });
@@ -1483,7 +1483,7 @@ impl Workbench {
         }
     }
 
-    fn stop_acquisitions(&mut self, parent: &str, reason: &str) {
+    fn stop_acquisitions(&mut self, parent: &str, reason: &str, host: &dyn Host) {
         let pending: Vec<String> = self.nodes.iter().filter(|node|
             node.start_after_check.as_ref().and_then(|(_, a, _)| a.as_ref()).is_some_and(|(owner, ..)| owner == parent)
             || node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(owner, ..)| owner == parent)
@@ -1493,7 +1493,7 @@ impl Workbench {
         let children = self.run(parent).map(|run| run.children.clone()).unwrap_or_default();
         for child in children {
             let node = self.run(&child).filter(|run| !run.terminal()).map(|run| run.node.clone());
-            if let Some(node) = node.filter(|node| self.node(node).and_then(|node| node.run.as_deref()) == Some(child.as_str())) { self.stop_run_of(&node, reason, Some(parent)); }
+            if let Some(node) = node.filter(|node| self.node(node).and_then(|node| node.run.as_deref()) == Some(child.as_str())) { self.stop_run_of(&node, reason, Some(parent), host); }
         }
     }
 
@@ -1683,7 +1683,7 @@ impl Workbench {
 
     /// Stop the node's run for `reason`, asked for by the run `by` (a parent's acquisition) or
     /// none. The runs reading its outputs lose their source run with it, and are told why.
-    fn stop_run_of(&mut self, id: &str, reason: &str, by: Option<&str>) {
+    fn stop_run_of(&mut self, id: &str, reason: &str, by: Option<&str>, host: &dyn Host) {
         let Some(node) = self.node(id) else { return };
         let name = node.name.clone();
         let Some(run) = self.active_run(node).map(|run| run.id.clone()) else { return };
@@ -1696,22 +1696,21 @@ impl Workbench {
         let request = run.request.take().and_then(|request| request["request"].as_str().map(str::to_owned));
         let (node, id) = (id, run.id.clone());
         self.follow_run_line(&id, (format!("{name} is stopping"), "task"), false);
-        self.sources_lost(node, &SourceLost { cause, by: by.map(str::to_owned) });
+        self.sources_lost(node, &SourceLost { cause, by: by.map(str::to_owned) }, host);
         self.cancel_bench(&id);
         // Every Stop is sent (v2 cancelled the host each time): one asked again is never a no-op.
         self.plugins.stop(&id);
         if let Some((parent, ticket, _)) = acquisition { self.plugins.acquired(&parent, ticket, Err("the acquisition was stopped".into())); }
         if let Some(request) = request { self.plugins.answer(&id, &request, None); }
-        self.stop_acquisitions(&id, reason);
+        self.stop_acquisitions(&id, reason, host);
     }
 
-    /// The running consumers of `producer`'s outputs lose their source run: each keeps the
+    /// The running consumers of what comes from `producer` lose their source run: each keeps the
     /// first cause it is told, unless it asked for that end itself.
-    fn sources_lost(&mut self, producer: &str, lost: &SourceLost) {
-        for run in self.runs.iter_mut().filter(|run| !run.terminal() && run.node != producer && lost.by.as_deref() != Some(run.id.as_str())
-            && split_signal(&run.frozen.draft.source_signal).is_some_and(|(owner, _)| owner.split('/').next() == Some(producer))) {
-            run.source_lost.get_or_insert_with(|| lost.clone());
-        }
+    fn sources_lost(&mut self, producer: &str, lost: &SourceLost, host: &dyn Host) {
+        let consumers: Vec<String> = self.runs.iter().filter(|run| !run.terminal() && run.node != producer && lost.by.as_deref() != Some(run.id.as_str())
+            && self.producer(&run.frozen.draft.source_signal, host).is_some_and(|node| node.id == producer)).map(|run| run.id.clone()).collect();
+        for run in consumers { if let Some(run) = self.run_mut(&run) { run.source_lost.get_or_insert_with(|| lost.clone()); } }
     }
 
     /// A run asks the operator. One asked after its Stop is answered as stopped and never
@@ -1723,11 +1722,11 @@ impl Workbench {
     }
 
     /// Stop: following, a waiting start and the run itself end. Never refused.
-    pub(crate) fn stop_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
+    pub(crate) fn stop_node(&mut self, id: &str, host: &mut dyn Host) -> Result<Value, String> {
         self.node_mut(id)?;
         self.unfollow(id);
         self.cancel_start(id, "the operator pressed Stop");
-        self.stop_run_of(id, "the operator pressed Stop", None);
+        self.stop_run_of(id, "the operator pressed Stop", None, host);
         let active = self.node(id).and_then(|node| self.active_run(node)).is_some();
         if !active { let node = self.node_mut(id)?; node.running = None; node.frozen = None; }
         Ok(json!({"node": id, "stopping": active}))
@@ -1756,7 +1755,7 @@ impl Workbench {
     }
 
     /// `operator`: the answer comes from the window (a client's and a run's do not).
-    pub(crate) fn answer_request(&mut self, id: &str, request: &str, response: &Value, operator: bool) -> Result<Value, String> {
+    pub(crate) fn answer_request(&mut self, id: &str, request: &str, response: &Value, operator: bool, host: &dyn Host) -> Result<Value, String> {
         let node = self.node(id).ok_or_else(|| format!("No logic node {id:?}"))?;
         let run = self.active_run(node).ok_or_else(|| format!("{} is not running", node.name))?;
         let current = run.request.as_ref().and_then(|current| current["request"].as_str()).unwrap_or("");
@@ -1770,7 +1769,7 @@ impl Workbench {
         let run_id = run.id.clone();
         if response.is_some_and(|response| !response.is_object()) { return Err("A response is an object of the request's fields, or null to cancel".into()); }
         // A cancel stops the run first, as v2's Stop woke the wait with the stop already set.
-        if response.is_none() { self.stop_run_of(id, "the operator cancelled the request", None); }
+        if response.is_none() { self.stop_run_of(id, "the operator cancelled the request", None, host); }
         self.plugins.answer(&run_id, request, response);
         if let Some(run) = self.run_mut(&run_id) { run.request = None; }
         Ok(json!({"node": id, "request": request}))
@@ -1830,7 +1829,7 @@ impl Workbench {
         let Some(id) = instance.strip_prefix(NODE_INSTANCE) else {
             if self.device_failed(instance, error) {
                 self.cancel_device_starts(instance, "a required device failed");
-                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, "its device failed", None); }
+                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, "its device failed", None, host); }
                 self.close_released();
                 // A Start that waited for this device now says why it cannot.
                 self.bench_changed(host);
@@ -1988,12 +1987,12 @@ impl Workbench {
             let reply = if outcome == "completed" && completion == "terminal" { Ok(row) } else { Err(format!("the acquisition ended {outcome} before the requested {completion}")) };
             self.plugins.acquired(&parent, ticket, reply);
         }
-        self.stop_acquisitions(id, "its parent run ended");
+        self.stop_acquisitions(id, "its parent run ended", host);
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
         let message = error.as_ref().map(|error| error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string()));
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
-        if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed); }
+        if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
         // On saved data what completed stands as the configuration it came from: an edit reads "edited" until it runs again.
         let stands = !self.follows_sources && outcome == "completed";
         let failure = failed.then(|| {
