@@ -117,6 +117,19 @@ pub struct GuideTopic {
     pub topic: Option<String>,
 }
 
+/// A number and its unit, written [number, unit].
+#[derive(Debug, Deserialize)]
+pub struct Quantity(pub f64, pub String);
+
+impl JsonSchema for Quantity {
+    fn inline_schema() -> bool { true }
+    fn schema_name() -> std::borrow::Cow<'static, str> { "Quantity".into() }
+    /// As a list of either: a client that has no word for "first a number, then a text" makes texts of both.
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "array", "items": {"type": ["number", "string"]}, "minItems": 2, "maxItems": 2})
+    }
+}
+
 /// One step of a JSON path: an object key or a list index.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -133,6 +146,7 @@ pub struct WaitFor {
     /// The field: object keys and list indices, e.g. ["devices", 0, "state"].
     pub path: Vec<PathStep>,
     /// The value the field must equal.
+    #[schemars(extend("type" = ["number", "string", "boolean", "null"]))]
     pub equals: Value,
     /// At most this long (default 30, at most 1800).
     pub timeout_seconds: Option<f64>,
@@ -230,13 +244,13 @@ pub struct FitTarget {
     /// Which selector's data the fit reads, when the panel has several.
     pub selector_kind: Option<String>,
     /// Parameters held fixed, by name: {"offset": 0.0}.
-    pub fixed: Option<Value>,
+    pub fixed: Option<Map<String, Value>>,
     /// Starting values by parameter name.
-    pub initial: Option<Value>,
+    pub initial: Option<Map<String, Value>>,
     /// Bounds by parameter name: {"sigma": [low, high]}.
-    pub bounds: Option<Value>,
+    pub bounds: Option<Map<String, Value>>,
     /// Solver options as listed by the model.
-    pub options: Option<Value>,
+    pub options: Option<Map<String, Value>>,
     /// Facet grids: fit every cell instead of only the focused one.
     pub fit_all_facets: Option<bool>,
     /// Two-component models: the evidence (BIC gain) required to prefer them.
@@ -253,6 +267,13 @@ pub struct Binding {
     pub window: Option<u64>,
 }
 
+/// How a selector's value is written.
+#[derive(JsonSchema)]
+#[schemars(inline)]
+#[serde(untagged)]
+#[expect(dead_code, reason = "the words of a schema; the plot reads the value itself")]
+enum SelectorValue { Threshold(f64), Pair([f64; 2]), Area { x: [f64; 2], y: [f64; 2] } }
+
 /// One selector as a remote client sets it; the revision is assigned by the instrument.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +282,7 @@ pub struct Selector {
     pub kind: SelectorKind,
     /// x_range: [low, high]; area: {"x": [low, high], "y": [low, high]}; crosshair: [x, y];
     /// threshold: a number. Values are in the panel's data coordinates (its axis units).
+    #[schemars(with = "SelectorValue")]
     pub value: Value,
     /// Facet grids: the cell the selector belongs to; null otherwise.
     pub facet_index: Option<u64>,
@@ -311,7 +333,7 @@ pub struct Configure {
     /// Facet grids: open one cell by index, or null for the overview.
     pub facet_focus: Option<Option<u64>>,
     /// Histogram classifier thresholds as listed in the panel's target.
-    pub classifier_thresholds: Option<Vec<Value>>,
+    pub classifier_thresholds: Option<Vec<Map<String, Value>>>,
 }
 
 /// Open one facet cell (or return to the overview).
@@ -348,7 +370,7 @@ pub struct Pointer {
     /// Canvas position as a fraction of its height (0 = top).
     pub y: Option<f64>,
     /// The axes entry from the panel's "axes" in get_state that the gesture acts on.
-    pub axes: Option<Value>,
+    pub axes: Option<Map<String, Value>>,
     pub button: Option<String>,
     pub buttons: Option<Vec<String>>,
     pub modifiers: Option<Vec<String>>,
@@ -570,6 +592,8 @@ pub struct TuneDevice {
     pub device: String,
     /// A field name from the device's fields (read_device).
     pub field: String,
+    /// What to set it to: a number, one of its choices, true or false, as the field's kind has it.
+    #[schemars(extend("type" = ["number", "string", "boolean"]))]
     pub value: Value,
     /// The unit the value is written in (the field's own when omitted); the readback is in it too.
     pub unit: Option<String>,
@@ -782,7 +806,7 @@ pub struct PulseRun {
     /// Path of a zlc.pulse JSON document.
     pub document: String,
     /// API field id (pulse_describe) -> [number, unit]; converted exactly into the field's own unit.
-    pub api_values: Option<BTreeMap<String, (f64, String)>>,
+    pub api_values: Option<BTreeMap<String, Quantity>>,
     /// Complete Pulse runs (0: until pulse_stop); default 1.
     pub run_repeats: Option<u64>,
     /// Scan-table sweeps; 1 without a table.
@@ -822,7 +846,7 @@ pub struct PulseEstimate {
     /// Path of a zlc.pulse JSON document.
     pub document: String,
     /// One API timing combination per entry (field id -> [number, unit]); at most 256; none: the authored values.
-    pub api_points: Option<Vec<BTreeMap<String, (f64, String)>>>,
+    pub api_points: Option<Vec<BTreeMap<String, Quantity>>>,
     /// The plan's board axes: these scan slots, each with its values; the table is their cartesian product.
     pub scan: Option<PulseScanAxes>,
 }
@@ -910,6 +934,7 @@ pub struct PulseEdit {
     pub period_id: Option<String>,
     pub name: Option<String>,
     /// A number or the text typed in the field.
+    #[schemars(extend("type" = ["number", "string", "null"]))]
     pub value: Option<Value>,
     pub unit: Option<String>,
     pub port_key: Option<String>,
@@ -922,14 +947,14 @@ pub struct PulseEdit {
     pub field_id: Option<String>,
     pub key: Option<String>,
     /// Inclusive first period id, or null (an empty bracket at an edge).
-    pub start: Option<Value>,
-    pub end: Option<Value>,
+    pub start: Option<String>,
+    pub end: Option<String>,
     pub count: Option<u64>,
-    pub before_item: Option<Value>,
-    pub items: Option<Value>,
-    pub order: Option<Value>,
+    pub before_item: Option<[String; 2]>,
+    pub items: Option<Vec<[String; 2]>>,
+    pub order: Option<Vec<[String; 2]>>,
     pub repeats: Option<u64>,
-    pub ports: Option<Value>,
+    pub ports: Option<Vec<String>>,
     pub label: Option<String>,
 }
 
@@ -953,6 +978,7 @@ pub struct PulseConfig {
     /// edit {rows: [[name, value, unit], ...]} | new | load {path} | refresh | unload | save {path?} | mode {enabled} |
     /// binding {field_id, key}
     pub op: String,
+    #[schemars(extend("type" = ["array", "null"], "items" = {"type": "array", "items": {"type": ["string", "number"]}}))]
     pub rows: Option<Value>,
     pub path: Option<String>,
     pub enabled: Option<bool>,
@@ -974,15 +1000,16 @@ pub struct PulseSubpulse {
     pub op: String,
     pub component_id: Option<String>,
     pub source: Option<String>,
-    pub path: Option<Value>,
-    pub before_item: Option<Value>,
-    pub items: Option<Value>,
+    pub path: Option<String>,
+    pub before_item: Option<[String; 2]>,
+    pub items: Option<Vec<[String; 2]>>,
     pub name: Option<String>,
     pub discard_changes: Option<bool>,
     /// source: the window asks for the file.
     pub browse: Option<bool>,
     pub edit: Option<String>,
     pub period_id: Option<String>,
+    #[schemars(extend("type" = ["number", "string", "null"]))]
     pub value: Option<Value>,
     pub unit: Option<String>,
     pub port_key: Option<String>,
@@ -993,18 +1020,18 @@ pub struct PulseSubpulse {
     pub scan: Option<bool>,
     pub field_id: Option<String>,
     pub key: Option<String>,
-    pub start: Option<Value>,
-    pub end: Option<Value>,
+    pub start: Option<String>,
+    pub end: Option<String>,
     pub count: Option<u64>,
-    pub order: Option<Value>,
-    pub ports: Option<Value>,
+    pub order: Option<Vec<[String; 2]>>,
+    pub ports: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseTarget {
     /// The Target page's records: [{key, kind: digital|dac, signal, endpoints, clock_key, clock_endpoint}].
-    pub records: Vec<Value>,
+    pub records: Vec<Map<String, Value>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1013,7 +1040,7 @@ pub struct PulsePreview {
     /// Draw every output, not only those that switch.
     pub include_off: Option<bool>,
     /// A panel preset ("1x2", ...) or null to let the content choose.
-    pub size: Option<Value>,
+    pub size: Option<String>,
     /// Allow drag/zoom gestures on the preview.
     pub selectors: Option<bool>,
     /// Save the preview as PNG (beside the pulse when no path is given).
@@ -1366,6 +1393,31 @@ mod tests {
             ("get_state", json!({"sections": ["runs"]})),
         ];
         for (name, params) in bad { assert!(find(name).unwrap().validate(&params).is_err(), "{name} {params}"); }
+    }
+
+    /// A client that makes its model's words of a schema drops what names no type, with its description, and takes
+    /// "anything" for a text (Codex does both).
+    fn typed(at: &str, schema: &Value) {
+        assert!(["type", "$ref", "anyOf"].iter().any(|word| !schema[word].is_null()) && schema["prefixItems"].is_null(), "{at} does not say what it is: {schema}");
+        let named = ["properties", "$defs"].iter().flat_map(|group| schema[group].as_object().into_iter().flatten());
+        for (name, inner) in named { typed(&format!("{at}.{name}"), inner); }
+        for inner in schema["anyOf"].as_array().into_iter().flatten().chain(Some(&schema["additionalProperties"]).filter(|others| others.is_object())) { typed(at, inner); }
+        if schema["type"] == "array" || schema["type"].as_array().is_some_and(|kinds| kinds.contains(&json!("array"))) { typed(&format!("{at}[]"), &schema["items"]); }
+    }
+
+    #[test]
+    fn every_argument_says_what_it_is() {
+        for spec in COMMANDS { typed(spec.name, &spec.tool()["inputSchema"]); }
+        let ok = [
+            ("pulse_run", json!({"document": "pulses/mot.json", "api_values": {"hold": [12.5, "us"]}})),
+            ("pulse_edit", json!({"edit": "period_add", "before_item": null})),
+            ("pulse_edit", json!({"edit": "reorder", "order": [["period", "period1"], ["bracket", "bracket1:start"]]})),
+            ("pulse_edit", json!({"edit": "duration", "period_id": "period1", "value": "1.50", "unit": "ms"})),
+            ("pulse_config", json!({"op": "edit", "rows": [["cooling", 1.5, "V"], ["probe", "", "V"]]})),
+            ("tune_device", json!({"device": "rf", "field": "power", "value": -10, "unit": "dBm"})),
+        ];
+        for (name, params) in ok { find(name).unwrap().validate(&params).unwrap_or_else(|e| panic!("{name}: {e}")); }
+        assert!(find("pulse_run").unwrap().validate(&json!({"document": "mot.json", "api_values": {"hold": ["us", 12.5]}})).is_err());
     }
 
     #[test]
