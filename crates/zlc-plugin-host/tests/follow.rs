@@ -227,7 +227,8 @@ fn a_run_that_fails_at_once_holds_no_picture_of_its_source_back() {
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes
-/// while a run is being started is that run's; a run prepared for an order that goes is let go.
+/// while a run is being started is that run's; a run prepared for an order that goes is let go,
+/// and one goes with the instance it was prepared in.
 #[test]
 fn an_order_ends_with_its_run_and_what_was_prepared_for_it() {
     let (stopping, host) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::<PluginHost>::new()));
@@ -264,4 +265,14 @@ fn an_order_ends_with_its_run_and_what_was_prepared_for_it() {
     std::thread::sleep(Duration::from_secs(1));
     let gone = bench.host.start_run("doubler", RunRequest { prepared: Some(unused), ..doubling() }).unwrap_err();
     assert!(gone.message.contains("discarded"), "{gone}");
+    // Its instance lost before the first round, that one is an ordinary run once it is open again.
+    bench.runtime.withdraw("camera").unwrap();
+    bench.host.follow("doubler", RunRequest { prepared: Some(prepare()), ..doubling() }).unwrap();
+    bench.host.open("echo", "test.echo", json!({}), json!({})).unwrap();
+    assert!(bench.host.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
+    for _ in 0..2 { let lost = bench.next(LONG); assert!(matches!(lost, Some(HostEvent::Failed { .. })), "{lost:?}"); }
+    bench.host.open("doubler", "doubler", json!({}), json!({})).unwrap();
+    let (output, source) = (bench.output(), bench.camera(1));
+    bench.followed();
+    assert_eq!(doubled(&output, 1), shots(&source, 1));
 }

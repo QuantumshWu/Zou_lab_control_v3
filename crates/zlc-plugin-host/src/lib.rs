@@ -422,6 +422,9 @@ struct Instance {
     away: Option<String>,
     local_requests: Arc<std::sync::atomic::AtomicUsize>,
     run: Option<RunState>,
+    /// The runs its plugin has built already, each for an order to follow ([`PluginHost::follow`]) whose first
+    /// round takes it.
+    prepared: HashMap<u64, String>,
 }
 
 /// Registered under the same state lock that hands the device to the fabric,
@@ -448,8 +451,9 @@ struct State {
     requests: HashMap<u64, Asked>,
     next_ticket: u64,
     closed: bool,
-    /// The processors that follow their source, each by the order it was last given.
-    orders: HashMap<String, Arc<Order>>,
+    /// The processors that follow their source, each by the number of the order it was last given
+    /// ([`PluginHost::follow`]): that order's own thread carries it out (`rounds`) for as long as it stands here.
+    orders: HashMap<String, u64>,
     /// The run an instance was last in whose end the application has not been told yet (`Inner::told`).
     untold: HashMap<String, String>,
     /// What the operator calls each node, until it is closed.
@@ -474,19 +478,12 @@ impl State {
         }
         Some((run, processor))
     }
-}
 
-/// A processor's standing order to follow its source ([`PluginHost::follow`]): its own thread carries it out
-/// (`rounds`) for as long as the host holds it.
-struct Order {
-    number: u64,
-    /// The run its plugin has built already, until the first round takes it or the instance it was built in is gone.
-    prepared: Mutex<Option<String>>,
-}
+    /// Whether `instance` still follows its source by `order`.
+    fn follows(&self, instance: &str, order: u64) -> bool { self.orders.get(instance) == Some(&order) }
 
-impl Order {
-    /// Whether `instance` still follows its source by this order.
-    fn stands(&self, state: &State, instance: &str) -> bool { state.orders.get(instance).is_some_and(|order| order.number == self.number) }
+    /// Take the run `instance` has built already for `order`, if it is still there.
+    fn take_prepared(&mut self, instance: &str, order: u64) -> Option<String> { self.instances.get_mut(instance)?.prepared.remove(&order) }
 }
 
 /// A node's dataset input: its name, and whether it takes every output of its source's producer together.
@@ -1039,28 +1036,27 @@ impl PluginHost {
         let descriptor = inner.node_type(instance)?;
         if !descriptor.is_processor() { return Err(CallError::new(ErrorKind::Invalid, format!("{instance} is not a processor, which alone follows a source"))); }
         let following = inner.follow_source(descriptor.active_input(&request.values), request.source_signal.as_deref(), Start::Replay)?;
-        let number = inner.state.lock().unwrap().ticket();
-        let order = Arc::new(Order { number, prepared: Mutex::new(request.prepared.take()) });
-        self.redirect(instance, Some(order.clone()))?;
+        let order = inner.state.lock().unwrap().ticket();
+        self.redirect(instance, Some((order, request.prepared.take())))?;
         let (weak, name) = (Arc::downgrade(inner), instance.to_owned());
-        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, &order, request, following));
+        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following));
         if let Err(error) = spawned { self.unfollow(instance); return Err(CallError::from(error.to_string())); }
-        Ok(number)
+        Ok(order)
     }
 
     /// It no longer follows: the run it is in is asked to stop, and none begins after it.
     pub fn unfollow(&self, instance: &str) { let _ = self.redirect(instance, None); }
 
-    /// Give `instance` this order in place of the one it had, and ask the run it is in to stop, in one step:
-    /// no run of the old order begins after it. Told without waiting for the plugin's channel.
-    fn redirect(&self, instance: &str, order: Option<Arc<Order>>) -> Result<(), CallError> {
+    /// Give `instance` this order in place of the one it had, with the run it has built already for it, and ask
+    /// the run it is in to stop, in one step: no run of the old order begins after it. Told without waiting for
+    /// the plugin's channel.
+    fn redirect(&self, instance: &str, order: Option<(u64, Option<String>)>) -> Result<(), CallError> {
         let stopping = {
             let mut state = self.inner.state.lock().unwrap();
             match order {
                 Some(_) if state.closed => return Err(CallError::lost("the plugin host is closed")),
-                Some(order) => {
-                    // What was prepared in an instance lost meanwhile went with it (`forget`).
-                    if !state.instances.contains_key(instance) { order.prepared.lock().unwrap().take(); }
+                Some((order, prepared)) => {
+                    if let (Some(run), Some(entry)) = (prepared, state.instances.get_mut(instance)) { entry.prepared.insert(order, run); }
                     state.orders.insert(instance.to_owned(), order);
                 }
                 None => { state.orders.remove(instance); }
@@ -1391,7 +1387,7 @@ impl Inner {
             }
             state.instances.insert(instance.to_owned(),
                 Instance { descriptor: descriptor.clone(), serving, tunable, snapshot, reads, device_info, claims: Vec::new(), published: None, away: None,
-                    local_requests: Arc::default(), run: None });
+                    local_requests: Arc::default(), run: None, prepared: HashMap::new() });
         }
         self.settled.notify_all();
         if !descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
@@ -1417,8 +1413,6 @@ impl Inner {
             let run = state.leave(instance);
             let entry = state.instances.remove(instance)?;
             for output in &entry.descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
-            // What was prepared in it went with it; the order itself goes on once it is open again.
-            if let Some(order) = state.orders.get(instance) { order.prepared.lock().unwrap().take(); }
             (entry, run)
         };
         let ended = run.map(|run| self.end(run, "failed", &json!({"error": why})));
@@ -2213,10 +2207,10 @@ const FEED_SLICE: Duration = Duration::from_millis(250);
 /// evaluate, in the order those began, for as long as its order stands. The core keeps each of its source's
 /// from the first event (`Runtime::follow`), so none is short however late the processor comes to it. What a
 /// run that failed left of its source's goes with it.
-fn rounds(weak: &Weak<Inner>, instance: &str, order: &Order, mut request: RunRequest, mut following: Following) {
+fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following) {
     let mut next: Option<Source> = None;
     while let Some(inner) = weak.upgrade() {
-        if !order.stands(&inner.state.lock().unwrap(), instance) { break; }
+        if !inner.state.lock().unwrap().follows(instance, order) { break; }
         let Some(source) = &next else {
             drop(inner);
             match following.next(FEED_SLICE) { Ok(run) => next = run, Err(_) => break }
@@ -2228,13 +2222,13 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: &Order, mut request: RunReq
         let run = uuid::Uuid::new_v4().to_string();
         let entered = {
             let state = inner.state.lock().unwrap();
-            let (mut state, waited) = inner.settled.wait_timeout_while(state, FEED_SLICE, |state| order.stands(state, instance)
+            let (mut state, waited) = inner.settled.wait_timeout_while(state, FEED_SLICE, |state| state.follows(instance, order)
                 && (state.untold.contains_key(instance) || state.instances.get(instance).is_none_or(|entry| entry.serving.gone()))).unwrap();
-            if waited.timed_out() || !order.stands(&state, instance) { continue; }
-            request.prepared = order.prepared.lock().unwrap().take();
+            if waited.timed_out() || !state.follows(instance, order) { continue; }
+            request.prepared = state.take_prepared(instance, order);
             Inner::enter(&mut state, instance, &run, &request, source.fed(request.source_signal.as_deref()), false)
         };
-        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order: order.number, run: run.clone() });
+        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone() });
         if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }
         inner.settled.notify_all();
         let source = next.take().expect("the run it begins on");
@@ -2252,8 +2246,10 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: &Order, mut request: RunReq
         }
     }
     // What was prepared for it and no round took.
-    let unused = order.prepared.lock().unwrap().take();
-    if let Some(inner) = weak.upgrade() { inner.discard(instance, unused); }
+    if let Some(inner) = weak.upgrade() {
+        let unused = inner.state.lock().unwrap().take_prepared(instance, order);
+        inner.discard(instance, unused);
+    }
 }
 
 /// A delivery waits as long as its run: answered when the run takes it, refused
