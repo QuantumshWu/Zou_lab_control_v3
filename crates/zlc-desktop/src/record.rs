@@ -18,7 +18,8 @@ const DEVICE_RECORD_FIELDS: [&str; 5] = ["named_devices", "device_snapshots", "a
 const BENCH: &str = "Before acquisition";
 const SEPARATOR: &str = " · ";
 
-/// One recorded pulse a run of the archive played, offered on the Devices tab.
+/// One recorded pulse a run of the archive played, offered on the Devices tab. Its key is of no other pulse, whichever
+/// Figures are open: it names the event it was read off, or, of a run's record saved without one, what it is.
 pub struct PlayedPulse { pub key: String, pub name: String, pub tree: Value }
 
 /// What the info pane shows of one archive.
@@ -405,19 +406,20 @@ fn played_pulses(nodes: &[Node], source: &Value) -> Vec<(PlayedPulse, String, Op
         .map(|node| (logic_name(node), node.event.get("sequence").cloned(), text(&node.event, "generation").to_owned(), (*node.record).clone())).collect();
     if let Some((task, _, record)) = source_run_record(source, nodes) { records.push((task, None, String::new(), record)); }
     let mut found = Vec::new();
+    let content = |document: &Value| zlc_pulse::canonical::blake2b(equality_key(document).as_bytes(), 6).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     for (logic, sequence, generation, record) in records {
         let named = named_devices(&record);
         for (role, device, snapshot) in record_devices(&record, &named) {
             let Some(document) = snapshot.get("pulse").filter(|document| document.is_object()) else { continue };
             let name = record.get("pulse").and_then(|file| file.get("name")).and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned)
                 .or_else(|| document.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned)).unwrap_or(role);
-            let key = match &sequence { None => format!("saved-source:{logic}:{device}"), Some(sequence) => format!("{logic}:{sequence}:{generation}:{device}") };
+            let key = match &sequence { None => format!("saved-source:{logic}:{device}:{}", content(document)), Some(sequence) => format!("{logic}:{sequence}:{generation}:{device}") };
             found.push((PlayedPulse { key, name, tree: document.clone() }, device, sequence.clone(), "pulse"));
         }
         for (device, entry) in bench_devices(&record) {
             let Some(document) = entry["snapshot"].get("pulse").filter(|document| document.is_object() && !recorded_program(&record, device, entry)) else { continue };
             let name = document.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or(device).to_owned();
-            let key = match &sequence { None => format!("saved-source:{logic}:bench:{device}"), Some(sequence) => format!("{logic}:{sequence}:{generation}:bench:{device}") };
+            let key = match &sequence { None => format!("saved-source:{logic}:bench:{device}:{}", content(document)), Some(sequence) => format!("{logic}:{sequence}:{generation}:bench:{device}") };
             let phase = if record["apparatus"]["phase"] == "acquisition" { "pulse at acquisition" } else { "pulse at Start" };
             found.push((PlayedPulse { key, name, tree: document.clone() }, device.to_owned(), sequence.clone(), phase));
         }
