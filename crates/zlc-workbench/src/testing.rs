@@ -3583,6 +3583,14 @@ mod tests {
         host.unsettled.clear();
         wb.on_runtime(&mut host);
         assert_eq!(begun("fit"),2);
+        event(&mut wb,Event::RunFinished{run:"fit#2".into(),outcome:"completed".into(),error:None,generation:Some("g4".into())},&mut host);
+        // Two that come to read each other while they start, a panel between them given another signal, wait for neither.
+        host.panels=vec![of("@logic/derive/derived"),PanelContent{panel:"panel-2".into(),..of("@figure/1/data")}];
+        apply(&mut wb,&mut host,"edit_node",json!({"node":"derive","source_signal":"@logic/panel-2/roi_mean"})).unwrap();
+        for node in ["fit","derive"] { wb.apply("start_node",&json!({"node":node}),&Origin::Operator,30,&mut host); }
+        host.panels[1].signal="@logic/fit/fitted".into();
+        settle(&mut wb,&mut host);
+        assert_eq!((begun("derive"),begun("fit")),(3,3),"{:?}",status(&wb,&host));
     }
 
     /// A board waits for a start under way as it does for a run, and replaces the current one when that is given up.

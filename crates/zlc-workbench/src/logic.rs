@@ -1425,9 +1425,11 @@ impl Workbench {
     /// The processors the node's run waits for, so that none misses what it is started for: those being started that
     /// follow what the node publishes, through other processors too, and, of a node that is none itself, those its own
     /// source comes through. On saved data, where a run is of what stands, those its source comes through, until they are done
-    /// (and what a panel makes of theirs is: `unsettled`).
+    /// (and what a panel makes of theirs is: `unsettled`). Of nodes that come to read each other, by a panel between them
+    /// given another signal, none is before another.
     fn awaited(&self, id: &str, host: &dyn Host) -> Vec<&Node> {
-        let through = |from: &Node, to: &Node| self.chain(self.reads(from, host), host).any(|node| node.id == to.id);
+        let reads = |from: &Node, to: &Node| self.chain(self.reads(from, host), host).any(|node| node.id == to.id);
+        let through = |from: &Node, to: &Node| reads(from, to) && !reads(to, from);
         let Some(node) = self.node(id) else { return Vec::new() };
         self.nodes.iter().filter(|other| other.id != id && self.is_processor(other)).filter(|other| {
             if !self.follows_sources { return (other.starting() || self.active_run(other).is_some()) && through(node, other); }
