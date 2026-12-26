@@ -3488,6 +3488,32 @@ mod tests {
         run(&mut wb,&mut host);
         assert_eq!(calls.borrow().1.iter().filter(|run|run.node_id=="seamless_scan").count(),1);
         assert!(wb.notes.iter().any(|note|note.starts_with("recipe: ")&&note.contains("calibration.json does not exist")),"{:?}",wb.notes);
+        // The node it waits for is taken away.
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        apply(&mut wb,&mut host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+        for node in ["camera_measurement","seamless_scan"] { event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host); }
+        wb.on_event(Event::Opened{instance:node_instance("occupancy"),working_point:Value::Null},&mut host);
+        for (ticket,_,read) in handed().0 { wb.on_event(Event::Answered{ticket,result:read()},&mut host); }
+        assert!(wb.node("occupancy").unwrap().starting());
+        wb.apply("remove_node",&json!({"node":"occupancy"}),&Origin::Operator,30,&mut host);
+        assert!(wb.board.recipe_start.is_none()&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed"),"{:?}",wb.notes);
+        settle(&mut wb,&mut host);
+    }
+
+    /// A board waits for a start under way as it does for a run, and replaces the current one when that is given up.
+    #[test]
+    fn a_board_replaced_waits_for_no_start_that_was_given_up() {
+        let (_root,mut wb,_calls,mut host)=rig("replace-start",catalog());
+        for node in ["camera_measurement","camera_measurement"] { add_open_node(&mut wb,&mut host,json!({"type_id":node})); }
+        let nodes:Vec<String>=wb.nodes.iter().map(|node|node.id.clone()).collect();
+        apply(&mut wb,&mut host,"start_node",json!({"node":nodes[0]})).unwrap();
+        assert_eq!(apply(&mut wb,&mut host,"clear_board",json!({"stop_running":true})).unwrap()["replaced"],false);
+        wb.apply("start_node",&json!({"node":nodes[1]}),&Origin::Operator,10,&mut host);
+        wb.on_event(Event::RunFinished{run:format!("{}#1",nodes[0]),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        assert_eq!(wb.nodes.len(),2,"the other is being started");
+        wb.apply("stop_node",&json!({"node":nodes[1]}),&Origin::Operator,11,&mut host);
+        assert!(wb.nodes.is_empty()&&wb.console_report.0=="board cleared","{:?}",wb.console_report);
+        settle(&mut wb,&mut host);
     }
 
     #[test]

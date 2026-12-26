@@ -523,8 +523,16 @@ impl Workbench {
             Ok(reply) => self.replies.push((request, Ok(reply.unwrap_or_else(|| json!({}))))),
             Err(error) => self.replies.push((request, Err(error))),
         }
+        self.proceed(host);
+    }
+
+    /// What waited for something a command or an event may have settled goes on: a board for the runs it replaces, a
+    /// start for its devices, its chain and its node's last run, a recipe for the node it started last.
+    fn proceed(&mut self, host: &mut dyn Host) {
+        self.commit_board(host, true);
         self.refresh_stale_bundles(host);
         self.launch_pending(host);
+        self.poll_recipe(host);
         self.sync_console_report(host);
     }
 
@@ -688,10 +696,7 @@ impl Workbench {
             Event::RunSnapshot { run, ticket, wait } => self.run_snapshot(&run, ticket, wait),
             Event::RunFinished { run, outcome, error, generation } => self.run_finished(&run, &outcome, error, generation, host),
         }
-        self.refresh_stale_bundles(host);
-        self.launch_pending(host);
-        self.poll_recipe(host);
-        self.sync_console_report(host);
+        self.proceed(host);
     }
 
     /// One line into a device's log (its Log window, `logs/devices/<instance>.log`), the oldest

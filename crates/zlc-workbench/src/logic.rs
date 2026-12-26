@@ -2001,7 +2001,6 @@ impl Workbench {
             if node.removing { self.retire_node(&node_id); }
         }
         self.close_released();
-        self.commit_pending_board(host);
     }
 
     /// Declared previews get a panel once their signal first publishes in this run.

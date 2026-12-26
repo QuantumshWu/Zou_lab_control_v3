@@ -367,11 +367,8 @@ impl Workbench {
         Ok(json!({"replaced": false, "waiting_for": self.anything_runs()}))
     }
 
-    /// A run ended: the waiting board replaces the current one once nothing runs.
-    pub(crate) fn commit_pending_board(&mut self, host: &mut dyn Host) { self.commit_board(host, true); }
-
-    /// Whether the waiting board replaced the current one.
-    fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
+    /// The board that waits replaces the current one once nothing runs (`waited`: it has been said to wait). Whether it did.
+    pub(crate) fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
         if self.board.pending.is_none() || !self.anything_runs().is_empty() { return false; }
         let (loaded, done) = self.board.pending.take().unwrap();
         self.board.recipe_start = None;
@@ -635,10 +632,11 @@ impl Workbench {
         let Some((order, asked, origin)) = self.board.recipe_start.clone() else { return };
         let signals = host.signals();
         if let Some(last) = asked.checked_sub(1) {
-            let Some(last) = self.node(&order[last]) else { self.board.recipe_start = None; return };
-            if last.starting() { return; }
-            if last.follow.is_none() {
-                let note = format!("recipe: {} did not start: {}", last.name, last.error.as_deref().unwrap_or("it was stopped"));
+            let node = self.node(&order[last]);
+            if node.is_some_and(|node| node.starting()) { return; }
+            if node.is_none_or(|node| node.follow.is_none()) {
+                let (name, why) = node.map_or((&order[last], "it was removed"), |node| (&node.name, node.error.as_deref().unwrap_or("it was stopped")));
+                let note = format!("recipe: {name} did not start: {why}");
                 self.board.recipe_start = None;
                 self.notes.push(note);
                 return;
