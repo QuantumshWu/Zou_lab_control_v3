@@ -36,8 +36,9 @@ impl ExactInput {
 
     pub fn generation(&self) -> Option<GenerationId> { self.current.as_ref().map(|source| source.generation) }
 
-    /// Called before requesting a new acquisition: every run the source has begun so far is let
-    /// go, so the replaced one's end is not the new scan's; the new one is had from its first event.
+    /// Called before requesting a new acquisition: every run the source has begun so far is let go, so the
+    /// replaced one's end is not the new scan's, and so is what a processor is still to make of what was
+    /// acquired before this; the new one is had from its first event.
     pub fn await_new_source(&mut self) -> Result<(), CallError> {
         self.current = None;
         self.following.skip().map_err(failure)

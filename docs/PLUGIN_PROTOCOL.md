@@ -720,10 +720,12 @@ DONE; the first segment uses the legacy quiet drain, now bounded to two
 seconds and cancellable. A publication boundary alone does not prove that a
 physical device has drained all delayed triggers.
 When the first segment will explicitly start an acquisition, `new_source=true`
-lets go, before that start, of every run the source has begun so far: the one that
-begins next is collected from its first event, whoever starts it, and the old one's
-Stop cannot fail the new collection. A source cannot be replaced this way after
-the scan has published data.
+lets go, before that start, of every run the source has begun so far, and of those
+a processor has yet to begin on what was acquired by then: a run counts by when the
+acquisition it is made of began, through however many processors. The next one
+acquired is collected from its first event, whoever starts it, and the old one's Stop
+cannot fail the new collection. A source cannot be replaced this way after the scan
+has published data.
 
 ### 5.2 Capture ownership and batch evidence
 

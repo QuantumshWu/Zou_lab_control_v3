@@ -478,7 +478,8 @@ impl Following {
         Ok(self.runs.next(timeout)?.map(|run| Source { generation: run.generation(), feed: Feed::Live(run), input: self.input.clone() }))
     }
 
-    /// Let go of every run that has begun and was not taken: the next one begins after this.
+    /// Let go of every run of what has been acquired so far, begun or still to come: the next one is of an
+    /// acquisition that begins after this.
     fn skip(&mut self) -> Result<(), RuntimeError> { self.standing = None; self.runs.skip() }
 }
 

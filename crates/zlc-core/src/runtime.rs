@@ -750,6 +750,16 @@ struct Run {
     signals: HashMap<Arc<str>, Signal>, outcome: Option<Arc<Value>>,
     subscribers: Arc<[u64]>,
     source: Option<DerivedSource>,
+    /// When what it publishes was acquired, by the ticket of that acquisition's begin: its own, or, of a run made of
+    /// one run of its source, that one's.
+    acquired: u64,
+}
+/// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
+/// it knows. One nobody reads is older than any that stands.
+fn acquired_with(state: &State, source: GenerationId) -> u64 {
+    state.runs.get(&source).map(|run| run.acquired)
+        .or_else(|| state.subscribers.values().find(|subscriber| subscriber.generation == source).map(|subscriber| subscriber.acquired))
+        .unwrap_or(0)
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
@@ -805,9 +815,12 @@ struct Following {
     /// Shared with those subscriptions, as `interrupted` is: one consumer waits for the next
     /// run or on the run it took.
     changed: Arc<Condvar>, interrupted: bool,
+    /// The first acquisition whose runs it takes (`Run::acquired`): a processor may still be at one before it.
+    since: u64,
 }
 struct Subscriber {
-    generation: GenerationId,
+    /// The run it reads, and when that was acquired (`Run::acquired`).
+    generation: GenerationId, acquired: u64,
     /// Whose standing order it serves, when it was not asked for this one run alone.
     follower: Option<u64>,
     requests: Vec<ReadRequest>, policy: DeliveryPolicy,
@@ -822,9 +835,9 @@ struct Subscriber {
     in_hand: bool,
 }
 impl Subscriber {
-    fn new(generation: GenerationId, follower: Option<u64>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, changed: Arc<Condvar>) -> Self {
-        Self { generation, follower, requests, policy, queue: VecDeque::new(), bytes: 0, terminal: None, blocks: HashMap::new(),
-            first: None, replay: VecDeque::new(), changed, in_hand: false }
+    fn new(run: &Run, follower: Option<u64>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, changed: Arc<Condvar>) -> Self {
+        Self { generation: run.token.id, acquired: run.acquired, follower, requests, policy, queue: VecDeque::new(), bytes: 0, terminal: None,
+            blocks: HashMap::new(), first: None, replay: VecDeque::new(), changed, in_hand: false }
     }
 
     /// The events it has not finished: the one in hand and those behind it.
@@ -976,7 +989,7 @@ fn admit(state: &mut State, follower: u64, ticket: u64, run: &mut Run, start: St
     let mut signals: Vec<Arc<str>> = if following.bundle { run.signals.keys().cloned().collect() } else { vec![following.signal.clone()] };
     signals.sort_unstable();
     let requests = signals.into_iter().map(|signal| ReadRequest { signal, mode: following.mode }).collect();
-    let mut subscriber = Subscriber::new(run.token.id, Some(follower), requests, following.policy, following.changed.clone());
+    let mut subscriber = Subscriber::new(run, Some(follower), requests, following.policy, following.changed.clone());
     let attached = subscriber.attach(run, ticket, start, garbage);
     if let Err(error) = &attached { subscriber.terminal = Some(error.clone()); }
     // One that takes only the newest is owed, of the runs that went by, the last one's last event.
@@ -1375,7 +1388,10 @@ impl Runtime {
                     return Err(RuntimeError::SignalOwned(name.to_string()));
                 }
             }
-            let followers: Vec<u64> = state.followers.iter().filter(|(_, following)| names.contains(&following.signal)).map(|(id, _)| *id).collect();
+            let begun = take_ticket(&mut state)?;
+            let acquired = source.as_ref().and_then(|source| source.generation).map_or(begun, |source| acquired_with(&state, source));
+            let followers: Vec<u64> = state.followers.iter()
+                .filter(|(_, following)| names.contains(&following.signal) && acquired >= following.since).map(|(id, _)| *id).collect();
             let followers = followers.into_iter().map(|follower| Ok((follower, take_ticket(&mut state)?))).collect::<Result<Vec<_>>>()?;
             old = previous.and_then(|id| remove_run(&mut state, id));
             let signals = outputs.into_iter().map(|output| {
@@ -1393,7 +1409,7 @@ impl Runtime {
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, imported }), outcome: None, subscribers: Arc::from([]),source };
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, imported }), outcome: None, subscribers: Arc::from([]),source,acquired };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1588,8 +1604,9 @@ impl Runtime {
             let mut state = self.inner.state.lock().unwrap();
             if state.closed { return Err(RuntimeError::Closed); }
             let ticket = take_ticket(&mut state)?;
-            let mut subscriber = Subscriber::new(generation.id,None,unique,policy,Arc::new(Condvar::new()));
-            subscriber.attach(state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?,ticket,start,&mut garbage)?;
+            let run = state.runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?;
+            let mut subscriber = Subscriber::new(run,None,unique,policy,Arc::new(Condvar::new()));
+            subscriber.attach(run,ticket,start,&mut garbage)?;
             let has_demand = subscriber.requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_)));
             state.subscribers.insert(ticket,subscriber);
             if has_demand { notify_changes(&state); }
@@ -1614,7 +1631,7 @@ impl Runtime {
             let (follower,ticket) = (take_ticket(&mut state)?,take_ticket(&mut state)?);
             let standing = state.signals.get(&signal).copied();
             state.followers.insert(follower,Following { signal, bundle, mode, policy, waiting: VecDeque::new(), taken: None,
-                changed: Arc::new(Condvar::new()), interrupted: false });
+                changed: Arc::new(Condvar::new()), interrupted: false, since: 0 });
             if let Some(mut run) = standing.and_then(|id|state.runs.remove(&id)) {
                 let admitted = admit(&mut state,follower,ticket,&mut run,start,&mut garbage);
                 state.runs.insert(run.token.id,run);
@@ -1914,14 +1931,17 @@ impl Follower {
         }
     }
 
-    /// Let go of every run that has begun and was not taken: the next handed over begins after this.
+    /// Let go of every run that has begun and was not taken, and of what processors are still to make of what was
+    /// acquired so far: the next handed over is of an acquisition that begins after this.
     pub fn skip(&self) -> Result<()> {
         let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
         let mut garbage = Garbage::default();
         {
             let mut state = inner.state.lock().unwrap();
-            let waiting = std::mem::take(&mut state.followers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?.waiting);
-            for ticket in waiting { detach(&mut state, ticket, &mut garbage); }
+            let since = state.next_ticket;
+            let following = state.followers.get_mut(&self.ticket).ok_or(RuntimeError::Closed)?;
+            following.since = since;
+            for ticket in std::mem::take(&mut following.waiting) { detach(&mut state, ticket, &mut garbage); }
         }
         drop(garbage);
         Ok(())
@@ -2762,6 +2782,39 @@ mod tests {
         assert!(matches!(follow.next(long),Err(RuntimeError::Closed)));
         assert!(matches!(run.next(long),Err(RuntimeError::Closed)));
         assert!(matches!(follow.wake(),Err(RuntimeError::Closed)));
+    }
+
+    /// A scan that asks for a new acquisition is not handed what a processor makes only then of an old one,
+    /// however many processors its source comes through.
+    #[test]
+    fn what_a_processor_is_late_to_make_of_an_old_acquisition_is_no_new_one() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let of=|owner:&str,signal:&str,source:&str,run:GenerationId| plane.begin_consuming(owner,
+            vec![Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(run)).unwrap();
+        // Occupancy, and Frame Survival after it, on one run of the camera.
+        let judge=|camera:&Generation| {
+            let occupancy=of("occupancy","occupied","image",camera.id);
+            let survival=of("survival","survival","occupied",occupancy.id);
+            for run in [&occupancy,&survival] {plane.seal(run,json!({})).unwrap();}
+            survival.id
+        };
+        let old=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let scan=plane.follow("survival",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        let taken=|| scan.next(Duration::ZERO).unwrap().map(|run|run.generation());
+        assert_eq!((Some(judge(&old)),None),(taken(),taken()),"unasked, each run is as good as another");
+        scan.skip().unwrap();
+        judge(&old);
+        assert_eq!(taken(),None);
+        // The new acquisition is one, be it replaced by yet another before the processors come to it.
+        let new=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let read=plane.subscribe(&new,vec!["image".into()],DeliveryPolicy::Follow,Start::Current).unwrap();
+        let newer=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!([judge(&new),judge(&newer)].map(Some),[taken(),taken()]);
+        drop(read);
+        scan.skip().unwrap();
+        judge(&newer);
+        judge(&new);
+        assert_eq!(taken(),None,"nor is one that is gone");
     }
 
     /// A finite schema of `points` placements of the test event.
