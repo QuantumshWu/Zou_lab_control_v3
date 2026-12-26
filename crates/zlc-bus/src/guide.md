@@ -208,6 +208,14 @@ value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell.
 fit's parameters are published as signals (`board.panels[i].outputs`, `publish_panel_outputs`), each with
 its uncertainty, so another panel can plot e.g. `decay_time` per site.
 
+A cloud's size and place: draw an area around it on its image panel (see plot); `add_panel {signal:
+"@logic/<panel>/roi_frame", kind: "curve"}` is the area's profile along x, averaged over its other axes; then
+`configure` that panel's `fit: {model: "gaussian_offset"}`, `wait {panel}` and `get_fit {panel}`.
+
+The last shots side by side: `add_panel {signal, kind: "facet_grid"}` and `configure {panel, binding: {window: 6}}`
+show each of the last 6 in a cell of its own; `configure {panel, semantic: {cell_kind: "curve"}}` makes the cells
+profiles, and `fit: {model, fit_all_facets: true}` fits each. `focus {panel, index}` opens one cell.
+
 ## files
 
 `list_files {directory}` and `read_file {path}` read the workspace (relative paths are from its root): text

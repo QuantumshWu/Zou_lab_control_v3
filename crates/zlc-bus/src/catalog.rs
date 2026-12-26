@@ -1295,12 +1295,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("pulse_wait_done", PulseWait, control, false,
         "Wait for one FIRE's report, taken once: {done, status done|error|underflow|unread (its board could not be read to its \
          end; it may still play), cursor, elapsed_seconds, command_id, fault}; {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
-         and so is any client but the run while a run holds the board (taking the report is that run's). A run that watches it          (ctx.watch) is answered at once and told once when the board reports or the FIRE can no longer report."),
+         and so is any client but the run while a run holds the board (taking the report is that run's). A run that watches it (ctx.watch) is answered at once and told once when the board reports or the FIRE can no longer report."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \
          state none|loaded|playing|stopped|done, command_id, run_repeats (shots per scan point; 0: the first point without end), scan_repeats \
          (table sweeps; 0: without end), sent_us, answered_us (this computer's clock when the FIRE was sent and answered), lane, \
-         points: [{rising: [seconds after the point begins], duration: seconds}]}. Any client may read it, whoever holds the board; a node's run          that watches it (ctx.watch) is told each change as the board makes it, never asking again."),
+         points: [{rising: [seconds after the point begins], duration: seconds}]}. Any client may read it, whoever holds the board; a node's run that watches it (ctx.watch) is told each change as the board makes it, never asking again."),
     command!("pulse_estimate", PulseEstimate, read, false,
         "The Pulse ticks a scan plan schedules, compiled for the attached board with its Config: per API point the board table's \
          ticks, its first row's and the output-delay bound; sums over the points; clock_hz."),
@@ -1361,6 +1361,7 @@ mod tests {
         for spec in COMMANDS {
             let schema = spec.tool()["inputSchema"].take();
             assert_eq!((schema["type"].clone(), schema["description"].clone()), (json!("object"), Value::Null), "{}: what it is for stands beside the schema", spec.name);
+            assert!(!spec.tool().to_string().contains("  "), "{}: a line's indent is in its words", spec.name);
         }
         let ok = [
             ("add_panel", json!({"signal": "camera/frames", "kind": "image"})),
