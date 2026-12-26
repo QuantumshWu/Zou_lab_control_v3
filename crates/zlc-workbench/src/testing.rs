@@ -3520,8 +3520,19 @@ mod tests {
         for (ticket,_,read) in handed().0 { wb.on_event(Event::Answered{ticket,result:read()},&mut host); }
         assert!(wb.node("occupancy").unwrap().starting());
         wb.apply("remove_node",&json!({"node":"occupancy"}),&Origin::Operator,30,&mut host);
-        assert!(wb.board.recipe_start.is_none()&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed"),"{:?}",wb.notes);
+        let ended=|wb:&Workbench|wb.board.recipe_start.is_none()&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed");
+        assert!(ended(&wb),"{:?}",wb.notes);
         settle(&mut wb,&mut host);
+        // Or before any is asked: one of the same name added later starts nothing.
+        wb.notes.clear();
+        apply(&mut wb,&mut host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+        apply(&mut wb,&mut host,"remove_node",json!({"node":"occupancy"})).unwrap();
+        assert!(ended(&wb),"{:?}",wb.notes);
+        let begun=calls.borrow().1.len();
+        apply(&mut wb,&mut host,"add_node",json!({"type_id":"occupancy","node_id":"occupancy","source_signal":"@logic/camera_measurement/frames",
+            "artifact_inputs":{"calibrations":[{"path":"calibration.json","frames":["rest"]}]}})).unwrap();
+        for node in ["camera_measurement","occupancy","seamless_scan"] { event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host); }
+        assert_eq!(calls.borrow().1.len(),begun);
     }
 
     /// On saved data, where a processor's run is of what stands, one that reads another starts once that is done,

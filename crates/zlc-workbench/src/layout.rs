@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use zlc_core::control::node_instance;
 
-use crate::logic::{Draft, Instance, Node, name_problem, name_text, signal_key, split_signal};
+use crate::logic::{Draft, Node, name_problem, name_text, signal_key, split_signal};
 use crate::{Host, Workbench, fields, workspace};
 
 pub const FORMAT: &str = "zlc.console-board";
@@ -628,25 +628,26 @@ impl Workbench {
 
     /// Start a loaded recipe's nodes once each has opened and answered its draft queries, and only when every one of
     /// them may start (v2: validated first, then started in order: each once the one before it has, or none after it).
+    /// One of them that is taken away, or was asked and does not start, ends it.
     pub(crate) fn poll_recipe(&mut self, host: &mut dyn Host) {
         let Some((order, asked, origin)) = self.board.recipe_start.clone() else { return };
-        let signals = host.signals();
-        if let Some(last) = asked.checked_sub(1) {
-            let node = self.node(&order[last]);
-            if node.is_some_and(|node| node.starting()) { return; }
-            if node.is_none_or(|node| node.follow.is_none()) {
-                let (name, why) = node.map_or((&order[last], "it was removed"), |node| (&node.name, node.error.as_deref().unwrap_or("it was stopped")));
-                let note = format!("recipe: {name} did not start: {why}");
-                self.board.recipe_start = None;
-                self.notes.push(note);
-                return;
-            }
-        } else {
-            let settled = order.iter().all(|id| self.node(id).is_some_and(|node| node.instance != Instance::Opening
-                && !self.issues(node, &signals, host).iter().any(|issue| issue == crate::logic::CHECKING || issue == crate::logic::READING || issue.ends_with(crate::logic::STARTING_PLUGIN))));
-            if !settled { return; }
-            let invalid: Vec<String> = order.iter().filter_map(|id| self.node(id)).filter_map(|node| self.issues(node, &signals, host).first()
-                .map(|issue| format!("{}: {issue}", node.name))).collect();
+        let ended = order.iter().enumerate().find_map(|(index, id)| match self.node(id) {
+            None => Some((id.as_str(), "it was removed")),
+            Some(node) if index < asked && !node.starting() && node.follow.is_none() => Some((node.name.as_str(), node.error.as_deref().unwrap_or("it was stopped"))),
+            Some(_) => None,
+        }).map(|(name, why)| format!("recipe: {name} did not start: {why}"));
+        if let Some(note) = ended {
+            self.board.recipe_start = None;
+            self.notes.push(note);
+            return;
+        }
+        let nodes: Vec<&Node> = order.iter().filter_map(|id| self.node(id)).collect();
+        if nodes[..asked].iter().any(|node| node.starting()) { return; }
+        if asked == 0 {
+            let signals = host.signals();
+            let issues: Vec<(&str, Vec<String>)> = nodes.iter().map(|node| (node.name.as_str(), self.issues(node, &signals, host))).collect();
+            if issues.iter().flat_map(|(_, issues)| issues).any(|issue| crate::logic::waiting(issue)) { return; }
+            let invalid: Vec<String> = issues.iter().filter_map(|(name, issues)| issues.first().map(|issue| format!("{name}: {issue}"))).collect();
             if !invalid.is_empty() {
                 self.board.recipe_start = None;
                 self.notes.push(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; ")));

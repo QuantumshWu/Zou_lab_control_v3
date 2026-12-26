@@ -301,7 +301,7 @@ const RESTARTED: &str = "it was restarted";
 const MANUAL_AXIS: &str = "manual-axis";
 /// Admission issues that only mean "not yet": a Start waits them out.
 pub(crate) const CHECKING: &str = "Checking the draft…";
-pub(crate) const STARTING_PLUGIN: &str = " is starting its plugin";
+const STARTING_PLUGIN: &str = " is starting its plugin";
 /// A device the draft needs is still opening or reopening (Init/Apply in flight): a Start waits for it.
 pub(crate) const DEVICE_OPENING: &str = " is still opening";
 /// The files the draft names are being read (off the owner turn): a Start waits for them.
@@ -309,7 +309,7 @@ pub(crate) const READING: &str = "Reading the files the draft names…";
 
 /// Whether an admission issue only means "not yet": Start waits it out (v2's start_camera
 /// opened the camera, then started).
-fn waiting(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) || issue.ends_with(DEVICE_OPENING) }
+pub(crate) fn waiting(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) || issue.ends_with(DEVICE_OPENING) }
 
 /// The paths an artifact input names, as written (a path, or claims of `{path, frames}`; a
 /// claim's empty path is one not chosen yet).
