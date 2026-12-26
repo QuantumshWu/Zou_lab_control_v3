@@ -203,9 +203,10 @@ panel's `form.models` (`get_state {panel}`; `plot_catalog {details: true}` gives
 value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell. Live fits follow new data.
 
 `get_fit {panel}`: `status` (`current` matches the display; `lagging` rows are earlier but usable; `pending`,
-`not_enabled`), `parameter_names`/`parameter_units`, `sample_axes`, and per cell `coordinates`, `values`,
-`standard_errors`, `valid`, `error_valid`, `fixed_parameters`, `message`; paged by `offset`/`limit`. The
-fit's parameters are published as signals, each with its uncertainty, so another panel can plot e.g.
+`not_enabled`), `parameter_names`/`parameter_units`, `fixed_parameters`, `sample_axes`, and a row per cell, a page at
+a time (`offset`/`limit`, `next_offset`): `coordinates`, `values` and `standard_errors` in the parameters' order,
+`reduced_chi_square`. A number there is a result; null is none (the fit failed, and `message` says why; the
+parameter was fixed; no error could be had). The fit's parameters are published as signals, each with its uncertainty, so another panel can plot e.g.
 `@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them (`get_state {panel}`: the board row's
 `form.outputs`).
 

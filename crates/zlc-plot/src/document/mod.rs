@@ -480,9 +480,7 @@ impl<R: DocumentRead> FigureDocument<R> {
                             .ok_or_else(|| PlotError::value(format!("invalid literal for int() with base 10: {value}"))),
                     }
                 };
-                let (offset, limit) = (integer("offset", 0)?, integer("limit", 256)?);
-                let (offset, limit) = (if offset == 0 { 0 } else { offset }, if limit == 0 { 256 } else { limit });
-                saved = lock(&handle).fit_summary(offset, limit)?;
+                saved = lock(&handle).fit_summary(integer("offset", 0)?, integer("limit", 100)?)?;
             }
             "close_panel" => {
                 let key = command.get("panel").and_then(Json::as_str).ok_or_else(|| json_key_error("panel"))?.to_owned();

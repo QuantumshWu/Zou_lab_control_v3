@@ -492,6 +492,41 @@ mod tests {
         assert!(1.0 < lower && lower < upper && upper < 4.0, "{range}");
     }
 
+    /// A fit's table says a number where there is one: what was fixed stands once, a cell that could not be fitted
+    /// says why and has no numbers.
+    #[test]
+    fn a_fits_table_holds_results_and_what_sets_a_cell_apart() {
+        let mut service = Service::new();
+        service.execute(json!({"id": 1, "action": "ready", "dpr": 1.0}));
+        let scan = json!({"axes": [{"port": "x", "identity": "x", "label": "x", "unit": "um", "values": (0..9).map(|x| x as f64).collect::<Vec<_>>()}]});
+        let signal = json!({"signal": "end", "storage": "finite", "repeat": [], "point": [], "scan": scan,
+            "cell": [{"id": "site", "name": "site", "role": "site", "labels": ["A", "B"]}], "value": {"name": "n", "validity": ["site"]}});
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "begin": {"record": {}, "signals": [signal]}}));
+        for row in 0..9 {
+            let height = 2.0 + 5.0 * (-0.5 * ((row as f64 - 4.0) / 1.5_f64).powi(2)).exp();
+            let kept = service.execute(json!({"id": 2, "action": "run", "owner": "scan",
+                "commit": [{"signal": "end", "ordinal": row, "origin": [0, row], "values": [height, null]}]}));
+            assert_eq!(kept.message["type"], "state", "{}", kept.message);
+        }
+        service.execute(json!({"id": 2, "action": "run", "owner": "scan", "seal": {}}));
+        let placed = service.execute(json!({"id": 3, "action": "add_panel", "panel": "end", "signal": "end", "kind": "facet_grid",
+            "target": {"semantic": {"kind": "facet_grid", "cell_kind": "curve", "fate:point:scan.x": "x", "fate:cell_data:site": "facet"},
+                "parameters": {}, "size": "2x4", "fit": {"model": "gaussian_offset", "fixed": {"offset": 2.0}, "fit_all_facets": true}}}));
+        assert!(placed.message["panels"][0]["error"].is_null(), "{}", placed.message["panels"][0]["error"]);
+        let table = service.execute(json!({"id": 4, "action": "get_fit", "panel": "end"})).message["result"].clone();
+        assert_eq!((&table["status"], &table["fixed_parameters"], &table["total_rows"]), (&json!("current"), &json!(["offset"]), &json!(2)), "{table}");
+        let names: Vec<&str> = table["parameter_names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let (offset, center) = (names.iter().position(|name| *name == "offset").unwrap(), names.iter().position(|name| *name == "center").unwrap());
+        let (fitted, failed) = (&table["rows"][0], &table["rows"][1]);
+        assert_eq!((&fitted["values"][offset], &fitted["standard_errors"][offset]), (&json!(2.0), &Value::Null), "{fitted}");
+        assert!((fitted["values"][center].as_f64().unwrap() - 4.0).abs() < 1e-6 && fitted["standard_errors"][center].is_number(), "{fitted}");
+        assert!(fitted.get("message").is_none() && fitted.get("fixed_parameters").is_none(), "{fitted}");
+        assert_eq!((&failed["values"], &failed["standard_errors"], &failed["reduced_chi_square"]), (&Value::Null, &Value::Null, &Value::Null), "{failed}");
+        assert!(failed["message"].as_str().is_some_and(|why| !why.is_empty()), "{failed}");
+        let page = service.execute(json!({"id": 5, "action": "get_fit", "panel": "end", "offset": 1, "limit": 1})).message["result"].clone();
+        assert_eq!((&page["rows"][0]["index"], &page["rows"].as_array().unwrap().len(), &page["next_offset"]), (&json!(1), &1, &Value::Null), "{page}");
+    }
+
     #[test]
     fn a_programs_query_is_answered_in_the_state() {
         let mut service = Service::new().answering(Box::new(|command| (command["action"] == "double").then(|| command["x"].as_f64().map(|x| json!(2.0 * x)).ok_or("x must be a number".to_owned()))));

@@ -419,7 +419,7 @@ pub struct GetFit {
     pub panel: String,
     /// First row (facet grids have one row per cell).
     pub offset: Option<u64>,
-    /// At most this many rows (1-4096, default 256).
+    /// At most this many rows (1-4096, default 100).
     pub limit: Option<u64>,
 }
 
@@ -1180,7 +1180,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("list_signals", Empty, read, true,
         "Live signals that panels can plot: name, shape (axes and sizes), newest publication."),
     command!("get_fit", GetFit, read, false,
-        "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors, validity, reduced chi-square and any failure message."),
+        "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
     command!("wait", Wait, read, true,
         "Block until a node's run is ready or terminal (or asks the operator), a signal has newer data, or a panel shows a newer frame, at most timeout_seconds."),
     command!("stop_all", Empty, control, false,
