@@ -189,17 +189,23 @@ fn wanted(published:&Value,panel:&str,name:&str)->bool {!crate::panels::is_edit(
 
 struct FitOutputs {runtime:Runtime,outputs:Mutex<BTreeMap<String,Output>>,published:Mutex<Value>}
 impl FitOutputs {
+    /// A fit ends with the run it is of: once that has ended and its last read is fitted, or another run stands in its
+    /// place. Like a region it stands until its panel has made the next one; it leaves with its source's signal.
     fn sync_sources(&self) {
         let sources=self.runtime.signals();
         self.outputs.lock().unwrap_or_else(|error|error.into_inner()).retain(|_,output| {
             let Some((generation,signal))=&output.source_identity else{return true;};
-            let Some(source)=sources.iter().find(|item|item.signal==*signal && item.generation.id()==*generation) else{return false;};
-            if source.sealed {
-                let current=self.runtime.read_views(&[(source.generation.clone(),signal.clone(),None)]).remove(0);
-                if current.as_ref().is_ok_and(|read|output.last_source.as_ref()==Some(read.key())) {output.seal();}
-            }
+            let Some(source)=sources.iter().find(|item|item.signal==*signal) else{return false;};
+            let over=source.generation.id()!=*generation || source.sealed
+                && self.runtime.read_views(&[(source.generation.clone(),signal.clone(),None)]).remove(0).is_ok_and(|read|output.last_source.as_ref()==Some(read.key()));
+            if over {output.seal();}
             true
         });
+    }
+    /// Its panel could not show `source`: a fit of another run is of nothing the panel reads any more.
+    fn unfitted(&self,panel:&str,source:&Read) {
+        let mut outputs=self.outputs.lock().unwrap_or_else(|error|error.into_inner());
+        if outputs.get(panel).and_then(|output|output.source_identity.as_ref()).is_some_and(|(generation,_)|*generation!=source.key().generation) {outputs.remove(panel);}
     }
     fn publish(&self,panel:&str,source:&Read,mut values:BTreeMap<String,Snapshot>,records:bool,metadata:Value,
                authority:&BindingAuthority)->Result<bool,String> {
@@ -231,6 +237,7 @@ impl zlc_plot::document::FitPublisher<HostRead> for FitPublisher {
         }
         Ok(())
     }
+    fn unfitted(&self,panel:&str,read:&HostRead) {self.outputs.unfitted(panel,&read.read);}
     fn read(&self,signal:&str,window:usize,records:bool)->Result<Option<HostRead>,String> {
         if !self.published.lock().unwrap_or_else(|error|error.into_inner()).contains(signal) {return Ok(None);}
         let runtime=&self.outputs.runtime;
@@ -359,5 +366,41 @@ mod tests {
         assert_ne!(next.generation.id(),again.generation.id());
         runtime.seal(&second,json!({})).unwrap();
         mean(&runtime,|shot,sealed|shot==1 && sealed);
+    }
+
+    /// A fit ends with the run it is of and stands until its panel has the next one, as a region does: who waits for it
+    /// finds it. A run its panel cannot show leaves none.
+    #[test]
+    fn a_fit_stands_until_its_panel_has_the_next() {
+        use zlc_plot::document::FitPublisher as _;
+        const FIT:&str="@logic/panel-1/center";
+        let runtime=Runtime::new();let schema=image_schema();
+        let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
+        let fits=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
+        let publisher=fits.publisher([("panel-1".to_owned(),Arc::new(Mutex::new(true)) as BindingAuthority)].into());
+        let show=|run:&Generation,ordinal,fitted:bool| {
+            runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();
+            let Effect::Roi {source,plan,..}=region(&runtime,run) else {unreachable!()};
+            if !fitted {return publisher.unfitted("panel-1",&source);}
+            let value=plan.derive(&source.read,&["roi_mean"]).unwrap().remove("roi_mean").unwrap();
+            publisher.publish("panel-1",&source,[("center".to_owned(),value)].into(),false,json!({"operation":"plot-fit"})).unwrap();
+        };
+        // Whether it stands, has ended, and is of its source's last run.
+        let stands=|| {fits.sync_sources();(runtime.signals().iter().find(|info|&*info.signal==FIT).map(|info|info.sealed),runtime.settled(FIT))};
+        let first=begin();
+        show(&first,1,true);
+        assert_eq!(stands(),(Some(false),false),"its source goes on");
+        show(&first,2,false);
+        assert_eq!(stands(),(Some(false),false),"one shot its panel could not show");
+        show(&first,3,true);
+        runtime.seal(&first,json!({})).unwrap();
+        assert_eq!(stands(),(Some(true),true));
+        let second=begin();
+        assert_eq!(stands(),(Some(true),false),"the one before stands until the next is made");
+        show(&second,1,true);
+        runtime.seal(&second,json!({})).unwrap();
+        assert_eq!(stands(),(Some(true),true));
+        show(&begin(),1,false);
+        assert_eq!(stands(),(None,true),"none can be made");
     }
 }

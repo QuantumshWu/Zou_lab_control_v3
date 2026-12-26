@@ -111,6 +111,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
         Ok(())
     })();
     if let Err(error) = outcome {
+        if let (Some(publisher), Some(read)) = (publisher, &job.read) { publisher.unfitted(&binding.panel, read); }
         let status = job.panel.status_mut();
         status.error = Some(error.message);
         status.authoring_pending = Some(false);
