@@ -2327,9 +2327,13 @@ impl Workbench {
         Ok(row)
     }
 
-    pub(crate) fn list_plugins(&self, type_id: Option<&str>) -> Value {
-        let types: Vec<Value> = self.catalog.types.iter().filter(|item| type_id.is_none_or(|wanted| item.type_id == wanted))
-            .map(|item| {
+    /// Every type in its short row, or the one named whole. All of them whole is more than a client's model is ever
+    /// shown of one reply.
+    pub(crate) fn list_plugins(&self, type_id: Option<&str>) -> Result<Value, String> {
+        let types: Vec<Value> = match type_id {
+            None => self.catalog.types.iter().map(crate::TypeDescriptor::summary).collect(),
+            Some(named) => {
+                let item = self.catalog.get(named).ok_or_else(|| format!("No plugin type {named:?} (list_plugins names them)"))?;
                 let mut row = item.summary();
                 row["parameters"] = Value::Array(fields::controls(&item.parameters, &fields::defaults(&item.parameters), "field", &[]));
                 if let Some(node) = &item.node {
@@ -2340,9 +2344,10 @@ impl Workbench {
                         "reports_ready": node.reports_ready, "acquisition_input": node.acquisition_input});
                 }
                 row["commands"] = crate::apparatus::command_rows(&item.commands);
-                row
-            }).collect();
-        json!({"types": types, "errors": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>()})
+                vec![row]
+            }
+        };
+        Ok(json!({"types": types, "errors": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>()}))
     }
 }
 

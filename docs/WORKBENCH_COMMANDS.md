@@ -57,14 +57,12 @@ their choices, units and limits, a picker's tree, an editor's model
 `get_state` tells the rows without their forms. A row named in the request (`node`,
 `device`, `panel`) is told whole, alone or beside the `sections` named with it; a panel a
 layout or a recipe has just loaded is its `board` entry alone until it is first drawn. Its
-sections (`zlc_bus::catalog::StateSection`; another name is refused with their list):
-
-- what the instrument is and does, told when none is named: `workspace`, `apparatus`,
-  `devices`, `logic`, `board`, `panels`, `signals`, `pulse` (the board and
-  what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers`,
-  `windows`, `share`, `stop_all`, `diagnostics`;
-- what could be added to it, told only when named: `device_types`, `node_types`,
-  `plot_kinds` (`list_plugins` and `plot_catalog` say more of them).
+sections (`zlc_bus::catalog::StateSection`; another name is refused with their list), all
+of them told when nothing is named: `workspace`, `apparatus`, `devices`, `logic`, `board`,
+`panels`, `signals`, `pulse` (the board and what of it is the Pulse Editor's draft; the draft
+itself is `pulse_state`'s), `viewers`, `windows`, `share`, `stop_all`, `diagnostics`. What could
+be added to the instrument (`device_types`, `node_types` and `plot_kinds`, which the pages'
+choosers list) is no state of it: `list_plugins` and `plot_catalog` tell it.
 
 Runs are no section: a node's row has its latest, `list_runs` and `get_run` the rest (§3.6).
 
@@ -374,7 +372,7 @@ PLUGIN_PROTOCOL §8).
 | Command | Parameters | Result |
 |---|---|---|
 | `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, what the instrument is and does |
-| `list_plugins` | `type_id?` | full type descriptors (PLUGIN_PROTOCOL §2) |
+| `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
 | `list_runs` | `node?`, `limit?` | `{runs: RunRow[]}` |

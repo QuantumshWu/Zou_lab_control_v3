@@ -2303,6 +2303,22 @@ mod tests {
         assert_eq!(reply, json!({"device": "mot_camera", "fields": [zlc_core::rows::facts(field)]}));
     }
 
+    /// The list says what each type is for; what one takes is told of the one named.
+    #[test]
+    fn a_plugin_type_comes_whole_when_it_is_named() {
+        let (_root, mut workbench, _calls, mut host) = rig("list-plugins", catalog());
+        let mut ask = |params: Value| {
+            workbench.apply("list_plugins", &params, &Origin::Operator, 5, &mut host);
+            workbench.take_replies().into_iter().find(|(request, _)| *request == 5).unwrap().1
+        };
+        let all = ask(json!({})).unwrap();
+        let camera = |said: &Value| said["types"].as_array().unwrap().iter().find(|row| row["type_id"] == "camera.virtual_mot").unwrap().clone();
+        assert!(all["types"].as_array().unwrap().len() > 1 && camera(&all)["label"] == "Virtual MOT camera" && camera(&all).get("parameters").is_none(), "{all}");
+        let one = ask(json!({"type_id": "camera.virtual_mot"})).unwrap();
+        assert_eq!((one["types"].as_array().unwrap().len(), &camera(&one)["parameters"][0]["name"], &one["errors"]), (1, &json!("exposure_seconds"), &all["errors"]));
+        assert!(ask(json!({"type_id": "camera"})).unwrap_err().starts_with("No plugin type \"camera\""));
+    }
+
     /// A derived field (a stage's state) is a reading: Device Control shows it and never tunes it.
     #[test]
     fn a_derived_device_field_is_read_only() {

@@ -576,7 +576,7 @@ impl Workbench {
     fn dispatch_command(&mut self, name: &str, params: &Value, origin: &Origin, request: u64, host: &mut dyn Host) -> Result<Option<Value>, String> {
         let origin_text = match origin { Origin::Operator => "operator".to_owned(), Origin::Remote(client) => client.clone() };
         match name {
-            "list_plugins" => Ok(Some(self.list_plugins(params["type_id"].as_str()))),
+            "list_plugins" => self.list_plugins(params["type_id"].as_str()).map(Some),
             "get_device_log" => {
                 let device = text(params, "device")?;
                 let lines = params["lines"].as_u64().unwrap_or(200).min(LOG_LINES as u64) as usize;

@@ -6,8 +6,8 @@ ZLC already holds the whole chain: devices → acquisition → processing nodes 
 Figures. You drive it with the same commands the window sends: `guide {topic: "tools"}` names them all, and
 `guide {topic: "<a tool's name>"}` says what one takes.
 
-Read first, without devices: `list_plugins` (every device and node type: purpose, fields with choices and
-units, inputs, outputs, device needs; `{type_id}` for one), `plot_catalog` (plot kinds, axis roles,
+Read first, without devices: `list_plugins` (every device and node type and what it is for; `{type_id}` for
+one's fields with choices and units, inputs, outputs and device needs), `plot_catalog` (plot kinds, axis roles,
 reductions, fit models), `list_recipes`, and the workspace's `EXPERIMENT_CONTEXT.md` (`read_file`) when it
 exists.
 

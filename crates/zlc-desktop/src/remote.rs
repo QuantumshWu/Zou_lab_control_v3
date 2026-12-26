@@ -168,7 +168,7 @@ pub fn get_state(params: &Value, live: &Value, viewers: &[(String, &Value)], mad
     }
     let in_window = |window: &str, mut told: Map<String, Value>| { told.insert("window".into(), json!(window)); Value::Object(told) };
     if !holding.is_empty() { state.insert("viewers".into(), Value::Array(holding.into_iter().map(|(window, told)| in_window(window, told)).collect())); }
-    let sections = match &asked.sections { Some(sections) => &sections[..], None if state.is_empty() => &StateSection::STATE, None => &[] };
+    let sections = match &asked.sections { Some(sections) => &sections[..], None if state.is_empty() => &StateSection::ALL, None => &[] };
     for section in sections {
         let key = section.key();
         // The rows named are what is asked of their section.
@@ -443,8 +443,8 @@ mod tests {
         assert_eq!(state["devices"], json!([{"instance_id": "rf", "state": "open", "fields": [{"name": "power", "current": -3.0}]}]));
         assert_eq!(state["viewers"], json!([{"document": {"path": "a.npz"}, "panels": [{"id": "figure-1-1", "kind": "curve"}], "board": {"panels": [{"panel": "figure-1-1"}]},
             "signals": [], "data": [], "window": "figure-viewer-1"}]), "a Figure's record is its file's");
-        // A list of what could be added, and what has nothing to say, are told when asked for.
-        assert_eq!(read(json!({"sections": ["device_types", "stop_all", "pulse"]})).unwrap(), json!({"device_types": [1], "stop_all": null, "pulse": {"running": true}}));
+        // What has nothing to say is told when asked for.
+        assert_eq!(read(json!({"sections": ["stop_all", "pulse"]})).unwrap(), json!({"stop_all": null, "pulse": {"running": true}}));
         // The sections are one list, the tool's schema's: another name is refused, saying which there are.
         let refused = read(json!({"sections": ["viewer"]})).unwrap_err();
         assert!(refused.contains("viewer") && refused.contains("`viewers`") && refused.contains("`logic`"), "{refused}");

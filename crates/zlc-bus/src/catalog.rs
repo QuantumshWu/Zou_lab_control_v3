@@ -386,12 +386,10 @@ pub struct Pointer {
 #[serde(rename_all = "snake_case")]
 pub enum StateSection {
     Workspace, Apparatus, Devices, Logic, Board, Panels, Signals, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
-    DeviceTypes, NodeTypes, PlotKinds,
 }
 
 impl StateSection {
-    /// What the instrument is and does: what is read when nothing is named. The others list what could be added to it.
-    pub const STATE: [StateSection; 13] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
+    pub const ALL: [StateSection; 13] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
         StateSection::Board, StateSection::Panels, StateSection::Signals, StateSection::Pulse, StateSection::Viewers,
         StateSection::Windows, StateSection::Share, StateSection::StopAll, StateSection::Diagnostics];
 
@@ -410,8 +408,7 @@ pub struct GetState {
     pub node: Option<String>,
     /// This device's row, with its form and its fields'.
     pub device: Option<String>,
-    /// These sections, beside the rows named. Omitted: the rows named alone, or with none named every section but
-    /// device_types, node_types and plot_kinds (what could be added; list_plugins and plot_catalog say more of them).
+    /// These sections, beside the rows named. Omitted: the rows named alone, or with none named every section.
     pub sections: Option<Vec<StateSection>>,
 }
 
@@ -452,10 +449,13 @@ pub enum RunMilestone { Ready, Terminal, Request }
 
 // ---- Workbench (docs/WORKBENCH_COMMANDS.md §4) ----
 
-/// Plugin types, optionally one.
+/// The plugins' types, or one of them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListPlugins { pub type_id: Option<String> }
+pub struct ListPlugins {
+    /// This type alone, whole.
+    pub type_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1204,7 +1204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         Either file already there: nothing is written and the save is refused, naming it, unless overwrite is true."),
     // Workbench: plugins, apparatus and devices.
     command!("list_plugins", ListPlugins, read, true,
-        "Installed device and logic-node types: what each is for, its settings/fields with choices and units, inputs, outputs, device needs; and plugins that failed to load."),
+        "Installed device and logic-node types and what each is for; with type_id, that one whole: its settings with choices and units, inputs, outputs, device needs, commands. Also the plugins that failed to load."),
     command!("plot_catalog", PlotCatalog, read, true,
         "What panels can do before one exists: plot kinds, facet cell kinds, axis roles, reductions and fit models (formulas and parameters with details)."),
     command!("fit_models", Empty, read, true,
