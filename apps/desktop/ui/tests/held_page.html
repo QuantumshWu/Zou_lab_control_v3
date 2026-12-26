@@ -10,12 +10,13 @@
 // once, above its rows; each row is disabled and says nothing under itself, unless it has a
 // reason of its own. When the task ends the note goes and the rows open again.
 import {LogicEditorView, projectRow} from '../dist/views/logic.js';
+import {nodeOf} from './rows.js';
 const assert = (condition, message) => { if (!condition) throw Error(message); };
 const results = [];
 const check = async (name, test) => { await test(); results.push(name); };
 const shown = node => !node.hidden && node.getClientRects().length > 0;
 
-const row = {
+const keys = {
   node_id: 'cal', name: 'Calibration', type_id: 'calibration', node_kind: 'task', draft_revision: 1, values: {},
   controls: [
     {name: 'exposure', label: 'Exposure', kind: 'float', value: 1, unit: 's'},
@@ -27,6 +28,7 @@ const row = {
   artifact_inputs: {}, artifact_specs: [], auto_preview: false, outputs: [], issues: [], can_start: true, can_stop: false,
   preview_offered: false, edited: false, state: 'idle', status: '', phase: 'idle', run: null, editor_facts: null,
 };
+const row = nodeOf(keys);
 const edits = [];
 const intents = new Proxy({}, {get: (_, name) => (...args) => {
   if (name === 'editDraft') edits.push(args[1]);
@@ -58,8 +60,8 @@ try {
   await check('task frequencies keep integer Hz while authored and reread in MHz, kHz or Hz', () => {
     const freq=(name,value,display_unit)=>({name,label:name,value,display_unit,unit:'Hz',kind:'integer',allow_none:true,minimum:0,maximum:2147483647});
     const choices=[['MHz',6],['kHz',3],['Hz',0]].map(([value,decade])=>({value,label:value,group:'Hz',decade}));
-    const data={...row,controls:[...row.controls,freq('start_hz',80450000,'MHz'),freq('frequency_tolerance_hz',2500,'kHz')],
-      editor_facts:{editor:'stack',editors:[],unit_choices:{Hz:choices}}};
+    const data=nodeOf({...keys,controls:[...keys.controls,freq('start_hz',80450000,'MHz'),freq('frequency_tolerance_hz',2500,'kHz')],
+      editor_facts:{editor:'stack',editors:[],unit_choices:{Hz:choices}}});
     const update=(id)=>view.update(data,projectRow(data),{active:false,owns:false},id);
     update();
     const start=document.querySelector('#cal-edit-start_hz'),tol=document.querySelector('#cal-edit-frequency_tolerance_hz');
@@ -76,7 +78,7 @@ try {
     pick('kHz');assert(start.value==='80450'&&edits.length===before,'unit selection mutated frequency');
     type('80450.123');assert(edits.at(-1).values.start_hz===80450123,'kHz edit did not send canonical integer Hz');
     pick('MHz');assert(start.value==='80.450123'&&edits.length===before+1,'unit change lost pending digits');
-    data.controls[3].value=80450123;update(edits.length);
+    data.form.controls[3].value=80450123;update(edits.length);
     type('80.4501234');assert(!start.validity.valid&&edits.length===before+1,'sub-Hz edit accepted');
     type('80.450124');assert(edits.at(-1).values.start_hz===80450124,'MHz edit did not send integer Hz');
     pick('Hz');assert(start.value==='80450124','Hz respelling');
@@ -85,7 +87,7 @@ try {
     // The rows the workbench draws (an_input_a_switch_enables_must_be_chosen_while_it_is_on): on, a source row
     // "ROI" offering the region datasets; off, none.  The camera's ROI is never typed: no roi_* field, no image-area row.
     const sent = [];
-    const node = on => ({...row, node_id: 'wfc', name: 'Waveguide calibration', type_id: 'waveguide_frequency_calibration',
+    const node = on => nodeOf({...keys, node_id: 'wfc', name: 'Waveguide calibration', type_id: 'waveguide_frequency_calibration',
       controls: [{name: 'exposure_seconds', label: 'Exposure', kind: 'number', value: null, allow_none: true, unit: 's', group: 'Camera'},
                  {name: 'roi_from_dataset', label: 'ROI from an ROI dataset', kind: 'boolean', value: on, allow_none: false, group: 'Camera'}],
       values: {roi_from_dataset: on}, source_signal: null, source_label: on ? 'ROI' : null,

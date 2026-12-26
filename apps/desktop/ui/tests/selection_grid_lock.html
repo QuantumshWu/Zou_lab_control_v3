@@ -10,6 +10,7 @@
 // (node_editors/frame_claims.ts) -- under a running task, or drawn from a kept model -- writes no calibration.
 import {SelectionGrid} from '../dist/fluent/selection_grid.js';
 import {LogicEditorView,projectRow} from '../dist/views/logic.js';
+import {nodeOf} from './rows.js';
 const assert=(condition,message)=>{if(!condition)throw Error(message)};
 const equal=(actual,expected,message)=>assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
 const results=[];
@@ -41,7 +42,7 @@ try {
    const facts={editor:'frame_claims',manages:['model_kind'],manages_artifacts:['calibrations'],title:'Calibrations',summary:'2 files',grid:SPEC,
      selected:[[0,0],[1,2]],states:{},tips:{},columns:['first','rest','last'],entries:[{path:'a.tif',frames:['first']},{path:'b.tif',frames:['last']}],
      new_frames:[],file_filter:'*.tif',problems:[],notes:[],hint:''};
-   const rowOf=(node,patch={})=>({node_id:node,name:node,type_id:'analysis.occupancy',node_kind:'analysis',draft_revision:1,values:{model_kind:'binary'},
+   const rowOf=(node,patch={})=>nodeOf({node_id:node,name:node,type_id:'analysis.occupancy',node_kind:'analysis',draft_revision:1,values:{model_kind:'binary'},
      controls:[{name:'model_kind',label:'Readout model',kind:'choice',value:'binary',choices:[['binary','Binary'],['poisson','Poisson']]}],
      source_signal:'@logic/cam/frames',source_label:'frames',source_choices:[],device_keys:{},device_choices:{},device_labels:{},
      artifact_inputs:{calibrations:[{path:'a.tif',frames:['first']},{path:'b.tif',frames:['last']}]},

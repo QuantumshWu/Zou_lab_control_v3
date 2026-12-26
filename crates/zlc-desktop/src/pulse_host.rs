@@ -865,6 +865,14 @@ impl PulseHost {
         state
     }
 
+    /// What the board does and what of it is the editor's draft (`Editor::facts`), with the apparatus' device it is:
+    /// the pulse section of a reader who is not the Pulse Editor's page.
+    pub fn facts(&self) -> Value {
+        let mut facts = self.editor.facts();
+        facts["apparatus_device"] = self.given.as_ref().map_or(Value::Null, |given| json!(given.instance));
+        facts
+    }
+
     /// The pulse section when something it shows changed since it was last made (and no command's
     /// files are still being written): made at most once per change, never for a reply alone.
     pub fn view(&mut self) -> Option<Value> {

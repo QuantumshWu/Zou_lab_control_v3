@@ -80,7 +80,7 @@ pub static RECIPES: &[Recipe] = &[
 3. In the image panel, configure {panel, selectors: [{kind: \"area\", value: {x: [x0, x1], y: [y0, y1]}, facet_index: null}]} \
 with bounds in pixels around the cloud (get_panel_image shows it). 4. list_signals again: the ROI publishes \"@logic/<panel>/roi_frame\". \
 5. add_panel {signal: \"@logic/<panel>/roi_frame\", kind: \"curve\"}; configure it so one spatial axis is x and the rest reduce \
-(see its semantic controls). 6. configure {panel, fit: {model: \"gaussian_offset\"}}. 7. get_state {panel}: fit.computed holds \
+(get_state {panel}: the semantic controls of its form). 6. configure {panel, fit: {model: \"gaussian_offset\"}}. 7. get_state {panel}: fit.computed holds \
 the parameters with uncertainties; get_panel_image to confirm the fit drawn on the data.",
     },
     Recipe {

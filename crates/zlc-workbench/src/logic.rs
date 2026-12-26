@@ -2238,14 +2238,25 @@ impl Workbench {
             }
             controls
         }).unwrap_or_default();
+        // What the node is set to and does; what its page is drawn from is its form (lib.rs `FORM`).
         let mut row = json!({
             "node_id": node.id, "name": node.name, "type_id": node.type_id,
             "node_kind": descriptor.map(|item| item.node().node_kind.clone()).unwrap_or_default(),
             "label": descriptor.map(TypeDescriptor::label).unwrap_or(&node.type_id),
-            "description": descriptor.map(|item| item.description.clone()).unwrap_or_default(),
             "draft_revision": node.revision,
             "values": node.draft.values,
             "source_signal": node.draft.source_signal,
+            "device_keys": node.draft.device_keys,
+            "artifact_inputs": node.draft.artifact_inputs,
+            "auto_preview": node.auto_preview,
+            "outputs": self.node_outputs(node).into_iter().map(|(signal, contract)| json!({"signal": signal, "contract": contract,
+                "label": self.signal_label(&signal), "shape": signals.iter().find(|item| item.name == signal).map(|item| item.shape.clone())})).collect::<Vec<_>>(),
+            "issues": issues, "can_start": issues.is_empty(), "edited": edited,
+            "can_stop": phase != "idle",
+            "state": state, "status": status, "phase": phase,
+        });
+        let mut form = json!({
+            "description": descriptor.map(|item| item.description.clone()).unwrap_or_default(),
             // The source row's words; none where the draft uses no dataset input (v2 source_required).
             "source_label": descriptor.and_then(|item| source_input(item.node(), &fields::effective(&item.parameters, &node.draft.values))).map(source_words),
             // The field that turns the source row on, if one does: the row stands under that field, as a gated device does.
@@ -2255,27 +2266,20 @@ impl Workbench {
                 else { sources.iter().map(|name| json!([name, self.signal_label(name)])).collect::<Vec<_>>() },
             // Its Signal picker (v2 _source_choices): the sources under their producers; a bundle is offered flat, one entry per producer.
             "source_tree": (!bundle).then(|| self.source_tree(&sources, &node.draft.source_signal)),
-            "device_keys": node.draft.device_keys,
             "device_choices": device_choices,
             "editor_facts_error": editor_facts.and_then(|answer| answer.as_ref().err()),
             // `editor_facts` is not the answer for this draft and check (none yet; its type's for a new
             // node, its plugin still opening; an older draft's, its plugin failed), or is asked again.
             "editor_facts_pending": descriptor.is_some_and(|item| item.node().queries.iter().any(|name| name == EDITOR_FACTS)) && !node.checked(EDITOR_FACTS, node.check),
-            "artifact_inputs": node.draft.artifact_inputs,
             "artifact_specs": descriptor.map(|item| item.node().artifact_inputs.iter().map(|spec| json!({"name": spec.name, "label": spec.label,
                 "file_filter": spec.file_filter, "required": spec.required.unwrap_or(true), "frame_claims": spec.frame_claims})).collect::<Vec<_>>()).unwrap_or_default(),
-            "auto_preview": node.auto_preview,
             "device_labels": descriptor.map(|item| item.node().devices.iter().map(|requirement| (requirement.argument.clone(), json!(words(&requirement.argument))))
                 .collect::<Map<String, Value>>()).unwrap_or_default(),
             // A device a field turns on stands under that field, with the rows the field gates.
             "device_gates": descriptor.map(|item| item.node().devices.iter()
                 .filter_map(|requirement| requirement.enabled_when.as_ref().map(|(field, _)| (requirement.argument.clone(), json!(field))))
                 .collect::<Map<String, Value>>()).unwrap_or_default(),
-            "outputs": self.node_outputs(node).into_iter().map(|(signal, contract)| json!({"signal": signal, "contract": contract,
-                "label": self.signal_label(&signal), "shape": signals.iter().find(|item| item.name == signal).map(|item| item.shape.clone())})).collect::<Vec<_>>(),
-            "issues": issues, "can_start": issues.is_empty(), "edited": edited,
-            "can_stop": phase != "idle", "preview_offered": !self.node_previews(node).is_empty(),
-            "state": state, "status": status, "phase": phase,
+            "preview_offered": !self.node_previews(node).is_empty(),
             // v2 _producer_projection: the draft fields a selector of its output writes.
             "selector_fields": descriptor.map(|item| {
                 let mut names: Vec<&str> = Vec::new();
@@ -2285,9 +2289,10 @@ impl Workbench {
         });
         // json! copies what it is given (it serializes a reference): the large parts -- the form's
         // controls, the plugin's editor model and the run -- go in by move and by clone.
-        row["controls"] = Value::Array(controls);
-        row["editor_facts"] = editor_facts.and_then(|answer| answer.as_ref().ok()).cloned().unwrap_or(Value::Null);
+        form["controls"] = Value::Array(controls);
+        form["editor_facts"] = editor_facts.and_then(|answer| answer.as_ref().ok()).cloned().unwrap_or(Value::Null);
         row["run"] = run.map(Run::row).unwrap_or(Value::Null);
+        row[crate::FORM] = form;
         row
     }
 

@@ -31,8 +31,8 @@ const KINDS = [
 ];
 const bound = {name: 'window', section: 'display', bound: true};
 const labels = {section: 'display', name: 'show_point_labels', label: 'Point labels', kind: 'boolean', value: true};
-const panel = (id, kind, controls) => ({id, kind, display_size: {width: 300, height: 200}, binding: {signal: 's', window: 7}, controls});
-const entry = id => ({panel: id, title: '', interval_ms: 100, overlay_signal: '', overlay_choices: [], signal_tree: [], overlay_tree: [], outputs: []});
+const panel = (id, kind, controls) => ({id, kind, display_size: {width: 300, height: 200}, binding: {signal: 's', window: 7}, form: {controls}});
+const entry = id => ({panel: id, title: '', interval_ms: 100, overlay_signal: '', outputs: [], form: {signal_tree: [], overlay_tree: []}});
 const PANELS = [
   panel('grid-histogram', 'facet_grid', [bound]),
   panel('grid-image', 'facet_grid', [labels]),

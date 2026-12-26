@@ -68,7 +68,7 @@ fn selection_context(read: &Read) -> Value {
     context
 }
 
-pub use zlc_plot::host::panels::spell_numbers;
+pub use zlc_plot::host::panels::split_form;
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>}
 

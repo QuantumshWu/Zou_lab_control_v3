@@ -158,8 +158,7 @@ export class ScanSection {
     const facts:Facts={editor:'scan_plan',manages:['plan'],families:{pulse:'pulse:param:',api:'api:',device:'device:',manual:'manual:'},host_advanced:[],ports:knobs.filter(knob=>this.scanned(knob.port)).map(knob=>this.port(knob)),
       withheld:{},unoffered:{},summary:pointWords(preview),
       rows:preview.rows as Facts['rows'],axis_facts:preview.axis_facts as Facts['axis_facts'],plan_source:this.read.text,problem:preview.problem,api:null};
-    const row={node_id:`atom-scan-${this.epoch}`,name:'Scan',type_id:'atom-scan',node_kind:'task',draft_revision:this.revision,values:{plan:text},controls:[],source_signal:null,source_label:null,
-      source_choices:[],device_keys:{},artifact_inputs:{}} as unknown as LogicRow;
+    const row={node_id:`atom-scan-${this.epoch}`,name:'Scan',type_id:'atom-scan',node_kind:'task',draft_revision:this.revision,values:{plan:text},source_signal:null,device_keys:{},artifact_inputs:{}} as unknown as LogicRow;
     this.editor.update(row,facts,running?'A scan is running':'');
     const ready=current&&!preview.problem&&!!preview.points?.length&&plots.connected;
     this.start.disabled=running||!ready;this.stop.disabled=!running;

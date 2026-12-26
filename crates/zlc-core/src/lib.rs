@@ -13,6 +13,7 @@ pub mod acquisition;
 pub mod runtime;
 pub mod store;
 pub mod control;
+pub mod rows;
 pub mod pyfmt;
 pub mod decimal;
 pub mod units;

@@ -202,17 +202,17 @@ fn a_viewers_processor_fits_the_saved_figure() {
     // Added: the same row the main window's card draws, its Inputs the dataset.
     let request = stage.command("add_node", json!({"type_id": "derive", "source_signal": dataset}));
     assert_eq!(stage.answer(request, "the add").unwrap()["node"], NODE);
-    let row = stage.until("its process answers the draft, the dataset in its Inputs", Duration::from_secs(60), |row| row["editor_facts"]["inputs"][0]["name"] == "data");
-    assert!(row["editor_facts"]["inputs"][0]["axes"].to_string().contains("rabi.duration"), "{}", row["editor_facts"]["inputs"]);
+    let row = stage.until("its process answers the draft, the dataset in its Inputs", Duration::from_secs(60), |row| row["form"]["editor_facts"]["inputs"][0]["name"] == "data");
+    assert!(row["form"]["editor_facts"]["inputs"][0]["axes"].to_string().contains("rabi.duration"), "{}", row["form"]["editor_facts"]["inputs"]);
     assert_eq!(row["source_signal"], dataset.as_str());
     stage.dump("rows_added", &row);
 
     // Edited: Derive's cards, its fit's models asked by `fit_models` from the draft query.
     let request = stage.command("edit_node", json!({"node": NODE, "values": {"variables": variables(50)}}));
     stage.answer(request, "the edit").unwrap();
-    let row = stage.until("the variables are typed", Duration::from_secs(60), |row| row["can_start"] == true && row["editor_facts"]["cards"].as_array().is_some_and(|cards| cards.len() == 2)
-        && row["editor_facts"]["cards"][1]["statistic"]["publishes"].as_array().is_some_and(|publishes| !publishes.is_empty()));
-    assert!(row["editor_facts"]["cards"][1]["statistic"]["models"].as_array().unwrap().iter().any(|model| model[0] == "damped_sine"), "{}", row["editor_facts"]["cards"][1]["statistic"]);
+    let row = stage.until("the variables are typed", Duration::from_secs(60), |row| row["can_start"] == true && row["form"]["editor_facts"]["cards"].as_array().is_some_and(|cards| cards.len() == 2)
+        && row["form"]["editor_facts"]["cards"][1]["statistic"]["publishes"].as_array().is_some_and(|publishes| !publishes.is_empty()));
+    assert!(row["form"]["editor_facts"]["cards"][1]["statistic"]["models"].as_array().unwrap().iter().any(|model| model[0] == "damped_sine"), "{}", row["form"]["editor_facts"]["cards"][1]["statistic"]);
     stage.dump("rows_edited", &row);
 
     // The first evaluation, over the saved data, off the window's turn.
@@ -248,7 +248,7 @@ fn a_viewers_processor_fits_the_saved_figure() {
     if let Some(out) = &stage.out { std::fs::write(out.join("panel.png"), crate::remote::png(&front).unwrap()).unwrap(); }
     let mut board = Vec::new();
     crate::settle_board(&mut board, &mut state);
-    assert!(state["board"]["panels"][0]["signal_tree"].to_string().contains(FREQUENCY), "the signal tree offers it: {}", state["board"]["panels"][0]["signal_tree"]);
+    assert!(state["board"]["panels"][0]["form"]["signal_tree"].to_string().contains(FREQUENCY), "the signal tree offers it: {}", state["board"]["panels"][0]["form"]["signal_tree"]);
     state["logic"] = json!([row]);
     state["document"]["path"] = json!(stage.archive.path());
     state["processor_types"] = added.clone();

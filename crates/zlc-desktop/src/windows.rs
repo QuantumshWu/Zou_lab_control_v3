@@ -99,8 +99,8 @@ impl Kind {
     /// A Figure Viewer is sent its document by itself (main.rs viewer_message).
     fn reads(&self, section: &str) -> bool {
         match self {
-            Kind::TaskConsole => !matches!(section, "pulse" | "viewer" | "viewers"),
-            Kind::Devices => !matches!(section, "pulse" | "viewer" | "viewers" | "panels" | "signals" | "document" | "acquisition" | "plot_kinds"),
+            Kind::TaskConsole => !matches!(section, "pulse" | "viewer" | "viewers" | "device_types"),
+            Kind::Devices => !matches!(section, "pulse" | "viewer" | "viewers" | "panels" | "signals" | "document" | "acquisition" | "plot_kinds" | "node_types"),
             Kind::PulseEditor => section == "pulse",
             Kind::Control(_) | Kind::Log(_) => section == "devices",
             Kind::FigureViewer(_) => false,

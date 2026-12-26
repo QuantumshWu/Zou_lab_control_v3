@@ -73,7 +73,7 @@ export function projectRow(row: LogicRow): NodeProjection {
     canStop: row.can_stop,
     pending: row.phase === "waiting",
     edited: row.edited,
-    previewOffered: row.preview_offered,
+    previewOffered: row.form.preview_offered,
     autoPreview: row.auto_preview,
     // v2 PublishedItemsLegend rows: the output's own name (signal_output_name) and its shape.
     outputs: row.outputs.map(output => [output.signal.split("/").pop() ?? output.label, output.shape || "—", `${output.signal} · ${output.contract}`]),
@@ -321,21 +321,22 @@ export class LogicEditorView {
       description: `Internal ID: ${row.node_id}`, placeholder: row.node_id }, commit: value => this.intents.rename(row.node_id, String(value ?? "")) });
     // A device or dataset input a field turns on stands under that field (as Occupancy's
     // post-selection rows stand under its switch); the others stand here, before the fields.
-    const gates = row.device_gates ?? {};
-    const drawnFields = new Set(row.controls.filter(control => !control.hidden).map(control => control.name));
+    const form = row.form;
+    const gates = form.device_gates ?? {};
+    const drawnFields = new Set(form.controls.filter(control => !control.hidden).map(control => control.name));
     const underField = new Map<string, typeof specs>();
     // The dataset input the draft uses, under its own words (v2 source_required, source_label).
-    const sourceLabel = row.source_label;
+    const sourceLabel = form.source_label;
     if (sourceLabel) {
       const item = { key: "source", spec: { name: "source_signal", label: sourceLabel, kind: "choice" as const, value: row.source_signal, required: true,
-        allow_none: true, placeholder: "(not selected)", choices: row.source_choices, ...(row.source_tree ? { tree: row.source_tree } : {}), held: locked },
+        allow_none: true, placeholder: "(not selected)", choices: form.source_choices, ...(form.source_tree ? { tree: form.source_tree } : {}), held: locked },
         commit: (value: Value) => this.intents.editDraft(row.node_id, { source_signal: value }, sourceLabel) };
-      const gate = row.source_gate;
+      const gate = form.source_gate;
       if (gate && drawnFields.has(gate)) underField.set(gate, [item]);
       else specs.push(item);
     }
-    for (const [argument, choices] of Object.entries(row.device_choices)) {
-      const label = row.device_labels[argument] ?? argument;
+    for (const [argument, choices] of Object.entries(form.device_choices)) {
+      const label = form.device_labels[argument] ?? argument;
       // v2 _add_selector_row(_device_label(name)): a device row carries no ` *` (only Signal does).
       const item = { key: `device:${argument}`, spec: { name: `device-${argument}`, label, kind: "choice" as const, value: row.device_keys[argument] ?? null,
         required: false, allow_none: true, placeholder: "(not selected)", choices, held: locked },
@@ -357,7 +358,7 @@ export class LogicEditorView {
     const drawn = this.editors.models;
     const managed = new Set(drawn.flatMap(model => model.manages));
     const managedFiles = new Set(drawn.flatMap(model => (model.manages_artifacts as string[] | undefined) ?? []));
-    for (const control of row.controls) {
+    for (const control of form.controls) {
       if (managed.has(control.name) || control.hidden) continue;
       specs.push({ key: `value:${control.name}`, group: control.group, spec: this.numericUnits({ ...control, held: locked }),
         commit: value => this.intents.editDraft(row.node_id, { values: { [control.name]: value } }, control.label) });
@@ -452,7 +453,7 @@ export class LogicEditorView {
   }
 
   private pickUnit(key: string, symbol: string, spec: FieldSpec): void {
-    const control = this.row?.controls.find(item => item.name === spec.name), field = this.fields.get(key);
+    const control = this.row?.form.controls.find(item => item.name === spec.name), field = this.fields.get(key);
     const previous = spec.units?.find(item => item.value === spec.unit)?.decade;
     const next = spec.units?.find(item => item.value === symbol)?.decade;
     if (!control || !field || typeof previous !== "number" || typeof next !== "number") return;
@@ -467,7 +468,7 @@ export class LogicEditorView {
    * that claims frames and no editor draws, what it claims -- then Refresh
    * files to re-read them after they were written elsewhere (check_node). */
   private artifactRows(row: LogicRow, managed: Set<string>, locked: string, request?: number, failed = false): Element[] {
-    const declared = row.artifact_specs ?? Object.keys(row.artifact_inputs).map(name => ({ name, label: name, file_filter: "", required: true, frame_claims: false }));
+    const declared = row.form.artifact_specs ?? Object.keys(row.artifact_inputs).map(name => ({ name, label: name, file_filter: "", required: true, frame_claims: false }));
     const specs = declared.filter(spec => !managed.has(spec.name));
     const alive = new Set(specs.filter(spec => !spec.frame_claims).map(spec => spec.name));
     for (const [name, field] of this.artifactFields) if (!alive.has(name)) { field.root.remove(); this.artifactFields.delete(name); }

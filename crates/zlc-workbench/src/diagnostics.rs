@@ -149,7 +149,9 @@ journal/session.jsonl
 journal/sessions/session-<start us>.jsonl
     The same, of earlier processes (the newest eight sessions are kept): how one that ended badly ended.
 
-state.json     the workbench's state when this was exported (nodes, runs, devices, board)
+state.json     the workbench's state when this was exported (nodes, devices, board, workspace, apparatus), with
+                its newest 50 runs (`runs`) and what each open device answered its open with
+                (`working_points`: what it says of itself, what it can do)
 layout.json     the board as Save would write it
 apparatus.json  the apparatus as it is loaded now, whichever file it was read from
 release.json    the release that was running
@@ -190,7 +192,11 @@ impl Workbench {
     /// data kept), and write the archive into the workspace's diagnostics folder off the owner
     /// turn; `diagnostics_exported` says where.
     pub(crate) fn export_diagnostics(&mut self, with_data: bool, request: u64, host: &dyn Host) {
-        let board = Board { state: Value::Object(self.state(host)), layout: self.layout_document(host), apparatus: self.apparatus.tree(),
+        let mut state = self.state(host);
+        state.insert("runs".into(), self.list_runs(None, 50));
+        state.insert("working_points".into(), Value::Object(self.devices.iter().filter(|(_, live)| !live.working_point.is_null())
+            .map(|(id, live)| (id.clone(), live.working_point.clone())).collect()));
+        let board = Board { state: Value::Object(state), layout: self.layout_document(host), apparatus: self.apparatus.tree(),
             data: with_data.then(|| host.diagnostic_data()), device_logs: self.device_logs(), resources: self.resource_documents(),
             documents: self.diagnostic_documents.clone(), names: self.workspace.names() };
         let folder = self.workspace.root.join(FOLDER);

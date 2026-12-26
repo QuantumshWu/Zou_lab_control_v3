@@ -6,6 +6,7 @@
 <pre id="result">pending</pre>
 <script type="module">
 import {NodeEditors} from '../dist/views/node_editors/index.js';
+import {nodeOf} from './rows.js';
 import {scanFacts,range as rangeOf} from './scan_facts.js';
 import {LogicEditorView,projectRow} from '../dist/views/logic.js';
 import {TaskConsoleView} from '../dist/views/task_console.js';
@@ -22,7 +23,7 @@ const duration={port:'pulse:param:duration:hold',label:'hold duration',group:'pu
 const other={...freq,port:'device:other_rf:frequency',group:'other RF',current:800e6};
 const initial={port:freq.port,unit:'MHz',values:[120,125,130],mode:'range',value_text:'121, 127'};
 const model=ports=>({editor:'scan_plan',manages:['plan','api_values'],families,host_advanced:['api:','device:','manual:'],ports,withheld:{},unoffered:{},summary:'',problem:'',api:null});
-const logicRow=()=>({node_id:'scan',name:'Scan',type_id:'task.seamless_scan',node_kind:'task',draft_revision:1,
+const logicRow=()=>nodeOf({node_id:'scan',name:'Scan',type_id:'task.seamless_scan',node_kind:'task',draft_revision:1,
  values:{plan:JSON.stringify({axes:[initial]}),api_values:'',pulse_template:'pulse-a.json'},controls:[],source_signal:'camera/frames',source_label:null,source_choices:[],
  device_keys:{sequencer:'board-a'},device_choices:{},device_labels:{},artifact_inputs:{},artifact_specs:[],auto_preview:false,outputs:[],issues:[],can_start:true,can_stop:true,
  preview_offered:false,edited:true,state:'draft',status:'',phase:'idle',run:null});
@@ -47,7 +48,7 @@ function setup(logic=false) {
  }
  document.body.append(root);
  const ack=(patch={},nextFacts=facts,request,failed=false,stale=false)=>{
-  row={...row,...patch};facts=stale?nextFacts:scanFacts(nextFacts,JSON.parse(row.values.plan).axes,row.values.plan);row.editor_facts=facts;
+  row={...row,...patch};facts=stale?nextFacts:scanFacts(nextFacts,JSON.parse(row.values.plan).axes,row.values.plan);row.form={...row.form,editor_facts:facts};
   if(view)view.update(row,projectRow(row),{active:false,owns:false},request,failed);
   else{root.replaceChildren(...manager.reconcile([facts]));manager.update(row,'')}
  };
@@ -59,7 +60,7 @@ function setup(logic=false) {
  const mode=value=>[...root.querySelectorAll('.scan-axes .segmented button')].find(button=>button.textContent===value)?.click();
  const values=text=>{const input=root.querySelector('.axis-list');input.value=text;input.dispatchEvent(new Event('change',{bubbles:true}))};
  const unit=value=>choose(root.querySelector('.axis-unit .unit-picker'),value);
- return {root,ack,plan,port,spin,mode,values,unit,edits,manager,view,row:()=>({...row,editor_facts:scanFacts(facts,JSON.parse(row.values.plan).axes,row.values.plan)}),facts:()=>facts,revertRequest:()=>lastRevert};
+ return {root,ack,plan,port,spin,mode,values,unit,edits,manager,view,row:()=>({...row,form:{...row.form,editor_facts:scanFacts(facts,JSON.parse(row.values.plan).axes,row.values.plan)}}),facts:()=>facts,revertRequest:()=>lastRevert};
 }
 const customize=t=>{t.spin('from',110);t.spin('to',150);t.spin('points',5);t.mode('Values');t.values('110, 113, 149');t.mode('Range')};
 try {

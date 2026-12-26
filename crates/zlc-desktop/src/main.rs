@@ -43,6 +43,7 @@ use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,m
 use serde_json::{Map, Value, json};
 use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}, platform::windows::WindowExtWindows};
 use wry::WebContext;
+use zlc_bus::catalog::StateSection;
 use zlc_core::runtime::Runtime;
 use reply::Reply;
 
@@ -176,7 +177,7 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
     state["panels"] = Value::Array(ordered);
     state["board"] = json!({"panels": board.iter().map(|entry| json!({"panel": entry.panel, "title": entry.title,
             "name": entry.title.clone().or_else(|| panels::viewer_caption(&entry.panel)).unwrap_or_default(), "interval_ms": entry.interval_ms,
-            "overlay_signal": entry.overlay, "overlay_choices": [], "published_outputs": {}, "outputs": [], "signal_tree": tree(&entry.panel)})).collect::<Vec<_>>(),
+            "overlay_signal": entry.overlay, "published_outputs": {}, "outputs": [], zlc_core::rows::FORM: {"signal_tree": tree(&entry.panel)}})).collect::<Vec<_>>(),
         "paused": false, "selectors": true, "active_task": null, "frozen": {}});
 }
 
@@ -350,7 +351,7 @@ fn shows_panel(accepted: &Value, viewers: &BTreeMap<u32, Viewer>, panel: &Value)
 /// message and back, never copied: it carries the opened Figure's whole record.
 /// A save's answer is the message's own `saved` section, as on the Task Console's
 /// state, so a page (an Edit's Save figure, Save as…) reads it in one place.
-/// The record stays in the document for whoever reads it there (get_state); the
+/// The record stays in the host's document, whole for a page that is loaded again; the
 /// page is sent it as a `record` section of its own, only when it changed since
 /// the page was last sent it (`RECORD_UNSENT`). Delta.rs compares only the
 /// sections a message has, so a gesture's message does not walk the record.
@@ -383,6 +384,9 @@ const RECORD_UNSENT: &str = "record_unsent";
 fn show_record(viewer: &mut Value, archive: &archive::MountedArchive) {
     let (info, flow, record) = archive.record_view();
     viewer["document"]["record"] = json!(record);
+    // What `open_recorded_pulse` can open of it (get_state; the page's Devices rows offer them there).
+    viewer["document"]["pulses"] = archive.record_if_read().map_or(Value::Null, |record| record.pulses.iter()
+        .map(|pulse| json!({"key": pulse.key, "name": pulse.name})).collect());
     viewer["document"]["info"] = info;
     viewer["document"]["flow"] = flow;
     viewer[RECORD_UNSENT] = json!(true);
@@ -1741,7 +1745,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             trace::point("job.accept",||json!({"job":completion.ticket,"sequence":sequence,
                                 "fronts":fronts.keys().collect::<Vec<_>>(),"request":completion.request}));
                             for panel in state["panels"].as_array_mut().ok_or("Scientific response has no panels")? {
-                                science::spell_numbers(panel);
+                                science::split_form(panel);
                                 if let Some(caption) = panel["id"].as_str().and_then(panels::viewer_caption) { panel["caption_id"] = json!(caption); }
                                 let id = panel["id"].as_str().ok_or("Panel has no identity")?;
                                 if let Some(front) = fronts.get(id) {
@@ -1867,30 +1871,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
                             let stale = presentation.take_stale();
                             build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets, &tools);
-                            // Only the sections asked for are copied, and of a section only the rows asked for.
-                            let asked = |key: &str| key == "type" || call.params["sections"].as_array().is_none_or(|sections| sections.iter().any(|section| section == key));
-                            let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
-                            let rows = |key: &str, value: &Value| match (key, value.as_array(), panel, node) {
-                                ("panels", Some(rows), Some(panel), _) => Value::Array(rows.iter().filter(|row| row["id"] == panel).cloned().collect()),
-                                ("logic", Some(rows), _, Some(node)) => Value::Array(rows.iter().filter(|row| row["node_id"] == node).cloned().collect()),
-                                _ => value.clone(),
-                            };
-                            let mut state: Map<String, Value> = accepted.as_object().into_iter().flatten().filter(|(key, _)| asked(key))
-                                .map(|(key, value)| (key.clone(), rows(key, value))).collect();
-                            // The pulse's view is made only for a caller who asks for it (it is the largest section).
-                            if asked("pulse") { state.insert("pulse".into(), pulse.state()); }
-                            if asked("share") { state.insert("share".into(), share.state()); }
-                            if asked("windows") { state.insert("windows".into(), listed_windows(&windows, &viewers)); }
-                            // The Figure Viewer's document: the opened archive, its panels and its Data.
-                            if asked("viewers") {
-                                state.insert("viewers".into(), Value::Array(viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| {
-                                    let mut shown: Map<String, Value> = viewer.state.as_object().into_iter().flatten().filter(|(key, _)| *key != "type")
-                                        .map(|(key, value)| (key.clone(), if key == "panels" { rows(key, value) } else { value.clone() })).collect();
-                                    shown.insert("window".into(), json!(windows::Kind::FigureViewer(*number).key()));
-                                    Value::Object(shown)
-                                }).collect()));
-                            }
-                            answer(Ok(zlc_bus::mcp::ToolOutput { json: Value::Object(state), png: None }));
+                            let opened: Vec<(String, &Value)> = viewers.iter().filter(|(_, viewer)| !viewer.closing)
+                                .map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect();
+                            answer(remote::get_state(&call.params, &accepted, &opened, |section| match section {
+                                StateSection::Pulse => Some(pulse.facts()),
+                                StateSection::Share => Some(share.state()),
+                                StateSection::Windows => Some(listed_windows(&windows, &viewers)),
+                                _ => None,
+                            }).map(|json| zlc_bus::mcp::ToolOutput { json, png: None }));
                         }
                         "list_signals" => answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"signals": remote::signals(&runtime)}), png: None })),
                         "fit_models" => answer(Ok(zlc_bus::mcp::ToolOutput { json: run_fit::fit_models(), png: None })),
@@ -2415,7 +2403,7 @@ mod tests {
     }
 
     /// The record goes to a page when it changed, or when the page is new; every other
-    /// message leaves it out and the host's document (get_state's answer) keeps it.
+    /// message leaves it out and the host's document keeps it.
     #[test]
     fn a_viewer_page_is_sent_a_figures_record_once() {
         let opened = |viewer: &mut Value, path: &str, tab: &str| {

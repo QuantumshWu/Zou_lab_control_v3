@@ -37,11 +37,11 @@ export const KEPT_LOCK = "Shown from the last editor model of this same draft: r
  * model goes. */
 export function nodeModel(row) {
     // A model of an older draft (the draft's own still asked) is not the one kept for this draft.
-    if (row.editor_facts && !row.editor_facts_pending) {
-        answered.set(row.node_id, { type: row.type_id, draft: draftOf(row), revision: row.draft_revision, facts: row.editor_facts });
-    }
-    if (row.editor_facts)
-        return { facts: row.editor_facts, kept: false };
+    const { editor_facts: facts, editor_facts_pending: pending } = row.form;
+    if (facts && !pending)
+        answered.set(row.node_id, { type: row.type_id, draft: draftOf(row), revision: row.draft_revision, facts });
+    if (facts)
+        return { facts, kept: false };
     let last = answered.get(row.node_id);
     if (last && (last.type !== row.type_id || row.draft_revision < last.revision)) {
         answered.delete(row.node_id);
@@ -54,7 +54,7 @@ export function nodeModel(row) {
 export function forgetModels() { answered.clear(); }
 /** Why the node's editor model could not be had for this draft (`editor_facts_error`), as its pages say it. */
 export function editorProblem(row) {
-    return row.editor_facts_error ? `The editor cannot be drawn: ${row.editor_facts_error}` : "";
+    return row.form.editor_facts_error ? `The editor cannot be drawn: ${row.form.editor_facts_error}` : "";
 }
 /** The editors a page draws for a node's models: one per model, kept while its
  * kind stays.  The Logic Edit page draws them for editing, the Panel Edit's
@@ -104,11 +104,11 @@ export class NodeEditors {
     update(row, locked, kept = false) {
         let drew = false;
         for (const editor of this.drawn) {
-            const stands = Boolean(row.editor_facts_pending && !kept && editor.key);
+            const stands = Boolean(row.form.editor_facts_pending && !kept && editor.key);
             editor.view.root.inert = stands && Boolean(locked) && locked !== editor.locked;
             if (stands)
                 continue;
-            const fields = editor.facts.manages.map(name => [row.values[name], row.controls.find(control => control.name === name)]);
+            const fields = editor.facts.manages.map(name => [row.values[name], row.form.controls.find(control => control.name === name)]);
             const key = JSON.stringify([editor.facts, locked, row.node_id, row.type_id, row.name, fields, editor.view.contextKey?.(row)]);
             if (key === editor.key)
                 continue;

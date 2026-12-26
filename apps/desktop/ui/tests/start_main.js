@@ -3,6 +3,8 @@
 // asks the status line) and then shell.accept. The host takes the window's commands in the order sent, as the
 // workbench does: an edit moves the draft revision on and says the revision it started from and the one it left;
 // a Start of another revision is refused. `viewer`: the Figure Viewer's window, else the Task Console's.
+import { nodeOf } from './rows.js';
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function startAfterEdit(viewer) {
@@ -11,10 +13,10 @@ export async function startAfterEdit(viewer) {
   window.ipc = { postMessage(text) { wire.push(JSON.parse(text)); } };
   const deliver = message => { for (const listener of listeners) listener({ data: JSON.stringify(message) }); };
   const node = viewer ? 'figure-1-derive' : 'scan';
-  const rows = [{ node_id: node, name: node, type_id: 'calibration', node_kind: viewer ? 'processor' : 'task', draft_revision: 1, values: { label: 'a' },
+  const rows = [nodeOf({ node_id: node, name: node, type_id: 'calibration', node_kind: viewer ? 'processor' : 'task', draft_revision: 1, values: { label: 'a' },
     controls: [{ name: 'label', label: 'Label', kind: 'text', value: 'a' }], source_signal: null, source_label: null, source_choices: [], device_keys: {},
     device_choices: {}, device_labels: {}, artifact_inputs: {}, artifact_specs: [], auto_preview: false, outputs: [], issues: [], can_start: true,
-    can_stop: true, preview_offered: false, edited: false, state: 'running', status: 'running', phase: 'running', run: null, editor_facts: null }];
+    can_stop: true, preview_offered: false, edited: false, state: 'running', status: 'running', phase: 'running', run: null, editor_facts: null })];
   const sections = () => viewer
     ? { viewer: { document: { path: 'C:\d\a.npz' }, panels: [], signals: [], plot_kinds: [], processor_types: [], logic: structuredClone(rows) } }
     : { logic: structuredClone(rows), board: { panels: [], paused: false, selectors: true, active_task: null, frozen: {} }, panels: [] };
@@ -28,7 +30,7 @@ export async function startAfterEdit(viewer) {
     let result = null, error = null;
     if (command.action === 'edit_node') {
       const before = row.draft_revision;
-      if (command.values) { row.values = { ...row.values, ...command.values }; row.controls = row.controls.map(control => ({ ...control, value: row.values[control.name] })); row.draft_revision++; }
+      if (command.values) { row.values = { ...row.values, ...command.values }; row.form.controls = row.form.controls.map(control => ({ ...control, value: row.values[control.name] })); row.draft_revision++; }
       result = { node, draft_revision: row.draft_revision, draft_revision_before: before };
     }
     if (command.action === 'start_node') {

@@ -1656,26 +1656,35 @@ impl Editor {
         }
     }
 
-    /// Answers for a remote caller that inspects the editor (v2 `control_state`).
-    pub fn control_state(&self) -> Value {
+    /// What the board does now and what of it is this editor's draft, for a reader that draws none of its pages:
+    /// `running` it plays, `synchronized` what it holds is the draft as it stands, `held_point` the scan point it
+    /// holds, `claimed_by` the run that has it.
+    pub fn facts(&self) -> Value {
         let sequence = self.state.sequence.as_ref();
         json!({
             "path": self.path, "dirty": self.dirty(), "revision": self.revision, "pending": self.link.busy.is_some() || self.link.stopping,
-            "stopping": self.link.stopping, "running": self.link.state.firing, "board": self.link.state.to_json(), "last_warning": self.last_warning,
+            "stopping": self.link.stopping, "running": self.link.state.firing, "synchronized": self.link.busy.is_none() && self.synchronized(),
+            "held_point": self.link.held_point, "claimed_by": self.link.claimed_by, "board": self.link.state.to_json(), "last_warning": self.last_warning,
             "scan": {"rows": self.state.section.scan_rows.len(), "repeats": self.state.section.scan_repeats,
                      "fields": self.state.section.scan_fields.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(),
                      "source_dirty": self.state.section.scan_source_dirty, "pending": self.scan_running, "progress": self.scan_progress.0},
             "config": {"draft_path": self.config_path, "draft_dirty": self.config_dirty(), "active_path": self.active_config_path(),
                        "enabled": sequence.is_some_and(|s| s.config_enabled), "error": self.config_error},
-            "authored": sequence.map(|s| json!({"name": s.name, "time_step_ns": s.time_step_ns, "duration_seconds": s.played_nanoseconds() * 1e-9,
-                "total_text": readable(s.played_nanoseconds()),
-                "periods": s.periods.iter().map(|p| json!({"period_id": p.period_id, "name": p.name, "kind": p.kind.name(), "duration": p.duration.to_json_value(), "unit": p.unit})).collect::<Vec<_>>(),
-                "brackets": s.brackets.iter().map(|b| json!({"bracket_id": b.bracket_id, "name": b.name, "start_period_id": b.start_period_id, "end_period_id": b.end_period_id, "count": b.count})).collect::<Vec<_>>(),
-                "bindings": s.bindings.iter().map(|b| json!({"field_id": b.field_id(), "label": field_label(s, &b.field_ref).unwrap_or_default(), "unit": b.unit,
-                    "scan": b.scan, "source": b.source.name(), "config_key": b.config_key, "field_kind": crate::project::field_kind_word(b.kind())})).collect::<Vec<_>>(),
-                "ports": s.target.ports.iter().map(|p| json!({"key": p.key, "label": p.label, "kind": p.kind.name(), "lanes": p.lanes,
-                    "signed_range": p.signed_range().map(|(lo, hi)| json!([lo, hi]))})).collect::<Vec<_>>()})),
         })
+    }
+
+    /// Answers for a remote caller that inspects the editor (v2 `control_state`): its facts, and what its draft authors.
+    pub fn control_state(&self) -> Value {
+        let mut state = self.facts();
+        state["authored"] = self.state.sequence.as_ref().map_or(Value::Null, |s| json!({"name": s.name, "time_step_ns": s.time_step_ns,
+            "duration_seconds": s.played_nanoseconds() * 1e-9, "total_text": readable(s.played_nanoseconds()),
+            "periods": s.periods.iter().map(|p| json!({"period_id": p.period_id, "name": p.name, "kind": p.kind.name(), "duration": p.duration.to_json_value(), "unit": p.unit})).collect::<Vec<_>>(),
+            "brackets": s.brackets.iter().map(|b| json!({"bracket_id": b.bracket_id, "name": b.name, "start_period_id": b.start_period_id, "end_period_id": b.end_period_id, "count": b.count})).collect::<Vec<_>>(),
+            "bindings": s.bindings.iter().map(|b| json!({"field_id": b.field_id(), "label": field_label(s, &b.field_ref).unwrap_or_default(), "unit": b.unit,
+                "scan": b.scan, "source": b.source.name(), "config_key": b.config_key, "field_kind": crate::project::field_kind_word(b.kind())})).collect::<Vec<_>>(),
+            "ports": s.target.ports.iter().map(|p| json!({"key": p.key, "label": p.label, "kind": p.kind.name(), "lanes": p.lanes,
+                "signed_range": p.signed_range().map(|(lo, hi)| json!([lo, hi]))})).collect::<Vec<_>>()}));
+        state
     }
 
     /// One `pulse_*` command, whoever sent it. A refusal the operator caused

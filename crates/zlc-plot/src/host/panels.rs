@@ -475,10 +475,15 @@ pub fn authored<'a>(shown: &Value, prepared: impl Iterator<Item = (&'a String, &
     (targets, target_requests)
 }
 
-/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps
-/// the number's own spelling (55.0 stays 55.0), never a spin box.
-pub fn spell_numbers(panel: &mut Value) {
-    for control in panel["controls"].as_array_mut().into_iter().flatten() {
+/// A panel's row as the state holds it, made of the document's description: what the figure is and shows,
+/// and apart, as its form (`zlc_core::rows`), what its Setting is drawn from -- its controls, the sizes and
+/// the fit models it can take. A row split before (kept while its panel's next answer is awaited) stands.
+/// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps the number's own spelling
+/// (55.0 stays 55.0), never a spin box.
+pub fn split_form(panel: &mut Value) {
+    let Some(row) = panel.as_object_mut() else { return };
+    let Some(mut controls) = row.remove("controls") else { return };
+    for control in controls.as_array_mut().into_iter().flatten() {
         if control["section"] != "display" || control["kind"] != "number" { continue; }
         control["lossless"] = json!(true);
         let text = match &control["value"] {
@@ -488,6 +493,11 @@ pub fn spell_numbers(panel: &mut Value) {
         };
         if let Some(text) = text { control["text"] = json!(text); }
     }
+    let mut form = Map::new();
+    form.insert("controls".into(), controls);
+    form.insert("size_choices".into(), row.remove("size_choices").unwrap_or(Value::Null));
+    form.insert("models".into(), row.get_mut("fit").and_then(Value::as_object_mut).and_then(|fit| fit.remove("models")).unwrap_or(Value::Null));
+    row.insert(zlc_core::rows::FORM.into(), Value::Object(form));
 }
 
 /// Whether a panel of this plot kind is drawn with a chosen judgement (the plotting owner's table).

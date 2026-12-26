@@ -24,18 +24,18 @@ const discovered=[
    note:'PCI bus 26 (0x1A0000) · PCIROOT(0)#PCI(1C04)#PCI(0000)#PCI(1000)#PCI(0000)'},
   {instance_id:'dg4000_USB0__0x1AB1__0x0641',role:'dg4000_USB0__0x1AB1__0x0641',type_id:'waveform.dg4000',parameters:{}},
 ];
-const device=(instance_id,role,type_id,family,more={})=>({instance_id,role,type_id,family,controls:[],state:'open',pending:null,error:null,claimed_by:[],physical_outputs:[],commands:[],published:false,publishable:true,...more});
+const device=(instance_id,role,type_id,family,more={})=>({instance_id,role,type_id,family,form:{controls:[]},state:'open',pending:null,error:null,claimed_by:[],physical_outputs:[],commands:[],published:false,publishable:true,...more});
 const devices=[device('camera','camera','camera.dcam','camera'),device('aod','aod','addressing.biaozhang_pxied01','addressing'),
   device('dg4000','dg4000','waveform.dg4000','waveform',{held_by:'another client'}),
   device('trap','trap','waveform.dg4000','waveform',{state:'disconnected',error:'OSError: no such device',publishable:false})];
 const types=[{type_id:'camera.dcam',family:'camera',family_label:'Camera',addable:true,discoverable:true},
   {type_id:'addressing.biaozhang_pxied01',family:'addressing',family_label:'Addressing',addable:true,discoverable:true},
   {type_id:'waveform.dg4000',family:'waveform',family_label:'Waveform',addable:true,discoverable:true}];
-const apparatus={path:'C:\\lab\\apparatus.json',dirty:false,types,unavailable:[],templates:[],discovered,action:'apply',busy:null};
+const apparatus={path:'C:\\lab\\apparatus.json',dirty:false,unavailable:[],templates:[],discovered,action:'apply',busy:null};
 const calls=[];
 const transport={pending:new Map(),lastError:'',notice:null,busyText:()=>'',send:c=>{calls.push(c);return calls.length},post:c=>calls.push(c),
   request:c=>{calls.push(c);return Promise.resolve(null)}};
-const ctx={transport,latest:{type:'state',apparatus,devices},show:()=>{}};
+const ctx={transport,latest:{type:'state',apparatus,device_types:types,devices},show:()=>{}};
 const host=document.createElement('div');host.className='shell-views';document.body.prepend(host);
 const view=deviceManager(ctx);view.root.classList.add('window');host.append(view.root);
 view.update({type:'state',apparatus,devices});
@@ -91,7 +91,7 @@ try {
   });
   await check('Reconnect asks for its one device and waits while it runs; connected again, the row is as any other: no button moves',async()=>{
     const boxes=()=>loadedRows().map(row=>[...row.querySelectorAll('button')].map(button=>{const at=button.getBoundingClientRect();return [at.left,at.top,at.width];}));
-    const show=devices=>{ctx.latest={type:'state',apparatus,devices};view.update(ctx.latest);};
+    const show=devices=>{ctx.latest={type:'state',apparatus,device_types:types,devices};view.update(ctx.latest);};
     const stood=JSON.stringify(boxes());
     [...loadedRows()[3].querySelectorAll('button')].find(button=>button.textContent.trim()==='Reconnect').click();
     same(calls.at(-1),{action:'reconnect_device',device:'trap'},'sent');

@@ -108,11 +108,11 @@ class DeviceCard {
         this.disclosure.title = this.collapsed ? "Show parameters" : "Hide parameters";
         this.params.root.hidden = this.collapsed;
     }
-    update(device, apparatus, request, failed = false) {
+    update(device, types, busy, request, failed = false) {
         // The name the operator is still typing is theirs until they leave the box.
         if (!this.roleDraft && this.role.value !== device.role)
             this.role.value = device.role;
-        const family = apparatus.types.filter(type => type.family === device.family && (type.addable || type.type_id === device.type_id));
+        const family = types.filter(type => type.family === device.family && (type.addable || type.type_id === device.type_id));
         // v2 set_device_choices: a type is named by its id, the types in id order.
         const choices = family.map(type => ({ value: type.type_id, label: type.type_id }))
             .sort((a, b) => a.value.localeCompare(b.value));
@@ -123,8 +123,8 @@ class DeviceCard {
         this.types.value = device.type_id;
         // v2: the Role label says the internal id; why a device failed is the status line's (v2 _outcome).
         this.label.title = `Internal ID: ${device.instance_id}`;
-        this.params.update(device.controls, request, failed);
-        this.showRefused(device, Boolean(apparatus.busy));
+        this.params.update(device.form.controls, request, failed);
+        this.showRefused(device, busy);
     }
     /** A stuck USB-serial adapter (its driver refuses the open) is cleared by restarting its USB device; the row then opens again. */
     showRefused(device, busy) {
@@ -244,6 +244,8 @@ export class DeviceManagerView {
         this.root.append(this.tabs.root);
     }
     apparatus() { return this.ctx.latest.apparatus; }
+    /** The device types an apparatus can hold (the types a pulled catalogue offers, with their families). */
+    deviceTypes() { return this.ctx.latest.device_types ?? []; }
     devices() { return this.ctx.latest.devices ?? []; }
     runLifecycle() {
         const action = this.apparatus()?.action;
@@ -295,7 +297,7 @@ export class DeviceManagerView {
         this.status();
     }
     updateFamilies(apparatus, devices, state) {
-        const types = apparatus?.types ?? [];
+        const types = this.deviceTypes();
         // v2: one card per family of the addable types, in type-id order.
         const byId = [...types].sort((a, b) => a.type_id.localeCompare(b.type_id));
         const order = [...new Set([...byId.filter(type => type.addable).map(type => type.family), ...devices.map(device => device.family)])];
@@ -332,7 +334,7 @@ export class DeviceManagerView {
                 card = new DeviceCard(device.instance_id, this.ctx);
                 this.cards.set(device.instance_id, card);
             }
-            card.update(device, apparatus ?? { path: "", dirty: false, types: [], unavailable: [], templates: [], discovered: [], action: null, busy: null }, state.request, Boolean(state.error));
+            card.update(device, types, Boolean(apparatus?.busy), state.request, Boolean(state.error));
             lists.set(device.family, [...(lists.get(device.family) ?? []), card.root]);
         }
         for (const [family, card] of this.families) {
@@ -367,7 +369,7 @@ export class DeviceManagerView {
     updateDiscovered(apparatus, devices) {
         const found = apparatus?.discovered ?? [];
         // Only a machine with a type that can scan offers the scan (v2 set_discovery_enabled).
-        const scannable = (apparatus?.types ?? []).some(type => type.discoverable);
+        const scannable = this.deviceTypes().some(type => type.discoverable);
         const discovering = Boolean(apparatus?.discovering);
         this.scan.disabled = !apparatus || !scannable || discovering || Boolean(apparatus.busy);
         this.scan.root.title = discovering ? "Waiting for the device types" : scannable ? "" : "No installed device type declares discovery";
@@ -481,8 +483,8 @@ export class DeviceManagerView {
             return;
         }
         // A device with an editor of its own opens it (v2 control_factory: an SLM's Editor).
-        if (device.control_window) {
-            this.ctx.show(`${device.control_window}:${id}`);
+        if (device.form.control_window) {
+            this.ctx.show(`${device.form.control_window}:${id}`);
             return;
         }
         // v2: the control is read first, then its window opens (its page shows it once the fields are in). The window reads

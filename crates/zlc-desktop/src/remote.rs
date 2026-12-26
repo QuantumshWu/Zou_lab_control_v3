@@ -10,9 +10,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use zlc_bus::catalog::{GetState, StateSection};
 use zlc_bus::mcp::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
+use zlc_core::rows;
 use zlc_core::runtime::Runtime;
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
@@ -177,6 +179,71 @@ pub fn parameters(command: &Value) -> Value {
 /// `save`: a `save`, whose files already there are a refusal.
 pub struct Pending { pub reply: Reply, pub panel: Option<String>, pub panels_before: BTreeSet<String>, pub workbench: bool, pub save: bool }
 
+/// The sections whose rows are asked for by name: what a row is of, its section, and the key it is named by there.
+const NAMED: [(&str, &str, &str); 3] = [("logic node", "logic", "node_id"), ("device", "devices", "instance_id"), ("panel", "panels", "id")];
+
+/// What a Figure Viewer's document says, beside its rows' forms: not what could be added to it, nor its
+/// Figure's record (`read_file` reads that of the archive, a section at a time).
+const VIEWER: [&str; 6] = ["document", "panels", "board", "signals", "logic", "data"];
+
+/// What `get_state` answers of the state as it is held: the live document (`live`), each open Figure
+/// Viewer's by its window (`viewers`), and what is held elsewhere (`made`, asked only for a section told).
+/// Every row says what its thing is and does; a row named in the request is told whole, with the form its
+/// window draws (`zlc_core::rows`).
+pub fn get_state(params: &Value, live: &Value, viewers: &[(String, &Value)], made: impl Fn(StateSection) -> Option<Value>) -> Result<Value, String> {
+    let asked: GetState = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    let mut state = Map::new();
+    let mut holding: Vec<(&str, Map<String, Value>)> = Vec::new();
+    for ((what, section, key), id) in NAMED.into_iter().zip([&asked.node, &asked.device, &asked.panel]) {
+        let Some(id) = id else { continue };
+        let named = |document: &Value| {
+            let row = document[section].as_array()?.iter().find(|row| row[key] == id.as_str())?;
+            let mut told = Map::from_iter([(section.to_owned(), json!([row]))]);
+            if section == "panels" { told.insert("board".into(), board(&document["board"], Some(id))); }
+            Some(told)
+        };
+        if let Some(told) = named(live) { state.extend(told); continue; }
+        let (window, told) = viewers.iter().find_map(|(window, document)| Some((window.as_str(), named(document)?))).ok_or_else(|| format!("No {what} {id:?}"))?;
+        match holding.iter_mut().find(|(held, _)| *held == window) { Some((_, held)) => held.extend(told), None => holding.push((window, told)) }
+    }
+    let in_window = |window: &str, mut told: Map<String, Value>| { told.insert("window".into(), json!(window)); Value::Object(told) };
+    if !holding.is_empty() { state.insert("viewers".into(), Value::Array(holding.into_iter().map(|(window, told)| in_window(window, told)).collect())); }
+    let sections = match &asked.sections { Some(sections) => &sections[..], None if state.is_empty() => &StateSection::STATE, None => &[] };
+    for section in sections {
+        let key = section.key();
+        // The rows named are what is asked of their section.
+        if state.contains_key(&key) { continue; }
+        let told = match section {
+            StateSection::Viewers => Value::Array(viewers.iter().map(|(window, document)| in_window(window, VIEWER.into_iter()
+                .filter_map(|key| document.get(key).map(|value| (key.to_owned(), facts(key, value)))).collect())).collect()),
+            section => made(*section).unwrap_or_else(|| facts(&key, &live[&key])),
+        };
+        // Nothing to say (no Stop all was asked): said only to who asks for it.
+        if asked.sections.is_some() || !told.is_null() { state.insert(key, told); }
+    }
+    Ok(Value::Object(state))
+}
+
+/// A section's facts: its rows' without their forms, a Figure's document without its record.
+fn facts(section: &str, value: &Value) -> Value {
+    match section {
+        "logic" | "devices" | "panels" => rows::facts(value),
+        "board" => board(value, None),
+        "document" => value.as_object().map_or(Value::Null, |said| said.iter().filter(|(key, _)| !matches!(key.as_str(), "info" | "flow")).map(|(key, value)| (key.clone(), value.clone())).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// The board, its panels' entries without their forms; for `panel`, its own entry alone, with its form.
+fn board(board: &Value, panel: Option<&str>) -> Value {
+    let Some(said) = board.as_object() else { return Value::Null };
+    said.iter().map(|(key, value)| (key.clone(), match (key.as_str(), panel) {
+        ("panels", Some(panel)) => value.as_array().into_iter().flatten().filter(|entry| entry["panel"] == panel).cloned().collect(),
+        ("panels", None) => rows::facts(value),
+        _ => value.clone(),
+    })).collect()
+}
+
 fn panel_ids(accepted: &Value) -> BTreeSet<String> {
     accepted["panels"].as_array().into_iter().flatten().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect()
 }
@@ -213,7 +280,7 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
     let mut shown: BTreeSet<String> = added.iter().cloned().collect();
     shown.extend(entry.panel.into_iter().filter(|panel| now.contains(panel)));
     let panels: Vec<Value> = accepted["panels"].as_array().into_iter().flatten()
-        .filter(|row| row["id"].as_str().is_some_and(|id| shown.contains(id))).cloned().collect();
+        .filter(|row| row["id"].as_str().is_some_and(|id| shown.contains(id))).map(rows::facts).collect();
     let mut reply = json!({"request": request, "acquisition": accepted["acquisition"], "panel_ids": now, "added_panels": added, "panels": panels,
                          "result": accepted["result"]});
     // A save answers with the files it wrote (the document's `saved`).
@@ -342,6 +409,66 @@ mod tests {
         let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, panels_before: BTreeSet::new(), workbench: false, save })]);
         settle(accepted, &mut pending);
         answers.recv().unwrap().map(|output| output.json)
+    }
+
+    /// A state of a node, a device and a board, with a Figure open beside it, each row with its form.
+    fn held() -> (Value, Value) {
+        let form = json!({"controls": [{"name": "x"}]});
+        (json!({"type": "state", "saved": null, "document": {"path": "", "title": "Live sources"}, "workspace": {"root": "C:\\lab"}, "apparatus": {"dirty": false},
+            "devices": [{"instance_id": "rf", "state": "open", "fields": [{"name": "power", "current": -3.0, "form": {"units": ["dBm"]}}], "form": form}],
+            "logic": [{"node_id": "camera", "phase": "running", "form": form}, {"node_id": "occupancy", "phase": "following", "form": form}],
+            "board": {"panels": [{"panel": "panel-1", "interval_ms": 50, "form": {"signal_tree": []}}, {"panel": "panel-2", "interval_ms": 100, "form": {"signal_tree": []}}], "paused": false},
+            "panels": [{"id": "panel-1", "kind": "image", "form": form}, {"id": "panel-2", "kind": "curve", "form": form}],
+            "signals": [], "acquisition": {"state": "idle"}, "diagnostics": {"mib": 64}, "node_types": [1], "device_types": [1], "plot_kinds": [1]}),
+         json!({"type": "state", "document": {"path": "a.npz", "info": {"tabs": [1]}, "flow": {"rows": [1]}}, "signals": [], "data": [], "plot_kinds": [1], "processor_types": [1],
+            "record_unsent": true, "panels": [{"id": "figure-1-1", "kind": "curve", "form": form}],
+            "board": {"panels": [{"panel": "figure-1-1", "form": {"signal_tree": []}}]}}))
+    }
+
+    fn read(params: Value) -> Result<Value, String> {
+        let (live, figure) = held();
+        get_state(&params, &live, &[("figure-viewer-1".into(), &figure)], |section| (section == StateSection::Pulse).then(|| json!({"running": true})))
+    }
+
+    /// Nothing named: what everything is and does, no row's form, and not the lists of what could be added.
+    #[test]
+    fn a_state_read_says_what_each_thing_is_and_does() {
+        let state = read(json!({})).unwrap();
+        assert!(!state.to_string().contains("form"), "{state}");
+        assert_eq!(state.as_object().unwrap().keys().collect::<Vec<_>>(), ["workspace", "apparatus", "devices", "logic", "board", "panels", "signals", "acquisition",
+            "pulse", "viewers", "diagnostics"], "and nothing of what has nothing to say (no Stop all was asked)");
+        assert_eq!(state["devices"], json!([{"instance_id": "rf", "state": "open", "fields": [{"name": "power", "current": -3.0}]}]));
+        assert_eq!(state["viewers"], json!([{"document": {"path": "a.npz"}, "panels": [{"id": "figure-1-1", "kind": "curve"}], "board": {"panels": [{"panel": "figure-1-1"}]},
+            "signals": [], "data": [], "window": "figure-viewer-1"}]), "a Figure's record is its file's");
+        // A list of what could be added, and what has nothing to say, are told when asked for.
+        assert_eq!(read(json!({"sections": ["device_types", "stop_all", "pulse"]})).unwrap(), json!({"device_types": [1], "stop_all": null, "pulse": {"running": true}}));
+        // The sections are one list, the tool's schema's: another name is refused, saying which there are.
+        let refused = read(json!({"sections": ["viewer"]})).unwrap_err();
+        assert!(refused.contains("viewer") && refused.contains("`viewers`") && refused.contains("`logic`"), "{refused}");
+    }
+
+    /// A row named is told whole, its form with it, and alone unless sections are named beside it.
+    #[test]
+    fn a_row_named_is_told_with_its_form() {
+        let (live, figure) = held();
+        assert_eq!(read(json!({"node": "camera"})).unwrap(), json!({"logic": [live["logic"][0]]}));
+        assert_eq!(read(json!({"device": "rf"})).unwrap(), json!({"devices": [live["devices"][0]]}));
+        assert_eq!(read(json!({"panel": "panel-2"})).unwrap(), json!({"panels": [live["panels"][1]], "board": {"panels": [live["board"]["panels"][1]], "paused": false}}));
+        assert_eq!(read(json!({"panel": "figure-1-1"})).unwrap(), json!({"viewers": [{"panels": figure["panels"], "board": figure["board"], "window": "figure-viewer-1"}]}));
+        // Beside it, the sections named: another's rows without their forms, its own section the row alone.
+        let state = read(json!({"node": "camera", "sections": ["logic", "panels"]})).unwrap();
+        assert_eq!((&state["logic"], &state["panels"]), (&json!([live["logic"][0]]), &json!([{"id": "panel-1", "kind": "image"}, {"id": "panel-2", "kind": "curve"}])));
+        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({"device": "gone"}), "No device \"gone\""), (json!({"panel": "panel-9"}), "No panel \"panel-9\"")] {
+            assert_eq!(read(params).unwrap_err(), refused);
+        }
+    }
+
+    /// A panel command answers with what its panels are now, not with their forms.
+    #[test]
+    fn a_panel_commands_reply_says_what_its_panels_are() {
+        let (mut live, _) = held();
+        live["request"] = json!(7);
+        assert_eq!(answer(false, &live).unwrap()["panels"], json!([{"id": "panel-1", "kind": "image"}, {"id": "panel-2", "kind": "curve"}]));
     }
 
     /// A remote save onto files already there is refused, naming them and the flag; what it wrote is its reply.

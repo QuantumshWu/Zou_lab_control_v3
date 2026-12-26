@@ -174,6 +174,7 @@ pub fn catalog() -> Value {
 
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use crate::{Event, Workbench, workspace};
     use zlc_core::control::node_instance;
     use zlc_core::control::Origin;
@@ -273,7 +274,7 @@ mod tests {
             apply(&mut workbench, &mut host, "add_node", json!({"type_id": type_id})).unwrap();
         }
         let control = |workbench: &Workbench, id: &str| {
-            workbench.node_row(workbench.node(id).unwrap(), &[])["controls"][0].clone()
+            workbench.node_row(workbench.node(id).unwrap(), &[])["form"]["controls"][0].clone()
         };
         let scan = control(&workbench, "seamless_scan");
         assert_eq!(scan["kind"], "choice");
@@ -382,7 +383,8 @@ mod tests {
         assert_eq!(record["status"]["stop_reason"], "the operator pressed Stop");
         let state = workbench.state(&host);
         assert_eq!(state["logic"][1]["status"], "Draft: Seamless scan needs a sequencer.streamer and this apparatus has none open");
-        assert_eq!((state["runs"][0]["run"].as_str(), state["runs"][1]["state"].as_str()), (Some("camera_measurement#1"), Some("stopped")));
+        let runs = workbench.list_runs(None, 50);
+        assert_eq!((runs[0]["run"].as_str(), runs[1]["state"].as_str()), (Some("camera_measurement#1"), Some("stopped")));
     }
 
     /// A scan's device axes: the editor is offered the bench's tunable devices; a Start
@@ -416,7 +418,7 @@ mod tests {
         let (_, ticket, _) = asked("resolve_device_claims");
         event(&mut workbench,Event::Answered { ticket, result: Ok(json!({"tunable:rf": {"instance": "rf", "fields": ["frequency"]}})) }, &mut host);
         let state = workbench.state(&host);
-        assert_eq!((&state["logic"][0]["editor_facts"]["ports"][0]["port"], &state["logic"][0]["can_start"]), (&json!("device:rf:frequency"), &json!(true)));
+        assert_eq!((&state["logic"][0]["form"]["editor_facts"]["ports"][0]["port"], &state["logic"][0]["can_start"]), (&json!("device:rf:frequency"), &json!(true)));
         apply(&mut workbench, &mut host, "start_node", json!({"node": "device_scan"})).unwrap();
         assert_eq!(calls.borrow().1.last().unwrap().devices["tunable:rf"], "rf");
         let refused = apply(&mut workbench, &mut host, "tune_device", json!({"device": "rf", "field": "frequency", "value": 1.0}));
@@ -471,7 +473,7 @@ mod tests {
             {"field": {"name": "ch1_power", "type": "float", "label": "CH1 Power", "default": null, "unit": "mVpp"}, "current": 40.0, "live_write": true, "dependency_group": ["ch1_power"]},
             {"field": {"name": "ch1_frequency", "type": "float", "label": "CH1 Frequency", "default": null, "unit": "Hz"}, "current": 8.0e7, "live_write": true, "dependency_group": ["ch1_frequency"]}])) }, &mut host);
         let fields = workbench.device_rows()[0]["fields"].clone();
-        assert_eq!((&fields[0]["unit_kept"], &fields[1]["unit_kept"]), (&json!(true), &json!(false)));
+        assert_eq!((&fields[0]["form"]["unit_kept"], &fields[1]["form"]["unit_kept"]), (&json!(true), &json!(false)));
         // The scan editor's proxy and a run's are told the kept units.
         apply(&mut workbench, &mut host, "add_node", json!({"type_id": "device_scan", "values": {"plan": "device:rf_1:ch1_power"}})).unwrap();
         event(&mut workbench, Event::Opened { instance: node_instance("device_scan"), working_point: Value::Null }, &mut host);
@@ -514,7 +516,7 @@ mod tests {
         let drawn = |workbench: &Workbench, host: &FakeHost| {
             let state = workbench.state(host);
             let row = &state["logic"][0];
-            (row["controls"][1].clone(), row["status"].clone(), row["can_start"].clone())
+            (row["form"]["controls"][1].clone(), row["status"].clone(), row["can_start"].clone())
         };
         let answer = |mut workbench: &mut Workbench, host: &mut FakeHost| for (name, result) in [("resolve_defaults", json!({"window": "short"})),
             ("resolve_field_choices", choices.clone())] {
@@ -752,12 +754,12 @@ mod tests {
         workbench.on_runtime(&mut host);
         let state = workbench.state(&host);
         let derive = state["logic"].as_array().unwrap().iter().find(|row| row["type_id"] == "derive").unwrap();
-        assert_eq!(derive["source_choices"], json!([
+        assert_eq!(derive["form"]["source_choices"], json!([
             ["@logic/camera_measurement/frames", "camera_measurement/frames"],
             ["@logic/survey/occupied", "survey/counts, occupied"],
             ["@logic/panel-1/roi_frame", "panel-1/roi_frame, roi_sum"],
             ["@logic/panel-1/center", "panel-1/center"]]));
-        assert_eq!(derive["source_tree"], Value::Null, "a bundle is offered flat");
+        assert_eq!(derive["form"]["source_tree"], Value::Null, "a bundle is offered flat");
     }
 
     #[test]
@@ -803,8 +805,9 @@ mod tests {
         assert_eq!(workbench.board.get("panel-12").unwrap().title.as_deref(), Some("ROI"));
         // The Overlay offers the judgements of the image's measurement, and only those.
         let board = &workbench.state(&host)["board"];
-        assert_eq!((&board["panels"][0]["overlay_signal"], &board["panels"][0]["overlay_choices"]),
-                   (&json!("@logic/occupancy/occupied"), &json!([["@logic/occupancy/occupied", "Occupancy/occupied"]])));
+        assert_eq!((&board["panels"][0]["overlay_signal"], &board["panels"][0]["form"]["overlay_tree"]),
+                   (&json!("@logic/occupancy/occupied"), &json!([{"heading": "Occupancy", "leaves": [
+                       {"key": "@logic/occupancy/occupied", "label": "occupied · —", "text": "Occupancy/occupied"}]}])));
         assert!(apply(&mut workbench, &mut host, "set_panel_overlay", json!({"panel": "panel-11", "signal": "@logic/camera_measurement/frames"}))
             .unwrap_err().contains("judges no sites"));
         // Which kinds take an Overlay is the plotting owner's fact, read through the host: a curve takes none.
@@ -1310,18 +1313,18 @@ mod tests {
         let row = workbench.state(&host)["logic"][0].clone();
         assert!(row["issues"].to_string().contains("sequencer.streamer"), "{}", row["issues"]);
         // The device the switch turns on stands under the switch, with the channel; both are drawn while it is on.
-        assert_eq!(row["device_gates"], json!({"trigger_source": "trigger_by_channel"}));
-        assert!(row["controls"].as_array().unwrap().iter().all(|control| control.get("hidden").is_none()));
+        assert_eq!(row["form"]["device_gates"], json!({"trigger_source": "trigger_by_channel"}));
+        assert!(row["form"]["controls"].as_array().unwrap().iter().all(|control| control.get("hidden").is_none()));
         // On, Frames per cycle stays, held: the switch decides it, it is not one of the switch's own rows.
-        let frames = |row: &Value| row["controls"].as_array().unwrap().iter().find(|control| control["name"] == "frames_per_cycle").unwrap().clone();
+        let frames = |row: &Value| row["form"]["controls"].as_array().unwrap().iter().find(|control| control["name"] == "frames_per_cycle").unwrap().clone();
         assert_eq!(frames(&row)["enabled"], false);
         apply(&mut workbench, &mut host, "edit_node", json!({"node": node, "values": {"trigger_by_channel": false}})).unwrap();
         let row = workbench.state(&host)["logic"][0].clone();
         let issues = row["issues"].to_string();
         assert!(!issues.contains("sequencer") && !issues.contains("trigger_source"), "{issues}");
         // Off, the switch's rows are not drawn: no device row is offered, the channel is hidden.
-        assert!(row["device_choices"].get("trigger_source").is_none());
-        let channel = row["controls"].as_array().unwrap().iter().find(|control| control["name"] == "trigger_channel").unwrap();
+        assert!(row["form"]["device_choices"].get("trigger_source").is_none());
+        let channel = row["form"]["controls"].as_array().unwrap().iter().find(|control| control["name"] == "trigger_channel").unwrap();
         assert_eq!(channel["hidden"], true);
         assert_eq!((frames(&row)["enabled"].clone(), frames(&row).get("hidden").cloned()), (json!(true), None));
         // On again, the field shows the count the node says the lane makes; the typed 1 stays in the draft.
@@ -1348,13 +1351,13 @@ mod tests {
         let (_root, mut workbench, _calls, mut host) = rig("switched-input", catalog);
         add_open_node(&mut workbench, &mut host, json!({"type_id": "calibration", "device_keys": {"camera": "mot_camera"}}));
         let issues = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["issues"].to_string();
-        let picker = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["source_label"].clone();
+        let picker = |workbench: &Workbench, host: &FakeHost| workbench.state(host)["logic"][0]["form"]["source_label"].clone();
         assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
         assert_eq!(picker(&workbench, &host), Value::Null, "off, no source row is drawn");
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "values": {"roi_from_dataset": true}})).unwrap();
         assert!(issues(&workbench, &host).contains("ROI must be selected"), "{}", issues(&workbench, &host));
         assert_eq!(picker(&workbench, &host), "ROI", "on, the source row asks for it");
-        assert_eq!(workbench.state(&host)["logic"][0]["source_gate"], "roi_from_dataset", "and stands under the switch");
+        assert_eq!(workbench.state(&host)["logic"][0]["form"]["source_gate"], "roi_from_dataset", "and stands under the switch");
         apply(&mut workbench, &mut host, "edit_node", json!({"node": "calibration", "source_signal": "@logic/frames_panel/roi_frame"})).unwrap();
         assert!(!issues(&workbench, &host).contains("must be selected"), "{}", issues(&workbench, &host));
     }
@@ -1412,7 +1415,7 @@ mod tests {
         let row = device(&workbench, "mot_camera");
         assert_eq!((&row["state"], &row["error"], &row["publishable"]), (&json!("disconnected"), &json!(why), &json!(false)));
         let field = &row["fields"][0];
-        assert_eq!((&field["current"], &field["editable"], &field["status"]), (&json!(1.0), &json!(false), &json!("Disconnected")), "what was read stays, locked");
+        assert_eq!((&field["current"], &field["editable"], &field["form"]["status"]), (&json!(1.0), &json!(false), &json!("Disconnected")), "what was read stays, locked");
         assert_eq!(workbench.apparatus_state()["report"], json!({"text": format!("mot_camera disconnected: {why}"), "severity": "error"}));
         assert!(workbench.device_log("mot_camera", 1)[0].contains("disconnected at values: OSError: the handle is dead"), "{:?}", workbench.device_log("mot_camera", 1));
         assert_eq!(device(&workbench, "sequencer")["state"], "open");
@@ -1533,7 +1536,7 @@ mod tests {
             workbench.apply("tune_device", &asked, &Origin::Operator, 3, host);
             event(workbench, Event::Answered { ticket: last(&calls, "tune").1, result: Ok(json!(readback)) }, host);
             let row = workbench.device_rows().into_iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
-            row["fields"][0]["current_text"].clone()
+            row["fields"][0]["form"]["current_text"].clone()
         };
         assert_eq!(tune(&mut workbench, &mut host, json!({"device": "mot_camera", "field": "gain", "value": 2.0}), 2.5), "2.5 dB");
         assert_eq!(last(&calls, "fields").2, json!({"units": {}, "reread": false}));
@@ -2246,6 +2249,36 @@ mod tests {
                    "gain: Protected by camera_measurement");
     }
 
+    /// A row says at its own level what its thing is and does, and keeps what only its window needs, to draw it,
+    /// under `form`: a new key of a row is put on one side or the other. A reading's reply is what the rows say.
+    #[test]
+    fn a_row_keeps_its_windows_form_apart_from_what_it_says() {
+        let (_root, mut workbench, calls, mut host) = rig("row-forms", catalog());
+        add_open_node(&mut workbench, &mut host, json!({"type_id": "camera_measurement"}));
+        workbench.take_replies();
+        workbench.apply("read_device", &json!({"device": "mot_camera"}), &Origin::Operator, 2, &mut host);
+        event(&mut workbench, Event::Answered { ticket: asked(&calls, "fields"), result: Ok(json!([
+            {"field": {"name": "gain", "type": "float", "label": "Gain", "default": null, "minimum": 0.0, "unit": "dB"}, "current": 2.0, "live_write": true, "dependency_group": ["gain"]}])) }, &mut host);
+        let state = workbench.state(&host);
+        let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>();
+        let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        let node = &state["logic"][0];
+        assert_eq!(keys(node), named(&["node_id", "name", "type_id", "node_kind", "label", "draft_revision", "values", "source_signal", "device_keys", "artifact_inputs",
+            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "state", "status", "phase", "run", "form"]));
+        assert_eq!(keys(&node["form"]), named(&["description", "source_label", "source_gate", "source_choices", "source_tree", "device_choices", "device_labels", "device_gates",
+            "artifact_specs", "selector_fields", "preview_offered", "editor_facts", "editor_facts_error", "editor_facts_pending", "controls"]));
+        let device = state["devices"].as_array().unwrap().iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
+        assert_eq!(keys(&device["form"]), named(&["controls", "control_window", "policy"]));
+        let field = &device["fields"][0];
+        assert_eq!(zlc_core::rows::facts(field), json!({"name": "gain", "label": "Gain", "current": 2.0, "unit": "dB", "editable": true, "reason": ""}));
+        assert!(keys(&field["form"]).iter().all(|key| field.get(key).is_none()), "said once: {field}");
+        assert_eq!((&field["form"]["kind"], &field["form"]["minimum"]), (&json!("number"), &json!(0.0)));
+        // The types that could be added are a list of their own, and what the reading answered is what the rows say.
+        assert!(state["device_types"].as_array().unwrap().iter().any(|item| item["type_id"] == "camera.virtual_mot") && state["apparatus"].get("types").is_none());
+        let reply = workbench.take_replies().into_iter().find(|(request, _)| *request == 2).unwrap().1.unwrap();
+        assert_eq!(reply, json!({"device": "mot_camera", "fields": [zlc_core::rows::facts(field)]}));
+    }
+
     /// A derived field (a stage's state) is a reading: Device Control shows it and never tunes it.
     #[test]
     fn a_derived_device_field_is_read_only() {
@@ -2258,9 +2291,9 @@ mod tests {
              "current": 12.0, "live_write": true, "dependency_group": ["position"]}])) }, &mut host);
         let row = workbench.device_rows().into_iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
         let fields = row["fields"].as_array().unwrap();
-        assert_eq!((&fields[0]["current_text"], &fields[0]["editable"], &fields[0]["reason"], &fields[0]["status"]),
+        assert_eq!((&fields[0]["form"]["current_text"], &fields[0]["editable"], &fields[0]["reason"], &fields[0]["form"]["status"]),
                    (&json!("READY from MOVING"), &json!(false), &json!("Read from the device"), &json!("Read only")));
-        assert_eq!((&fields[1]["editable"], &fields[1]["status"]), (&json!(true), &json!("Ready")));
+        assert_eq!((&fields[1]["editable"], &fields[1]["form"]["status"]), (&json!(true), &json!("Ready")));
         assert_eq!(apply(&mut workbench, &mut host, "tune_device", json!({"device": "mot_camera", "field": "state", "value": "READY"})).unwrap_err(),
                    "state: Read from the device");
     }
@@ -2505,9 +2538,9 @@ mod tests {
         // still being checked, and the Check's own is asked then.
         event(&mut wb,Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
         let fresh=asked(&calls,"editor_facts");assert_ne!(old,fresh);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts_pending"],true);
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["form"]["editor_facts_pending"],true);
         event(&mut wb,Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts"]["marker"],"fresh");
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["form"]["editor_facts"]["marker"],"fresh");
     }
     #[test]
     fn a_row_says_while_its_editor_model_is_of_an_older_draft() {
@@ -2517,12 +2550,12 @@ mod tests {
         let first=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:first,result:Ok(json!({"marker":"first"}))},&mut host);
         let row=|wb:&Workbench|wb.node_row(wb.node("seamless_scan").unwrap(),&[]);
-        assert_eq!(row(&wb)["editor_facts_pending"],false);
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"],false);
         apply(&mut wb,&mut host,"edit_node",json!({"node":"seamless_scan","values":{"acquisition_logic":"camera_measurement"}})).unwrap();
-        assert_eq!((&row(&wb)["editor_facts_pending"],&row(&wb)["editor_facts"]["marker"]),(&json!(true),&json!("first")));
+        assert_eq!((&row(&wb)["form"]["editor_facts_pending"],&row(&wb)["form"]["editor_facts"]["marker"]),(&json!(true),&json!("first")));
         let second=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:second,result:Ok(json!({"marker":"second"}))},&mut host);
-        assert_eq!((&row(&wb)["editor_facts_pending"],&row(&wb)["editor_facts"]["marker"]),(&json!(false),&json!("second")));
+        assert_eq!((&row(&wb)["form"]["editor_facts_pending"],&row(&wb)["form"]["editor_facts"]["marker"]),(&json!(false),&json!("second")));
     }
     #[test]
     fn old_reply_cannot_touch_recreated_node() {
@@ -2535,7 +2568,7 @@ mod tests {
         let fresh=asked(&calls,"editor_facts");
         event(&mut wb,Event::Answered{ticket:fresh,result:Ok(json!({"marker":"fresh"}))},&mut host);
         event(&mut wb,Event::Answered{ticket:old,result:Ok(json!({"marker":"old"}))},&mut host);
-        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["editor_facts"]["marker"],"fresh");
+        assert_eq!(wb.node_row(wb.node("seamless_scan").unwrap(),&[])["form"]["editor_facts"]["marker"],"fresh");
     }
 
     /// The rig with a node `lanes` open on it: a measurement on the rig's sequencer, an output
@@ -2581,7 +2614,7 @@ mod tests {
         assert_eq!(sent(&calls), answered.get(), "each question sent is answered");
         let node = wb.node("lanes").unwrap();
         assert!(wb.issues(node, &[]).is_empty(), "{:?}", wb.issues(node, &[]));
-        assert_eq!(wb.node_row(node, &[])["editor_facts_pending"], false);
+        assert_eq!(wb.node_row(node, &[])["form"]["editor_facts_pending"], false);
     }
 
     /// The plugin refuses the editor's question (`refused`: its queue is full): that is no answer.
@@ -2592,12 +2625,12 @@ mod tests {
         let (_root, mut wb, calls, mut host) = lanes_rig("refused-editor", json!(LANES));
         for kind in LANES { answer_asked(&mut wb, &mut host, &calls, "lanes", kind, |_| Ok(json!({"marker": "first"}))); }
         let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[]);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("first"), &json!(false)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("first"), &json!(false)));
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(3) }, &mut host);
         let refused = asked(&calls, "editor_facts");
         event(&mut wb, Event::Unanswered { ticket: refused, error: "PluginError: node/lanes already has 64 queued calls".into() }, &mut host);
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"]["marker"], &shown["editor_facts_error"], &shown["editor_facts_pending"]),
+        assert_eq!((&shown["form"]["editor_facts"]["marker"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]),
                    (&json!("first"), &Value::Null, &json!(true)));
         assert!(!shown["issues"].to_string().contains("queued calls"), "{}", shown["issues"]);
         assert_eq!(asked(&calls, "editor_facts"), refused, "not asked again until the plugin answers");
@@ -2608,7 +2641,7 @@ mod tests {
         let facts = calls.borrow().2.iter().find(|(_, ticket, _)| *ticket == again).unwrap().2.clone();
         assert_eq!(facts["devices"]["sequencer"]["facts"], trigger_lanes(3));
         event(&mut wb, Event::Answered { ticket: again, result: Ok(json!({"marker": "second"})) }, &mut host);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("second"), &json!(false)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("second"), &json!(false)));
     }
 
     /// A failure of the plugin's own code is its answer, as it was: the model goes, its error is
@@ -2620,7 +2653,7 @@ mod tests {
         event(&mut wb, Event::Facts { instance: "sequencer".into(), facts: trigger_lanes(3) }, &mut host);
         event(&mut wb, Event::Answered { ticket: asked(&calls, "editor_facts"), result: Err("ValueError: the plan names no port".into()) }, &mut host);
         let row = wb.node_row(wb.node("lanes").unwrap(), &[]);
-        assert_eq!((&row["editor_facts"], &row["editor_facts_error"], &row["editor_facts_pending"]),
+        assert_eq!((&row["form"]["editor_facts"], &row["form"]["editor_facts_error"], &row["form"]["editor_facts_pending"]),
                    (&Value::Null, &json!("ValueError: the plan names no port"), &json!(false)));
         assert!(row["issues"].as_array().unwrap().contains(&json!("editor_facts: ValueError: the plan names no port")), "{}", row["issues"]);
     }
@@ -2936,12 +2969,12 @@ mod tests {
         event(&mut wb, Event::Answered { ticket: stale, result: Err("RuntimeError: the board is between points".into()) }, &mut host);
         let row = |wb: &Workbench| wb.node_row(wb.node("lanes").unwrap(), &[]);
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"]["marker"], &shown["editor_facts_error"], &shown["editor_facts_pending"]), (&json!("first"), &Value::Null, &json!(true)));
+        assert_eq!((&shown["form"]["editor_facts"]["marker"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]), (&json!("first"), &Value::Null, &json!(true)));
         let fresh = flight_of(&wb, "lanes", "editor_facts").unwrap();
         assert_eq!(told_to(&calls, fresh)["devices"]["sequencer"]["facts"], trigger_lanes(2));
         event(&mut wb, Event::Answered { ticket: fresh, result: Err("RuntimeError: the plan names no port".into()) }, &mut host);
         let shown = row(&wb);
-        assert_eq!((&shown["editor_facts"], &shown["editor_facts_error"], &shown["editor_facts_pending"]),
+        assert_eq!((&shown["form"]["editor_facts"], &shown["form"]["editor_facts_error"], &shown["form"]["editor_facts_pending"]),
                    (&Value::Null, &json!("RuntimeError: the plan names no port"), &json!(false)));
     }
 
@@ -3012,11 +3045,11 @@ mod tests {
         let (_root, mut wb, calls, mut host) = rig("opening-pending", sketch_catalog());
         apply(&mut wb, &mut host, "add_node", json!({"type_id": "sketch"})).unwrap();
         let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[]);
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("catalogue"), &json!(true)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("catalogue"), &json!(true)));
         event(&mut wb, Event::Opened { instance: node_instance("sketch"), working_point: Value::Null }, &mut host);
-        assert_eq!(row(&wb)["editor_facts_pending"], true);
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"], true);
         answer_asked(&mut wb, &mut host, &calls, "sketch", "editor_facts", |_| Ok(json!({"marker": "own"})));
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("own"), &json!(false)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("own"), &json!(false)));
     }
 
     /// A node whose plugin failed keeps the model of its last answer: still its draft's until the
@@ -3028,9 +3061,9 @@ mod tests {
         answer_asked(&mut wb, &mut host, &calls, "sketch", "editor_facts", |_| Ok(json!({"marker": "own"})));
         let row = |wb: &Workbench| wb.node_row(wb.node("sketch").unwrap(), &[]);
         event(&mut wb, Event::Failed { instance: node_instance("sketch"), error: "the plugin process exited".into() }, &mut host);
-        assert_eq!(row(&wb)["editor_facts_pending"], false, "still the answer for its draft");
+        assert_eq!(row(&wb)["form"]["editor_facts_pending"], false, "still the answer for its draft");
         apply(&mut wb, &mut host, "edit_node", json!({"node": "sketch", "values": {"plan": "x"}})).unwrap();
-        assert_eq!((&row(&wb)["editor_facts"]["marker"], &row(&wb)["editor_facts_pending"]), (&json!("own"), &json!(true)));
+        assert_eq!((&row(&wb)["form"]["editor_facts"]["marker"], &row(&wb)["form"]["editor_facts_pending"]), (&json!("own"), &json!(true)));
     }
 
     /// A discard is a call: every failure of it comes back as an answer, a refusal or a loss too,

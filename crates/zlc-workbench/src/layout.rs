@@ -568,12 +568,11 @@ impl Workbench {
                 json!({"panel": entry.panel, "title": entry.title,
                 "name": entry.title.clone().or_else(|| content.map(|content| self.signal_label(&content.signal))),
                 "interval_ms": entry.interval_ms, "overlay_signal": entry.overlay_signal,
-                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
-                "signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
-                "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals),
-                "overlay_choices": overlays.into_iter().map(|(signal, label)| json!([signal, label])).collect::<Vec<_>>(),
                 "published_outputs": entry.published_outputs,
-                "outputs": self.panel_outputs(entry, content, signals)})}).collect::<Vec<_>>(),
+                "outputs": self.panel_outputs(entry, content, signals),
+                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
+                crate::FORM: {"signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
+                    "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals)}})}).collect::<Vec<_>>(),
             "paused": self.board.paused, "selectors": self.board.selectors,
             "report": {"text": self.console_report.0, "severity": self.console_report.1},
             "active_task": self.active_task().map(|task| task.id.clone()), "frozen": frozen,

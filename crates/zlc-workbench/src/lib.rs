@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use zlc_core::control::Origin;
+use zlc_core::rows::FORM;
 
 use apparatus::Reread;
 
@@ -745,8 +746,8 @@ impl Workbench {
                     return;
                 }
                 if let (Some(live), Ok(fields)) = (self.devices.get_mut(&device), &result) { live.fields = Some(fields.clone()); }
-                // The reply is the rows the state shows (TunableField), not the plugin's raw read.
-                let rows = self.devices.get(&device).and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(&device, live, read)));
+                // The reply is what the state's rows say (TunableField), not the plugin's raw read.
+                let rows = self.devices.get(&device).and_then(|live| live.fields.as_ref().map(|read| zlc_core::rows::facts(&self.tunable_rows(&device, live, read))));
                 if let Some(request) = request { self.replies.push((request, result.map(|_| json!({"device": device, "fields": rows})))); }
             }
             Ticket::Command { request } => self.replies.push((request, result)),
@@ -833,11 +834,11 @@ impl Workbench {
             "root": self.workspace.root, "data": self.workspace.data(), "today": self.workspace.today(), "pulses": self.workspace.pulses(), "layouts": self.workspace.layouts(),
             "layout": {"path": self.board.path, "dirty": self.board.dirty}, "notes": self.notes}));
         sections.insert("apparatus".into(), self.apparatus_state());
+        sections.insert("device_types".into(), Value::Array(self.device_types()));
         sections.insert("node_types".into(), Value::Array(self.node_types()));
         sections.insert("devices".into(), Value::Array(self.device_rows()));
         sections.insert("logic".into(), Value::Array(self.nodes.iter().map(|node| self.node_row(node, &signals)).collect()));
         sections.insert("board".into(), self.board_state(&host.panels(), &signals));
-        sections.insert("runs".into(), Value::Array(self.runs.iter().rev().take(50).map(logic::Run::row).collect()));
         sections
     }
 

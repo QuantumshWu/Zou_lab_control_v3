@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use zlc_core::control::{NODE_INSTANCE, Origin};
+use zlc_core::rows::FORM;
 use zlc_core::runtime::{Generation, GenerationId, Runtime};
 use zlc_plugin_host::{HostEvent, Lent, PluginHost, RunRequest};
 use zlc_workbench::{Event, Host, Lane, PanelContent, Plugins, RunSpec, SerialFault, SignalInfo, TypeCatalog, Work, Workbench};
@@ -40,8 +41,8 @@ fn panel_contents(bindings: &Panels, accepted: &Value, targets: &BTreeMap<String
         // v2 _panel_publisher_fields: its surface's region catalogue, then its accepted fit model's parameters (by symbol).
         let pair = |item: &Value| Some((item[0].as_str()?.to_owned(), item[1].as_str()?.to_owned()));
         let mut outputs: Vec<(String, String)> = row.and_then(|row| row["selection_outputs"].as_array()).into_iter().flatten().filter_map(pair).collect();
-        if let Some(fit) = row.map(|row| &row["fit"]).filter(|fit| fit["selected"].as_str().is_some_and(|model| !model.is_empty())) {
-            let model = fit["models"].as_array().into_iter().flatten().find(|model| model["key"] == fit["selected"]);
+        if let Some(row) = row.filter(|row| row["fit"]["selected"].as_str().is_some_and(|model| !model.is_empty())) {
+            let model = row[FORM]["models"].as_array().into_iter().flatten().find(|model| model["key"] == row["fit"]["selected"]);
             outputs.extend(model.and_then(|model| model["parameters"].as_array()).into_iter().flatten().filter_map(pair)
                 .map(|(name, symbol)| { let label = if symbol.is_empty() { name.clone() } else { symbol }; (name, label) }));
         }

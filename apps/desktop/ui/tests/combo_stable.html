@@ -85,7 +85,7 @@ try {
     editors.reconcile([model]);
     const drawn = [];
     editors.drawn[0].view = {root: document.createElement('div'), update: (row, facts) => drawn.push(facts.answer)};
-    const row = (x, pending) => ({values: {x}, controls: [], node_id: 'n', type_id: 't', name: 'n', editor_facts_pending: pending});
+    const row = (x, pending) => ({values: {x}, node_id: 'n', type_id: 't', name: 'n', form: {controls: [], editor_facts_pending: pending}});
     editors.reconcile([{...model, answer: 'first'}]);
     assert(editors.update(row(1, true), '') && drawn.length === 1, 'nothing drawn yet: the newest answer draws');
     editors.reconcile([{...model, answer: 'first'}]);

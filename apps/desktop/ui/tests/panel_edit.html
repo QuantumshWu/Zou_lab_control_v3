@@ -24,7 +24,7 @@ const transport={request:(command,_feedback,pick)=>{requests.push(command);retur
 const view=new PanelEditView('edit-panel-1','panel-1',{views:new Map(),signals:[]},()=>0,()=>{},transport);
 document.getElementById('host').append(view.root);
 const DAY='C:\\data\\2026_10_27';
-view.update({id:'edit-panel-1',kind:'image',frame:{width:12,height:8,sequence:1},controls:[],binding:{signal:'@logic/cam/frames'},
+view.update({id:'edit-panel-1',kind:'image',frame:{width:12,height:8,sequence:1},form:{controls:[]},binding:{signal:'@logic/cam/frames'},
   edit:{panel:'panel-1',at_ms:0,revision:3,advanced:false,shape:[8,12],status:'frozen and ready to save'}},'Camera',[],DAY);
 const dialog=()=>document.querySelector('dialog.dialog');
 const button=(text)=>[...dialog().querySelectorAll('button')].find(node=>node.textContent.trim()===text);
@@ -94,7 +94,7 @@ try {
  viewerTransport.attach({state(){},frame(){},shared(){},releaseMappings(){},image(){},changed(){}});
  const viewerEdit=new PanelEditView('edit-figure-1-1','figure-1-1',{views:new Map(),signals:[]},()=>0,()=>{},viewerTransport);
  document.getElementById('host').append(viewerEdit.root);
- viewerEdit.update({id:'edit-figure-1-1',kind:'image',frame:{width:12,height:8,sequence:1},controls:[],binding:{signal:'@figure/1/data'},
+ viewerEdit.update({id:'edit-figure-1-1',kind:'image',frame:{width:12,height:8,sequence:1},form:{controls:[]},binding:{signal:'@figure/1/data'},
    edit:{panel:'figure-1-1',at_ms:0,revision:1,advanced:false,shape:[8,12],status:'frozen and ready to save'}},'data',[],DAY);
  viewerEdit.saving.autoName.click();
  viewerEdit.saving.name.value='viewer';

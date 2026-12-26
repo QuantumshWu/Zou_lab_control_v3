@@ -60,7 +60,7 @@ export class FrameClaimsEditor {
         this.grid.disabled = Boolean(locked);
         const shown = facts.entries.length > 0;
         this.grid.root.hidden = this.modelRow.hidden = !shown;
-        this.model.setChoices(row.controls.find(control => control.name === "model_kind")?.choices ?? []);
+        this.model.setChoices(row.form.controls.find(control => control.name === "model_kind")?.choices ?? []);
         this.model.setCurrent(row.values.model_kind ?? null);
         this.model.disabled = Boolean(locked);
         // One sentence per block, half a row gap apart: a problem that wraps is

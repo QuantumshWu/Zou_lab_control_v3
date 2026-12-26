@@ -14,6 +14,7 @@
 import {TaskConsoleView} from '../dist/views/task_console.js';
 import {FigureViewerView} from '../dist/views/figure_viewer.js';
 import {PanelBoard} from '../dist/views/board.js';
+import {nodeOf} from './rows.js';
 const assert=(condition,message)=>{if(!condition)throw Error(message)};
 const equal=(actual,expected,message)=>assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
 const results=[];
@@ -23,7 +24,7 @@ const log=[];let next=0;
 const transport={pending:new Map(),lastError:'',notice:null,busyText(){return [...this.pending.values()].at(-1)??''},
   send(command,feedback){const id=++next;log.push({sent:id,...command});if(feedback)this.pending.set(id,feedback);return id},
   post(){},report(error){throw error},choosePath(){return Promise.resolve(null)}};
-const nodeRow=(node,fields={})=>({node_id:node,name:node,type_id:'calibration',node_kind:'task',draft_revision:1,values:{label:'a'},
+const nodeRow=(node,fields={})=>nodeOf({node_id:node,name:node,type_id:'calibration',node_kind:'task',draft_revision:1,values:{label:'a'},
   controls:[{name:'label',label:'Label',kind:'text',value:'a'}],source_signal:null,source_label:null,source_choices:[],device_keys:{},device_choices:{},
   device_labels:{},artifact_inputs:{},artifact_specs:[],auto_preview:false,outputs:[],issues:[],can_start:true,can_stop:true,preview_offered:true,
   edited:false,state:'running',status:'running',phase:'running',run:null,editor_facts:null,...fields});
@@ -39,7 +40,7 @@ function workbench(rows,deliver){
     const before=row.draft_revision;
     if(command.action==='edit_node'){
       if(command.refuse)return {error:'the edit is refused'};
-      if(command.values){row.values={...row.values,...command.values};row.controls=row.controls.map(control=>({...control,value:row.values[control.name]}));row.draft_revision++;row.edited=true}
+      if(command.values){row.values={...row.values,...command.values};row.form={...row.form,controls:row.form.controls.map(control=>({...control,value:row.values[control.name]}))};row.draft_revision++;row.edited=true}
       if('auto_preview' in command)row.auto_preview=command.auto_preview;
       return {result:{node:row.node_id,draft_revision:row.draft_revision,draft_revision_before:before}};
     }

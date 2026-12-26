@@ -60,7 +60,7 @@ export class PairMatrixEditor implements NodeEditor {
     this.facts = facts;
     setText(this.title, facts.title);
     // The strip is the selection field's own closed set, in its own words.
-    this.presets.setChoices(row.controls.find(control => control.name === "selection")?.choices ?? []);
+    this.presets.setChoices(row.form.controls.find(control => control.name === "selection")?.choices ?? []);
     this.presets.setCurrent(facts.selection);
     this.presets.disabled = Boolean(locked);
     setText(this.summary, facts.summary);

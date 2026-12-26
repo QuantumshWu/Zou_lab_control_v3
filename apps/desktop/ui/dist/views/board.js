@@ -837,7 +837,7 @@ export class PanelView {
             this.fit({ width: Math.round(panel.display_size.width * scale), height: Math.round(panel.display_size.height * scale) });
             this.canvas.style.visibility = "hidden";
         }
-        this.state = { ...panel, controls: panel.controls ?? this.state?.controls, fit: panel.fit ?? this.state?.fit,
+        this.state = { ...panel, form: panel.form ?? this.state?.form, fit: panel.fit ?? this.state?.fit,
             axes: panel.axes ?? this.state?.axes, structure: panel.structure ?? this.state?.structure,
             source_signal: panel.source_signal ?? this.state?.source_signal };
         this.updateHeader(this.state);
@@ -876,7 +876,7 @@ export class PanelView {
         const words = placed ? "" : title ? ` ${title}` : signal ? `@${signal}` : "";
         const shownId = panel.caption_id ?? this.id;
         // What the panel has pinned (v2 data_scope): each Scope row's axis and the coordinate it shows.
-        const pinned = (panel.controls ?? []).flatMap(control => control.section === "semantic" && control.cycle && control.cycle.index !== null
+        const pinned = (panel.form?.controls ?? []).flatMap(control => control.section === "semantic" && control.cycle && control.cycle.index !== null
             ? [[control.label, control.cycle.label]] : []);
         const key = JSON.stringify([shownId, words, panel.structure, panel.kind, panel.focus, pinned]);
         if (key === this.headerKey)
@@ -1007,7 +1007,8 @@ export class PanelView {
         // histogram, a rolling, and a grid of curve or histogram cells), and only there: which
         // kinds have one is the plotting owner's to say, never a list kept here.
         const binding = this.board.host.placesPanels ? undefined : panel.binding;
-        const window = binding && (panel.controls ?? []).some(control => control.bound)
+        const settings = panel.form?.controls ?? [], entry = this.board.boardPanel(this.subject);
+        const window = binding && settings.some(control => control.bound)
             ? { section: "binding", name: "window", label: "Window", kind: "integer", value: binding.window, minimum: 1, required: true } : null;
         // Where the host places the panels, an axis with one value has no row: nothing there to send anywhere.
         const single = new Set(this.board.host.placesPanels ? (panel.structure ?? []).flat().filter(([, size]) => size === 1).map(([name]) => name) : []);
@@ -1015,11 +1016,11 @@ export class PanelView {
             ...(binding ? [
                 { section: "binding", name: "signal", label: "Signal", kind: "choice", value: binding.signal,
                     // The live board's picker is v2's tree (its producers' signals); a viewer's lists its data.
-                    ...(this.board.boardPanel(this.subject)?.signal_tree ? { tree: this.board.boardPanel(this.subject).signal_tree }
+                    ...(entry?.form.signal_tree ? { tree: entry.form.signal_tree }
                         : { choices: this.board.signalChoices(String(this.fields.get("binding:signal")?.value || binding.signal)) }) },
             ] : []),
             // v2 PanelEditorView's Panel card has no Cell kind (the Setting frame's has).
-            ...(panel.controls || []).filter(control => control.section !== "semantic" || ((control.name !== "kind" || Boolean(this.board.host.chooseKind)) && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
+            ...settings.filter(control => control.section !== "semantic" || ((control.name !== "kind" || Boolean(this.board.host.chooseKind)) && !(this.inlined && control.name === "cell_kind") && !single.has(control.label ?? ""))).flatMap(control => {
                 if (control.bound)
                     return window ? [window] : [];
                 if (control.section !== "semantic" || control.name !== "cell_kind")
@@ -1029,20 +1030,20 @@ export class PanelView {
                 return [{ ...control, choices: [["", "automatic (from data)"], ...kinds] }];
             }),
         ];
-        // The board's own rows of this panel (workbench board.panels): its name and refresh.
-        const entry = this.board.boardPanel(this.subject);
         // v2 size_form_field: the panel's size preset, a choice of the plotting owner's sizes.
-        if (panel.size_choices?.length)
+        const sizes = panel.form?.size_choices;
+        if (sizes?.length)
             controls.push({ section: "board", name: "size", label: "Panel size", kind: "choice", value: panel.size ?? null,
-                choices: panel.size_choices.map(size => [size, size]) });
+                choices: sizes.map(size => [size, size]) });
         // v2's Overlay (paints_images): a panel whose surfaces are images -- an Image,
         // or a grid of image cells -- is drawn with the site rings of a judgement of
         // its measurement; its display rows then hold the rings' Point labels.
-        if (entry && this.board.plotKinds.find(kind => kind.id === panel.kind)?.overlay && (panel.controls ?? []).some(control => control.name === "show_point_labels")) {
+        if (entry && this.board.plotKinds.find(kind => kind.id === panel.kind)?.overlay && settings.some(control => control.name === "show_point_labels")) {
             // No overlay is the box's none row, "Off" in MUTED_INK, as v2's.
             controls.push({ section: "board", name: "overlay_signal", label: "Overlay", kind: "choice", value: entry.overlay_signal || null,
-                allow_none: true, placeholder: "Off", tree: entry.overlay_tree });
+                allow_none: true, placeholder: "Off", tree: entry.form.overlay_tree });
         }
+        // The board's own rows of this panel (workbench board.panels): its name and refresh.
         if (entry)
             controls.push(
             // v2's Panel name field holds the name the card shows (its title, else its default name).
@@ -1170,12 +1171,13 @@ export class PanelView {
             this.fitRows = [row(modelLabel, this.model), row(expressionLabel, this.expression), this.fitError];
             this.fitError.hidden = true;
         }
-        const signature = JSON.stringify(fitState.models);
+        const models = panel.form?.models ?? [];
+        const signature = JSON.stringify(models);
         if (signature !== this.modelChoices) {
             this.modelChoices = signature;
             const selected = this.model.value;
-            this.model.replaceChildren(this.modelFace, new Option("(none)", ""), ...fitState.models.map(model => new Option(model.label, model.key)));
-            hintWidest(this.model, ["(none)", ...fitState.models.map(model => model.label)]);
+            this.model.replaceChildren(this.modelFace, new Option("(none)", ""), ...models.map(model => new Option(model.label, model.key)));
+            hintWidest(this.model, ["(none)", ...models.map(model => model.label)]);
             if (this.fitDraft || this.fitPending)
                 this.model.value = selected;
         }
@@ -1190,7 +1192,7 @@ export class PanelView {
         // once one is chosen.
         const [modelRow, expressionRow] = this.fitRows;
         const chosen = this.model.value !== "";
-        const symbols = (fitState.models.find(model => model.key === this.model.value)?.parameters ?? []).map(([, symbol]) => symbol);
+        const symbols = (models.find(model => model.key === this.model.value)?.parameters ?? []).map(([, symbol]) => symbol);
         const syntax = symbols.length ? `${symbols[0]}=1 fixes it, ${symbols[0]}=guess(1) seeds it` : "symbol=value fixes it, symbol=guess(value) seeds it";
         const described = symbols.length ? `${symbols.join(", ")}  --  ${syntax}` : syntax;
         // v2 qt_form: a text box's placeholder is its description cut at 48; the whole line is its tooltip.
@@ -1201,7 +1203,7 @@ export class PanelView {
         const bic = this.bicRow(fitState.configuration);
         const facet = this.fields.get("display:facet_fit_parameter")?.root;
         const rows = [
-            ...(fitState.models.length || chosen ? [modelRow] : []),
+            ...(models.length || chosen ? [modelRow] : []),
             ...(chosen ? [expressionRow, ...(bic ? [bic] : []), ...(facet ? [facet] : [])] : []),
             this.fitError,
         ];
