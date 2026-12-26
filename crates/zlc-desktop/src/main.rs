@@ -851,6 +851,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
     let mut remote_pending: std::collections::BTreeMap<u64, remote::Pending> = Default::default();
+    // What clients ask while the plugin types are still being read waits for them: answered before, every type would be
+    // unknown and the list of them empty. None once they are known, or will never be (no plugin host, a Pulse Editor alone).
+    let mut early: Option<Vec<remote::RemoteCall>> = (plugins.is_ok() && !matches!(mode, Mode::PulseEditor(_))).then(Vec::new);
     let mut waiters: Vec<remote::Waiter> = Vec::new();
     let mut latest_fronts: std::collections::BTreeMap<String, science::Front> = Default::default();
     let mut next_remote = remote::FIRST_REMOTE_REQUEST;
@@ -1991,6 +1994,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 Err(error) => answer(Err(error)),
                             }
                         }
+                        _ if early.is_some() => early.get_or_insert_default().push(call),
                         _ => {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
@@ -2112,6 +2116,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             trace::point("startup.catalog", || json!({}));
                             builtin.catalog_ready();
                             workbench.refresh_catalog();
+                            for call in early.take().into_iter().flatten() { let _ = self_proxy.send_event(AppEvent::Remote(call)); }
                             // What the open Viewers can add is known now.
                             for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| !viewer.closing) {
                                 viewer.state["processor_types"] = workbench.pure_processors();
