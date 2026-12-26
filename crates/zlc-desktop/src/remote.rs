@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::{GetState, ReadSignal, StateSection};
+use zlc_bus::catalog::{GetState, StateSection};
 use zlc_bus::mcp::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows;
@@ -38,13 +38,12 @@ impl Host for DesktopHost {
     fn identity(&self) -> Value {
         json!({"workspace": self.root, "service": if self.ending.load(Ordering::Acquire) { "closing" } else { "running" }})
     }
-    fn signal_archive(&self, read: &ReadSignal) -> Result<Vec<u8>, String> { crate::readers::signal_archive(&self.runtime, read) }
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
         // Files, signal pages and the plot tables are read here, never on the window's turn.
         match name {
             "list_files" => return crate::readers::list_files(&self.root, &params),
             "read_file" => return crate::readers::read_file(&self.root, &params),
-            "read_signal" => return crate::readers::read_signal(&self.runtime, &params),
+            "read_signal" => return crate::readers::read_signal(&self.runtime, &self.root, &params),
             "plot_catalog" => return crate::readers::plot_catalog(&params),
             _ => {}
         }

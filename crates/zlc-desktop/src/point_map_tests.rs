@@ -148,8 +148,7 @@ fn a_signal_read_whole_is_its_saved_figure_without_the_plot() {
     std::fs::create_dir_all(&folder).unwrap();
     let (saved, whole) = (folder.join("saved.npz"), folder.join("read.npz"));
     panel.save(&saved.with_extension("png"));
-    let asked = serde_json::from_value(json!({"signal":PARAMETER})).unwrap();
-    std::fs::write(&whole, crate::readers::signal_archive(&runtime, &asked).unwrap()).unwrap();
+    crate::readers::read_signal(&runtime, &folder, &json!({"signal":PARAMETER,"path":"read.npz"})).unwrap();
     let [saved, whole] = [saved, whole].map(|path| zlc_archive::read_archive(&path).unwrap());
     let sections = |archive: &zlc_archive::FigureArchive| {
         let mut sections = archive.info.to_serde()["sections"].take();

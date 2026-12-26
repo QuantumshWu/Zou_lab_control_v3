@@ -1,9 +1,9 @@
 //! What remote clients read without the window's turn: the workspace's files
 //! (confined to the workspace, v2 `lab_files`/`lab_artifact`), a published
 //! signal's numbers (v2 `lab_signal`: a page of them to look at, or all of them
-//! for a program) and what plots can do (v2 `lab_catalog`'s plot section). Each
-//! answer comes from the file system, the Runtime or the plot crate's own
-//! tables; nothing here changes the instrument.
+//! in a file for a program) and what plots can do (v2 `lab_catalog`'s plot
+//! section). Each answer comes from the file system, the Runtime or the plot
+//! crate's own tables; nothing here changes the instrument.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -249,24 +249,48 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
     Ok((read, chosen.sealed))
 }
 
-/// The most of a signal one message hands over, laid out. As the message's text it is a third larger, and a process it
-/// goes through holds that twice at a time (the text itself, and the message it is sent in): under 700 MiB for one read.
-const WHOLE_MIB: usize = 256;
+const DOMAINS: [(&str, DomainRole); 3] = [("repeat", DomainRole::Repeat), ("point", DomainRole::Point), ("cell", DomainRole::Cell)];
 
-/// All of what a read names, for a client's program, as a saved Figure's archive holds its data.
-pub fn signal_archive(runtime: &Runtime, asked: &ReadSignal) -> Result<Vec<u8>, String> {
-    let (read, _) = reading(runtime, asked)?;
-    let mib = zlc_archive::manifest::materialized_bytes(&Source::of_read(&read)?) >> 20;
-    if mib >= WHOLE_MIB {
-        return Err(format!("{} is {mib} MiB with its validity and errors, and one read hands over less than {WHOLE_MIB} MiB: save a panel of it (save) and read the file", asked.signal));
+/// What was read: which publication of which run, and what its axes and its value are.
+fn described(asked: &ReadSignal, read: &Read, sealed: bool, schema: &DatasetSchema) -> Value {
+    let mut parts = Map::new();
+    for (key, role) in DOMAINS {
+        let domain = schema.domain(role);
+        let axes: Vec<Value> = domain.axes().iter().map(|axis| json!({"axis_id": axis.id(), "name": axis.name(), "role": axis.role(), "unit": axis.unit(),
+            "size": axis.len(), "coordinate_frame": axis.coordinate_frame(), "coordinate_of": axis.coordinate_of()})).collect();
+        parts.insert(key.into(), json!({"shape": domain.physical_shape(), "axes": axes}));
     }
-    zlc_plot::figure::data_archive(&read, &asked.signal).map_err(|error| format!("{}: {}", asked.signal, error.message))
+    let value = schema.value();
+    parts.insert("value".into(), json!({"dtype": dtype(schema), "unit": value.unit(), "name": value.name(),
+        "validity": match value.validity() { ValidityContract::Value => json!("value"), ValidityContract::Components(ids) => json!({"components": ids.iter().map(|id| id.as_ref()).collect::<Vec<_>>()}) }}));
+    let key = read.key();
+    json!({"signal": asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
+        "scope": if asked.dataset == Some(true) { "dataset" } else { "publication" }, "sealed": sealed, "shape": schema.physical_shape(), "schema": parts})
 }
 
-pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, String> {
+/// All of what a read names, in the new file `path` for a program, as a saved Figure's archive holds its data; what it
+/// is, without the numbers.
+fn signal_file(runtime: &Runtime, asked: &ReadSignal, path: &Path) -> Result<ToolOutput, String> {
+    if asked.offset.is_some() || asked.limit.is_some() { return Err("offset and limit are for a page of the numbers; path writes all of them".into()); }
+    if !path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("npz")) {
+        return Err(format!("A signal's data is written as a NumPy archive: {} does not end in .npz", path.display()));
+    }
+    let taken = || format!("Nothing was written: {} already exists. Give another name.", path.display());
+    if path.exists() { return Err(taken()); }
+    let (read, sealed) = reading(runtime, asked)?;
+    let written = zlc_plot::figure::write_data_file(&read, &asked.signal, path)
+        .map_err(|error| if path.exists() { taken() } else { format!("{}: {}", asked.signal, error.message) })?;
+    let mut said = described(asked, &read, sealed, Source::of_read(&read)?.schema());
+    said["bytes"] = json!(std::fs::metadata(&written).map_err(|error| error.to_string())?.len());
+    said["saved"] = json!([written.display().to_string()]);
+    Ok(output(said))
+}
+
+pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<ToolOutput, String> {
     let asked: ReadSignal = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    if let Some(path) = &asked.path { return signal_file(runtime, &asked, &root.join(path)); }
     let limit = page(params, "limit", 256, 1..=4096)?;
-    let (name, offset, dataset) = (&asked.signal, asked.offset.unwrap_or(0) as usize, asked.dataset == Some(true));
+    let offset = asked.offset.unwrap_or(0) as usize;
     let (read, sealed) = reading(runtime, &asked)?;
     let source = Source::of_read(&read)?;
     let schema = source.schema().clone();
@@ -311,29 +335,23 @@ pub fn read_signal(runtime: &Runtime, params: &Value) -> Result<ToolOutput, Stri
         for (slot, size) in physical.iter().enumerate().rev() { at[slot] = index % size.max(&1); index /= size.max(&1); }
         at
     };
-    let mut described = Map::new();
-    for (key, role) in [("repeat", DomainRole::Repeat), ("point", DomainRole::Point), ("cell", DomainRole::Cell)] {
+    let mut said = described(&asked, &read, sealed, &schema);
+    for (key, role) in DOMAINS {
         let domain = schema.domain(role);
         let within = |index: usize| match role { DomainRole::Repeat => index / cells / points, DomainRole::Point => index / cells % points, DomainRole::Cell => index % cells };
-        let axes: Vec<Value> = domain.axes().iter().map(|axis| {
+        for (row, axis) in said["schema"][key]["axes"].as_array_mut().into_iter().flatten().zip(domain.axes()) {
             let codes: Vec<Option<usize>> = flat.iter().map(|index| domain.mapping(axis.id()).and_then(|mapping| mapping.code(within(*index)))).collect();
-            json!({"axis_id": axis.id(), "name": axis.name(), "role": axis.role(), "unit": axis.unit(), "size": axis.len(),
-                   "coordinate_frame": axis.coordinate_frame(), "coordinate_of": axis.coordinate_of(), "sample_codes": codes,
-                   "sample_coordinates": codes.iter().map(|code| coordinate(code.and_then(|code| axis.coordinate(code)))).collect::<Vec<_>>(),
-                   "sample_labels": axis.labels().map(|labels| codes.iter().map(|code| code.map(|code| labels[code].as_ref())).collect::<Vec<_>>())})
-        }).collect();
-        described.insert(key.into(), json!({"shape": domain.physical_shape(), "axes": axes}));
+            row["sample_coordinates"] = codes.iter().map(|code| coordinate(code.and_then(|code| axis.coordinate(code)))).collect();
+            row["sample_labels"] = json!(axis.labels().map(|labels| codes.iter().map(|code| code.map(|code| labels[code].as_ref())).collect::<Vec<_>>()));
+            row["sample_codes"] = json!(codes);
+        }
     }
-    let value = schema.value();
-    described.insert("value".into(), json!({"dtype": dtype(&schema), "unit": value.unit(), "name": value.name(),
-        "validity": match value.validity() { ValidityContract::Value => json!("value"), ValidityContract::Components(ids) => json!({"components": ids.iter().map(|id| id.as_ref()).collect::<Vec<_>>()}) }}));
-    let key = read.key();
-    Ok(output(json!({"signal": name, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
-        "scope": if dataset { "dataset" } else { "publication" }, "sealed": sealed, "shape": physical, "schema": described,
-        "offset": offset, "returned": flat.len(), "total": total, "next_offset": (end < total).then_some(end),
+    let numbers = json!({"offset": offset, "returned": flat.len(), "total": total, "next_offset": (end < total).then_some(end),
         "flat_indices": flat, "physical_indices": flat.iter().map(|index| unravel(*index)).collect::<Vec<_>>(),
         "values": values, "valid": valid, "sigma": if any_sigma { Value::Array(sigma) } else { Value::Null },
-        "holes": holes, "nonfinite_encoding": "null"})))
+        "holes": holes, "nonfinite_encoding": "null"});
+    if let (Value::Object(said), Value::Object(numbers)) = (&mut said, numbers) { said.extend(numbers); }
+    Ok(output(said))
 }
 
 pub fn plot_catalog(params: &Value) -> Result<ToolOutput, String> {
@@ -389,35 +407,40 @@ mod tests {
         runtime
     }
 
-    fn whole(runtime: &Runtime, asked: Value) -> Result<Vec<u8>, String> { signal_archive(runtime, &serde_json::from_value(asked).unwrap()) }
-
     #[test]
     fn a_whole_signal_is_the_dataset_so_far_or_its_latest_publication() {
         let runtime = camera(3, 2);
-        let path = std::env::temp_dir().join(format!("zlc-whole-signal-{}.npz", std::process::id()));
-        let read = |asked: Value| {
-            std::fs::write(&path, whole(&runtime, asked).unwrap()).unwrap();
-            zlc_archive::read_archive(&path).unwrap()
-        };
+        let root = std::env::temp_dir().join(format!("zlc-whole-signal-{}", std::process::id()));
+        let ask = |params: Value| read_signal(&runtime, &root, &params).map(|said| said.json);
         let values = |archive: &zlc_archive::FigureArchive| { let data = archive.array("data").unwrap();
             (data.shape.clone(), data.data_bytes().chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>()) };
+        // Its folder is made as `save` makes one; what is told of the file is what a page of it says it is.
+        let said = ask(json!({"signal": FRAMES, "dataset": true, "path": "data/today/all.npz"})).unwrap();
+        let file = PathBuf::from(said["saved"][0].as_str().unwrap());
+        assert_eq!((file.file_name().unwrap().to_str().unwrap(), said["bytes"].as_u64().unwrap()), ("all.npz", file.metadata().unwrap().len()));
+        assert_eq!((said["shape"].clone(), said["scope"].clone(), said["schema"]["cell"]["axes"][0]["name"].clone(), said.get("values")),
+                   (json!([3, 1, 2, 2]), json!("dataset"), json!("y"), None));
         // The shot not taken yet is there, and says so.
-        let dataset = read(json!({"signal": FRAMES, "dataset": true}));
+        let dataset = zlc_archive::read_archive(&file).unwrap();
         assert_eq!(values(&dataset), (vec![3, 1, 2, 2], vec![1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]));
         let held = &dataset.dataset("data").unwrap().snapshot;
         assert_eq!((held.written_cells(), held.total_cells()), (2, 3));
         assert_eq!(dataset.info.to_serde()["sections"]["lineage"]["nodes"][0]["record"], json!({"exposure": 0.1}), "how it was taken");
-        assert_eq!(values(&read(json!({"signal": FRAMES}))), (vec![1, 1, 2, 2], vec![2, 2, 2, 2]));
-        let _ = std::fs::remove_file(&path);
-        assert!(whole(&runtime, json!({"signal": "@logic/none/frames"})).unwrap_err().contains("has not published"));
-        assert!(whole(&runtime, json!({"signal": FRAMES, "generation": "another"})).unwrap_err().contains("no longer that generation"));
-        // Its size is what it takes laid out: each shot's values, and which of them were taken.
-        let laid_out = |asked: Value| zlc_archive::manifest::materialized_bytes(&Source::of_read(&reading(&runtime, &serde_json::from_value(asked).unwrap()).unwrap().0).unwrap());
-        assert_eq!([laid_out(json!({"signal": FRAMES, "dataset": true})), laid_out(json!({"signal": FRAMES}))], [3 * 8 + 3, 8]);
-        // 200 frames of 2 MiB are not one message; the latest of them is.
-        let large = camera(200, 1024);
-        let refused = whole(&large, json!({"signal": FRAMES, "dataset": true})).unwrap_err();
-        assert!(refused.contains("400 MiB") && refused.contains("save"), "{refused}");
-        assert!(whole(&large, json!({"signal": FRAMES})).is_ok());
+        ask(json!({"signal": FRAMES, "path": root.join("last.npz")})).unwrap();
+        assert_eq!(values(&zlc_archive::read_archive(&root.join("last.npz")).unwrap()), (vec![1, 1, 2, 2], vec![2, 2, 2, 2]));
+        // A page of the same, with each number's place.
+        let page = ask(json!({"signal": FRAMES, "dataset": true, "offset": 4, "limit": 2})).unwrap();
+        assert_eq!((page["values"].clone(), page["next_offset"].clone(), page["schema"]["cell"]["axes"][1]["sample_codes"].clone()), (json!([2, 2]), json!(6), json!([0, 1])));
+        // Nothing is written over, and nothing is written of what is not there.
+        for (params, why) in [(json!({"signal": FRAMES, "path": "last.npz"}), "last.npz already exists"), (json!({"signal": FRAMES, "path": "last.csv"}), "does not end in .npz"),
+                              (json!({"signal": FRAMES, "path": "page.npz", "limit": 5}), "path writes all of them"), (json!({"signal": "@logic/none/frames", "path": "none.npz"}), "has not published"),
+                              (json!({"signal": FRAMES, "generation": "another", "path": "none.npz"}), "no longer that generation")] {
+            assert!(ask(params).unwrap_err().contains(why), "{why}");
+        }
+        assert_eq!(values(&zlc_archive::read_archive(&root.join("last.npz")).unwrap()).1, [2, 2, 2, 2]);
+        let mut left: Vec<String> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["data", "last.npz"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

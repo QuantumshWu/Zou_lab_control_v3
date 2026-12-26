@@ -199,7 +199,7 @@ pub struct ReadFile {
     pub section: Option<String>,
 }
 
-/// A page of a published signal's numbers.
+/// A published signal's numbers: a page of them, or all of them in a file.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadSignal {
@@ -213,6 +213,9 @@ pub struct ReadSignal {
     pub limit: Option<u64>,
     /// The whole dataset: a finite run's dataset so far, or a monitor's retained history; default the latest publication.
     pub dataset: Option<bool>,
+    /// For a program: write all of it to this new .npz file (relative to the workspace, or any folder), and answer what it
+    /// is without the numbers.
+    pub path: Option<String>,
 }
 
 /// What plots can do, before any panel exists.
@@ -1117,7 +1120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("close_window", CloseWindow, control, false,
         "Close a window as its × does (a Figure Viewer drops its Figure); get_state windows names them."),
     command!("read_signal", ReadSignal, read, true,
-        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset. A program reads all of it at once as the resource zlc://signal/<signal> (guide files)."),
+        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset. With `path`, all of it goes into a file for a program instead (guide files)."),
     command!("list_files", ListFiles, read, true,
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
@@ -1304,7 +1307,7 @@ pub fn instructions() -> String {
          node_id; name is the operator's label and may change. Signals are @logic/<node_id>/<output>.\nThe native \
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \
          Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts. A \
-         program that needs a signal's data whole reads it as a resource (guide files).\n\
+         program that needs a signal's data whole reads the file read_signal {path} writes (guide files).\n\
          A reply means the command was applied, not that a run or the hardware finished: wait {node, until} or \
          wait_for a field. Never replay an uncertain Start, Fire or Apply: read get_state first. batch runs \
          already-decided steps and stops at the first refusal. stop_all is never refused.")
@@ -1334,6 +1337,7 @@ mod tests {
             ("answer_request", json!({"node": "calibration", "request": "calibration#1:1", "response": null})),
             ("wait", json!({"node": "calibration", "until": "terminal"})),
             ("get_state", json!({"device": "rf", "sections": ["pulse", "stop_all"]})),
+            ("read_signal", json!({"signal": "@logic/occupancy/counts", "dataset": true, "path": "data/counts.npz"})),
             ("device_query", json!({"device": "stage"})),
             ("device_command", json!({"device": "slm", "command": "editor_preset", "arguments": {"kind": "Grid"}})),
         ];

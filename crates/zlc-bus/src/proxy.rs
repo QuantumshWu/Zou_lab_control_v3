@@ -261,7 +261,6 @@ impl Proxy {
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => Ok(self.call(&params)),
-            "resources/read" => self.forward(method, &params),
             _ if method.starts_with("notifications/") => return None,
             _ => mcp::fixed(method, &params),
         };
@@ -324,9 +323,6 @@ mod tests {
             Ok(ToolOutput { json: json!({"bench": self.0, "tool": name, "origin": origin.to_string()}), png: None })
         }
         fn identity(&self) -> Value { json!({"workspace": self.0}) }
-        fn signal_archive(&self, read: &crate::catalog::ReadSignal) -> Result<Vec<u8>, String> {
-            if read.signal == "x" { Ok(self.0.as_bytes().to_vec()) } else { Err(format!("{} has not published", read.signal)) }
-        }
     }
 
     fn record(directory: &Path, server: &mcp::Server, workspace: &str) -> String {
@@ -363,16 +359,11 @@ mod tests {
         assert!(call(&proxy, "get_state", json!({}))["content"][0]["text"].as_str().unwrap().contains("Several experiments"));
         let asked = |method: &str| proxy.handle(&json!({"jsonrpc": "2.0", "id": 4, "method": method})).unwrap()["result"].clone();
         assert!(!asked("prompts/list")["prompts"].as_array().unwrap().is_empty());
-        assert_eq!(asked("resources/templates/list")["resourceTemplates"].as_array().unwrap().len(), 1);
         let attached = call(&proxy, "connect", json!({"connection": file_b}));
         assert_eq!(attached["structuredContent"]["workspace"], "C:/lab/b");
         assert!(notes.lock().unwrap().iter().any(|note| note["method"] == "notifications/tools/list_changed"));
         let state = call(&proxy, "get_state", json!({}))["structuredContent"].clone();
         assert_eq!((state["bench"].clone(), state["origin"].clone()), (json!("C:/lab/b"), json!("remote client 'assistant'")));
-        // A signal's data, and why there is none, come from the experiment as it gives them.
-        let read = |uri: &str| proxy.handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}})).unwrap();
-        assert_eq!(read("zlc://signal/x")["result"]["contents"][0]["blob"], mcp::base64(b"C:/lab/b"));
-        assert_eq!((read("zlc://signal/y")["error"]["code"].clone(), read("zlc://signal/y")["error"]["message"].clone()), (json!(-32002), json!("y has not published")));
         let tools = proxy.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap()["result"]["tools"].clone();
         let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.starts_with(&["list_connections", "connect"]) && names.contains(&"get_state"));

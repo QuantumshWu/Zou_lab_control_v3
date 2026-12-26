@@ -113,10 +113,9 @@ selectors, viewport, facet focus, thresholds), `focus`, `reset_view`, `fit`,
 `scope_step`, `pointer`, `close_panel`, `open`, `save`, and
 the workbench's apparatus/logic/board commands, with `device_query` and
 `device_command` for what an open device can do beside its fields), and recipes
-as prompts (`camera_roi_profile_fit`, `shot_history_facets`). A client's program
-reads a signal's data whole as a resource, `zlc://signal/<signal>?dataset=true`: the
-bytes of a NumPy archive like a saved Figure's, no file written and nothing in the
-conversation.
+as prompts (`camera_roi_profile_fit`, `shot_history_facets`). For a client's
+program, `read_signal {signal, path}` writes a signal's data whole to a file, a
+NumPy archive like a saved Figure's; nothing of it goes into the conversation.
 
 Control (v2 `allow_control`): a client may drive the instrument as the operator
 does, with no arming step. Started with `--mcp-read-only`, the app offers only the

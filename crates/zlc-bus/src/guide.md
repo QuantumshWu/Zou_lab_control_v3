@@ -217,14 +217,12 @@ snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewer
 signals; how the data was taken is in the file, `read_file`).
 
 `read_signal {signal}` reads a published signal's numbers with validity and axes, a page at a time;
-`dataset: true` reads a finite run's dataset so far or a monitor's retained history. That is for looking. A
-program that computes takes all of it in one read, and none of it goes through the conversation: the MCP
-resource `zlc://signal/<signal>`, e.g. `zlc://signal/@logic/occupancy/counts?dataset=true` (`dataset` and
-`generation` as `read_signal` has them; a space in a name is `%20`). It answers base64 of a NumPy archive like
-a saved Figure's `.npz`: `data` (repeat, point, then the value's own axes), with `data.validity` and
+`dataset: true` reads a finite run's dataset so far or a monitor's retained history. That is for looking. For a
+program that computes, `read_signal {signal, dataset, path: "data/counts.npz"}` writes all of it to a new file (any
+folder; never over a file that is there) and answers what it is, `saved` and `bytes`, without the numbers. The file is a
+NumPy archive like a saved Figure's `.npz`: `data` (repeat, point, then the value's own axes), with `data.validity` and
 `data.sigma` where there are such. `numpy.load` opens it for the numbers; `zlc_data.figure_archive.read_archive`
-(the checkout's `science/src`) gives its axes, units and how it was taken as well. Less than 256 MiB at a time;
-`save` a panel of what is larger and read its file.
+(the checkout's `science/src`) gives its axes, units and how it was taken as well.
 
 ## recipes
 

@@ -287,12 +287,22 @@ impl Drop for StagedWrite {
 
 /// `atomic_write_file(target, writer)`: the same staged publication authority
 /// used by hosted Python writers and the standalone native helper.
-pub fn atomic_write_file(target: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<PathBuf> {
-    let mut staged=StagedWrite::new(target)?;
-    let file=std::fs::OpenOptions::new().write(true).truncate(true).open(staged.temporary())
-        .map_err(|error|ArchiveError::io(&error,&staged.temporary().to_string_lossy()))?;
+pub fn atomic_write_file(target: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<PathBuf> { staged(target, write)?.finish(false) }
+
+/// [`atomic_write_file`], but a file already there stays as it is, and is the error.
+pub fn write_new_file(target: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<PathBuf> {
+    let mut staged = staged(target, write)?;
+    let destination = staged.destination().to_path_buf();
+    staged.finish_exclusive(&destination)
+}
+
+/// What `write` writes, beside `target` and not yet there.
+fn staged(target: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<StagedWrite> {
+    let staged = StagedWrite::new(target)?;
+    let file = std::fs::OpenOptions::new().write(true).truncate(true).open(staged.temporary())
+        .map_err(|error| ArchiveError::io(&error, &staged.temporary().to_string_lossy()))?;
     drop(write(file)?);
-    staged.finish(false)
+    Ok(staged)
 }
 
 /// Claim a new directory (collision is an error), then acknowledge both entries.
@@ -320,6 +330,17 @@ mod staged_tests {
         let root=folder("unique");let target=root.join("data.bin");std::fs::write(&target,b"old").unwrap();
         let mut staged=StagedWrite::new(&target).unwrap();std::fs::write(staged.temporary(),b"new").unwrap();let saved=staged.finish(true).unwrap();
         assert_ne!(saved,target);assert_eq!(std::fs::read(target).unwrap(),b"old");assert_eq!(std::fs::read(saved).unwrap(),b"new");drop(staged);std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_new_file_leaves_one_that_is_there_and_nothing_else() {
+        let root = folder("new");
+        let target = root.join("data.bin");
+        let write = |bytes: &'static [u8]| write_new_file(&target, move |mut file| { std::io::Write::write_all(&mut file, bytes).unwrap(); Ok(file) });
+        assert_eq!(write(b"first").unwrap(), resolve(&target).unwrap());
+        assert_eq!(write(b"second").unwrap_err().kind, ErrorKind::FileExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "nothing half written stays");
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]fn makedirs_flushes_only_the_levels_it_creates_and_their_parents(){
         let root=resolve(&folder("makedirs")).unwrap();

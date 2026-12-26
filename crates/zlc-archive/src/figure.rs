@@ -331,10 +331,17 @@ pub fn write_figure_archive<W: Write + Seek>(stream: W, name: &str, arrays: &[(S
 /// `atomic_write_file(path, lambda stream: write_figure_archive(stream, ...))`:
 /// the archive at its resolved path, durably published.
 pub fn write_figure_file(path: &Path, name: &str, arrays: &[(String, Entry)], sections: &Json) -> Result<std::path::PathBuf> {
-    crate::durable::atomic_write_file(path, |file| {
-        write_figure_archive(std::io::BufWriter::with_capacity(1 << 20, file), name, arrays, sections)?
-            .into_inner().map_err(|error| ArchiveError::os(error.error(), None))
-    })
+    crate::durable::atomic_write_file(path, archive_into(name, arrays, sections))
+}
+
+/// [`write_figure_file`], but a file already there stays as it is, and is the error.
+pub fn write_new_figure_file(path: &Path, name: &str, arrays: &[(String, Entry)], sections: &Json) -> Result<std::path::PathBuf> {
+    crate::durable::write_new_file(path, archive_into(name, arrays, sections))
+}
+
+fn archive_into<'a>(name: &'a str, arrays: &'a [(String, Entry)], sections: &'a Json) -> impl FnOnce(std::fs::File) -> Result<std::fs::File> + 'a {
+    move |file| write_figure_archive(std::io::BufWriter::with_capacity(1 << 20, file), name, arrays, sections)?
+        .into_inner().map_err(|error| ArchiveError::os(error.error(), None))
 }
 
 // ------------------------------------------------------------- reading
