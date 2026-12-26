@@ -124,6 +124,9 @@ impl Node {
                missing_artifacts: Vec::new(), reading: None, start_reading: None, start_read: None, start_after_check: None }
     }
 
+    /// Its Start was accepted and has not taken effect: it waits for the draft's check, its plugin's, or others' runs.
+    pub(crate) fn starting(&self) -> bool { self.start_after_check.is_some() || self.preparing.is_some() || self.pending.is_some() }
+
     /// The draft revision and check its questions are asked for now.
     fn stamp(&self) -> Stamp { (self.revision, self.check) }
 
@@ -332,7 +335,7 @@ impl Workbench {
 
     /// The Task that has the board (v2 task takeover): running, or accepted and waiting to start.
     pub(crate) fn active_task(&self) -> Option<&Node> {
-        self.nodes.iter().find(|node| (self.active_run(node).is_some() || node.pending.is_some() || node.start_after_check.is_some() || node.preparing.is_some())
+        self.nodes.iter().find(|node| (self.active_run(node).is_some() || node.starting())
             && self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "task"))
     }
 
@@ -860,9 +863,10 @@ impl Workbench {
         let Some((origin, acquisition, from)) = node.start_after_check.clone() else { return };
         let signals = host.signals();
         if self.issues_from(node, &signals, Some(from)).iter().any(|issue| waiting(issue)) { return; }
-        if let Ok(node) = self.node_mut(id) { node.start_after_check = None; }
+        if let Ok(node) = self.node_mut(id) { node.start_after_check = None; node.error = None; }
         let parent = acquisition.clone();
-        if let Err(error) = self.start_from(id, None, &origin, acquisition, from, host) {
+        if let Err(error) = self.start_from(id, None, &origin, acquisition, (from, true), host) {
+            if let Ok(node) = self.node_mut(id) { node.error.get_or_insert_with(|| error.clone()); }
             if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error)); }
         }
     }
@@ -1260,15 +1264,17 @@ impl Workbench {
     pub(crate) fn start_node(&mut self, id: &str, expected: Option<u64>, origin: &str, acquisition: Option<(String, u64, String)>,
                              host: &mut dyn Host) -> Result<Value, String> {
         let from = self.node(id).map_or(0, |node| node.check);
-        self.start_from(id, expected, origin, acquisition, from, host)
+        self.start_from(id, expected, origin, acquisition, (from, false), host)
     }
 
-    /// A Start on the draft as checked since check `from` (its click's).
-    fn start_from(&mut self, id: &str, expected: Option<u64>, origin: &str, acquisition: Option<(String, u64, String)>, from: u64,
+    /// A Start on the draft as checked since check `from` (its click's); `goes_on`: it was accepted then, and waited for that.
+    fn start_from(&mut self, id: &str, expected: Option<u64>, origin: &str, acquisition: Option<(String, u64, String)>, (from, goes_on): (u64, bool),
                   host: &mut dyn Host) -> Result<Value, String> {
         let node = self.node(id).ok_or_else(|| format!("No logic node {id:?}"))?;
         if node.removing { return Err(format!("{} is being removed", node.name)); }
-        if let Some(task) = self.active_task().filter(|task| task.id != id) {
+        // A processor started before the Task takes nothing of the Task's, which waits for it if it is of its chain (`awaited`).
+        let before = goes_on && self.is_processor(node);
+        if let Some(task) = self.active_task().filter(|task| task.id != id && !before) {
             // v2 _task_acquisition_nodes: while a Task runs, only its own acquisition chain starts, and only for it.
             if acquisition.is_none() || !self.task_acquisition_nodes(task).contains(id) {
                 return Err(format!("{} is running; stop the task before starting another node", task.name));
@@ -1392,6 +1398,23 @@ impl Workbench {
         Ok(())
     }
 
+    /// The processors being started that the node's run waits for, so that none misses what it is started for: those
+    /// that follow what the node publishes, through other processors too, and, of a node that is none itself, those
+    /// its own source comes through.
+    fn awaited(&self, id: &str) -> Vec<&Node> {
+        // What a node reads: by the Start under way, else as it runs or is drafted.
+        let source = |node: &Node| -> Option<&Node> {
+            let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
+            let draft = starting.or(node.running.as_ref().filter(|_| node.start_after_check.is_none())).unwrap_or(&node.draft);
+            split_signal(&draft.source_signal).and_then(|(producer, _)| self.node(producer.split('/').next().unwrap_or(producer)))
+        };
+        let through = |from: &Node, to: &Node| std::iter::successors(source(from), |node| self.is_processor(node).then(|| source(node)).flatten())
+            .take(self.nodes.len()).any(|node| node.id == to.id);
+        let Some(node) = self.node(id) else { return Vec::new() };
+        self.nodes.iter().filter(|other| other.id != id && other.starting() && self.is_processor(other))
+            .filter(|other| through(other, node) || !self.is_processor(node) && through(node, other)).collect()
+    }
+
     /// The node follows its source no more; the run it is in, if any, is asked to stop.
     fn unfollow(&mut self, id: &str) {
         let Ok(node) = self.node_mut(id) else { return };
@@ -1446,7 +1469,8 @@ impl Workbench {
         }
     }
 
-    /// Start every pending node whose devices and own last run are free: looked at after each event and command.
+    /// Start every pending node whose devices and own last run are free, once the processors it goes with are in place
+    /// (`awaited`): looked at after each event and command, and again when one has started, which another may wait for.
     pub(crate) fn launch_pending(&mut self, host: &mut dyn Host) {
         while self.nodes.iter().filter(|node| node.pending.is_some()).map(|node| node.id.clone()).collect::<Vec<_>>().iter().any(|id| self.launch_waiting(id, host)) {}
     }
@@ -1456,7 +1480,7 @@ impl Workbench {
         let node = self.node(id).unwrap();
         let follows = self.follows_sources && self.is_processor(node);
         // The plugin host begins a processor's next run once its last has ended.
-        if !follows && self.active_run(node).is_some() { return false; }
+        if !follows && self.active_run(node).is_some() || !self.awaited(id).is_empty() { return false; }
         if node.pending.as_ref().and_then(|p| p.acquisition.as_ref()).is_some_and(|(parent, ..)| self.run(parent).is_none_or(|run| run.terminal() || run.state == "stopping")) {
             self.cancel_start(id, "the acquisition parent ended"); return true;
         }
@@ -2112,7 +2136,8 @@ impl Workbench {
             ("waiting", "running", "starting once the draft is checked".to_owned())
         } else if node.pending.is_some() {
             let holders: BTreeSet<String> = self.conflicting_nodes(&node.frozen.as_ref().map(|frozen| self.frozen_claims(&node.type_id, frozen)).unwrap_or_default())
-                .into_iter().filter(|holder| *holder != node.id).filter_map(|holder| self.node(&holder).map(|other| other.name.clone())).collect();
+                .into_iter().filter(|holder| *holder != node.id).filter_map(|holder| self.node(&holder).map(|other| other.name.clone()))
+                .chain(self.awaited(&node.id).into_iter().map(|other| other.name.clone())).collect();
             ("waiting", "running", if holders.is_empty() { "restart queued".to_owned() } else { format!("waiting for {}", holders.into_iter().collect::<Vec<_>>().join(", ")) })
         } else if node.follow.is_some() {
             let sealed = signals.iter().any(|signal| signal.name == source && signal.sealed);

@@ -218,7 +218,13 @@ A processor's Start is an order to the plugin host to follow its source until St
 its first event on, and each is given its number and row here as it is told
 (`Event::Followed`); one that a replaced order had begun is no run of the board. A
 Restart stops the old run at once, whether or not the new source has published. A
-Task that has the board stops no processor from following. Stop cancels checking,
+Task that has the board stops no processor from following.
+
+Starts take effect in the order they were asked, however long each is checked and
+built: a run waits for the processors being started that follow what it publishes
+and, unless it is a processor itself, for those its own source comes through
+(`waiting for Occupancy`); a processor's Start accepted before a Task's goes on. A
+Start refused after such a wait says why on its row. Stop cancels checking,
 construction, and queued starts. Acquisition ownership names a concrete child run; it cannot
 stop a later replacement run. Run sequence numbers survive node removal and
 board replacement, so late events cannot address a new run with an old ID. `ready` requires a ready event, whereas `terminal`
@@ -388,7 +394,7 @@ plugin event changes `state` again (use `wait`).
 | `save_layout` | `path?` | control | Save layout (`zlc.console-board`, §7.1). Only stopped drafts are written. |
 | `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (`replaced: false`, `waiting_for`; v2 _replace_board). |
 | `clear_board` | `stop_running?` | control | Clear: same rule, empty board. |
-| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, their runs acting for the client that ran it; the reply names the new panel ids. |
+| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, each once the one before it has started (one that does not start ends the recipe, with a note), their runs acting for the client that ran it; the reply names the new panel ids. |
 
 `path?` may be omitted only by the window (file dialog). Existing panel commands keep
 their schema except that `add_panel`'s `signal` is optional (v2 adds a blank panel whose

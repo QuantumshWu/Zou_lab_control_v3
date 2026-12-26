@@ -225,6 +225,8 @@ mod tests {
         workbench.node(node).unwrap().run.clone().unwrap()
     }
 
+    /// Where a call in these words stands among all of them.
+    fn at(calls: &Rc<RefCell<Calls>>, line: &str) -> Option<usize> { calls.borrow().0.iter().position(|call| call == line) }
 
     #[test]
     fn an_apparatus_read_before_discovery_answers_says_only_what_is_true() {
@@ -3362,6 +3364,85 @@ mod tests {
         assert!(!wb.on_runtime(&mut host),"the run before it left this");
         host.signals[0].generation="g2".into();
         assert!(wb.on_runtime(&mut host)&&host.panels.len()==1);
+    }
+
+    /// Nodes started one after another take effect in that order: a processor still reading its files is in place
+    /// before anything of its chain runs -- what feeds it, and what is fed through it -- however fast that comes.
+    #[test]
+    fn a_start_waits_for_the_processors_of_its_chain_that_are_still_starting() {
+        let mut catalog=catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id":"survival","kind":"node","label":"survival","parameters":[],
+            "node":{"node_kind":"processor","inputs":[{"name":"occupied","delivery":"exact"}],"outputs":[{"name":"survival"}]}}));
+        let (root,mut wb,calls,mut host)=rig("follow-first",catalog);
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        add_open_node(&mut wb,&mut host,json!({"type_id":"camera_measurement"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"occupancy","source_signal":"@logic/camera_measurement/frames",
+            "artifact_inputs":{"calibrations":[{"path":"calibration.json","frames":["rest"]}]}}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"survival","source_signal":"@logic/occupancy/occupied"}));
+        add_open_node(&mut wb,&mut host,json!({"type_id":"seamless_scan","values":{"acquisition_logic":"camera_measurement"},"source_signal":"@logic/survival/survival"}));
+        settle(&mut wb,&mut host);
+        // Asked for at once, by one who does not wait: occupancy's files are read meanwhile.
+        let prepare=|wb:&mut Workbench,host:&mut FakeHost,node:&str| {
+            let ticket=wb.node(node).unwrap().preparing.unwrap_or_else(||panic!("{node} is not being prepared"));
+            wb.on_event(Event::Answered{ticket,result:Ok(json!({"prepared":format!("run-{node}")}))},host);
+        };
+        for (request,node) in ["occupancy","survival","seamless_scan"].into_iter().enumerate() {
+            wb.apply("start_node",&json!({"node":node}),&Origin::Operator,10+request as u64,&mut host);
+        }
+        assert!(wb.take_replies().iter().all(|(_,reply)|reply.is_ok()));
+        let reading=handed().0;
+        prepare(&mut wb,&mut host,"survival");
+        prepare(&mut wb,&mut host,"seamless_scan");
+        assert!(at(&calls,"follow survival @logic/occupancy/occupied").is_some(),"what it follows need not be there");
+        assert_eq!((at(&calls,"start seamless_scan#1"),&wb.node_row(wb.node("seamless_scan").unwrap(),&[])["status"]),(None,&json!("waiting for occupancy")));
+        for (ticket,_,work) in reading { wb.on_event(Event::Answered{ticket,result:work()},&mut host); }
+        prepare(&mut wb,&mut host,"occupancy");
+        let order=["follow occupancy @logic/camera_measurement/frames","start seamless_scan#1"].map(|call|at(&calls,call));
+        assert!(order.iter().all(Option::is_some)&&order.is_sorted(),"{order:?} of {:?}",calls.borrow().0);
+        // A processor given up is waited for no longer.
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"seamless_scan#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        wb.apply("start_node",&json!({"node":"occupancy"}),&Origin::Operator,20,&mut host);
+        wb.apply("start_node",&json!({"node":"camera_measurement"}),&Origin::Operator,21,&mut host);
+        prepare(&mut wb,&mut host,"camera_measurement");
+        assert_eq!(at(&calls,"start camera_measurement#1"),None);
+        wb.apply("stop_node",&json!({"node":"occupancy"}),&Origin::Operator,22,&mut host);
+        assert!(at(&calls,"start camera_measurement#1").is_some());
+        settle(&mut wb,&mut host);
+    }
+
+    /// A recipe's nodes start in its order, each once the one before it has started: a follower that reads a file
+    /// first is not passed by, and refused for, the Task the recipe ends with. One that does not start ends it, and says so.
+    #[test]
+    fn a_recipe_starts_each_node_once_the_one_before_it_has() {
+        let (root,mut wb,calls,mut host)=rig("recipe-order",catalog());
+        let node=|id:&str,source:&str,values:Value,devices:Value,artifacts:Value|json!({"node_id":id,"api_name":id,"values":values,"source_signal":source,
+            "device_keys":devices,"artifact_inputs":artifacts,"auto_preview":false});
+        let layout=json!({"format":"zlc.console-board","panels":[],"logic":[
+            node("camera_measurement","",json!({}),json!({"camera":"mot_camera"}),json!({})),
+            node("occupancy","@logic/camera_measurement/frames",json!({}),json!({}),json!({"calibrations":[{"path":"calibration.json","frames":["rest"]}]})),
+            node("seamless_scan","@logic/occupancy/occupied",json!({"acquisition_logic":"camera_measurement"}),json!({"sequencer":"sequencer"}),json!({}))]});
+        let recipe=json!({"format":"zlc.experiment-recipe","name":"short","title":"","description":"","layout":"short.layout.json","parameters":{},
+            "followers":["occupancy"],"entry_node":"seamless_scan","result_panels":[],"requirements":[],"completion":"","save":""});
+        std::fs::create_dir_all(root.join("recipes")).unwrap();
+        std::fs::write(root.join("recipes/short.recipe.json"),recipe.to_string()).unwrap();
+        std::fs::write(root.join("recipes/short.layout.json"),layout.to_string()).unwrap();
+        std::fs::write(root.join("calibration.json"),"{}").unwrap();
+        let run=|wb:&mut Workbench,host:&mut FakeHost| {
+            apply(wb,host,"run_recipe",json!({"name":"short","parameters":{}})).unwrap();
+            for node in ["camera_measurement","occupancy","seamless_scan"] { event(wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},host); }
+        };
+        run(&mut wb,&mut host);
+        let order=["follow occupancy @logic/camera_measurement/frames","start seamless_scan#1"].map(|call|at(&calls,call));
+        assert!(order.iter().all(Option::is_some)&&order.is_sorted(),"{order:?} of {:?}; {:?}",calls.borrow().0,wb.notes);
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"seamless_scan"})).unwrap();
+        event(&mut wb,Event::RunFinished{run:"seamless_scan#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
+        apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
+        // The file goes between the check and the Start.
+        std::fs::remove_file(root.join("calibration.json")).unwrap();
+        run(&mut wb,&mut host);
+        assert_eq!(calls.borrow().1.iter().filter(|run|run.node_id=="seamless_scan").count(),1);
+        assert!(wb.notes.iter().any(|note|note.starts_with("recipe: ")&&note.contains("calibration.json does not exist")),"{:?}",wb.notes);
     }
 
     #[test]
