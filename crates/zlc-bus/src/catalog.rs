@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use schemars::{JsonSchema, schema_for};
+use schemars::{JsonSchema, Schema, generate::SchemaSettings, transform::RecursiveTransform};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1120,10 +1120,12 @@ impl CommandSpec {
     pub fn refused(&self, error: impl std::fmt::Display) -> String { format!("invalid arguments for {0}: {error} (guide {{topic: \"{0}\"}} says what it takes)", self.name) }
 }
 
-/// What a command takes; what it is for, its `summary` says.
+/// What a command takes; what it is for, its `summary` says. How a number is kept here (`format`: "uint64") is no
+/// word of JSON Schema and nothing a client can use.
 fn schema<T: JsonSchema>() -> Value {
-    let mut value = serde_json::to_value(schema_for!(T)).expect("schema serializes");
-    if let Some(object) = value.as_object_mut() { for said in ["$schema", "title", "description"] { object.remove(said); } }
+    let settings = SchemaSettings::default().with(|settings| settings.meta_schema = None).with_transform(RecursiveTransform(|schema: &mut Schema| { schema.remove("format"); }));
+    let mut value = serde_json::to_value(settings.into_generator().into_root_schema_for::<T>()).expect("schema serializes");
+    if let Some(object) = value.as_object_mut() { for said in ["title", "description"] { object.remove(said); } }
     value
 }
 
@@ -1406,9 +1408,14 @@ mod tests {
         if schema["type"] == "array" || schema["type"].as_array().is_some_and(|kinds| kinds.contains(&json!("array"))) { typed(&format!("{at}[]"), &schema["items"]); }
     }
 
+    /// Codex leaves out the descriptions of a schema longer than 5000 bytes.
     #[test]
     fn every_argument_says_what_it_is() {
-        for spec in COMMANDS { typed(spec.name, &spec.tool()["inputSchema"]); }
+        for spec in COMMANDS {
+            let schema = &spec.tool()["inputSchema"];
+            typed(spec.name, schema);
+            assert!(schema.to_string().len() < 5000, "{} takes {} bytes to say", spec.name, schema.to_string().len());
+        }
         let ok = [
             ("pulse_run", json!({"document": "pulses/mot.json", "api_values": {"hold": [12.5, "us"]}})),
             ("pulse_edit", json!({"edit": "period_add", "before_item": null})),
