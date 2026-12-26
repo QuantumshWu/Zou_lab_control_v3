@@ -5,7 +5,8 @@ v2 reference: `packages/zlc_workbench/src/zlc_workbench/apps/mcp.py` (the endpoi
 with a JSON Schema, a read/control class (v2's `allow_control`: `--mcp-read-only` offers only the read class) and a
 one-line purpose. The window and MCP send the same commands; a few commands are composed by the endpoint itself
 from other commands (`guide`, `health`, `wait_for`, `batch`) or answered off the window's turn (`list_files`,
-`read_file`, `read_signal`).
+`read_file`, `read_signal`). What is for a client's program and not for its conversation, a signal's data whole,
+is an MCP resource (`zlc://signal/<signal>`).
 
 Status: **present** (v3 had it), **added** (this line), **different** (deliberately not as in v2, with the reason).
 
@@ -22,7 +23,7 @@ Status: **present** (v3 had it), **added** (this line), **different** (deliberat
 | server instructions | What ZLC is, where to start, acceptance ≠ completion, never replay an uncertain write, ids vs names, use native fits. | `initialize.instructions`, rewritten for v3 (short; points at `guide`). | present, rewritten |
 | `lab_screenshot(window, device_id)` | PNG of the Console/Devices/Device Control window with its open dialog; read class, no file. | `get_window_image {window?}` (read, no file); `save_image {window?, path?}` (control: also writes the PNG); `get_panel_image {panel}`. Dialogs are part of the page. | `get_window_image` added |
 | `lab_wait(node_id, generation, until, timeout ≤1800 s)` | Observe one exact run until ready/terminal; returns early (`reached=false`) when the run asks the operator. | `wait {node, until, run?, timeout_seconds ≤1800}`: `run` refuses another run than the named one; a request returns a ready/terminal wait early with `reached: false`. | present (`run`, early return, 1800 s added) |
-| `lab_signal(signal, generation, offset, limit ≤4096, dataset)` | Paged numeric values + validity + sigma of a published signal, with every axis's sample codes, coordinates and labels per value; latest chunk or the finite dataset / retained window. | `read_signal {signal, generation?, offset?, limit?, dataset?}`: the same page shape (flat and physical indices, values with null for non-finite, valid, sigma, per-axis codes/coordinates/labels, holes of a partial finite dataset). | added |
+| `lab_signal(signal, generation, offset, limit ≤4096, dataset)` | Paged numeric values + validity + sigma of a published signal, with every axis's sample codes, coordinates and labels per value; latest chunk or the finite dataset / retained window. | `read_signal {signal, generation?, offset?, limit?, dataset?}`: the same page shape (flat and physical indices, values with null for non-finite, valid, sigma, per-axis codes/coordinates/labels, holes of a partial finite dataset). For a program, all of it in one `resources/read` of `zlc://signal/<signal>{?dataset,generation}`: a NumPy archive as a saved Figure's. | added; the whole read is v3's own |
 | `lab_results(panel_id, offset, limit)` | Native fit rows: coordinates, units, sigma, fixed/valid, status, source refs, published signal names. | `get_fit {panel, offset?, limit?}` answers the table (status, rows, parameter names/units, sample axes, revisions); signal names in `get_state board.panels[].outputs`. | present |
 | `lab_estimate(node_id)` | The node's run projection (Scan: sweeps, shots, Pulse time). | `estimate_node {node}`. | present |
 | `lab_recipes(name)` | Recipes and one recipe's parameters/defaults. | `list_recipes {name?}`. | present |

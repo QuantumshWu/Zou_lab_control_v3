@@ -1093,7 +1093,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("close_window", CloseWindow, control, false,
         "Close a window as its × does (a Figure Viewer drops its Figure); get_state windows names them."),
     command!("read_signal", ReadSignal, read, true,
-        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset."),
+        "A page of a published signal's numbers: values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset. A program reads all of it at once as the resource zlc://signal/<signal> (guide files)."),
     command!("list_files", ListFiles, read, true,
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
@@ -1275,7 +1275,8 @@ pub fn instructions() -> String {
          EXPERIMENT_CONTEXT.md (read_file), when present, holds this apparatus's settings.\nAddress logic nodes by \
          node_id; name is the operator's label and may change. Signals are @logic/<node_id>/<output>.\nThe native \
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \
-         Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts.\n\
+         Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts. A \
+         program that needs a signal's data whole reads it as a resource (guide files).\n\
          A reply means the command was applied, not that a run or the hardware finished: wait {node, until} or \
          wait_for a field. Never replay an uncertain Start, Fire or Apply: read get_state first. batch runs \
          already-decided steps and stops at the first refusal. stop_all is never refused.")
