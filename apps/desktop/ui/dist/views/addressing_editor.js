@@ -689,7 +689,7 @@ class AddressingEditorWindow {
             this.named = title;
             document.title = title;
         }
-        if (state.error && state.request && !(this.state?.error && state.error.endsWith(this.state.error)))
+        if (state.error && state.request)
             this.refusal = state.error;
         const message = state.addressing_editor;
         if (message && message.device === this.device && message.notice) {
