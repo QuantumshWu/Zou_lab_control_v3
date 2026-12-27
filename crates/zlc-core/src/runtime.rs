@@ -1803,13 +1803,14 @@ impl Runtime {
         let (state, outlook) = (self.inner.state.lock().unwrap(), Outlook { held: &[], ..outlook });
         let of: Vec<&str> = made_of(&state, signal, outlook.made).collect();
         let runs: Vec<(usize, &RunRecord)> = of.iter().enumerate().filter_map(|(step, signal)| Some((step, &*holds(&state, signal)?.record))).collect();
-        let starting = state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| of.contains(&&**name))).map(|(ticket, _)| *ticket)
+        let starting = |signal: &str| state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| **name == *signal)).map(|(ticket, _)| *ticket)
             // One yet to be started begins after every number given so far.
-            .chain(outlook.asked.iter().any(|name| of.contains(&&**name)).then(|| state.next_ticket - 1));
+            .chain(outlook.asked.iter().any(|name| **name == *signal).then(|| state.next_ticket - 1)).max().unwrap_or(0);
         Moment {
             stood: newest(&state, signal).filter(|_| standing(&state, signal, outlook) != Standing::Owed).cloned(),
-            acquired: runs.iter().map(|(_, run)| run.acquired).max().unwrap_or(0),
-            started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(starting).max().unwrap_or(0),
+            // An acquisition counts from its start on: what is made of the one before meanwhile is no newer than that.
+            acquired: runs.iter().map(|(step, run)| run.acquired.max(if run.acquired == run.begun { starting(of[*step]) } else { 0 })).max().unwrap_or(0),
+            started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(of.iter().map(|signal| starting(signal))).max().unwrap_or(0),
         }
     }
 
@@ -3759,6 +3760,40 @@ mod tests {
         assert_eq!([&then,&other].map(|then|plane.behind("roi",held.as_ref(),then)),[false,true]);
         derive(&last);
         assert!(!plane.behind("roi",seen(&plane,"roi").as_ref(),&other));
+    }
+
+    /// While the camera is started and has given nothing, what a processor started meanwhile makes of the run before is of
+    /// before: who asks is behind until the camera's next is made something of, or is over with nothing.
+    #[test]
+    fn what_is_made_of_the_run_before_the_one_starting_is_of_before() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let make=|follower:&Follower,of:&Generation| {
+            let hand=taken(follower);
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(of.id()),Some(follower.ticket())).unwrap();
+            plane.commit(&run,&bundle(&schema,&["occupied"],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            drop(hand);
+        };
+        let behind=|then:&Moment|plane.behind("occupied",seen(&plane,"occupied").as_ref(),then);
+        let expose=||run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let before=expose();
+        let started=plane.starting(["image".into()]);
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        follower.makes(["occupied".into()]);
+        make(&follower,&before);
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        let next=expose();
+        drop(started);
+        assert!(behind(&then));
+        make(&follower,&next);
+        assert!(!behind(&then));
+        let started=plane.starting(["image".into()]);
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        drop(started);
+        assert!(!behind(&then));
     }
 
     /// What is made only as its panel draws is told, by whatever steps something is made of it; while that draws nothing,
