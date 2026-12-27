@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use crate::AnyBuffer;
 use super::{Tensor, numeric, statistics};
@@ -27,33 +28,50 @@ fn dimensions(shape: &[usize], step: &Step) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-fn mapped(index: usize, shape: &[usize], axis: usize, size: usize, codes: &[usize]) -> usize {
-    let inner = shape[axis+1..].iter().product::<usize>();
-    (index / (inner * shape[axis]) * size + codes[(index / inner) % shape[axis]]) * inner + index % inner
-}
+/// Where each element of an array ends up through `steps`: in the output element at the sum of one number of
+/// each of its axes, so going through an array adds and never divides.
+struct Slots { places: Vec<Vec<usize>>, first: usize, shape: Vec<usize> }
 
-fn dense_index(mut index: usize, shape: &[usize], axes: &[usize]) -> usize {
-    let mut out = 0;
-    let mut stride = 1;
-    for (axis, length) in shape.iter().enumerate().rev() {
-        let position = index % length; index /= length;
-        if !axes.contains(&axis) { out += position * stride; stride *= length; }
+impl Slots {
+    fn new(array: &[usize], steps: &[Step]) -> Result<Self, String> {
+        let mut shape = array.to_vec();
+        // Of each axis there is now: which of the array's it is (none, of one put in), and where along it that one's positions are.
+        let mut axes: Vec<(Option<usize>, Vec<usize>)> = array.iter().enumerate().map(|(axis, size)| (Some(axis), (0..*size).collect())).collect();
+        for step in steps {
+            let next = dimensions(&shape, step)?;
+            match step {
+                Step::Mapped { axis, codes, .. } => for place in &mut axes[*axis].1 { *place = codes[*place]; },
+                Step::Dense { axes: gone, expand, .. } => {
+                    axes = axes.into_iter().enumerate().filter(|(axis, _)| !gone.contains(axis)).map(|(_, held)| held).collect();
+                    if *expand { axes.push((None, vec![0])); }
+                }
+            }
+            shape = next;
+        }
+        let (mut places, mut first, mut stride) = (array.iter().map(|size| vec![0; *size]).collect::<Vec<_>>(), 0, 1);
+        for ((of, along), size) in axes.into_iter().zip(&shape).rev() {
+            match of {
+                Some(axis) => places[axis] = along.into_iter().map(|place| place * stride).collect(),
+                None => first += along[0] * stride,
+            }
+            stride *= size;
+        }
+        Ok(Self { places, first, shape })
     }
-    out
-}
 
-fn output_indexes(shape: &[usize], steps: &[Step]) -> Result<(Vec<usize>, Vec<usize>), String> {
-    let mut current = shape.to_vec();
-    let mut indexes: Vec<usize> = (0..product(shape)?).collect();
-    for step in steps {
-        let next = dimensions(&current, step)?;
-        for index in &mut indexes { *index = match step {
-            Step::Mapped { axis, codes, size } => mapped(*index, &current, *axis, *size, codes),
-            Step::Dense { axes, .. } => dense_index(*index, &current, axes),
-        }; }
-        current = next;
+    /// Every element in order: which it is, and the output element it goes to.
+    fn each(&self, mut visit: impl FnMut(usize, usize)) {
+        if self.places.iter().any(Vec::is_empty) { return; }
+        let Some((last, outer)) = self.places.split_last() else { return visit(0, self.first) };
+        let (mut at, mut element) = (vec![0; outer.len()], 0);
+        loop {
+            let slot = self.first + outer.iter().zip(&at).map(|(places, at)| places[*at]).sum::<usize>();
+            for place in last { visit(element, slot + place); element += 1; }
+            let Some(axis) = (0..outer.len()).rev().find(|axis| at[*axis] + 1 < outer[*axis].len()) else { return };
+            at[axis] += 1;
+            at[axis + 1..].fill(0);
+        }
     }
-    Ok((current, indexes))
 }
 
 fn extreme(a: f64, b: f64, min: bool) -> f64 {
@@ -61,55 +79,26 @@ fn extreme(a: f64, b: f64, min: bool) -> f64 {
 }
 fn flag(value: bool) -> f64 { if value { 1.0 } else { 0.0 } }
 
-pub fn apply(mut values: Vec<f64>, shape: &[usize], steps: &[Step], operation: &str) -> Result<Vec<f64>, String> {
-    let mut shape = shape.to_vec();
+fn apply(values: &[f64], shape: &[usize], steps: &[Step], operation: &str) -> Result<Vec<f64>, String> {
+    let (mut values, mut shape) = (Cow::Borrowed(values), shape.to_vec());
     for step in steps {
         let next = dimensions(&shape, step)?;
-        values = match step {
-            Step::Mapped { axis, codes, size } => {
-                let fill = match operation { "min" => f64::INFINITY, "max" => f64::NEG_INFINITY, "all" => 1.0, _ => 0.0 };
+        let out = match (step, operation) {
+            (Step::Dense { axes, .. }, "min" | "max") => numeric::extreme_reduce(&values, &shape, axes, None, None, numeric::Extremes::of('f', 8), operation == "min"),
+            (Step::Dense { axes, .. }, "sum") => numeric::add_reduce(&values, &shape, axes, None, false),
+            _ => {
+                let (fill, join): (f64, fn(f64, f64) -> f64) = match operation {
+                    "min" => (f64::INFINITY, |a, b| extreme(a, b, true)), "max" => (f64::NEG_INFINITY, |a, b| extreme(a, b, false)),
+                    "any" => (0.0, |a, b| flag(a != 0.0 || b != 0.0)), "all" => (1.0, |a, b| flag(a != 0.0 && b != 0.0)), _ => (0.0, |a, b| a + b),
+                };
                 let mut out = vec![fill; product(&next)?];
-                for (index, value) in values.into_iter().enumerate() {
-                    let slot = &mut out[mapped(index, &shape, *axis, *size, codes)];
-                    *slot = match operation { "min" => extreme(*slot, value, true), "max" => extreme(*slot, value, false),
-                        "any" => flag(*slot != 0.0 || value != 0.0), "all" => flag(*slot != 0.0 && value != 0.0), _ => *slot + value };
-                }
+                Slots::new(&shape, std::slice::from_ref(step))?.each(|i, slot| out[slot] = join(out[slot], values[i]));
                 out
             }
-            Step::Dense { axes, .. } => match operation {
-                "min" | "max" => numeric::extreme_reduce(&values, &shape, axes, None, None, numeric::Extremes::of('f', 8), operation == "min"),
-                "any" | "all" => {
-                    let mut out = vec![if operation == "all" { 1.0 } else { 0.0 }; product(&next)?];
-                    for (i, v) in values.iter().enumerate() { let slot = &mut out[dense_index(i, &shape, axes)];
-                        *slot = flag(if operation == "all" { *slot != 0.0 && *v != 0.0 } else { *slot != 0.0 || *v != 0.0 }); }
-                    out
-                }
-                _ => numeric::add_reduce(&values, &shape, axes, None, false),
-            },
         };
-        shape = next;
+        (values, shape) = (Cow::Owned(out), next);
     }
-    Ok(values)
-}
-
-fn counts(flags: &[bool], shape: &[usize], steps: &[Step]) -> Result<Vec<i64>, String> {
-    let mut values: Vec<i64> = flags.iter().map(|v| i64::from(*v)).collect();
-    let mut shape = shape.to_vec();
-    for step in steps {
-        let next = dimensions(&shape, step)?;
-        values = match step {
-            Step::Mapped { axis, codes, size } => {
-                let mut out = vec![0i64; product(&next)?];
-                for (index, value) in values.into_iter().enumerate() { let slot = &mut out[mapped(index, &shape, *axis, *size, codes)];
-                    *slot = slot.checked_add(value).ok_or("sample count overflows int64")?; }
-                out
-            }
-            Step::Dense { axes, .. } => numeric::int_add_reduce(&values, &shape, axes, None, |v| v as i128).into_iter()
-                .map(|v| i64::try_from(v).map_err(|_| "sample count overflows int64".to_owned())).collect::<Result<_,_>>()?,
-        };
-        shape = next;
-    }
-    Ok(values)
+    Ok(values.into_owned())
 }
 
 pub type Planes = BTreeMap<String, Tensor>;
@@ -120,42 +109,47 @@ pub fn measure(data: &Tensor, flags: &[bool], sigma: Option<&Tensor>, steps: &[S
     let flags: Vec<bool> = flags.iter().zip(&values).map(|(v,x)| *v && x.is_finite()).collect();
     if !["sum", "mean", "std", "count", "min", "max", "any", "all"].contains(&operation) { return Err("unknown statistic".into()); }
     if matches!(operation, "any" | "all") && !matches!(data.values, AnyBuffer::Bool(_)) { return Err("any/all require boolean values".into()); }
-    let (shape, indexes) = output_indexes(&data.shape, steps)?;
-    let n = counts(&flags, &data.shape, steps)?;
+    let slots = Slots::new(&data.shape, steps)?;
+    let (shape, size) = (slots.shape.clone(), product(&slots.shape)?);
+    let counted = |flags: &[bool]| { let mut n = vec![0i64; size]; slots.each(|i, slot| n[slot] += i64::from(flags[i])); n };
+    let n = counted(&flags);
+    let taken = |fill: f64| values.iter().zip(&flags).map(|(value, valid)| if *valid { *value } else { fill }).collect::<Vec<_>>();
     let mut part = Planes::new();
     if matches!(operation, "mean" | "std") {
-        let mut first = vec![None; n.len()];
-        for (i, valid) in flags.iter().enumerate() { if *valid && first[indexes[i]].is_none() { first[indexes[i]] = Some(i); } }
-        let anchors: Vec<f64> = first.iter().map(|i| i.map_or(0.0, |i| values[i])).collect();
-        let mut centered: Vec<f64> = values.iter().enumerate().map(|(i,v)| if flags[i] { *v-anchors[indexes[i]] } else { 0.0 }).collect();
-        let sums = apply(centered.clone(), &data.shape, steps, "sum")?;
+        let mut first = vec![None; size];
+        slots.each(|i, slot| if flags[i] && first[slot].is_none() { first[slot] = Some(values[i]); });
+        let anchors: Vec<f64> = first.into_iter().map(|value| value.unwrap_or(0.0)).collect();
+        let mut centered = vec![0.0; values.len()];
+        slots.each(|i, slot| if flags[i] { centered[i] = values[i] - anchors[slot]; });
+        let sums = apply(&centered, &data.shape, steps, "sum")?;
         let local: Vec<f64> = sums.iter().zip(&n).map(|(sum,n)| if *n>0 { *sum / *n as f64 } else { 0.0 }).collect();
-        for (i, value) in centered.iter_mut().enumerate() { *value = if flags[i] { *value-local[indexes[i]] } else { 0.0 }; }
-        let m2 = apply(centered.iter().map(|v| v*v).collect(), &data.shape, steps, "sum")?;
+        slots.each(|i, slot| if flags[i] { centered[i] -= local[slot]; });
+        for value in &mut centered { *value *= *value; }
+        let m2 = apply(&centered, &data.shape, steps, "sum")?;
         part.insert("mean".into(), Tensor::from_reals(anchors.iter().zip(local).map(|(a,b)| *a+b).collect(), shape.clone()));
         part.insert("m2".into(), Tensor::from_reals(m2, shape.clone()));
         // A mean of booleans is a proportion: its uncertainty is that of
         // `successes` out of `n` trials, not the spread of zeros and ones.
         if operation == "mean" && matches!(data.values, AnyBuffer::Bool(_)) {
-            let hits = values.iter().zip(&flags).map(|(v,ok)| if *ok && *v != 0.0 { 1.0 } else { 0.0 }).collect();
-            part.insert("successes".into(), Tensor::from_reals(apply(hits,&data.shape,steps,"sum")?,shape.clone()));
+            let hits: Vec<f64> = values.iter().zip(&flags).map(|(v,ok)| if *ok && *v != 0.0 { 1.0 } else { 0.0 }).collect();
+            part.insert("successes".into(), Tensor::from_reals(apply(&hits,&data.shape,steps,"sum")?,shape.clone()));
         } else if operation == "mean" { if let Some(sigma) = sigma {
             if sigma.shape != data.shape { return Err("sigma shape differs from values".into()); }
-            let squares = sigma.reals()?.iter().zip(&flags).map(|(v,valid)| if *valid { v*v } else { 0.0 }).collect();
-            part.insert("stated".into(), Tensor::from_reals(apply(squares,&data.shape,steps,"sum")?,shape.clone()));
+            let squares: Vec<f64> = sigma.reals()?.iter().zip(&flags).map(|(v,valid)| if *valid { v*v } else { 0.0 }).collect();
+            part.insert("stated".into(), Tensor::from_reals(apply(&squares,&data.shape,steps,"sum")?,shape.clone()));
         } }
     } else if operation == "sum" {
         if matches!(data.values,AnyBuffer::Bool(_)) {
             let flags: Vec<bool> = flags.iter().zip(&values).map(|(v,x)| *v && *x!=0.0).collect();
-            part.insert("total".into(), Tensor::from_counts(counts(&flags,&data.shape,steps)?,shape.clone()));
+            part.insert("total".into(), Tensor::from_counts(counted(&flags),shape.clone()));
         } else {
-            part.insert("total".into(),Tensor::from_reals(apply(values.iter().zip(&flags).map(|(v,ok)| if *ok {*v}else{0.0}).collect(),&data.shape,steps,"sum")?,shape.clone()));
+            part.insert("total".into(),Tensor::from_reals(apply(&taken(0.0),&data.shape,steps,"sum")?,shape.clone()));
         }
     } else if matches!(operation,"min"|"max") {
         let fill=if operation=="min"{f64::INFINITY}else{f64::NEG_INFINITY};
-        part.insert("extreme".into(),Tensor::from_reals(apply(values.iter().zip(&flags).map(|(v,ok)| if *ok{*v}else{fill}).collect(),&data.shape,steps,operation)?,shape.clone()));
+        part.insert("extreme".into(),Tensor::from_reals(apply(&taken(fill),&data.shape,steps,operation)?,shape.clone()));
     } else if matches!(operation,"any"|"all") {
-        let result=apply(values.iter().zip(&flags).map(|(v,ok)| if *ok{*v}else{flag(operation=="all")}).collect(),&data.shape,steps,operation)?;
+        let result=apply(&taken(flag(operation=="all")),&data.shape,steps,operation)?;
         part.insert("flag".into(),Tensor::from_flags(result.iter().map(|v|*v!=0.0).collect(),shape.clone()));
     }
     part.insert("n".into(),Tensor::from_counts(n,shape));

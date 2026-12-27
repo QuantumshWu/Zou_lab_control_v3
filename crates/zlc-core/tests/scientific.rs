@@ -2,6 +2,7 @@
 use zlc_core::{AnyBuffer,DType,OwnedBuffer};
 use zlc_core::scientific::{Tensor,binary,transform};
 use zlc_core::scientific::groups::{Group,GroupConfig,GroupFeed};
+use zlc_core::scientific::reduce::{self,Step};
 
 #[test]
 fn typed_accumulator_keeps_event_order_and_partial_group_uncertainty(){
@@ -32,4 +33,19 @@ fn typed_selection_and_integer_arithmetic_preserve_wide_bits(){
     let AnyBuffer::U64(values)=output.values.values else{panic!("integer result was widened")};
     assert_eq!(values.as_slice(),[9_007_199_254_740_994,0]);
     assert_eq!(output.valid.flags().unwrap(),[true,true]);
+}
+
+/// A reduction by codes along one axis and over another whole: each sample goes to the row its code names.
+#[test]
+fn samples_go_where_the_steps_of_a_reduction_send_them(){
+    // Four shots of one point, two sites, three pixels; shots 0 and 2 are one group, 1 and 3 the other.
+    let values=Tensor::from_reals((0..24).map(f64::from).collect(),vec![4,1,2,3]);
+    let mut flags=vec![true;24];flags[1]=false;
+    let steps=[Step::Mapped{axis:0,codes:vec![1,0,1,0],size:2},Step::Dense{axes:vec![3],expand:false,shape:vec![],kept_positions:vec![]}];
+    let told=|operation:&str|{let planes=reduce::statistic(&values,&flags,None,&steps,operation,false).unwrap();
+        assert_eq!(planes["values"].shape,[2,1,2]);planes["values"].reals().unwrap()};
+    assert_eq!(told("count"),[6.0,6.0,5.0,6.0]);
+    assert_eq!(told("sum"),[78.0,96.0,41.0,60.0]);
+    assert_eq!(told("mean"),[13.0,16.0,8.2,10.0]);
+    assert_eq!(told("max"),[20.0,23.0,14.0,17.0]);
 }

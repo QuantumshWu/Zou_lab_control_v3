@@ -28,7 +28,7 @@
     "scan_plan": {
       "path": ["logic", 3, "values", "plan"],
       "required": true,
-      "description": "Native Scan Plan JSON text with one chosen hold-time axis: {\"axes\":[{\"port\":\"pulse:param:<actual duration field_id>\",\"values\":[...],\"unit\":\"ms\"}]}. Values are explicit points, not [start,stop,count]. Read the chosen Pulse catalog for the real field ID; api:<field_id> is also supported. The plan declares scan coordinates; panel_semantic explicitly assigns X even for a one-point pilot."
+      "description": "Native Scan Plan JSON text with one chosen hold-time axis: {\"axes\":[{\"port\":\"pulse:param:<actual duration field_id>\",\"range\":{\"start\":1,\"stop\":100,\"count\":20},\"unit\":\"ms\"}]}: evenly spaced points, both ends included, or \"values\":[...] for points of your own. Read the chosen Pulse catalog for the real field ID; api:<field_id> is also supported. The plan declares scan coordinates; panel_semantic explicitly assigns X even for a one-point pilot."
     },
     "panel_semantic": {
       "path": ["panels", 0, "semantic"],

@@ -15,29 +15,37 @@ impl Tally {
         }}
         Ok(Self{shape,n:vec![0;size],real,integer,flag})
     }
-    fn add(&mut self,slot:usize,from:usize,part:&Planes,operation:&str)->Result<(),String>{
+    /// `cells` elements of `part`, the first `from`, added to those that begin at `slot`.
+    fn add(&mut self,slot:usize,from:usize,cells:usize,part:&Planes,operation:&str)->Result<(),String>{
+        let (to,of)=(slot..slot+cells,from..from+cells);
         let AnyBuffer::I64(counts)=&part["n"].values else{return Err("count plane is not int64".into())};
-        let n1=self.n[slot];let n2=counts.as_slice()[from];let total=n1.checked_add(n2).ok_or("sample count overflows int64")?;
-        let value=|key:&str| match &part[key].values{AnyBuffer::F64(v)=>v.as_slice()[from],_=>unreachable!("real statistic plane")};
+        let (held,counts)=(&mut self.n[to.clone()],&counts.as_slice()[of.clone()]);
         if part.contains_key("mean"){
-            let mut moment=super::statistics::Moment{count:n1 as u64,mean:self.real["mean"][slot],m2:self.real["m2"][slot]};
-            moment.merge(super::statistics::Moment{count:n2 as u64,mean:value("mean"),m2:value("m2")})?;
-            self.real.get_mut("m2").unwrap()[slot]=moment.m2;
-            self.real.get_mut("mean").unwrap()[slot]=moment.mean;
+            let mut means=self.real.remove("mean").unwrap();let spreads=&mut self.real.get_mut("m2").unwrap()[to.clone()];
+            let (mean,m2)=(real(part,"mean",&of),real(part,"m2",&of));
+            for (cell,(mine,spread)) in means[to.clone()].iter_mut().zip(spreads).enumerate(){
+                let mut moment=super::statistics::Moment{count:held[cell] as u64,mean:*mine,m2:*spread};
+                moment.merge(super::statistics::Moment{count:counts[cell] as u64,mean:mean[cell],m2:m2[cell]})?;
+                (*mine,*spread)=(moment.mean,moment.m2);
+            }
+            self.real.insert("mean".into(),means);
         }
-        if part.contains_key("stated"){self.real.get_mut("stated").unwrap()[slot]+=value("stated");}
-        if part.contains_key("successes"){self.real.get_mut("successes").unwrap()[slot]+=value("successes");}
-        if let Some(total_plane)=part.get("total"){match &total_plane.values{
-            AnyBuffer::I64(v)=>{let current=&mut self.integer.as_mut().unwrap()[slot];*current=current.checked_add(v.as_slice()[from]).ok_or("boolean total overflows int64")?;},
-            AnyBuffer::F64(v)=>self.real.get_mut("total").unwrap()[slot]+=v.as_slice()[from],_=>unreachable!(),
+        for key in ["stated","successes"]{if part.contains_key(key){
+            for (mine,value) in self.real.get_mut(key).unwrap()[to.clone()].iter_mut().zip(real(part,key,&of)){*mine+=value;}
         }}
-        if part.contains_key("extreme"){
-            let b=value("extreme");let a=&mut self.real.get_mut("extreme").unwrap()[slot];
-            if !a.is_nan() && if operation=="min"{*a>=b}else{*a<=b}{*a=b;}
-        }
-        if let Some(flag)=part.get("flag"){let AnyBuffer::Bool(v)=&flag.values else{unreachable!()};let current=&mut self.flag.as_mut().unwrap()[slot];
-            *current=if operation=="all"{*current&&v.as_slice()[from]}else{*current||v.as_slice()[from]};}
-        self.n[slot]=total;Ok(())
+        if let Some(total)=part.get("total"){match &total.values{
+            AnyBuffer::I64(v)=>for (mine,value) in self.integer.as_mut().unwrap()[to.clone()].iter_mut().zip(&v.as_slice()[of.clone()]){
+                *mine=mine.checked_add(*value).ok_or("boolean total overflows int64")?;},
+            _=>for (mine,value) in self.real.get_mut("total").unwrap()[to.clone()].iter_mut().zip(real(part,"total",&of)){*mine+=value;},
+        }}
+        if part.contains_key("extreme"){let least=operation=="min";
+            for (mine,value) in self.real.get_mut("extreme").unwrap()[to.clone()].iter_mut().zip(real(part,"extreme",&of)){
+                if !mine.is_nan() && if least{*mine>=*value}else{*mine<=*value}{*mine=*value;}
+        }}
+        if let Some(flag)=part.get("flag"){let AnyBuffer::Bool(v)=&flag.values else{unreachable!()};let all=operation=="all";
+            for (mine,value) in self.flag.as_mut().unwrap()[to].iter_mut().zip(&v.as_slice()[of]){*mine=if all{*mine&&*value}else{*mine||*value};}}
+        for (mine,count) in held.iter_mut().zip(counts){*mine=mine.checked_add(*count).ok_or("sample count overflows int64")?;}
+        Ok(())
     }
     fn finish(self,operation:&str)->Result<Planes,String>{
         let mut planes:Planes=self.real.into_iter().map(|(k,v)|(k,Tensor::from_reals(v,self.shape.clone()))).collect();
@@ -46,6 +54,10 @@ impl Tally {
         if let Some(v)=self.flag{planes.insert("flag".into(),Tensor::from_flags(v,self.shape.clone()));}
         reduce::result(planes,operation)
     }
+}
+
+fn real<'a>(part:&'a Planes,key:&str,of:&std::ops::Range<usize>)->&'a [f64]{
+    match &part[key].values{AnyBuffer::F64(v)=>&v.as_slice()[of.clone()],_=>unreachable!("real statistic plane")}
 }
 
 pub struct Group {
@@ -113,8 +125,8 @@ impl Group {
                 let mut shape=vec![1,if self.domain==0{self.output_points}else{1}];shape.extend_from_slice(cell_shape);
                 if !self.tallies.contains_key(&unit){self.tallies.insert(unit,Tally::new(shape,&part,&self.operation)?);}
                 let tally=self.tallies.get_mut(&unit).unwrap();
-                if self.domain==0{for (j,p) in unique_p.iter().enumerate(){for cell in 0..cells{tally.add(p*cells+cell,(i*unique_p.len()+j)*cells+cell,&part,&self.operation)?;}}}
-                else{for cell in 0..cells{tally.add(cell,(i*unique_p.len()+j)*cells+cell,&part,&self.operation)?;}}
+                if self.domain==0{for (j,p) in unique_p.iter().enumerate(){tally.add(p*cells,(i*unique_p.len()+j)*cells,cells,&part,&self.operation)?;}}
+                else{tally.add(0,(i*unique_p.len()+j)*cells,cells,&part,&self.operation)?;}
                 let additions=hit_r[i].checked_mul(if self.domain==0{data.shape[1]}else{hit_p[j]}).ok_or("group arrivals overflow")?;
                 let count=self.arrived.entry(unit).or_default();*count=count.checked_add(additions).ok_or("group arrivals overflow")?;
                 touched.push(unit);
