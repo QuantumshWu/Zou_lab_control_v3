@@ -13,7 +13,7 @@ use zlc_bus::catalog::ReadSignal;
 use zlc_bus::door::ToolOutput;
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::restrict::Source;
-use zlc_core::runtime::{Read, Runtime, Storage};
+use zlc_core::runtime::{Read, ReadKind, Runtime, Storage};
 use zlc_core::schema::{Axis, Coordinate, DatasetSchema, DomainRole, ValidityContract};
 use zlc_core::AnyBuffer;
 
@@ -237,7 +237,8 @@ fn valid_at(block: &DataBlock, rp: usize, cell: usize) -> bool {
 }
 
 /// What a read of a signal names, and whether its run has ended: the latest publication of the live run, else of
-/// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it.
+/// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it. Where a
+/// dataset is what is published (an opened Figure's), the latest publication is that.
 fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String> {
     let name = asked.signal.as_str();
     let candidates: Vec<_> = runtime.signals().into_iter().filter(|signal| signal.signal.as_ref() == name && signal.published).collect();
@@ -249,8 +250,9 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
             .ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?,
     };
     let latest = runtime.read_latest(&chosen.generation, name).map_err(|error| format!("{name}: {error}"))?;
-    let read = if asked.dataset != Some(true) { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? }
-        else if latest.canonical().is_some() { Read::from_canonical(latest.clone()) }
+    let whole = asked.dataset == Some(true);
+    let read = if latest.canonical().is_some() && (whole || latest.data().is_none()) { Read::from_canonical(latest.clone()) }
+        else if !whole { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? }
         else if chosen.retained_events > 1 {
             Read::from_window(runtime.read_window(&chosen.generation, name, chosen.retained_events).map_err(|error| format!("{name}: {error}"))?)
         } else if latest.storage() == Storage::Latest {
@@ -262,8 +264,9 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
 /// What was read: which publication of which run, and what its axes and its value are.
 fn described(asked: &ReadSignal, read: &Read, sealed: bool, schema: &DatasetSchema) -> Value {
     let key = read.key();
+    let whole = asked.dataset == Some(true) || matches!(read.kind(), ReadKind::Canonical(_));
     json!({"signal": asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
-        "scope": if asked.dataset == Some(true) { "dataset" } else { "publication" }, "sealed": sealed, "shape": schema.physical_shape(),
+        "scope": if whole { "dataset" } else { "publication" }, "sealed": sealed, "shape": schema.physical_shape(),
         "schema": crate::remote::schema_json(schema)})
 }
 
@@ -445,6 +448,15 @@ mod tests {
         left.sort();
         assert_eq!(left, ["data", "last.npz"]);
         std::fs::remove_dir_all(&root).unwrap();
+        // What an opened Figure publishes is its dataset, and has no latest shot beside it: that is read, asked for or not.
+        let figure = runtime.begin("figure", vec![Declaration { signal: "@figure/1/data".into(), schema: held.schema().clone(), storage: Storage::Snapshot }], json!({})).unwrap();
+        runtime.commit(&figure, &Bundle { inputs: vec![Input::Dataset { signal: "@figure/1/data".into(), ordinal: None, snapshot: held.clone() }], metadata: json!({}), parents: vec![] }).unwrap();
+        let shown = ask(json!({"signal": "@figure/1/data"})).unwrap();
+        assert_eq!((shown["scope"].clone(), shown["shape"].clone(), shown["total"].clone()), (json!("dataset"), json!([3, 1, 2, 2]), json!(12)));
+        assert_eq!(shown, ask(json!({"signal": "@figure/1/data", "dataset": true})).unwrap());
+        // The third shot was not taken: one flag for all of its pixels.
+        assert_eq!(shown["rows"].as_array().unwrap().iter().map(|row| row["values"].clone()).collect::<Vec<_>>(),
+                   [json!([1, 1]), json!([1, 1]), json!([2, 2]), json!([2, 2]), json!([null, null]), json!([null, null])]);
     }
 
     fn table(runtime: &Runtime, params: Value) -> [Value; 5] {
