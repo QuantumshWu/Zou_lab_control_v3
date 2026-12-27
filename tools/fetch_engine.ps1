@@ -114,13 +114,19 @@ function Test-AtomWorkbenchCurrent {
 # goes on: it is given up to $Seconds to end, else both folders stay as they are, of one release,
 # and their replacements in bin\engine.next. bin\ai is one file, read whole when an AI client starts
 # it: it goes aside while it runs, and the client's next start is the new one. A download for
-# another release is dropped. True when nothing is left to put in place.
+# another release is dropped. True when nothing is left to put in place; else it has said what holds it up.
 function Invoke-Swap([int]$Seconds) {
     if (-not (Test-Path -LiteralPath $next)) { return (Sync-AtomWorkbench) }
     if (-not (& $current $staged)) { Remove-Folder $next; return $true }
     if (Test-Path -LiteralPath (Join-Path $next 'engine')) {
         $deadline = (Get-Date).AddSeconds($Seconds)
-        while (Test-InUse $engine) { if ((Get-Date) -ge $deadline) { return $false }; Start-Sleep -Milliseconds 250 }
+        while (Test-InUse $engine) {
+            if ((Get-Date) -ge $deadline) {
+                Write-Host 'A program still runs from bin\engine: the downloaded one goes in place when the four programs next start (close them, then start installation.exe).'
+                return $false
+            }
+            Start-Sleep -Milliseconds 250
+        }
     }
     foreach ($part in $parts) {
         $new = Join-Path $next $part
@@ -223,7 +229,7 @@ function Get-PullState([int]$Seconds, [switch]$Say) {
 }
 
 if ($Swap -ge 0) {
-    if (Invoke-Swap $Swap) { Write-Host 'Nothing waits to be put in place.' } else { Write-Host 'The downloaded program waits: a program still runs from bin\engine.' }
+    if (Invoke-Swap $Swap) { Write-Host 'Nothing waits to be put in place.' }
     return
 }
 
@@ -355,4 +361,3 @@ if ($download) {
     $staged = Read-Source (Join-Path $next 'SOURCE')
 }
 if (Invoke-Swap 0) { Write-Host "In place: v$($expected.version)." }
-else { Write-Host "Downloaded v$($expected.version): a program still runs from bin\engine, so it goes in place when the four programs next start (close them, then start installation.exe)." }

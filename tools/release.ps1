@@ -1,5 +1,5 @@
 param(
-    # Build and stage the release and its archive, print the commit it would make, and stop.
+    # Everything but the commit: the archive, bin\release.json, and the release in place on this computer. Prints that commit.
     [switch]$NoCommit,
     # Publish the release bin\release.json names, once its commit is pushed: a GitHub release
     # of that commit carrying the archive (gh). With -DryRun the command is only printed.
