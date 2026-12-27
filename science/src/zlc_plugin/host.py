@@ -12,6 +12,7 @@ run on threads of their own.
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import itertools
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 import numpy as np
 
@@ -1362,28 +1363,36 @@ def _query(instance: Instance, params: dict[str, Any]) -> Any:
         return _prepare_run(instance, params)
     declared = instance.declared
     if isinstance(declared, NodeType):
-        if name == "selection_patch":
-            return declared_selection_patch(declared, params)
-        if name == ADMIT:
-            return _admit(declared, params)
         function = getattr(declared, name, None) if name in QUERY_PARAMETERS else None
-        if function is not None:
-            # The core names the facts; the v2 callable takes them positionally.
-            facts = dict(params)
-            facts["devices"] = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
-            facts["node"] = instance.name.removeprefix(NODE_INSTANCE)
-            _QUERYING.instance = instance
-            try:
+        with _asking(instance):
+            if name == "selection_patch":
+                return declared_selection_patch(declared, params)
+            if name == ADMIT:
+                return _admit(declared, params)
+            if function is not None:
+                # The core names the facts; the v2 callable takes them positionally.
+                facts = dict(params)
+                facts["devices"] = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
+                facts["node"] = instance.name.removeprefix(NODE_INSTANCE)
                 named = {parameter: facts.get(parameter) for parameter in QUERY_OPTIONAL.get(name, ())
                          if capabilities.takes(function, parameter)}
                 return function(*(facts.get(parameter) for parameter in QUERY_PARAMETERS[name]), **named)
-            finally:
-                _QUERYING.instance = None
     raise PluginError("unknown_op", f"{instance.name} answers no query {name!r}")
 
 
-#: The node instance whose draft query runs on this thread (its lane).
+#: The node instance whose own code runs on this thread before its run does (:func:`_asking`).
 _QUERYING = threading.local()
+
+
+@contextlib.contextmanager
+def _asking(instance: Instance) -> Iterator[None]:
+    """While a node's draft is asked about, projected or built, its code may read the core (:func:`core`)."""
+
+    _QUERYING.instance = instance
+    try:
+        yield
+    finally:
+        _QUERYING.instance = None
 
 
 def _admit(declared: NodeType, params: dict[str, Any]) -> list[str]:
@@ -1450,13 +1459,13 @@ def _artifact_issues(declared: NodeType, artifacts: dict[str, Any]) -> list[str]
 
 
 def core(command: str, **params: Any) -> Any:
-    """One read-only catalogue command asked from a draft query (an estimate's
+    """One read-only catalogue command asked for a node's draft or build (an estimate's
     ``pulse_estimate``); the core refuses anything that is not a read. A run
     asks through ``ctx.core``, under its own origin."""
 
     instance = getattr(_QUERYING, "instance", None)
     if instance is None:
-        raise RuntimeError("zlc_plugin.core is for draft queries; a run calls ctx.core")
+        raise RuntimeError("zlc_plugin.core is for a node's draft and build; a run calls ctx.core")
     return instance.process.request("core", {"instance": instance.name, "run": None, "command": command, "params": params})
 
 
@@ -1483,20 +1492,23 @@ def _prepare_run(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     import uuid
     declared = instance.node()
     devices = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
-    arguments = dict(_projected(declared.project, params.get("values")))
-    arguments.update(devices)
-    arguments.update({f"{key}_key": info.get("instance") for key, info in (params.get("devices") or {}).items()})
-    arguments.update(params.get("resources") or {})
-    if params.get("source_signal") is not None:
-        arguments["source_signal"] = params["source_signal"]
-    _QUERYING.instance = instance
-    try:
-        node = declared if declared.build is None else declared.build(**arguments)
-    finally:
-        _QUERYING.instance = None
+    node = _built(instance, declared, params, devices)
     token = uuid.uuid4().hex
     instance.prepared[token] = (node, devices)
     return {"prepared": token}
+
+
+def _built(instance: Instance, declared: NodeType, params: dict[str, Any], devices: dict[str, Any]) -> Any:
+    """The node of a run: its declared build given the draft's values, its devices (and their keys) and resources."""
+
+    with _asking(instance):
+        arguments: dict[str, Any] = dict(_projected(declared.project, params.get("values")))
+        arguments.update(devices)
+        arguments.update({f"{argument}_key": info.get("instance") for argument, info in (params.get("devices") or {}).items()})
+        arguments.update(params.get("resources") or {})
+        if params.get("source_signal") is not None:
+            arguments["source_signal"] = params["source_signal"]
+        return declared if declared.build is None else declared.build(**arguments)
 
 
 def _discard_run(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
@@ -2001,20 +2013,8 @@ class Run:
             self.stopper.open()
             node = self.prepared_node
             if node is None:
-                values = _projected(self.declared.project, self.params.get("values"))
-                devices = self.params.get("devices", {})
-                arguments: dict[str, Any] = dict(values)
-                arguments.update(self.proxies(self.instance, devices, run=self.run_id))
-                arguments.update({f"{argument}_key": info.get("instance") for argument, info in devices.items()})
-                arguments.update(self.params.get("resources", {}))
-                if self.params.get("source_signal") is not None:
-                    arguments["source_signal"] = self.params["source_signal"]
-                # A build asks the core what a draft query may.
-                _QUERYING.instance = self.instance
-                try:
-                    node = self.declared if self.declared.build is None else self.declared.build(**arguments)
-                finally:
-                    _QUERYING.instance = None
+                devices = self.proxies(self.instance, self.params.get("devices", {}), run=self.run_id)
+                node = _built(self.instance, self.declared, self.params, devices)
             from . import services as native
             with native.scope(self.context):
                 result = self._process(node) if self.declared.kind is NodeKind.PROCESSOR else node.execute(self.context)

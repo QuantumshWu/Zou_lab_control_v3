@@ -43,6 +43,7 @@ from zlc_data import DatasetSchema, DomainSpec, SCALAR_DOMAIN, ValidityContract,
 from zlc_data.axis import SCALAR, AxisId, AxisSpec
 from zlc_data.selection import EmptySelection, take_indices
 from zlc_data.units import DEFAULT_UNITS, UnitError
+from zlc_plugin import fit_models
 
 from . import native_ops
 
@@ -160,19 +161,6 @@ def compact_variable(row: Mapping[str, object]) -> dict[str, object]:
 
 
 # -- fit models --------------------------------------------------------------
-
-def fit_models() -> Mapping[str, Mapping]:
-    """The core's series fit models by id, ``{id, label, parameters: [{name,
-    unit_relation}]}``: this module holds no model table.  None while the core
-    cannot be asked (only a draft query or a build can ask)."""
-
-    from zlc_plugin import PluginError, fit_models as catalogue
-
-    try:
-        return catalogue()
-    except (RuntimeError, PluginError):
-        return {}
-
 
 def _model_parameters(model: str) -> tuple[Mapping, ...] | None:
     found = fit_models().get(model)
@@ -744,8 +732,7 @@ def _fit(item, row, fit):
     """``item`` fitted, by the row's model, in every remaining cell: by parameter name."""
     target = row_fit_target(_schema_of(item), row)
     if _model_parameters(row["model"]) is None:
-        known = ", ".join(fit_models()) or "none yet"
-        raise ValueError(f"no fit model {row['model']!r}; models: {known}")
+        raise ValueError(f"no fit model {row['model']!r}; models: {', '.join(fit_models())}")
     schemas = fit_schemas(_schema_of(item), target, row)
     if not isinstance(item, Operand):
         return schemas
@@ -1536,6 +1523,6 @@ __all__ = [
     "CATEGORIES", "DOMAINS", "DeriveError", "NO_PUBLISHED", "OPERATORS", "Operand", "RunAxes", "STATISTICS",
     "STATISTICS_FOR", "TERM_COLUMNS", "TERM_DEFAULTS", "VARIABLE_COLUMNS", "axes_text", "axis_groups",
     "bundle_axes", "changing_axes", "checked_variables", "compact_variable", "describe_schema", "evaluate",
-    "fit_models", "frames_kept", "input_members", "pick_values", "published", "term_text", "typed_variables",
+    "frames_kept", "input_members", "pick_values", "published", "term_text", "typed_variables",
     "variable_outputs", "where_notes",
 ]

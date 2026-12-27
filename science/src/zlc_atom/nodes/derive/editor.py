@@ -19,11 +19,12 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from zlc_plugin import fit_models
 from zlc_atom.nodes._framework.frames import FIRST, LAST
 
 from .expression import (
     CATEGORIES, DOMAINS, NO_PUBLISHED, OPERATORS, STATISTICS, STATISTICS_FOR, TERM_DEFAULTS, VARIABLE_COLUMNS,
-    _answering, axis_groups, bundle_axes, describe_schema, fit_models, fit_target, frames_kept, pick_values,
+    _answering, axis_groups, bundle_axes, describe_schema, fit_target, frames_kept, pick_values,
     term_text, typed_variables, variable_outputs, where_notes,
 )
 
