@@ -2337,15 +2337,16 @@ impl Workbench {
         }).collect()
     }
 
-    pub(crate) fn list_runs(&self, node: Option<&str>, limit: usize) -> Value {
-        Value::Array(self.runs.iter().rev().filter(|run| node.is_none_or(|node| run.node == node)).take(limit).map(Run::row).collect())
+    /// This session's runs, or one node's, the newest first: those going on and the last 50 that ended (`trim_runs`).
+    pub(crate) fn list_runs(&self, node: Option<&str>) -> impl Iterator<Item = Value> {
+        self.runs.iter().rev().filter(move |run| node.is_none_or(|node| run.node == node)).map(Run::row)
     }
 
+    /// One run whole, with the record in its folder: run.json once it has ended, until then what that begins with, start.json.
     pub(crate) fn get_run(&self, id: &str) -> Result<Value, String> {
         let run = self.run(id).ok_or_else(|| format!("No run {id:?} in this session"))?;
         let mut row = run.row();
-        row["start"] = run.start_record.clone().unwrap_or(Value::Null);
-        row["record"] = run.record.clone().unwrap_or(Value::Null);
+        row["record"] = run.record.as_ref().or(run.start_record.as_ref()).cloned().unwrap_or(Value::Null);
         Ok(row)
     }
 

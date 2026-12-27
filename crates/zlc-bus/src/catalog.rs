@@ -458,7 +458,12 @@ pub struct NodeRef {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListRuns { pub node: Option<String>, pub limit: Option<u64> }
+pub struct ListRuns {
+    /// This logic node's alone.
+    pub node: Option<String>,
+    /// The newest this many (default: all it has).
+    pub limit: Option<u64>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1242,8 +1247,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("stop_node", NodeRef, control, false, "Stop a node's run; answers when it has ended (its data is kept and sealed; a processor's signals are withdrawn, as v2). Never refused."),
     command!("remove_node", NodeRef, control, false, "Remove a node; a running one stops first."),
     command!("answer_request", AnswerRequest, control, false, "Answer the operator request a running node is waiting on."),
-    command!("list_runs", ListRuns, read, true, "Runs of this session, newest first (get_state has each node's latest on its row)."),
-    command!("get_run", RunRef, read, true, "One run: state, progress, artifacts, and its start.json/run.json records."),
+    command!("list_runs", ListRuns, read, true, "Runs of this session, newest first, a line each: how it stands or ended, when, and why it failed. It has those going on and the last 50 that ended; get_run tells one whole."),
+    command!("get_run", RunRef, read, true, "One run: state, progress, artifacts, and the record of what it was started with and came to (its folder's run.json; start.json until it has ended)."),
     // Workbench: board and layouts.
     command!("order_panels", OrderPanels, control, false, "Reorder the board's panels."),
     command!("rename_panel", RenamePanel, control, false, "Name a panel (null returns to the automatic name)."),

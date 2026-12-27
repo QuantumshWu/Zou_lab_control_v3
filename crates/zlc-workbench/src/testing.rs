@@ -385,8 +385,12 @@ mod tests {
         assert_eq!(record["status"]["stop_reason"], "the operator pressed Stop");
         let state = workbench.state(&host);
         assert_eq!(state["logic"][1]["status"], "Draft: Seamless scan needs a sequencer.streamer and this apparatus has none open");
-        let runs = workbench.list_runs(None, 50);
+        let runs: Vec<Value> = workbench.list_runs(None).collect();
         assert_eq!((runs[0]["run"].as_str(), runs[1]["state"].as_str()), (Some("camera_measurement#1"), Some("stopped")));
+        // A client is told a line of each, and of one named its record once.
+        let listed = apply(&mut workbench, &mut host, "list_runs", json!({"node": "seamless_scan"})).unwrap();
+        assert_eq!(listed, json!({"runs": [{"run": "seamless_scan#1", "state": "stopped", "started_at": runs[1]["started_at"], "ended_at": runs[1]["ended_at"]}]}));
+        assert_eq!(apply(&mut workbench, &mut host, "get_run", json!({"run": "seamless_scan#1"})).unwrap()["record"]["status"], record["status"]);
     }
 
     /// A scan's device axes: the editor is offered the bench's tunable devices; a Start

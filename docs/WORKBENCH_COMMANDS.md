@@ -402,8 +402,8 @@ PLUGIN_PROTOCOL §8).
 | `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
-| `list_runs` | `node?`, `limit?` | `{runs: RunRow[]}` |
-| `get_run` | `run` | `RunRow` + `start` (start.json) + `record` (run.json) |
+| `list_runs` | `node?`, `limit?` | `{runs}`, those going on and the last 50 that ended: of each, `run`, `state`, when it started and ended, and its error's message |
+| `get_run` | `run` | `RunRow` + `record`: the run.json in its folder, until it has ended its start.json |
 | `read_layout` | `path` | what `load_layout` would produce (nodes, panels, notes), changing nothing |
 | `list_recipes` | `name?` | `{recipes: [...]}`, each v2 `zlc.experiment-recipe`'s name, title, description and requirements, or the one named with its defaults: the workbench's bundled recipes (`crates/zlc-workbench/recipes`, v2's trap_lifetime), a workspace `recipes/` one of the same name replacing it |
 

@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use zlc_bus::catalog::{GetState, ListSignals, StateSection};
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
-use zlc_core::rows;
+use zlc_core::rows::{self, line};
 use zlc_core::runtime::{PublicationKey, Runtime, SignalDescription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
@@ -202,20 +202,6 @@ fn panels(document: &Value) -> Vec<Value> {
     rows.extend(drawn.iter().filter(|row| !entries.iter().any(|entry| entry["panel"] == row["id"])).cloned());
     for form in rows.iter_mut().filter_map(|row| row[rows::FORM].as_object_mut()) { form.remove("axes"); }
     rows
-}
-
-/// What of a row `says` names, each where the row has it; what says nothing (none, no, an empty list) is left out.
-fn line(row: &Value, says: &[&str]) -> Value {
-    let nothing = |value: &Value| match value {
-        Value::Null => true, Value::Bool(yes) => !yes, Value::Number(_) => false,
-        Value::String(text) => text.is_empty(), Value::Array(items) => items.is_empty(), Value::Object(items) => items.is_empty(),
-    };
-    let mut told = json!({});
-    for at in says {
-        let Some(said) = row.pointer(at).filter(|said| !nothing(said)) else { continue };
-        *at.split('/').skip(1).fold(&mut told, |place, key| &mut place[key]) = said.clone();
-    }
-    told
 }
 
 /// What `get_state` answers of the state as it is held: the live document (`live`), each open Figure Viewer's by its
