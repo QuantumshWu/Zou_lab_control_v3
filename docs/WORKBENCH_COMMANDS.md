@@ -502,12 +502,15 @@ than when it was asked, of a run still to start too; once none comes by itself -
 what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. A wait is on
 the board that has the node it names, the live one or a Figure Viewer's, and is refused when none has it.
 
-A panel is not waited for. What a client reads of one (`get_panel_image`, `get_fit`, `save`) is of all the data there
-was of its signal when it asked, and of a run that has ended its last: it is answered once the panel has drawn them,
-or told why it does not (its error, a paused board, or after 30 s what is missing). So is `read_signal` of what a
-panel makes, a fit's parameter or a region's output, while the last of it, or the region or fit as it now is, is still
-to be made (`Runtime::standing`). A client's panel command is answered once all it makes is there: the picture, the
-fit, and the first answer of its region.
+A read is not waited for: it waits itself, for what is owed of its signal when it is asked (`Runtime::standing`). That
+is the first of a run that has been started, by its own Start or by that of what it is made of; and the last of what a
+panel makes, a fit's parameter or a region's output, or that of the region or fit as it now is. What a client reads of
+a panel (`get_panel_image`, `get_fit`, `save`) is besides of all the data there was of its signal when it asked, and of
+a run that has ended its last: it is answered once the panel has drawn them. After 30 s a read is told what is
+missing, and at once when a panel does not draw it (its error, a paused board). When the run started last is over with
+nothing of the signal published, what the run before left is given and the reply's `note` says so
+(`Runtime::passed_over`). A client's panel command is answered once all it makes is there: the picture, the fit, and
+the first answer of its region.
 
 ## 5. Who may change things (v2's model)
 

@@ -30,6 +30,9 @@ goes on after its Start: `wait {node, until}`. When a reply is lost, read the st
 never repeat a Start, Fire or Apply on a guess. `batch` runs steps you have already decided, in order, and stops at
 the first that did not come about.
 
+What you read is of the run started last. Asked before that has published anything, a read is answered once it has;
+when it ended without any, the reply's `note` says that what it gives is of the run before.
+
 Which experiment. `list_experiments` names the programs that run on this computer: `experiment` (its number), `kind`
 (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`, whether you may operate it or only
 look. Every other call but `guide` gives that number, `experiment`: the program it is for. No call starts a program.
@@ -209,9 +212,9 @@ x1], y: [y0, y1]}, facet_index: null}]}`; an image's area publishes `@logic/<pan
 screen.
 
 A panel is read (`get_panel_image`, `get_fit`, `save`) with all the data there is when you ask, and a command that
-changes one is answered once its picture, its fit and what its area publishes are there. Between a run's end or a
-`configure` and a read there is nothing to wait for. When the panel cannot show those data the read says why: a paused
-board draws nothing (`set_board {paused: false}`).
+changes one is answered once its picture, its fit and what its area publishes are there. Between a Start, a run's end
+or a `configure` and a read there is nothing to wait for. When the panel cannot show those data within 30 s the read
+says why: a run just started has published nothing yet; a paused board draws nothing (`set_board {paused: false}`).
 
 ## fit
 

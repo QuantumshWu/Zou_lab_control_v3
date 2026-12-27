@@ -239,13 +239,14 @@ fn valid_at(block: &DataBlock, rp: usize, cell: usize) -> bool {
 
 /// What a read of a signal names, and whether its run has ended: the latest publication of the live run, else of
 /// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it. Where a
-/// dataset is what is published (an opened Figure's), the latest publication is that. What a panel has still to make --
-/// the last of a run that has ended, or its region or fit as it now is -- is waited for.
+/// dataset is what is published (an opened Figure's), the latest publication is that. What is owed of it (`Standing::Owed`),
+/// by a run that was started, a processor or a panel, is waited for.
 fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String> {
     let name = asked.signal.as_str();
     let made = || runtime.standing(name) != Standing::Owed;
-    if asked.generation.is_none() && !made() && !runtime.watch_changes().and_then(|changes| changes.wait_until(Instant::now() + Timeout::default().0, made)).map_err(|error| error.to_string())? {
-        return Err(format!("{name} is still to be made: its panel has not drawn the last data (a paused board draws nothing: set_board {{paused: false}}), or has had none since its region or fit was changed"));
+    if asked.generation.is_none() && !made() {
+        runtime.watch_changes().and_then(|changes| changes.wait_until(Instant::now() + Timeout::default().0, made)).map_err(|error| error.to_string())?;
+        if let Some(missing) = crate::remote::owed(runtime, name) { return Err(missing); }
     }
     let candidates: Vec<_> = runtime.signals().into_iter().filter(|signal| signal.signal.as_ref() == name && signal.published).collect();
     let chosen = match asked.generation.as_deref() {
@@ -268,12 +269,14 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
 }
 
 /// What was read: which publication of which run, and what its axes and its value are.
-fn described(asked: &ReadSignal, read: &Read, sealed: bool, schema: &DatasetSchema) -> Value {
+fn described(runtime: &Runtime, asked: &ReadSignal, read: &Read, sealed: bool, schema: &DatasetSchema) -> Value {
     let key = read.key();
     let whole = asked.dataset == Some(true) || matches!(read.kind(), ReadKind::Canonical(_));
-    json!({"signal": asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
+    let mut said = json!({"signal": asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
         "scope": if whole { "dataset" } else { "publication" }, "sealed": sealed, "shape": schema.physical_shape(),
-        "schema": crate::remote::schema_json(schema)})
+        "schema": crate::remote::schema_json(schema)});
+    if let Some(note) = crate::remote::of_a_run_before(runtime, &asked.signal).filter(|_| asked.generation.is_none()) { said["note"] = json!(note); }
+    said
 }
 
 /// All of what a read names, in the new file `path` for a program, as a saved Figure's archive holds its data; what it
@@ -288,7 +291,7 @@ fn signal_file(runtime: &Runtime, asked: &ReadSignal, path: &Path) -> Result<Too
     let (read, sealed) = reading(runtime, asked)?;
     let written = zlc_plot::figure::write_data_file(&read, &asked.signal, path)
         .map_err(|error| if path.exists() { taken() } else { format!("{}: {}", asked.signal, error.message) })?;
-    let mut said = described(asked, &read, sealed, Source::of_read(&read)?.schema());
+    let mut said = described(runtime, asked, &read, sealed, Source::of_read(&read)?.schema());
     said["bytes"] = json!(std::fs::metadata(&written).map_err(|error| error.to_string())?.len());
     said["saved"] = json!([written.display().to_string()]);
     Ok(output(said))
@@ -363,7 +366,7 @@ pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<Too
             }
         }
     }
-    let mut said = described(&asked, &read, sealed, &schema);
+    let mut said = described(runtime, &asked, &read, sealed, &schema);
     for (key, value) in [("offset", json!(offset)), ("next_offset", json!((end < total).then_some(end))), ("total", json!(total)),
                          ("row_axes", json!(row_axes)), ("columns", Value::Object(columns)), ("rows", Value::Array(table))] { said[key] = value; }
     Ok(output(said))

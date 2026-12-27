@@ -474,6 +474,11 @@ fn listed(kind: &windows::Kind, viewers: &BTreeMap<u32, Viewer>) -> bool {
     match kind { windows::Kind::FigureViewer(number) => viewers.get(number).is_some_and(|viewer| !viewer.closing), _ => true }
 }
 
+/// The signal a panel goes on to show, on whichever board it is.
+fn followed<'a>(bindings: &'a panels::Panels, viewers: &'a BTreeMap<u32, Viewer>, panel: &str) -> Option<&'a str> {
+    std::iter::once(bindings).chain(viewers.values().map(|viewer| &viewer.bindings)).find_map(|set| set.follows(panel))
+}
+
 /// The state of each Figure Viewer the operator has, by its window.
 fn viewer_states(viewers: &BTreeMap<u32, Viewer>) -> Vec<(String, &Value)> {
     viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect()
@@ -1961,13 +1966,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::InvalidMessage(error)) => return Err(format!("Invalid UI command: {error}")),
                 Event::UserEvent(AppEvent::DerivationError(error)) => return Err(format!("Scientific derivation: {error}")),
                 Event::UserEvent(AppEvent::Remote(call)) => {
-                    let then = call.params["panel"].as_str().and_then(|panel| std::iter::once(&bindings).chain(viewers.values().map(|viewer| &viewer.bindings)).find_map(|set| set.follows(panel)))
-                        .and_then(|signal| runtime.newest(signal));
+                    let then = call.params["panel"].as_str().and_then(|panel| followed(&bindings, &viewers, panel)).and_then(|signal| runtime.newest(signal));
                     early.push(remote::Early::new(call, then));
                 }
                 Event::UserEvent(AppEvent::Answer(call)) => {
                     let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
                     if closing { answer(Err(CLOSING.into())); return Ok(()); }
+                    let note = call.params["panel"].as_str().filter(|_| remote::reads_a_panel(&call.name)).and_then(|panel| followed(&bindings, &viewers, panel))
+                        .and_then(|signal| remote::of_a_run_before(&runtime, signal));
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
@@ -2026,6 +2032,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                     let mut facts = shows.and_then(|shows| shows.shows.as_ref()).map_or_else(|| json!({}), |key| { let mut of = remote::publication(key); of["signal"] = json!(&*key.signal); of });
                                     for (key, value) in [("panel", json!(panel)), ("width", json!(front.width)), ("height", json!(front.height))] { facts[key] = value; }
                                     if let Some(error) = row.and_then(|row| row["error"].as_str()) { facts["error"] = json!(error); }
+                                    if let Some(note) = note { facts["note"] = json!(note); }
                                     // Encoded off this thread (pixels::off_thread).
                                     let (front, reply) = (front.clone(), call.reply.clone());
                                     pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::door::ToolOutput { png: Some(png), json: facts })); });
@@ -2045,7 +2052,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
                                 Ok(command) => {
-                                    remote_pending.ask(next_remote, &call);
+                                    remote_pending.ask(next_remote, &call, note);
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
                                 }
                                 Err(error) => answer(Err(error)),
@@ -2484,7 +2491,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 else if pulse_undrawn(call, &mut pulse) { Later("The pulse is still being drawn".into()) }
                 else if let Some((set, state, paused)) = board {
                     let still = worker_failed.as_deref().map(worker_stopped).or_else(|| paused.then(|| "the board is paused (set_board {paused: false})".to_owned()));
-                    match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| asked.reads_a_panel()), still) {
+                    match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| remote::reads_a_panel(&asked.call.name)), still) {
                         (None, _, None) => Later(format!("{panel} is still to be drawn the first time")),
                         (None, Some(_), Some(still)) => Never(format!("{panel} is not drawn: {still}")),
                         (Some(row), Some(signal), still) => {

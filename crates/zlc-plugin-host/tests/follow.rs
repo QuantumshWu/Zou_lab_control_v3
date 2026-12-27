@@ -6,7 +6,7 @@ mod support;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zlc_core::control::{Origin, SafeActions};
@@ -224,6 +224,43 @@ fn a_run_that_fails_at_once_holds_no_picture_of_its_source_back() {
     bench.followed();
     assert_eq!([doubled(&output, 1), doubled(&output, 1)], [shots(&first, 1), shots(&next, 1)]);
     assert_eq!(shown(&next), [[next.id()], [next.id()]]);
+}
+
+/// What it is to make is owed from its order on, and from the start of each run of its source, until that is there. A
+/// source run it makes nothing of leaves what it made before standing, and that is known not to be of the last.
+#[test]
+fn what_it_is_to_make_is_owed_from_its_order_on() {
+    use zlc_core::runtime::Standing::{Owed, Settled};
+    let Some(bench) = bench(|_| {}) else { return };
+    let standing = || (bench.runtime.standing(DOUBLED), bench.runtime.passed_over(DOUBLED).is_some());
+    let settled = || {
+        let changes = bench.runtime.watch_changes().unwrap();
+        assert!(changes.wait_until(Instant::now() + LONG, || standing().0 == Settled).unwrap());
+        let made = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap().generation;
+        let last = bench.runtime.read_latest(&made, DOUBLED).unwrap();
+        (last.event().parents[0].key.generation, bench.runtime.passed_over(DOUBLED).as_deref() == Some(DOUBLED))
+    };
+    let first = bench.end(bench.camera(1));
+    assert_eq!(standing(), (Settled, false), "nobody has been asked for it");
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!(standing(), (Owed, false), "of the run that stands");
+    assert_eq!(settled(), (first.id(), false));
+    // Its source is started again: from that on, whatever comes of it.
+    let started = bench.runtime.starting([FRAMES.into()]);
+    assert_eq!(standing(), (Owed, false));
+    let broken = bench.recorded(2, json!({"broken": true}));
+    drop(started);
+    bench.end(broken);
+    assert_eq!(standing().0, Owed);
+    assert_eq!(settled(), (first.id(), true));
+    let next = bench.end(bench.camera(1));
+    assert_eq!(standing(), (Owed, true), "of a run after that one again; what stands is what it was");
+    assert_eq!(settled(), (next.id(), false));
+    // A run of it alone that its plugin does not take is one that came to nothing, too.
+    bench.host.unfollow("doubler");
+    let refused = bench.host.start_run("doubler", RunRequest { prepared: Some("gone".into()), ..doubling() }).unwrap_err();
+    assert!(refused.message.contains("discarded"), "{refused}");
+    assert_eq!(settled(), (next.id(), true));
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes

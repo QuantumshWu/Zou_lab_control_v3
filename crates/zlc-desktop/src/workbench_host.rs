@@ -761,7 +761,10 @@ impl Plugins for Builtin {
         runs.lock().unwrap().starting.insert(run.run.clone(), false);
         let (node, ours, mut request) = (run.instance.clone(), run.run.clone(), self.run_request(run));
         let (prepared, folder) = (run.prepared.clone(), run.folder.clone());
+        // Known from here on, not from when the plugin host comes to it: whoever asked for it may read next.
+        let starting = self.0.borrow().host.as_ref().map(|host| host.starting(&request));
         let started = self.spawn("start", move |host| {
+            let _starting = starting;
             // A Task's directory is made here, before the plugin hears of the run: its artifacts live in it.
             let made = folder.as_ref().map(zlc_workbench::workspace::RunFolder::create).transpose()
                 .map_err(|error| zlc_plugin_host::CallError::new(zlc_plugin_host::ErrorKind::Failed, error));

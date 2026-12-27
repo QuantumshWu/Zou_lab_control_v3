@@ -33,9 +33,10 @@ pub struct Early { pub call: RemoteCall, pub then: Option<PublicationKey>, pub u
 
 impl Early {
     pub fn new(call: RemoteCall, then: Option<PublicationKey>) -> Self { Self { call, then, until: Instant::now() + Timeout::default().0 } }
-    /// Whether its answer is what a panel shows.
-    pub fn reads_a_panel(&self) -> bool { matches!(self.call.name.as_str(), "get_panel_image" | "get_fit" | "save") }
 }
+
+/// Whether what a call is answered with is what a panel shows.
+pub fn reads_a_panel(name: &str) -> bool { matches!(name, "get_panel_image" | "get_fit" | "save") }
 
 /// Whether a call is taken up now, later, or never; and why not now.
 #[derive(Debug, PartialEq)]
@@ -58,9 +59,22 @@ impl Shown<'_> {
             return Turn::Now;
         }
         if self.error.is_some() && !runtime.behind(signal, given.as_ref(), then) { return Turn::Never(format!("{panel} cannot show the newest of {signal}{}", why(self.error))); }
-        still.map_or_else(|| Turn::Later(format!("{panel} does not show yet what there was of {signal} when it was asked")),
+        still.map_or_else(|| Turn::Later(owed(runtime, signal).unwrap_or_else(|| format!("{panel} does not show yet what there was of {signal} when it was asked"))),
             |still| Turn::Never(format!("{panel} does not show the newest of {signal}: {still}")))
     }
+}
+
+/// What is missing of `signal` while something is owed of it (`Standing::Owed`), as who waited for that in vain is told.
+pub fn owed(runtime: &Runtime, signal: &str) -> Option<String> {
+    runtime.awaited(signal).map(|(awaited, source)| match source {
+        None => format!("A run that is to publish {awaited} was started and has published nothing of it yet (wait {{signal}} ends once it has)"),
+        Some(source) => format!("{awaited} is still to be made of the newest of {source}: its processor, or its panel, has not come to that (a paused board draws nothing: set_board {{paused: false}})"),
+    })
+}
+
+/// What is said beside the data of `signal` when they are not of the run started last.
+pub fn of_a_run_before(runtime: &Runtime, signal: &str) -> Option<String> {
+    runtime.passed_over(signal).map(|of| format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."))
 }
 
 /// What the application answers the call `name`, however long that takes: whoever asked decides how long to wait.
@@ -170,9 +184,9 @@ pub fn parameters(command: &Value) -> Value {
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
 /// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of. `jobs`: its jobs for
 /// the scientific worker that are not done yet, with all they make; `answer`: what it is told once they are. `change`:
-/// what it changes once it is done.
+/// what it changes once it is done. `note`: what is said beside what it reads (`of_a_run_before`).
 struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32>, jobs: u32, answer: Option<Result<ToolOutput, String>>,
-                 change: Option<Value> }
+                 change: Option<Value>, note: Option<String> }
 
 /// What clients have asked and are still to be answered, by request; and for the end of the turn, which of it was refused
 /// and what the last of it that was done has changed.
@@ -180,7 +194,7 @@ struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bo
 pub struct Asked { waiting: BTreeMap<u64, Pending>, pub refused: BTreeSet<u64>, pub changed: Option<Value> }
 
 impl Asked {
-    pub fn ask(&mut self, request: u64, call: &RemoteCall) { self.waiting.insert(request, pending(call)); }
+    pub fn ask(&mut self, request: u64, call: &RemoteCall, note: Option<String>) { self.waiting.insert(request, Pending { note, ..pending(call) }); }
     fn of(&mut self, command: &Value) -> Option<&mut Pending> { command["id"].as_u64().and_then(|request| self.waiting.get_mut(&request)) }
 
     /// A job of the command is done, with all it makes; `failed`: why something of that is not made.
@@ -329,7 +343,7 @@ fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
-        save: call.name == "save", viewer: None, jobs: 0, answer: None, change: None }
+        save: call.name == "save", viewer: None, jobs: 0, answer: None, change: None, note: None }
 }
 
 /// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries. Its first answer
@@ -337,7 +351,8 @@ fn pending(call: &RemoteCall) -> Pending {
 pub fn settle(accepted: &Value, asked: &mut Asked) {
     let Some(request) = accepted["request"].as_u64() else { return };
     let Some(entry) = asked.waiting.get_mut(&request) else { return };
-    let answer = answer(entry, accepted);
+    let mut answer = answer(entry, accepted);
+    if let (Ok(ToolOutput { json: Value::Object(said), .. }), Some(note)) = (&mut answer, &entry.note) { said.insert("note".into(), json!(note)); }
     let change = entry.change.take();
     if answer.is_err() { asked.refused.insert(request); } else if change.is_some() { asked.changed = change; }
     if answer.is_err() || entry.answer.is_none() { entry.answer = Some(answer); }
@@ -464,20 +479,20 @@ fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)])
     })
 }
 
-/// Whether no more of a signal comes until somebody starts something: what stands of it is its last, and who publishes
-/// it is at rest, or makes it of a signal of which no more comes. Nor does it of a signal nobody publishes (an opened
-/// Figure's).
+/// Whether no more of a signal comes until somebody starts something: what stands of it is its last, and so is what a
+/// panel is to make it of; and nobody on the way to it has been asked to start (its run is yet to be: the core knows of
+/// it from then on). Nor does more come of a signal nobody publishes (an opened Figure's).
 fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> bool {
-    let (mut signal, mut passed) = (signal, BTreeSet::new());
+    let (mut signal, mut passed, mut shown) = (signal, BTreeSet::new(), true);
     while passed.insert(signal) {
-        if runtime.standing(signal) != Standing::Settled { return false; }
-        signal = match publisher(signal, live, viewers) {
+        if shown && runtime.standing(signal) != Standing::Settled { return false; }
+        (signal, shown) = match publisher(signal, live, viewers) {
             None => return true,
-            Some(Publisher::Panel(shows)) => shows,
+            Some(Publisher::Panel(shows)) => (shows, true),
             Some(Publisher::Node(row)) => match row["phase"].as_str() {
                 Some("idle") => return true,
                 // Its row says what it follows; an edited one, what it is to follow.
-                Some("following") if row["edited"] != true => row["source_signal"].as_str().unwrap_or_default(),
+                Some("following") if row["edited"] != true => (row["source_signal"].as_str().unwrap_or_default(), false),
                 _ => return false,
             },
         };
@@ -562,7 +577,7 @@ mod tests {
     fn answer(save: bool, accepted: &Value) -> Result<Value, String> {
         let (reply, answers) = mpsc::channel();
         let mut asked = Asked::default();
-        asked.ask(7, &call(if save { "save" } else { "describe" }, json!({}), reply));
+        asked.ask(7, &call(if save { "save" } else { "describe" }, json!({}), reply), None);
         settle(accepted, &mut asked);
         answers.recv().unwrap().map(|output| output.json)
     }
@@ -710,7 +725,7 @@ mod tests {
         let mut asked = Asked::default();
         let mut ask = |request: u64, name: &str, viewer: Option<u32>| {
             let (reply, answers) = mpsc::channel();
-            asked.ask(request, &call(name, json!({}), reply));
+            asked.ask(request, &call(name, json!({}), reply), None);
             if let Some(number) = viewer { in_viewer(&mut asked, &json!({"id": request}), number); }
             answers
         };
@@ -744,7 +759,7 @@ mod tests {
         let shot = |ordinal: u64| { commit(&runtime, &run, FRAMES, &schema, ordinal); runtime.newest(FRAMES).unwrap() };
         let turn = |shows: Option<&PublicationKey>, given: Option<&PublicationKey>, error: Option<&str>, then: Option<&PublicationKey>, still: Option<&str>|
             Shown { panel: "panel-1", signal: FRAMES, shows, given, error, says: Some("Waiting for data") }.read(&runtime, then, still.map(str::to_owned));
-        assert_eq!(turn(None, None, None, None, None), Now, "there is nothing to show yet");
+        assert!(matches!(turn(None, None, None, None, None), Later(why) if why == owed(&runtime, FRAMES).unwrap()), "its first is owed");
         let (first, second) = (shot(0), shot(1));
         assert_eq!(turn(Some(&first), Some(&first), None, Some(&first), None), Now, "the second came after it was asked");
         assert!(matches!(turn(Some(&first), Some(&first), None, Some(&second), None), Later(why) if why == "panel-1 does not show yet what there was of @logic/camera/frames when it was asked"));
@@ -762,8 +777,20 @@ mod tests {
         let shown = |signal: &str, shows: &PublicationKey, then: Option<&PublicationKey>|
             Shown { panel: "panel-1", signal, shows: Some(shows), given: Some(shows), error: None, says: Some("Waiting for data") }.read(&runtime, then, None);
         assert!(matches!(shown("@logic/other/frames", &second, runtime.newest("@logic/other/frames").as_ref()), Later(_)));
-        begin("@logic/third/frames");
         assert_eq!(shown("@logic/third/frames", &second, None), Never("panel-1 shows nothing of @logic/third/frames yet: Waiting for data".into()));
+        // Asked after its node was started: what it shows is of the run before, until that one has published or is over.
+        let last = runtime.newest(FRAMES).unwrap();
+        let started = runtime.starting([FRAMES.into()]);
+        assert!(matches!(turn(Some(&last), Some(&last), None, Some(&last), None),
+            Later(why) if why == "A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {signal} ends once it has)"));
+        assert_eq!(of_a_run_before(&runtime, FRAMES), None);
+        drop(started);
+        assert_eq!(turn(Some(&last), Some(&last), None, Some(&last), None), Now);
+        assert_eq!(of_a_run_before(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this is of the run before."));
+        let next = begin(FRAMES);
+        commit(&runtime, &next, FRAMES, &schema, 0);
+        assert!(matches!(turn(Some(&last), Some(&last), None, Some(&last), None), Later(_)));
+        assert_eq!(of_a_run_before(&runtime, FRAMES), None);
     }
 
     /// A command is answered once all that its jobs make is made -- a Figure opened takes two -- by its first answer; that
@@ -773,7 +800,7 @@ mod tests {
         let mut asked = Asked::default();
         let ask = |asked: &mut Asked, request: u64, name: &str, jobs: u32| {
             let (reply, answers) = mpsc::channel();
-            asked.ask(request, &call(name, json!({"panel": "panel-1"}), reply));
+            asked.ask(request, &call(name, json!({"panel": "panel-1"}), reply), (name == "configure").then(|| "of the run before".into()));
             for _ in 0..jobs { works(asked, &json!({"id": request})); }
             answers
         };
@@ -784,7 +811,7 @@ mod tests {
         settle(&done(1, Value::Null), &mut asked);
         assert!(moved.try_recv().is_err(), "its region's values are still to come");
         asked.made(1, None);
-        assert_eq!(moved.try_recv().unwrap().unwrap().json, row);
+        assert_eq!(moved.try_recv().unwrap().unwrap().json, json!({"panels": row["panels"], "note": "of the run before"}), "and what is to be said beside it");
         // Read, then drawn: what the second makes is waited for too.
         works(&mut asked, &json!({"id": 2}));
         asked.made(2, None);
@@ -810,7 +837,7 @@ mod tests {
     fn what_a_client_last_changed_is_what_has_been_done() {
         let (mut asked, (reply, _answers)) = (Asked::default(), mpsc::channel());
         for (request, name) in [(1, "start_node"), (2, "set_board"), (3, "open")] {
-            asked.ask(request, &call(name, json!({}), reply.clone()));
+            asked.ask(request, &call(name, json!({}), reply.clone()), None);
             changes(&mut asked, &json!({"id": request}), json!(name));
         }
         assert_eq!(asked.changed.take(), None);
@@ -929,7 +956,7 @@ mod tests {
         let answer = |name: &str, params: Value, new: Option<&str>, accepted: &Value| {
             let (reply, answers) = mpsc::channel();
             let mut asked = Asked::default();
-            asked.ask(7, &call(name, params, reply));
+            asked.ask(7, &call(name, params, reply), None);
             if let Some(panel) = new { makes(&mut asked, &json!({"id": 7}), panel); }
             settle(accepted, &mut asked);
             answers.recv().unwrap().unwrap().json

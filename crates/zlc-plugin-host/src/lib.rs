@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
-    ReadMode, RunRecord, Runtime, RuntimeError, Start, Storage, Subscription};
+    ReadMode, RunRecord, Runtime, RuntimeError, Start, Starting, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
 pub use blocks::{Lend, Registry};
@@ -341,6 +341,11 @@ pub struct RunRequest {
     pub record_devices: bool,
 }
 
+impl RunRequest {
+    /// The signals it is to publish.
+    fn signals(&self) -> impl Iterator<Item = Arc<str>> + '_ { self.outputs.values().map(|signal| signal.as_str().into()) }
+}
+
 struct OutputState { signal: Arc<str>, schema: Arc<DatasetSchema>, finite: bool, chunk: Option<Arc<DatasetSchema>> }
 
 struct RunState {
@@ -350,6 +355,8 @@ struct RunState {
     /// The arguments of `devices` it only reads.
     reads: std::collections::BTreeSet<String>,
     signals: BTreeMap<String, String>,
+    /// Until it has a generation: it was started, and is to have one.
+    starting: Option<Starting>,
     generation: Option<Generation>,
     fed: Fed,
     outputs: HashMap<String, OutputState>,
@@ -999,13 +1006,15 @@ impl PluginHost {
     /// prepared for it is the first one's. Waits for no plugin.
     pub fn follow(&self, instance: &str, mut request: RunRequest) -> Result<u64, CallError> {
         let inner = &self.inner;
+        let starting = self.starting(&request);
         let descriptor = inner.node_type(instance)?;
         if !descriptor.is_processor() { return Err(CallError::new(ErrorKind::Invalid, format!("{instance} is not a processor, which alone follows a source"))); }
         let following = inner.follow_source(descriptor.active_input(&request.values), request.source_signal.as_deref(), Start::Replay)?;
+        following.runs.makes(request.signals());
         let order = inner.state.lock().unwrap().ticket();
         self.redirect(instance, Some((order, request.prepared.take())))?;
         let (weak, name) = (Arc::downgrade(inner), instance.to_owned());
-        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following));
+        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following, starting));
         if let Err(error) = spawned { self.unfollow(instance); return Err(CallError::from(error.to_string())); }
         Ok(order)
     }
@@ -1040,9 +1049,14 @@ impl PluginHost {
     /// The current operator name; run.begin freezes it into that run's record.
     pub fn set_node_name(&self, instance: &str, name: &str) { self.inner.state.lock().unwrap().names.insert(instance.to_owned(), name.to_owned()); }
 
+    /// A run of this request is started: from now on what stands of its signals is of the run before
+    /// (`Runtime::starting`). To be held until `start_run`, which says so itself, has returned.
+    pub fn starting(&self, request: &RunRequest) -> Starting { self.inner.runtime.starting(request.signals()) }
+
     /// Start one run of a node instance, claiming its devices; returns the run id.
     pub fn start_run(&self, instance: &str, request: RunRequest) -> Result<String, CallError> {
         let inner = &self.inner;
+        let starting = self.starting(&request);
         let descriptor = inner.node_type(instance)?;
         let input = descriptor.active_input(&request.values);
         let signal = request.source_signal.as_deref();
@@ -1068,7 +1082,7 @@ impl PluginHost {
             if core { fed.follower = Some(taken.ticket()); fed.core_input = Some(Arc::new(Mutex::new(taken))); } else { exact = Some(taken); }
         }
         let run = uuid::Uuid::new_v4().to_string();
-        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed, true)?;
+        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, starting, fed, true)?;
         if let Err(error) = inner.start(instance, &run, &process, devices, &request) {
             // The refusal says its end.
             if let Some(ended) = inner.end_run(instance, &run, "failed", &json!({"error": error.message})) { inner.told(instance, &ended.run); }
@@ -1761,6 +1775,7 @@ impl Inner {
         }.map_err(|error| CallError::from(error.to_string()))?;
         let id = generation.id().as_uuid().to_string();
         run.generation = Some(generation);
+        run.starting = None;
         run.outputs = outputs;
         Ok(json!({"generation": id}))
     }
@@ -2091,7 +2106,7 @@ impl Inner {
 
     /// Admit `run` as the one `instance` is in, with the devices it claims, all under one lock: the process to
     /// start it in (`start`) and what that is told of its devices. `announced`: the application knows of it.
-    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, fed: Fed, announced: bool) -> Result<(Arc<PluginProcess>, Value), CallError> {
+    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, starting: Starting, fed: Fed, announced: bool) -> Result<(Arc<PluginProcess>, Value), CallError> {
         let entry = state.instances.get(instance).ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not open")))?;
         if entry.run.is_some() { return Err(CallError::new(ErrorKind::Refused, format!("{instance} is already running"))); }
         let process = entry.serving.process().cloned().ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not a node of this core")))?;
@@ -2112,7 +2127,7 @@ impl Inner {
             state.instances.get_mut(device).unwrap().claims.push((run.to_owned(), !request.shared.contains(argument)));
         }
         state.instances.get_mut(instance).unwrap().run = Some(RunState { id: run.to_owned(), origin: request.origin.clone(),
-            devices: request.devices.clone(), reads: request.reads.clone(), signals: request.outputs.clone(), generation: None, fed, outputs: HashMap::new(),
+            devices: request.devices.clone(), reads: request.reads.clone(), signals: request.outputs.clone(), starting: Some(starting), generation: None, fed, outputs: HashMap::new(),
             histories: Vec::new(), apparatus: None, stop: RunStop(Arc::default()), lifecycle: lifecycle::RunLifecycle::default(), resources: Default::default(), announced });
         state.untold.insert(instance.to_owned(), run.to_owned());
         Ok((process, Value::Object(devices)))
@@ -2170,9 +2185,10 @@ const FEED_SLICE: Duration = Duration::from_millis(250);
 /// A following processor's runs ([`PluginHost::follow`]), one for each run of its source that has anything to
 /// evaluate, in the order those began, for as long as its order stands. The core keeps each of its source's
 /// from the first event (`Runtime::follow`), so none is short however late the processor comes to it. What a
-/// run that failed left of its source's goes with it.
-fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following) {
+/// run that failed left of its source's goes with it. `starting`: the first, of the source's run that stands.
+fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following, starting: Starting) {
     let mut next: Option<Source> = None;
+    let mut first = following.standing.is_some().then_some(starting);
     while let Some(inner) = weak.upgrade() {
         if !inner.state.lock().unwrap().follows(instance, order) { break; }
         let Some(source) = &next else {
@@ -2180,7 +2196,7 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
             match following.next(FEED_SLICE) { Ok(run) => next = run, Err(_) => break }
             continue;
         };
-        match source.begun(FEED_SLICE) { None => continue, Some(false) => { next = None; continue; } Some(true) => {} }
+        match source.begun(FEED_SLICE) { None => continue, Some(false) => { (next, first) = (None, None); continue; } Some(true) => {} }
         // It begins once the end of the last has been told and it is open: the application opens one
         // lost with its process again, and nothing is begun in it meanwhile.
         let run = uuid::Uuid::new_v4().to_string();
@@ -2190,7 +2206,8 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
                 && (state.untold.contains_key(instance) || state.instances.get(instance).is_none_or(|entry| entry.serving.gone()))).unwrap();
             if waited.timed_out() || !state.follows(instance, order) { continue; }
             request.prepared = state.take_prepared(instance, order);
-            Inner::enter(&mut state, instance, &run, &request, source.fed(request.source_signal.as_deref()), false)
+            let starting = first.take().unwrap_or_else(|| inner.runtime.starting(request.signals()));
+            Inner::enter(&mut state, instance, &run, &request, starting, source.fed(request.source_signal.as_deref()), false)
         };
         (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone() });
         if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }

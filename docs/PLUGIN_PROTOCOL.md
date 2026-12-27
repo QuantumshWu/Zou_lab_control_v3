@@ -588,6 +588,13 @@ latest as declared.
   costs an event. A run that fails ends alone. A node lost with its process goes
   on, once the application has opened it again, with the runs its source began
   after the one it was lost in.
+- A run is known to the core from its start, not from its `run.begin`, which comes with
+  its first data (`PluginHost::starting`, which the application calls as it hands a
+  Start on; `Runtime::starting`): what stands of the signals it is to publish is of the
+  run before, and is told apart (`Standing::Owed`). So is what a processor is to make
+  while its source is still to have it (`Follower::makes`). A run that is over with
+  nothing published leaves the one before standing, and known as that
+  (`Runtime::passed_over`) until the next.
 
 Each delivery is the request `run.deliver {run, kind: "data", inputs:
 {member: read}, anchor, schemas?, run_records?, refs_reset?}`. A delivery's read is a `runtime.read` answer
