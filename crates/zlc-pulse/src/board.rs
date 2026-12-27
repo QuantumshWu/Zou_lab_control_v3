@@ -703,17 +703,18 @@ impl Board {
         match &self.link { Link::Virtual(board) => Ok(board.streamer.applied()), Link::Remote(client) => client.applied() }
     }
 
-    /// SAFE, then let the connection go. A `ConnectionError`: it had gone, so that nobody could be told to make the board
-    /// safe, and what this application fired last may still play.
+    /// SAFE, then let the connection go. Its error says what may still play there, where anything may: the board did not go
+    /// safe, or (a `ConnectionError`) the connection had gone before, so that nobody could be told to make it so.
     pub fn close(&self) -> Result<()> {
         let closed = self.ending(|| match &self.link {
             Link::Virtual(board) => { let _ = board.safe(); board.streamer.close() }
             Link::Remote(client) => client.close(),
         });
-        match closed {
-            Err(error) if error.kind == Kind::Connection => self.last_fire().and_then(|last| last.lost()).map_or(Ok(()), |lost| Err(Error::new(Kind::Connection, lost))),
-            closed => closed,
-        }
+        closed.or_else(|error| match self.last_fire().and_then(|last| last.lost()) {
+            Some(lost) => Err(Error::new(error.kind, lost)),
+            None if error.kind == Kind::Connection => Ok(()),
+            None => Err(error),
+        })
     }
 }
 

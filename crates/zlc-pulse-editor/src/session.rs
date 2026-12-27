@@ -218,11 +218,12 @@ fn drive(board: &Arc<Board>, program: Arc<CompiledProgram>, source: Arc<Sequence
     Ok(fired)
 }
 
-/// Let `board` go: what may still play there, where its connection had gone before it could be told to stop.
+/// Let `board` go: what went wrong with that, and what may still play there.
 fn let_go(board: &Board) -> Option<String> {
-    let left = board.close().err().filter(|error| error.kind == Kind::Connection)?.message;
-    Some(format!("The previous board was let go, but {left}. If its pulse server still runs, that drives the board safe when a client disconnects; if it \
-                  does not, THAT SEQUENCE IS STILL PLAYING and the board must be stopped another way."))
+    let left = board.close().err()?.message;
+    let plays = if board.playing() == Some(true) { " Its pulse server makes it safe once a client disconnects, if it still runs and can; if not, THAT SEQUENCE IS \
+                                                    STILL PLAYING and the board must be stopped another way." } else { "" };
+    Some(format!("The previous board was let go, but {left}.{plays}"))
 }
 
 /// The table words of what a scan loaded: each axis in its own decimals,

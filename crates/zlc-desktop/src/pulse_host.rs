@@ -1333,9 +1333,10 @@ impl PulseHost {
         let plugins = self.desk.plugins();
         self.desk.device_lane().run(move || {
             let (left, error) = match board.map_or(Ok(()), |board| board.close()) {
-                // Its connection had gone: the device is let go all the same, and what may still play there is said.
-                Err(error) if error.kind == zlc_pulse::Kind::Connection => (Some(error.message), None),
-                closed => (None, closed.err().map(|error| error.message)),
+                // Its connection had gone, and the device is let go all the same, or nobody is told how it closed: what may
+                // still play there is said here.
+                Err(error) if !closed || error.kind == zlc_pulse::Kind::Connection => (Some(error.message), None),
+                done => (None, done.err().map(|error| error.message)),
             };
             if let Some(left) = left { post(PulseEvent::Log { instance: instance.clone(), line: stamped(&format!("ZLC CLOSED: {left}")) }); }
             if let Some(served) = given.child { served.end(); }

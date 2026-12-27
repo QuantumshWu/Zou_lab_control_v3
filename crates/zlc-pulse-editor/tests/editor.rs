@@ -6,6 +6,10 @@ use zlc_pulse_editor::editor::{Deployed, Editor};
 use zlc_pulse::board::{Board, Fate, Fired};
 use zlc_pulse_editor::session::{Job, Outcome};
 
+#[path = "../../zlc-pulse/tests/line/mod.rs"]
+mod line;
+use line::Line;
+
 fn args(value: Value) -> Map<String, Value> { value.as_object().cloned().unwrap() }
 
 /// The host's lanes, run here one after another.
@@ -230,17 +234,28 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
         let state = editor.state();
         assert_eq!((&state["board"]["firing"], &state["summary"], editor.drives()), (&json!(false), &json!("Stopped"), false), "{repeats}");
     }
-    // The board of a server that goes away while it plays.
     let board = Board::virtual_board(None).unwrap();
     let geometry = board.description().geometry;
-    let memory = std::sync::Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&geometry, false, false).unwrap());
-    let streamer = zlc_pulse::device::PulseStreamer::new(memory, geometry, board.description().clock_hz, board.description().target.clone()).unwrap();
+    let line = std::sync::Arc::new(Line::new(zlc_pulse::transport::MemoryRegisterTransport::new(&geometry, false, false).unwrap()));
+    let streamer = zlc_pulse::device::PulseStreamer::new(line.clone(), geometry, board.description().clock_hz, board.description().target.clone()).unwrap();
     streamer.open().unwrap();
     let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
     server.start().unwrap();
-    command(&mut editor, "pulse_connect", json!({"mode": "remote", "endpoint": server.address().to_string()}));
-    command(&mut editor, "pulse_fire", json!({}));
-    assert!(editor.drives(), "its pulse plays");
+    let playing = |editor: &mut Editor| {
+        command(editor, "pulse_connect", json!({"mode": "remote", "endpoint": server.address().to_string()}));
+        command(editor, "pulse_fire", json!({}));
+        assert!(editor.drives(), "its pulse plays");
+    };
+    // A board that does not stop as it is let go.
+    playing(&mut editor);
+    line.safe_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    command(&mut editor, "pulse_connect", json!({"mode": "virtual"}));
+    let (kind, text) = said(&mut editor);
+    assert!(kind == "warning" && text.starts_with("The previous board was let go, but FIRE ") && text.contains(" may still play: ")
+            && text.contains("the board did not go safe: ") && text.contains("STILL PLAYING"), "{kind} {text}");
+    line.safe_lost.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The board of a server that goes away while it plays.
+    playing(&mut editor);
     server.close();
     ended(&mut editor);
     let (kind, text) = said(&mut editor);

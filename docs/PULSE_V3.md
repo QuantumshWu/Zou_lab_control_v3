@@ -197,9 +197,10 @@ the report `status: unread`, with why in `fault`: nothing was said of a failure,
 it may still play. Nothing new is sent to that board until it is known to have ended,
 made safe by a Stop, by its server or by connecting again; it no longer keeps the
 editor's hold on the sequencer, so that it can be reconnected. A LOAD or a FIRE that fails leaves the board safe (`Board::cleared`),
-and says so where it did not. So does a board that is let go (`Board::close`) when its
-connection had gone before: nobody could tell it to stop. The editor says it when it
-connects elsewhere, and a device in its log when it is closed.
+and says so where it did not. So does a board that is let go (`Board::close`), also when its
+connection had gone before and nobody could tell it to stop. The editor says it when it
+connects elsewhere, and a device when it is closed: in its row, or in its log where the
+connection had gone and nothing is held any more.
 
 ## SAFE
 

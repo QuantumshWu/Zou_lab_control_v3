@@ -368,7 +368,12 @@ fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe(
     assert_eq!((board.playing(), line.board.status(), server.streamer().snapshot().firing), (Some(false), 0, false));
     let next = command_id(&fire().unwrap());
     assert_eq!((last(&board), schedule()), (Some((Some(next), Fate::Playing)), ("playing".to_owned(), Some(next.into()))));
-    board.close().unwrap();
+    // Nor does one end that the board is let go with and that does not stop.
+    line.safe_lost.store(true, Ordering::SeqCst);
+    let left = board.close().unwrap_err();
+    assert!(left.message.starts_with(&format!("FIRE {next} could not be followed to its end and may still play: ")) && left.message.contains("the board did not go safe: "), "{}", left.message);
+    assert_ne!(left.kind, zlc_pulse::Kind::Connection);
+    assert_eq!((board.playing(), line.board.status()), (Some(true), STATUS_RUNNING));
     server.close();
 }
 
