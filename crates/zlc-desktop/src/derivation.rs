@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(stands(),(both(4,true),Settled));
         // The next run, which ends after its last shot is answered: no other picture need come.
         let second=panel.begin();
-        assert_eq!(stands(),(both(4,true),Open),"the one before stands until the next is made");
+        assert_eq!(stands(),(both(4,true),Owed),"the one before stands until the next is made");
         panel.fit(&panel.shot(&second,1));
         panel.runtime.seal(&second,json!({})).unwrap();
         assert_eq!(stands(),(both(1,true),Settled));
