@@ -1111,7 +1111,8 @@ impl RemotePulseStreamer {
                 None => return Err(Error::new(Kind::Connection, "invalid Pulse completion response")),
             }
             let result = answer.get("result").cloned().unwrap_or(Json::Null);
-            let report = match result.get("report") { None | Some(Json::Null) => None, Some(report) => Some(report_from_remote(report)?) };
+            let report = result.get("report").filter(|report| !report.is_null()).map(report_from_remote).transpose()
+                .map_err(|error| Error::new(Kind::Connection, format!("the pulse server's completion reply could not be read: {}", error.message)))?;
             let Some(pending) = result.get("pending").and_then(Json::as_bool) else { return Err(Error::new(Kind::Connection, "invalid Pulse completion result")) };
             if report.as_ref().is_some_and(|report| command_id.is_some_and(|id| report.command_id != id)) {
                 return Err(Error::new(Kind::Connection, "Pulse completion belongs to another FIRE"));
