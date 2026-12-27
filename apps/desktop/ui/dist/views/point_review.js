@@ -188,8 +188,8 @@ class PointReview {
     }
 }
 /** The review's window (`?window=review&node=<node>`): the run's current
- * point-selection request, reviewed until it is answered or gone; then the
- * window asks to be closed. */
+ * point-selection request. The host opens it with the request and closes it
+ * once that is answered or gone. */
 class ReviewWindow {
     ctx;
     board;
@@ -199,7 +199,6 @@ class ReviewWindow {
     windowTitle = "Point review";
     root = element("div", "window review-window");
     review = null;
-    closing = false;
     waiting = element("p", "note", "Waiting for the run's review…");
     constructor(ctx, board, node) {
         this.ctx = ctx;
@@ -210,12 +209,8 @@ class ReviewWindow {
     update(_state) {
         const row = this.ctx.latest.logic?.find(item => item.node_id === this.node);
         const request = row?.run?.request ?? null;
-        if (!row || request?.kind !== "point-selection") {
-            // Answered here, over MCP, or the run is over: the window goes.
-            if (this.review && !this.closing)
-                this.close();
+        if (!row || request?.kind !== "point-selection")
             return;
-        }
         if (this.review?.request !== request.request) {
             const view = new PointReview({ board: this.board, latest: () => this.ctx.latest, send: (command, feedback) => this.ctx.transport.send(command, feedback) }, row, request, excluded => this.answer(row, request, excluded));
             this.review = { request: request.request, view };
@@ -230,11 +225,6 @@ class ReviewWindow {
     answer(row, request, excluded) {
         this.ctx.transport.send({ action: "answer_request", node: row.node_id, request: request.request,
             response: excluded ? { excluded_point_ids: excluded } : null }, excluded ? "Continuing the run…" : "Stopping the run…");
-        this.close();
-    }
-    close() {
-        this.closing = true;
-        this.ctx.transport.send({ action: "close_point_review", node: this.node });
     }
 }
 export const reviewWindow = (board, node) => (ctx) => new ReviewWindow(ctx, board, node);

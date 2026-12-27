@@ -194,15 +194,14 @@ class PointReview {
 }
 
 /** The review's window (`?window=review&node=<node>`): the run's current
- * point-selection request, reviewed until it is answered or gone; then the
- * window asks to be closed. */
+ * point-selection request. The host opens it with the request and closes it
+ * once that is answered or gone. */
 class ReviewWindow implements View {
   readonly key = "review";
   readonly title = "Point review";
   readonly windowTitle = "Point review";
   readonly root = element("div", "window review-window");
   private review: { request: string; view: PointReview } | null = null;
-  private closing = false;
   private waiting = element("p", "note", "Waiting for the run's review…");
 
   constructor(private ctx: ViewContext, private board: PanelBoard, private node: string) { this.root.append(this.waiting); }
@@ -210,11 +209,7 @@ class ReviewWindow implements View {
   update(_state: State): void {
     const row = (this.ctx.latest.logic as LogicRow[] | undefined)?.find(item => item.node_id === this.node);
     const request = (row?.run as RunRow | null | undefined)?.request ?? null;
-    if (!row || request?.kind !== "point-selection") {
-      // Answered here, over MCP, or the run is over: the window goes.
-      if (this.review && !this.closing) this.close();
-      return;
-    }
+    if (!row || request?.kind !== "point-selection") return;
     if (this.review?.request !== request.request) {
       const view = new PointReview({ board: this.board, latest: () => this.ctx.latest, send: (command, feedback) => this.ctx.transport.send(command, feedback) },
         row, request, excluded => this.answer(row, request, excluded));
@@ -232,12 +227,6 @@ class ReviewWindow implements View {
   private answer(row: LogicRow, request: Request, excluded: string[] | null): void {
     this.ctx.transport.send({ action: "answer_request", node: row.node_id, request: request.request,
       response: excluded ? { excluded_point_ids: excluded } : null }, excluded ? "Continuing the run…" : "Stopping the run…");
-    this.close();
-  }
-
-  private close(): void {
-    this.closing = true;
-    this.ctx.transport.send({ action: "close_point_review", node: this.node });
   }
 }
 

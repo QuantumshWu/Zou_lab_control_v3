@@ -134,11 +134,11 @@ from saved frames, set `frame_source` to `saved` and `saved_frames_path` to the 
 that saved frames: it then uses no camera or sequencer.
 
 During site review the run carries `request` (`kind: "point-selection"`, payload `points` as `[id, label,
-x, y]`, `wait {node, until: "request"}` returns then). Look at the review picture (`get_window_image` of
-its window, named in `get_state windows`, or the run's figures) and answer
-`answer_request {node, request, response: {excluded_point_ids: [...]}}` ([] keeps every site);
-`response: null` stops the run. A `manual-axis` request asks the operator to move something by hand: answer
-it once the operator says it is done.
+x, y]`, `wait {node, until: "request"}` returns then). Look at the review picture, its points drawn
+(`get_panel_image {panel: "review-<node>"}`), and answer `answer_request {node, request, response:
+{excluded_point_ids: [...]}}` ([] keeps every site); `response: null` stops the run. A `manual-axis` request
+asks the operator to move something by hand, and is answered by the operator at the window: a client can only
+stop the run.
 
 ## processing
 

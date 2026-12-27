@@ -50,8 +50,6 @@ export class TaskConsoleView {
     editFocus = null;
     addRequest = null;
     requests = new Map();
-    /** The point reviews already asked of the host: one window each. */
-    reviewsAsked = new Set();
     kindsSignature = "";
     constructor(ctx, board) {
         this.ctx = ctx;
@@ -416,11 +414,9 @@ export class TaskConsoleView {
             }
         if (!request || this.requests.has(request.request))
             return;
-        // A point review is a window of its own (v2 opened its review window), not a card here.
-        if (request.kind === "point-selection") {
-            this.pointReview(row, request);
+        // A point review is a window of its own (point_review.ts), which the host opens, not a card here.
+        if (request.kind === "point-selection")
             return;
-        }
         const dialog = new Dialog(request.title || "The run asks");
         this.requests.set(request.request, dialog);
         if (request.message)
@@ -464,13 +460,6 @@ export class TaskConsoleView {
             const proceed = answer === "continue";
             this.send({ action: "answer_request", node: row.node_id, request: request.request, response: proceed ? {} : null }, proceed ? "Continuing the run…" : "Stopping the run…");
         });
-    }
-    /** v2 PointReviewView for a point-selection request: its own window (point_review.ts), asked of the host once. */
-    pointReview(row, request) {
-        if (this.reviewsAsked.has(request.request))
-            return;
-        this.reviewsAsked.add(request.request);
-        this.send({ action: "open_point_review", node: row.node_id, request: request.request }, "Opening the review…");
     }
 }
 export const taskConsole = (board) => (ctx) => new TaskConsoleView(ctx, board);

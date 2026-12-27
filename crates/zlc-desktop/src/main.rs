@@ -390,6 +390,12 @@ fn undrawn(call: &remote::RemoteCall, bindings: &panels::Panels, accepted: &Valu
         && (bindings.has(panel) || viewers.values().any(|viewer| viewer.bindings.has(panel))))
 }
 
+/// The nodes whose runs ask for their points to be reviewed, and the request of each.
+fn point_reviews(accepted: &Value) -> BTreeMap<String, String> {
+    accepted["logic"].as_array().into_iter().flatten().filter(|row| row["run"]["request"]["kind"] == "point-selection")
+        .filter_map(|row| Some((row["node_id"].as_str()?.to_owned(), row["run"]["request"]["request"].as_str()?.to_owned()))).collect()
+}
+
 fn shows_panel(accepted: &Value, viewers: &BTreeMap<u32, Viewer>, panel: &Value) -> bool {
     std::iter::once(accepted).chain(viewers.values().map(|viewer| &viewer.state))
         .any(|state| state["panels"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == *panel)))
@@ -867,6 +873,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // The plugin types are known, or never will be (no plugin host, a Pulse Editor alone).
     let mut types_known = plugins.is_err() || matches!(mode, Mode::PulseEditor(_));
     let mut waiters: Vec<remote::Waiter> = Vec::new();
+    // The point reviews open, by node: the request each is of.
+    let mut reviews: BTreeMap<String, String> = Default::default();
     let mut latest_fronts: std::collections::BTreeMap<String, science::Front> = Default::default();
     let mut next_remote = remote::FIRST_REMOTE_REQUEST;
     // Whoever started it and reads its output knows it is up.
@@ -942,14 +950,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             return Ok(());
                         }
-                        // Closing a review rejects it, as v2's dialog did: the run is told Stop, then it goes.
+                        // Closing a review rejects it, as v2's dialog did: the run is told Stop, and its review goes with its request.
                         Some(windows::Kind::Review(node)) => {
-                            let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node.as_str()))
-                                .map(|row| row["run"]["request"]["request"].clone()).unwrap_or(Value::Null);
-                            if !request.is_null() {
+                            if let Some(request) = reviews.get(&node) {
                                 let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "answer_request", "node": node, "request": request, "response": null}) });
                             }
-                            let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "close_point_review", "node": node}) });
                             return Ok(());
                         }
                         // Devices and TaskConsole close the experiment (v2 close guards).
@@ -1476,19 +1481,22 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
                             .map(|row| row["run"]["request"].clone()).filter(|request| request["kind"] == "point-selection" && request["request"] == command["request"])
                             .ok_or_else(|| format!("{node} asks no such point review"))?;
-                        // A request naming its image and its points is drawn; one without is reviewed by its list.
-                        if let (Some(output), Some(points)) = (request["payload"]["output_name"].as_str().filter(|name| !name.is_empty()), request["payload"]["points"].as_array()) {
-                            let points = points.iter().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
-                                .collect::<Option<Vec<_>>>().ok_or("A review point is [id, label, x, y]")?;
-                            let panel = bindings.review(&runtime, node, &format!("@logic/{node}/{output}"), points)?;
-                            // v2's review plot: an Image panel at the 4x4 preset.
-                            pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
-                        }
+                        // A request naming its image and its points is drawn; one without, or not drawn, is reviewed by its list.
+                        let drawn = match (request["payload"]["output_name"].as_str().filter(|name| !name.is_empty()), request["payload"]["points"].as_array()) {
+                            (Some(output), Some(points)) => points.iter().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
+                                .collect::<Option<Vec<_>>>().ok_or_else(|| "A review point is [id, label, x, y]".to_owned())
+                                .and_then(|points| bindings.review(&runtime, node, &format!("@logic/{node}/{output}"), points)).map(|panel| {
+                                    // v2's review plot: an Image panel at the 4x4 preset.
+                                    pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
+                                }),
+                            _ => Ok(()),
+                        };
                         // v2's review window: a screen fit titled with the request's words; the others wait for it.
                         let kind = windows::Kind::Review(node.to_owned());
                         windows.show(&kind, target)?;
                         windows.set_title(&kind, request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review"));
                         windows.set_modal(&kind, true);
+                        drawn?;
                         command = json!({"id": command["id"], "action": "sync_panels"});
                     }
                     if action == "close_point_review" {
@@ -2364,6 +2372,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             initialized = now;
             let shown = if now { windows.show(&windows::Kind::TaskConsole, target) } else { windows.hide(&windows::Kind::TaskConsole); windows.show(&windows::Kind::Devices, target) };
             if let Err(error) = shown { eprintln!("{}", json!({"type":"desktop-error","error":error})); }
+        }
+        // A run's point review is open from when it asks until it is answered or over, whether or not there are windows.
+        let asked = point_reviews(&accepted);
+        if asked != reviews && !closing {
+            let gone = reviews.keys().filter(|node| !asked.contains_key(*node)).map(|node| json!({"id": 0, "action": "close_point_review", "node": node}));
+            let new = asked.iter().filter(|(node, request)| reviews.get(*node) != Some(request)).map(|(node, request)| json!({"id": 0, "action": "open_point_review", "node": node, "request": request}));
+            for command in gone.chain(new) { let _ = self_proxy.send_event(AppEvent::Command { window: None, command }); }
+            reviews = asked;
         }
         for kind in windows.kinds().cloned().collect::<Vec<_>>() {
             if let windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::Editor(_, device) = &kind {
