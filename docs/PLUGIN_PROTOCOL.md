@@ -622,9 +622,11 @@ delivery waits (v2's follow processor). After the last event of its source's run
 `kind: "sealed"` completes the run (it fails if nothing was delivered) and
 `"retired"` stops it (that run was taken away: replaced by another, or withdrawn);
 `"failed"` fails it with the core's reason. A finite source that has sealed is
-delivered whole, once, then `sealed` (v2's frozen processor): each member is its
-run's complete dataset (`segments` as placed), its own `canonical_schema` with
-`cell_origin` (0, 0); a sealed live source delivers its current event.
+delivered whole, once, then `sealed` (v2's frozen processor): each member is the
+stretch of its run's dataset that the run got over (`segments` as placed in it), at its
+`cell_origin` in the `canonical_schema` as an event is. Of a run that took all it set out
+to take that is all of the dataset, its own `canonical_schema` at (0, 0). A sealed live
+source delivers its current event.
 
 A source may publish its whole dataset anew each time (`Storage::Snapshot`): what a
 panel's area or fit makes of a finite run does, and a saved Figure's data, once. Each

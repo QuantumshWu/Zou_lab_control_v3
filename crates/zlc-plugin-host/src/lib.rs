@@ -40,6 +40,7 @@ use zlc_core::control::{Origin, SafeActions, public_instance};
 use zlc_core::dataset::DataBlock;
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
     ReadMode, RunRecord, Runtime, RuntimeError, Seen, Start, Starting, Storage, Subscription};
+use zlc_core::restrict::{Indices, SelectedIndices, restricted_schema};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 use zlc_core::store::Snapshot;
 
@@ -1974,9 +1975,12 @@ impl Inner {
     /// One read for plugin `holder`, leased until the plugin releases it (§6).
     /// A finite event also states its run's canonical schema and its placement.
     /// With `refs` (a run's deliveries) each schema and the source run's record are named by
-    /// number, and the lineage is left out (the SDK makes no `Read` of a delivery).
+    /// number, the lineage is left out (the SDK makes no `Read` of a delivery), and the dataset of
+    /// a finite run is the stretch of it the run got over, placed as an event is: a processor has
+    /// nothing to work out for what was never taken.
     fn encode_read(&self, holder: u32, read: Read, mut refs: Option<&mut RunRefs>) -> Result<Value, CallError> {
         let registry = &self.registry;
+        let delivered = refs.is_some();
         let encode = |origin: [usize; 2], block: &zlc_core::dataset::DataBlock| -> Result<Value, String> {
             Ok(json!({"origin": origin, "extent": [block.schema().domain(DomainRole::Repeat).size(), block.schema().domain(DomainRole::Point).size()],
                       "data": wire::encode_block(block, registry, holder)?}))
@@ -1987,6 +1991,7 @@ impl Inner {
             None => target[field] = wire::schema_tree(schema),
         };
         let mut placement = Value::Null;
+        let mut schema = read.schema().clone();
         let (segments, window) = match read.kind() {
             ReadKind::Event(event) => {
                 let data = event.data().expect("event read has data");
@@ -2000,9 +2005,14 @@ impl Inner {
             ReadKind::Canonical(event) => {
                 let snapshot = event.canonical().expect("canonical read");
                 // The whole dataset is its own canonical placement.
-                placement = json!({"cell_origin": [0, 0]});
+                let mut first = [0, 0];
+                if let Some((from, end)) = snapshot.reached().filter(|_| delivered && event.storage() == Storage::Finite) {
+                    let rows = SelectedIndices::rows(&schema, Indices::Range(from[0], end[0]), Indices::Range(from[1], end[1]));
+                    (first, schema) = (from, restricted_schema(&schema, &rows).map_err(|error| error.to_string())?);
+                }
+                placement = json!({"cell_origin": first});
                 name_schema(&mut placement, "canonical_schema", snapshot.schema());
-                (snapshot.segments().map(|segment| encode(segment.origin(), segment.data())).collect::<Result<Vec<_>, _>>()?,
+                (snapshot.segments().map(|segment| encode([segment.origin()[0] - first[0], segment.origin()[1] - first[1]], segment.data())).collect::<Result<Vec<_>, _>>()?,
                  snapshot.window().map_or(Value::Null, |(start, latest)| json!([start, latest])))
             }
             ReadKind::Window(window) => {
@@ -2019,7 +2029,7 @@ impl Inner {
         let anchor = read.anchor();
         let mut answer = json!({"key": key_json(read.key()), "window": window,
             "segments": segments, "metadata": anchor.event().metadata, "placement": placement});
-        name_schema(&mut answer, "schema", read.schema());
+        name_schema(&mut answer, "schema", &schema);
         match refs {
             Some(refs) => answer["run_record_ref"] = json!(refs.record(anchor.run())),
             None => {

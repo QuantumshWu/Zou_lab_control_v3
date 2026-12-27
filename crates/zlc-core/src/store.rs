@@ -91,6 +91,12 @@ impl Snapshot {
     pub fn payload_bytes(&self) -> usize { self.payload_bytes }
     /// Counts at the last committed Point coordinate, frozen with this prefix.
     pub fn repeat_counts(&self) -> &[usize] { &self.repeat_counts }
+    /// The stretch of its Repeat and Point rows that everything placed in it lies in: the first row
+    /// of each and the one after the last (None: nothing is).
+    pub fn reached(&self) -> Option<([usize; 2], [usize; 2])> {
+        self.segments().map(|at| (at.origin, [at.origin[0] + at.extent[0], at.origin[1] + at.extent[1]]))
+            .reduce(|(first, end), (from, to)| ([first[0].min(from[0]), first[1].min(from[1])], [end[0].max(to[0]), end[1].max(to[1])]))
+    }
 
     /// Whether it holds the same data as `other` in the same places (`DataBlock::same_data`).
     pub fn same_data(&self, other: &Self) -> bool {

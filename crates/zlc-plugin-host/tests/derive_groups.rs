@@ -300,6 +300,48 @@ fn groups_of_a_dataset_published_whole_again_are_answered_anew() {
     host.shutdown();
 }
 
+/// Of a run that was stopped early a processor started afterwards is given what the run got over, and what it makes
+/// of that stands where a processor that ran beside it would have put it.
+#[test]
+fn a_run_that_was_stopped_early_is_worked_out_as_far_as_it_got() {
+    let Some((host, runtime, events)) = host() else { return };
+    let source = "@logic/scan/counts";
+    let axis = |name: &str, len: usize| Axis::new(name.into(), name.into(), name.into(), Coordinates::Index { origin: 0, len }, None, None, None, None).unwrap();
+    let schema = |repeats: usize, points: usize| DatasetSchema::new(Domain::dense(vec![repeats], vec![axis("repeat", repeats)]).unwrap(),
+        Domain::dense(vec![points], vec![axis("point", points)]).unwrap(), Domain::dense(vec![2], vec![axis("site", 2)]).unwrap(),
+        ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+    // Three shots of a thousand, each of the first two points of four.
+    let scan = runtime.begin("scan", vec![Declaration { signal: source.into(), schema: schema(1000, 4), storage: Storage::Finite }], json!({})).unwrap();
+    for shot in 0..3 {
+        let values = [0.0, 1.0, 2.0, 3.0].map(|value| shot as f64 * 10.0 + value).to_vec();
+        let data = DataBlock::new(schema(1, 2), OwnedBuffer::from_vec(values).into(), Validity::Uniform(true), None).unwrap();
+        runtime.commit(&scan, &Bundle { inputs: vec![Input::Event { signal: source.into(), ordinal: shot as u64, data, origin: Some([shot, 0]), shot_time: None }],
+            metadata: json!({}), parents: vec![] }).unwrap();
+    }
+    runtime.seal(&scan, json!({"reason": "operator stop"})).unwrap();
+    let variables = json!([
+        {"name": "shots", "terms": [{"of": "counts"}], "statistic": "mean", "over": ["site"]},
+        {"name": "pairs", "terms": [{"of": "counts"}], "statistic": "mean", "over": ["repeat", "site"], "by": "repeat", "every": 2},
+    ]);
+    let outputs = [("shots", "@logic/after/shots"), ("pairs", "@logic/after/pairs")];
+    host.open("after", "derive", json!({}), json!({})).unwrap();
+    let after = host.start_run("after", request(json!({"variables": variables}), Some(source), &outputs)).unwrap();
+    await_end(&events, &[&after]);
+
+    let rows = |schema: &DatasetSchema| [DomainRole::Repeat, DomainRole::Point].map(|role| schema.domain(role).size());
+    let shots = runtime.read_latest(&published(&runtime, "@logic/after/shots").generation, "@logic/after/shots").unwrap();
+    let block = shots.data().expect("one event of all the shots taken");
+    assert_eq!(rows(block.schema()), [3, 2]);
+    close(&floats(block.values()), &[0.5, 2.5, 10.5, 12.5, 20.5, 22.5]);
+    let pairs = runtime.read_latest(&published(&runtime, "@logic/after/pairs").generation, "@logic/after/pairs").unwrap();
+    let dataset = pairs.canonical().expect("a finite dataset");
+    assert_eq!(rows(dataset.schema()), [500, 4], "placed in what the run set out to take");
+    let mut placed: Vec<_> = dataset.segments().map(|at| (at.origin(), floats(at.data().values())[..2].to_vec())).collect();
+    placed.sort_by_key(|(origin, _)| *origin);
+    assert_eq!(placed, [([0, 0], vec![5.5, 7.5]), ([1, 0], vec![20.5, 22.5])]);
+    host.shutdown();
+}
+
 /// A slow clock on a running source: the signal is known from the first delivery, the source
 /// stays live on a board beside it, and each closed group shows.
 #[test]
