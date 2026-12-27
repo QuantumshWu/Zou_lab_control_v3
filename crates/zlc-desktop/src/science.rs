@@ -4,7 +4,7 @@
 //! interpreter is involved.
 use std::{collections::{BTreeMap,BTreeSet,HashSet}, sync::{Arc,Mutex,mpsc}};
 use serde_json::{Value,json};
-use zlc_core::runtime::{EventIdentity,Read,ReadKind,PublicationKey,Runtime};
+use zlc_core::runtime::{EventIdentity,Read,ReadKind,Runtime,Seen};
 use zlc_plot::configuration::resolve::Defaults;
 use zlc_plot::document::{error_text,FigureDocument};
 use zlc_plot::figure::{read_document,ArchiveSaver};
@@ -53,8 +53,8 @@ pub struct Completion {
     pub action:String,
     pub decision:Option<mpsc::Sender<PresentationDecision>>,
     /// The publication each panel now shows, and the one it was given to show by this job.
-    pub shown: Vec<(String,PublicationKey)>,
-    pub given: Vec<(String,PublicationKey)>,
+    pub shown: Vec<(String,Seen)>,
+    pub given: Vec<(String,Seen)>,
     pub cohorts:Vec<Vec<String>>,
     pub imported:Option<DecodedArchive>,
     pub result: Result<(Value, BTreeMap<String, Front>), String>,
@@ -90,7 +90,7 @@ pub use zlc_plot::host::panels::split_form;
 
 /// What a job comes to beside its answer: what Completion says of it, and what is to be made of it.
 #[derive(Default)]
-struct Outcome { shown: Vec<(String,PublicationKey)>, given: Vec<(String,PublicationKey)>, cohorts: Vec<Vec<String>>, effects: Vec<Effect> }
+struct Outcome { shown: Vec<(String,Seen)>, given: Vec<(String,Seen)>, cohorts: Vec<Vec<String>>, effects: Vec<Effect> }
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>,drawing:Option<Drawing>}
 
@@ -264,9 +264,9 @@ impl Science {
         }
         for (panel,read) in &execution.presented {
             crate::trace::point("job.presented_source",||json!({"job":job.ticket,"panel":panel,"source":crate::trace::key(read.read.key())}));
-            outcome.shown.push((panel.clone(),read.read.key().clone()));
+            outcome.shown.push((panel.clone(),read.read.anchor().seen()));
         }
-        outcome.given.extend(execution.given.iter().map(|(panel,read)|(panel.clone(),read.read.key().clone())));
+        outcome.given.extend(execution.given.iter().map(|(panel,read)|(panel.clone(),read.read.anchor().seen())));
         for effect in execution.effects {
             if let Effect::Roi{panel,source,..}|Effect::Fit{panel,source,..}=&effect {
                 if job.inputs.iter().find(|input|input.panel==*panel).is_some_and(|input|input.signal!=source.read.key().signal) {

@@ -39,13 +39,18 @@ fn request(values: Value, source: Option<&str>, outputs: &[(&str, &str)]) -> Run
         outputs: outputs.iter().map(|(name, signal)| ((*name).to_owned(), (*signal).to_owned())).collect(), record_devices: false }
 }
 
-fn published(runtime: &Runtime, signal: &str) -> SignalDescription {
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// What comes by itself, once it has.
+fn awaited<T>(what: &str, seconds: u64, come: impl Fn() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
-        if let Some(item) = runtime.signals().into_iter().rev().find(|item| &*item.signal == signal && item.published) { return item; }
-        assert!(Instant::now() < deadline, "{signal} was not published");
+        if let Some(come) = come() { return come; }
+        assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn published(runtime: &Runtime, signal: &str) -> SignalDescription {
+    awaited(&format!("{signal} was not published"), 30, || runtime.signals().into_iter().rev().find(|item| &*item.signal == signal && item.published))
 }
 
 fn await_end(events: &mpsc::Receiver<HostEvent>, wanted: &[&str]) {
@@ -284,9 +289,7 @@ fn groups_of_a_dataset_published_whole_again_are_answered_anew() {
     host.start_run("groups", request(json!({"variables": variables}), Some(source), &[("a", made)])).unwrap();
     for (repeats, want) in [(1, [Some(0.0), Some(0.5), None, None]), (3, [Some(5.0), Some(5.5), Some(20.0), Some(20.5)]), (4, [Some(5.0), Some(5.5), Some(25.0), Some(25.5)])] {
         if repeats > 1 { publish(repeats); }
-        let changes = runtime.watch_changes().unwrap();
-        let answered = || runtime.newest(made).is_some_and(|key| key.ordinal == Some(repeats as u64));
-        assert!(changes.wait_until(Instant::now() + Duration::from_secs(30), answered).unwrap(), "{repeats} repeats were not answered");
+        awaited(&format!("{repeats} repeats were not answered"), 30, || runtime.newest(made).filter(|key| key.ordinal == Some(repeats as u64)));
         let run = runtime.signals().into_iter().find(|item| &*item.signal == made).unwrap().generation;
         let latest = runtime.read_latest(&run, made).unwrap();
         assert_eq!((latest.storage(), latest.canonical().unwrap().segment_count(), latest.canonical().unwrap().holes()), (Storage::Snapshot, 1, 0));
@@ -310,12 +313,7 @@ fn a_group_on_a_running_source_holds_no_board_back() {
     host.open("groups", "derive", json!({}), json!({})).unwrap();
     let groups = host.start_run("groups", request(json!({"variables": variables}), Some(source), &[("a", "@logic/groups/a")])).unwrap();
     // Declared before its first group closes, six events on.
-    let until = Instant::now() + Duration::from_secs(5);
-    let signal = loop {
-        if let Some(found) = runtime.signals().into_iter().find(|item| &*item.signal == "@logic/groups/a") { break found; }
-        assert!(Instant::now() < until, "not declared");
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let signal = awaited("not declared", 5, || runtime.signals().into_iter().find(|item| &*item.signal == "@logic/groups/a"));
     let requests = [(scan.generation.clone(), std::sync::Arc::<str>::from(source), None), (signal.generation.clone(), std::sync::Arc::<str>::from("@logic/groups/a"), None)];
     let mut front = Front::default();
     let (mut behind, mut reads, mut groups_seen) = (0, 0, std::collections::BTreeSet::new());

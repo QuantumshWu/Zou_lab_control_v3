@@ -5,8 +5,8 @@ v2 reference: `packages/zlc_workbench/src/zlc_workbench/apps/mcp.py` (the endpoi
 with a JSON Schema, a read/control class (a client that may only look has the read class) and a one-line purpose.
 The windows and AI clients send the same commands; how a client's reach the program is in
 [the desktop's README](../apps/desktop/README.md#ai-clients). `zlc-mcp` answers four of them itself: `guide` and
-`list_experiments`, and `wait_for` and `batch` by calls of the program. `list_files`, `read_file`, `read_signal` and
-`plot_catalog` are answered off the window's turn.
+`list_experiments`, and `wait_for` and `batch` by calls of the program. `list_files`, `read_file` and `plot_catalog` are
+answered off the window's turn; what `read_signal` reads is held on it, and told off it.
 
 Status: **present** (v3 had it when the two were compared), **added** (for this), **different** (deliberately not as in
 v2, with the reason).

@@ -499,17 +499,19 @@ without `overwrite: true` is refused naming every file there.
 that node's run reaches it (immediately if it already has) with its `RunRow`, and with
 `reached` false once it has ended otherwise or asks the operator. `wait {signal}` answers when the signal has data newer
 than when it was asked, of a run still to start too; once none comes by itself -- the node that publishes it, or
-what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. A wait is on
+what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. So it does when
+a panel is to make it as it draws and draws nothing (a paused board); the reply's `note` says which. A wait is on
 the board that has the node it names, the live one or a Figure Viewer's, and is refused when none has it.
 
-A read is not waited for: it waits itself, for what is owed of its signal when it is asked (`Runtime::standing`). That
-is the first of a run that has been started, by its own Start or by that of what it is made of; and the last of what a
-panel makes, a fit's parameter or a region's output, or that of the region or fit as it now is. What a client reads of
-a panel (`get_panel_image`, `get_fit`, `save`) is besides of all the data there was of its signal when it asked, and of
-a run that has ended its last: it is answered once the panel has drawn them. After 30 s a read is told what is
-missing, and at once when a panel does not draw it (its error, a paused board). When the run started last is over with
-nothing of the signal published, what the run before left is given and the reply's `note` says so
-(`Runtime::passed_over`). A client's panel command is answered once all it makes is there: the picture, the fit, and
+A read is not waited for: `read_signal`, and what a client reads of a panel (`get_panel_image`, `get_fit`, `save`), is
+answered once it can be of all there was of its signal as it was asked (`Runtime::moment`, `Runtime::behind`): the panel
+has drawn that. It is what stood of the signal then; or, where something was owed (`Runtime::standing`), that: the first
+of a run that had been started, by its own Start or by that of what it is made of; and what a processor or a panel had
+still to make of what there was, a fit's parameter or a region's output, to its end. What is started after a read was
+asked holds it up no more, and what is of that is given as soon as there is any. After 30 s a read is told what is
+missing and how what stands is read, and at once when a panel does not draw it (its error, a paused board). When the run
+started last is over with nothing of the signal published, what the run before left is given and the reply's `note` says
+so (`Runtime::passed_over`). A client's panel command is answered once all it makes is there: the picture, the fit, and
 the first answer of its region.
 
 ## 5. Who may change things (v2's model)

@@ -284,8 +284,11 @@ fn what_it_is_to_make_is_owed_from_its_order_on() {
     let Some(bench) = bench(|_| {}) else { return };
     let standing = || (bench.runtime.standing(DOUBLED), bench.runtime.passed_over(DOUBLED).is_some());
     let settled = || {
-        let changes = bench.runtime.watch_changes().unwrap();
-        assert!(changes.wait_until(Instant::now() + LONG, || standing().0 == Settled).unwrap());
+        let until = Instant::now() + LONG;
+        while standing().0 != Settled {
+            assert!(Instant::now() < until, "nothing was made of the last");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let made = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap().generation;
         let last = bench.runtime.read_latest(&made, DOUBLED).unwrap();
         (last.event().parents[0].key.generation, bench.runtime.passed_over(DOUBLED).as_deref() == Some(DOUBLED))

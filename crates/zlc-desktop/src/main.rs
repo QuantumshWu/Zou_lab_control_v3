@@ -45,7 +45,7 @@ use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilde
 use wry::WebContext;
 use zlc_bus::catalog::StateSection;
 use zlc_core::rows::FORM;
-use zlc_core::runtime::{PublicationKey, Runtime};
+use zlc_core::runtime::{Runtime, Seen};
 use reply::Reply;
 
 /// `window`: the page a command came from (None: a remote client or the host itself).
@@ -118,7 +118,7 @@ struct Candidate { data: Arc<archive::MountedArchive>, bindings: panels::Panels,
 /// What a panel's drawing has come to: its picture, the publication that is of, and the one it was last given to show,
 /// which it may not have been able to.
 #[derive(Default)]
-struct Drawn { front: Option<science::Front>, shows: Option<PublicationKey>, given: Option<PublicationKey> }
+struct Drawn { front: Option<science::Front>, shows: Option<Seen>, given: Option<Seen> }
 
 /// One Figure Viewer's document (v2: one window per opened Figure), numbered
 /// as its window is: its panels (`figure-<n>-<k>`), its accepted state and its archive.
@@ -908,7 +908,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let root = workbench.workspace().root.clone();
     let kind = match mode { Mode::Experiment => zlc_bus::door::Kind::Experiment, Mode::FigureViewer(_) => zlc_bus::door::Kind::FigureViewer, Mode::PulseEditor(_) => zlc_bus::door::Kind::PulseEditor };
     remote::open_door(kind, move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
-        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), clients_operate.clone(), ending.clone(), root.clone(), runtime.clone())?;
+        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), clients_operate.clone(), ending.clone(), root.clone())?;
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
@@ -1758,7 +1758,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let current_authorities = bindings.authorities();
                     let mut stale: BTreeSet<_> = completion.authorities.iter().filter_map(|(panel,authority)|
                         (!*authority.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
-                            && !completion.shown.iter().any(|(id,key)|id==panel && bindings.accepts_source(panel,key)))
+                            && !completion.shown.iter().any(|(id,seen)|id==panel && bindings.accepts_source(panel,&seen.key)))
                             .then(||panel.clone())).collect();
                     let stale_targets:BTreeSet<_>=completion.intents.iter().filter_map(|(panel,authority)|
                         (!*authority.lock().unwrap_or_else(|poisoned|poisoned.into_inner())).then(||panel.clone())).collect();
@@ -1917,8 +1917,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             drawn.retain(|id, _| ids.contains(id) || other.contains(id));
                             for (id, front) in &fronts { drawn.entry(id.clone()).or_default().front = Some(front.clone()); }
                             let taken = |id: &String| ids.contains(id) && !stale.contains(id) && !stale_targets.contains(id) && completion.authorities.contains_key(id);
-                            for (id, key) in completion.shown.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().shows = Some(key); }
-                            for (id, key) in completion.given.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().given = Some(key); }
+                            for (id, seen) in completion.shown.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().shows = Some(seen); }
+                            for (id, seen) in completion.given.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().given = Some(seen); }
                             if in_viewer {
                                 *accepted = state;
                                 viewer_message(accepted, reply, |message| { remote::settle(message, &mut remote_pending); windows.send_to(&windows::Kind::FigureViewer(document), message) })?;
@@ -1966,7 +1966,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::InvalidMessage(error)) => return Err(format!("Invalid UI command: {error}")),
                 Event::UserEvent(AppEvent::DerivationError(error)) => return Err(format!("Scientific derivation: {error}")),
                 Event::UserEvent(AppEvent::Remote(call)) => {
-                    let then = call.params["panel"].as_str().and_then(|panel| followed(&bindings, &viewers, panel)).and_then(|signal| runtime.newest(signal));
+                    // The signal it reads, or that the panel it names shows.
+                    let of = call.params["panel"].as_str().map_or_else(|| call.params["signal"].as_str(), |panel| followed(&bindings, &viewers, panel));
+                    let then = of.map(|signal| runtime.moment(signal)).unwrap_or_default();
                     early.push(remote::Early::new(call, then));
                 }
                 Event::UserEvent(AppEvent::Answer(call)) => {
@@ -2029,7 +2031,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             match picture {
                                 Ok(front) => {
                                     // Which data it is of (the open pulse's is of none), and what of it could not be drawn.
-                                    let mut facts = shows.and_then(|shows| shows.shows.as_ref()).map_or_else(|| json!({}), |key| { let mut of = remote::publication(key); of["signal"] = json!(&*key.signal); of });
+                                    let mut facts = shows.and_then(|shows| shows.shows.as_ref()).map_or_else(|| json!({}), |seen| { let mut of = remote::publication(&seen.key); of["signal"] = json!(&*seen.key.signal); of });
                                     for (key, value) in [("panel", json!(panel)), ("width", json!(front.width)), ("height", json!(front.height))] { facts[key] = value; }
                                     if let Some(error) = row.and_then(|row| row["error"].as_str()) { facts["error"] = json!(error); }
                                     if let Some(note) = note { facts["note"] = json!(note); }
@@ -2479,25 +2481,38 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
         }
+        // Why a panel draws nothing more by itself, if it does not.
+        let rests = |panel: &str| worker_failed.as_deref().map(worker_stopped)
+            .or_else(|| (workbench.paused() && bindings.has(panel)).then(|| "the board is paused (set_board {paused: false})".to_owned()));
         // A client's call is taken up once what it is of is there: the plugin types read, the pulse or its panel drawn, and
-        // what is read of a panel with all the data there was as it was asked.
+        // what is read of a signal, or of a panel, with all there was of it as it was asked.
         for asked in std::mem::take(&mut early) {
             use remote::Turn::{Later, Never, Now};
             let (call, panel) = (&asked.call, asked.call.params["panel"].as_str().unwrap_or_default());
-            let board = std::iter::once((&bindings, &accepted, workbench.paused())).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| (&viewer.bindings, &viewer.state, false)))
-                .find(|(set, ..)| set.has(panel));
+            let board = std::iter::once((&bindings, &accepted)).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| (&viewer.bindings, &viewer.state)))
+                .find(|(set, _)| set.has(panel));
             let turn = if closing { Now }
+                else if call.name == "read_signal" {
+                    match remote::taken(&runtime, &call.params, &asked.then, &rests) {
+                        // Its numbers are told of what is held, off this thread and no picture's (pixels::off_thread): there may be many.
+                        Ok(taken) => {
+                            let (root, reply) = (root.clone(), call.reply.clone());
+                            let _ = std::thread::Builder::new().name("zlc-read".into()).spawn(move || { let _ = reply.send(taken.told(&root)); });
+                            continue;
+                        }
+                        Err(turn) => turn,
+                    }
+                }
                 else if !types_known && zlc_workbench::Workbench::handles(&call.name) { Later("The plugin types are still being read".into()) }
                 else if pulse_undrawn(call, &mut pulse) { Later("The pulse is still being drawn".into()) }
-                else if let Some((set, state, paused)) = board {
-                    let still = worker_failed.as_deref().map(worker_stopped).or_else(|| paused.then(|| "the board is paused (set_board {paused: false})".to_owned()));
-                    match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| remote::reads_a_panel(&asked.call.name)), still) {
+                else if let Some((set, state)) = board {
+                    match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| remote::reads_a_panel(&call.name)), rests(panel)) {
                         (None, _, None) => Later(format!("{panel} is still to be drawn the first time")),
                         (None, Some(_), Some(still)) => Never(format!("{panel} is not drawn: {still}")),
-                        (Some(row), Some(signal), still) => {
+                        (Some(row), Some(signal), _) => {
                             let of = drawn.get(panel);
                             remote::Shown { panel, signal, shows: of.and_then(|of| of.shows.as_ref()), given: of.and_then(|of| of.given.as_ref()),
-                                            error: row["error"].as_str(), says: row["message"].as_str() }.read(&runtime, asked.then.as_ref(), still)
+                                            error: row["error"].as_str(), says: row["message"].as_str() }.read(&runtime, &asked.then, &rests)
                         }
                         _ => Now,
                     }
@@ -2508,7 +2523,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Later(why) | Never(why) => { let _ = asked.call.reply.send(Err(why)); }
             }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now()); }
+        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now(), &rests); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {

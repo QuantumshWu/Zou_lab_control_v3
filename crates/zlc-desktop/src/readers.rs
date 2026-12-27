@@ -1,20 +1,20 @@
 //! What remote clients read without the window's turn: the workspace's files
-//! (confined to the workspace, v2 `lab_files`/`lab_artifact`), a published
-//! signal's numbers (v2 `lab_signal`: a page of them to look at, or all of them
-//! in a file for a program) and what plots can do (v2 `lab_catalog`'s plot
-//! section). Each answer comes from the file system, the Runtime or the plot
-//! crate's own tables; nothing here changes the instrument.
+//! (confined to the workspace, v2 `lab_files`/`lab_artifact`), what plots can do
+//! (v2 `lab_catalog`'s plot section), and the numbers of a published signal (v2
+//! `lab_signal`: a page of them to look at, or all of them in a file for a
+//! program) once the window's turn has taken what they are of (`remote::taken`).
+//! Each answer comes from the file system, the Runtime or the plot crate's own
+//! tables; nothing here changes the instrument.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::{ReadSignal, Timeout};
+use zlc_bus::catalog::ReadSignal;
 use zlc_bus::door::ToolOutput;
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::restrict::Source;
-use zlc_core::runtime::{Read, ReadKind, Runtime, Standing, Storage};
+use zlc_core::runtime::{Publication, Read, ReadKind, Runtime, SignalDescription, Storage};
 use zlc_core::schema::{Axis, Coordinate, DatasetSchema, DomainRole, ValidityContract};
 use zlc_core::AnyBuffer;
 
@@ -237,75 +237,87 @@ fn valid_at(block: &DataBlock, rp: usize, cell: usize) -> bool {
     }
 }
 
-/// What a read of a signal names, and whether its run has ended: the latest publication of the live run, else of
-/// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it. Where a
-/// dataset is what is published (an opened Figure's), the latest publication is that. What is owed of it (`Standing::Owed`),
-/// by a run that was started, a processor or a panel, is waited for.
-fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String> {
-    let name = asked.signal.as_str();
-    let made = || runtime.standing(name) != Standing::Owed;
-    if asked.generation.is_none() && !made() {
-        runtime.watch_changes().and_then(|changes| changes.wait_until(Instant::now() + Timeout::default().0, made)).map_err(|error| error.to_string())?;
-        if let Some(missing) = crate::remote::owed(runtime, name) { return Err(missing); }
+/// What a client asks of a signal, or why that is to be had of none.
+pub fn asked(params: &Value) -> Result<ReadSignal, String> {
+    let mut asked: ReadSignal = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    if let Some(path) = &asked.path {
+        if asked.offset.is_some() || asked.limit.is_some() { return Err("offset and limit are for a page of the numbers; path writes all of them".into()); }
+        if !Path::new(path).extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("npz")) {
+            return Err(format!("A signal's data is written as a NumPy archive: {path} does not end in .npz"));
+        }
     }
-    let candidates: Vec<_> = runtime.signals().into_iter().filter(|signal| signal.signal.as_ref() == name && signal.published).collect();
-    let chosen = match asked.generation.as_deref() {
-        Some(generation) => candidates.into_iter().find(|signal| signal.generation.id().as_uuid().to_string() == generation)
-            .ok_or("This signal's run is no longer that generation; read the current one before using this result")?,
-        None => candidates.iter().position(|signal| !signal.sealed).or(candidates.len().checked_sub(1))
-            .map(|index| candidates.into_iter().nth(index).expect("index"))
-            .ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?,
-    };
-    let latest = runtime.read_latest(&chosen.generation, name).map_err(|error| format!("{name}: {error}"))?;
-    let whole = asked.dataset == Some(true);
-    let read = if !whole { Read::from_event(latest.clone()) }
-        else if latest.canonical().is_some() { Read::from_canonical(latest.clone()) }
-        else if chosen.retained_events > 1 {
-            Read::from_window(runtime.read_window(&chosen.generation, name, chosen.retained_events).map_err(|error| format!("{name}: {error}"))?)
-        } else if latest.storage() == Storage::Latest {
-            return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
-        } else { Read::from_event(latest.clone()) };
-    Ok((read, chosen.sealed))
+    asked.limit = Some(page(params, "limit", 500, 1..=2000)? as u64);
+    Ok(asked)
 }
 
-/// What was read: which publication of which run, and what its axes and its value are.
-fn described(runtime: &Runtime, asked: &ReadSignal, read: &Read, sealed: bool, schema: &DatasetSchema) -> Value {
-    let key = read.key();
-    let whole = asked.dataset == Some(true) || matches!(read.kind(), ReadKind::Canonical(_));
-    let mut said = json!({"signal": asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
-        "scope": if whole { "dataset" } else { "publication" }, "sealed": sealed, "shape": schema.physical_shape(),
+/// The run that publishes the signal, only `generation` where that is named, and its latest publication.
+pub fn latest(runtime: &Runtime, asked: &ReadSignal) -> Result<(SignalDescription, Arc<Publication>), String> {
+    let name = asked.signal.as_str();
+    let held = runtime.signals().into_iter().find(|held| *held.signal == *name && held.published);
+    if asked.generation.as_ref().is_some_and(|named| held.as_ref().is_none_or(|held| held.generation.id().as_uuid().to_string() != *named)) {
+        return Err("This signal's run is no longer that generation; read the current one before using this result".into());
+    }
+    let held = held.ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?;
+    let latest = runtime.read_latest(&held.generation, name).map_err(|error| format!("{name}: {error}"))?;
+    Ok((held, latest))
+}
+
+/// What a client reads of a signal, held as it stood: its numbers are told of that (`told`), which takes the longer the
+/// more there are. `sealed`: its run had ended; `note`: what is said beside it.
+pub struct Taken { asked: ReadSignal, read: Read, sealed: bool, note: Option<String> }
+
+impl Taken {
+    /// Of the latest publication, that; or with `dataset` all the core holds of its run. Where a dataset is what is
+    /// published (an opened Figure's), the latest publication is that.
+    pub fn of(runtime: &Runtime, asked: ReadSignal, (run, latest): (SignalDescription, Arc<Publication>)) -> Result<Self, String> {
+        let name = asked.signal.as_str();
+        let read = if asked.dataset != Some(true) { Read::from_event(latest) }
+            else if latest.canonical().is_some() { Read::from_canonical(latest) }
+            else if run.retained_events > 1 {
+                Read::from_window(runtime.read_window(&run.generation, name, run.retained_events).map_err(|error| format!("{name}: {error}"))?)
+            } else if latest.storage() == Storage::Latest {
+                return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
+            } else { Read::from_event(latest) };
+        let note = crate::remote::of_a_run_before(runtime, name).filter(|_| asked.generation.is_none());
+        Ok(Self { asked, read, sealed: run.sealed, note })
+    }
+
+    /// Its numbers: all of them in a file (a relative path is from `root`), or a page of them.
+    pub fn told(&self, root: &Path) -> Result<ToolOutput, String> {
+        match &self.asked.path { Some(path) => file(self, &root.join(path)), None => table(self) }
+    }
+}
+
+/// Which publication of which run was read, and what its axes and its value are.
+fn described(of: &Taken, schema: &DatasetSchema) -> Value {
+    let key = of.read.key();
+    let whole = of.asked.dataset == Some(true) || matches!(of.read.kind(), ReadKind::Canonical(_));
+    let mut said = json!({"signal": of.asked.signal, "generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal,
+        "scope": if whole { "dataset" } else { "publication" }, "sealed": of.sealed, "shape": schema.physical_shape(),
         "schema": crate::remote::schema_json(schema)});
-    if let Some(note) = crate::remote::of_a_run_before(runtime, &asked.signal).filter(|_| asked.generation.is_none()) { said["note"] = json!(note); }
+    if let Some(note) = &of.note { said["note"] = json!(note); }
     said
 }
 
-/// All of what a read names, in the new file `path` for a program, as a saved Figure's archive holds its data; what it
-/// is, without the numbers.
-fn signal_file(runtime: &Runtime, asked: &ReadSignal, path: &Path) -> Result<ToolOutput, String> {
-    if asked.offset.is_some() || asked.limit.is_some() { return Err("offset and limit are for a page of the numbers; path writes all of them".into()); }
-    if !path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("npz")) {
-        return Err(format!("A signal's data is written as a NumPy archive: {} does not end in .npz", path.display()));
-    }
-    let taken = || format!("Nothing was written: {} already exists. Give another name.", path.display());
-    if path.exists() { return Err(taken()); }
-    let (read, sealed) = reading(runtime, asked)?;
-    let written = zlc_plot::figure::write_data_file(&read, &asked.signal, path)
-        .map_err(|error| if path.exists() { taken() } else { format!("{}: {}", asked.signal, error.message) })?;
-    let mut said = described(runtime, asked, &read, sealed, Source::of_read(&read)?.schema());
+/// All of what was read in the new file `path` for a program, as a saved Figure's archive holds its data; what it is,
+/// without the numbers.
+fn file(of: &Taken, path: &Path) -> Result<ToolOutput, String> {
+    let there = || format!("Nothing was written: {} already exists. Give another name.", path.display());
+    if path.exists() { return Err(there()); }
+    let written = zlc_plot::figure::write_data_file(&of.read, &of.asked.signal, path)
+        .map_err(|error| if path.exists() { there() } else { format!("{}: {}", of.asked.signal, error.message) })?;
+    let mut said = described(of, Source::of_read(&of.read)?.schema());
     said["bytes"] = json!(std::fs::metadata(&written).map_err(|error| error.to_string())?.len());
     said["saved"] = json!([written.display().to_string()]);
     Ok(output(said))
 }
 
-/// A signal's numbers: all of them in a file, or a page of them as a table. The table's rows run along the innermost
-/// dimension that has more than one place; what stands on the other axes is said once a row, and what runs along every
-/// row alike once. A number that cannot be used is none: not taken yet, not valid, not finite.
-pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<ToolOutput, String> {
-    let asked: ReadSignal = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
-    if let Some(path) = &asked.path { return signal_file(runtime, &asked, &root.join(path)); }
-    let limit = page(params, "limit", 500, 1..=2000)?;
-    let (read, sealed) = reading(runtime, &asked)?;
-    let source = Source::of_read(&read)?;
+/// A page of what was read as a table. Its rows run along the innermost dimension that has more than one place; what
+/// stands on the other axes is said once a row, and what runs along every row alike once. A number that cannot be used is
+/// none: not taken yet, not valid, not finite.
+fn table(of: &Taken) -> Result<ToolOutput, String> {
+    let (asked, limit) = (&of.asked, of.asked.limit.expect("as it was asked") as usize);
+    let source = Source::of_read(&of.read)?;
     let schema = source.schema().clone();
     let (repeats, points, cells) = (schema.domain(DomainRole::Repeat).size(), schema.domain(DomainRole::Point).size(), schema.domain(DomainRole::Cell).size());
     let total = repeats * points * cells;
@@ -366,7 +378,7 @@ pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<Too
             }
         }
     }
-    let mut said = described(runtime, &asked, &read, sealed, &schema);
+    let mut said = described(of, &schema);
     for (key, value) in [("offset", json!(offset)), ("next_offset", json!((end < total).then_some(end))), ("total", json!(total)),
                          ("row_axes", json!(row_axes)), ("columns", Value::Object(columns)), ("rows", Value::Array(table))] { said[key] = value; }
     Ok(output(said))
@@ -394,6 +406,14 @@ pub fn plot_catalog(params: &Value) -> Result<ToolOutput, String> {
         "reductions": zlc_plot::kinds::Reduction::ALL.iter().map(|reduction| reduction.value()).collect::<Vec<_>>(),
         "sizes": zlc_plot::layout::PANEL_PRESETS.iter().map(|preset| preset.0).collect::<Vec<_>>(), "fit_models": models,
         "bound": "A panel's own controls (get_state {panel}) list the axes, choices and compatible fit models of its signal."})))
+}
+
+/// `read_signal` as whoever asks is answered while nothing is owed.
+#[cfg(test)]
+pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<ToolOutput, String> {
+    use crate::remote::Turn;
+    crate::remote::taken(runtime, params, &runtime.moment(params["signal"].as_str().unwrap()), &|_| None)
+        .map_err(|turn| match turn { Turn::Later(why) | Turn::Never(why) => why, Turn::Now => unreachable!() })?.told(root)
 }
 
 #[cfg(test)]

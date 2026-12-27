@@ -16,8 +16,11 @@ use zlc_bus::catalog::{GetState, ListSignals, RunMilestone, StateSection, Timeou
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows::{self, line};
-use zlc_core::runtime::{PublicationKey, Runtime, SignalDescription, Standing};
+use zlc_core::runtime::{Moment, PublicationKey, Runtime, Seen, SignalDescription, Standing};
 use zlc_core::schema::{DatasetSchema, DomainRole};
+use zlc_workbench::split_signal;
+
+use crate::readers::{self, Taken};
 
 /// First request id given to remote commands; the window counts up from 1.
 pub const FIRST_REMOTE_REQUEST: u64 = 8_000_000_000_000_000;
@@ -27,12 +30,12 @@ pub type Reply = mpsc::Sender<Result<ToolOutput, String>>;
 /// One tool call travelling into the event loop.
 pub struct RemoteCall { pub origin: Origin, pub name: String, pub params: Value, pub reply: Reply }
 
-/// A client's call the program is still to take up: it does once what the call is of is there. `then`: the newest there
-/// was of what its panel shows when it was asked; `until`: when it is told what is missing instead.
-pub struct Early { pub call: RemoteCall, pub then: Option<PublicationKey>, pub until: Instant }
+/// A client's call the program is still to take up: it does once what the call is of is there. `then`: what there was, as
+/// it was asked, of the signal it reads or its panel shows; `until`: when it is told what is missing instead.
+pub struct Early { pub call: RemoteCall, pub then: Moment, pub until: Instant }
 
 impl Early {
-    pub fn new(call: RemoteCall, then: Option<PublicationKey>) -> Self { Self { call, then, until: Instant::now() + Timeout::default().0 } }
+    pub fn new(call: RemoteCall, then: Moment) -> Self { Self { call, then, until: Instant::now() + Timeout::default().0 } }
 }
 
 /// Whether what a call is answered with is what a panel shows.
@@ -42,34 +45,61 @@ pub fn reads_a_panel(name: &str) -> bool { matches!(name, "get_panel_image" | "g
 #[derive(Debug, PartialEq)]
 pub enum Turn { Now, Later(String), Never(String) }
 
+/// Why a panel draws nothing more by itself, if it does not.
+pub type Rests<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
 /// A panel that goes on to show `signal`, and what it has come to: the publication its picture is of, the one it was last
 /// given to show, which it may not have been able to, and what it says of itself (`error`, `says`).
-pub struct Shown<'a> { pub panel: &'a str, pub signal: &'a str, pub shows: Option<&'a PublicationKey>, pub given: Option<&'a PublicationKey>,
+pub struct Shown<'a> { pub panel: &'a str, pub signal: &'a str, pub shows: Option<&'a Seen>, pub given: Option<&'a Seen>,
                        pub error: Option<&'a str>, pub says: Option<&'a str> }
 
 impl Shown<'_> {
-    /// Whether it is read now: once it shows all there was of its signal when `then` was the newest. `still`: why it
-    /// draws nothing more, if it does not.
-    pub fn read(&self, runtime: &Runtime, then: Option<&PublicationKey>, still: Option<String>) -> Turn {
-        let own = |key: Option<&'_ PublicationKey>| key.filter(|key| *key.signal == *self.signal).cloned();
-        let (shows, given) = (own(self.shows), own(self.given));
+    /// Whether it is read now: once it shows all there was of its signal as it was asked (`then`).
+    pub fn read(&self, runtime: &Runtime, then: &Moment, rests: &Rests) -> Turn {
+        let [shows, given] = [self.shows, self.given].map(|seen| seen.filter(|seen| *seen.key.signal == *self.signal));
         let (panel, signal, why) = (self.panel, self.signal, |said: Option<&str>| said.map(|said| format!(": {said}")).unwrap_or_default());
-        if !runtime.behind(signal, shows.as_ref(), then) {
+        if !runtime.behind(signal, shows, then) {
             if shows.is_none() && self.shows.is_some() { return Turn::Never(format!("{panel} shows nothing of {signal} yet{}", why(self.error.or(self.says)))); }
             return Turn::Now;
         }
-        if self.error.is_some() && !runtime.behind(signal, given.as_ref(), then) { return Turn::Never(format!("{panel} cannot show the newest of {signal}{}", why(self.error))); }
-        still.map_or_else(|| Turn::Later(owed(runtime, signal).unwrap_or_else(|| format!("{panel} does not show yet what there was of {signal} when it was asked"))),
-            |still| Turn::Never(format!("{panel} does not show the newest of {signal}: {still}")))
+        if self.error.is_some() && !runtime.behind(signal, given, then) { return Turn::Never(format!("{panel} cannot show the newest of {signal}{}", why(self.error))); }
+        if let Some(still) = rests(panel) { return Turn::Never(format!("{panel} does not show the newest of {signal}: {still}")); }
+        owed(runtime, signal, rests).unwrap_or_else(|| Turn::Later(format!("{panel} does not show yet what there was of {signal} when it was asked")))
     }
 }
 
-/// What is missing of `signal` while something is owed of it (`Standing::Owed`), as who waited for that in vain is told.
-pub fn owed(runtime: &Runtime, signal: &str) -> Option<String> {
-    runtime.awaited(signal).map(|(awaited, source)| match source {
-        None => format!("A run that is to publish {awaited} was started and has published nothing of it yet (wait {{signal}} ends once it has)"),
-        Some(source) => format!("{awaited} is still to be made of the newest of {source}: its processor, or its panel, has not come to that (a paused board draws nothing: set_board {{paused: false}})"),
-    })
+/// `read_signal`: what there is of the signal, held, once that is all there was as it was asked (`then`); else when it will
+/// be, and what is missing. Of a run that is named, whatever there is.
+pub fn taken(runtime: &Runtime, params: &Value, then: &Moment, rests: &Rests) -> Result<Taken, Turn> {
+    let asked = readers::asked(params).map_err(Turn::Never)?;
+    let latest = readers::latest(runtime, &asked);
+    let seen = latest.as_ref().ok().map(|(_, publication)| publication.seen());
+    if asked.generation.is_none() && runtime.behind(&asked.signal, seen.as_ref(), then) {
+        return Err(owed(runtime, &asked.signal, rests).unwrap_or_else(|| Turn::Later(format!("{} is not as far yet as it was when it was asked", asked.signal))));
+    }
+    latest.and_then(|latest| Taken::of(runtime, asked, latest)).map_err(Turn::Never)
+}
+
+/// When what is owed of `signal` comes (`Standing::Owed`), and what that is; None: nothing is. What a panel makes as it
+/// draws comes never while that draws nothing.
+fn owed(runtime: &Runtime, signal: &str, rests: &Rests) -> Option<Turn> {
+    let (awaited, source) = runtime.awaited(signal)?;
+    let stands = runtime.newest(signal).map(|key| format!(". What stands of {signal} is of before: read_signal {{signal, generation: \"{}\"}}", key.generation.as_uuid())).unwrap_or_default();
+    if let Some(still) = undrawn(runtime, &awaited, rests).into_iter().find(|still| still.0 == awaited) { return Some(Turn::Never(still.1 + &stands)); }
+    Some(Turn::Later(match source {
+        None => format!("A run that is to publish {awaited} was started and has published nothing of it yet"),
+        Some(source) => format!("{awaited} is still being made of the newest of {source}"),
+    } + " (wait {signal} ends once there is more)" + &stands))
+}
+
+/// Of what `signal` is made of, itself first, that of which no more comes by itself: a panel makes it as it draws
+/// (`Runtime::drawn`), and draws nothing. Each with why.
+fn undrawn(runtime: &Runtime, signal: &str, rests: &Rests) -> Vec<(Arc<str>, String)> {
+    runtime.drawn(signal).into_iter().filter_map(|of| {
+        let panel = split_signal(&of)?.0;
+        let why = format!("{of} is made as {panel} draws: {}", rests(panel)?);
+        Some((of, why))
+    }).collect()
 }
 
 /// What is said beside the data of `signal` when they are not of the run started last.
@@ -83,7 +113,7 @@ pub fn answered(name: &str, answer: &mpsc::Receiver<Result<ToolOutput, String>>)
 }
 
 /// `ending`: whether the instrument is closing.
-struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime }
+struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, ending: Arc<AtomicBool>, root: PathBuf }
 
 impl Host for DesktopHost {
     fn identity(&self) -> Map<String, Value> {
@@ -91,12 +121,11 @@ impl Host for DesktopHost {
         [("workspace".to_owned(), json!(self.root))].into_iter().chain(closing).collect()
     }
     fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
-        // Files, signal pages and the plot tables are read here, never on the window's turn.
+        // Files and the plot tables are read here, never on the window's turn.
         match name {
-            "list_files" => return crate::readers::list_files(&self.root, &params),
-            "read_file" => return crate::readers::read_file(&self.root, &params),
-            "read_signal" => return crate::readers::read_signal(&self.runtime, &self.root, &params),
-            "plot_catalog" => return crate::readers::plot_catalog(&params),
+            "list_files" => return readers::list_files(&self.root, &params),
+            "read_file" => return readers::read_file(&self.root, &params),
+            "plot_catalog" => return readers::plot_catalog(&params),
             _ => {}
         }
         let (reply, answer) = mpsc::channel();
@@ -106,9 +135,9 @@ impl Host for DesktopHost {
 }
 
 /// Open this program's door to AI clients; `operate`: whether they may change anything, as its operator has it.
-pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, operate: Arc<AtomicBool>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
+pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, operate: Arc<AtomicBool>, ending: Arc<AtomicBool>, root: PathBuf)
                  -> Result<(), String> {
-    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime }), operate)
+    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root }), operate)
         .map_err(|error| format!("The door for AI clients: {error}"))
 }
 
@@ -481,11 +510,12 @@ fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)])
 
 /// Whether no more of a signal comes until somebody starts something: what stands of it is its last, and so is what a
 /// panel is to make it of; and nobody on the way to it has been asked to start (its run is yet to be: the core knows of
-/// it from then on). Nor does more come of a signal nobody publishes (an opened Figure's).
-fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> bool {
+/// it from then on). Nor does more come of a signal nobody publishes (an opened Figure's), nor of `still` (`undrawn`).
+fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, still: &[Arc<str>]) -> bool {
     let (mut signal, mut passed, mut shown) = (signal, BTreeSet::new(), true);
     while passed.insert(signal) {
-        if shown && runtime.standing(signal) != Standing::Settled { return false; }
+        if still.iter().any(|of| **of == *signal) { return true; }
+        if shown && runtime.standing_while(signal, still) != Standing::Settled { return false; }
         (signal, shown) = match publisher(signal, live, viewers) {
             None => return true,
             Some(Publisher::Panel(shows)) => (shows, true),
@@ -501,7 +531,7 @@ fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Run
 }
 
 /// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
-pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant, rests: &Rests) {
     waiters.retain(|waiter| {
         let Some(accepted) = waiter.board(live, viewers) else {
             let _ = waiter.reply.send(Err(closed(waiter.viewer.as_deref().unwrap_or_default())));
@@ -517,7 +547,8 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runti
         let newest = waiter.signal.as_ref().and_then(|(signal, _)| runtime.newest(signal));
         let published = waiter.signal.as_ref().is_none_or(|(_, before)| newest.is_some() && newest != *before);
         let met = published && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, *until)));
-        let rest = !published && waiter.signal.as_ref().is_some_and(|(signal, _)| ended(signal, live, viewers, runtime));
+        let (still, why): (Vec<_>, Vec<_>) = waiter.signal.as_ref().filter(|_| !published).map(|(signal, _)| undrawn(runtime, signal, rests)).unwrap_or_default().into_iter().unzip();
+        let rest = !published && waiter.signal.as_ref().is_some_and(|(signal, _)| ended(signal, live, viewers, runtime, &still));
         // Whose run it was that gives no more of it, where that is a node's.
         let last = waiter.signal.as_ref().filter(|_| rest).and_then(|(signal, _)| match publisher(signal, live, viewers)? { Publisher::Node(row) => Some(&row["run"]), Publisher::Panel(_) => None });
         if !met && current && !rest && now < waiter.until { return true; }
@@ -526,6 +557,7 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runti
         if waiter.signal.is_some() { report["newest"] = json!(newest.as_ref().map(publication)); }
         if waiter.node.is_some() { report["still_current"] = json!(current); }
         if let Some(run) = run.or(last.filter(|run| run.is_object())) { report["run"] = run.clone(); }
+        if let Some(why) = why.first().filter(|_| rest) { report["note"] = json!(why); }
         let _ = waiter.reply.send(Ok(ToolOutput { json: report, png: None }));
         false
     });
@@ -662,7 +694,7 @@ mod tests {
         let (reply, answers) = mpsc::channel();
         (waiter(&call("wait", params, reply), live, viewers, runtime), answers)
     }
-    use check_waiters as check;
+    fn check(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) { check_waiters(live, viewers, runtime, waiters, now, &|_| None) }
 
     /// A wait is on the board that holds the node it names, and no other's state answers it: a live node's run is not
     /// over, nor another's, because a Figure stands open that has no such node; a Figure's is waited on in its Viewer.
@@ -746,9 +778,8 @@ mod tests {
         assert_eq!(get_state(&json!({}), &live, &[], |_| None).unwrap()["panels"][2], json!({"id": "panel-3", "name": "Loaded"}));
     }
 
-    /// A panel is read once it shows all there was when it was asked: no later shot, and of a run that has ended its last.
-    /// What it cannot show, or will not while nothing is drawn, is refused saying why; and never is what it showed of
-    /// another signal given for its own.
+    /// A panel is read once it shows all there was when it was asked, and no later shot. What it cannot show, or will not
+    /// while nothing is drawn, is refused saying why; and never is what it showed of another signal given for its own.
     #[test]
     fn a_panel_is_read_with_all_the_data_there_was_when_it_was_asked() {
         use Turn::{Later, Never, Now};
@@ -756,41 +787,101 @@ mod tests {
         let (runtime, schema) = (Runtime::new(), scalar());
         let begin = |signal: &str| runtime.begin(signal, vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
         let run = begin(FRAMES);
-        let shot = |ordinal: u64| { commit(&runtime, &run, FRAMES, &schema, ordinal); runtime.newest(FRAMES).unwrap() };
-        let turn = |shows: Option<&PublicationKey>, given: Option<&PublicationKey>, error: Option<&str>, then: Option<&PublicationKey>, still: Option<&str>|
-            Shown { panel: "panel-1", signal: FRAMES, shows, given, error, says: Some("Waiting for data") }.read(&runtime, then, still.map(str::to_owned));
-        assert!(matches!(turn(None, None, None, None, None), Later(why) if why == owed(&runtime, FRAMES).unwrap()), "its first is owed");
-        let (first, second) = (shot(0), shot(1));
-        assert_eq!(turn(Some(&first), Some(&first), None, Some(&first), None), Now, "the second came after it was asked");
-        assert!(matches!(turn(Some(&first), Some(&first), None, Some(&second), None), Later(why) if why == "panel-1 does not show yet what there was of @logic/camera/frames when it was asked"));
-        assert_eq!(turn(Some(&second), Some(&second), Some("Overlay: gone"), Some(&second), Some("the board is paused")), Now, "it shows it, whatever else is wrong");
-        assert_eq!(turn(Some(&first), Some(&second), Some("Too many points"), Some(&second), None), Never("panel-1 cannot show the newest of @logic/camera/frames: Too many points".into()));
-        assert!(matches!(turn(Some(&first), Some(&first), Some("Too many points"), Some(&second), None), Later(_)), "that was of the first: the second may do");
-        assert_eq!(turn(Some(&first), Some(&first), None, Some(&second), Some("the board is paused")), Never("panel-1 does not show the newest of @logic/camera/frames: the board is paused".into()));
-        // Its run over, its last is asked for, whichever was there then.
-        runtime.seal(&run, json!({})).unwrap();
-        assert!(matches!(turn(Some(&first), Some(&first), None, Some(&first), None), Later(_)));
-        assert_eq!(turn(Some(&second), Some(&second), None, Some(&first), None), Now);
+        let shot = |ordinal: u64| { commit(&runtime, &run, FRAMES, &schema, ordinal); (seen(&runtime, FRAMES), runtime.moment(FRAMES)) };
+        let turn = |shows: Option<&Seen>, given: Option<&Seen>, error: Option<&str>, then: &Moment, still: Option<&str>|
+            Shown { panel: "panel-1", signal: FRAMES, shows, given, error, says: Some("Waiting for data") }.read(&runtime, then, &|_| still.map(str::to_owned));
+        assert!(matches!(turn(None, None, None, &runtime.moment(FRAMES), None),
+            Later(why) if why == "A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {signal} ends once there is more)"), "its first is owed");
+        let ((first, one), (second, two)) = (shot(0), shot(1));
+        assert_eq!(turn(Some(&first), Some(&first), None, &one, None), Now, "the second came after it was asked");
+        assert!(matches!(turn(Some(&first), Some(&first), None, &two, None), Later(why) if why == "panel-1 does not show yet what there was of @logic/camera/frames when it was asked"));
+        assert_eq!(turn(Some(&second), Some(&second), Some("Overlay: gone"), &two, Some("the board is paused")), Now, "it shows it, whatever else is wrong");
+        assert_eq!(turn(Some(&first), Some(&second), Some("Too many points"), &two, None), Never("panel-1 cannot show the newest of @logic/camera/frames: Too many points".into()));
+        assert!(matches!(turn(Some(&first), Some(&first), Some("Too many points"), &two, None), Later(_)), "that was of the first: the second may do");
+        assert_eq!(turn(Some(&first), Some(&first), None, &two, Some("the board is paused")), Never("panel-1 does not show the newest of @logic/camera/frames: the board is paused".into()));
         // Given another signal: the picture it still shows is not of that.
         let other = begin("@logic/other/frames");
         commit(&runtime, &other, "@logic/other/frames", &schema, 0);
-        let shown = |signal: &str, shows: &PublicationKey, then: Option<&PublicationKey>|
-            Shown { panel: "panel-1", signal, shows: Some(shows), given: Some(shows), error: None, says: Some("Waiting for data") }.read(&runtime, then, None);
-        assert!(matches!(shown("@logic/other/frames", &second, runtime.newest("@logic/other/frames").as_ref()), Later(_)));
-        assert_eq!(shown("@logic/third/frames", &second, None), Never("panel-1 shows nothing of @logic/third/frames yet: Waiting for data".into()));
+        let shown = |signal: &str| Shown { panel: "panel-1", signal, shows: Some(&second), given: Some(&second), error: None, says: Some("Waiting for data") }.read(&runtime, &runtime.moment(signal), &|_| None);
+        assert!(matches!(shown("@logic/other/frames"), Later(_)));
+        assert_eq!(shown("@logic/third/frames"), Never("panel-1 shows nothing of @logic/third/frames yet: Waiting for data".into()));
         // Asked after its node was started: what it shows is of the run before, until that one has published or is over.
-        let last = runtime.newest(FRAMES).unwrap();
+        runtime.seal(&run, json!({})).unwrap();
         let started = runtime.starting([FRAMES.into()]);
-        assert!(matches!(turn(Some(&last), Some(&last), None, Some(&last), None),
-            Later(why) if why == "A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {signal} ends once it has)"));
+        let then = runtime.moment(FRAMES);
+        let shows = |then: &Moment| turn(Some(&second), Some(&second), None, then, None);
+        assert_eq!(shows(&two), Now, "started after that was asked");
+        assert!(matches!(shows(&then), Later(why) if why == format!("A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {{signal}} ends once there is more). \
+            What stands of @logic/camera/frames is of before: read_signal {{signal, generation: \"{}\"}}", run.id().as_uuid())));
         assert_eq!(of_a_run_before(&runtime, FRAMES), None);
         drop(started);
-        assert_eq!(turn(Some(&last), Some(&last), None, Some(&last), None), Now);
+        assert_eq!(shows(&then), Now);
         assert_eq!(of_a_run_before(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this is of the run before."));
         let next = begin(FRAMES);
         commit(&runtime, &next, FRAMES, &schema, 0);
-        assert!(matches!(turn(Some(&last), Some(&last), None, Some(&last), None), Later(_)));
+        assert!(matches!(shows(&then), Later(_)));
         assert_eq!(of_a_run_before(&runtime, FRAMES), None);
+    }
+
+    /// A signal is read once there is all of it there was when it was asked, held as it then is; of a run that is named,
+    /// at once. What a panel makes as it draws is not waited for while that draws nothing, by a read or a wait, nor is what
+    /// is made of it.
+    #[test]
+    fn a_signal_is_read_with_all_there_was_when_it_was_asked() {
+        use Turn::{Later, Never};
+        const FRAMES: &str = "@logic/camera/frames";
+        const CENTER: &str = "@logic/panel-1/center";
+        let (runtime, schema, root) = (Runtime::new(), scalar(), PathBuf::from("."));
+        let paused = std::cell::Cell::new(false);
+        let rests = |panel: &str| (paused.get() && panel == "panel-1").then(|| "the board is paused".to_owned());
+        let read = |signal: &str, then: &Moment| taken(&runtime, &json!({"signal": signal}), then, &rests).map(|taken| taken.told(&root).unwrap().json);
+        let expose = |shots: u64| {
+            let run = runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+            for ordinal in 0..shots { commit(&runtime, &run, FRAMES, &schema, ordinal); }
+            run
+        };
+        // Its panel's drawing makes a fit of what it shows.
+        let draw = |camera: &Generation| {
+            let shown = runtime.read_latest(camera, FRAMES).unwrap();
+            let fit = runtime.begin_derived("panel-1/fit", vec![Declaration { signal: CENTER.into(), schema: schema.clone(), storage: Storage::Latest }], json!({}), shown.key(), None).unwrap();
+            let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![1.0_f64]).into(), Validity::Uniform(true), None).unwrap();
+            runtime.commit(&fit, &Bundle { inputs: vec![Input::Event { signal: CENTER.into(), ordinal: 0, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![shown] }).unwrap();
+        };
+        assert_eq!(read(FRAMES, &Moment::default()).err(), Some(Never("@logic/camera/frames has not published (list_signals names the signals)".into())));
+        let camera = expose(1);
+        draw(&camera);
+        let (before, live) = (runtime.moment(CENTER), json!({"panels": [{"id": "panel-1", "binding": {"signal": FRAMES}}],
+            "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": CENTER, "published": true}]}}]},
+            "logic": [{"node_id": "camera", "phase": "running", "run": {"run": "camera#1", "state": "running"}, "outputs": [{"signal": FRAMES}]}]}));
+        assert_eq!(read(CENTER, &before).unwrap()["ordinal"], 0);
+        // The next run: what stands of the fit is of the one before.
+        runtime.seal(&camera, json!({})).unwrap();
+        let camera = expose(2);
+        let then = runtime.moment(CENTER);
+        assert_eq!(read(FRAMES, &runtime.moment(FRAMES)).unwrap()["ordinal"], 1);
+        let held = runtime.newest(CENTER).unwrap().generation.as_uuid().to_string();
+        let stands = format!(". What stands of {CENTER} is of before: read_signal {{signal, generation: \"{held}\"}}");
+        assert_eq!(read(CENTER, &then).err(), Some(Later(format!("{CENTER} is still being made of the newest of {FRAMES} (wait {{signal}} ends once there is more){stands}"))));
+        assert!(read(CENTER, &before).is_ok(), "started after that was asked");
+        let wait = || { let (wait, answer) = ask(json!({"signal": CENTER}), &live, &[], &runtime); (vec![wait.unwrap()], answer) };
+        let (mut waits, answer) = wait();
+        check_waiters(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
+        assert!(answer.try_recv().is_err(), "it is drawn");
+        paused.set(true);
+        let why = format!("{CENTER} is made as panel-1 draws: the board is paused");
+        assert_eq!(read(CENTER, &then).err(), Some(Never(why.clone() + &stands)));
+        check_waiters(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "note": why, "newest": publication(&runtime.newest(CENTER).unwrap())}));
+        assert_eq!(taken(&runtime, &json!({"signal": CENTER, "generation": held}), &then, &rests).ok().unwrap().told(&root).unwrap().json["generation"], json!(held));
+        paused.set(false);
+        draw(&camera);
+        assert!(read(CENTER, &then).is_ok());
+    }
+
+    /// The newest of a signal, as who has it has seen it.
+    fn seen(runtime: &Runtime, signal: &str) -> Seen {
+        let run = runtime.signals().into_iter().find(|held| &*held.signal == signal).unwrap().generation;
+        runtime.read_latest(&run, signal).unwrap().seen()
     }
 
     /// A command is answered once all that its jobs make is made -- a Figure opened takes two -- by its first answer; that
