@@ -173,12 +173,8 @@ function Invoke-Git([string]$Git, [string[]]$Arguments, [int]$Seconds = 60, [str
     Invoke-ZlcCapturedProcess $Git (@('-C', $root) + $Arguments) $Seconds $environment
 }
 
-# Why a git command failed, as git said it: its lines up to its first fatal: or error: one (ssh's
-# own reason comes before git's).
-function Get-GitReason($Answer) {
-    $said = foreach ($line in $Answer.Lines) { $line.Trim(); if ($line -match '^(fatal|error):') { break } }
-    Protect-ZlcNetworkText (@($said) -join ' ')
-}
+# Why a git command failed: all that git (and ssh under it) said, on one line, without the passwords.
+function Get-GitReason($Answer) { Protect-ZlcNetworkText (@($Answer.Lines | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') }
 
 # How this checkout stands against the branch it follows on GitHub, after fetching it: commits
 # behind and ahead ($null: not learned), the local edits an update would overwrite, and whether a

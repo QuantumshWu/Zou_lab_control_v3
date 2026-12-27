@@ -201,15 +201,12 @@ fn run_check(mut command: Command, timeout: Duration, heard: impl Fn(&Value)) ->
         }
     }
     if let Some(error) = pipe_error { return Err(format!("Cannot read check output: {error}")); }
-    let status = status.unwrap();
-    let explicit = lines.iter().chain(errors.iter()).rev().find_map(|line|
-        line.strip_prefix("ERROR:").map(|text| text.trim().to_owned()));
-    if let Some(error) = explicit { return Err(error); }
-    if !status.success() {
-        let reason = errors.back().or_else(|| lines.back()).map(|line| format!(": {line}")).unwrap_or_default();
-        return Err(format!("Check failed with code {}{reason}", status.code().unwrap_or(-1)));
+    // Its exit code says whether it did its work; why it did not is all it said since its last answer.
+    let why = |what: String| lines.iter().chain(&errors).fold(what + ":", |all, line| all + " " + line);
+    match status.unwrap() {
+        failed if !failed.success() => Err(why(format!("Check failed with code {}", failed.code().unwrap_or(-1)))),
+        _ => answer.ok_or_else(|| why("Check answered no JSON status".into())),
     }
-    answer.ok_or_else(|| errors.back().or_else(|| lines.back()).cloned().unwrap_or_else(|| "Check answered no JSON status".into()))
 }
 
 fn check(which: Check, heard: impl Fn(&Value)) -> Result<Value, String> {
@@ -959,10 +956,10 @@ mod tests {
 
     #[test]
     fn provisional_json_cannot_hide_a_check_failure_on_stderr() {
-        let command = fake_check(r#"[Console]::Out.WriteLine('{"pull":{"fetching":true}}'); [Console]::Error.WriteLine('mock transport failed'); exit 7"#);
+        let command = fake_check(r#"[Console]::Out.WriteLine('{"pull":{"fetching":true}}'); Write-Host 'Fetching ...'; [Console]::Error.WriteLine('mock transport failed'); [Console]::Error.WriteLine('try again later'); exit 7"#);
         let heard = std::cell::RefCell::new(Vec::new());
         let error = super::run_check(command, std::time::Duration::from_secs(10), |value| heard.borrow_mut().push(value.clone())).unwrap_err();
-        assert!(error.contains("code 7") && error.contains("mock transport failed"), "{error}");
+        assert_eq!(error, "Check failed with code 7: Fetching ... mock transport failed try again later");
         assert_eq!(heard.borrow().len(), 1);
     }
 
