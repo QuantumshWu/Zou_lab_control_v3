@@ -249,26 +249,28 @@ fn needed(rows: &[Value], id: &str) -> bool {
 /// check itself refused -- says so: it never reads as up to date.
 fn against_github(state: &'static str, words: &'static str, detail: String, have: &str, online: Option<&Result<Value, String>>)
     -> (&'static str, &'static str, String) {
-    // A note after the checkout's own detail; its words too when that reads up to date.
-    let noted = |mut detail: String, ok_words: &'static str, note: String| {
+    const CHECKING: (&str, &str) = ("checking", "Checking online…");
+    // A note after the checkout's own detail; how it stands then too, when the checkout alone reads up to date.
+    let noted = |mut detail: String, then: (&'static str, &'static str), note: String| {
         detail.push_str(&format!(" · {note}"));
-        match state { "ok" if ok_words == "Checking online…" => ("checking", ok_words, detail), "ok" => (state, ok_words, detail), _ => (state, words, detail) }
+        let (state, words) = if state == "ok" { then } else { (state, words) };
+        (state, words, detail)
     };
     let latest = match online {
-        None => return noted(detail, "Checking online…", "checking GitHub for newer commits…".into()),
-        Some(Err(error)) => return noted(detail, "Not checked online", format!("GitHub was not checked for newer commits: {error}")),
+        None => return noted(detail, CHECKING, "checking GitHub for newer commits…".into()),
+        Some(Err(error)) => return noted(detail, ("ok", "Not checked online"), format!("GitHub was not checked for newer commits: {error}")),
         Some(Ok(latest)) => latest,
     };
     let (pull, tag) = (&latest["pull"], latest["tag"].as_str().filter(|_| latest["newer"] == true));
     let (behind, why, release) = (pull["behind"].as_u64(), pull["why"].as_str().unwrap_or(""), tag.map(|tag| format!(", release {tag}")).unwrap_or_default());
     match behind {
-        Some(behind) if pull["fetching"] == true && behind > 0 => noted(detail, "Checking online…", format!("GitHub has {behind} newer commit(s){release}: fetching them…")),
-        _ if pull["fetching"] == true => noted(detail, "Checking online…", "checking GitHub for newer commits…".into()),
+        Some(behind) if pull["fetching"] == true && behind > 0 => noted(detail, CHECKING, format!("GitHub has {behind} newer commit(s){release}: fetching them…")),
+        _ if pull["fetching"] == true => noted(detail, CHECKING, "checking GitHub for newer commits…".into()),
         Some(behind) if pull["pullable"] == true =>
             ("missing", "Update", format!("{have} · GitHub has {behind} newer commit(s){release}: Update pulls them and installs the program they name")),
-        Some(0) => match tag { Some(tag) => noted(detail, "Newer online", format!("GitHub has release {tag}, newer than this checkout's, on no commit this branch lacks")), None => (state, words, detail) },
+        Some(0) => match tag { Some(tag) => noted(detail, ("ok", "Newer online"), format!("GitHub has release {tag}, newer than this checkout's, on no commit this branch lacks")), None => (state, words, detail) },
         Some(behind) => ("missing", "Cannot pull", format!("{have} · GitHub has {behind} newer commit(s){release}, not pulled: {why}")),
-        None => noted(detail, "Not checked online", format!("GitHub was not checked for newer commits: {why}")),
+        None => noted(detail, ("ok", "Not checked online"), format!("GitHub was not checked for newer commits: {why}")),
     }
 }
 
