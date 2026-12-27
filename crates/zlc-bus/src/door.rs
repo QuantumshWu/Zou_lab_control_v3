@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use zlc_core::control::Origin;
 
 use crate::catalog::{self, Answered};
+use crate::guide;
 
 /// What a call returns: its reply, optionally a picture (PNG, or JPEG by its bytes).
 #[derive(Debug, Default)]
@@ -95,17 +96,27 @@ struct Desk { kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicB
 
 /// One call as it comes in. What a newer caller adds to it is not read.
 #[derive(Deserialize)]
-struct Call { #[serde(default)] client: String, tool: Option<String>, #[serde(default)] arguments: Map<String, Value> }
+struct Call { #[serde(default)] client: String, edition: Option<String>, tool: Option<String>, #[serde(default)] arguments: Map<String, Value> }
 
 /// What a caller that may only look is told when it asks for more.
 const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator decides that: in its Devices window under AI clients, \
     or by --mcp-read-only when it is started.";
 
+/// What a caller with the tools of another release is told where that shows: in the program's facts, and where it is
+/// refused what this program does not know. A client that was open over an update keeps the tools it began with.
+const ANOTHER_RELEASE: &str = "This AI client's zlc-mcp is of another release than the program, so its tools and guide need not be the program's: \
+    restart the AI client, which then has the program's.";
+
 impl Desk {
     fn answer(&self, line: &str) -> Value {
         let call: Call = match serde_json::from_str(line) { Ok(call) => call, Err(error) => return json!({"refused": format!("Not a call: {error}")}) };
-        let Some(tool) = call.tool else { return json!({"reply": self.facts()}) };
-        match self.run(call.client, &tool, Value::Object(call.arguments)) {
+        let note = call.edition.filter(|edition| edition != guide::edition()).map(|_| ANOTHER_RELEASE);
+        let Some(tool) = call.tool else {
+            let mut facts = self.facts();
+            if let Some(note) = note { facts["note"] = json!(note); }
+            return json!({"reply": facts});
+        };
+        match self.run(call.client, &tool, Value::Object(call.arguments), note) {
             Ok(output) => {
                 // A reply is an object, as the clients' protocol has it: what is not one (a list, a device command's
                 // number, nothing) stands in it as `result`, here, so that whoever reads a reply finds it in one place.
@@ -120,9 +131,10 @@ impl Desk {
         }
     }
 
-    fn run(&self, client: String, tool: &str, arguments: Value) -> Result<ToolOutput, String> {
-        let spec = catalog::find(tool).filter(|spec| spec.answered == Answered::Program).ok_or_else(|| format!("unknown tool {tool:?}"))?;
-        spec.validate(&arguments).map_err(|error| spec.refused(error))?;
+    fn run(&self, client: String, tool: &str, arguments: Value, note: Option<&str>) -> Result<ToolOutput, String> {
+        let unknown = |why: String| match note { Some(note) => format!("{why}. {note}"), None => why };
+        let spec = catalog::find(tool).filter(|spec| spec.answered == Answered::Program).ok_or_else(|| unknown(format!("unknown tool {tool:?}")))?;
+        spec.validate(&arguments).map_err(|error| unknown(spec.refused(error)))?;
         if !spec.read_only && !self.operate.load(Ordering::Acquire) { return Err(format!("{tool} changes the instrument. {LOOK_ONLY}")); }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let answer = self.host.call(Origin::Remote(client), tool, arguments);
@@ -349,6 +361,15 @@ pub(crate) mod tests {
         assert!(refused(&lab, call("stop_node", json!({"nodes": 1}))).starts_with("invalid arguments for stop_node: unknown field `nodes`"));
         for name in ["stop_everything", "batch", "guide"] { assert!(refused(&lab, call(name, json!({}))).contains("unknown tool"), "{name}"); }
         assert!(refused(&lab, json!([1])).starts_with("Not a call"));
+        // A caller of another release is told where that shows; one of this release is not.
+        let of = |edition: &str, mut asked: Value| { asked["edition"] = json!(edition); asked };
+        assert_eq!(lab.ask(&of("another", json!({}))).unwrap()["reply"]["note"], ANOTHER_RELEASE);
+        for (tool, arguments) in [("start_everything", json!({})), ("stop_node", json!({"nodes": 1}))] {
+            assert!(refused(&lab, of("another", call(tool, arguments.clone()))).ends_with(ANOTHER_RELEASE));
+            assert!(!refused(&lab, of(guide::edition(), call(tool, arguments))).contains("release"));
+        }
+        assert_eq!(refused(&lab, of("another", call("stop_node", json!({"node": "gone"})))), "No logic node");
+        assert_eq!(lab.ask(&of(guide::edition(), json!({}))).unwrap()["reply"].get("note"), None);
         // Whom it lets do what is as it stands at the call.
         assert!(refused(&figure, call("stop_all", json!({}))).starts_with("stop_all changes the instrument. AI clients may only look"));
         assert_eq!(figure.ask(&call("get_state", json!({}))).unwrap()["reply"]["tool"], "get_state");

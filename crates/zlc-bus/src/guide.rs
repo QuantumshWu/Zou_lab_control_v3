@@ -1,6 +1,8 @@
 //! The operator guide (`guide`): how the instrument's workflows go, by topic, and
 //! what each tool takes, for the clients that show their models less of `tools/list`.
 
+use std::sync::LazyLock;
+
 use serde_json::{Value, json};
 
 use crate::catalog::{self, COMMANDS};
@@ -34,6 +36,17 @@ pub fn guide(topic: &str) -> Result<Value, String> {
     if let Some(spec) = tool { said["tool"] = spec.tool(); }
     said["topics"] = json!(topics);
     Ok(said)
+}
+
+/// Names these tools and this guide: a program and the zlc-mcp of its release have the same, those of another release
+/// need not (door.rs).
+pub fn edition() -> &'static str {
+    static EDITION: LazyLock<String> = LazyLock::new(|| {
+        // FNV-1a, 64 bits.
+        let said = COMMANDS.iter().map(|spec| spec.tool().to_string()).chain([GUIDE.replace('\r', "")]);
+        format!("{:016x}", said.flat_map(String::into_bytes).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)))
+    });
+    &EDITION
 }
 
 #[cfg(test)]

@@ -103,6 +103,10 @@ what runs now. So a call never reaches a program its caller did not mean: anothe
 or one started since. A program that ends over a call is told to the client as that: what became
 of the call is not known, and the state is to be read before it is made again.
 
+A client keeps the zlc-mcp, and with it the tools and the guide, it began with. One that was open over an
+update of ZLC is told so by the new program, in `list_experiments` and when it is refused a tool or an
+argument the program does not know: it is to be restarted. The update itself does not wait for it.
+
 Every catalogue command is a tool. What a client needs to know is said in the replies, as
 text, a picture beside it (`get_panel_image`: exactly the shown pixels), for that is what every
 client hands on to its model: `guide` for how things are done and what a tool takes,

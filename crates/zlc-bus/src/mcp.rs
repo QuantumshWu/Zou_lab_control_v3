@@ -107,7 +107,7 @@ impl Entry {
         let (told, said) = mpsc::channel();
         for (index, door) in found.into_iter().enumerate() {
             let told = told.clone();
-            std::thread::spawn(move || told.send((index, door.ask(&json!({})))));
+            std::thread::spawn(move || told.send((index, door.ask(&json!({"edition": guide::edition()})))));
         }
         drop(told);
         let until = Instant::now() + INTRODUCTION;
@@ -125,7 +125,7 @@ impl Entry {
 
 /// What the program behind `door` answers one call.
 fn asked(door: &Found, client: &str, tool: &str, arguments: Value) -> Result<Answer, String> {
-    let mut said = door.ask(&json!({"client": client, "tool": tool, "arguments": arguments})).map_err(|lost| match lost {
+    let mut said = door.ask(&json!({"client": client, "edition": guide::edition(), "tool": tool, "arguments": arguments})).map_err(|lost| match lost {
         Lost::Gone => format!("Experiment {} has ended; {tool} was not asked of it.", door.number),
         Lost::Denied => format!("Experiment {} is another Windows user's; {tool} was not asked of it.", door.number),
         Lost::Unanswered => format!("Experiment {} ended before it answered {tool}. Whether that was done is not known: read the state before doing it again.", door.number),
@@ -244,6 +244,7 @@ mod tests {
         assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["matched"].clone()), (json!(2), json!(true)), "{steps}");
         let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
+        assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");
         // One that ends over a call: what became of it is not known.
         assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 7, "panel": "p"}))).contains("Whether that was done is not known"));
         for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_node", json!({"experiment": 7}))] {
