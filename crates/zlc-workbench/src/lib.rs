@@ -260,7 +260,7 @@ pub trait Host {
     /// Show a panel under a reserved (or freshly minted, when `panel` is empty) id; returns the id.
     fn add_panel(&mut self, panel: &str, signal: &str, kind: &str, window: u64, target: Value) -> Result<String, String>;
     fn close_panel(&mut self, panel: &str);
-    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::settled`): asked by a
+    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::standing`): asked by a
     /// document's workbench (`Workbench::document`), whose runs are of what stands.
     fn settled(&self, _signal: &str) -> bool { true }
     /// A signal's dataset schema as `zlc_data.codec` trees: its run's, and its latest

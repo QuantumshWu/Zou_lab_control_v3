@@ -63,7 +63,13 @@ impl Output {
             let outputs=schemas.iter().map(|(name,schema)|Declaration {signal:format!("{}{}",self.prefix,name).into(),
                 schema:schema.clone(),storage:if records {Storage::Snapshot}else{Storage::Latest}}).collect();
             self.generation=Some(match self.runtime.begin_derived(self.owner.clone(),outputs,metadata.clone(),source.key(),self.follower) {
-                Ok(token)=>token,Err(RuntimeError::SourceSuperseded)=>return Ok(false),Err(error)=>return Err(error.to_string()),
+                Ok(token)=>token,
+                Err(RuntimeError::SourceSuperseded)=>{
+                    // Another region, or another model: what stands is of the one before.
+                    if let Some(token)=self.generation.as_ref().filter(|_|self.definition!=metadata) {let _=self.runtime.outdated(token);}
+                    return Ok(false);
+                }
+                Err(error)=>return Err(error.to_string()),
             });
             self.schemas=schemas;self.records=records;self.definition=metadata.clone();
         }
@@ -346,7 +352,7 @@ impl Derivations {
 mod tests {
     use super::*;
     use zlc_core::dataset::DataBlock;
-    use zlc_core::runtime::SignalDescription;
+    use zlc_core::runtime::{SignalDescription,Standing};
     use zlc_core::schema::DomainRole;
     use zlc_plot::configuration::{NumericRange,RectangleRange,SelectorState,SelectorValue};
     use zlc_plot::host::fixtures::{event,image_schema,latest};
@@ -483,35 +489,36 @@ mod tests {
     /// finds it. A run its panel cannot show leaves none.
     #[test]
     fn a_fit_stands_until_its_panel_has_the_next() {
+        use Standing::{Open,Owed,Settled};
         let panel=Fitted::new();
         // What stands, and whether it is the last until something begins anew.
-        let stands=||(panel.stands(),panel.runtime.settled("@logic/panel-1/center"));
+        let stands=||(panel.stands(),panel.runtime.standing("@logic/panel-1/center"));
         let first=panel.begin();
         panel.fit(&panel.shot(&first,1));
-        assert_eq!(stands(),(both(1,false),false),"its source goes on");
+        assert_eq!(stands(),(both(1,false),Open),"its source goes on");
         panel.cannot_show(&panel.shot(&first,2));
-        assert_eq!(stands(),(both(1,false),false),"one shot its panel could not show");
+        assert_eq!(stands(),(both(1,false),Open),"one shot its panel could not show");
         let (third,last)=(panel.shot(&first,3),panel.shot(&first,4));
         panel.runtime.seal(&first,json!({})).unwrap();
         panel.fit(&third);
-        assert_eq!(stands(),(both(3,false),false),"its source has ended, with a shot not answered yet");
+        assert_eq!(stands(),(both(3,false),Owed),"its source has ended, with a shot not answered yet");
         panel.fit(&last);
-        assert_eq!(stands(),(both(4,true),true));
+        assert_eq!(stands(),(both(4,true),Settled));
         // The next run, which ends after its last shot is answered: no other picture need come.
         let second=panel.begin();
-        assert_eq!(stands(),(both(4,true),false),"the one before stands until the next is made");
+        assert_eq!(stands(),(both(4,true),Open),"the one before stands until the next is made");
         panel.fit(&panel.shot(&second,1));
         panel.runtime.seal(&second,json!({})).unwrap();
-        assert_eq!(stands(),(both(1,true),true));
+        assert_eq!(stands(),(both(1,true),Settled));
         // One whose last shot its panel cannot show ends all the same.
         let third=panel.begin();
         panel.fit(&panel.shot(&third,1));
         let last=panel.shot(&third,2);
         panel.runtime.seal(&third,json!({})).unwrap();
         panel.cannot_show(&last);
-        assert_eq!(stands(),(both(1,true),true));
+        assert_eq!(stands(),(both(1,true),Settled));
         panel.cannot_show(&panel.shot(&panel.begin(),1));
-        assert_eq!(stands(),(Vec::new(),true),"none can be made");
+        assert_eq!(stands(),(Vec::new(),Settled),"none can be made");
     }
 
     /// The board's choice of a fit's outputs holds at once, for the fit that stands: nothing has to be drawn for it. What

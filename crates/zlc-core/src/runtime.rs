@@ -803,6 +803,8 @@ struct Run {
     /// Of a derived run (`begin_derived`), the publication of its source it answered last: with what it committed, or
     /// with nothing (`Runtime::answered`).
     answered: Option<PublicationKey>,
+    /// Its owner makes something else of its source now (`Runtime::outdated`).
+    outdated: bool,
 }
 impl Run { fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() } }
 /// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
@@ -812,15 +814,34 @@ fn acquired_with(state: &State, source: GenerationId) -> u64 {
         .or_else(|| state.subscribers.values().find(|subscriber| subscriber.generation == source).map(|subscriber| subscriber.acquired))
         .unwrap_or(0)
 }
-/// [`Runtime::settled`]. A run of its source that ended with nothing published replaces nothing derived of the one before.
-fn settled(state: &State, signal: &str) -> bool {
-    let standing = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
-    let Some(run) = standing(signal) else { return true };
-    run.sealed && run.source().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
-        Some(now) if Some(now.token.id) == source.generation => settled(state, &source.signal),
-        Some(now) => now.sealed && now.signals[&source.signal].latest.is_none(),
-        None => true,
-    })
+/// Whether there is more to come of what stands of a signal ([`Runtime::standing`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Standing {
+    /// Its run goes on, or the one it is derived of (`begin_derived`), or who makes it has another run of its source to
+    /// make it of.
+    Open,
+    /// What is derived is still to be made: it has nothing yet, or not the last of a run that has ended, or its owner
+    /// makes something else now (`Runtime::outdated`).
+    Owed,
+    /// It is the last of it until something begins anew.
+    Settled,
+}
+/// [`Runtime::standing`]. A run of its source that ended with nothing published replaces nothing derived of the one before.
+fn standing(state: &State, signal: &str) -> Standing {
+    let held = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
+    let Some(run) = held(signal) else { return Standing::Settled };
+    let Some(source) = run.source().filter(|source| source.guarded) else {
+        let another = run.source().and_then(|source| source.following(state)).is_some_and(|following| following.runs().next().is_some());
+        return if !run.sealed || another { Standing::Open } else { Standing::Settled };
+    };
+    if run.outdated || run.signals[signal].latest.is_none() { return Standing::Owed; }
+    match standing(state, &source.signal) {
+        Standing::Settled => {
+            let of_it = held(&source.signal).is_none_or(|now| Some(now.token.id) == source.generation || now.signals[&source.signal].latest.is_none());
+            if run.sealed && of_it { Standing::Settled } else { Standing::Owed }
+        }
+        of_its_source => of_its_source,
+    }
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
@@ -1495,7 +1516,7 @@ impl Runtime {
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
                 record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, source: token.source.clone(), imported }),
-                outcome: None, subscribers: Arc::from([]),acquired,answered:None };
+                outcome: None, subscribers: Arc::from([]),acquired,answered:None,outdated:false };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1589,9 +1610,30 @@ impl Runtime {
         Ok(())
     }
 
-    /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
-    /// what is derived (`begin_derived`), and so made again of every run of its source, is of the one that stands.
-    pub fn settled(&self, signal: &str) -> bool { settled(&self.inner.state.lock().unwrap(), signal) }
+    /// The owner of a derived run makes something else of its source now, and could not yet: what it made before stands
+    /// until it has the next, and is what nobody asks for.
+    pub fn outdated(&self, generation: &Generation) -> Result<()> {
+        self.inner.state.lock().unwrap().runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.outdated = true;
+        Ok(())
+    }
+
+    /// Whether there is more to come of what stands of a signal. What is derived of one (`begin_derived`) is made again of
+    /// every run of it: it stands as its source does until it is of the last of that.
+    pub fn standing(&self, signal: &str) -> Standing { standing(&self.inner.state.lock().unwrap(), signal) }
+
+    /// Whether who has seen a signal up to `seen` lacks something there was of it when `then` was its newest: that, while
+    /// more of it comes; its last, once none does, and in any case while that is still to be made. What was of a run that
+    /// stands no more, nobody is given any more.
+    pub fn behind(&self, signal: &str, seen: Option<&PublicationKey>, then: Option<&PublicationKey>) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        let Some(run) = state.signals.get(signal).and_then(|id| state.runs.get(id)) else { return false };
+        let wanted = match standing(&state, signal) {
+            Standing::Owed => return true,
+            Standing::Settled => run.signals[signal].latest.as_ref().map(|last| &last.key),
+            Standing::Open => then.filter(|then| then.generation == run.token.id),
+        };
+        wanted.is_some_and(|wanted| seen.is_none_or(|seen| seen.generation != wanted.generation || seen.revision < wanted.revision))
+    }
 
     /// Acquire a group under one lock, so panels of one signal cannot mix shots
     /// just because another publication arrived halfway through their reads.
@@ -1860,6 +1902,19 @@ pub struct ChangeWatch {
 }
 impl ChangeWatch {
     pub fn wait(&self) -> Result<()> { self.receiver.recv().map_err(|_| RuntimeError::Closed) }
+
+    /// Until `met` holds, asked now and after every change; false: not by `until`.
+    pub fn wait_until(&self, until: Instant, mut met: impl FnMut() -> bool) -> Result<bool> {
+        loop {
+            self.pending.store(false, Ordering::Release);
+            if met() { return Ok(true); }
+            match self.receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RuntimeError::Closed),
+            }
+        }
+    }
 }
 impl Drop for ChangeWatch {
     fn drop(&mut self) {
@@ -2991,9 +3046,11 @@ mod tests {
         assert_eq!(ended([&roi,&nested,&fit]),[true,false,true],"what is of the region has its last answer to make");
     }
 
-    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
+    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended;
+    /// between the end of that run and its own last it is owed.
     #[test]
     fn what_is_derived_is_settled_once_it_is_of_what_stands() {
+        use Standing::{Open,Owed,Settled};
         let (plane,schema)=(Runtime::new(),schema());
         let derive=|owner:&str,source:&str| {
             let run=plane.signals().into_iter().find(|item|&*item.signal==source).unwrap().generation;
@@ -3002,23 +3059,95 @@ mod tests {
             plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
             made
         };
-        let settled=|| ["image","roi","nested"].map(|signal|plane.settled(signal));
-        assert_eq!(settled(),[true;3],"nothing of them is to come");
+        let standing=|| ["image","roi","nested"].map(|signal|plane.standing(signal));
+        assert_eq!(standing(),[Settled;3],"nothing of them is to come");
         run_of(&plane,&schema,"camera",&["image"],0..1,true);
         for (owner,source) in [("roi","image"),("nested","roi")] {derive(owner,source);}
-        assert_eq!(settled(),[true;3]);
+        assert_eq!(standing(),[Settled;3]);
         // The next run: until it has published, and then until it has ended, what is derived is made anew.
         let open=run_of(&plane,&schema,"camera",&["image"],0..0,false);
-        assert_eq!(settled(),[false;3]);
+        assert_eq!(standing(),[Open;3]);
         plane.seal(&open,json!({})).unwrap();
-        assert_eq!(settled(),[true;3],"it ended with nothing: what was derived before it stays");
+        assert_eq!(standing(),[Settled;3],"it ended with nothing: what was derived before it stays");
         let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        assert_eq!(standing(),[Open;3]);
         derive("roi","image");
-        assert_eq!(settled(),[false;3],"its run goes on, and what is of it");
+        assert_eq!(standing(),[Open;3],"its run goes on, and what is of it");
+        // Its last shot is one what is derived has yet to answer.
+        plane.commit(&next,&bundle(&schema,&["image"],1)).unwrap();
         plane.seal(&next,json!({})).unwrap();
-        assert_eq!(settled(),[true,true,false]);
+        assert_eq!(standing(),[Settled,Owed,Owed]);
+        assert!(plane.behind("roi",plane.newest("roi").as_ref(),None),"its last is still to be made");
+        let changes=plane.watch_changes().unwrap();
+        let soon=||Instant::now()+Duration::from_millis(20);
+        assert!(!changes.wait_until(soon(),||plane.standing("roi")!=Owed).unwrap());
+        let made={
+            let (plane,schema)=(plane.clone(),schema.clone());
+            let roi=plane.signals().into_iter().find(|item|&*item.signal=="roi").unwrap().generation;
+            std::thread::spawn(move|| {
+                let last=plane.read_latest(&next,"image").unwrap();
+                plane.commit(&roi,&Bundle {parents:vec![last],..bundle(&schema,&["roi"],1)}).unwrap();
+            })
+        };
+        assert!(changes.wait_until(Instant::now()+Duration::from_secs(30),||plane.standing("roi")!=Owed).unwrap());
+        made.join().unwrap();
+        assert_eq!(standing(),[Settled,Settled,Owed]);
         derive("nested","roi");
-        assert_eq!(settled(),[true;3]);
+        assert_eq!(standing(),[Settled;3]);
+        // Made otherwise from now on, it owes that whatever its source does, until it is there: not only begun.
+        run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        plane.outdated(&plane.signals().into_iter().find(|item|&*item.signal=="roi").unwrap().generation).unwrap();
+        assert_eq!(standing(),[Open,Owed,Owed]);
+        derive("roi","image");
+        assert_eq!(standing(),[Open;3]);
+        plane.begin_derived("fit",vec![Declaration {signal:"fit".into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),&plane.newest("image").unwrap(),None).unwrap();
+        assert_eq!(plane.standing("fit"),Owed);
+    }
+
+    /// Who reads a signal lacks nothing once it has seen what there was of it when it asked; of a run that has ended, its last.
+    #[test]
+    fn who_has_not_seen_what_there_was_is_behind() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let newest=||plane.newest("image");
+        let behind=|seen:&Option<PublicationKey>,then:&Option<PublicationKey>|plane.behind("image",seen.as_ref(),then.as_ref());
+        assert!(!behind(&None,&None),"there is no such signal");
+        let run=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let first=newest();
+        assert_eq!([behind(&None,&None),behind(&None,&first),behind(&first,&first)],[false,true,false]);
+        plane.commit(&run,&bundle(&schema,&["image"],1)).unwrap();
+        let second=newest();
+        plane.commit(&run,&bundle(&schema,&["image"],2)).unwrap();
+        assert_eq!([behind(&first,&first),behind(&first,&second),behind(&second,&second)],[false,true,false]);
+        plane.seal(&run,json!({})).unwrap();
+        assert_eq!([behind(&second,&second),behind(&newest(),&second)],[true,false]);
+        let last=newest();
+        let next=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        assert!(!behind(&first,&last),"nobody is given what the run before had");
+        plane.commit(&next,&bundle(&schema,&["image"],0)).unwrap();
+        assert!(behind(&last,&newest()),"what was seen is of another run");
+    }
+
+    /// What a processor makes is not its last while the follower that hands it the runs of its source has another for it.
+    #[test]
+    fn a_processor_with_another_run_to_take_has_more_to_make() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        let judge=|camera:&Generation| {
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
+            let taken=follower.next(Duration::ZERO).unwrap().unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            taken
+        };
+        let first=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let taken=judge(&first);
+        assert_eq!(plane.standing("occupied"),Standing::Open,"it is still at that run");
+        drop(taken);
+        assert_eq!(plane.standing("occupied"),Standing::Settled);
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!((plane.standing("image"),plane.standing("occupied")),(Standing::Settled,Standing::Open));
+        drop(judge(&next));
+        assert_eq!(plane.standing("occupied"),Standing::Settled);
     }
 
     /// What a panel derives of a signal leaves with it, by whatever steps: the producer withdrawn, or started again

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use zlc_core::control::{NODE_INSTANCE, Origin};
-use zlc_core::runtime::Runtime;
+use zlc_core::runtime::{Runtime, Standing};
 use zlc_plugin_host::{HostEvent, PluginHost};
 use zlc_workbench::{Event, Host, PanelContent, SignalInfo, Workbench};
 
@@ -47,7 +47,7 @@ impl Host for Scope<'_> {
     fn add_panel(&mut self, _: &str, _: &str, _: &str, _: u64, _: Value) -> Result<String, String> { Err("A Figure Viewer's node opens no panel of its own".into()) }
     fn close_panel(&mut self, _: &str) {}
     fn settled(&self, signal: &str) -> bool {
-        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.settled(signal)
+        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.standing(signal) == Standing::Settled
     }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { workbench_host::schemas(self.runtime, signal) }
 }
