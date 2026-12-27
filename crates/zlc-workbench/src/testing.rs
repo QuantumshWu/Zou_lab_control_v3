@@ -2287,7 +2287,7 @@ mod tests {
             error: Some(json!({"kind": "cancelled", "message": said})), generation: None }, &mut host);
         assert_eq!(workbench.console_report, (format!("camera_measurement stopped: {said}"), "warning"));
         let run = workbench.run("camera_measurement#1").unwrap();
-        assert_eq!((run.state.as_str(), run.error.as_ref().map(|error| error["message"].clone())), ("stopped", Some(json!(said))));
+        assert_eq!((run.state.as_str(), run.error.as_deref()), ("stopped", Some(said)));
 
         apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
         apply(&mut workbench, &mut host, "stop_node", json!({"node": "camera_measurement"})).unwrap();
@@ -3698,10 +3698,13 @@ mod tests {
         event(&mut wb,Event::RunFinished{run:"reader#1".into(),outcome:"failed".into(),
             error:Some(json!({"message":"the source run ended during collection; a scan's source cannot change once collection began"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"beside#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
-        for run in ["survival#1","beside#1"] { assert_eq!(wb.run(run).unwrap().error.as_ref().unwrap()["cause"],"occupancy was restarted","{run}"); }
         let error=|wb:&Workbench,node:&str|wb.node(node).unwrap().error.clone().unwrap();
-        assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was restarted)"),"{}",error(&wb,"survival"));
-        assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was restarted)"),"{}",error(&wb,"reader"));
+        // The run's row says why it failed in the node's words.
+        for (run,node) in [("survival#1","survival"),("reader#1","reader"),("beside#1","beside")] {
+            let (told,said)=(wb.get_run(run).unwrap(),error(&wb,node)); assert!(said.ends_with(told["error"].as_str().unwrap()),"{run}: {told}; {said}");
+        }
+        assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was stopped because it was restarted)"),"{}",error(&wb,"survival"));
+        assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was stopped because it was restarted)"),"{}",error(&wb,"reader"));
         // A failure no upstream end explains says only what it says.
         apply(&mut wb,&mut host,"start_node",json!({"node":"reader"})).unwrap();
         let again=round(&mut wb,"reader",&mut host);

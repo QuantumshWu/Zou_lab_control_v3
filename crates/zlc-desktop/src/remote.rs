@@ -578,7 +578,7 @@ pub fn list_runs<'a>(workbenches: impl Iterator<Item = &'a Workbench>, params: &
     if let Some(node) = asked.node.as_deref().filter(|_| !there && runs.is_empty()) { return Err(no_node(node)); }
     runs.sort_by(|one, other| other["started_at"].as_str().cmp(&one["started_at"].as_str()));
     runs.truncate(asked.limit.map_or(usize::MAX, |limit| limit as usize));
-    Ok(json!({"runs": runs.iter().map(|run| line(run, &["/run", "/state", "/started_at", "/ended_at", "/error/message"])).collect::<Vec<_>>()}))
+    Ok(json!({"runs": runs.iter().map(|run| line(run, &["/run", "/state", "/started_at", "/ended_at", "/error"])).collect::<Vec<_>>()}))
 }
 
 /// `get_run`: the run named, whole, of whichever workbench.

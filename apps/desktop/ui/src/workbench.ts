@@ -130,7 +130,7 @@ export type RunRow = {
   request: { request: string; kind: string; title: string; message: string; payload: Record<string, unknown> } | null;
   directory: string | null;
   artifacts: { name: string; path: string; role: string; contract_id: string; size_bytes: number }[];
-  generation: string | null; stop_reason: string | null; error: { type: string; message: string } | null;
+  generation: string | null; stop_reason: string | null; error: string | null;
 };
 
 export type LogicRow = {

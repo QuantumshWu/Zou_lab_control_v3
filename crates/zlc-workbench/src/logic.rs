@@ -172,7 +172,7 @@ impl SourceBundle {
 }
 
 /// Why a run's source run ended while it ran, when an upstream node's end explains it: the
-/// words (`occupancy was restarted`), and the run that asked for that end (a run's own
+/// words (`occupancy was stopped because it was restarted`), and the run that asked for that end (a run's own
 /// acquisition restarts are no cause of its failure).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLost { pub cause: String, pub by: Option<String> }
@@ -197,7 +197,8 @@ pub struct Run {
     pub stop_reason: Option<String>,
     /// Its source run ended under it because of an upstream node (a failure says so).
     pub source_lost: Option<SourceLost>,
-    pub error: Option<Value>,
+    /// Why it failed, or how it had to be stopped: the one text of it, which its node's line, its node and its row say.
+    pub error: Option<String>,
     pub claims: Vec<Claim>,
     pub frozen: Frozen,
     pub start_record: Option<Value>,
@@ -1723,7 +1724,7 @@ impl Workbench {
         let run = self.run_mut(&run).unwrap();
         run.state = "stopping".into();
         let stopped = run.stop_reason.get_or_insert_with(|| reason.to_owned()).clone();
-        let cause = if stopped == RESTARTED { format!("{name} was restarted") } else { format!("{name} was stopped because {stopped}") };
+        let cause = format!("{name} was stopped because {stopped}");
         let acquisition = run.acquisition.take();
         // The operator's request it waits on is cancelled with it (v2: Stop wakes the wait).
         let request = run.request.take().and_then(|request| request["request"].as_str().map(str::to_owned));
@@ -1861,9 +1862,10 @@ impl Workbench {
     /// An instance is lost, or did not open. A run it was in ends as any run does (`run_finished`), told after this.
     pub(crate) fn instance_failed(&mut self, instance: &str, error: String, host: &mut dyn Host) {
         let Some(id) = instance.strip_prefix(NODE_INSTANCE) else {
+            let reason = format!("{} failed", self.device_role(instance));
             if self.device_failed(instance, error) {
-                self.cancel_device_starts(instance, "a required device failed");
-                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, "its device failed", None, host); }
+                self.cancel_device_starts(instance, &reason);
+                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, &reason, None, host); }
                 self.close_released();
                 // A Start that waited for this device now says why it cannot.
                 self.bench_changed(host);
@@ -2001,11 +2003,13 @@ impl Workbench {
             (Some(Value::Object(mut error)), Some(cause)) => { error.insert("cause".into(), json!(cause)); Some(Value::Object(error)) }
             (error, _) => error,
         };
-        run.error = error.clone();
+        let said = error.as_ref().map(|error| error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned)).or_else(|| failed.then(|| "the run failed".to_owned()))
+            .map(|message| match cause { Some(cause) => format!("{message} ({cause})"), None => message });
+        run.error = said.clone();
         let (node_id, acquisition, preview_panels) = (run.node.clone(), run.acquisition.take(), std::mem::take(&mut run.preview_panels));
         let record = run.start_record.as_ref().map(|start| json!({"schema": "zlc.task-run", "run_id": start["run_id"], "task": start["task"],
             "input": start["input"], "status": {"state": run.state, "started_at": run.started_at, "ended_at": run.ended_at,
-            "progress": run.progress, "stop_reason": run.stop_reason}, "artifacts": run.artifacts, "error": run.error}));
+            "progress": run.progress, "stop_reason": run.stop_reason}, "artifacts": run.artifacts, "error": error}));
         let directory = run.directory.clone();
         let row = run.row();
         if let (Some(record), Some(directory)) = (record, directory) {
@@ -2014,31 +2018,29 @@ impl Workbench {
             self.plugins.work(ticket, crate::Lane::Files, Box::new(move || workspace::write_readable(&path, &record).map(|_| Value::Null)));
         }
         if let Some((parent, ticket, completion)) = acquisition {
-            let reply = if outcome == "completed" && completion == "terminal" { Ok(row) } else { Err(format!("the acquisition ended {outcome} before the requested {completion}")) };
+            let reply = if outcome == "completed" && completion == "terminal" { Ok(row) } else {
+                let why = said.as_ref().map_or_else(String::new, |said| format!(": {said}"));
+                Err(format!("the acquisition ended {outcome} before the requested {completion}{why}"))
+            };
             self.plugins.acquired(&parent, ticket, reply);
         }
         self.stop_acquisitions(id, "its parent run ended", host);
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
-        let message = error.as_ref().map(|error| error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string()));
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
         if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
-        let failure = failed.then(|| {
-            let message = message.clone().unwrap_or_else(|| "the run failed".into());
-            match cause { Some(cause) => format!("{message} ({cause})"), None => message }
-        });
         // How it ended, in its line's place (a removed node's "removed" then follows).
         // A stopped run says how it ended only when it did not end as asked: the plugin host had to
         // stop it (zlc_plugin.host._Stopper), or its exit writer failed.
-        let ended = match (&failure, &message) {
-            (Some(failure), _) => (format!("{name} failed: {failure}"), "error"),
-            (None, Some(message)) if outcome == "stopped" => (format!("{name} stopped: {message}"), "warning"),
+        let ended = match &said {
+            Some(said) if failed => (format!("{name} failed: {said}"), "error"),
+            Some(said) if outcome == "stopped" => (format!("{name} stopped: {said}"), "warning"),
             _ => (format!("{name} {outcome}"), "task"),
         };
         self.follow_run_line(id, ended, false);
         if let Ok(node) = self.node_mut(&node_id) {
-            if let Some(message) = failure {
-                node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {message}") } else { message });
+            if let Some(said) = said.filter(|_| failed) {
+                node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {said}") } else { said });
             }
             if node.removing { self.retire_node(&node_id); }
         }

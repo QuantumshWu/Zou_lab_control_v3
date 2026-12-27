@@ -338,8 +338,10 @@ run: …`, `waiting for A, B`, `restart queued: …`, suffix ` · edited`.
  "request": {"request": "occupancy#2:1", "kind": "point-selection", "title": "...", "message": "...", "payload": {...}} | null,
  "directory": "C:/lab/workspace/data/2026_10_20/calibration-2" | null,   // tasks only
  "artifacts": [{"name": "calibration", "path": "final/calibration.npz", "role": "final", "contract_id": "...", "size_bytes": 1234}],
- "generation": "uuid" | null, "stop_reason": null, "error": null | {"type": "...", "message": "..."}}
+ "generation": "uuid" | null, "stop_reason": null, "error": null | "why it failed"}
 ```
+`error` is the one text of a failure: the console's line, the node's status and this row say it alike, to a
+window and to an AI client. The code's own trace of it is in the run's record (`get_run`).
 
 ### 3.5 `board`
 ```json
