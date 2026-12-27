@@ -78,11 +78,11 @@ pub fn taken(runtime: &Runtime, params: &Value, then: &Moment, rests: &Rests, fa
     latest.and_then(|latest| Taken::of(runtime, asked, latest)).map_err(Turn::Never)
 }
 
-/// When what is owed of `signal` comes (`Standing::Owed`), and what that is; None: nothing is. What a panel makes as it
+/// When what `signal` lacks comes (`Runtime::awaited`), and what that is; None: it lacks nothing. What a panel makes as it
 /// draws comes never while that draws nothing.
 fn owed(runtime: &Runtime, signal: &str, rests: &Rests) -> Option<Turn> {
     let (awaited, source) = runtime.awaited(signal)?;
-    let stands = runtime.newest(signal).map(|key| format!(". What stands of {signal} is of before: read_signal {{signal, generation: \"{}\"}}", key.generation.as_uuid())).unwrap_or_default();
+    let stands = runtime.newest(signal).map(|key| format!(". What there is of {signal} until then: read_signal {{signal, generation: \"{}\"}}", key.generation.as_uuid())).unwrap_or_default();
     if let Some(still) = held(runtime, &awaited, &[], rests).into_iter().find(|still| still.0 == awaited) { return Some(Turn::Never(still.1 + &stands)); }
     Some(Turn::Later(match source {
         None => format!("A run that is to publish {awaited} was started and has published nothing of it yet"),
@@ -809,7 +809,7 @@ mod tests {
         let shows = |then: &Moment| turn(Some(&second), Some(&second), None, then, None);
         assert_eq!(shows(&two), Now, "started after that was asked");
         assert!(matches!(shows(&then), Later(why) if why == format!("A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {{signal}} ends once there is more). \
-            What stands of @logic/camera/frames is of before: read_signal {{signal, generation: \"{}\"}}", run.id().as_uuid())));
+            What there is of @logic/camera/frames until then: read_signal {{signal, generation: \"{}\"}}", run.id().as_uuid())));
         assert_eq!(stale(&runtime, FRAMES), None);
         drop(started);
         assert_eq!(shows(&then), Now);
@@ -868,7 +868,7 @@ mod tests {
         let then = runtime.moment(CENTER);
         assert_eq!(read(FRAMES, &runtime.moment(FRAMES)).unwrap()["ordinal"], 1);
         let held = runtime.newest(CENTER).unwrap().generation.as_uuid().to_string();
-        let stands = format!(". What stands of {CENTER} is of before: read_signal {{signal, generation: \"{held}\"}}");
+        let stands = format!(". What there is of {CENTER} until then: read_signal {{signal, generation: \"{held}\"}}");
         assert_eq!(read(CENTER, &then).err(), Some(Later(format!("{CENTER} is still being made of the newest of {FRAMES} (wait {{signal}} ends once there is more){stands}"))));
         assert!(read(CENTER, &before).is_ok(), "started after that was asked");
         let wait = || { let (wait, answer) = ask(json!({"signal": CENTER}), &[board(&live)], &runtime); (vec![wait.unwrap()], answer) };
