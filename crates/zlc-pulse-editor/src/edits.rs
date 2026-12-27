@@ -328,7 +328,7 @@ pub fn control_edit_arguments(action: &str, values: &Map<String, Value>) -> Resu
         "delay" => (action.into(), vec![get("port_key")?, get("value")?, get("unit")?]),
         "run_repeats" => (action.into(), vec![get("repeats")?]),
         "document_name" => (action.into(), vec![get("name")?]),
-        other => return Err(Error::new(Kind::Value, format!("unknown Pulse edit {}; inspect the pulse_edit command's description", repr(other)))),
+        other => return Err(Error::new(Kind::Value, format!("unknown Pulse edit {}", repr(other)))),
     })
 }
 

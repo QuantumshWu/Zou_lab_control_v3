@@ -183,7 +183,7 @@ impl Editor {
             ("pulse_open", _) | ("pulse_config", "load") | ("pulse_subpulse", "open" | "insert_file") | ("pulse_scan", "load_array" | "load_program") => path,
             ("pulse_subpulse", "source") => path.map(|text| self.subpulse_source_path(&text)),
             // A block's own file, opened where it is edited.
-            ("pulse_subpulse", "select" | "context" | "open_source") => optional_text(args, "component_id").and_then(|key| self.state.sequence.as_ref()
+            ("pulse_subpulse", "select" | "open_source") => optional_text(args, "component_id").and_then(|key| self.state.sequence.as_ref()
                 .and_then(|sequence| sequence.components.iter().find(|component| component.component_id == key).map(|component| component.config_path.clone())))
                 .filter(|path| !path.is_empty()),
             ("pulse_config", "refresh") => Some(self.config_path.clone()).filter(|path| !path.is_empty()),
@@ -992,10 +992,10 @@ impl Editor {
                 self.component_context.clear();
                 self.subpulse_visible = None;
             }
-            "select" | "context" => {
+            "select" => {
                 self.select_subpulse(&key, discard)?;
                 // A card's Edit opens the Subpulse where it is edited.
-                if action == "select" { self.page = "Subpulse Config".to_owned(); }
+                self.page = "Subpulse Config".to_owned();
             }
             "new" | "open" => {
                 if self.subpulse_draft != self.subpulse_saved && !discard {

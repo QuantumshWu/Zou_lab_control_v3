@@ -531,7 +531,7 @@ export class ConfigPage {
 export class SubpulsePage {
     send;
     root = element("div", "pulse-subpulse");
-    choose = new ComboBox(value => this.send({ action: "pulse_subpulse", op: "context", component_id: value ?? "" }, "Opening the Subpulse…"));
+    choose = new ComboBox(value => this.send({ action: "pulse_subpulse", op: "select", component_id: value ?? "" }, "Opening the Subpulse…"));
     commands;
     fileRow = element("div", "pulse-inline pulse-subpulse-row");
     sourcePath;

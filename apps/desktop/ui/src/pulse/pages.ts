@@ -458,7 +458,7 @@ export class ConfigPage {
 // ------------------------------------------------------------------ Subpulse Config
 export class SubpulsePage {
   readonly root = element("div", "pulse-subpulse");
-  private choose = new ComboBox(value => this.send({ action: "pulse_subpulse", op: "context", component_id: value ?? "" }, "Opening the Subpulse…"));
+  private choose = new ComboBox(value => this.send({ action: "pulse_subpulse", op: "select", component_id: value ?? "" }, "Opening the Subpulse…"));
   private commands: Record<"new" | "open" | "save" | "save_as" | "insert", Button>;
   private fileRow = element("div", "pulse-inline pulse-subpulse-row");
   private sourcePath: PathEdit;

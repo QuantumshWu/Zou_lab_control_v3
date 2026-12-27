@@ -1759,6 +1759,19 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
     use zlc_pulse::board::Fate;
 
+    /// What the catalogue lets a command name, the editor does.
+    #[test]
+    fn every_edit_a_command_may_name_is_the_editors() {
+        let mut editor = Editor::new(None, PathBuf::new());
+        for (command, field) in [("pulse_edit", "edit"), ("pulse_scan", "op"), ("pulse_config", "op"), ("pulse_subpulse", "op")] {
+            let names = zlc_bus::catalog::find(command).unwrap().tool()["inputSchema"]["properties"][field]["enum"].clone();
+            for name in names.as_array().unwrap() {
+                let answer = editor.command(command, json!({field: name}).as_object().unwrap(), false);
+                assert!(!matches!(&answer, Err(why) if why.starts_with("unknown ")), "{command} {name}: {answer:?}");
+            }
+        }
+    }
+
     /// A pulse host with the virtual board as the apparatus' sequencer, its lanes' events in a
     /// channel (nobody turns the window's loop unless a test does), and a pulse document of its own.
     fn host(name: &str) -> (PulseHost, Receiver<PulseEvent>, PathBuf) {

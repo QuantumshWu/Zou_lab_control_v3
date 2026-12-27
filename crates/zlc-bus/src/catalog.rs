@@ -937,18 +937,42 @@ pub struct PulseDiscard {
     pub discard_changes: Option<bool>,
 }
 
-/// One authoring edit; the arguments each edit takes are named in its summary.
+/// The names a field takes, each with the arguments that go with it: what is let through, the schema's `enum` and its
+/// words are this one list.
+macro_rules! names {
+    ($field:ident: $($name:ident $($with:literal)?),+ $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Debug, Deserialize)]
+        pub enum $field { $($name),+ }
+
+        impl JsonSchema for $field {
+            fn inline_schema() -> bool { true }
+            fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($field).into() }
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                let said = [$(concat!(stringify!($name), $(" {", $with, "}")?)),+].join(" | ");
+                schemars::json_schema!({"type": "string", "enum": [$(stringify!($name)),+], "description": said})
+            }
+        }
+    };
+}
+
+names! { PulseEditName:
+    period_name "period_id,name", duration "period_id,value,unit", digital "period_id,port_key,high",
+    analog "period_id,port_key,mode: edge|ramp|hold,value", delay "port_key,value,unit",
+    binding "field_kind: duration|analog|delay|bracket_count, period_id|bracket_id, port_key, scan, source: default|api|config",
+    config_binding "field_id,key", bracket "bracket_id,start,end,count", bracket_add "start,end,count",
+    bracket_name "bracket_id,name", bracket_remove "bracket_id",
+    period_add "before_item: [period|bracket, id] or null", spacer_add "before_item", period_remove "period_id",
+    remove_items "items", reorder "order: every [kind, id] item", run_repeats "repeats", scan_repeats "repeats",
+    document_name "name", visible_ports "ports: [port keys] or null", fill_port "port_key", clear_port "port_key",
+    port_label "port_key,label",
+}
+
+/// One authoring edit.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseEdit {
-    /// period_name {period_id,name} | duration {period_id,value,unit} | digital {period_id,port_key,high} |
-    /// analog {period_id,port_key,mode: edge|ramp|hold,value} | delay {port_key,value,unit} |
-    /// binding {field_kind: duration|analog|delay|bracket_count, period_id|bracket_id, port_key, scan, source: default|api|config} |
-    /// config_binding {field_id,key} | bracket {bracket_id,start,end,count} | bracket_add {start,end,count} | bracket_remove {bracket_id} |
-    /// period_add / spacer_add {before_item: [period|bracket, id] or null} | period_remove {period_id} | remove_items {items} |
-    /// reorder {order: every [kind, id] item} | run_repeats {repeats} | scan_repeats {repeats} | document_name {name} |
-    /// visible_ports {ports: [port keys] or null} | fill_port / clear_port {port_key} | port_label {port_key,label}
-    pub edit: String,
+    pub edit: PulseEditName,
     pub period_id: Option<String>,
     pub name: Option<String>,
     /// A number or the text typed in the field.
@@ -976,26 +1000,31 @@ pub struct PulseEdit {
     pub label: Option<String>,
 }
 
+names! { PulseScanName:
+    template "kind: columns|grid", edit_source "source", load_program "path", run, load_array "path: .npy/.csv/.txt",
+    save_array "path?: .npy", clear, repeats "repeats: 0 = until Stop",
+}
+
 /// The Scan page.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseScan {
-    /// template {kind: columns|grid} | edit_source {source} | load_program {path} | run | load_array {path: .npy/.csv/.txt} |
-    /// save_array {path?: .npy} | clear | repeats {repeats: 0 = until Stop}
-    pub op: String,
+    pub op: PulseScanName,
     pub kind: Option<String>,
     pub source: Option<String>,
     pub path: Option<String>,
     pub repeats: Option<u64>,
 }
 
+names! { PulseConfigName:
+    edit "rows: [[name, value, unit], ...]", new, load "path", refresh, unload, save "path?", mode "enabled", binding "field_id,key",
+}
+
 /// The Value Config page.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseConfig {
-    /// edit {rows: [[name, value, unit], ...]} | new | load {path} | refresh | unload | save {path?} | mode {enabled} |
-    /// binding {field_id, key}
-    pub op: String,
+    pub op: PulseConfigName,
     #[schemars(extend("type" = ["array", "null"], "items" = {"type": "array", "items": {"type": ["string", "number"]}}))]
     pub rows: Option<Value>,
     pub path: Option<String>,
@@ -1007,15 +1036,17 @@ pub struct PulseConfig {
     pub save_as: Option<bool>,
 }
 
+names! { PulseSubpulseName:
+    select "component_id (\"\" = the independent file draft)", source "component_id, source: default|config, path", open_source "component_id",
+    new, open "path", save "path?", save_as "path", insert "before_item?", insert_file "path, before_item?", group "items",
+    ungroup "component_id", remove "component_id", rename "name, component_id?", edit "edit, and what that takes in pulse_edit",
+}
+
 /// The Subpulse Config page and grouping on Edit.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseSubpulse {
-    /// select {component_id ("" = the independent file draft)} | source {component_id, source: default|config, path} |
-    /// open_source {component_id} | new | open {path} | save {path?} | save_as {path} | export {path, component_id?} |
-    /// insert {before_item?} | insert_file {path, before_item?} | group {items} | ungroup / remove {component_id} |
-    /// rename {name, component_id?} | edit {edit + that edit's arguments, as pulse_edit}
-    pub op: String,
+    pub op: PulseSubpulseName,
     pub component_id: Option<String>,
     pub source: Option<String>,
     pub path: Option<String>,
@@ -1025,7 +1056,8 @@ pub struct PulseSubpulse {
     pub discard_changes: Option<bool>,
     /// source: the window asks for the file.
     pub browse: Option<bool>,
-    pub edit: Option<String>,
+    /// edit: one of pulse_edit's.
+    pub edit: Option<PulseEditName>,
     pub period_id: Option<String>,
     #[schemars(extend("type" = ["number", "string", "null"]))]
     pub value: Option<Value>,
