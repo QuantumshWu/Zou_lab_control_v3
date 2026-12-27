@@ -540,7 +540,7 @@ mod tests {
     /// finds it. A run its panel cannot show leaves none.
     #[test]
     fn a_fit_stands_until_its_panel_has_the_next() {
-        use Standing::{Open,Owed,Settled};
+        use Standing::{Closing,Open,Owed,Settled};
         let panel=Fitted::new();
         // What stands, and whether it is the last until something begins anew.
         let stands=||(panel.stands(),panel.runtime.standing("@logic/panel-1/center"));
@@ -552,7 +552,7 @@ mod tests {
         let (third,last)=(panel.shot(&first,3),panel.shot(&first,4));
         panel.runtime.seal(&first,json!({})).unwrap();
         panel.fit(&third);
-        assert_eq!(stands(),(both(3,false),Owed),"its source has ended, with a shot not answered yet");
+        assert_eq!(stands(),(both(3,false),Closing),"its source has ended, with a shot not answered yet");
         panel.fit(&last);
         assert_eq!(stands(),(both(4,true),Settled));
         // The next run, which ends after its last shot is answered: no other picture need come.
