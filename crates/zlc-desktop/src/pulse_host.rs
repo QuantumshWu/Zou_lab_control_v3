@@ -3,12 +3,11 @@
 //! answered where they arrive by the [`PulseDesk`], off the window's turn: a run's commands are held
 //! to the claims the window last stated, and the window hears only a coalesced notice that what it
 //! shows of the board may have changed. The editor lives on the window's turn ([`PulseHost`]); its
-//! jobs run on lanes off it (device: one at a time in order, the board's and the pulse files'; SAFE
-//! beside it; the operator's scan program in the science interpreter; the preview's drawing), its
-//! files are read ahead and written off it, and its view is made only when something it shows
-//! changed. The board's SAFE is one of Stop all's safe actions, and the sequencer apparatus devices
-//! (`sequencer.virtual|hardware|local`) are native: opening one attaches the board the editor and
-//! the runs share.
+//! jobs run on lanes off it (the board's, one at a time in order; SAFE beside it; the operator's scan
+//! program in the science interpreter; the preview's drawing; the files' reading and writing), and
+//! its view is made only when something it shows changed. The board's SAFE is one of Stop all's safe
+//! actions, and the sequencer apparatus devices (`sequencer.virtual|hardware|local`) are native:
+//! opening one attaches the board the editor and the runs share.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,7 +30,7 @@ use zlc_pulse::model::Sequence;
 use zlc_pulse::scan::ScanTable;
 use zlc_pulse::scan_plan::{ScanPlanRequest, effective_inner, prepare_application};
 use zlc_pulse::transport::Event;
-use zlc_pulse_editor::editor::{Answer, Deployed, Editor, Writes};
+use zlc_pulse_editor::editor::{Deployed, Editor, Write};
 use zlc_pulse_editor::session::{Going, Job, Outcome};
 use zlc_pulse_editor::{tables, to_value};
 use zlc_plugin_host::{HostEvent, PluginHost};
@@ -60,10 +59,8 @@ pub enum PulseEvent {
     Reply { request: u64, result: Result<Value, String> },
     /// What the window shows of the board may have changed (coalesced: one notice until it is taken).
     Touched,
-    /// The file an editor command reads was read ahead: the command runs now.
-    Read(Box<ReadAhead>),
-    /// The files an editor command wrote are on the disk (or are not).
-    Written(Box<Written>),
+    /// The file of an editor command was read ahead, or written.
+    Filed(Box<Filed>),
     /// A Subpulse file the open pulse resolves changed on the disk.
     FilesChanged,
     /// A native sequencer device opened (or did not); `took`: its own open (its world's and its board's);
@@ -81,15 +78,23 @@ pub enum PulseEvent {
     /// The local pulse server says who owns its board now (its `pulse-owner` line): a client's
     /// address, or None while nobody does.
     Owner { instance: String, owner: Option<String> },
-    /// Closing the window: the board is SAFE and every connection let go (`PulseHost::shutdown`).
+    /// Closing the window: the board is SAFE and every connection let go, or the last file is written (`PulseHost::shutdown`).
     ShutDown,
 }
 
-/// An editor command waiting for the file it reads.
-pub struct ReadAhead { action: String, args: Map<String, Value>, operator: bool, request: u64, path: PathBuf }
+/// An editor command as it was given; `leave`: the board's to play, of then.
+pub struct Turn { action: String, args: Map<String, Value>, operator: bool, request: u64, leave: Option<Leave> }
 
-/// An editor command's files, written: its answer once they are.
-pub struct Written { request: u64, writes: Writes, result: Result<(), String>, answer: Answer }
+/// What the files' lane has done for an editor command.
+pub enum Filed {
+    /// The file it reads was read ahead: it is carried out now.
+    Read(Turn, PathBuf),
+    /// The file it writes is on the disk, or why it is not: it has come about now, or has not.
+    Written { request: u64, write: Write, result: Result<(), String> },
+}
+
+/// [`PulseHost::open_recorded`]'s name among the editor's commands.
+const OPEN_RECORDED: &str = "open_recorded_pulse";
 
 pub type Post = Arc<dyn Fn(PulseEvent) + Send + Sync>;
 
@@ -358,7 +363,7 @@ struct Held {
 }
 
 struct Desk {
-    /// The board's lane: one piece of board or pulse-file work at a time, in order (the editor's too).
+    /// The board's lane: one piece of work with it at a time, in order (the editor's too).
     device: Lane,
     safe: Lane,
     post: Post,
@@ -810,6 +815,7 @@ pub struct PulseHost {
     pub desk: PulseDesk,
     program: Lane,
     preview: Lane,
+    files: Lane,
     post: Post,
     safe_actions: SafeActions,
     given: Option<Given>,
@@ -836,13 +842,14 @@ pub struct PulseHost {
     facts_of: Option<(usize, u64, Option<String>)>,
     /// Something the window shows changed since its view was last made.
     dirty: bool,
-    /// Editor commands whose files are being written: the view waits for them.
-    writing: usize,
+    /// An editor command's file is being written, and the commands given since: what is saved, and where, is not known before.
+    writing: bool,
+    waiting: std::collections::VecDeque<Turn>,
     /// What clients' commands set going, each with the request that is answered by how it comes out.
     owed: Vec<(Going, u64)>,
-    /// Closing the window: told once the board's close, begun by `shutdown`, has ended.
+    /// Closing the window: cut once the board's close, begun by `shutdown`, has ended and the last file is written.
     closing: Option<mpsc::Receiver<()>>,
-    /// The board's close at the window's close has ended.
+    /// They have.
     closed: bool,
 }
 
@@ -860,10 +867,10 @@ impl PulseHost {
         desk.set_plugins(plugins);
         let python = zlc_plugin_host::plugin_python().ok();
         PulseHost { editor: Editor::new(deployed, pulses.to_path_buf()), desk, program: Lane::new("pulse-program"),
-                    preview: Lane::new("pulse-preview"), post, safe_actions, given: None, python, session: Arc::new(Mutex::new(None)),
+                    preview: Lane::new("pulse-preview"), files: Lane::new("pulse-files"), post, safe_actions, given: None, python, session: Arc::new(Mutex::new(None)),
                     dpr: 1.0, preview_busy: false, preview_key: String::new(), preview_wanted: false, front: None, undrawn: None, frames: 0,
                     axes: Vec::new(), pointers: Default::default(), pointer_busy: false, users: Default::default(),
-                    facts: Value::Null, facts_of: None, dirty: true, writing: 0, owed: Vec::new(), closing: None, closed: false }
+                    facts: Value::Null, facts_of: None, dirty: true, writing: false, waiting: Default::default(), owed: Vec::new(), closing: None, closed: false }
     }
 
     /// The pulse section of a state message: the editor's view plus the preview's frame.
@@ -885,13 +892,9 @@ impl PulseHost {
         facts
     }
 
-    /// The pulse section when something it shows changed since it was last made (and no command's
-    /// files are still being written): made at most once per change, never for a reply alone.
-    pub fn view(&mut self) -> Option<Value> {
-        if !self.dirty || self.writing > 0 { return None; }
-        self.dirty = false;
-        Some(self.state())
-    }
+    /// The pulse section when something it shows changed since it was last made: made at most once per change, never for a
+    /// reply alone.
+    pub fn view(&mut self) -> Option<Value> { std::mem::take(&mut self.dirty).then(|| self.state()) }
 
     /// A pulse section once it is sent: the editor takes its unchanged schedule cards back for the next one.
     pub fn recycle(&mut self, pulse: &mut Value) { self.editor.recycle(pulse); }
@@ -939,7 +942,7 @@ impl PulseHost {
         self.editor.poll();
         self.dispatch();
         let post = self.post.clone();
-        self.desk.device_lane().run(move || if !zlc_pulse::codec::changed_subpulses().is_empty() { post(PulseEvent::FilesChanged) });
+        self.files.run(move || if !zlc_pulse::codec::changed_subpulses().is_empty() { post(PulseEvent::FilesChanged) });
     }
 
     /// A Subpulse file changed on the disk: what the pages show of it is worked out again.
@@ -1127,24 +1130,22 @@ impl PulseHost {
         if operator { Handled::Now(Ok(json!({"accepted": true}))) } else { Handled::Later }
     }
 
-    /// The preview was saved, or not: for the window, and the answer of a client's command.
-    pub fn preview_saved(&mut self, result: Result<PathBuf, String>) -> Result<Value, String> {
+    /// The preview was saved, or not: for the window, and the answer of a client's command (`request`).
+    pub fn preview_saved(&mut self, request: Option<u64>, result: Result<PathBuf, String>) {
         self.dirty = true;
-        match result {
+        let result = match result {
             Ok(path) => { self.editor.set_preview_status(format!("saved {}", path.display()), "task"); Ok(json!({"saved": [path]})) }
             Err(error) => { let why = format!("Cannot save the preview: {error}"); self.editor.warn(why.clone()); Err(why) }
-        }
+        };
+        if let Some(request) = request { self.answer(request, Handled::Now(result)); }
     }
 
     /// One `pulse_*` command the window or a client of the bus gave (the operator's path already
-    /// asked where a file goes: main.rs, dialog.rs). The board's own commands are the desk's; the
-    /// editor's run here, the file they read read ahead and the files they write written off the
-    /// window's turn. `claimant`: the run that holds the session's sequencer, if one does.
+    /// asked where a file goes: main.rs, dialog.rs). The board's own commands are the desk's, the
+    /// others the editor's (`turn`). `claimant`: the run that holds the session's sequencer, if one does.
     pub fn command(&mut self, action: &str, command: &Value, operator: bool, request: u64, claimant: Option<String>) -> Handled {
         self.claimed_by(claimant.clone());
         if self.desk.client(action, command, request, claimant) { return Handled::Later; }
-        // Published, the board is the other computer's: nothing here plays it (Stop still makes it safe).
-        if drives(action) && self.given.as_ref().is_some_and(|given| given.published) { return Handled::Now(Err(published_refusal(self.editor.board().map(|board| &**board)))); }
         match action {
             // A look changes nothing: what the last command warned of stays, and no page is told anew.
             "pulse_state" => return Handled::Now(Ok(self.editor.control_state())),
@@ -1154,66 +1155,81 @@ impl PulseHost {
             _ => {}
         }
         let args: Map<String, Value> = crate::remote::parameters(command).as_object().cloned().unwrap_or_default();
-        if let Some(path) = self.editor.reads(action, &args) {
-            let (post, action) = (self.post.clone(), action.to_owned());
-            self.desk.device_lane().run(move || {
-                zlc_pulse::codec::read_ahead(&path);
-                post(PulseEvent::Read(Box::new(ReadAhead { action, args, operator, request, path })));
-            });
-            return Handled::Later;
-        }
-        self.edit(action, &args, operator, request)
+        self.turn(Turn { action: action.to_owned(), args, operator, request, leave: self.editor.leave() })
     }
 
-    /// The file an editor command reads is in: the command runs. Its answer, and the request it answers.
-    pub fn read(&mut self, ahead: ReadAhead) -> (u64, Handled) {
-        let ReadAhead { action, args, operator, request, path } = ahead;
-        let handled = self.edit(&action, &args, operator, request);
-        zlc_pulse::codec::forget_read_ahead(&path);
-        (request, handled)
+    /// A pulse a Figure recorded, opened as an unsaved draft.
+    pub fn open_recorded(&mut self, document: String, discard_changes: bool, operator: bool, request: u64) -> Handled {
+        let args = Map::from_iter([("document".to_owned(), Value::String(document)), ("discard_changes".to_owned(), Value::Bool(discard_changes))]);
+        self.turn(Turn { action: OPEN_RECORDED.to_owned(), args, operator, request, leave: None })
     }
 
-    fn edit(&mut self, action: &str, args: &Map<String, Value>, operator: bool, request: u64) -> Handled {
-        let answer = self.editor.command(action, args, operator);
-        if answer.is_ok() && matches!(action, "pulse_fire" | "pulse_hold" | "pulse_step") { self.desk.editor_played(&self.editor.path); }
-        self.dirty = true;
-        // Selectors off ends a drag in progress (v2 cancelled the active interaction).
-        if action == "pulse_preview" && args.get("selectors") == Some(&Value::Bool(false)) { self.pointer(json!({"event": "cancel", "x": 0.0, "y": 0.0})); }
-        let writes = self.editor.take_writes();
-        self.dispatch();
-        let Some(writes) = writes else {
-            // The window shows what its command set going as it goes; a client is answered by how it came out (`deliver`).
-            let Some(going) = self.editor.begun().filter(|_| !operator) else { return Handled::Now(answer) };
-            self.owed.push((going, request));
-            return Handled::Later;
-        };
-        // On the board's lane: a FIRE after a save plays what was saved.
-        self.writing += 1;
+    /// An editor command's turn. One given while a file is being written waits until that is done with, in order, for what
+    /// is saved, and where, is not known before; a Stop waits for nothing. One that reads a file is carried out once that
+    /// is read, off the window's turn, and those given meanwhile go before it: they are of what is still shown.
+    fn turn(&mut self, turn: Turn) -> Handled {
+        if self.writing && turn.action != "pulse_stop" { self.waiting.push_back(turn); return Handled::Later; }
+        let Some(path) = self.editor.reads(&turn.action, &turn.args) else { return self.edit(turn) };
         let post = self.post.clone();
-        self.desk.device_lane().run(move || {
-            let result = writes.files.iter().try_for_each(|(path, bytes)| zlc_pulse::codec::write_file(path, bytes)
-                .map_err(|error| format!("{}: {}", path.display(), error.message)));
-            post(PulseEvent::Written(Box::new(Written { request, writes, result, answer })));
+        self.files.run(move || {
+            zlc_pulse::codec::read_ahead(&path);
+            post(PulseEvent::Filed(Box::new(Filed::Read(turn, path))));
         });
         Handled::Later
     }
 
-    /// An editor command's files were written (or not): its answer, and the request it answers.
-    pub fn written(&mut self, written: Written) -> (u64, Result<Value, String>) {
-        let Written { request, writes, result, answer } = written;
-        self.writing = self.writing.saturating_sub(1);
+    fn edit(&mut self, turn: Turn) -> Handled {
+        let Turn { action, args, operator, request, leave } = turn;
+        // Published, the board is the other computer's: nothing here plays it (Stop still makes it safe).
+        if drives(&action) && self.given.as_ref().is_some_and(|given| given.published) { return Handled::Now(Err(published_refusal(self.editor.board().map(|board| &**board)))); }
+        let answer = if action == OPEN_RECORDED { self.editor.open_recorded(args["document"].as_str().unwrap_or(""), args["discard_changes"] == true) }
+                     else { self.editor.command_by(leave, &action, &args, operator) };
+        if answer.is_ok() && matches!(action.as_str(), "pulse_fire" | "pulse_hold" | "pulse_step") { self.desk.editor_played(&self.editor.path); }
         self.dirty = true;
-        let answer = self.editor.written(writes, result, answer);
+        // Selectors off ends a drag in progress (v2 cancelled the active interaction).
+        if action == "pulse_preview" && args.get("selectors") == Some(&Value::Bool(false)) { self.pointer(json!({"event": "cancel", "x": 0.0, "y": 0.0})); }
         self.dispatch();
-        (request, answer)
+        if let Some(write) = self.editor.take_write() {
+            self.writing = true;
+            let post = self.post.clone();
+            self.files.run(move || {
+                let result = zlc_pulse::codec::write_file(&write.path, &write.bytes).map_err(|error| format!("{}: {}", write.path.display(), error.message));
+                post(PulseEvent::Filed(Box::new(Filed::Written { request, write, result })));
+            });
+            return Handled::Later;
+        }
+        // The window shows what its command set going as it goes; a client is answered by how it came out (`deliver`).
+        let Some(going) = self.editor.begun().filter(|_| !operator) else { return Handled::Now(answer) };
+        self.owed.push((going, request));
+        Handled::Later
     }
 
-    /// A pulse a Figure recorded, opened as an unsaved draft.
-    pub fn open_recorded(&mut self, document: &str, discard_changes: bool) -> Result<Value, String> {
-        let answer = self.editor.open_recorded(document, discard_changes);
-        self.dirty = true;
-        self.dispatch();
-        answer
+    /// The files' lane is done with an editor command's file: that command goes on, and after a writing those that waited.
+    pub fn filed(&mut self, filed: Filed) {
+        match filed {
+            Filed::Read(turn, path) => {
+                // While another file is being written it waits for that, and reads its own again then.
+                let (request, handled) = (turn.request, if self.writing { self.turn(turn) } else { self.edit(turn) });
+                zlc_pulse::codec::forget_read_ahead(&path);
+                self.answer(request, handled);
+            }
+            Filed::Written { request, write, result } => {
+                self.writing = false;
+                let answer = self.editor.written(write, result);
+                self.dirty = true;
+                self.dispatch();
+                self.answer(request, Handled::Now(answer));
+            }
+        }
+        while !self.writing && let Some(turn) = self.waiting.pop_front() {
+            let (request, handled) = (turn.request, self.turn(turn));
+            self.answer(request, handled);
+        }
+    }
+
+    /// The answer of a command that waited, if it has one now.
+    fn answer(&self, request: u64, handled: Handled) {
+        if let Handled::Now(result) = handled { (self.post)(PulseEvent::Reply { request, result }); }
     }
 
     // ------------------------------------------------------------- native devices
@@ -1357,24 +1373,28 @@ impl PulseHost {
     /// Closing the window: SAFE, then let every connection go -- on the board's SAFE lane, as Stop
     /// all's SAFE is, never on the window's turn, which goes on meanwhile (the runs it stops end and
     /// are answered). Each step is bounded as it always was (the board's own call, the local
-    /// server's end); [`PulseEvent::ShutDown`] says it is done, [`PulseHost::shut_down`] reads it.
-    pub fn shutdown(&mut self) {
-        if self.closing.is_some() || self.closed { return; }
+    /// server's end). A file being written is written; the requests of the commands that waited for it are given back, as they
+    /// come about no more. [`PulseEvent::ShutDown`] says that either is done, [`PulseHost::shut_down`] reads it.
+    pub fn shutdown(&mut self) -> Vec<u64> {
+        if self.closing.is_some() || self.closed { return Vec::new(); }
         let board = self.editor.board().cloned();
         let served = self.given.take().and_then(|mut given| given.child.take());
         self.safe_actions.unregister(SAFE_OUTPUT);
-        let (done, closing) = mpsc::channel();
+        let (done, closing) = mpsc::channel::<()>();
         self.closing = Some(closing);
+        let (written, post) = (done.clone(), self.post.clone());
+        self.files.run(move || { drop(written); post(PulseEvent::ShutDown); });
         let post = self.post.clone();
         self.desk.safe_lane().run(move || {
             if let Some(board) = board { let _ = board.close(); }
             if let Some(served) = served { served.end(); }
-            let _ = done.send(());
+            drop(done);
             post(PulseEvent::ShutDown);
         });
+        self.waiting.drain(..).map(|turn| turn.request).collect()
     }
 
-    /// Whether the board's close begun by [`PulseHost::shutdown`] has ended.
+    /// Whether what [`PulseHost::shutdown`] began has ended.
     pub fn shut_down(&mut self) -> bool {
         if self.closing.as_ref().is_some_and(|closing| !matches!(closing.try_recv(), Err(mpsc::TryRecvError::Empty))) {
             self.closing = None;
@@ -1383,8 +1403,8 @@ impl PulseHost {
         self.closed
     }
 
-    /// The application ends: a board close begun by [`PulseHost::shutdown`] is waited for, so
-    /// the board is SAFE before the process goes, whichever way it ends.
+    /// The application ends: what [`PulseHost::shutdown`] began is waited for, so the board is SAFE
+    /// and the last file written before the process goes, whichever way it ends.
     pub fn await_shutdown(&mut self) {
         if let Some(closing) = self.closing.take() { let _ = closing.recv(); self.closed = true; }
     }
@@ -1824,19 +1844,26 @@ mod tests {
 
     /// A client's command, answered now or on a later turn of the window's loop (which this turns).
     fn ask(host: &mut PulseHost, events: &Receiver<PulseEvent>, action: &str, command: Value, claimant: Option<&str>) -> Result<Value, String> {
-        let mut handled = host.command(action, &command, false, 1, claimant.map(str::to_owned));
-        loop {
-            if let Handled::Now(answer) = handled { return answer; }
-            handled = match events.recv_timeout(Duration::from_secs(30)).expect("an answer") {
-                PulseEvent::Reply { result, .. } => Handled::Now(result),
-                PulseEvent::Read(ahead) => host.read(*ahead).1,
-                PulseEvent::Written(written) => Handled::Now(host.written(*written).1),
-                PulseEvent::PreviewSaved { result, .. } => Handled::Now(host.preview_saved(result)),
-                PulseEvent::Outcome(outcome) => { host.deliver(outcome); Handled::Later }
-                PulseEvent::Touched => { host.touched(); Handled::Later }
-                _ => Handled::Later,
-            };
+        match host.command(action, &command, false, 1, claimant.map(str::to_owned)) {
+            Handled::Now(answer) => answer,
+            Handled::Later => replies(host, events, 1).remove(0).1,
         }
+    }
+
+    /// The next `count` answers to requests, as the window's loop (which this turns) is given them.
+    fn replies(host: &mut PulseHost, events: &Receiver<PulseEvent>, count: usize) -> Vec<(u64, Result<Value, String>)> {
+        let mut told = Vec::new();
+        while told.len() < count {
+            match events.recv_timeout(Duration::from_secs(30)).expect("an answer") {
+                PulseEvent::Reply { request, result } => told.push((request, result)),
+                PulseEvent::Filed(filed) => host.filed(*filed),
+                PulseEvent::PreviewSaved { request, result } => host.preview_saved(request, result),
+                PulseEvent::Outcome(outcome) => host.deliver(outcome),
+                PulseEvent::Touched => host.touched(),
+                _ => {}
+            }
+        }
+        told
     }
 
     /// A client's pulse command is answered by how it came out; the window's as soon as it is taken, to be shown as it goes.
@@ -2000,18 +2027,24 @@ mod tests {
         a_run_keeps_its_pulse(&host, &events, &document, || rewrite(&document, |tree| tree["periods"][1]["duration"] = json!(0.03)));
     }
 
-    /// The pulse a run began with includes its Subpulse files as they were then.
-    #[test]
-    fn a_run_plays_the_subpulses_it_began_with() {
-        let (host, events, document) = host("pinned_subpulse");
-        let (sequence, _) = zlc_pulse::codec::read_pulse_document(&document).unwrap();
+    /// `document` with its second period in a Subpulse file, which this is.
+    fn with_subpulse(document: &Path) -> PathBuf {
+        let (sequence, _) = zlc_pulse::codec::read_pulse_document(document).unwrap();
         let period = sequence.periods[1].period_id.clone();
         let grouped = zlc_pulse::components::group_component(&sequence, &[period], "part", Some("part"), &[]).unwrap();
         let subpulse = document.with_file_name("part.json");
         std::fs::write(&subpulse, zlc_pulse::codec::subpulse_to_tree(&zlc_pulse::components::extract_subpulse(&grouped, "part").unwrap()).readable()).unwrap();
         let sourced = zlc_pulse::components::set_subpulse_source(&grouped, "part", "config", Some("part.json")).unwrap()
             .with(|parts| parts.config_enabled = true).unwrap();
-        std::fs::write(&document, zlc_pulse::codec::sequence_to_tree(&sourced).readable()).unwrap();
+        std::fs::write(document, zlc_pulse::codec::sequence_to_tree(&sourced).readable()).unwrap();
+        subpulse
+    }
+
+    /// The pulse a run began with includes its Subpulse files as they were then.
+    #[test]
+    fn a_run_plays_the_subpulses_it_began_with() {
+        let (host, events, document) = host("pinned_subpulse");
+        let subpulse = with_subpulse(&document);
         a_run_keeps_its_pulse(&host, &events, &document, || rewrite(&subpulse, |tree| tree["periods"][0]["duration"] = json!(0.03)));
     }
 
@@ -2205,7 +2238,7 @@ mod tests {
                 // The application ends while it closes: its end waits for the SAFE.
                 host.await_shutdown();
             } else {
-                loop { if let PulseEvent::ShutDown = events.recv_timeout(Duration::from_secs(30)).expect("the close is told") { break; } }
+                loop { if matches!(events.recv_timeout(Duration::from_secs(30)).expect("the close is told"), PulseEvent::ShutDown) && host.shut_down() { break; } }
             }
             assert!(host.shut_down());
             let safed = lock(&world.0).expect("SAFE at the window's close");
@@ -2398,30 +2431,90 @@ mod tests {
         let (mut host, events, document) = host("files");
         let path = document.display().to_string();
         assert!(matches!(host.command("pulse_open", &json!({"path": path, "discard_changes": true}), false, 7, None), Handled::Later), "the file is read first");
-        let PulseEvent::Read(ahead) = events.recv_timeout(Duration::from_secs(30)).unwrap() else { panic!("the read-ahead") };
-        let (request, opened) = host.read(*ahead);
-        assert_eq!(request, 7);
-        let Handled::Now(Ok(opened)) = opened else { panic!("opened") };
-        assert_eq!(opened["path"], json!(path));
+        assert_eq!(replies(&mut host, &events, 1), [(7, Ok(json!({"path": path})))]);
         let copy = document.with_file_name("copy.json");
-        assert!(matches!(host.command("pulse_save", &json!({"path": copy.display().to_string()}), false, 8, None), Handled::Later), "written first");
-        assert!(host.view().is_none(), "no view while its file is being written");
-        let written = loop {
-            match events.recv_timeout(Duration::from_secs(30)).unwrap() {
-                PulseEvent::Written(written) => break written,
-                PulseEvent::Outcome(outcome) => host.deliver(outcome),
-                _ => {}
-            }
-        };
-        let (request, saved) = host.written(*written);
-        assert_eq!((request, saved.unwrap()["path"].as_str().map(str::to_owned)), (8, Some(copy.display().to_string())));
+        host.command("pulse_edit", &json!({"edit": "run_repeats", "repeats": 3}), false, 8, None);
+        assert!(matches!(host.command("pulse_save", &json!({"path": copy.display().to_string()}), false, 9, None), Handled::Later), "written first");
+        assert!(host.view().is_some_and(|view| view["dirty"] == true && view["path"] == path.as_str()), "saved once it is written");
+        assert_eq!(replies(&mut host, &events, 1), [(9, Ok(json!({"path": copy.display().to_string()})))]);
         assert!(copy.is_file());
-        assert!(host.view().is_some_and(|view| view["dirty"] == false), "saved");
+        assert!(host.view().is_some_and(|view| view["dirty"] == false && view["path"] == copy.display().to_string()), "saved");
         // A file that cannot be written leaves the draft unsaved, and says why.
         let blocked = document.with_file_name("missing").join("deeper");
         std::fs::write(document.with_file_name("missing"), b"a file, not a folder").unwrap();
         assert!(ask(&mut host, &events, "pulse_save", json!({"path": blocked.display().to_string()}), None).unwrap_err().contains("Cannot save"));
         assert_eq!(host.editor.path, copy.display().to_string(), "still the file it was saved to");
+    }
+
+    /// What is given while a file is being written waits for that, in order: each save has what was given before it and no
+    /// more. A look is answered at once, and says nothing is saved yet.
+    #[test]
+    fn what_is_given_while_a_file_is_written_waits_for_it() {
+        let (mut host, events, document) = host("in_order");
+        ask(&mut host, &events, "pulse_open", json!({"path": document.display().to_string(), "discard_changes": true}), None).unwrap();
+        let (one, two) = (document.with_file_name("one.json"), document.with_file_name("two.json"));
+        let edit = |repeats: u64| ("pulse_edit", json!({"edit": "run_repeats", "repeats": repeats}));
+        let save = |path: &Path| ("pulse_save", json!({"path": path.display().to_string()}));
+        let given = [edit(2), save(&one), edit(3), save(&two), save(&document.join("no folder")), edit(4), ("pulse_open", json!({"path": one.display().to_string()}))];
+        let now: Vec<bool> = given.iter().zip(1..).map(|((action, command), request)| matches!(host.command(action, command, false, request, None), Handled::Now(_))).collect();
+        assert_eq!(now, [true, false, false, false, false, false, false]);
+        let Handled::Now(Ok(state)) = host.command("pulse_state", &json!({}), false, 9, None) else { panic!("a look waits for nothing") };
+        assert_eq!((&state["path"], &state["dirty"]), (&json!(document.display().to_string()), &json!(true)));
+        let told = replies(&mut host, &events, 6);
+        assert_eq!(told.iter().map(|(request, result)| (*request, result.is_ok())).collect::<Vec<_>>(), [(2, true), (3, true), (4, true), (5, false), (6, true), (7, false)], "{told:?}");
+        let saved = |path: &Path| zlc_pulse::codec::read_pulse_document(path).unwrap().0.run_repeats;
+        assert_eq!((saved(&one), saved(&two)), (2, 3));
+        let state = ask(&mut host, &events, "pulse_state", json!({}), None).unwrap();
+        assert_eq!((&state["path"], &state["dirty"], &state["authored"]["run_repeats"]), (&json!(two.display().to_string()), &json!(true), &json!(4)));
+    }
+
+    /// A play given while a Subpulse's file is being written plays what was saved, and none after a Stop: that waits for nothing.
+    #[test]
+    fn a_play_given_while_a_file_is_written_plays_it_or_is_ended_by_a_stop() {
+        let (mut host, events, document) = host("saved_and_played");
+        let subpulse = with_subpulse(&document);
+        let open = json!({"path": document.display().to_string(), "discard_changes": true});
+        ask(&mut host, &events, "pulse_open", open, None).unwrap();
+        ask(&mut host, &events, "pulse_subpulse", json!({"op": "open", "path": subpulse.display().to_string()}), None).unwrap();
+        let period = ask(&mut host, &events, "pulse_state", json!({}), None).unwrap()["subpulse"]["draft"]["periods"][0]["period_id"].clone();
+        for (duration, stop) in [(0.03, ""), (0.04, "pulse_stop"), (0.05, "stop_all")] {
+            ask(&mut host, &events, "pulse_subpulse", json!({"op": "edit", "edit": "duration", "period_id": period, "value": duration, "unit": "s"}), None).unwrap();
+            assert!(matches!(host.command("pulse_subpulse", &json!({"op": "save"}), false, 2, None), Handled::Later));
+            assert!(matches!(host.command("pulse_fire", &json!({}), false, 3, None), Handled::Later));
+            let mut told = Vec::new();
+            match stop {
+                "" => {}
+                "stop_all" => assert_eq!(host.safe_actions.make_safe(), Vec::<String>::new()),
+                _ => { host.command(stop, &json!({}), false, 4, None); told.extend(replies(&mut host, &events, 1)); assert_eq!(told[0], (4, Ok(json!({"stopped": true}))), "before the file is written"); }
+            }
+            while !told.iter().any(|(request, _)| *request == 3) { told.extend(replies(&mut host, &events, 1)); }
+            let (saved, fired) = (told.iter().find(|(request, _)| *request == 2).unwrap(), told.iter().find(|(request, _)| *request == 3).unwrap());
+            assert_eq!(saved.1, Ok(json!({"path": subpulse.display().to_string()})));
+            if stop.is_empty() {
+                assert!(fired.1.is_ok(), "{fired:?}");
+                let plays = board(&host).applied().unwrap().unwrap().source.unwrap();
+                assert_eq!(plays.periods[1].duration.to_f64(), duration, "what was saved");
+                ask(&mut host, &events, "pulse_stop", json!({}), None).unwrap();
+            } else { assert!(fired.1.as_ref().unwrap_err().ends_with(zlc_pulse::board::STOPPED), "{stop}: {fired:?}"); }
+            assert_eq!(last_fire(&host).map(|(_, fate)| fate), Some(Fate::Safed), "{stop}");
+        }
+    }
+
+    /// Closing, a file being written is written, and what waited for it is given back.
+    #[test]
+    fn the_windows_close_waits_for_the_file_being_written() {
+        let (mut host, _events, document) = host("closing_file");
+        let (free, held) = channel::<()>();
+        host.files.run(move || { let _ = held.recv(); });
+        host.command("pulse_new", &json!({}), false, 1, None);
+        let file = document.with_file_name("last.json");
+        host.command("pulse_save", &json!({"path": file.display().to_string()}), false, 2, None);
+        host.command("pulse_page", &json!({"page": "Preview"}), false, 3, None);
+        assert_eq!(host.shutdown(), [3]);
+        assert!(host.shutdown().is_empty() && !host.shut_down());
+        drop(free);
+        host.await_shutdown();
+        assert!(file.is_file() && host.shut_down());
     }
 
     #[test]

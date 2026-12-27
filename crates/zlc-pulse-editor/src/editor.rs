@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use zlc_pulse::binding::{apply_config_values, field_label, prune_orphaned_bindings, refuse_new_label_clash, pulse_field_value, resolve_api_parameters,
                          resolve_subpulse_sources, stale_subpulse_bindings};
+use zlc_pulse::board::Leave;
 use zlc_pulse::codec::{ConfigValues, EditorSection, absolute, config_values_to_tree, document_to_tree, read_config_values, read_pulse_document,
                        read_subpulse, subpulse_to_tree};
 use zlc_pulse::compile::{CompiledProgram, compile_sequence};
@@ -141,30 +142,27 @@ pub struct Editor {
     /// The open pulse with its Subpulse sources resolved, as of (revision, path): what every page
     /// of one view reads, worked out once per change rather than once per page.
     resolution: std::cell::RefCell<Option<((u64, String), Result<Sequence>)>>,
-    /// The files the last command wrote, for the host to put on the disk off the window's turn,
-    /// and what was saved before them (put back if they cannot be written).
-    writes: Vec<(PathBuf, Vec<u8>)>,
-    marks: Option<Marks>,
+    /// The file the last command writes, not yet taken by the host.
+    file: Option<Write>,
 }
 
-/// What says which drafts are saved where: a command that writes files changes it at once, and it
-/// is put back when they cannot be written. `then`: what the command says of them once they are.
-struct Marks {
-    saved: EditorState, path: String, config_path: String, config_saved_rows: Vec<[String; 3]>, config_loaded_path: String,
-    config_loaded_values: ConfigValues, config_read_error: String, subpulse_saved: Option<Subpulse>, subpulse_path: String,
-    instance_saved: BTreeMap<String, Subpulse>, then: Option<Box<dyn FnOnce(&mut Editor) + Send>>,
-    board_config: Option<(ConfigValues, String, Option<PathBuf>)>, operator: bool,
-}
+/// A file a command writes: the host puts it on the disk off the window's turn ([`Editor::take_write`]) and gives it back
+/// with how that went ([`Editor::written`]). Nothing counts as saved before: `then` is what has come about once it is there.
+pub struct Write { pub path: PathBuf, pub bytes: Vec<u8>, operator: bool, then: Box<dyn FnOnce(&mut Editor) + Send> }
 
-/// Files a command wrote, to be put on the disk off the window's turn ([`Editor::take_writes`]);
-/// [`Editor::written`] then settles the command's answer.
-pub struct Writes { pub files: Vec<(PathBuf, Vec<u8>)>, marks: Marks, operator: bool }
+/// `state` as a file that names its pulse `name` holds it.
+fn named(state: &EditorState, name: &str) -> Result<EditorState> {
+    let sequence = state.sequence.as_ref().map(|sequence| sequence.with(|parts| parts.name = name.to_owned()).map(Arc::new)).transpose()?;
+    Ok(EditorState { sequence, section: state.section.clone() })
+}
 
 fn arg<'a>(args: &'a Map<String, Value>, name: &str) -> std::result::Result<&'a Value, String> {
     args.get(name).ok_or_else(|| format!("missing argument {name}"))
 }
 
 fn text_arg(args: &Map<String, Value>, name: &str) -> std::result::Result<String, String> { arg(args, name).map(py_str) }
+
+fn file_name(path: &Path) -> String { path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()) }
 
 /// The outputs an edit shows (null: all): each one is an output of this target.
 fn shown_ports(args: &Map<String, Value>, target: Option<&Target>) -> Result<Option<Vec<String>>> {
@@ -195,7 +193,7 @@ impl Editor {
             subpulse_path: String::new(), subpulse_visible: None, scan_progress: (String::new(), "task"), scan_running: false,
             target_feedback: (String::new(), "idle"), target_feedback_at: 0, include_off: false, pinned_size: None, selectors: true, page: "Edit".into(),
             preview_status: (String::new(), "task"), message: None, messages: 0, sent: 0, last_warning: String::new(), summary_note: None,
-            jobs: Vec::new(), begun: None, settled: Vec::new(), operator: false, cards: Default::default(), resolution: Default::default(), writes: Vec::new(), marks: None,
+            jobs: Vec::new(), begun: None, settled: Vec::new(), operator: false, cards: Default::default(), resolution: Default::default(), file: None,
         }
     }
 
@@ -226,53 +224,28 @@ impl Editor {
         absolute(&location).display().to_string()
     }
 
-    /// Put `bytes` in `path`: written by the host off the window's turn once the command is done.
-    fn write(&mut self, path: &Path, bytes: Vec<u8>) {
-        if self.marks.is_none() {
-            self.marks = Some(Marks { saved: self.saved.clone(), path: self.path.clone(), config_path: self.config_path.clone(),
-                config_saved_rows: self.config_saved_rows.clone(), config_loaded_path: self.config_loaded_path.clone(),
-                config_loaded_values: self.config_loaded_values.clone(), config_read_error: self.config_read_error.clone(),
-                subpulse_saved: self.subpulse_saved.clone(), subpulse_path: self.subpulse_path.clone(), instance_saved: self.instance_saved.clone(),
-                then: None, board_config: self.link.board.as_ref().map(|board| board.config().held()),
-                operator: self.operator });
-        }
-        self.writes.push((path.to_path_buf(), bytes));
-    }
-
-    /// What this command says of the files it writes (`write`), said once they are on the disk.
-    fn once_written(&mut self, then: impl FnOnce(&mut Editor) + Send + 'static) {
-        if let Some(marks) = &mut self.marks { marks.then = Some(Box::new(then)); }
+    /// Put `bytes` in `path`, by the host off the window's turn: `then` is what has come about once they are there.
+    fn write(&mut self, path: PathBuf, bytes: Vec<u8>, then: impl FnOnce(&mut Editor) + Send + 'static) -> Value {
+        self.file = Some(Write { path, bytes, operator: self.operator, then: Box::new(then) });
+        json!({"accepted": true})
     }
 
     /// v2 save_pulse: a document saved is said to the operator (a dialog), else left in the summary.
-    fn once_saved(&mut self, target: &Path, what: &str) {
-        let (said, operator) = (format!("{what} {}", target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into())), self.operator);
-        self.once_written(move |editor| if operator { editor.done(said) } else { editor.summary_note = Some(said) });
-    }
+    fn say_saved(&mut self, said: String) { if self.operator { self.done(said) } else { self.summary_note = Some(said) } }
 
-    /// The files the last command wrote, if it wrote any.
-    pub fn take_writes(&mut self) -> Option<Writes> {
-        let marks = self.marks.take()?;
-        let operator = marks.operator;
-        Some(Writes { files: std::mem::take(&mut self.writes), marks, operator })
-    }
+    /// The file the last command writes, if it writes one.
+    pub fn take_write(&mut self) -> Option<Write> { self.file.take() }
 
-    /// The host wrote them (or could not): the command's `answer` stands, or the drafts are marked
-    /// as they were before it and the failure is its answer.
-    pub fn written(&mut self, writes: Writes, result: std::result::Result<(), String>, answer: Answer) -> Answer {
-        // Whatever the pages showed of those files is worked out again.
+    /// The host wrote that file, or could not: what the command answers. One that could not be written changes nothing.
+    pub fn written(&mut self, write: Write, result: std::result::Result<(), String>) -> Answer {
+        let Write { path, operator, then, .. } = write;
+        if let Err(error) = result { return Err(self.refused(operator, format!("Cannot save: {error}"))); }
+        // Whatever the pages showed of that file is worked out again.
         self.revision += 1;
-        let Err(error) = result else {
-            if let Some(then) = writes.marks.then { then(self); }
-            return answer;
-        };
-        let Marks { saved, path, config_path, config_saved_rows, config_loaded_path, config_loaded_values, config_read_error,
-                    subpulse_saved, subpulse_path, instance_saved, board_config, .. } = writes.marks;
-        (self.saved, self.path, self.config_path, self.config_saved_rows, self.config_loaded_path) = (saved, path, config_path, config_saved_rows, config_loaded_path);
-        (self.config_loaded_values, self.config_read_error, self.subpulse_saved, self.subpulse_path) = (config_loaded_values, config_read_error, subpulse_saved, subpulse_path);
-        self.instance_saved = instance_saved;
-        if let (Some(board), Some(held)) = (&self.link.board, board_config) { board.config().restore(held); }
-        Err(self.refused(writes.operator, format!("Cannot save: {error}")))
+        self.operator = operator;
+        then(self);
+        self.operator = false;
+        Ok(json!({"path": path.display().to_string()}))
     }
 
     /// Subpulse files changed on the disk: what the pages show of them is worked out again.
@@ -537,22 +510,21 @@ impl Editor {
 
     /// `save_pulse(path)`: the draft as a `zlc.pulse` document; the file names the pulse.
     pub fn save_pulse(&mut self, path: &str) -> Answer {
-        let Some(sequence) = self.state.sequence.clone() else { return Err("There is no pulse to save".into()) };
         // A name's own dots stay ("scan_1.5us"): a name not ending in .json gets it added.
         let mut target = PathBuf::from(path);
         if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { target.as_mut_os_string().push(".json"); }
         let target = absolute(&target);
-        let stem = target.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        if sequence.name != stem {
-            let named = sequence.with(|parts| parts.name = stem.clone()).map_err(|e| e.message)?;
-            self.edit_state(Some(Arc::new(named)), |_| {});
-        }
-        let sequence = self.state.sequence.clone().expect("open");
-        self.write(&target, document_to_tree(&sequence, &self.state.section).readable().into_bytes());
-        self.path = target.display().to_string();
-        self.saved = self.state.clone();
-        self.once_saved(&target, "Saved");
-        Ok(json!({"path": self.path}))
+        let name = target.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        let saved = named(&self.state, &name).map_err(|error| error.message)?;
+        let Some(sequence) = &saved.sequence else { return Err("There is no pulse to save".into()) };
+        let bytes = document_to_tree(sequence, &saved.section).readable().into_bytes();
+        let (draft, path, said) = (self.state.clone(), target.display().to_string(), format!("Saved {}", file_name(&target)));
+        Ok(self.write(target, bytes, move |editor| {
+            // The file names its pulse; a draft that has become another meanwhile (a Sync) stays as it is, unsaved.
+            if editor.state == draft { editor.accept_state(saved.clone()); }
+            (editor.path, editor.saved) = (path, saved);
+            editor.say_saved(said);
+        }))
     }
 
     /// The file dialog a window command without a path asks (v2 ask_open_path /
@@ -802,16 +774,10 @@ impl Editor {
         Some(base.parent().map_or_else(|| base.clone(), Path::to_path_buf).join(CONFIG_VALUES_DIRECTORY))
     }
 
-    /// `_config_file_operation`: write and/or activate a value file (inline:
+    /// `_config_file_operation`: read and/or activate a value file (inline:
     /// a small local file); the draft follows when `load_draft`.
-    fn config_file(&mut self, path: &str, entries: Option<&ConfigValues>, load_draft: bool, activate: bool) -> Answer {
+    fn config_file(&mut self, path: &str, load_draft: bool, activate: bool) -> Answer {
         let result = (|| -> Result<ConfigValues> {
-            if let Some(entries) = entries {
-                // What it writes is what it holds: the file need not be read back.
-                self.write(Path::new(path), config_values_to_tree(entries)?.readable().into_bytes());
-                if activate { if let Some(board) = &self.link.board { board.config().hold_file(Path::new(path), entries.clone()); } }
-                return Ok(entries.clone());
-            }
             if activate {
                 match &self.link.board {
                     Some(board) => { board.config().load_file(Some(Path::new(path)))?; Ok(board.config().values()) }
@@ -826,18 +792,23 @@ impl Editor {
                 return Err(format!("Cannot update Config: {}", error.message));
             }
         };
-        if activate {
-            self.config_read_error.clear();
-            self.config_loaded_path = path.to_owned();
-            self.config_loaded_values = values.clone();
-        }
+        self.config_is(path, values, load_draft, activate);
+        self.revision += 1;
+        Ok(json!({"path": path}))
+    }
+
+    /// The value file at `path` holds `values`: the draft is it (`load_draft`), what is played with is it (`activate`).
+    fn config_is(&mut self, path: &str, values: ConfigValues, load_draft: bool, activate: bool) {
         if load_draft {
             self.config_path = path.to_owned();
             self.config_rows = Self::rows_of(&values);
             self.config_saved_rows = self.config_rows.clone();
         }
-        self.revision += 1;
-        Ok(json!({"path": path}))
+        if activate {
+            self.config_read_error.clear();
+            self.config_loaded_path = path.to_owned();
+            self.config_loaded_values = values;
+        }
     }
 
     /// `pulse_config {action, ...}`: the Value Config page.
@@ -866,16 +837,16 @@ impl Editor {
                 if self.config_dirty() && !discard { return Err("Config has unsaved changes; save it or explicitly pass discard_changes=true to replace the draft".into()); }
                 let path = optional_text(args, "path").ok_or("config.load requires an explicit path")?;
                 let path = absolute(Path::new(&path)).display().to_string();
-                self.config_file(&path, None, true, true)
+                self.config_file(&path, true, true)
             }
             "refresh" => {
                 if self.config_path.is_empty() { return Ok(Value::Null); }
                 if self.config_dirty() && !discard { return Err("Config has unsaved changes; save it or explicitly pass discard_changes=true to replace the draft".into()); }
                 let path = self.config_path.clone();
                 let activate = path == self.active_config_path();
-                self.config_file(&path, None, true, activate)
+                self.config_file(&path, true, activate)
             }
-            "unload" => self.config_file("", None, false, true),
+            "unload" => self.config_file("", false, true),
             "save" => {
                 let mut entries: ConfigValues = Vec::new();
                 for (index, [name, text, unit]) in self.config_rows.clone().iter().enumerate() {
@@ -890,8 +861,14 @@ impl Editor {
                     .ok_or("save_config_values requires an explicit path for this file")?;
                 let mut target = PathBuf::from(target);
                 target.set_extension("json");
-                let target = absolute(&target).display().to_string();
-                self.config_file(&target, Some(&entries), true, true)
+                let target = absolute(&target);
+                let bytes = config_values_to_tree(&entries).map_err(|error| format!("Cannot update Config: {}", error.message))?.readable().into_bytes();
+                let path = target.display().to_string();
+                // What it writes is what it holds: the file need not be read back.
+                Ok(self.write(target, bytes, move |editor| {
+                    if let Some(board) = &editor.link.board { board.config().hold_file(Path::new(&path), entries.clone()); }
+                    editor.config_is(&path, entries, true, true);
+                }))
             }
             "mode" => {
                 let enabled = arg(args, "enabled")?.as_bool().ok_or("enabled must be boolean")?;
@@ -901,7 +878,7 @@ impl Editor {
                 self.config_error.clear();
                 if enabled && !self.active_config_path().is_empty() {
                     let path = self.active_config_path();
-                    return self.config_file(&path, None, false, true);
+                    return self.config_file(&path, false, true);
                 }
                 Ok(Value::Null)
             }
@@ -1105,32 +1082,20 @@ impl Editor {
                     .ok_or_else(|| value_error("supply path explicitly when saving a Subpulse to a new file"))?;
                 let mut target = absolute(Path::new(&target));
                 if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { target.as_mut_os_string().push(".subpulse.json"); }
-                self.write(&target, subpulse_to_tree(&fragment).readable().into_bytes());
-                if !context.is_empty() {
-                    let written = target.display().to_string();
-                    if let Some(sequence) = &self.state.sequence {
-                        let current = sequence.components.iter().find(|c| c.component_id == context).cloned();
-                        if let Some(current) = current.filter(|c| c.config_path != written) {
-                            let candidate = set_subpulse_source(sequence, &current.component_id, current.source.name(), Some(&written))?;
-                            self.edit_state(Some(Arc::new(candidate)), |_| {});
-                        }
+                let bytes = subpulse_to_tree(&fragment).readable().into_bytes();
+                let of = if context.is_empty() { &self.selected_subpulse } else { &context };
+                let block = sequence.as_ref().and_then(|sequence| sequence.components.iter().find(|component| component.component_id == *of)).cloned();
+                let (path, said) = (target.display().to_string(), format!("Saved Subpulse {}", file_name(&target)));
+                return Ok(self.write(target, bytes, move |editor| {
+                    // The block it is of, if the Pulse still has it, names the file.
+                    let kept = editor.state.sequence.clone().zip(block).filter(|(sequence, block)| sequence.components.contains(block));
+                    if let Some((sequence, block)) = kept.as_ref().filter(|(_, block)| block.config_path != path) {
+                        if let Ok(named) = set_subpulse_source(sequence, &block.component_id, block.source.name(), Some(&path)) { editor.edit_state(Some(Arc::new(named)), |_| {}); }
                     }
-                    self.instance_saved.insert(context.clone(), fragment.clone());
-                }
-                if context.is_empty() {
-                    self.subpulse_path = target.display().to_string();
-                    self.subpulse_saved = Some(fragment);
-                    if !self.selected_subpulse.is_empty() {
-                        if let Some(sequence) = &self.state.sequence {
-                            let selected = sequence.components.iter().find(|c| c.component_id == self.selected_subpulse).cloned();
-                            if let Some(selected) = selected {
-                                let candidate = set_subpulse_source(sequence, &selected.component_id, selected.source.name(), Some(&self.subpulse_path))?;
-                                self.edit_state(Some(Arc::new(candidate)), |_| {});
-                            }
-                        }
-                    }
-                }
-                self.once_saved(&target, "Saved Subpulse");
+                    if context.is_empty() { (editor.subpulse_path, editor.subpulse_saved) = (path, Some(fragment)); }
+                    else if kept.is_some() { editor.instance_saved.insert(context, fragment); }
+                    editor.say_saved(said);
+                }));
             }
             "insert" | "insert_file" => {
                 let (fragment, chosen) = if action == "insert_file" {
@@ -1363,10 +1328,8 @@ impl Editor {
                     }
                 };
                 let bytes = crate::tables::named_npy(&self.state.section.scan_fields, &self.state.section.scan_rows);
-                self.write(&path, bytes);
                 let said = format!("Saved {}", path.display());
-                self.once_written(move |editor| editor.say_scan(said, "task"));
-                Ok(json!({"path": path.display().to_string()}))
+                Ok(self.write(path, bytes, move |editor| editor.say_scan(said, "task")))
             }
             "clear" => {
                 let dirty = !self.state.section.scan_source.is_empty();
@@ -1778,13 +1741,16 @@ impl Editor {
     /// is said in the window; a remote caller gets it as its answer only.
     /// A client's command without an answer of its own answers what it
     /// changed of [`Editor::control_state`].
-    pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
+    pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer { self.command_by(self.leave(), action, args, operator) }
+
+    /// [`Editor::command`] of one that has waited: with the board's leave to play of when it was given.
+    pub fn command_by(&mut self, leave: Option<Leave>, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
         self.begun = None;
         self.last_warning.clear();
         self.summary_note = None;
         let before = (!operator).then(|| (self.control_state(), self.message.clone(), self.messages));
         self.operator = operator;
-        let result = self.dispatch(action, args).map_err(|why| self.refused(operator, why));
+        let result = self.dispatch(leave, action, args).map_err(|why| self.refused(operator, why));
         self.operator = false;
         let Some((before, message, messages)) = before else { return result };
         // What a client's command made the editor say is its answer, not the operator's dialog.
@@ -1792,7 +1758,7 @@ impl Editor {
         result.map(|answer| self.told(if answer.is_null() { news(&before, &self.control_state()) } else { answer }))
     }
 
-    fn dispatch(&mut self, action: &str, args: &Map<String, Value>) -> Answer {
+    fn dispatch(&mut self, leave: Option<Leave>, action: &str, args: &Map<String, Value>) -> Answer {
         match action {
             "pulse_open" => self.open_pulse(&text_arg(args, "path")?, flag(args, "discard_changes")),
             "pulse_save" => {
@@ -1819,9 +1785,9 @@ impl Editor {
             "pulse_preview" => self.pulse_preview(args),
             "pulse_page" => self.show_page(&text_arg(args, "page")?),
             "pulse_connect" => self.connect(&text_arg(args, "mode")?, &optional_text(args, "endpoint").unwrap_or_default()),
-            "pulse_fire" => self.fire(),
-            "pulse_hold" => self.hold(None),
-            "pulse_step" => self.hold(Some(arg(args, "delta")?.as_i64().ok_or("delta must be an integer")?)),
+            "pulse_fire" => self.fire(leave),
+            "pulse_hold" => self.hold(None, leave),
+            "pulse_step" => self.hold(Some(arg(args, "delta")?.as_i64().ok_or("delta must be an integer")?), leave),
             "pulse_stop" => self.stop(),
             "pulse_sync" => self.sync(flag(args, "discard_changes")),
             "pulse_validate" => self.validate(),

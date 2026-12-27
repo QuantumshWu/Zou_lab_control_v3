@@ -187,9 +187,8 @@ impl ConfigHolder {
         *self.guard() = (entries, path.display().to_string(), Some(path));
     }
 
-    /// What it holds now, for [`ConfigHolder::restore`].
+    /// What it holds now: the values, their label, the file they follow.
     pub fn held(&self) -> (ConfigValues, String, Option<PathBuf>) { self.guard().clone() }
-    pub fn restore(&self, held: (ConfigValues, String, Option<PathBuf>)) { *self.guard() = held; }
 
     fn refresh(&self) -> Result<()> {
         let mut state = self.guard();

@@ -1042,8 +1042,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         closing = true;
                         ending.store(true, Ordering::Release);
                         builtin.stop_all();
-                        pulse.shutdown();
-                        undone.extend(given_up(&mut queue, &mut viewers).into_iter().map(|request| (request, CLOSING.to_owned())));
+                        undone.extend(given_up(&mut queue, &mut viewers).into_iter().chain(pulse.shutdown()).map(|request| (request, CLOSING.to_owned())));
                         queue.push_back(json!({"id":0,"action":"close"}));
                     }
                 }
@@ -1268,8 +1267,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let figures: Vec<_> = asking.into_iter().chain(viewers.values()).filter_map(|viewer| Some(viewer.archive.as_ref()?.saved())).collect();
                         match archive::played(&figures, command["key"].as_str())? {
                             archive::Played::Pulse(played) => {
-                                let answer = pulse.open_recorded(&played.tree.to_string(), command["discard_changes"] == true);
-                                pulse_answer(&mut presentation, command["id"].as_u64().unwrap_or(0), pulse_host::Handled::Now(answer));
+                                let request = command["id"].as_u64().unwrap_or(0);
+                                let handled = pulse.open_recorded(played.tree.to_string(), command["discard_changes"] == true, origin.is_operator(), request);
+                                pulse_answer(&mut presentation, request, handled);
                             }
                             // The record is read off this turn, and the command given again then.
                             archive::Played::Unread(record) => {
@@ -2212,16 +2212,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::RebaseNeeded) => {pending.store(true,Ordering::Release); for viewer in viewers.values_mut() { viewer.pending = true; }}
                 Event::UserEvent(AppEvent::Pulse(event)) => {
-                    let mut answered = None;
                     match event {
                         pulse_host::PulseEvent::Outcome(outcome) => pulse.deliver(outcome),
-                        pulse_host::PulseEvent::Reply { request, result } => answered = Some((request, pulse_host::Handled::Now(result))),
+                        pulse_host::PulseEvent::Reply { request, result } => presentation.reply(Reply::to(&json!(request), result)),
                         pulse_host::PulseEvent::Touched => pulse.touched(),
-                        pulse_host::PulseEvent::Read(ahead) => answered = Some(pulse.read(*ahead)),
-                        pulse_host::PulseEvent::Written(written) => {
-                            let (request, result) = pulse.written(*written);
-                            answered = Some((request, pulse_host::Handled::Now(result)));
-                        }
+                        pulse_host::PulseEvent::Filed(filed) => pulse.filed(*filed),
                         pulse_host::PulseEvent::FilesChanged => pulse.files_changed(),
                         pulse_host::PulseEvent::Opened { instance, result, took, faults } => {
                             let event = match pulse.device_opened(&instance, &workbench.device_label(&instance), result) {
@@ -2244,10 +2239,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 windows.submit(pulse_host::PREVIEW_PANEL.to_owned(), sequence, front)?;
                             }
                         }
-                        pulse_host::PulseEvent::PreviewSaved { request, result } => {
-                            let saved = pulse.preview_saved(result);
-                            answered = request.map(|request| (request, pulse_host::Handled::Now(saved)));
-                        }
+                        pulse_host::PulseEvent::PreviewSaved { request, result } => pulse.preview_saved(request, result),
                         pulse_host::PulseEvent::Log { instance, line } => {
                             let _ = self_proxy.send_event(AppEvent::Workbench(zlc_workbench::Event::Log { instance, line }));
                         }
@@ -2261,10 +2253,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // An answer is told at the end of this turn; a change answering nothing at the beat (present.rs).
                     // The view is made only when something it shows changed (PulseHost::view).
-                    match answered {
-                        Some((request, handled)) => pulse_answer(&mut presentation, request, handled),
-                        None => presentation.mark(present::Owner::Pulse),
-                    }
+                    presentation.mark(present::Owner::Pulse);
                 }
                 Event::UserEvent(AppEvent::Native(request)) => match request {
                     workbench_host::NativeRequest::Open { instance, type_id, parameters, context } => pulse.open_device(&instance, &type_id, &parameters, &context),

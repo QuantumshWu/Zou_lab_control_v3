@@ -35,11 +35,11 @@ fn ended(editor: &mut Editor) {
     settle(editor);
 }
 
-/// As the host does: the files a command wrote put on the disk, then its answer settled.
+/// As the host does: the file a command writes put on the disk, then its answer.
 fn written(editor: &mut Editor, answer: zlc_pulse_editor::editor::Answer) -> zlc_pulse_editor::editor::Answer {
-    let Some(writes) = editor.take_writes() else { return answer };
-    let result = writes.files.iter().try_for_each(|(path, bytes)| zlc_pulse::codec::write_file(path, bytes).map_err(|error| error.message));
-    editor.written(writes, result, answer)
+    let Some(write) = editor.take_write() else { return answer };
+    let result = zlc_pulse::codec::write_file(&write.path, &write.bytes).map_err(|error| error.message);
+    editor.written(write, result)
 }
 
 /// As the host does once a beat: the window is sent what there is to show.
@@ -321,11 +321,65 @@ fn nothing_said_is_lost_by_what_is_said_next() {
     command(&mut editor, "pulse_save", json!({"path": folder.join("one.json").display().to_string()}));
     assert_eq!(message(&mut editor), json!({"id": 4, "kind": "info", "text": "Saved one.json."}));
     // It is saved once its file is written; one that cannot be is not said to be.
-    let answer = editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true);
+    editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true).unwrap();
     assert_eq!(message(&mut editor)["id"], 4, "nothing yet");
-    let writes = editor.take_writes().unwrap();
-    assert_eq!(editor.written(writes, Err("the disk is full".into()), answer).unwrap_err(), "Cannot save: the disk is full");
+    let write = editor.take_write().unwrap();
+    assert_eq!(editor.written(write, Err("the disk is full".into())).unwrap_err(), "Cannot save: the disk is full");
     assert_eq!(message(&mut editor), json!({"id": 5, "kind": "warning", "text": "Cannot save: the disk is full."}));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Nothing is saved before its file is written: one that cannot be written has changed nothing, and nothing that has come
+/// about meanwhile is undone by it, or taken for saved.
+#[test]
+fn a_save_changes_nothing_before_its_file_is_written() {
+    let (folder, mut editor) = connected("saves");
+    let file = |name: &str| folder.join(name).display().to_string();
+    let periods = editor.control_state()["authored"]["periods"].as_array().unwrap().iter().map(|p| p["period_id"].clone()).collect::<Vec<_>>();
+    command(&mut editor, "pulse_subpulse", json!({"op": "group", "items": [["period", periods[1]]]}));
+    let block = editor.control_state()["authored"]["components"][0]["component_id"].clone();
+    command(&mut editor, "pulse_subpulse", json!({"op": "select", "component_id": block}));
+    command(&mut editor, "pulse_config", json!({"op": "edit", "rows": [["wait", "4", "µs"]]}));
+    let saves = [("pulse_save", json!({"path": file("pulse.json")})), ("pulse_config", json!({"op": "save", "path": file("values.json")})),
+                 ("pulse_subpulse", json!({"op": "save_as", "component_id": block, "path": file("block.json")}))];
+    let stands = |editor: &Editor| {
+        let mut state = editor.control_state();
+        state["last_warning"].take();
+        (state, editor.board().unwrap().config().held())
+    };
+    for fails in [true, false] {
+        for (action, value) in &saves {
+            let before = stands(&editor);
+            editor.command(action, &args(value.clone()), true).unwrap();
+            assert_eq!(stands(&editor), before, "{action}: nothing yet");
+            let write = editor.take_write().unwrap();
+            if fails {
+                assert_eq!(editor.written(write, Err("the disk is full".into())).unwrap_err(), "Cannot save: the disk is full");
+                assert_eq!(stands(&editor), before, "{action}: as it was");
+            } else { assert_eq!(editor.written(write, Ok(())), Ok(json!({"path": value["path"]})), "{action}"); }
+        }
+    }
+    let state = editor.control_state();
+    assert_eq!((&state["path"], &state["config"]["active_path"], &state["authored"]["components"][0]["path"]), (&saves[0].1["path"], &saves[1].1["path"], &saves[2].1["path"]));
+    assert_eq!((&state["config"]["draft_dirty"], editor.board().unwrap().config().values()), (&json!(false), vec![("wait".into(), (4.0, "µs".into()))]));
+    // What a Sync brings while a file is being written stays: that is not the pulse the file holds.
+    let (_, mut editor) = connected("saves");
+    let lasts = |editor: &mut Editor, value: &str| { command(editor, "pulse_edit", json!({"edit": "duration", "period_id": periods[0], "value": value, "unit": "µs"})); };
+    for fails in [true, false] {
+        lasts(&mut editor, "7");
+        command(&mut editor, "pulse_fire", json!({}));
+        command(&mut editor, "pulse_stop", json!({}));
+        lasts(&mut editor, "9");
+        editor.command("pulse_sync", &args(json!({"discard_changes": true})), true).unwrap();
+        let sync = editor.take_jobs().into_iter().find_map(|job| if let Job::Device { work } = job { Some(work) } else { None }).unwrap();
+        editor.command("pulse_save", &args(json!({"path": file("nine.json")})), true).unwrap();
+        let write = editor.take_write().unwrap();
+        editor.deliver(sync());
+        assert_eq!(editor.written(write, if fails { Err("the disk is full".into()) } else { Ok(()) }).is_err(), fails);
+        let state = editor.control_state();
+        assert_eq!((&state["authored"]["periods"][0]["duration"], &state["dirty"]), (&json!(7), &json!(true)), "{fails}: {}", state["authored"]["periods"][0]);
+        assert_eq!(state["path"], if fails { String::new() } else { file("nine.json") });
+    }
     let _ = std::fs::remove_dir_all(&folder);
 }
 

@@ -90,6 +90,7 @@ impl Job {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Going { Board(u64), Program }
 
+const UNCONNECTED: &str = "This editor is not connected to a sequencer";
 const UNSAVED: &str = "This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse";
 
 /// What a play gesture was.
@@ -394,14 +395,17 @@ impl Editor {
 
     fn require_board(&self) -> Result<Arc<Board>, String> {
         if let Some(holder) = &self.link.claimed_by { return Err(format!("device is in use by {holder}")); }
-        self.link.board.clone().ok_or_else(|| "This editor is not connected to a sequencer".to_owned())
+        self.link.board.clone().ok_or_else(|| UNCONNECTED.to_owned())
     }
 
-    /// `request_fire`: On Pulse.
-    pub fn fire(&mut self) -> Result<Value, String> {
+    /// The attached board's leave to play, of now ([`Board::leave`]).
+    pub fn leave(&self) -> Option<Leave> { self.link.board.as_ref().map(|board| board.leave()) }
+
+    /// `request_fire`: On Pulse, with the board's leave of when it was asked for.
+    pub(crate) fn fire(&mut self, leave: Option<Leave>) -> Result<Value, String> {
         self.device_available()?;
         if self.state.sequence.is_none() { return Err("No pulse is open".into()); }
-        let board = self.require_board()?;
+        let (board, leave) = (self.require_board()?, leave.ok_or(UNCONNECTED)?);
         // Infinite Run repeats holds the first point. A multi-point scan uses
         // Scan repeats for indefinite cycling; reflect the finite point dwell in the draft.
         if self.scan_armed() && self.state.section.scan_rows.len() > 1 && self.state.sequence.as_ref().is_some_and(|s| s.run_repeats == 0) {
@@ -412,7 +416,7 @@ impl Editor {
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
         let run_repeats = source.run_repeats;
         let finite = run_repeats > 0 && sweeps > 0;
-        let (leave, revision) = (board.leave(), self.revision);
+        let revision = self.revision;
         self.submit_device(Doing::Starting, move |operation| {
             let result = compile_sequence(&source, &geometry, clock)
                 .and_then(|program| drive(&board, &leave, Arc::new(program), source.clone(), rows.clone(), run_repeats, sweeps, false)).map_err(|error| error.message);
@@ -422,10 +426,10 @@ impl Editor {
     }
 
     /// `hold_scan_point` (None: the row the board is on) and `step_scan_point`.
-    pub fn hold(&mut self, delta: Option<i64>) -> Result<Value, String> {
+    pub(crate) fn hold(&mut self, delta: Option<i64>, leave: Option<Leave>) -> Result<Value, String> {
         self.device_available()?;
         if self.state.sequence.is_none() { return Err("No pulse is open".into()); }
-        let board = self.require_board()?;
+        let (board, leave) = (self.require_board()?, leave.ok_or(UNCONNECTED)?);
         if !self.scan_armed() { return Err(if delta.is_some() { "Nothing is held to step" } else { "There is no scan to hold a point of" }.into()); }
         let count = self.state.section.scan_rows.len();
         let point = delta.map(|delta| (self.link.held_point.unwrap_or(0) as i64 + delta).clamp(0, count as i64 - 1) as usize);
@@ -439,7 +443,7 @@ impl Editor {
             }
         };
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
-        let (leave, revision) = (board.leave(), self.revision);
+        let revision = self.revision;
         self.submit_device(Doing::Holding, move |operation| {
             let held = point.unwrap_or_else(|| board.cursor().ok().flatten().map_or(0, |cursor| cursor as usize % count.max(1)));
             let resolved = resolve_scan_point(&source, Some(&effective[held])).map(Arc::new);
@@ -476,7 +480,7 @@ impl Editor {
     /// `discard` lets it replace unsaved work (v2 asked first).
     pub fn sync(&mut self, discard: bool) -> Result<Value, String> {
         self.device_available()?;
-        let board = self.link.board.clone().ok_or("This editor is not connected to a sequencer")?;
+        let board = self.link.board.clone().ok_or(UNCONNECTED)?;
         let operator = self.operator;
         self.submit_device(Doing::Syncing, move |operation| {
             let result = board.applied().map(|applied| (applied, BoardState::of(&board))).map_err(|error| error.message);
