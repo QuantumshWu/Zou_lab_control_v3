@@ -205,14 +205,13 @@ mod tests {
     use zlc_core::control::Origin;
 
     use super::*;
-    use crate::door::{Host, Kind, ToolOutput, open, tests::{doors, may}};
+    use crate::door::{Host, Kind, ToolOutput, open, tests::{doors, ending, may}};
 
     /// A program that names its workspace in every reply, and whose run takes its time.
     struct Bench(&'static str);
     impl Host for Bench {
         fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
             if name == "wait" { std::thread::sleep(Duration::from_millis(400)); }
-            if name == "get_fit" { panic!("the program ends"); }
             Ok(ToolOutput { json: json!({"bench": self.0, "tool": name, "params": params, "origin": origin.to_string()}), png: (name == "get_panel_image").then(|| b"\x89PNG".to_vec()) })
         }
         fn identity(&self) -> Map<String, Value> { Map::from_iter([("workspace".to_owned(), json!(self.0))]) }
@@ -246,7 +245,8 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
         assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");
         // One that ends over a call: what became of it is not known.
-        assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 7, "panel": "p"}))).contains("Whether that was done is not known"));
+        ending(&doors, 11);
+        assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 11, "panel": "p"}))).contains("Whether that was done is not known"));
         for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_node", json!({"experiment": 7}))] {
             assert!(refusal(&call(&entry, tool, arguments)).starts_with(&format!("invalid arguments for {tool}: ")), "{tool}");
         }

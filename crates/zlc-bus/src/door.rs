@@ -137,7 +137,9 @@ impl Desk {
         spec.validate(&arguments).map_err(|error| unknown(spec.refused(error)))?;
         if !spec.read_only && !self.operate.load(Ordering::Acquire) { return Err(format!("{tool} changes the instrument. {LOOK_ONLY}")); }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let answer = self.host.call(Origin::Remote(client), tool, arguments);
+        // A defect that ends the call is not the program's end, which its caller would take silence for.
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.host.call(Origin::Remote(client), tool, arguments)))
+            .unwrap_or_else(|_| Err(format!("ZLC failed on this {tool}: a defect, which its log tells. The program runs on; read the state before you go on.")));
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         *self.answered.lock().unwrap() = Some(Instant::now());
         answer
@@ -321,13 +323,16 @@ pub(crate) mod tests {
 
     pub fn may(operate: bool) -> Arc<AtomicBool> { Arc::new(AtomicBool::new(operate)) }
 
+    /// A program that ends over every call.
+    pub fn ending(doors: &str, number: u32) { pipe::serve(&Found::new(doors, Kind::Experiment, number).pipe, |_| panic!("the program ends")).unwrap(); }
+
     /// A program that answers with what it was asked, a picture of the bytes asked for, or not at all.
     struct Echo(&'static str);
     impl Host for Echo {
         fn call(&self, origin: Origin, name: &str, params: Value) -> Result<ToolOutput, String> {
             match name {
                 "get_panel_image" => Ok(ToolOutput { json: json!({"panel": params["panel"]}), png: Some(vec![7; 5 << 20]) }),
-                "get_fit" => panic!("the program ends"),
+                "get_fit" => panic!("a defect"),
                 "device_query" => Ok(ToolOutput { json: json!([0.1, 0.2]), png: None }),
                 "stop_node" => Err("No logic node".into()),
                 _ => Ok(ToolOutput { json: json!({"tool": name, "params": params, "origin": origin.to_string()}), png: None }),
@@ -376,8 +381,12 @@ pub(crate) mod tests {
         operate.store(true, Ordering::Release);
         assert_eq!(figure.ask(&call("stop_all", json!({}))).unwrap()["reply"]["tool"], "stop_all");
         assert_eq!(figure.ask(&json!({})).unwrap()["reply"]["clients_may"], "operate");
+        // A defect that ends a call is told as one, and the program answers on.
+        assert!(refused(&lab, call("get_fit", json!({"panel": "p"}))).starts_with("ZLC failed on this get_fit"));
+        assert_eq!(lab.ask(&json!({})).unwrap()["reply"]["calls_in_flight"], 0);
         // One that ends over a call was asked; one that had ended before was not.
-        assert_eq!(lab.ask(&call("get_fit", json!({"panel": "p"}))), Err(Lost::Unanswered));
+        ending(&doors, 7003);
+        assert_eq!(Found::new(&doors, Kind::Experiment, 7003).ask(&call("get_state", json!({}))), Err(Lost::Unanswered));
         assert_eq!(Found::new(&doors, Kind::Experiment, 7002).ask(&json!({})), Err(Lost::Gone));
     }
 
