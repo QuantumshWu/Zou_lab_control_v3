@@ -841,15 +841,15 @@ pub enum Standing {
     /// It is the last of it until something is started.
     Settled,
 }
-/// Why what stands of a signal is of an earlier run than the last ([`Runtime::stale`]).
+/// Why what stands of a signal is not of the last run, or may not be ([`Runtime::stale`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Stale {
     /// The last run of this signal, itself or one it is of, is over with nothing of it published.
     Unpublished(Arc<str>),
     /// `signal`, itself or one it is of, was made of a run of `source` before the last, and nobody makes it anew.
     Left { signal: Arc<str>, source: Arc<str> },
-    /// There is nothing of `source`, which `signal`, itself or one it is of, is made of: no longer, or not yet of one that
-    /// its maker was given since.
+    /// There is nothing of `source` to make `signal`, itself or one it is of, anew of: no longer, or not yet of one that its
+    /// maker was given since. What was made before, of whatever it was, stands.
     Sourceless { signal: Arc<str>, source: Arc<str> },
 }
 /// What somebody has seen of a signal: which publication, and when that was acquired (`RunRecord::acquired`).
@@ -1742,8 +1742,8 @@ impl Runtime {
         Some((of.into(), Maker::of(&state, of).map(|maker| maker.source().clone())))
     }
 
-    /// Why what stands of `signal` is of an earlier run than the last, by the nearest of those it is of. None: it is of
-    /// that, or who makes it is to have it so (`standing`).
+    /// Why what stands of `signal` is not of the last run, or may not be, by the nearest of those it is of. None: it is, or
+    /// who makes it is to have it so (`standing`).
     pub fn stale(&self, signal: &str) -> Option<Stale> {
         let state = self.inner.state.lock().unwrap();
         let stands = |signal| Some((signal, holds(&state, signal)?));
@@ -3462,7 +3462,7 @@ mod tests {
     /// What something was made of can go, and its maker can be given a source that has yet to publish: what stands was made
     /// before, whether anybody follows that or not, until there is something of it.
     #[test]
-    fn what_has_nothing_to_be_made_of_is_known_to_be_of_an_earlier_run() {
+    fn what_has_nothing_to_be_made_of_is_known_to_have_been_made_before() {
         let (plane,schema)=(Runtime::new(),schema());
         let make=|name:&str,source:&str,of:&Generation| {
             let run=plane.begin_consuming(name,vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(of.id()),None).unwrap();

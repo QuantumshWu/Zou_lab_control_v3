@@ -1980,7 +1980,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
                     if closing { answer(Err(CLOSING.into())); return Ok(()); }
                     let note = call.params["panel"].as_str().filter(|_| remote::reads_a_panel(&call.name)).and_then(|panel| followed(&bindings, &viewers, panel))
-                        .and_then(|signal| remote::of_a_run_before(&runtime, signal));
+                        .and_then(|signal| remote::stale(&runtime, signal));
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).

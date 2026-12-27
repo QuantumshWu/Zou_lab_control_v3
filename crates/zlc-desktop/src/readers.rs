@@ -278,7 +278,7 @@ impl Taken {
             } else if latest.storage() == Storage::Latest {
                 return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
             } else { Read::from_event(latest) };
-        let note = crate::remote::of_a_run_before(runtime, name).filter(|_| asked.generation.is_none());
+        let note = crate::remote::stale(runtime, name).filter(|_| asked.generation.is_none());
         Ok(Self { asked, read, sealed: run.sealed, note })
     }
 

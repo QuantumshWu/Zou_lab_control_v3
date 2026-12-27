@@ -512,9 +512,9 @@ of a run that had been started, by its own Start or by that of what it is made o
 still to make of what there was, a fit's parameter or a region's output, to its end. What is started after a read was
 asked holds it up no more, and what is of that is given as soon as there is any. After 30 s a read is told what is
 missing and how what stands is read, and at once when a panel does not draw it (its error, a paused board). Where what
-is given is of an earlier run than the last, the reply's `note` says so (`Runtime::stale`): the last is over with nothing
+is given is not of the last run, or may not be, the reply's `note` says why (`Runtime::stale`): the last is over with nothing
 of the signal published; or the signal, or one it is made of, is what a processor at rest made of a run of its source
-before the last; or there is nothing now of what it is made of (an area cleared, an output renamed, a node removed, a
+before the last; or there is nothing now to make it anew of (an area cleared, an output renamed, a node removed, a
 source given that has yet to publish). A client's panel command is answered once all it makes is there: the picture, the
 fit, and the first answer of its region.
 

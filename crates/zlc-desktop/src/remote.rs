@@ -102,15 +102,15 @@ fn undrawn(runtime: &Runtime, signal: &str, rests: &Rests) -> Vec<(Arc<str>, Str
     }).collect()
 }
 
-/// What is said beside the data of `signal` when they are of an earlier run than the last.
-pub fn of_a_run_before(runtime: &Runtime, signal: &str) -> Option<String> {
+/// What is said beside the data of `signal` when they are not of the last run, or may not be ([`Runtime::stale`]).
+pub fn stale(runtime: &Runtime, signal: &str) -> Option<String> {
     Some(match runtime.stale(signal)? {
         Stale::Unpublished(of) => format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."),
         Stale::Left { signal, source } => {
             let node = split_signal(&signal).map_or("its node", |(node, _)| node);
             format!("{signal} was made of an earlier run of {source} than the last: start {node} to make it anew.")
         }
-        Stale::Sourceless { signal, source } => format!("There is nothing now of {source}, which {signal} is made of: this is of a run before."),
+        Stale::Sourceless { signal, source } => format!("There is nothing now of {source} to make {signal} anew of: this was made before."),
     })
 }
 
@@ -243,7 +243,7 @@ pub fn parameters(command: &Value) -> Value {
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
 /// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of. `jobs`: its jobs for
 /// the scientific worker that are not done yet, with all they make; `answer`: what it is told once they are. `change`:
-/// what it changes once it is done. `note`: what is said beside what it reads (`of_a_run_before`).
+/// what it changes once it is done. `note`: what is said beside what it reads (`stale`).
 struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32>, jobs: u32, answer: Option<Result<ToolOutput, String>>,
                  change: Option<Value>, note: Option<String> }
 
@@ -893,24 +893,24 @@ mod tests {
         assert_eq!(shows(&two), Now, "started after that was asked");
         assert!(matches!(shows(&then), Later(why) if why == format!("A run that is to publish @logic/camera/frames was started and has published nothing of it yet (wait {{signal}} ends once there is more). \
             What stands of @logic/camera/frames is of before: read_signal {{signal, generation: \"{}\"}}", run.id().as_uuid())));
-        assert_eq!(of_a_run_before(&runtime, FRAMES), None);
+        assert_eq!(stale(&runtime, FRAMES), None);
         drop(started);
         assert_eq!(shows(&then), Now);
-        assert_eq!(of_a_run_before(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this is of the run before."));
+        assert_eq!(stale(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this is of the run before."));
         let next = begin(FRAMES);
         commit(&runtime, &next, FRAMES, &schema, 0);
         assert!(matches!(shows(&then), Later(_)));
-        assert_eq!(of_a_run_before(&runtime, FRAMES), None);
+        assert_eq!(stale(&runtime, FRAMES), None);
         // What a processor at rest made of that run stays of it.
         const LEVEL: &str = "@logic/derive/level";
         let made = runtime.begin_consuming("derive", vec![Declaration { signal: LEVEL.into(), schema: schema.clone(), storage: Storage::Latest }], json!({}), FRAMES.into(), Some(next.id()), None).unwrap();
         commit(&runtime, &made, LEVEL, &schema, 0);
         for run in [&made, &next] { runtime.seal(run, json!({})).unwrap(); }
-        assert_eq!(of_a_run_before(&runtime, LEVEL), None);
+        assert_eq!(stale(&runtime, LEVEL), None);
         begin(FRAMES);
-        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("@logic/derive/level was made of an earlier run of @logic/camera/frames than the last: start derive to make it anew."));
+        assert_eq!(stale(&runtime, LEVEL).as_deref(), Some("@logic/derive/level was made of an earlier run of @logic/camera/frames than the last: start derive to make it anew."));
         runtime.withdraw(FRAMES).unwrap();
-        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("There is nothing now of @logic/camera/frames, which @logic/derive/level is made of: this is of a run before."));
+        assert_eq!(stale(&runtime, LEVEL).as_deref(), Some("There is nothing now of @logic/camera/frames to make @logic/derive/level anew of: this was made before."));
     }
 
     /// A signal is read once there is all of it there was when it was asked, held as it then is; of a run that is named,
