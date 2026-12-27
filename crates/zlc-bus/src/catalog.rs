@@ -1145,7 +1145,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         Name sections for all their rows say: what each device field reads, each node's and panel's settings. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
     command!("get_panel_image", PanelRef, read, true,
-        "The panel's current picture as a PNG, exactly the pixels the window shows."),
+        "The panel's current picture as a PNG, exactly the pixels the window shows. `pulse-preview` is the pulse open in the Pulse Editor, drawn as its Preview page draws it (no page need be shown)."),
     command!("get_window_image", WindowRef, read, false,
         "One window as it is on screen (its view, open dialog and every plot) as a PNG, without saving a file."),
     command!("save_image", SaveImage, control, false,
@@ -1308,7 +1308,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("pulse_config", PulseConfig, control, false, "The Value Config page: edit, load, save the value file; Config on/off; field names."),
     command!("pulse_subpulse", PulseSubpulse, control, false, "Subpulses: group periods, open/save/insert subpulse files, edit one."),
     command!("pulse_target", PulseTarget, control, false, "Apply the Target page (offline: re-wire; attached: rename outputs)."),
-    command!("pulse_preview", PulsePreview, control, false, "The Preview page's timeline: off rows, size, gestures, save as PNG."),
+    command!("pulse_preview", PulsePreview, control, false, "The Preview page's timeline: off rows, size, gestures, save as PNG. To look at it: get_panel_image {panel: pulse-preview}."),
     command!("pulse_page", PulsePage, control, false, "Show one page of the Pulse Editor."),
     command!("pulse_connect", PulseConnect, control, false,
         "Attach the Pulse Editor to the virtual board, a remote pulse server, or nothing (refused while the apparatus owns the board)."),

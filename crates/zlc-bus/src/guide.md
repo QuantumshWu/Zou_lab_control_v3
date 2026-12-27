@@ -120,7 +120,8 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
   times a scan plan. While a run holds the sequencer, only that run plays on it.
 - The Pulse Editor (what the operator sees): `pulse_open {path}`, `pulse_state` (periods, ports, bindings,
   scan table, Config, board), `pulse_edit`, `pulse_scan`, `pulse_config`, `pulse_subpulse`, `pulse_target`,
-  `pulse_validate`, `pulse_save`; `pulse_fire` plays what it shows with its authored repeats; `pulse_hold` /
+  `pulse_validate`, `pulse_save`; `get_panel_image {panel: "pulse-preview"}` is the open pulse as a timeline;
+  `pulse_fire` plays what it shows with its authored repeats; `pulse_hold` /
   `pulse_step` hold one scan point. Each is answered by how it came out: a `pulse_fire` once the board plays, or why
   it does not. Until it is over `pulse.running` is true: `wait_for {tool: "get_state", arguments: {sections:
   ["pulse"]}, path: ["pulse", "running"], equals: false}`.

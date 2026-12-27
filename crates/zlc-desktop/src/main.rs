@@ -394,6 +394,16 @@ fn undrawn(call: &remote::RemoteCall, bindings: &panels::Panels, accepted: &Valu
         && (bindings.has(panel) || viewers.values().any(|viewer| viewer.bindings.has(panel))))
 }
 
+/// Whether a client's call is for the open pulse's picture, to look at or as a file, and that is still being drawn.
+fn pulse_undrawn(call: &remote::RemoteCall, pulse: &mut pulse_host::PulseHost) -> bool {
+    let wants = match call.name.as_str() {
+        "get_panel_image" => call.params["panel"] == pulse_host::PREVIEW_PANEL,
+        "pulse_preview" => call.params["save"] == true,
+        _ => false,
+    };
+    wants && pulse.drawing()
+}
+
 /// The nodes whose runs ask for their points to be reviewed, and the request of each.
 fn point_reviews(accepted: &Value) -> BTreeMap<String, String> {
     accepted["logic"].as_array().into_iter().flatten().filter(|row| row["run"]["request"]["kind"] == "point-selection")
@@ -1920,7 +1930,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::Remote(call)) => {
                     let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
                     if closing { answer(Err("The instrument is closing".into())); return Ok(()); }
-                    if (active || !queue.is_empty()) && undrawn(&call, &bindings, &accepted, &viewers) { early.push(call); return Ok(()); }
+                    if (active || !queue.is_empty()) && undrawn(&call, &bindings, &accepted, &viewers) || pulse_undrawn(&call, &mut pulse) { early.push(call); return Ok(()); }
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
@@ -1968,16 +1978,20 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "get_panel_image" => {
                             let panel = call.params["panel"].as_str().unwrap_or("");
-                            match latest_fronts.get(panel) {
-                                Some(front) => {
-                                    let facts = json!({"panel": panel, "width": front.width, "height": front.height,
-                                        "sequence": (std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)).find_map(|state| state["panels"].as_array()
-                                            .and_then(|rows| rows.iter().find(|row| row["id"] == panel)).map(|row| row["frame"]["sequence"].clone())))});
+                            let shown = std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state))
+                                .find_map(|state| state["panels"].as_array()?.iter().find(|row| row["id"] == panel));
+                            let picture = if panel == pulse_host::PREVIEW_PANEL { pulse.picture().map(|(sequence, front)| (json!(sequence), front)) } else {
+                                latest_fronts.get(panel).map(|front| (shown.map_or(Value::Null, |row| row["frame"]["sequence"].clone()), front))
+                                    .ok_or_else(|| if shown.is_some() { format!("{panel} has no accepted picture yet") } else { format!("No panel {panel:?}") })
+                            };
+                            match picture {
+                                Ok((sequence, front)) => {
+                                    let facts = json!({"panel": panel, "width": front.width, "height": front.height, "sequence": sequence});
                                     // Encoded off this thread (pixels::off_thread).
                                     let (front, reply) = (front.clone(), call.reply.clone());
                                     pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::door::ToolOutput { png: Some(png), json: facts })); });
                                 }
-                                None => answer(Err(format!("{panel} has no accepted picture yet"))),
+                                Err(why) => answer(Err(why)),
                             }
                         }
                         "wait" => {
@@ -2175,7 +2189,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 windows.submit(pulse_host::PREVIEW_PANEL.to_owned(), sequence, front)?;
                             }
                         }
-                        pulse_host::PulseEvent::PreviewSaved(result) => pulse.preview_saved(result),
+                        pulse_host::PulseEvent::PreviewSaved { request, result } => {
+                            let saved = pulse.preview_saved(result);
+                            answered = request.map(|request| (request, pulse_host::Handled::Now(saved)));
+                        }
                         pulse_host::PulseEvent::Log { instance, line } => {
                             let _ = self_proxy.send_event(AppEvent::Workbench(zlc_workbench::Event::Log { instance, line }));
                         }
@@ -2397,7 +2414,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
         if !early.is_empty() && (types_known || closing) {
             let drawing = !closing && (active || !queue.is_empty());
-            let (still, now): (Vec<_>, Vec<_>) = std::mem::take(&mut early).into_iter().partition(|call| drawing && undrawn(call, &bindings, &accepted, &viewers));
+            let (still, now): (Vec<_>, Vec<_>) = std::mem::take(&mut early).into_iter()
+                .partition(|call| drawing && undrawn(call, &bindings, &accepted, &viewers) || !closing && pulse_undrawn(call, &mut pulse));
             early = still;
             for call in now { let _ = self_proxy.send_event(AppEvent::Remote(call)); }
         }

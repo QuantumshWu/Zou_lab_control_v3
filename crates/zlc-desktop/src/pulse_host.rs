@@ -73,7 +73,8 @@ pub enum PulseEvent {
     Preview { result: Result<(Front, String, Vec<Value>), String>, key: String },
     /// A pointer message the preview handled: its new front and axes when the picture changed.
     Gesture(Result<Option<(Front, Vec<Value>)>, String>),
-    PreviewSaved(Result<PathBuf, String>),
+    /// The preview was saved, or not, and the request still to be answered with that.
+    PreviewSaved { request: Option<u64>, result: Result<PathBuf, String> },
     /// A line of a native sequencer's device log (the local pulse server's narration).
     Log { instance: String, line: String },
     /// The local pulse server says who owns its board now (its `pulse-owner` line): a client's
@@ -820,7 +821,9 @@ pub struct PulseHost {
     preview_busy: bool,
     preview_key: String,
     preview_wanted: bool,
-    pub frame: Option<(u32, u32, u64)>,
+    /// The preview as last drawn, and which drawing it is; and why the pulse has none as it now stands.
+    front: Option<(u64, Front)>,
+    undrawn: Option<String>,
     frames: u64,
     /// The drawn preview's axes, as panels report theirs.
     axes: Vec<Value>,
@@ -860,7 +863,7 @@ impl PulseHost {
         let python = zlc_plugin_host::plugin_python().ok();
         PulseHost { editor: Editor::new(deployed, pulses.to_path_buf()), desk, program: Lane::new("pulse-program"),
                     preview: Lane::new("pulse-preview"), post, safe_actions, given: None, python, session: Arc::new(Mutex::new(None)),
-                    dpr: 1.0, preview_busy: false, preview_key: String::new(), preview_wanted: false, frame: None, frames: 0,
+                    dpr: 1.0, preview_busy: false, preview_key: String::new(), preview_wanted: false, front: None, undrawn: None, frames: 0,
                     axes: Vec::new(), pointers: Default::default(), pointer_busy: false, users: Default::default(),
                     facts: Value::Null, facts_of: None, dirty: true, writing: 0, owed: Vec::new(), closing: None, closed: false }
     }
@@ -870,7 +873,7 @@ impl PulseHost {
         let _span = crate::trace::span("pulse.state", || json!({}));
         let mut state = self.editor.state();
         state["preview"]["panel"] = json!(PREVIEW_PANEL);
-        state["preview"]["frame"] = self.frame.map_or(Value::Null, |(width, height, sequence)| json!({"width": width, "height": height, "sequence": sequence}));
+        state["preview"]["frame"] = self.front.as_ref().map_or(Value::Null, |(sequence, front)| json!({"width": front.width, "height": front.height, "sequence": sequence}));
         state["preview"]["axes"] = Value::Array(self.axes.clone());
         state["apparatus_device"] = self.given.as_ref().map_or(Value::Null, |given| json!(given.instance));
         state
@@ -964,17 +967,39 @@ impl PulseHost {
         if self.editor.set_claimed_by(claimant) { self.editor.poll(); self.dispatch(); self.dirty = true; }
     }
 
-    /// Draw the preview again when its page is shown and what it draws changed.
+    /// Draw the preview again when what it draws changed, from when its page is first shown.
     pub fn refresh_preview(&mut self) {
-        if self.editor.page() != zlc_pulse_editor::editor::PREVIEW_PAGE && self.session.lock().map(|s| s.is_none()).unwrap_or(true) { return; }
+        if self.editor.page() == zlc_pulse_editor::editor::PREVIEW_PAGE || self.preview_busy || self.front.is_some() { self.draw_preview(); }
+    }
+
+    /// Whether the open pulse is still being drawn for a client that asks for its picture, whichever page is shown.
+    pub fn drawing(&mut self) -> bool {
+        self.draw_preview();
+        self.preview_busy
+    }
+
+    /// The pulse's picture as last drawn, or why there is none.
+    pub fn picture(&self) -> Result<&(u64, Front), String> {
+        if self.editor.sequence().is_none() { return Err("No pulse is open: pulse_open".into()); }
+        self.undrawn.clone().map_or_else(|| self.front.as_ref().ok_or_else(|| "The pulse is not drawn yet".to_owned()), Err)
+    }
+
+    fn draw_preview(&mut self) {
+        // What it draws may have changed meanwhile: looked at once it is drawn.
+        if self.preview_busy { self.preview_wanted = true; return; }
         let Some(request) = self.editor.preview_request() else { return };
         let (sequence, include_off, pinned) = match request {
             Ok(request) => request,
-            Err(message) => { self.editor.set_preview_status(message, "error"); self.dirty = true; return; }
+            Err(message) => {
+                self.preview_key.clear();
+                self.undrawn = Some(message.clone());
+                self.editor.set_preview_status(message, "error");
+                self.dirty = true;
+                return;
+            }
         };
         let key = format!("{:?}|{include_off}|{pinned:?}|{}", zlc_pulse::codec::sequence_to_tree(&sequence).canonical(), self.dpr);
         if key == self.preview_key { return; }
-        if self.preview_busy { self.preview_wanted = true; return; }
         self.preview_busy = true;
         self.editor.set_preview_status("drawing preview…", "task");
         self.dirty = true;
@@ -1009,10 +1034,17 @@ impl PulseHost {
         let drawn = match result {
             Ok((front, words, axes)) => {
                 self.preview_key = key;
+                self.undrawn = None;
                 self.editor.set_preview_status(words, "task");
                 Some(self.presented(front, axes))
             }
-            Err(error) => { self.preview_key = key; self.editor.set_preview_status(format!("cannot draw this pulse: {error}"), "error"); None }
+            Err(error) => {
+                self.preview_key = key;
+                let why = format!("cannot draw this pulse: {error}");
+                self.undrawn = Some(why.clone());
+                self.editor.set_preview_status(why, "error");
+                None
+            }
         };
         if std::mem::take(&mut self.preview_wanted) { self.refresh_preview(); }
         drawn
@@ -1020,7 +1052,7 @@ impl PulseHost {
 
     fn presented(&mut self, front: Front, axes: Vec<Value>) -> (u64, Front) {
         self.frames += 1;
-        self.frame = Some((front.width, front.height, self.frames));
+        self.front = Some((self.frames, front.clone()));
         self.axes = axes;
         self.dirty = true;
         (self.frames, front)
@@ -1072,14 +1104,17 @@ impl PulseHost {
         presented
     }
 
-    /// `save_preview_image`: the drawn preview as PNG, beside the pulse.
-    fn save_preview(&mut self, path: Option<String>) -> Result<Value, String> {
+    /// `save_preview_image`: the drawn preview as PNG, beside the pulse. The window shows how it goes; a client, whose
+    /// command came once the pulse was drawn (`drawing`), is answered with the file.
+    fn save_preview(&mut self, path: Option<String>, operator: bool, request: u64) -> Handled {
         self.dirty = true;
-        if self.session.lock().map(|s| s.is_none()).unwrap_or(true) { self.editor.warn("There is no preview to save"); return Ok(Value::Null); }
-        if self.preview_busy {
-            self.editor.set_preview_status("preview is busy; save again when the drawing is ready", "warning");
-            return Ok(Value::Null);
-        }
+        if operator {
+            if self.front.is_none() { self.editor.warn("There is no preview to save"); return Handled::Now(Ok(Value::Null)); }
+            if self.preview_busy {
+                self.editor.set_preview_status("preview is busy; save again when the drawing is ready", "warning");
+                return Handled::Now(Ok(Value::Null));
+            }
+        } else if let Err(why) = self.picture() { return Handled::Now(Err(why)); }
         let name = self.editor.sequence().map_or_else(|| "pulse".to_owned(), |s| if s.name.is_empty() { "pulse".into() } else { s.name.clone() });
         let target = path.map(PathBuf::from).unwrap_or_else(|| tables::unique_path(&PathBuf::from(self.editor.state_folder()), &name, ".png"));
         let (session, post) = (self.session.clone(), self.post.clone());
@@ -1090,16 +1125,17 @@ impl PulseHost {
                 zlc_pulse::codec::atomic_write(&target, &bytes).map_err(|error| error.message)?;
                 Ok(target)
             });
-            post(PulseEvent::PreviewSaved(result));
+            post(PulseEvent::PreviewSaved { request: (!operator).then_some(request), result });
         });
-        Ok(json!({"accepted": true}))
+        if operator { Handled::Now(Ok(json!({"accepted": true}))) } else { Handled::Later }
     }
 
-    pub fn preview_saved(&mut self, result: Result<PathBuf, String>) {
+    /// The preview was saved, or not: for the window, and the answer of a client's command.
+    pub fn preview_saved(&mut self, result: Result<PathBuf, String>) -> Result<Value, String> {
         self.dirty = true;
         match result {
-            Ok(path) => self.editor.set_preview_status(format!("saved {}", path.display()), "task"),
-            Err(error) => self.editor.warn(format!("Cannot save the preview: {error}")),
+            Ok(path) => { self.editor.set_preview_status(format!("saved {}", path.display()), "task"); Ok(json!({"saved": [path]})) }
+            Err(error) => { let why = format!("Cannot save the preview: {error}"); self.editor.warn(why.clone()); Err(why) }
         }
     }
 
@@ -1114,7 +1150,7 @@ impl PulseHost {
         if drives(action) && self.given.as_ref().is_some_and(|given| given.published) { return Handled::Now(Err(published_refusal(self.editor.board().map(|board| &**board)))); }
         match action {
             // v2 save_preview_image: the drawing as it is, beside the pulse under a fresh name (no dialog).
-            "pulse_preview" if command["save"].as_bool() == Some(true) => return Handled::Now(self.save_preview(command["path"].as_str().map(str::to_owned))),
+            "pulse_preview" if command["save"].as_bool() == Some(true) => return self.save_preview(command["path"].as_str().map(str::to_owned), operator, request),
             "pulse_ready" => { self.dpr = command["dpr"].as_f64().filter(|dpr| *dpr > 0.0).unwrap_or(1.0); self.dispatch(); return Handled::Now(Ok(Value::Null)); }
             _ => {}
         }
@@ -1775,6 +1811,7 @@ mod tests {
                 PulseEvent::Reply { result, .. } => Handled::Now(result),
                 PulseEvent::Read(ahead) => host.read(*ahead).1,
                 PulseEvent::Written(written) => Handled::Now(host.written(*written).1),
+                PulseEvent::PreviewSaved { result, .. } => Handled::Now(host.preview_saved(result)),
                 PulseEvent::Outcome(outcome) => { host.deliver(outcome); Handled::Later }
                 PulseEvent::Touched => { host.touched(); Handled::Later }
                 _ => Handled::Later,
@@ -1799,6 +1836,33 @@ mod tests {
         assert!(refused.starts_with("Stop failed: "), "{refused}");
         let refused = ask(&mut host, &events, "pulse_fire", json!({}), None).unwrap_err();
         assert!(refused.starts_with("Firing stopped: "), "{refused}");
+    }
+
+    /// The open pulse's picture is a client's for the asking: drawn then, whichever page is shown, and of the pulse as it stands.
+    #[test]
+    fn the_open_pulse_is_drawn_for_whoever_asks_for_its_picture() {
+        let (mut host, events, document) = host("picture");
+        let drawn = |host: &mut PulseHost| {
+            while host.drawing() {
+                if let PulseEvent::Preview { result, key } = events.recv_timeout(Duration::from_secs(30)).expect("the drawing") { host.preview_drawn(result, key); }
+            }
+            host.picture().map(|(sequence, front)| (*sequence, front.width > 0)).map_err(|why| why.clone())
+        };
+        assert_eq!(drawn(&mut host), Ok((1, true)), "the new pulse it starts with");
+        assert_eq!(drawn(&mut host), Ok((1, true)), "drawn once");
+        host.editor.open_pulse(&document.display().to_string(), true).unwrap();
+        assert_eq!((drawn(&mut host), host.editor.page()), (Ok((2, true)), "Edit"));
+        // Its file is the answer of the command that saves it.
+        let picture = document.with_file_name("picture.png");
+        let saved = ask(&mut host, &events, "pulse_preview", json!({"save": true, "path": picture.display().to_string()}), None);
+        assert_eq!((saved, picture.is_file()), (Ok(json!({"saved": [picture]})), true));
+        // One that has none as it stands says why, until it is drawn again.
+        host.editor.command("pulse_preview", json!({"size": "0x0"}).as_object().unwrap(), false).unwrap();
+        let why = drawn(&mut host).unwrap_err();
+        assert!(why.starts_with("cannot draw this pulse: "), "{why}");
+        assert_eq!(ask(&mut host, &events, "pulse_preview", json!({"save": true}), None), Err(why));
+        host.editor.command("pulse_preview", json!({"size": null}).as_object().unwrap(), false).unwrap();
+        assert_eq!(drawn(&mut host), Ok((3, true)));
     }
 
     fn played(document: &Path, repeats: u64) -> Value {

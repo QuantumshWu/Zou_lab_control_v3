@@ -136,7 +136,7 @@ came out (`Editor::take_settled`): `pulse_fire` `{playing, until_stop}`,
 | `pulse_config` | control | Value Config page, by `op`: `edit`, `new`, `load`, `refresh`, `unload`, `save`, `mode`, `binding`. |
 | `pulse_subpulse` | control | Subpulse page, by `op`: `select`, `source`, `open_source`, `new`, `open`, `save`, `save_as` (an independent file or a block of the Pulse, to its own file), `insert`, `insert_file`, `group`, `ungroup`, `remove`, `rename`, `edit` (a `pulse_edit` on the selected Subpulse). |
 | `pulse_target` | control | Target page: apply port records. |
-| `pulse_preview` | control | Preview page: `include_off`, `selectors`, `size`; `save` writes the drawn figure (PNG). The drawing is the native `pulse_timeline` panel `pulse-preview`. |
+| `pulse_preview` | control | Preview page: `include_off`, `selectors`, `size`; `save` writes the drawn figure (PNG). The drawing is the native `pulse_timeline` panel `pulse-preview`, which a client is given by `get_panel_image`, drawn when it asks whichever page is shown. |
 | `pulse_page` | control | The page shown (Edit, Preview, Scan, Value Config, Subpulse Config, Target); Preview redraws on show. |
 | `pulse_sync` | control | Bring the board's pulse into the editor; a board playing this draft, or one row of its scan (Hold, Step), keeps the draft and its table; unsaved changes are replaced only with `discard_changes` (the window asks, v2 confirm_pulse_discard). |
 | `pulse_validate` | read | Compile with the loaded Config, without touching the board. |
