@@ -432,24 +432,27 @@ impl PulseStreamer {
 
     /// FIRE the loaded application, rereading Config and reloading when the
     /// effective values changed; the confirmed application comes back.
-    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
+    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> { self.fire_announcing(run_repeats, scan_repeats, || Ok(())) }
+
+    /// [`Self::fire`], with `sending` called when nothing is left but to send the FIRE: an error of it keeps it back.
+    pub(crate) fn fire_announcing(&self, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<AppliedState> {
         let mut inner = self.inner();
         if let Some(applied) = inner.applied.clone() {
             let (program, source) = self.0.config.prepare(&applied.program, applied.authored_source.as_ref(), applied.source.as_ref(), &self.0.geom)?;
             let same = match (&source, &applied.source) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
             if !same { self.load_program(&mut inner, program, source, applied.authored_source.clone(), applied.rows.clone())?; }
         }
-        self.fire_program(&mut inner, run_repeats, scan_repeats)
+        self.fire_program(&mut inner, run_repeats, scan_repeats, sending)
     }
 
     /// FIRE the loaded application exactly as it is: its Config was resolved by
     /// whoever loaded it (a remote client, for a served board).
     pub fn fire_exact(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
         let mut inner = self.inner();
-        self.fire_program(&mut inner, run_repeats, scan_repeats)
+        self.fire_program(&mut inner, run_repeats, scan_repeats, || Ok(()))
     }
 
-    fn fire_program(&self, inner: &mut Inner, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
+    fn fire_program(&self, inner: &mut Inner, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<AppliedState> {
         let run_repeats = repeat_count(run_repeats, "run_repeats")?;
         let scan_repeats = repeat_count(scan_repeats, "scan_repeats")?;
         if !inner.opened { return runtime_error("PulseStreamer is not open"); }
@@ -477,6 +480,7 @@ impl PulseStreamer {
             self.write(&batch, Some(&self.0.stop), None)?;
             inner.scan_armed = true;
         }
+        sending()?;
         inner.safe_readback = None;
         inner.done = Event::new();
         inner.underflow = false;

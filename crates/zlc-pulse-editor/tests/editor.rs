@@ -3,7 +3,7 @@
 //! pulse ended; a scan table and Hold; Value Config. No hardware.
 use serde_json::{Map, Value, json};
 use zlc_pulse_editor::editor::{Deployed, Editor};
-use zlc_pulse::board::{Board, Fate};
+use zlc_pulse::board::{Board, Fate, Fired};
 use zlc_pulse_editor::session::{Job, Outcome};
 
 fn args(value: Value) -> Map<String, Value> { value.as_object().cloned().unwrap() }
@@ -27,7 +27,7 @@ fn settle(editor: &mut Editor) {
 /// As the host does when the board tells that what it played last is over, or lost.
 fn ended(editor: &mut Editor) {
     let board = editor.board().unwrap().clone();
-    let _ = board.wait_report(board.last_fire().unwrap().0, None);
+    let _ = board.wait_report(board.last_fire().unwrap().command_id.unwrap(), None);
     editor.board_touched();
     settle(editor);
 }
@@ -183,7 +183,7 @@ fn a_stop_superseding_on_pulse_ends_its_busy_and_fires_nothing() {
     let (folder, mut editor) = connected("supersede");
     command(&mut editor, "pulse_fire", json!({}));
     let board = editor.board().unwrap().clone();
-    let (first, _) = board.last_fire().unwrap();
+    let first = board.last_fire().unwrap();
     editor.command("pulse_fire", &args(json!({})), true).unwrap();
     editor.command("pulse_stop", &args(json!({})), true).unwrap();
     let (mut drove, mut stopped) = (None, None);
@@ -202,7 +202,7 @@ fn a_stop_superseding_on_pulse_ends_its_busy_and_fires_nothing() {
     assert_eq!(state["stopping"], false);
     assert_eq!(state["summary"], "Stopped");
     assert_eq!(state["control"]["can_run"], true);
-    assert_eq!(board.last_fire(), Some((first, Fate::Safed)), "the superseded On Pulse fired nothing");
+    assert_eq!(board.last_fire(), Some(Fired { fate: Fate::Safed, ..first }), "the superseded On Pulse fired nothing");
     command(&mut editor, "pulse_sync", json!({}));
     assert!(editor.state()["busy"].is_null());
     let _ = std::fs::remove_dir_all(&folder);

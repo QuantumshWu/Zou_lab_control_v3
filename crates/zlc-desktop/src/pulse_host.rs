@@ -127,43 +127,40 @@ impl World for PluginWorld {
 /// `pinned`: the pulse the run began with, its Subpulses resolved -- played as it is, the file
 /// not read again (a run plays the pulse it began with, whatever the file holds meanwhile).
 fn play(board: &Arc<Board>, stage: &str, document: &Path, pinned: Option<&Arc<Sequence>>, loaded: Option<&Value>, values: &[(String, (f64, String))],
-        scan: Option<&ScanRows>, native: Option<&ScanPlanRequest>, runs: u64, sweeps: u64) -> (Result<Value, String>, Option<(PathBuf, Arc<Sequence>)>, Option<u32>, Option<Arc<Value>>) {
-    let fired = |receipt: &Json| receipt.get("command_id").and_then(Json::as_int).map(|id| id as u32);
+        scan: Option<&ScanRows>, native: Option<&ScanPlanRequest>, runs: u64, sweeps: u64) -> (Result<Value, String>, Option<(PathBuf, Arc<Sequence>)>, Option<Arc<Value>>) {
     if stage == "fire" {
-        let Some(loaded) = loaded else { return (Err("stage fire plays what this run's stage load put on the board; load it first".into()), None, None, None) };
+        let Some(loaded) = loaded else { return (Err("stage fire plays what this run's stage load put on the board; load it first".into()), None, None) };
         let expected = &loaded["applied"]["program"];
         let digest = expected["digest"].as_str().expect("native LOAD receipt has a digest");
-        let held = match board.applied() { Ok(Some(held)) => held, Ok(None) => return (Err("the board no longer holds the loaded pulse".into()), None, None, None),
-            Err(error) => return (Err(error.message), None, None, None) };
+        let held = match board.applied() { Ok(Some(held)) => held, Ok(None) => return (Err("the board no longer holds the loaded pulse".into()), None, None),
+            Err(error) => return (Err(error.message), None, None) };
         if held.program.digest() != digest || json!(&*held.rows) != expected["rows"] {
-            return (Err("the board no longer holds the program and scan table this run loaded; load it again".into()), None, None, None);
+            return (Err("the board no longer holds the program and scan table this run loaded; load it again".into()), None, None);
         }
         return match fire_loaded(board, digest, runs, sweeps) {
             Ok(receipt) => {
-                let id = fired(&receipt);
                 let mut receipt = to_value(&receipt);
                 // Named columns and API inputs belong to the accepted LOAD; FIRE
                 // supplies its own execution identity, applied state and timing.
                 for field in ["scan", "api_values"] { if let Some(value) = loaded.get(field) { receipt[field] = value.clone(); } }
-                (Ok(receipt), None, id, None)
+                (Ok(receipt), None, None)
             }
-            Err(error) => (Err(error.message), None, None, None),
+            Err(error) => (Err(error.message), None, None),
         };
     }
     let (path, sequence) = match pinned {
         Some(pinned) => (zlc_pulse::codec::absolute(document), pinned.clone()),
-        None => match read_document(document) { Ok((path, sequence)) => (path, Arc::new(sequence)), Err(error) => return (Err(error.message), None, None, None) },
+        None => match read_document(document) { Ok((path, sequence)) => (path, Arc::new(sequence)), Err(error) => return (Err(error.message), None, None) },
     };
     let played = if let Some(native)=native {
         prepare_application(&sequence,native,values,&board.description().geometry)
             .and_then(|plan|apply_run_plan(board,&plan,(stage!="load").then_some((runs,sweeps))))
     } else if stage == "load" { load_sequence(board, &sequence, values, scan) } else { run_sequence(board, &sequence, values, scan, runs, sweeps) };
     match played {
-        Err(error) => (Err(error.message), None, None, None),
+        Err(error) => (Err(error.message), None, None),
         Ok(receipt) => {
             let loaded = (stage == "load").then(|| Arc::new(to_value(&receipt)));
-            let id = fired(&receipt);
-            (Ok(to_value(&receipt)), Some((path, sequence)), id, loaded)
+            (Ok(to_value(&receipt)), Some((path, sequence)), loaded)
         }
     }
 }
@@ -295,10 +292,11 @@ fn world_instance(instance: &str) -> String { format!("{instance}_world") }
 // ---------------------------------------------------------------- the desk
 /// A plugin run's use of the board: its name, each pulse document as its first play read it (every
 /// later stage plays that pulse, never the file again: a run plays the pulse it began with), each
-/// of those whose file it has said changed meanwhile (said once), the FIRE it sent last, the
-/// program its `load` stage put on the board, its `pulse_run`s still on the lane, and whether it has ended.
+/// of those whose file it has said changed meanwhile (said once), the FIRE it sent last (its number,
+/// `zlc_pulse::board::Fired`: the board may not have answered it), the program its `load` stage put
+/// on the board, its `pulse_run`s still on the lane, and whether it has ended.
 #[derive(Default)]
-struct RunUse { name: String, pinned: BTreeMap<PathBuf, Arc<Sequence>>, told: BTreeSet<PathBuf>, fire: Option<u32>, loaded: Option<Arc<Value>>,
+struct RunUse { name: String, pinned: BTreeMap<PathBuf, Arc<Sequence>>, told: BTreeSet<PathBuf>, fire: Option<u64>, loaded: Option<Arc<Value>>,
                 in_flight: usize, ended: bool }
 
 /// What the window last stated of the workbench's runs, by their node's plugin instance: each
@@ -610,11 +608,15 @@ impl PulseDesk {
             }
             let descriptor = native.as_ref().map(|(request, handle)| json!({"handle": handle, "outer_index": request.outer_index}));
             let mismatch = stage == "fire" && loaded.as_ref().and_then(|value| value.get("native_scan")) != descriptor.as_ref();
-            let (mut result, pin, fired, mut loaded) = if mismatch {
-                (Err("stage fire must use the native scan handle and outer point accepted by stage load".into()), None, None, None)
+            let last = || board.last_fire().map(|last| last.number);
+            let before = last();
+            let (mut result, pin, mut loaded) = if mismatch {
+                (Err("stage fire must use the native scan handle and outer point accepted by stage load".into()), None, None)
             } else {
                 play(&board, &stage, &document, pinned.as_ref(), loaded.as_deref(), &values, scan.as_ref(), native.as_ref().map(|(request, _)| request), runs, sweeps)
             };
+            // The FIRE it has sent, whether or not that has come to anything: every FIRE goes by this lane.
+            let fired = last().filter(|number| Some(*number) != before);
             // The file is looked at only to say, once, that it no longer holds the pulse the run plays.
             let changed = stage != "fire" && !told
                 && pinned.as_ref().is_some_and(|pinned| !matches!(read_document(&document), Ok((_, read)) if read == **pinned));
@@ -666,7 +668,7 @@ impl PulseDesk {
     fn editor_played(&self, path: &str) { if !path.is_empty() { lock(&self.0.played).insert(zlc_pulse::codec::absolute(Path::new(path))); } }
 
     /// What one of a run's `pulse_run`s left it holding; a run that ended meanwhile is let go once its last is in.
-    fn played(&self, hosted: &str, pinned: Option<(PathBuf, Arc<Sequence>)>, fired: Option<u32>, loaded: Option<Arc<Value>>) {
+    fn played(&self, hosted: &str, pinned: Option<(PathBuf, Arc<Sequence>)>, fired: Option<u64>, loaded: Option<Arc<Value>>) {
         let settle = {
             let mut runs = lock(&self.0.runs);
             let used = runs.entry(hosted.to_owned()).or_default();
@@ -780,13 +782,13 @@ impl PulseDesk {
     fn settle(&self, hosted: &str) {
         let Some(used) = lock(&self.0.runs).remove(hosted) else { return };
         let (board, instance) = { let held = lock(&self.0.held); (held.board.clone(), held.device.as_ref().map(|device| device.instance.clone())) };
-        let (Some(fire), Some(board)) = (used.fire, board) else { return };
-        if !board.last_fire().is_some_and(|(last, fate)| last == fire && !fate.over()) { return; }
+        let Some(board) = board else { return };
+        let Some(fire) = board.last_fire().filter(|last| Some(last.number) == used.fire && !last.fate.over()).map(|last| last.name()) else { return };
         let (desk, run) = (self.clone(), used.name);
         self.0.safe.run(move || {
             let outcome = match board.safe() {
-                Ok(_) => format!("ZLC SAFE after {run}: it ended with FIRE {fire} unreported"),
-                Err(error) => format!("ZLC SAFE FAILED after {run} ended with FIRE {fire} unreported: {}", error.message),
+                Ok(_) => format!("ZLC SAFE after {run}: when it ended, {fire} was not known to be over"),
+                Err(error) => format!("ZLC SAFE FAILED after {run}: when it ended, {fire} was not known to be over: {}", error.message),
             };
             if let Some((instance, line)) = instance.zip(narration(&outcome)) { (desk.0.post)(PulseEvent::Log { instance, line }); }
         });
@@ -1777,14 +1779,15 @@ mod tests {
 
     /// A pulse host with the virtual board as the apparatus' sequencer, its lanes' events in a
     /// channel (nobody turns the window's loop unless a test does), and a pulse document of its own.
-    fn host(name: &str) -> (PulseHost, Receiver<PulseEvent>, PathBuf) {
+    fn host(name: &str) -> (PulseHost, Receiver<PulseEvent>, PathBuf) { host_of(name, Board::virtual_board(None).unwrap()) }
+
+    fn host_of(name: &str, board: Arc<Board>) -> (PulseHost, Receiver<PulseEvent>, PathBuf) {
         let folder = std::env::temp_dir().join(format!("zlc_pulse_host_{}_{name}", std::process::id()));
         std::fs::create_dir_all(folder.join("pulses")).unwrap();
         let (sender, events) = channel();
         let sender = Mutex::new(sender);
         let post: Post = Arc::new(move |event| { let _ = sender.lock().unwrap().send(event); });
         let mut host = PulseHost::new(PulseDesk::new(post.clone()), post, SafeActions::new(), None, &folder.join("pulses"));
-        let board = Board::virtual_board(None).unwrap();
         host.device_opened("sequencer", "sequencer", Ok((board, None))).unwrap();
         let document = folder.join("pulses").join("shot.json");
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../zlc-pulse/tests/pulses/imaging_template.json"), &document).unwrap();
@@ -1827,7 +1830,7 @@ mod tests {
         let (mut host, events, document) = host("outcomes");
         ask(&mut host, &events, "pulse_open", json!({"path": document.display().to_string(), "discard_changes": true}), None).unwrap();
         let said = ask(&mut host, &events, "pulse_fire", json!({}), None).unwrap();
-        assert_eq!((&said["until_stop"], board(&host).last_fire()), (&json!(true), Some((said["command_id"].as_u64().unwrap() as u32, Fate::Playing))));
+        assert_eq!((&said["until_stop"], last_fire(&host)), (&json!(true), Some((said["command_id"].as_u64().unwrap() as u32, Fate::Playing))));
         assert_eq!(ask(&mut host, &events, "pulse_stop", json!({}), None), Ok(json!({"stopped": true})));
         let synced = ask(&mut host, &events, "pulse_sync", json!({}), None).unwrap();
         assert!(synced["report"].as_str().is_some_and(|said| said.starts_with("Synced from the board")), "{synced}");
@@ -1887,6 +1890,9 @@ mod tests {
 
     fn board(host: &PulseHost) -> Arc<Board> { host.editor.board().unwrap().clone() }
 
+    /// The board's last FIRE, by the command id it was answered with, and what became of it.
+    fn last_fire(host: &PulseHost) -> Option<(u32, Fate)> { board(host).last_fire().map(|last| (last.command_id.expect("answered"), last.fate)) }
+
     /// A diagnostics archive carries the pulse documents the board played this session, as files, and
     /// the pulse it holds now, as it holds it.
     #[test]
@@ -1917,7 +1923,7 @@ mod tests {
         run_asks(&host, "scan#1", "pulse_wait_done", json!({"command_id": id, "timeout_seconds": 30})).unwrap();
         let id = run_asks(&host, "scan#1", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap() as u32;
         assert!(run_asks(&host, "scan#1", "pulse_stop", json!({})).unwrap()["status"].is_u64());
-        assert_eq!(board(&host).last_fire(), Some((id, Fate::Safed)));
+        assert_eq!(last_fire(&host), Some((id, Fate::Safed)));
         let notices: Vec<PulseEvent> = events.try_iter().collect();
         assert_eq!(notices.iter().filter(|event| matches!(event, PulseEvent::Touched)).count(), 1, "one notice until the window takes it");
         assert!(!notices.iter().any(|event| matches!(event, PulseEvent::Reply { .. })), "a run's answer never passes the window");
@@ -2035,14 +2041,58 @@ mod tests {
         let (host, events, document) = host("ended");
         claim(&host, &["scan#1"]);
         let id = run_asks(&host, "scan#1", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap() as u32;
-        assert_eq!(board(&host).last_fire(), Some((id, Fate::Playing)), "still running");
+        assert_eq!(last_fire(&host), Some((id, Fate::Playing)), "still running");
         let finished = HostEvent::RunFinished { instance: "scan#1".into(), run: "scan#1".into(), outcome: "failed".into(), result: Value::Null,
                                                 error: None, generation: None };
         assert!(host.desk.hears(finished).is_some(), "the window still hears a run's end");
         loop {
             if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after scan#1"), "{line}"); break; }
         }
-        assert_eq!(board(&host).last_fire(), Some((id, Fate::Safed)));
+        assert_eq!(last_fire(&host), Some((id, Fate::Safed)));
+    }
+
+    /// A FIRE the board has not answered is the run's as any other: what may play of it when the run ends is made SAFE.
+    #[test]
+    fn a_run_ended_with_an_unanswered_fire_leaves_the_board_safe() {
+        use std::time::Instant;
+        use zlc_pulse::transport::{Event, MemoryRegisterTransport, RegisterTransport};
+        type Reply<T> = zlc_pulse::Result<T>;
+        /// A board in memory that carries out a FIRE and no SAFE while its answers to both are `lost`.
+        struct Line { board: MemoryRegisterTransport, lost: std::sync::atomic::AtomicBool }
+        impl RegisterTransport for Line {
+            fn start(&self) -> Reply<()> { self.board.start() }
+            fn close(&self) -> Reply<()> { self.board.close() }
+            fn write_words(&self, rows: &[(u32, u32)], stop: Option<&Event>, deadline: Option<Instant>) -> Reply<()> { self.board.write_words(rows, stop, deadline) }
+            fn read_words(&self, offset: u32, count: u32, stop: Option<&Event>, deadline: Option<Instant>) -> Reply<Vec<u32>> { self.board.read_words(offset, count, stop, deadline) }
+            fn command(&self, code: u32, id: u32, runs: u32, scans: u32, stop: Option<&Event>, deadline: Option<Instant>) -> Reply<(u32, u32)> {
+                let lost = self.lost.load(Ordering::SeqCst) && [zlc_pulse::wire::CMD_FIRE, zlc_pulse::wire::CMD_SAFE].contains(&code);
+                let answer = if lost && code == zlc_pulse::wire::CMD_SAFE { Ok((0, 0)) } else { self.board.command(code, id, runs, scans, stop, deadline) };
+                if lost { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Timeout, "no answer")) } else { answer }
+            }
+        }
+        let config = zlc_pulse::wire::require_streamer_config(&zlc_pulse::wire::load_streamer_config(None).unwrap().source.unwrap()).unwrap();
+        let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
+        let line = Arc::new(Line { board: MemoryRegisterTransport::new(&config.params, false, false).unwrap(), lost: false.into() });
+        let streamer = zlc_pulse::device::PulseStreamer::new(line.clone(), config.params, config.clock_hz, target).unwrap();
+        streamer.open().unwrap();
+        let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
+        server.start().unwrap();
+        let (host, events, document) = host_of("unanswered", Board::remote("127.0.0.1", server.address().port()).unwrap());
+        claim(&host, &["scan#1"]);
+        let staged = |stage: &str| { let mut run = played(&document, 0); run["stage"] = json!(stage); run_asks(&host, "scan#1", "pulse_run", run) };
+        staged("load").unwrap();
+        line.lost.store(true, Ordering::SeqCst);
+        let failed = staged("fire").unwrap_err();
+        assert!(failed.contains("no answer"), "{failed}");
+        assert_eq!((board(&host).playing(), line.board.status()), (Some(true), zlc_pulse::wire::STATUS_RUNNING));
+        line.lost.store(false, Ordering::SeqCst);
+        host.desk.hears(HostEvent::RunFinished { instance: "scan#1".into(), run: "scan#1".into(), outcome: "failed".into(), result: Value::Null, error: None, generation: None });
+        loop {
+            if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after scan#1"), "{line}"); break; }
+        }
+        assert_eq!((board(&host).playing(), line.board.status()), (Some(false), 0));
+        let mut host = host; host.shutdown();
+        server.close();
     }
 
     /// Closing the window does not wait for the board: its SAFE close runs on the SAFE lane, however
@@ -2166,7 +2216,7 @@ mod tests {
         assert!(line.ends_with(&format!("ZLC HELD BY {holder}: this application's commands to the board are refused until it is this application's again")), "{line}");
         let refusal = format!("the pulse board is held by {holder}: its pulse server gave that client the board, so this application sends it nothing -- \
                                open the device again to take it back here");
-        assert_eq!(board(&host).last_fire(), Some((id, Fate::Safed)), "the takeover SAFEd what this application played");
+        assert_eq!(last_fire(&host), Some((id, Fate::Safed)), "the takeover SAFEd what this application played");
         let refused = run_asks(&host, "scan#1", "pulse_run", played(&document, 1)).unwrap_err();
         assert!(refused.contains(&refusal) && !refused.contains("not open"), "not a connection error: {refused}");
         assert_eq!(run_asks(&host, "scan#1", "pulse_stop", json!({})).unwrap_err(), format!("the board did not go SAFE: {refusal}"));
@@ -2394,7 +2444,7 @@ mod tests {
         // Each FIRE is followed by its shots, as a camera it triggers would deliver them; the count each played.
         let (mut seen,mut ordinal,mut played,mut short)=(None,0,Vec::new(),Vec::new());
         let (outcome,result,error)=loop {
-            let fired=board(&pulse).last_fire().map(|(command,_)|command);
+            let fired=board(&pulse).last_fire().and_then(|last|last.command_id);
             if fired.is_some() && fired!=seen {
                 seen=fired;
                 let held=board(&pulse).applied().unwrap().unwrap().source.unwrap();
@@ -2523,7 +2573,7 @@ mod tests {
         let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 1}));
         let (outcome, result, error) = finished(&run, false);
         assert_eq!((outcome.as_str(), &result["status"]), ("completed", &json!("done")), "{error:?} {result}");
-        assert!(matches!(board(&pulse).last_fire(), Some((id, Fate::Reported(_))) if result["command_id"] == id), "{result}");
+        assert!(matches!(last_fire(&pulse), Some((id, Fate::Reported(_))) if result["command_id"] == id), "{result}");
         no_watch_left(&pulse);
         let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
         let (_, result, _) = finished(&run, true);
@@ -2546,7 +2596,7 @@ mod tests {
         let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
         let next = || plugin_events.recv_timeout(Duration::from_secs(30)).expect("a host event");
         while !matches!(next(), HostEvent::RunReady { run: id, .. } if id == run) {}
-        let (fire, fate) = board(&pulse).last_fire().unwrap();
+        let (fire, fate) = last_fire(&pulse).unwrap();
         assert_eq!(fate, Fate::Playing, "it plays");
         assert!(plugins.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
         let (over, outcome) = loop { if let HostEvent::RunFinished { run, outcome, .. } = next() { break (run, outcome); } };
@@ -2554,7 +2604,7 @@ mod tests {
         loop {
             if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after fire"), "{line}"); break; }
         }
-        assert_eq!(board(&pulse).last_fire(), Some((fire, Fate::Safed)));
+        assert_eq!(last_fire(&pulse), Some((fire, Fate::Safed)));
         no_watch_left(&pulse);
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }

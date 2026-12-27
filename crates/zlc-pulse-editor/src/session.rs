@@ -576,8 +576,8 @@ impl Editor {
 
     /// What became of the FIRE this editor sent last, while it is the board's last.
     fn own(&self) -> Option<Fate> {
-        let (command_id, fate) = self.link.board.as_ref()?.last_fire()?;
-        (self.link.fired == Some(command_id)).then_some(fate)
+        let last = self.link.board.as_ref()?.last_fire()?;
+        (last.command_id? == self.link.fired?).then_some(last.fate)
     }
 
     /// What the board does now; whether that changes what the window shows. A pulse of this editor's that failed is

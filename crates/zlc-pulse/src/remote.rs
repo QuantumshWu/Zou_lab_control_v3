@@ -10,12 +10,11 @@
 //! Whoever embeds the server hears each change of the owner
 //! ([`PulseRemoteServer::on_owner`]): the application that started it learns so
 //! when another client took its board, and when it let it go.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::codec::{sequence_from_tree, sequence_to_tree, target_from_tree, target_to_tree};
@@ -728,8 +727,11 @@ impl ServerShared {
             let response = match outcome {
                 Ok(result) => Json::object(vec![("id", id.clone()), ("ok", Json::Bool(true)), ("result", result)]),
                 Err(error) => {
-                    server_log("RPC ERROR", Some(&client), &format!("request_id={} method={method} error_type={} error={:?}", id.compact_text(),
-                                                                   error.kind.python_name(), error.message));
+                    // What became of a FIRE is written down when it happens; who waits for it asks again and again.
+                    if method != "wait_done" {
+                        server_log("RPC ERROR", Some(&client), &format!("request_id={} method={method} error_type={} error={:?}", id.compact_text(),
+                                                                       error.kind.python_name(), error.message));
+                    }
                     let (kind, message) = (error.kind.python_name(), error.message.clone());
                     Json::object(vec![("id", id.clone()), ("ok", Json::Bool(false)),
                                       ("error", Json::object(vec![("type", Json::str(kind)), ("message", Json::str(message))]))])
@@ -838,7 +840,6 @@ pub struct RemotePulseStreamer {
     request_timeout: Duration,
     connect_timeout: Duration,
     lane: Mutex<ClientLane>,
-    stopping: Mutex<HashSet<ThreadId>>,
     /// By which its server knows this client on every other connection, while it owns the board.
     token: Mutex<Option<String>>,
     config: ConfigHolder,
@@ -855,8 +856,7 @@ impl RemotePulseStreamer {
         Ok(RemotePulseStreamer { host: host.to_owned(), port, automatic_timeout: request_timeout.is_none(),
             request_timeout: request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT), connect_timeout,
             lane: Mutex::new(ClientLane { stream: None, request_id: 0, fired: None, description: None, loaded: None, ended: None }),
-            stopping: Mutex::new(HashSet::new()), token: Mutex::new(None), config: ConfigHolder::default(),
-            local: Mutex::new(None), refusal: Mutex::new(None) })
+            token: Mutex::new(None), config: ConfigHolder::default(), local: Mutex::new(None), refusal: Mutex::new(None) })
     }
 
     fn lane(&self) -> MutexGuard<'_, ClientLane> { self.lane.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -1053,7 +1053,11 @@ impl RemotePulseStreamer {
         Ok(())
     }
 
-    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
+    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> { Ok(self.fire_announcing(run_repeats, scan_repeats, || Ok(()))?.0) }
+
+    /// [`Self::fire`], and the command id the board has answered it with; `sending` is called when nothing is left but to
+    /// send the FIRE: an error of it keeps it back.
+    pub(crate) fn fire_announcing(&self, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<(AppliedState, u32)> {
         let mut lane = self.lane();
         if lane.loaded.is_none() {
             let applied = self.call_locked(&mut lane, "applied", Json::Object(vec![]))?;
@@ -1065,10 +1069,8 @@ impl RemotePulseStreamer {
             let same = match (&source, &applied.source) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
             if !same { self.load_locked(&mut lane, program, source, applied.authored_source.clone(), applied.rows.clone())?; }
         }
-        if !self.stopping.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
-            return Err(Error::new(Kind::Runtime, "a Stop arrived while this FIRE was being prepared; it was not sent"));
-        }
         self.ready(&lane)?;
+        sending()?;
         lane.fired = self.token().clone().map(|token| (token, None));
         let receipt = match self.call_locked(&mut lane, "fire", Json::object(vec![("run_repeats", Json::Int(run_repeats.into())),
                                                                                ("scan_repeats", Json::Int(scan_repeats.into()))])) {
@@ -1082,7 +1084,7 @@ impl RemotePulseStreamer {
         if let Some((_, answered)) = &mut lane.fired { *answered = Some(command_id as u32); }
         let applied = lane.loaded.as_ref().ok_or_else(|| Error::new(Kind::Runtime, "no application is loaded"))?.with_repeats(run_repeats, scan_repeats)?;
         lane.loaded = Some(applied.clone());
-        Ok(applied)
+        Ok((applied, command_id as u32))
     }
 
     /// Await the end of the FIRE this client sent last (`command_id`: if that is the one), answered or not, on connections
@@ -1129,9 +1131,6 @@ impl RemotePulseStreamer {
         }
     }
 
-    /// The command id of the FIRE this client sent last, once it has been answered.
-    pub fn fire_command_id(&self) -> Option<u32> { self.lane().fired.as_ref().and_then(|(_, command_id)| *command_id) }
-
     pub fn cursor(&self) -> Result<Option<u32>> {
         let mut lane = self.lane();
         let value = self.call_locked(&mut lane, "cursor", Json::Object(vec![]))?;
@@ -1141,19 +1140,8 @@ impl RemotePulseStreamer {
     /// Stop now. When another thread holds the command lane, the intent goes to
     /// the server's cancel lane first; the readback comes from the lane after.
     pub fn safe(&self) -> Result<SafeReadback> {
-        if let Ok(mut lane) = self.lane.try_lock() {
-            return safe_from_remote(&self.call_locked(&mut lane, "safe", Json::Object(vec![]))?);
-        }
-        let caller = std::thread::current().id();
-        self.stopping.lock().unwrap_or_else(|p| p.into_inner()).insert(caller);
-        self.cancel_pending();
-        let result = (|| {
-            let mut lane = self.lane();
-            self.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
-            safe_from_remote(&self.call_locked(&mut lane, "safe", Json::Object(vec![]))?)
-        })();
-        self.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
-        result
+        let mut lane = self.lane.try_lock().unwrap_or_else(|_| { self.cancel_pending(); self.lane() });
+        safe_from_remote(&self.call_locked(&mut lane, "safe", Json::Object(vec![]))?)
     }
 
     fn cancel_pending(&self) {
