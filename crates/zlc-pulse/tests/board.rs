@@ -145,39 +145,67 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     board.close().unwrap();
 }
 
-/// A way to the server at `port` that can be cut: its own port, and the cut.
-fn way(port: u16) -> (u16, impl FnOnce()) {
+/// A board in memory on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it
+/// that can be cut: its port, and the cut. Of the server's answers the first with `lost` in it does not arrive: its
+/// connection ends instead.
+fn served(plays: bool, lost: Option<&'static str>) -> (zlc_pulse::remote::PulseRemoteServer, u16, impl FnOnce()) {
+    use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let own = listener.local_addr().unwrap().port();
-    let ends = Arc::new(Mutex::new(Some(Vec::<TcpStream>::new())));
-    let open = ends.clone();
-    std::thread::spawn(move || for near in listener.incoming().flatten() {
-        let mut open = open.lock().unwrap();
-        let Some(ends) = open.as_mut() else { return };
-        let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        for (from, to) in [(&near, &far), (&far, &near)] {
-            let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
-            std::thread::spawn(move || { let _ = std::io::copy(&mut from, &mut to); let _ = to.shutdown(Shutdown::Both); });
-        }
-        ends.extend([near, far]);
-    });
-    (own, move || for end in ends.lock().unwrap().take().unwrap() { let _ = end.shutdown(Shutdown::Both); })
-}
-
-/// Of a board on a server: a pulse is over once another client has the board, whose server stopped it first. One whose
-/// server can no longer be reached may still play, and a Stop that does not reach the board says nothing else.
-#[test]
-fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let found = zlc_pulse::wire::load_streamer_config(None).unwrap();
     let config = zlc_pulse::wire::require_streamer_config(found.source.as_ref().unwrap()).unwrap();
     let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
-    let memory = Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&config.params, false, false).unwrap());
+    let memory = Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&config.params, plays, false).unwrap());
     let streamer = zlc_pulse::device::PulseStreamer::new(memory, config.params, config.clock_hz, target).unwrap();
     streamer.open().unwrap();
     let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
     server.start().unwrap();
-    let (port, cut) = way(server.address().port());
+    let port = server.address().port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let own = listener.local_addr().unwrap().port();
+    let ends = Arc::new(Mutex::new(Some(Vec::<TcpStream>::new())));
+    let (open, gone) = (ends.clone(), Arc::new(AtomicBool::new(false)));
+    std::thread::spawn(move || for near in listener.incoming().flatten() {
+        let mut open = open.lock().unwrap();
+        let Some(ends) = open.as_mut() else { return };
+        let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        for (from, to, lost) in [(&near, &far, None), (&far, &near, lost)] {
+            let (mut from, mut to, gone) = (from.try_clone().unwrap(), to.try_clone().unwrap(), gone.clone());
+            std::thread::spawn(move || {
+                let mut bytes = vec![0; 1 << 16];
+                while let Ok(count @ 1..) = from.read(&mut bytes) {
+                    let said = String::from_utf8_lossy(&bytes[..count]);
+                    if lost.is_some_and(|lost| said.contains(lost)) && !gone.swap(true, Ordering::SeqCst) { break; }
+                    if to.write_all(&bytes[..count]).is_err() { break; }
+                }
+                for end in [from, to] { let _ = end.shutdown(Shutdown::Both); }
+            });
+        }
+        ends.extend([near, far]);
+    });
+    (server, own, move || for end in ends.lock().unwrap().take().unwrap() { let _ = end.shutdown(Shutdown::Both); })
+}
+
+/// A pulse whose report is lost on the way here has ended all the same: the board still says how.
+#[test]
+fn a_pulse_whose_report_is_lost_is_known_to_have_ended() {
+    let (mut server, port, _cut) = served(true, Some("DoneReport"));
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let id = command_id(&run_document(&board, &pulses().join("imaging_template.json"), &[], None, 1, 1).unwrap());
+    let report = board.wait_report(id, Some(Duration::from_secs(10))).unwrap().expect("how it ended");
+    assert_eq!((report.outcome(), report.failure(), report.command_id, board.playing()), ("done", None, id, Some(false)));
+    assert!(server.streamer().wait_done(Some(Duration::ZERO), Some(id)).unwrap().is_none(), "its server had given its report, once");
+    assert_eq!(report.command_seconds, 0.0, "and this is not that report");
+    board.close().unwrap();
+    server.close();
+}
+
+/// Of a board on a server: a pulse is over once another client has the board, whose server stopped it first. One whose
+/// server can no longer be reached may still play: a Stop that does not reach the board says nothing else, and nothing
+/// new is sent to it.
+#[test]
+fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
+    let (mut server, port, cut) = served(false, None);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
@@ -193,9 +221,11 @@ fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
     let second = fire();
     cut();
     let report = board.wait_report(second, Some(Duration::from_secs(10))).unwrap().expect("what is known of it");
-    assert_eq!((done_json(Some(&report)).get("status").and_then(Json::as_str), report.ended(), board.playing()), (Some("unread"), false, None), "{}", report.fault());
+    assert_eq!((done_json(Some(&report)).get("status").and_then(Json::as_str), report.ended(), board.playing()), (Some("unread"), false, Some(true)), "{}", report.fault());
     board.safe().unwrap_err();
     assert_eq!(board.last_fire(), Some((second, Fate::Reported(report))));
+    let refused = run_document(&board, &document, &[], None, 0, 1).unwrap_err().message;
+    assert!(refused.contains(&format!("FIRE {second} could not be followed to its end and may still play: ")), "{refused}");
     server.close();
 }
 
@@ -260,6 +290,7 @@ fn the_board_says_when_a_lane_rises_in_each_shot_and_which_play_that_is() {
     let board = Board::virtual_board(None).unwrap();
     let lanes = board.trigger_lanes();
     assert!(!lanes.is_empty(), "the target's digital ports");
+    assert!(board.trigger_schedule("ch99").unwrap_err().message.contains("no trigger lane 'ch99'"), "whether or not anything is held");
     let nothing = board.trigger_schedule(&lanes[0].0).unwrap();
     assert_eq!((nothing.get("state").and_then(Json::as_str), nothing.get("points").and_then(Json::as_array).map(|points| points.len())), (Some("none"), Some(0)));
     assert_eq!(board.trigger_counts().unwrap().1, None, "nothing held: no count");

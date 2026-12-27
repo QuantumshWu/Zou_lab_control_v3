@@ -66,13 +66,34 @@ impl DoneReport {
 
     pub fn link_error(&self) -> bool { self.status & STATUS_LINK_ERROR != 0 }
 
-    /// Whether the board itself said that it is over: one whose end could not be read may still play.
-    pub fn ended(&self) -> bool { self.status & (STATUS_DONE | STATUS_ERROR | STATUS_UNDERFLOW) != 0 }
+    /// How it ended, in a word: `done`, `underflow`, `error`; or `unread`: it could not be followed to its end. The board
+    /// said nothing of a failure then, and it may still play.
+    pub fn outcome(&self) -> &'static str {
+        if self.status & STATUS_UNDERFLOW != 0 || self.underflow { "underflow" } else if self.status & STATUS_ERROR != 0 { "error" }
+        else if self.status & STATUS_DONE != 0 { "done" } else { "unread" }
+    }
 
-    /// What is known of a FIRE that could not be followed to its end, `waited` after it was sent, and `why`.
-    pub fn unread(command_id: u32, waited: Duration, why: String) -> DoneReport {
-        DoneReport { status: STATUS_RUNNING, cursor: None, underflow: false, elapsed_seconds: waited.as_secs_f64(), command_id, observer_error: why,
-                     poll_failures: 0, resent_frames: 0, command_seconds: 0.0, report_delay_seconds: 0.0 }
+    /// Whether the board itself said that it is over.
+    pub fn ended(&self) -> bool { self.outcome() != "unread" }
+
+    /// What there is to say of it, after its name, unless it played as it should.
+    pub fn failure(&self) -> Option<String> {
+        match self.outcome() {
+            "done" => None,
+            "unread" => Some(format!("could not be followed to its end and may still play: {}", self.fault())),
+            _ => Some(format!("failed: {}", self.fault())),
+        }
+    }
+
+    /// What is known of a FIRE that did not report, `waited` after it was sent: how its board says that it ended (`said`,
+    /// a snapshot), or else `why` it could not be followed there.
+    pub fn without(command_id: u32, waited: Duration, said: &Json, why: String) -> DoneReport {
+        let word = |key: &str| said.get(key).and_then(Json::as_int).map(|word| word as u32);
+        let mut report = DoneReport { status: word("status").unwrap_or(STATUS_RUNNING), cursor: word("cursor"),
+            underflow: said.get("underflow").and_then(Json::as_bool) == Some(true), elapsed_seconds: waited.as_secs_f64(), command_id,
+            observer_error: String::new(), poll_failures: 0, resent_frames: 0, command_seconds: 0.0, report_delay_seconds: 0.0 };
+        if !report.ended() { report.observer_error = why; }
+        report
     }
 }
 

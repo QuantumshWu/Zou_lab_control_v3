@@ -155,19 +155,26 @@ came out (`Editor::take_settled`): `pulse_fire` `{command_id, until_stop}`,
 The board itself waits for the end of every FIRE it sends, and keeps what became
 of the last one (`Board::last_fire`: playing, its report, or made safe). The
 device gives a report once; `Board::follow`, on a thread that is there before the
-FIRE is sent, is the only one that asks for it. So a FIRE is over when it has
-ended, whether or not anybody asked: its schedule says so, the window is told, and
-the next LOAD or FIRE is taken; while it plays they are refused with a sentence
-naming it. Whoever asks (`pulse_wait_done`, a run's watch of it, the editor for
-the finite pulse it fired) is told the same, as often as it asks. `get_state`'s
-`pulse.running` is this (`Board::playing`): true from when a play is answered.
+FIRE is sent, is the only one that asks for it, and where a report is lost on its
+way from a pulse server it is made from what the board says of the FIRE's end.
+
+A FIRE plays until it is known to be over, and only the board says that, everywhere
+the same (`Board::playing`): `get_state`'s `pulse.running`, the schedule's `state`,
+the editor's lamp, the refusal of the next LOAD or FIRE with a sentence naming it.
+So it is over when it has ended, whether or not anybody asked. Each change is told
+(`Board::on_change`), and whoever asks (`pulse_wait_done`, a run's watch of it) is
+told the same, as often as it asks. The editor hears so how its own pulse ended, one
+without end too: it says a failure and makes the board safe.
 
 Refused, never waited on: a FIRE that was made safe (Stop, stop_all, a SAFE
 elsewhere on a remote board), one that is not the board's last, one this board
 never sent. A waiter blocked on a FIRE that Stop ends is answered at once. A FIRE
 whose board could not be read to its end, or did not go safe when it was stopped, has
 the report `status: unread`, with why in `fault`: nothing was said of a failure, and
-it may still play.
+it may still play. Nothing new is sent to that board until it has been made safe or
+connected again; it no longer keeps the editor's hold on the sequencer, so that it can
+be reconnected. A LOAD or a FIRE that fails leaves the board safe (`Board::cleared`),
+and says so where it did not.
 
 ## SAFE
 

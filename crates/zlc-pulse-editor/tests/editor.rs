@@ -1,6 +1,6 @@
 //! The Pulse Editor's flows end to end on the virtual board, with the host's
-//! lanes run in line: author, save, reopen; connect; On Pulse, Stop; a
-//! finite run's completion; a scan table and Hold; Value Config. No hardware.
+//! lanes run in line: author, save, reopen; connect; On Pulse, Stop; how a
+//! pulse ended; a scan table and Hold; Value Config. No hardware.
 use serde_json::{Map, Value, json};
 use zlc_pulse_editor::editor::{Deployed, Editor};
 use zlc_pulse::board::{Board, Fate};
@@ -16,12 +16,20 @@ fn settle(editor: &mut Editor) {
         for job in jobs {
             let outcome = match job {
                 Job::Device { work, done } => { let outcome = work(); done.set(); outcome }
-                Job::Safe { work } | Job::Completion { work } => work(),
+                Job::Safe { work } => work(),
                 Job::Program { source, fields } => Outcome::Program { source, fields, table: Err("no interpreter in this test".into()) },
             };
             editor.deliver(outcome);
         }
     }
+}
+
+/// As the host does when the board tells that what it played last is over, or lost.
+fn ended(editor: &mut Editor) {
+    let board = editor.board().unwrap().clone();
+    let _ = board.wait_report(board.last_fire().unwrap().0, None);
+    editor.board_touched();
+    settle(editor);
 }
 
 /// As the host does: the files a command wrote put on the disk, then its answer settled.
@@ -93,11 +101,12 @@ fn author_save_reopen_connect_fire_and_stop() {
     assert_eq!(state["summary"], "Stopped");
     assert_eq!(state["status"], "dirty-ready");
 
-    // Finite: two runs, then the completion wait reports.
+    // Finite: two runs, then the board tells that they are over.
     command(&mut editor, "pulse_edit", json!({"edit": "run_repeats", "repeats": 2}));
     command(&mut editor, "pulse_fire", json!({}));
+    ended(&mut editor);
     let state = editor.state();
-    assert_eq!(state["board"]["firing"], false, "the completion lane waited the two runs out");
+    assert_eq!(state["board"]["firing"], false, "its two runs are played out");
     assert!(state["message"].is_null() || state["message"]["kind"] != "warning" || state["message"]["text"] != "", "{}", state["message"]);
     command(&mut editor, "pulse_connect", json!({"mode": "offline"}));
     assert_eq!(editor.state()["connection"]["status"], "edit only");
@@ -196,6 +205,48 @@ fn a_stop_superseding_on_pulse_ends_its_busy_and_fires_nothing() {
     assert_eq!(board.last_fire(), Some((first, Fate::Safed)), "the superseded On Pulse fired nothing");
     command(&mut editor, "pulse_sync", json!({}));
     assert!(editor.state()["busy"].is_null());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// How its pulse ended the board tells the editor, whether it was to end or not: a failure is said, and the board made
+/// safe. A pulse that can no longer be followed is said, still taken to play, and holds nobody off the board.
+#[test]
+fn a_pulse_that_fails_or_is_lost_is_told() {
+    struct Broken;
+    impl zlc_pulse::board::World for Broken {
+        fn play_run(&self, _timeline: &zlc_pulse::json::Json, _stop: &std::sync::Arc<zlc_pulse::transport::Event>) -> zlc_pulse::Result<()> {
+            Err(zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, "the simulation is gone"))
+        }
+    }
+    let said = |editor: &mut Editor| { let state = editor.state(); (state["message"]["kind"].clone(), state["message"]["text"].as_str().unwrap_or("").to_owned()) };
+    let (folder, mut editor) = connected("lost_pulse");
+    editor.board().unwrap().set_world(Some(std::sync::Arc::new(Broken)));
+    for repeats in [1, 0] {
+        command(&mut editor, "pulse_edit", json!({"edit": "run_repeats", "repeats": repeats}));
+        command(&mut editor, "pulse_fire", json!({}));
+        ended(&mut editor);
+        let (kind, text) = said(&mut editor);
+        assert!(kind == "warning" && text.starts_with("The pulse failed: ") && text.contains("the simulation is gone"), "{repeats}: {kind} {text}");
+        let state = editor.state();
+        assert_eq!((&state["board"]["firing"], &state["summary"], editor.drives()), (&json!(false), &json!("Stopped"), false), "{repeats}");
+    }
+    // The board of a server that goes away while it plays.
+    let board = Board::virtual_board(None).unwrap();
+    let geometry = board.description().geometry;
+    let memory = std::sync::Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&geometry, false, false).unwrap());
+    let streamer = zlc_pulse::device::PulseStreamer::new(memory, geometry, board.description().clock_hz, board.description().target.clone()).unwrap();
+    streamer.open().unwrap();
+    let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
+    server.start().unwrap();
+    command(&mut editor, "pulse_connect", json!({"mode": "remote", "endpoint": server.address().to_string()}));
+    command(&mut editor, "pulse_fire", json!({}));
+    assert!(editor.drives(), "its pulse plays");
+    server.close();
+    ended(&mut editor);
+    let (kind, text) = said(&mut editor);
+    assert!(kind == "warning" && text.starts_with("The pulse could not be followed to its end and may still play: "), "{kind} {text}");
+    let state = editor.state();
+    assert_eq!((&state["board"]["answering"], &state["control"]["running"], editor.drives()), (&json!(false), &json!(true), false));
     let _ = std::fs::remove_dir_all(&folder);
 }
 

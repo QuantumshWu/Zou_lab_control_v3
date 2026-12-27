@@ -4,11 +4,11 @@
 //! to the claims the window last stated, and the window hears only a coalesced notice that what it
 //! shows of the board may have changed. The editor lives on the window's turn ([`PulseHost`]); its
 //! jobs run on lanes off it (device: one at a time in order, the board's and the pulse files'; SAFE
-//! beside it; a finite run's completion wait; the operator's scan program in the science
-//! interpreter; the preview's drawing), its files are read ahead and written off it, and its view is
-//! made only when something it shows changed. The board's SAFE is one of Stop all's safe actions,
-//! and the sequencer apparatus devices (`sequencer.virtual|hardware|local`) are native: opening one
-//! attaches the board the editor and the runs share.
+//! beside it; the operator's scan program in the science interpreter; the preview's drawing), its
+//! files are read ahead and written off it, and its view is made only when something it shows
+//! changed. The board's SAFE is one of Stop all's safe actions, and the sequencer apparatus devices
+//! (`sequencer.virtual|hardware|local`) are native: opening one attaches the board the editor and
+//! the runs share.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -718,8 +718,10 @@ impl PulseDesk {
         let timeout = timeout_seconds.unwrap_or_default().0;
         let _ = std::thread::Builder::new().name("zlc-pulse-wait".into()).spawn(move || reply(match board.wait_report(id, Some(timeout)) {
             Ok(None) => Ok(json!({"timed_out": true})),
-            Ok(Some(report)) if report.fault().is_empty() => Ok(json!({"command_id": id, "elapsed_seconds": report.elapsed_seconds, "cursor": report.cursor})),
-            Ok(Some(report)) => Err(format!("FIRE {id} {}: {}", if report.ended() { "failed" } else { "could not be followed to its end and may still play" }, report.fault())),
+            Ok(Some(report)) => match report.failure() {
+                None => Ok(json!({"command_id": id, "elapsed_seconds": report.elapsed_seconds, "cursor": report.cursor})),
+                Some(failure) => Err(format!("FIRE {id} {failure}")),
+            },
             Err(error) => Err(error.message),
         }));
     }
@@ -905,7 +907,6 @@ impl PulseHost {
             match job {
                 Job::Device { work, done } => self.desk.device_lane().run(move || { let outcome = work(); done.set(); post(PulseEvent::Outcome(outcome)); }),
                 Job::Safe { work } => self.desk.safe_lane().run(move || post(PulseEvent::Outcome(work()))),
-                Job::Completion { work } => { let _ = std::thread::Builder::new().name("zlc-pulse-completion".into()).spawn(move || post(PulseEvent::Outcome(work()))); }
                 Job::Program { source, fields } => {
                     let python = self.python.clone();
                     self.program.run(move || {
