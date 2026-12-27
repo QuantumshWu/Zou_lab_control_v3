@@ -100,7 +100,7 @@ pub(crate) struct PanelStatus {
     pub message: Option<String>,
     pub derivation_error: Option<String>,
     /// Queued edits the arriving data refused (and a command's own edit
-    /// refused after them): said until the panel is changed again.
+    /// refused after them): said until the panel is changed again ([`edit::altered`]).
     pub edit_error: Option<String>,
     /// The edits made while the panel had no read.
     pub queue: Option<Queue>,
@@ -574,9 +574,8 @@ impl<R: DocumentRead> FigureDocument<R> {
         let Some(read) = read else {
             let previous = self.configurations.get(&key).cloned();
             let pointer = if action == "pointer" { vec![(command.clone(), at)] } else { Vec::new() };
-            let edit = Edit::of(&key, &binding, command, None, pointer)?;
-            let configured = self.configurations.contains_key(&key);
-            edit::defer(&key, self.status_mut(&key), configured, &binding, targets.get(&key), Some(edit.clone()))?;
+            let edit = Edit::of(&key, &binding, command, interaction_updates.clone(), pointer)?;
+            edit::defer(&key, self.status_mut(&key), previous.as_ref(), &binding, targets.get(&key), Some(edit.clone()))?;
             // The pending target shows the queued intent; it is never resolved.
             let mut target: ValueMap = match targets.get(&key).filter(|target| truthy_json(target)) {
                 Some(target) => Value::from_json(target).as_map().cloned().unwrap_or_default(),

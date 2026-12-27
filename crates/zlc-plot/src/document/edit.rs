@@ -7,7 +7,7 @@ use crate::configuration::error::{PlotError, Result};
 use crate::configuration::resolve::InteractionUpdates;
 use crate::configuration::value::{Value, ValueMap};
 
-use super::{json_key_error, truthy_json, Binding, PanelStatus};
+use super::{json_key_error, truthy_json, Binding, Configured, PanelStatus};
 
 /// The target fields a command states by value (main.rs also writes them
 /// into the target it sends).
@@ -79,9 +79,12 @@ impl Edit {
     }
 
     /// `_changes(edit)`.
-    pub fn changes(&self) -> bool {
+    pub fn changes(&self) -> bool { self.sets() || !self.pointer.is_empty() }
+
+    /// Whether anything of the panel is set by it; of a gesture to be replayed, by what was drawn of it.
+    fn sets(&self) -> bool {
         !self.target.is_empty() || self.semantic.as_ref().is_some_and(truthy_json) || self.parameters.as_ref().is_some_and(truthy_json)
-            || self.scope.is_some() || self.interaction.as_ref().is_some_and(|updates| !updates.recipe.is_empty()) || !self.pointer.is_empty()
+            || self.scope.is_some() || self.interaction.as_ref().is_some_and(|updates| !updates.recipe.is_empty())
     }
 
     pub fn source(&self) -> (String, i64) { (self.signal.clone(), self.window) }
@@ -151,12 +154,19 @@ impl Queue {
     }
 }
 
+/// Whether a panel that is `configured` so is changed, by another source or by what `edit` sets: what was refused of it
+/// before says nothing of it any more.
+pub(crate) fn altered(configured: Option<&Configured>, binding: &Binding, edit: Option<&Edit>) -> bool {
+    edit.is_some_and(Edit::sets) || configured.is_some_and(|held| (&held.signal, held.window) != (&binding.signal, binding.window))
+}
+
 /// `_defer`: queue `edit` until the panel has a read to resolve it on; a
 /// panel with no configuration yet also keeps its start.
-pub(crate) fn defer(key: &str, status: &mut PanelStatus, configured: bool, binding: &Binding, target: Option<&Json>, edit: Option<Edit>) -> Result<()> {
+pub(crate) fn defer(key: &str, status: &mut PanelStatus, configured: Option<&Configured>, binding: &Binding, target: Option<&Json>, edit: Option<Edit>) -> Result<()> {
+    if altered(configured, binding, edit.as_ref()) { status.edit_error = None; }
     let mut queue = match status.queue.take() {
         Some(queue) => queue,
-        None => Queue { start: if configured { None } else { Some(Edit::start(key, binding, target)?) }, edits: Vec::new() },
+        None => Queue { start: if configured.is_some() { None } else { Some(Edit::start(key, binding, target)?) }, edits: Vec::new() },
     };
     if let Some(edit) = edit { queue.push(edit); }
     if queue.start.is_some() || !queue.edits.is_empty() { status.queue = Some(queue); }

@@ -177,23 +177,41 @@ fn a_rolling_panel_frames_a_finite_run_by_its_records() {
 }
 
 /// A setting there were no data to judge by is judged by the first there are: the panel says it was refused over all it
-/// draws from then on, until it is changed again.
+/// draws from then on, until it is changed again, be that while it has no data. A pointer that passes over it changes nothing.
 #[test]
 fn what_the_first_data_refuse_is_said_until_the_panel_is_changed_again() {
     let (runtime, mut panel) = (Runtime::new(), Panel::new());
-    let inputs = |waiting: bool| json!([{"panel": P, "signal": "voltage", "kind": "curve", "window": 100, "epoch": 1, "waiting": waiting}]);
-    let sync = |waiting: bool| json!({"action": "sync_panels", "inputs": inputs(waiting), "targets": {P: {"semantic": {"kind": "curve"}, "size": "2x2"}}});
-    let configure = |semantic: Json| json!({"action": "configure", "panel": P, "inputs": inputs(true), "semantic": semantic});
-    panel.execute(sync(true), None);
-    panel.execute(configure(json!({"gone": 1})), None);
-    let mut read = stream(&runtime, SAMPLES, Some(100));
-    for _ in 0..3 {
-        let (shown, picture) = panel.execute(sync(false), Some(&read));
-        assert_eq!((shown["error"].as_str(), picture.is_some()), (Some("Not applied when data arrived: unknown semantic setting 'gone'"), true));
-        read = stream(&runtime, SAMPLES, Some(100));
+    let read = || stream(&runtime, SAMPLES, Some(100));
+    let inputs = |waiting: bool, window: usize| json!([{"panel": P, "signal": "voltage", "kind": "curve", "window": window, "epoch": 1, "waiting": waiting}]);
+    let sync = |waiting: bool, window: usize| json!({"action": "sync_panels", "inputs": inputs(waiting, window), "targets": {P: {"semantic": {"kind": "curve"}, "size": "2x2"}}});
+    let configure = |semantic: Json| json!({"action": "configure", "panel": P, "inputs": inputs(true, 100), "semantic": semantic});
+    let pointer = |shown: &Json, event: &str| {
+        let bounds: Vec<f64> = shown["axes"][0]["bounds"].as_array().unwrap().iter().map(|edge| edge.as_f64().unwrap()).collect();
+        json!({"action": "pointer", "event": event, "steps": 1.0, "panel": P, "inputs": inputs(true, 100), "axes": shown["axes"][0],
+            "x": (bounds[0] + bounds[2]) / 2.0, "y": (bounds[1] + bounds[3]) / 2.0})
+    };
+    let refused = Some("Not applied when data arrived: unknown semantic setting 'gone'");
+    panel.execute(sync(true, 100), None);
+    for change in ["a setting", "another window", "a setting for the next data", "a gesture"] {
+        assert!(panel.execute(configure(json!({"gone": 1})), None).0["error"].is_null(), "{change}: nothing has judged it yet");
+        let mut shown = Json::Null;
+        for _ in 0..3 {
+            let (row, picture) = panel.execute(sync(false, 100), Some(&read()));
+            assert_eq!((row["error"].as_str(), picture.is_some()), (refused, true), "{change}");
+            shown = row;
+        }
+        for (command, given) in [(sync(true, 100), None), (pointer(&shown, "move"), None), (sync(false, 100), Some(read()))] {
+            assert_eq!(panel.execute(command, given.as_ref()).0["error"].as_str(), refused, "{change}");
+        }
+        let (command, given) = match change {
+            "a setting" => (configure(json!({"reduction": "max"})), Some(read())),
+            "another window" => (sync(false, 50), Some(read())),
+            "a setting for the next data" => (configure(json!({"reduction": "mean"})), None),
+            _ => (pointer(&shown, "scroll"), None),
+        };
+        assert!(panel.execute(command, given.as_ref()).0["error"].is_null(), "{change}");
+        assert!(panel.execute(sync(false, 100), Some(&read())).0["error"].is_null(), "{change}");
     }
-    assert!(panel.execute(configure(json!({"reduction": "max"})), Some(&read)).0["error"].is_null());
-    assert!(panel.execute(sync(false), Some(&read)).0["error"].is_null());
 }
 
 #[test]

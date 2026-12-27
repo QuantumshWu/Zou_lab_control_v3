@@ -16,7 +16,7 @@ use crate::projection::Source;
 use crate::session::core::same_overlay;
 use crate::session::{DataPreparation, ImagePointOverlay, PlotInput, PlotSession, PreparedPlot, RgbaFront, SessionServices, SnapshotRef};
 
-use super::edit::{declared_start, Edit, Queue};
+use super::edit::{altered, declared_start, defer, Edit, Queue};
 use super::{axis_wire, fit_parameter_data, gesture_updates, json_key_error, lock, pointer_event, status_text, Binding, Configured,
             DocumentRead, Effect, FigureDocument, FitPublisher, PanelSource, PanelStatus, SessionHandle, Staged, StagedScene};
 
@@ -101,8 +101,7 @@ impl<R: DocumentRead> Panel<R> {
 
     /// `_defer`: queue `edit` until the panel has a read to resolve it on.
     pub(crate) fn defer(&mut self, binding: &Binding, target: Option<&Json>, edit: Option<Edit>) -> Result<()> {
-        let (configured, key) = (self.configured.is_some(), self.key.clone());
-        super::edit::defer(&key, self.status_mut(), configured, binding, target, edit)
+        defer(&self.key, self.status.get_or_insert_with(PanelStatus::default), self.configured.as_ref(), binding, target, edit)
     }
 
     /// `_resolve_configuration`: the command's own edit on `read`, after the
@@ -123,7 +122,7 @@ impl<R: DocumentRead> Panel<R> {
         if let Some(queue) = queue { return self.apply_queue(shared, binding, read, target, queue, own); }
         let schema = PlotSchema::new(read.source().schema.clone());
         let same_source = self.initial_overlay.is_some() || self.source.as_ref().is_some_and(|source| source.signal == binding.signal);
-        let altered = own.changes() || self.configured.as_ref().is_some_and(|previous| previous.signal != binding.signal);
+        let altered = altered(self.configured.as_ref(), binding, Some(&own));
         let candidate = match self.configured.clone() {
             None => {
                 let (start, mut kept) = declared_start(Edit::start(&self.key, binding, target)?, vec![own]);
@@ -131,8 +130,7 @@ impl<R: DocumentRead> Panel<R> {
                 let candidate = self.resolve_edit(shared, Some(schema.clone()), None, &start, same_source)?;
                 if own.changes() { self.resolve_edit(shared, Some(schema), Some(&candidate), &own, true)? } else { candidate }
             }
-            Some(previous) if !own.changes() && previous.signal == binding.signal && previous.window == binding.window
-                && previous.configuration.same_source == same_source
+            Some(previous) if !altered && previous.configuration.same_source == same_source
                 && self.read_overlay.as_ref().is_none_or(|overlay| same_overlay(&previous.configuration.image_overlay,
                     &overlay.clone().map(|overlay| overlay as OverlayHandle)))
                 && previous.configuration.schema.as_deref().is_some_and(|held| *held.dataset() == *schema.dataset()) => {
@@ -162,6 +160,7 @@ impl<R: DocumentRead> Panel<R> {
     fn apply_queue(&mut self, shared: &Shared<'_>, binding: &Binding, read: &R, target: Option<&Json>, mut queue: Queue, own: Edit) -> Result<Resolution> {
         enum Role { Start, Queued, Own }
         let previous = self.configured.clone();
+        let mut altered = altered(previous.as_ref(), binding, Some(&own));
         let mut candidate = previous.as_ref().map(|previous| previous.configuration.clone());
         let schema = PlotSchema::new(read.source().schema.clone());
         let shown_source = self.source.as_ref().map(|source| (source.signal.clone(), source.window));
@@ -217,6 +216,7 @@ impl<R: DocumentRead> Panel<R> {
                         gesture_updates(&before, &session.figure_recipe()?)
                     };
                     if !recipe.is_empty() {
+                        altered = true;
                         let gesture = Edit { interaction: Some(InteractionUpdates { recipe, ..Default::default() }), ..edit.clone() };
                         candidate = Some(self.resolve_edit(shared, Some(schema.clone()), candidate.as_ref(), &gesture, true)?);
                     }
@@ -258,7 +258,7 @@ impl<R: DocumentRead> Panel<R> {
         let errors: Vec<String> = rejected.into_iter().chain(failure.as_ref().map(status_text)).collect();
         let status = self.status_mut();
         status.error = None;
-        status.edit_error = (!errors.is_empty()).then(|| errors.join("; "));
+        if altered || !errors.is_empty() { status.edit_error = (!errors.is_empty()).then(|| errors.join("; ")); }
         status.authoring_pending = Some(false);
         status.message = None;
         Ok(Resolution { configuration: candidate, changed: true, shown: showing.map(|(_, _, packet)| packet), failure })
