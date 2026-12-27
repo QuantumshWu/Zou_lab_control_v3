@@ -5,7 +5,7 @@
 //! and completion path then run unchanged, and the call is answered when the
 //! instrument state reports that request settled. Queries are answered from the
 //! accepted state, the runtime and the last accepted front of each panel.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -133,10 +133,15 @@ pub fn parameters(command: &Value) -> Value {
     params
 }
 
-/// A pending remote command and what it acts on.
-/// `workbench`: the reply is the workbench's own result, not a panel summary.
+/// A pending remote command. `panel`: the one its reply tells of, which it names or makes (`makes`); a Figure opened
+/// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
 /// `save`: a `save`, whose files already there are a refusal.
-pub struct Pending { pub reply: Reply, pub panel: Option<String>, pub panels_before: BTreeSet<String>, pub workbench: bool, pub save: bool }
+pub struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool }
+
+/// The command, if it is a client's, makes `panel`: that one its reply tells of.
+pub fn makes(pending: &mut BTreeMap<u64, Pending>, command: &Value, panel: &str) {
+    if let Some(asked) = command["id"].as_u64().and_then(|request| pending.get_mut(&request)) { asked.panel = Some(panel.to_owned()); }
+}
 
 /// Things a client names: what one is, its section, the key it is named by there, and where its row says what the
 /// thing is and how it stands: its line in the list of everything.
@@ -245,14 +250,8 @@ fn has_panel(document: &Value, panel: &str) -> bool {
     named(&document["board"]["panels"], "panel") || named(&document["panels"], "id")
 }
 
-fn panel_ids<'a>(documents: impl IntoIterator<Item = &'a Value>) -> BTreeSet<String> {
-    documents.into_iter().flat_map(|document| document["panels"].as_array().into_iter().flatten()).filter_map(|row| row["id"].as_str().map(str::to_owned)).collect()
-}
-
-/// `viewers`: the open Figure Viewers' documents, whose panels a command may be for as well.
-pub fn pending(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)]) -> Pending {
-    Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned),
-        panels_before: panel_ids(std::iter::once(live).chain(viewers.iter().map(|(_, document)| *document))),
+pub fn pending(call: &RemoteCall) -> Pending {
+    Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
         save: call.name == "save" }
@@ -279,11 +278,8 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
         return;
     }
     // A Figure Viewer's document is told as its own section (viewer_message).
-    let document = accepted.get("viewer").unwrap_or(accepted);
-    let added: Vec<String> = panel_ids([document]).difference(&entry.panels_before).cloned().collect();
-    let shown = |id: &str| entry.panel.as_deref() == Some(id) || added.iter().any(|added| added == id);
-    let mut reply = json!({"panels": panels(document).iter().filter(|row| row["id"].as_str().is_some_and(shown)).map(rows::facts).collect::<Value>()});
-    if !added.is_empty() { reply["added_panels"] = json!(added); }
+    let of = |row: &&Value| entry.opens || entry.panel.as_deref().is_some_and(|panel| row["id"] == panel);
+    let mut reply = json!({"panels": panels(accepted.get("viewer").unwrap_or(accepted)).iter().filter(of).map(rows::facts).collect::<Value>()});
     if !accepted["result"].is_null() { reply["result"] = accepted["result"].clone(); }
     // A save answers with the files it wrote (the document's `saved`).
     if entry.save { reply["saved"] = accepted["saved"].clone(); }
@@ -454,7 +450,7 @@ mod tests {
 
     fn answer(save: bool, accepted: &Value) -> Result<Value, String> {
         let (reply, answers) = mpsc::channel();
-        let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, panels_before: BTreeSet::new(), workbench: false, save })]);
+        let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save })]);
         settle(accepted, &mut pending);
         answers.recv().unwrap().map(|output| output.json)
     }
@@ -653,18 +649,22 @@ mod tests {
     fn a_panel_commands_reply_says_what_its_panels_are() {
         let (mut live, figure) = held();
         live["request"] = json!(7);
-        live["result"] = Value::Null;
-        let call = |panel: &str| { let (reply, answers) = mpsc::channel(); (RemoteCall { origin: Origin::Remote("ai".into()), name: "configure".into(), params: json!({"panel": panel}), reply }, answers) };
-        let mut before = live.clone();
-        before["panels"].as_array_mut().unwrap().remove(1);
-        let (added, answers) = call("");
-        settle(&live, &mut BTreeMap::from([(7, pending(&added, &before, &[("figure-viewer-1".into(), &figure)]))]));
-        let reply = answers.recv().unwrap().unwrap().json;
-        assert_eq!((&reply["added_panels"], &reply["panels"][0]["name"], reply["panels"].as_array().unwrap().len(), reply.get("result")), (&json!(["panel-2"]), &json!("Traps"), 1, None), "{reply}");
-        // One of a Figure Viewer's is told from its document, which comes as a section of its own.
-        let (changed, answers) = call("figure-1-1");
-        settle(&json!({"request": 7, "viewer": figure}), &mut BTreeMap::from([(7, pending(&changed, &live, &[("figure-viewer-1".into(), &figure)]))]));
-        assert_eq!(answers.recv().unwrap().unwrap().json, json!({"panels": [{"id": "figure-1-1", "name": "data", "kind": "curve", "size": "2x2"}]}));
+        let answer = |name: &str, params: Value, new: Option<&str>, accepted: &Value| {
+            let (reply, answers) = mpsc::channel();
+            let mut asked = BTreeMap::from([(7, pending(&RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params, reply }))]);
+            if let Some(panel) = new { makes(&mut asked, &json!({"id": 7}), panel); }
+            settle(accepted, &mut asked);
+            answers.recv().unwrap().unwrap().json
+        };
+        // The panel it made and no other, whatever else came on the board meanwhile (a run's own preview); an Edit's copy, not the panel it is of.
+        let told = |reply: Value| reply["panels"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(told(answer("add_panel", json!({"kind": "curve"}), Some("panel-2"), &live)), ["panel-2"]);
+        assert_eq!(told(answer("edit_panel", json!({"panel": "panel-1"}), Some("edit-1"), &live)), ["edit-1"]);
+        // One of a Figure Viewer's is told from its document, which comes as a section of its own; what opens one, of all its panels.
+        let shown = json!([{"id": "figure-1-1", "name": "data", "kind": "curve", "size": "2x2"}]);
+        let viewer = json!({"request": 7, "viewer": figure});
+        assert_eq!(answer("configure", json!({"panel": "figure-1-1"}), None, &viewer), json!({"panels": shown}));
+        assert_eq!(answer("open", json!({"path": "a.npz"}), None, &viewer), json!({"panels": shown}));
     }
 
     /// A remote save onto files already there is refused, naming them and the flag; what it wrote is its reply.

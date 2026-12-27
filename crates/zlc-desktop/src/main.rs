@@ -1374,6 +1374,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if start.is_object() {
                             match viewers.get_mut(&document).filter(|_| in_viewer) { Some(viewer) => { viewer.targets.insert(panel.clone(), start); } None => { pending_targets.insert(panel.clone(), start); } }
                         }
+                        remote::makes(&mut remote_pending, &command, &panel);
                         command["panel"] = json!(panel);
                         command["action"] = json!("sync_panels");
                     }
@@ -1428,6 +1429,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // v2 Panel Edit: the panel held still on one read; Refresh snapshot takes its newest.
                         let named = command["panel"].as_str().ok_or("Name the panel")?;
                         let panel = named.strip_prefix(panels::EDIT_PREFIX).unwrap_or(named).to_owned();
+                        remote::makes(&mut remote_pending, &command, &panels::edit_of(&panel));
                         if in_viewer {
                             // v2 FigureViewer: a saved Figure's panel has the board's Edit page too (its own tab there).
                             let viewer = viewers.get_mut(&document).expect("open");
@@ -1970,7 +1972,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
                                 Ok(command) => {
-                                    remote_pending.insert(next_remote, remote::pending(&call, &accepted, &viewer_states(&viewers)));
+                                    remote_pending.insert(next_remote, remote::pending(&call));
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
                                 }
                                 Err(error) => answer(Err(error)),

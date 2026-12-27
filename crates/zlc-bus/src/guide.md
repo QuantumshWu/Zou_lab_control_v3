@@ -178,11 +178,11 @@ before Start. Configure the result panel and its fit before Start: the first swe
 ## plot
 
 `add_panel {signal, kind}` (`image`, `curve`, `histogram`, `rolling`, `facet_grid`, `point_map`; a blank panel without
-`signal`, bound later with `configure {binding: {signal}}`); its reply's `added_panels` names it.
-`get_state {panel}` has its `form`: `size_choices` and the `controls` of section `semantic` (`kind`, `cell_kind`,
-`reduction`, and one `fate:<domain>:<axis>` per data axis) and `display` (colormap, limits, bins, uncertainty,
-...). `configure {panel, semantic: {...}, parameters: {...}, size, binding: {window}}` sets them with exactly the
-values the controls list.
+`signal`, bound later with `configure {binding: {signal}}`). A panel command's reply is the panel's row, `panels[0]`:
+a new one's `id` is there. `get_state {panel}` has its `form`: `size_choices` and the `controls` of section
+`semantic` (`kind`, `cell_kind`, `reduction`, and one `fate:<domain>:<axis>` per data axis) and `display`
+(colormap, limits, bins, uncertainty, ...). `configure {panel, semantic: {...}, parameters: {...}, size,
+binding: {window}}` sets them with exactly the values the controls list.
 
 `point_map` colours sites by the selected signal's value in their recorded calibration geometry.
 Use the panel's axis controls to select or reduce extra dimensions.

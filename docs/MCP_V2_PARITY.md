@@ -68,7 +68,7 @@ v2, with the reason).
 | GUI owner 5 s answer limit. | A call is answered when it has settled, however long that takes: how long to wait is the client's. `list_experiments` answers meanwhile. | different: v3's turn does not block on device work |
 
 Replies made usable on the way (found by the end-to-end check): `get_fit` answers with the fit table itself
-(it was a panel summary with the table under `result`); panel commands name the panels they added
-(`added_panels`, v2 `panel.add` returned its id); `save` lists the files it wrote; a `wait` begun while the
+(it was a panel summary with the table under `result`); panel commands answer with the row of the panel they
+changed or made (v2 `panel.add` returned its id); `save` lists the files it wrote; a `wait` begun while the
 node's next run has not started (draft check, queued restart, a following processor) does not answer with the
 ended run the row still shows.
