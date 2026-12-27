@@ -1162,11 +1162,34 @@ impl Workbench {
         };
         let spec = descriptor.node();
         let Admission { mut checking, mut opening, mut issues } = Admission::default();
+        // The devices it needs, each opening, or what is wrong with it; and the ones it names itself.
+        let mut unmet = Vec::new();
+        for requirement in Self::active_requirements(descriptor, &node.draft.values) {
+            let options = self.device_options(&requirement.capability);
+            let key = node.draft.device_keys.get(&requirement.argument).map(String::as_str).unwrap_or("");
+            let coming = self.devices.iter().find(|(id, live)| (key.is_empty() || key == id.as_str()) && self.device_coming(id)
+                && self.catalog.get(&live.entry.type_id).is_some_and(|item| item.capabilities.contains(&requirement.capability)));
+            if let Some((id, _)) = coming.filter(|_| !options.iter().any(|(open, _)| open == key)) {
+                opening.push(format!("{} is still opening", self.device_role(id)));
+            } else if options.is_empty() {
+                unmet.push(format!("{} needs a {} and this apparatus has none open", descriptor.label(), requirement.capability));
+            } else if !options.iter().any(|(id, _)| id == key) {
+                let roles: Vec<&str> = options.iter().map(|(_, role)| role.as_str()).collect();
+                unmet.push(if key.is_empty() { format!("{} must be chosen: one of {}", requirement.argument, roles.join(", ")) }
+                    else { format!("{} is not an open {}; choose one of {}", self.device_role(key), requirement.capability, roles.join(", ")) });
+            }
+        }
+        let (coming, closed): (Vec<Claim>, Vec<Claim>) = Self::named_claims(node).into_iter().filter(|claim| !self.device_open(&claim.device))
+            .partition(|claim| self.device_coming(&claim.device));
+        opening.extend(coming.iter().map(|claim| format!("{} is still opening", self.device_role(&claim.device))));
         if node.instance == Instance::Opening { checking.extend(Self::unopened(node)); } else { issues.extend(Self::unopened(node)); }
         if node.reading.is_some() || node.start_reading.is_some() { checking.push("Reading the files the draft names…".into()); }
         issues.extend(node.resource_issues.iter().cloned());
-        issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node)));
-        let answer = |name: &str| match start { None => node.answers.get(name).map(|(_, answer)| answer), Some(from) => self.standing(node, name, from) };
+        // Its plugin answers for the devices as they are, and is asked again once they are open: until then nothing it
+        // answered, could not answer or has yet to fill in is held against the draft.
+        let open = opening.is_empty();
+        if open { issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node))); }
+        let answer = |name: &str| match start { _ if !open => None, None => node.answers.get(name).map(|(_, answer)| answer), Some(from) => self.standing(node, name, from) };
         let outstanding = spec.queries.iter().filter(|name| DRAFT_QUERIES.contains(&name.as_str()))
             .filter(|name| name.as_str() != ADMIT_SOURCE || self.bundle_complete(&node.id))
             .any(|name| match start { None => !node.checked(name, node.check), Some(_) => answer(name).is_none() });
@@ -1193,22 +1216,7 @@ impl Workbench {
                 issues.push(format!("{label} must name a measurement node that {}", if wanted == "terminal" { "finishes" } else { "reports ready" }));
             }
         }
-        for requirement in Self::active_requirements(descriptor, &node.draft.values) {
-            let options = self.device_options(&requirement.capability);
-            let key = node.draft.device_keys.get(&requirement.argument).map(String::as_str).unwrap_or("");
-            // Opening, or closed by an Apply that reopens it with new settings.
-            let coming = self.devices.iter().find(|(id, live)| (live.state == crate::apparatus::LiveState::Opening || live.reopen.is_some())
-                && (key.is_empty() || key == id.as_str()) && self.catalog.get(&live.entry.type_id).is_some_and(|item| item.capabilities.contains(&requirement.capability)));
-            if let Some((id, _)) = coming.filter(|_| !options.iter().any(|(open, _)| open == key)) {
-                opening.push(format!("{} is still opening", self.device_role(id)));
-            } else if options.is_empty() {
-                issues.push(format!("{} needs a {} and this apparatus has none open", descriptor.label(), requirement.capability));
-            } else if !options.iter().any(|(id, _)| id == key) {
-                let roles: Vec<&str> = options.iter().map(|(_, role)| role.as_str()).collect();
-                issues.push(if key.is_empty() { format!("{} must be chosen: one of {}", requirement.argument, roles.join(", ")) }
-                    else { format!("{} is not an open {}; choose one of {}", self.device_role(key), requirement.capability, roles.join(", ")) });
-            }
-        }
+        issues.append(&mut unmet);
         // v2: what the device cannot do refuses a value only when the draft asks for it; an
         // unavailable switch is simply off (draft_values), not an issue.
         if let Some(Ok(Value::Object(unavailable))) = answer("resolve_field_availability") {
@@ -1220,9 +1228,7 @@ impl Workbench {
                 }
             }
         }
-        for claim in Self::named_claims(node).iter().filter(|claim| !self.device_open(&claim.device)) {
-            issues.push(format!("{} is not an open device", self.device_role(&claim.device)));
-        }
+        issues.extend(closed.iter().map(|claim| format!("{} is not an open device", self.device_role(&claim.device))));
         // v2: a published device is handed over; no Logic here uses it until Remote is off.
         let used: Vec<String> = Self::active_requirements(descriptor, &node.draft.values).iter()
             .filter_map(|requirement| node.draft.device_keys.get(&requirement.argument).cloned())

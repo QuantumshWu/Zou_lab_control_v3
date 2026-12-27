@@ -1707,6 +1707,8 @@ impl Workbench {
     pub(crate) fn device_published(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.published) }
 
     pub(crate) fn device_open(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.state == LiveState::Open && !live.close_pending) }
+    /// Opening, or closed by an Apply that opens it again with its new settings.
+    pub(crate) fn device_coming(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.state == LiveState::Opening || live.reopen.is_some()) }
     pub(crate) fn device_role<'a>(&'a self, id: &'a str) -> &'a str {
         self.devices.get(id).map(|live| live.entry.role.as_str())
             .or_else(|| self.apparatus.draft.iter().find(|entry| entry.instance_id == id).map(|entry| entry.role.as_str())).unwrap_or(id)

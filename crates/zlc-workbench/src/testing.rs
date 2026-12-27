@@ -1281,6 +1281,36 @@ mod tests {
         assert_eq!(calls.borrow().1.len(), 1, "the device is open: it starts");
     }
 
+    /// What a node's plugin could not answer while its device was opening is not its draft's fault: it is asked again
+    /// once the device is open, and a Start given meanwhile waits for that. Asked of an open device, it is.
+    #[test]
+    fn a_question_that_fails_while_its_device_opens_holds_no_start_back() {
+        let root = scratch("opening_question");
+        std::fs::write(root.join("apparatus.json"), RIG).unwrap();
+        let mut catalog = catalog();
+        catalog["types"].as_array_mut().unwrap().push(json!({"type_id": "camera_check", "kind": "node", "label": "Camera check", "parameters": [],
+            "node": {"node_kind": "measurement", "outputs": [], "queries": ["resolve_field_availability"],
+                     "devices": [{"capability": "camera.adapter", "argument": "camera", "protected_fields": []}]}}));
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let mut wb = Workbench::new(&root, Box::new(FakePlugins { calls: calls.clone(), catalog })).unwrap();
+        let mut host = FakeHost::default();
+        apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_check", "device_keys": {"camera": "mot_camera"}}));
+        let refused = |_: &Value| Err("no open device".to_owned());
+        answer_asked(&mut wb, &mut host, &calls, "camera_check", "resolve_field_availability", refused);
+        let row = |wb: &Workbench, host: &FakeHost| wb.state(host)["logic"][0].clone();
+        assert_eq!((&row(&wb, &host)["issues"], &row(&wb, &host)["can_start"]), (&json!([]), &json!(true)), "{}", row(&wb, &host));
+        assert_eq!(apply(&mut wb, &mut host, "start_node", json!({"node": "camera_check"})).unwrap()["phase"], "checking");
+        event(&mut wb, Event::Opened { instance: "mot_camera".into(), working_point: json!({"tunable": true}) }, &mut host);
+        assert!(calls.borrow().1.is_empty(), "it is asked again first");
+        answer_asked(&mut wb, &mut host, &calls, "camera_check", "resolve_field_availability", |_| Ok(json!({})));
+        assert_eq!(calls.borrow().1.len(), 1, "then it starts");
+        // The device open, what it cannot answer is the draft's.
+        apply(&mut wb, &mut host, "check_node", json!({"node": "camera_check"})).ok();
+        answer_asked(&mut wb, &mut host, &calls, "camera_check", "resolve_field_availability", refused);
+        assert_eq!(row(&wb, &host)["issues"], json!(["resolve_field_availability: no open device"]));
+    }
+
     /// A layout loads its nodes with their devices named before the devices open: what a node
     /// asked then (its camera not yet open) is asked again once the camera opens, and again when
     /// it fails, so a Start reads the bench as it is now, not as it was while loading.
