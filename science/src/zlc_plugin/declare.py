@@ -205,7 +205,7 @@ class DeviceType:
     #: (v2 control_factory): ``"slm-editor"`` for an SLM; empty for the form.
     control_window: str = ""
     #: Logger-name prefixes this type's code narrates under (v2 log_channels): their
-    #: INFO lines are its device log, beside the lines ending in ``device=<identity>``.
+    #: INFO lines are its device log, beside those logged with its ``identity`` as their ``device``.
     log_channels: tuple[str, ...] = ()
     #: A device with a server of its own (v2 announce: a local SLM head, a local pulse
     #: board): ``(client type, endpoint(values))`` -- the type another machine opens and

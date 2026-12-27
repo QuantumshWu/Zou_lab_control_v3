@@ -176,9 +176,9 @@ class Hwt3100WaveformSource:
                     + rate_refusal(DEFAULT_RATE_HZ, self._baud)
                 )
             _LOG.info(
-                "HWT3100 OPEN port=%s address=0x%02X %s; polling %g Hz%s device=%s",
+                "HWT3100 OPEN port=%s address=0x%02X %s; polling %g Hz%s",
                 config.port, config.address, self._baud_note, self._rate,
-                f" ({self._rate_note})" if self._rate_note else "", self.identity,
+                f" ({self._rate_note})" if self._rate_note else "", extra={"device": self.identity},
             )
             self._reader = threading.Thread(
                 target=self._poll_loop, name=f"zlc-hwt3100-{config.port}", daemon=True
@@ -419,9 +419,9 @@ class Hwt3100WaveformSource:
                 produced = self._records.finish()
             finally:
                 _LOG.info(
-                    "HWT3100 CAPTURE %d records, %d invalid %s, %d skipped slots device=%s",
+                    "HWT3100 CAPTURE %d records, %d invalid %s, %d skipped slots",
                     self._records.produced_count, sum(self._capture_invalid.values()),
-                    dict(self._capture_invalid), self._capture_skipped, self.identity,
+                    dict(self._capture_invalid), self._capture_skipped, extra={"device": self.identity},
                 )
             return WaveformCaptureTerminalRecord(produced, True, not self._records.pending_count, True)
 

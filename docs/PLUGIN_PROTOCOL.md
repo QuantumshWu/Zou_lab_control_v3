@@ -522,8 +522,8 @@ Plugin -> core events: `release {blocks, leases, retired}`, `run.ready`, `run.pr
 `device.log {instance, line}` (one line of
 an open device's own log, v2's: each INFO record of the loggers under `zlc_pulse.remote`,
 `zlc_atom.devices` and the type's `log_channels`, as `[HH:MM:SS] message`, for the devices
-it is about -- a logger under the type's `log_channels`, or a line ending in
-`device=<identity>`, the adapter's `identity`). A device's `open` answer says
+it is about -- a logger under the type's `log_channels`, or a record logged with
+`extra={"device": <the adapter's identity>}`, which the line then ends in). A device's `open` answer says
 `narrates` (it has `log_channels` or an `identity`). And `device.notice {instance, name, value}`:
 an open device tells the core a fact of its own outside any request, its arrays lent
 (`HostEvent::Notice`; an SLM Editor's draft, sent whenever it changes -- a solve ends

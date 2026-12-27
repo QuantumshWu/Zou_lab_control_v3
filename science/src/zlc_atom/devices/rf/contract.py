@@ -101,8 +101,8 @@ def validate_window_values(values: Mapping[str, object]) -> None:
 
 #: Interactions narrate HERE, in the contract, so every path that moves a
 #: knob -- a scan's device axis, the control panel, a notebook, a remote
-#: client -- leaves the same trace.  Each line ends with ``device=<identity>``
-#: so a bench window can show one instrument's story and nobody else's.
+#: client -- leaves the same trace.  Each line is logged with its ``device``, the
+#: identity, so a bench window can show one instrument's story and nobody else's.
 _LOG = logging.getLogger(__name__)
 
 
@@ -632,23 +632,23 @@ class RfSourceBase:
 
     def _say_tuned(self, name: str, value: Any, effective: Any, unit: str) -> None:
         _LOG.info(
-            "TUNE field=%s value=%r effective=%r unit=%s device=%s",
+            "TUNE field=%s value=%r effective=%r unit=%s",
             name,
             value,
             effective,
             unit or "canonical",
-            self._identity,
+            extra={"device": self._identity},
         )
 
     def _say_refused(self, name: str, value: Any, unit: str, error: Exception) -> None:
         _LOG.info(
-            "TUNE REFUSED field=%s value=%r unit=%s error=%s: %s -- device=%s",
+            "TUNE REFUSED field=%s value=%r unit=%s error=%s: %s",
             name,
             value,
             unit or "canonical",
             type(error).__name__,
             str(error).replace(chr(10), " "),
-            self._identity,
+            extra={"device": self._identity},
         )
 
     def _tune_logged(self, name: str, value: Any, *, unit: str = "") -> Any:

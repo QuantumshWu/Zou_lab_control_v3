@@ -435,9 +435,9 @@ def _open_slm_server(
 
     server.server_close = close
     _LOG.info(
-        "SLM SERVER LISTENING endpoint=%s:%d device=%s peers=%s",
-        bind_host, int(server.server_address[1]), slm.identity,
-        "admitted" if server.peers else "refused until published",
+        "SLM SERVER LISTENING endpoint=%s:%d peers=%s",
+        bind_host, int(server.server_address[1]),
+        "admitted" if server.peers else "refused until published", extra={"device": slm.identity},
     )
     return server
 

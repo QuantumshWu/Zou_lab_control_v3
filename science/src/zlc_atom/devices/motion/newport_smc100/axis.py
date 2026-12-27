@@ -154,10 +154,10 @@ class Smc100Axis:
             self._read_settings()
             self._read_motion()
             _LOG.info(
-                "SMC100 OPEN %s address %d: %s, stage %s, %s, travel %s %s device=%s",
+                "SMC100 OPEN %s address %d: %s, stage %s, %s, travel %s %s",
                 config.port, config.address, self.version, self.stage or "unnamed", self._state_text(),
                 "unknown" if self._limits is None else f"{self._limits[0]:g}..{self._limits[1]:g}",
-                config.unit, self.identity,
+                config.unit, extra={"device": self.identity},
             )
         except BaseException:
             self._link.close()
@@ -225,10 +225,10 @@ class Smc100Axis:
         status = self._link.status()
         if status.faults:
             if status.faults != self._fault:
-                _LOG.info("SMC100 FAULT %s (%s) device=%s", ", ".join(status.faults), status.words, self.identity)
+                _LOG.info("SMC100 FAULT %s (%s)", ", ".join(status.faults), status.words, extra={"device": self.identity})
             self._fault = status.faults
         if self._status is None or status.code != self._status.code:
-            _LOG.info("SMC100 STATE %s device=%s", status.words, self.identity)
+            _LOG.info("SMC100 STATE %s", status.words, extra={"device": self.identity})
         self._status = status
         return status
 
@@ -348,11 +348,11 @@ class Smc100Axis:
                 )
         except Exception as error:
             _LOG.info(
-                "TUNE REFUSED field=%s value=%r error=%s: %s -- device=%s",
-                selected, value, type(error).__name__, str(error).replace(chr(10), " "), self.identity,
+                "TUNE REFUSED field=%s value=%r error=%s: %s",
+                selected, value, type(error).__name__, str(error).replace(chr(10), " "), extra={"device": self.identity},
             )
             raise
-        _LOG.info("TUNE field=%s value=%r effective=%r device=%s", selected, value, effective, self.identity)
+        _LOG.info("TUNE field=%s value=%r effective=%r", selected, value, effective, extra={"device": self.identity})
         return effective
 
     def _set_velocity(self, value: Any) -> float:
@@ -419,7 +419,7 @@ class Smc100Axis:
             except Smc100CommandError as error:
                 # The controller did not execute it: the stage is where it was.
                 raise TuneRefused(f"the controller refused the move to {target:g} {unit}: {error}") from None
-            _LOG.info("SMC100 MOVE to %s %s (PT %.3f s) device=%s", number_text(target), unit, profile, self.identity)
+            _LOG.info("SMC100 MOVE to %s %s (PT %.3f s)", number_text(target), unit, profile, extra={"device": self.identity})
             final, overdue = self._wait(MOVING, allowance, stop_when_overdue=True)
             position = self._read_position()
             self._settings_epoch += 1
@@ -474,7 +474,7 @@ class Smc100Axis:
             if status.kind != NOT_REFERENCED:
                 raise RuntimeError(self._refusal(status, "Home"))
             self._start("OR")
-            _LOG.info("SMC100 HOME device=%s", self.identity)
+            _LOG.info("SMC100 HOME", extra={"device": self.identity})
             allowance = min(
                 CALL_BUDGET_SECONDS,
                 (self._home_timeout + SETTLE_SECONDS) if self._home_timeout is not None else CALL_BUDGET_SECONDS,
@@ -511,9 +511,9 @@ class Smc100Axis:
             status = self._read_status()
             if status.kind in (MOVING, HOMING):
                 raise RuntimeError(f"the controller refused Stop while {status.words}: {error}") from None
-            _LOG.info("SMC100 STOP nothing moving (%s) device=%s", status.words, self.identity)
+            _LOG.info("SMC100 STOP nothing moving (%s)", status.words, extra={"device": self.identity})
             return f"nothing was moving: {status.words}"
-        _LOG.info("SMC100 STOP device=%s", self.identity)
+        _LOG.info("SMC100 STOP", extra={"device": self.identity})
         status = self._read_status()
         return f"stop sent: {status.words}"
 
@@ -551,7 +551,7 @@ class Smc100Axis:
             self._driving()
             # A rebooting controller answers no TE: what it did is read from TS once it answers.
             self._link.send("RS")
-            _LOG.info("SMC100 RESET device=%s", self.identity)
+            _LOG.info("SMC100 RESET", extra={"device": self.identity})
             started = self._clock()
             while True:
                 time.sleep(POLL_SECONDS)

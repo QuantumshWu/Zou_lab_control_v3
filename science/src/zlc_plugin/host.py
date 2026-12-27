@@ -75,10 +75,10 @@ def _decode_frame(process, message, key="p"):
 
 class _DeviceLog(logging.Handler):
     """v2's device log: every INFO line of device code, as ``[HH:MM:SS] message``, sent
-    to the core for each open device it is about -- under the device type's
-    ``log_channels``, or ending in the device's ``device=<identity>``.  One that is being
-    opened has not said yet what that is: a line that names a device, from the thread that
-    opens it, is about it."""
+    to the core for each open device it is about: of a logger under the device type's
+    ``log_channels``, or of that ``device``, the identity its record carries, which the line
+    then ends in.  One that is being opened has not said yet what that is: a line of a
+    device, from the thread that opens it, is about it."""
 
     def __init__(self, process: "Process") -> None:
         super().__init__(level=logging.INFO)
@@ -98,15 +98,15 @@ class _DeviceLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            device = getattr(record, "device", None)
             line = f"[{time.strftime('%H:%M:%S', time.localtime(record.created))}] {record.getMessage()}"
+            if device:
+                line += f" device={device}"
             for name, instance in list(self.process.instances.items()):
                 declared = instance.declared
                 if not isinstance(declared, DeviceType):
                     continue
-                if getattr(_OPENING, "instance", None) is instance:
-                    named = " device=" in line
-                else:
-                    named = instance.log_token and line.endswith(instance.log_token)
+                named = device and (device == instance.identity or getattr(_OPENING, "instance", None) is instance)
                 if named or record.name.startswith(declared.log_channels):
                     self.process.event("device.log", {"instance": name, "line": line})
         except Exception:  # noqa: BLE001 -- a log line never breaks the code that wrote it
@@ -606,8 +606,8 @@ class Instance:
         self.stopped = 0
         #: What the open device says of its knobs, known once per change (``_Description``).
         self.description = _Description()
-        #: ``device=<identity>``: how this device's own log lines end (v2 identity_token).
-        self.log_token: str | None = None
+        #: What the open device says it is: whose log lines are its own.
+        self.identity: str | None = None
         #: The module its type was declared in (``open``'s ``module``): a stopped run names where in its own code it was.
         self.module = ""
         self.runs: dict[str, Run] = {}
@@ -886,8 +886,7 @@ class Instance:
             self.adapter, self.closer, self.admit_peers = opened.adapter, opened.close, opened.admit_peers
         else:
             self.adapter, self.closer = opened, getattr(opened, "close", None)
-        identity = getattr(self.adapter, "identity", None)
-        self.log_token = f"device={identity}" if identity else None
+        self.identity = getattr(self.adapter, "identity", None)
         return met
 
     def reconnect(self) -> None:
@@ -932,7 +931,7 @@ class Instance:
             except Exception as error:  # noqa: BLE001 -- the link is dead, and so may its close be
                 refused = error
         print(f"{self.name}: its dead session did not close: {type(refused).__name__}: {refused}", file=sys.stderr)
-        self.adapter, self.closer, self.admit_peers, self.log_token = None, None, None, None
+        self.adapter, self.closer, self.admit_peers, self.identity = None, None, None, None
 
     def _away(self) -> str:
         assert self.lost is not None
@@ -1016,7 +1015,7 @@ class Instance:
             if callable(self.closer):
                 self.closer()
             self.closer, self.adapter = None, None
-            self.admit_peers, self.log_token = None, None
+            self.admit_peers, self.identity = None, None
         finally:
             with self._calls:
                 self._closing_device = False
@@ -1089,7 +1088,7 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
         opened = {"state": "open", "tunable": _tunable(instance.adapter), "reads": list(capabilities.reads(instance.adapter)),
-                  "narrates": bool(declared.log_channels or instance.log_token), "snapshot": tunable.reports_settings(instance.adapter)}
+                  "narrates": bool(declared.log_channels or instance.identity), "snapshot": tunable.reports_settings(instance.adapter)}
         instance.facts = device_info(instance.adapter)
         if instance.facts is not None:
             opened["device_info"] = instance.facts

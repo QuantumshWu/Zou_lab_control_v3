@@ -375,8 +375,8 @@ class ScpiGeneratorRfSource(RfSourceBase):
             failed = f"answered with {said!r}, and apart with {alone!r}"
             self._apart.add(fact)
         if failed:
-            _LOG.info("%s and its readback in one message were %s; sent apart%s -- device=%s", command, failed,
-                      " from here on" if fact in self._apart else "", self.identity)
+            _LOG.info("%s and its readback in one message were %s; sent apart%s", command, failed,
+                      " from here on" if fact in self._apart else "", extra={"device": self.identity})
         return alone
 
     # -------------------------------------------------------------- readings

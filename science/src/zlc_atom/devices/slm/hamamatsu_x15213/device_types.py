@@ -1596,7 +1596,7 @@ def _local_factory(key: str, values: Mapping[str, object]) -> Opened:
         server.server_close()
         thread.join(timeout=5.0)
         adapter.close()
-        _LOG.info("SLM SERVER CLOSED device=%s", adapter.identity)
+        _LOG.info("SLM SERVER CLOSED", extra={"device": adapter.identity})
 
     try:
         client = opened_slm(_RemoteSlmAdapter("127.0.0.1", port, _REMOTE_TIMEOUT_SECONDS))

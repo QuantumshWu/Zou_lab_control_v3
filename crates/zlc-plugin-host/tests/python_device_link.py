@@ -297,23 +297,23 @@ class DeviceLink(unittest.TestCase):
 
     def test_what_a_driver_says_as_it_opens_its_device_is_in_that_devices_log(self):
         class Telling(Source):
-            """Its lines name it, by what it says it is once it is open."""
+            """Its lines carry it, by what it says it is once it is open."""
 
             def __init__(self, bench):
                 log = logging.getLogger('zlc_atom.devices.test')
                 log.info('a library was loaded')
-                log.info('SLOW a message takes 0.30 s -- device=%s', bench.serial)
+                log.info('SLOW a message takes 0.30 s', extra={'device': bench.serial})
                 super().__init__(bench)
                 self.identity = bench.serial
         core = self.opened(Telling)
         lines = lambda: [params['line'].split(' ', 1)[1] for op, params in core.events if op == 'device.log']  # noqa: E731
-        said = 'SLOW a message takes 0.30 s -- device=A1'
+        said = 'SLOW a message takes 0.30 s device=A1'
         self.assertEqual(lines(), [said])
         self.bench.drop()
         self.refused('failed', 'rf is disconnected', core.call, 'values')
         core.call('reconnect')
         self.assertEqual(lines(), [said, said])
-        logging.getLogger('zlc_atom.devices.test').info('another -- device=B2')
+        logging.getLogger('zlc_atom.devices.test').info('another', extra={'device': 'B2'})
         self.assertEqual(lines(), [said, said])
 
     # -------------------------------------------------------- it was never gone
