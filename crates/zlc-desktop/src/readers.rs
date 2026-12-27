@@ -273,8 +273,8 @@ impl Taken {
         let name = asked.signal.as_str();
         let read = if asked.dataset != Some(true) { Read::from_event(latest) }
             else if latest.canonical().is_some() { Read::from_canonical(latest) }
-            else if run.retained_events > 1 {
-                Read::from_window(runtime.read_window(&run.generation, name, run.retained_events).map_err(|error| format!("{name}: {error}"))?)
+            else if run.history_capacity > 1 {
+                Read::from_window(runtime.read_retained(&run.generation, name).map_err(|error| format!("{name}: {error}"))?)
             } else if latest.storage() == Storage::Latest {
                 return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
             } else { Read::from_event(latest) };
@@ -489,6 +489,24 @@ mod tests {
     }
 
     fn table(runtime: &Runtime, params: Value) -> [Value; 5] {
+    /// What is kept of a node that runs until stopped is read as it stands, however long the window it is kept for.
+    #[test]
+    fn the_shots_kept_of_a_monitor_are_read_before_its_window_is_full() {
+        let runtime = Runtime::new();
+        let run = runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(1, 1), storage: Storage::Latest }], json!({})).unwrap();
+        let shot = |ordinal: u64| {
+            let data = DataBlock::new(schema(1, 1), OwnedBuffer::from_vec(vec![ordinal as u16]).into(), Validity::Uniform(true), None).unwrap();
+            runtime.commit(&run, &Bundle { inputs: vec![Input::Event { signal: FRAMES.into(), ordinal, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
+        };
+        let read = || read_signal(&runtime, Path::new("."), &json!({"signal": FRAMES, "dataset": true})).map(|said| said.json);
+        shot(7);
+        assert!(read().unwrap_err().contains("keeps no history"));
+        let _window = runtime.retain_history(&run, FRAMES, 4096).unwrap();
+        for ordinal in [8, 10] { shot(ordinal); }
+        let said = read().unwrap();
+        assert_eq!((said["scope"].clone(), said["total"].clone(), said["rows"][0]["values"].clone()), (json!("dataset"), json!(4), json!([7, 8, null, 10])), "{said}");
+    }
+
         let mut said = read_signal(runtime, Path::new("."), &params).unwrap().json;
         ["row_axes", "columns", "rows", "offset", "next_offset"].map(|key| said[key].take())
     }

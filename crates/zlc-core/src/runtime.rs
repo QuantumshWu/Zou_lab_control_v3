@@ -432,6 +432,10 @@ impl Signal {
         if self.store.is_some() { Storage::Finite } else if self.history_capable { Storage::Latest } else { Storage::Snapshot }
     }
     fn capacity(&self) -> usize { self.demands.values().copied().max().unwrap_or(0) }
+    /// Whether a window of `width` shots is kept: the longest that was asked for holds every shorter one.
+    fn keeps(&self, width: usize) -> Result<()> {
+        if width > self.capacity().max(1) { Err(RuntimeError::HistoryNotRetained) } else { Ok(()) }
+    }
     /// The finite run's committed events from its store, each with its own block and
     /// record (v2 replayed its commit chunks); the canonical layout is the run's now.
     fn replay(&self, generation: GenerationId, name: &Arc<str>, run: &Arc<RunRecord>) -> Vec<Arc<Publication>> {
@@ -588,7 +592,7 @@ fn validate_retention(signal: &Signal, width: usize) -> Result<()> {
 fn window_read(signal: &mut Signal, width: usize) -> Result<Arc<WindowRead>> {
     validate_window(width)?;
     validate_retention(signal,width)?;
-    if width > 1 && !signal.demands.values().any(|requested| *requested == width) { return Err(RuntimeError::HistoryNotRetained); }
+    signal.keeps(width)?;
     if let Some(view) = signal.views.get(&width).and_then(Weak::upgrade) { return Ok(view); }
     let latest = signal.latest.as_ref().ok_or(RuntimeError::NoData)?.key.clone();
     let start = Some(latest.ordinal.ok_or(RuntimeError::NoData)?.saturating_sub(width as u64 - 1));
@@ -604,7 +608,7 @@ fn window_read_at(signal:&mut Signal,width:usize,anchor:&Arc<Publication>) -> Re
     if signal.latest.as_ref().is_some_and(|latest|latest.key==anchor.key) {return window_read(signal,width);}
     validate_window(width)?;
     validate_retention(signal,width)?;
-    if width>1 && !signal.demands.values().any(|requested|*requested==width) {return Err(RuntimeError::HistoryNotRetained);}
+    signal.keeps(width)?;
     let start=Some(anchor.key.ordinal.ok_or(RuntimeError::NoData)?.saturating_sub(width as u64-1));
     // The historical anchor itself must still be materializable. A retained
     // display picture is not permission to silently substitute a newer shot.
@@ -1904,7 +1908,7 @@ impl Runtime {
         validate_window(width)?;
         let mut state = self.inner.state.lock().unwrap();
         let signal = signal_mut(&mut state,generation.id,signal)?;
-        if width > 1 && !signal.demands.values().any(|value| *value == width) { return Err(RuntimeError::HistoryNotRetained); }
+        signal.keeps(width)?;
         validate_retention(signal,width)?;
         // A stamped window's axes are its shots' times: the current window's.
         if signal.stamped == Some(true) && signal.latest.is_some() { return Ok(window_read(signal,width)?.schema.clone()); }
@@ -1936,6 +1940,15 @@ impl Runtime {
     pub fn read_window(&self, generation: &Generation, signal: &str, width: usize) -> Result<Arc<WindowRead>> {
         let mut state = self.inner.state.lock().unwrap();
         window_read(signal_mut(&mut state, generation.id, signal)?,width)
+    }
+
+    /// All that is kept of a signal's shots as one window, however full it is: from the oldest of them to the newest.
+    pub fn read_retained(&self, generation: &Generation, signal: &str) -> Result<Arc<WindowRead>> {
+        let mut state = self.inner.state.lock().unwrap();
+        let signal = signal_mut(&mut state, generation.id, signal)?;
+        let shot = |kept: Option<&Arc<Publication>>| kept.and_then(|kept| kept.key.ordinal).ok_or(RuntimeError::HistoryNotRetained);
+        let width = shot(signal.history.back())? - shot(signal.history.front())? + 1;
+        window_read(signal,width as usize)
     }
 
     pub fn subscribe(&self, generation: &Generation, signals: Vec<Arc<str>>, policy: DeliveryPolicy, start: Start) -> Result<Subscription> {
@@ -2559,6 +2572,25 @@ mod tests {
         plane.keep_recent(0);
         assert!(oldest.upgrade().is_none() && plane.recent().publications.is_empty());
         assert_eq!(plane.recent_held(), (0, 0, None));
+    }
+
+    /// What is kept of a signal is read whole however full it is, and at any width up to the longest it is kept for.
+    #[test]
+    fn what_is_kept_of_a_signal_is_read_before_it_is_full() {
+        let plane = Runtime::new();
+        let schema = schema();
+        let run = plane.begin("camera", vec![Declaration { signal: "image".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        assert!(plane.read_retained(&run, "image").is_err(), "nothing was published");
+        plane.commit(&run, &bundle(&schema, &["image"], 0)).unwrap();
+        assert!(matches!(plane.read_retained(&run, "image"), Err(RuntimeError::HistoryNotRetained)), "nobody has any of it kept");
+        let _kept = plane.retain_history(&run, "image", 8).unwrap();
+        for ordinal in [1, 2, 4] { plane.commit(&run, &bundle(&schema, &["image"], ordinal)).unwrap(); }
+        let shots = |read: Arc<WindowRead>| (read.schema.physical_shape()[1], read.entries().iter().map(|shot| shot.key.ordinal.unwrap()).collect::<Vec<_>>());
+        assert_eq!(shots(plane.read_retained(&run, "image").unwrap()), (5, vec![0, 1, 2, 4]), "the shot that is missing has its place");
+        assert_eq!(shots(plane.read_window(&run, "image", 2).unwrap()), (2, vec![4]));
+        assert!(matches!(plane.read_window(&run, "image", 9), Err(RuntimeError::HistoryNotRetained)));
+        for ordinal in 5..14 { plane.commit(&run, &bundle(&schema, &["image"], ordinal)).unwrap(); }
+        assert_eq!(shots(plane.read_retained(&run, "image").unwrap()), (8, (6..14).collect()));
     }
 
     #[test]

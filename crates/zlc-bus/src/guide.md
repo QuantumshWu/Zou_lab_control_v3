@@ -259,13 +259,15 @@ panels and nodes; `list_signals`: its datasets, `@figure/...`; how the data was 
 
 `read_signal {signal}` reads a published signal's numbers as a table, a page at a time: each of `rows` has its
 `coordinates` on the `row_axes`, and its `values` (and their `sigma`, where there is one) run along `columns`. A null is
-no number to use: not taken yet, not valid or not finite. `dataset: true` reads a finite run's dataset so far or a
-monitor's retained history. That is for looking. For a program that computes, `read_signal {signal, dataset, path:
-"data/counts.npz"}` writes all of it to a new file (any folder; never over a file that is there) and answers what it
-is, `saved` and `bytes`, without the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat,
-point, then the value's own axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it
-for the numbers; `zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it
-was taken as well.
+no number to use: not taken yet, not valid or not finite. `dataset: true` reads a finite run's dataset so far; of a
+node that runs until stopped, the last N shots, which a `rolling` panel of the signal keeps from when it is given its
+window (`configure {panel, binding: {window: N}}`). To have every shot, give the acquisition a `repeat`.
+
+That is for looking. For a program that computes, `read_signal {signal, dataset, path: "data/counts.npz"}` writes all
+of it to a new file (any folder; never over a file that is there) and answers what it is, `saved` and `bytes`, without
+the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat, point, then the value's own
+axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it for the numbers;
+`zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it was taken as well.
 
 ## recipes
 
