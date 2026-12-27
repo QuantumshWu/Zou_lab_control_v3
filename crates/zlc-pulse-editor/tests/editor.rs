@@ -268,6 +268,46 @@ fn how_a_board_command_came_out_is_told_once() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A client sees no page: its edit answers with what it changed, in the rows `pulse_state` has, and what the editor
+/// let go because of it. One that names what the pulse does not have is refused, whichever it is.
+#[test]
+fn a_clients_edit_answers_with_what_it_changed() {
+    let folder = temp("client");
+    let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
+    let mut ask = |action: &str, value: Value| editor.command(action, &args(value), false);
+    let ids = |rows: &Value, id: &str| rows.as_array().map(|rows| rows.iter().map(|row| row[id].as_str().unwrap().to_owned()).collect::<Vec<_>>()).unwrap_or_default();
+    let new = ask("pulse_new", json!({})).unwrap();
+    assert_eq!((ids(&new["authored"]["periods"], "period_id"), new["authored"]["order"].clone()),
+               (vec!["period1".to_owned(), "period2".to_owned()], json!([["period", "period1"], ["period", "period2"]])));
+    let mut edit = |value: Value| ask("pulse_edit", value);
+    let added = edit(json!({"edit": "period_add", "before_item": null})).unwrap();
+    assert_eq!((ids(&added["authored"]["periods"], "period_id"), added["authored"].get("ports")), (vec!["period3".to_owned()], None));
+    // As the board's clock takes it, not as it was asked.
+    let taken = edit(json!({"edit": "duration", "period_id": "period3", "value": -1, "unit": "ms"})).unwrap();
+    assert!(taken["authored"]["periods"][0]["duration"].as_f64().unwrap() > 0.0, "{taken}");
+    let high = edit(json!({"edit": "digital", "period_id": "period3", "port_key": "probe", "high": true})).unwrap();
+    assert!(high["authored"]["periods"][0]["high"].as_array().unwrap().contains(&json!("probe")), "{high}");
+    assert_eq!(edit(json!({"edit": "digital", "period_id": "period3", "port_key": "probe", "high": true})), Ok(Value::Null), "it was so");
+    let bracket = edit(json!({"edit": "bracket_add", "start": "period3", "end": "period3", "count": 2})).unwrap();
+    assert_eq!(ids(&bracket["authored"]["brackets"], "bracket_id"), ["bracket1"]);
+    edit(json!({"edit": "binding", "field_kind": "duration", "period_id": "period3", "scan": true, "source": "default"})).unwrap();
+    let gone = edit(json!({"edit": "period_remove", "period_id": "period3"})).unwrap();
+    assert_eq!((gone["authored"]["periods_gone"].clone(), gone["authored"]["bindings_gone"].clone()), (json!(["period3"]), json!(["duration:period3"])));
+    for wrong in [
+        json!({"edit": "period_name", "period_id": "none", "name": "x"}), json!({"edit": "period_remove", "period_id": "none"}),
+        json!({"edit": "remove_items", "items": [["period", "none"]]}), json!({"edit": "remove_items", "items": [["bracket", "none:start"]]}),
+        json!({"edit": "period_add", "before_item": ["period", "none"]}), json!({"edit": "bracket", "bracket_id": "none", "start": "period1", "end": "period1", "count": 2}),
+        json!({"edit": "bracket_name", "bracket_id": "none", "name": "x"}), json!({"edit": "bracket_remove", "bracket_id": "none"}),
+        json!({"edit": "digital", "period_id": "period1", "port_key": "none", "high": true}), json!({"edit": "analog", "period_id": "period1", "port_key": "none", "mode": "hold"}),
+        json!({"edit": "delay", "port_key": "none", "value": 0, "unit": "ns"}), json!({"edit": "fill_port", "port_key": "none"}),
+        json!({"edit": "port_label", "port_key": "none", "label": "x"}), json!({"edit": "visible_ports", "ports": ["none"]}),
+    ] {
+        let said = edit(wrong.clone()).unwrap_err();
+        assert!(said.starts_with("this pulse has no ") && said.ends_with(" 'none'"), "{wrong}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// The status poll asks twice a second: an answer that finds the board as it was changes nothing
 /// the window shows (no view is made of it); one that finds it changed does.
 #[test]

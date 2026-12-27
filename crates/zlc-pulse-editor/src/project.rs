@@ -1,12 +1,13 @@
 //! The pages' view of one pulse (`project_schedule` and its parts): plain
 //! JSON records in v2's view-model shapes (`zlc_ui.pulse.models`), the one
-//! place a period becomes a card, a port a row and a binding a field state.
+//! place a period becomes a card, a port a row and a binding a field state;
+//! and what a client, who sees no page, reads of one (`document`, `news`).
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use zlc_plot::style::Palette;
-use zlc_pulse::binding::tick_in;
+use zlc_pulse::binding::{field_label, tick_in};
 use zlc_pulse::components::extract_subpulse;
 use zlc_pulse::model::{
     Binding, FieldKind, FieldRef, MAXIMUM_REPEAT_COUNT, MINIMUM_BRACKET_COUNT, Period, PortKind, PortSpec, Sequence, Source, Target,
@@ -14,8 +15,10 @@ use zlc_pulse::model::{
 use zlc_pulse::units::TIME_UNIT_CHOICES;
 
 use crate::edits::HOLD_MODE;
+use crate::items::sequence_item_order;
 use crate::target::{pins_of, programmable_ports};
 use crate::text::{SEPARATOR, counted, number, readable};
+use crate::to_value;
 
 pub type ConfigValues = [(String, (f64, String))];
 
@@ -502,4 +505,46 @@ pub fn empty_schedule(revision: u64) -> Value {
 /// Which kinds of field a binding names, the way the field-kind argument says it.
 pub fn field_kind_word(kind: FieldKind) -> &'static str {
     match kind { FieldKind::Duration => "duration", FieldKind::Dac => "analog", FieldKind::Delay => "delay", FieldKind::BracketCount => "bracket_count" }
+}
+
+/// A pulse as a client reads it: all that its edits write, in the words they take. The first field of a row is its id.
+pub fn document(sequence: &Sequence) -> Value {
+    let target = &sequence.target;
+    let high = |period: &Period| target.ports.iter().filter(|port| port.kind == PortKind::Digital
+        && target.lane_index(&port.lanes[0]).is_some_and(|lane| period.states[lane] != 0)).map(|port| port.key.as_str()).collect::<Vec<_>>();
+    let rows = |rows: Vec<Value>| Value::Array(rows);
+    json!({
+        "name": sequence.name, "run_repeats": sequence.run_repeats,
+        "duration_seconds": sequence.played_nanoseconds() * 1e-9, "total_text": readable(sequence.played_nanoseconds()),
+        "order": sequence_item_order(sequence),
+        "periods": rows(sequence.periods.iter().map(|p| json!({"period_id": p.period_id, "name": p.name, "kind": p.kind.name(),
+            "duration": to_value(&p.duration.to_json()), "unit": p.unit, "high": high(p),
+            "analog": rows(p.analog_steps.iter().map(|step| json!({"port_key": step.port, "mode": step.mode.name(), "value": step.value})).collect())})).collect()),
+        "brackets": rows(sequence.brackets.iter().map(|b| json!({"bracket_id": b.bracket_id, "name": b.name, "start": b.start_period_id,
+            "end": b.end_period_id, "count": b.count})).collect()),
+        "delays": rows(sequence.delays.iter().map(|d| json!({"port_key": d.port, "value": to_value(&d.value.to_json()), "unit": d.unit})).collect()),
+        "bindings": rows(sequence.bindings.iter().map(|b| json!({"field_id": b.field_id(), "label": field_label(sequence, &b.field_ref).unwrap_or_default(),
+            "field_kind": field_kind_word(b.kind()), "unit": b.unit, "scan": b.scan, "source": b.source.name(), "config_key": b.config_key})).collect()),
+        "components": rows(sequence.components.iter().map(|c| json!({"component_id": c.component_id, "name": c.name, "period_ids": c.period_ids,
+            "bracket_ids": c.bracket_ids, "source": c.source.name(), "path": c.config_path})).collect()),
+    })
+}
+
+/// What of a state is not as it was: a field that is other; of a list of rows (`document`) those that are new or other,
+/// and as `<list>_gone` the ids of those it has no more. Null: nothing is.
+pub fn news(before: &Value, after: &Value) -> Value {
+    fn rows(value: &Value) -> Option<&Vec<Value>> { value.as_array().filter(|rows| rows.iter().all(Value::is_object)) }
+    fn id(row: &Value) -> Option<&Value> { row.as_object()?.values().next() }
+    let (Some(was), Some(is)) = (before.as_object(), after.as_object()) else { return after.clone() };
+    let mut told = Map::new();
+    for (name, value) in is {
+        let old = was.get(name).unwrap_or(&Value::Null);
+        if old == value { continue; }
+        let (Some(had), Some(has)) = (rows(old), rows(value)) else { told.insert(name.clone(), news(old, value)); continue };
+        let other: Vec<&Value> = has.iter().filter(|row| !had.contains(row)).collect();
+        let gone: Vec<&Value> = had.iter().filter_map(id).filter(|gone| !has.iter().any(|row| id(row) == Some(gone))).collect();
+        if !other.is_empty() { told.insert(name.clone(), json!(other)); }
+        if !gone.is_empty() { told.insert(format!("{name}_gone"), json!(gone)); }
+    }
+    if told.is_empty() { Value::Null } else { Value::Object(told) }
 }

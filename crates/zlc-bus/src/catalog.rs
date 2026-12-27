@@ -1360,13 +1360,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Drive the pulse board SAFE now: what plays on it stops. While a run holds the board it is refused (device is in use by \
          <node>): stop that node, whose own Stop makes the board safe."),
     command!("pulse_state", Empty, read, false,
-        "The Pulse Editor's facts: open document, periods, bindings, ports, scan table, Config, board state, last warning."),
+        "The Pulse Editor's facts: the open pulse (`authored`: all that pulse_edit writes, in its words, and the outputs), scan table, Config, \
+         Subpulse draft, board, last warning."),
     command!("pulse_open", PulseOpen, control, false, "Open a pulse document in the Pulse Editor."),
     command!("pulse_save", PulseSave, control, false, "Save the Pulse Editor's draft as a zlc.pulse document (the file names the pulse)."),
     command!("pulse_new", PulseDiscard, control, false, "Start a new two-period pulse on the attached (or deployed) board."),
     command!("pulse_clear", PulseDiscard, control, false, "Clear the pulse to one safe period, keeping its file path."),
     command!("pulse_edit", PulseEdit, control, false,
-        "One edit of the open pulse (durations, TTL levels, DAC steps, delays, bindings, brackets, periods, spacers, ports); the model refuses an illegal one."),
+        "One edit of the open pulse (durations, TTL levels, DAC steps, delays, bindings, brackets, periods, spacers, ports): what it changed of pulse_state, or why it is refused."),
     command!("pulse_scan", PulseScan, control, false, "The Scan page: write, run or load the scan table; its repeats."),
     command!("pulse_config", PulseConfig, control, false, "The Value Config page: edit, load, save the value file; Config on/off; field names."),
     command!("pulse_subpulse", PulseSubpulse, control, false, "Subpulses: group periods, open/save/insert subpulse files, edit one."),

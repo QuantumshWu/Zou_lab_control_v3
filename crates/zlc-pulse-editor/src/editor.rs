@@ -14,7 +14,7 @@ use zlc_pulse::binding::{apply_config_values, field_label, prune_orphaned_bindin
 use zlc_pulse::codec::{ConfigValues, EditorSection, absolute, config_values_to_tree, document_to_tree, read_config_values, read_pulse_document,
                        read_subpulse, subpulse_to_tree};
 use zlc_pulse::compile::{CompiledProgram, compile_sequence};
-use zlc_pulse::components::{extract_subpulse, group_component, insert_subpulse, remove_component, replace_component,
+use zlc_pulse::components::{component, extract_subpulse, group_component, insert_subpulse, remove_component, replace_component,
                             set_subpulse_source, ungroup_component};
 use zlc_pulse::device::BoardDescription;
 use zlc_pulse::manifest::target_from_config;
@@ -25,12 +25,12 @@ use zlc_pulse::wire::{StreamerParams, load_streamer_config, require_streamer_con
 use zlc_pulse::{Error, Kind, Result};
 
 use crate::args::{py_str, py_truthy};
-use crate::edits::{self, NEW_PULSE_PERIOD_NS, cleared, control_edit_arguments, new_pulse, port_everywhere, reordered_sequence};
+use crate::edits::{self, NEW_PULSE_PERIOD_NS, cleared, control_edit_arguments, new_pulse, port_everywhere, reordered_sequence, the_port};
 use crate::items::{BRACKET, COMPONENT, Item, PERIOD, bracket_post_key, post_bracket, sequence_item_order, unique_id};
-use crate::project::{Context, ScheduleRequest, empty_schedule, period_counts, project_board, project_schedule};
+use crate::project::{Context, ScheduleRequest, document, empty_schedule, news, period_counts, project_board, project_schedule};
 use crate::session::{BoardLink, Going, Job};
 use crate::target::{TargetRecord, carried_onto, programmable_ports, project_target, retarget_labels, target_from_records};
-use crate::text::{SEPARATOR, counted, number, readable, sentence};
+use crate::text::{SEPARATOR, counted, number, sentence};
 
 pub const PREVIEW_PAGE: &str = "Preview";
 pub const SCAN_PAGE: &str = "Scan";
@@ -150,6 +150,17 @@ fn arg<'a>(args: &'a Map<String, Value>, name: &str) -> std::result::Result<&'a 
 }
 
 fn text_arg(args: &Map<String, Value>, name: &str) -> std::result::Result<String, String> { arg(args, name).map(py_str) }
+
+/// The outputs an edit shows (null: all): each one is an output of this target.
+fn shown_ports(args: &Map<String, Value>, target: Option<&Target>) -> Result<Option<Vec<String>>> {
+    let Some(ports) = args.get("ports").filter(|ports| !ports.is_null()) else { return Ok(None) };
+    let ports = ports.as_array().ok_or_else(|| Error::new(Kind::Type, "ports must be a list of port keys or null"))?;
+    ports.iter().map(|key| {
+        let key = py_str(key);
+        if let Some(target) = target { the_port(target, &key)?; }
+        Ok(key)
+    }).collect::<Result<_>>().map(Some)
+}
 
 fn optional_text(args: &Map<String, Value>, name: &str) -> Option<String> {
     args.get(name).filter(|value| !value.is_null()).map(py_str).filter(|text| !text.is_empty())
@@ -644,10 +655,7 @@ impl Editor {
         let edit = text_arg(args, "edit")?;
         match edit.as_str() {
             "visible_ports" => {
-                let ports = args.get("ports").cloned().unwrap_or(Value::Null);
-                let visible = if ports.is_null() { None } else {
-                    Some(ports.as_array().ok_or("ports must be a list of port keys or null")?.iter().map(py_str).collect::<Vec<_>>())
-                };
+                let visible = shown_ports(args, self.current_target().as_deref()).map_err(|e| e.message)?;
                 self.edit_state(None, |section| section.visible_ports = visible);
                 Ok(Value::Null)
             }
@@ -669,6 +677,7 @@ impl Editor {
             "port_label" => {
                 let (key, label) = (text_arg(args, "port_key")?, text_arg(args, "label")?);
                 let Some(target) = self.state.sequence.as_ref().map(|s| s.target.clone()) else { return Err("open a pulse before editing it".into()) };
+                the_port(&target, &key).map_err(|e| e.message)?;
                 match retarget_labels(&target, &[(key, label)]).map_err(|e| e.message)? {
                     Some(renamed) => self.rebuild(|parts| parts.target = renamed),
                     None => Ok(Value::Null),
@@ -979,7 +988,7 @@ impl Editor {
             }
             "open_source" => {
                 let sequence = sequence.ok_or_else(|| value_error("open a Pulse first"))?;
-                let component = sequence.components.iter().find(|c| c.component_id == key).ok_or_else(|| value_error("no such Subpulse"))?;
+                let component = component(&sequence, &key)?;
                 if component.config_path.is_empty() { return Err(value_error("choose a Subpulse source file first")); }
                 if self.subpulse_draft != self.subpulse_saved && !discard {
                     return Err(value_error("Subpulse has unsaved changes; save it or explicitly pass discard_changes=true to replace the file draft"));
@@ -1118,6 +1127,7 @@ impl Editor {
                 let target = if key.is_empty() { self.component_context.clone() } else { key.clone() };
                 if !target.is_empty() {
                     let sequence = sequence.ok_or_else(|| value_error("open a Pulse first"))?;
+                    component(&sequence, &target)?;
                     let candidate = sequence.with(|parts| for c in &mut parts.components { if c.component_id == target { c.name = name.clone(); } })?;
                     refuse_new_label_clash(&sequence, &candidate)?;
                     self.edit_state(Some(Arc::new(candidate)), |_| {});
@@ -1146,7 +1156,7 @@ impl Editor {
             return Err(Error::new(Kind::Value, "This Subpulse comes from a file. Open the source file to edit it."));
         }
         if edit == "visible_ports" {
-            let ports = args.get("ports").and_then(Value::as_array).map(|items| items.iter().map(py_str).collect::<Vec<_>>());
+            let ports = shown_ports(args, self.current_target().as_deref())?;
             if context.is_empty() { self.subpulse_visible = ports.map(|p| p.into_iter().collect()); }
             else { self.edit_state(None, |section| section.visible_ports = ports); }
             return Ok(());
@@ -1344,8 +1354,10 @@ impl Editor {
 
     // ------------------------------------------------------------- Preview settings
     pub fn pulse_preview(&mut self, args: &Map<String, Value>) -> Answer {
+        let size = |size: &Value| zlc_plot::layout::LayoutConfig::default().validate_preset(&py_str(size)).map(str::to_owned);
+        let pinned = args.get("size").map(|value| if value.is_null() { Ok(None) } else { size(value).map(Some) }).transpose()?;
         if let Some(value) = args.get("include_off").and_then(Value::as_bool) { if value != self.include_off { self.include_off = value; self.pinned_size = None; } }
-        if let Some(size) = args.get("size") { self.pinned_size = if size.is_null() { None } else { Some(py_str(size)) }; }
+        if let Some(size) = pinned { self.pinned_size = size; }
         if let Some(value) = args.get("selectors").and_then(Value::as_bool) { self.selectors = value; }
         Ok(Value::Null)
     }
@@ -1679,26 +1691,44 @@ impl Editor {
         })
     }
 
-    /// Answers for a remote caller that inspects the editor (v2 `control_state`): its facts, and what its draft authors.
+    /// What a client of the editor reads of it (v2 `control_state`): its facts and all that a client's commands write,
+    /// in the words they take (`project::document`).
     pub fn control_state(&self) -> Value {
         let mut state = self.facts();
-        state["authored"] = self.state.sequence.as_ref().map_or(Value::Null, |s| json!({"name": s.name, "time_step_ns": s.time_step_ns,
-            "duration_seconds": s.played_nanoseconds() * 1e-9, "total_text": readable(s.played_nanoseconds()),
-            "periods": s.periods.iter().map(|p| json!({"period_id": p.period_id, "name": p.name, "kind": p.kind.name(), "duration": p.duration.to_json_value(), "unit": p.unit})).collect::<Vec<_>>(),
-            "brackets": s.brackets.iter().map(|b| json!({"bracket_id": b.bracket_id, "name": b.name, "start_period_id": b.start_period_id, "end_period_id": b.end_period_id, "count": b.count})).collect::<Vec<_>>(),
-            "bindings": s.bindings.iter().map(|b| json!({"field_id": b.field_id(), "label": field_label(s, &b.field_ref).unwrap_or_default(), "unit": b.unit,
-                "scan": b.scan, "source": b.source.name(), "config_key": b.config_key, "field_kind": crate::project::field_kind_word(b.kind())})).collect::<Vec<_>>(),
-            "ports": s.target.ports.iter().map(|p| json!({"key": p.key, "label": p.label, "kind": p.kind.name(), "lanes": p.lanes,
-                "signed_range": p.signed_range().map(|(lo, hi)| json!([lo, hi]))})).collect::<Vec<_>>()}));
+        state["scan"]["source"] = json!(self.state.section.scan_source);
+        state["config"]["rows"] = json!(self.config_rows);
+        state["subpulse"] = json!({"component_id": self.component_context, "path": self.subpulse_path, "dirty": self.subpulse_draft != self.subpulse_saved,
+                                   "draft": self.subpulse_draft.as_ref().map(|draft| document(draft.to_sequence()))});
+        state["authored"] = self.state.sequence.as_ref().map_or(Value::Null, |sequence| {
+            let mut authored = document(sequence);
+            authored["time_step_ns"] = json!(sequence.time_step_ns);
+            authored["visible_ports"] = json!(self.state.section.visible_ports);
+            authored["ports"] = sequence.target.ports.iter().map(|port| match port.signed_range() {
+                Some((lo, hi)) => json!({"key": port.key, "label": port.label, "kind": port.kind.name(), "signed_range": [lo, hi]}),
+                None => json!({"key": port.key, "label": port.label, "kind": port.kind.name(), "lane": port.lanes[0]}),
+            }).collect();
+            authored
+        });
         state
+    }
+
+    /// What a client's command came to: what it answers, or else what it changed of [`Editor::control_state`]; and what
+    /// the editor warned of, which the operator would be told in the window.
+    fn came_to(&self, answer: Value, before: &Value) -> Value {
+        let mut told = if answer.is_null() { news(before, &self.control_state()) } else { answer };
+        if let (Some(told), false) = (told.as_object_mut(), self.last_warning.is_empty()) { told.insert("last_warning".into(), json!(self.last_warning)); }
+        told
     }
 
     /// One `pulse_*` command, whoever sent it. A refusal the operator caused
     /// is said in the window; a remote caller gets it as its answer only.
     pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
+        self.begun = None;
+        // A look changes nothing: the last command's words stay as well.
+        if action == "pulse_state" { return Ok(self.control_state()); }
         self.last_warning.clear();
         self.summary_note = None;
-        self.begun = None;
+        let before = (!operator).then(|| self.control_state());
         let shown = self.message.as_ref().map(|m| m.id);
         self.operator = operator;
         let result = self.dispatch(action, args);
@@ -1710,12 +1740,11 @@ impl Editor {
             // What a remote command made the editor say is its answer, not the operator's dialog.
             if let Some(message) = self.message.take() { self.messages = message.id; }
         }
-        result
+        match before { Some(before) => result.map(|answer| self.came_to(answer, &before)), None => result }
     }
 
     fn dispatch(&mut self, action: &str, args: &Map<String, Value>) -> Answer {
         match action {
-            "pulse_state" => Ok(self.control_state()),
             "pulse_open" => self.open_pulse(&text_arg(args, "path")?, flag(args, "discard_changes")),
             "pulse_save" => {
                 let path = optional_text(args, "path").or_else(|| (!self.path.is_empty()).then(|| self.path.clone()))
@@ -1753,9 +1782,4 @@ impl Editor {
 
     /// Whether a value is set the way Python reads a flag.
     pub fn is_truthy(value: &Value) -> bool { py_truthy(value) }
-}
-
-trait NumJson { fn to_json_value(&self) -> Value; }
-impl NumJson for zlc_pulse::num::Num {
-    fn to_json_value(&self) -> Value { crate::to_value(&self.to_json()) }
 }

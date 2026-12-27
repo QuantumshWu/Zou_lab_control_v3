@@ -1862,12 +1862,16 @@ mod tests {
         let saved = ask(&mut host, &events, "pulse_preview", json!({"save": true, "path": picture.display().to_string()}), None);
         assert_eq!((saved, picture.is_file()), (Ok(json!({"saved": [picture]})), true));
         // One that has none as it stands says why, until it is drawn again.
-        host.editor.command("pulse_preview", json!({"size": "0x0"}).as_object().unwrap(), false).unwrap();
+        assert!(ask(&mut host, &events, "pulse_preview", json!({"size": "0x0"}), None).unwrap_err().contains("0x0"));
+        ask(&mut host, &events, "pulse_edit", json!({"edit": "binding", "field_kind": "duration", "period_id": "load", "scan": false, "source": "config"}), None).unwrap();
+        ask(&mut host, &events, "pulse_config", json!({"op": "binding", "field_id": "duration:load", "key": "wait"}), None).unwrap();
+        board(&host).config().load_values(&[("wait".into(), (4.0, "V".into()))], "").unwrap();
+        ask(&mut host, &events, "pulse_config", json!({"op": "mode", "enabled": true}), None).unwrap();
         let why = drawn(&mut host).unwrap_err();
-        assert!(why.starts_with("cannot draw this pulse: "), "{why}");
+        assert!(why.starts_with("Config error: "), "{why}");
         assert_eq!(ask(&mut host, &events, "pulse_preview", json!({"save": true}), None), Err(why));
-        host.editor.command("pulse_preview", json!({"size": null}).as_object().unwrap(), false).unwrap();
-        assert_eq!(drawn(&mut host), Ok((3, true)));
+        ask(&mut host, &events, "pulse_config", json!({"op": "mode", "enabled": false}), None).unwrap();
+        assert_eq!(drawn(&mut host).map(|(_, drawn)| drawn), Ok(true));
     }
 
     fn played(document: &Path, repeats: u64) -> Value {

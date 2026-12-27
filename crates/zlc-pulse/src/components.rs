@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use crate::error::{Result, repr, value_error};
 use crate::model::{Binding, Bracket, Component, FieldRef, Period, Sequence, SequenceParts, Subpulse, available_id, available_name};
 
-fn component<'a>(sequence: &'a Sequence, component_id: &str) -> Result<&'a Component> {
+/// The group `component_id` names, or that this pulse has none.
+pub fn component<'a>(sequence: &'a Sequence, component_id: &str) -> Result<&'a Component> {
     sequence.components.iter().find(|item| item.component_id == component_id)
         .ok_or_else(|| crate::error::Error::new(crate::error::Kind::Value, format!("no component exists with id {}", repr(component_id))))
 }
