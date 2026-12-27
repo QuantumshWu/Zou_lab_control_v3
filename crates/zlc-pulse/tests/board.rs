@@ -254,7 +254,8 @@ fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
 }
 
 /// Whose connection to its server breaks has its board made safe by that server, and what it played is over once the
-/// server says that this was done: not before, not when it failed, and whatever a Stop came to meanwhile.
+/// server says that this was done: not before, and whatever a Stop came to meanwhile. Where it failed the pulse is followed
+/// on, to its own end or until the board is made safe.
 #[test]
 fn a_pulse_whose_owner_is_cut_off_is_over_once_its_server_has_made_the_board_safe() {
     let (line, mut server, port, cut) = served(false, None);
@@ -273,16 +274,22 @@ fn a_pulse_whose_owner_is_cut_off_is_over_once_its_server_has_made_the_board_saf
     turn.set();
     assert_eq!((over(&board), line.board.status()), (Fate::Safed, 0));
     assert!(refusal(board.wait_report(first, None)).contains("the board was made safe"));
-    board.rejoin().unwrap();
-    let second = fire();
-    line.safe_lost.store(true, Ordering::SeqCst);
-    cut(Some(board.client_address().unwrap()));
-    let report = board.wait_report(second, Some(Duration::from_secs(5))).unwrap().expect("what is known of it");
-    assert!(report.fault().contains("disconnect SAFE failed: TimeoutError: SAFE was not answered"), "{}", report.fault());
-    assert_eq!((report.ended(), board.playing(), line.board.status()), (false, Some(true), STATUS_RUNNING));
-    line.safe_lost.store(false, Ordering::SeqCst);
-    board.rejoin().unwrap();
-    assert_eq!((last(&board), line.board.status()), (Some((Some(second), Fate::Safed)), 0));
+    for ends in [true, false] {
+        board.rejoin().unwrap();
+        let id = fire();
+        line.safe_lost.store(true, Ordering::SeqCst);
+        cut(Some(board.client_address().unwrap()));
+        assert_eq!(board.wait_report(id, Some(Duration::from_millis(1500))).unwrap(), None, "it plays on");
+        assert_eq!((board.playing(), line.board.status()), (Some(true), STATUS_RUNNING));
+        if ends {
+            line.board.publish_execution_readback(STATUS_DONE, 0).unwrap();
+            let report = board.wait_report(id, Some(Duration::from_secs(5))).unwrap().expect("how it ended");
+            assert_eq!((report.outcome(), report.failure(), report.command_id), ("done", None, id));
+        }
+        line.safe_lost.store(false, Ordering::SeqCst);
+        board.rejoin().unwrap();
+        assert_eq!((last(&board).unwrap().1 == Fate::Safed, line.board.status()), (!ends, if ends { STATUS_DONE } else { 0 }), "one that has ended is safe");
+    }
     board.wait_report(fire(), Some(Duration::ZERO)).unwrap();
     board.close().unwrap();
     server.close();
@@ -308,14 +315,14 @@ fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe(
     let failed = fire().unwrap_err().message;
     assert!(failed.contains("FIRE was not answered") && failed.contains("SAFE also failed"), "{failed}");
     assert_eq!((board.playing(), line.board.status(), schedule()), (Some(true), STATUS_RUNNING, ("playing".to_owned(), None)));
-    assert!(server.streamer().is_firing(), "and so says whoever sent it to the board");
+    assert!(server.streamer().snapshot().firing, "and so says whoever sent it to the board");
     line.fire_lost.store(false, Ordering::SeqCst);
     line.safe_lost.store(false, Ordering::SeqCst);
     let refused = fire().unwrap_err().message;
     assert!(refused.starts_with("a FIRE the board has not answered could not be followed to its end and may still play: ") && refused.contains("the board did not go safe: "), "{refused}");
     assert_eq!(line.board.status(), STATUS_RUNNING, "what is refused reaches nothing");
     board.safe().unwrap();
-    assert_eq!((board.playing(), line.board.status(), server.streamer().is_firing()), (Some(false), 0, false));
+    assert_eq!((board.playing(), line.board.status(), server.streamer().snapshot().firing), (Some(false), 0, false));
     let next = command_id(&fire().unwrap());
     assert_eq!((last(&board), schedule()), (Some((Some(next), Fate::Playing)), ("playing".to_owned(), Some(next.into()))));
     board.close().unwrap();

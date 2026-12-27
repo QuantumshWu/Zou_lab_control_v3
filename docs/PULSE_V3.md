@@ -176,9 +176,11 @@ schedule's `state`, the editor's lamp, the refusal of the next LOAD or FIRE with
 sentence naming it. So one that was not answered plays too, until the board has gone
 safe; and one whose connection to its pulse server ends, or whose board another client
 takes, was stopped once that server says that its SAFE has succeeded, not before. It
-says so to whoever still waits with the ended ownership's token: `pending` while the
-SAFE is under way, then an `InterruptedError`, or why the SAFE failed. (`wait_done`
-with a null `command_id` is for the FIRE sent last, whose answer may never have come.)
+says so to whoever still waits with the ended ownership's token: `pending` until then,
+or until the FIRE has ended by itself where that SAFE fails, then an
+`InterruptedError`. (`wait_done` with a null `command_id` is for the FIRE sent last,
+whose answer may never have come. A report that comes with `pending` says that the
+board cannot be read now.)
 A FIRE is over when it has ended, whether or not anybody asked. Each change is told
 (`Board::on_change`), and whoever asks (`pulse_wait_done`, a run's watch of it) is
 told the same, as often as it asks. The editor hears so how its own pulse ended, one

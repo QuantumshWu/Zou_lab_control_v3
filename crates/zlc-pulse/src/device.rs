@@ -641,11 +641,11 @@ impl PulseStreamer {
 
     pub fn applied(&self) -> Option<AppliedState> { self.inner().applied.clone() }
 
-    /// The FIRE command id of the current run (0 before any).
+    /// The command id of the FIRE sent last (0 before any).
     pub fn fire_command_id(&self) -> u32 { self.inner().fire_command_id }
-    pub fn is_firing(&self) -> bool { self.inner().firing }
-    pub fn stop_requested(&self) -> bool { self.0.stop.is_set() }
-    pub fn command_id(&self) -> Option<u32> { self.inner().command_id }
+
+    /// Whether FIRE `command_id` is the last and has more to tell ([`Self::wait_done`]).
+    pub fn plays(&self, command_id: u32) -> bool { let inner = self.inner(); inner.firing && inner.fire_command_id == command_id }
 
     // ------------------------------------------------------------ observer
     /// Have the board looked at until the FIRE sent last is known to be over.

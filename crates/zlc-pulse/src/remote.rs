@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::codec::{sequence_from_tree, sequence_to_tree, target_from_tree, target_to_tree};
@@ -374,12 +374,10 @@ fn is_loopback(address: &SocketAddr) -> bool {
 }
 
 // ------------------------------------------------------------------ server
-/// Who owns the board, and by which token: a client while there is no `fault`, and the owner last
-/// told ([`ServerShared::told`]).
-struct Ownership { epoch: u64, client: Option<String>, connection: Option<u64>, token: Option<String>, fault: Option<Fault>, told: Option<String> }
-
-/// Why nobody can own the board: the SAFE that ends the last ownership has not been answered yet, or it failed (its words).
-enum Fault { Pending, Failed(String) }
+/// Who owns the board: a client, or nobody, and nobody can while the SAFE that ends the last ownership has not succeeded
+/// (`fault`). The last ownership's token stays when that ends: what the board played for it may not have ended with it.
+/// `told`: the owner last told ([`ServerShared::told`]).
+struct Ownership { epoch: u64, client: Option<String>, connection: Option<u64>, token: Option<String>, fault: bool, told: Option<String> }
 
 /// Hears the board's owner each time it changes: the owning client's address (`ip:port`), or
 /// None while nobody owns it (between an owner's going and the next claim, or after a failed SAFE).
@@ -388,8 +386,6 @@ pub type OwnerSink = Box<dyn Fn(Option<&str>) + Send>;
 struct ServerShared {
     streamer: PulseStreamer,
     ownership: Mutex<Ownership>,
-    /// Told when the SAFE that ends an ownership has an outcome.
-    settled: Condvar,
     owner_sink: Mutex<Option<OwnerSink>>,
     command_lane: Mutex<()>,
     peers: AtomicBool,
@@ -422,7 +418,7 @@ impl ServerShared {
     /// The owner as `owner` now has it, told if it changed: under the ownership lock, so the
     /// changes are heard in the order they happened.
     fn told(&self, owner: &mut Ownership) {
-        let now = owner.client.clone().filter(|_| owner.fault.is_none());
+        let now = owner.client.clone().filter(|_| !owner.fault);
         if now == owner.told { return; }
         owner.told = now;
         if let Some(sink) = self.owner_sink.lock().unwrap_or_else(|p| p.into_inner()).as_ref() { sink(owner.told.as_deref()); }
@@ -450,9 +446,8 @@ impl ServerShared {
     fn end<'a>(&'a self, mut owner: MutexGuard<'a, Ownership>, what: &str) -> Option<(MutexGuard<'a, Ownership>, Result<Option<SafeReadback>>)> {
         let to_drop = owner.connection.take();
         owner.client = None;
-        owner.token = None;
         owner.epoch += 1;
-        owner.fault = Some(Fault::Pending);
+        owner.fault = true;
         self.told(&mut owner);
         let transition = owner.epoch;
         drop(owner);
@@ -463,14 +458,13 @@ impl ServerShared {
             .map_err(|error| Error::new(Kind::Runtime, format!("{what} SAFE failed: {}: {}", error.kind.python_name(), error.message.replace('\n', " "))));
         let mut owner = self.ownership();
         if owner.epoch != transition { return None; }
-        owner.fault = outcome.as_ref().err().map(|error| Fault::Failed(error.message.clone()));
-        self.settled.notify_all();
+        owner.fault = outcome.is_err();
         Some((owner, outcome))
     }
 
     fn claim(&self, client: &str, connection: u64) -> Result<()> {
         let mut owner = self.ownership();
-        if owner.client.is_some() || owner.fault.is_some() {
+        if owner.client.is_some() || owner.fault {
             if let Some(previous) = &owner.client { server_log("CLIENT REPLACED", Some(previous), &format!("by={client}")); }
             let Some((settled, outcome)) = self.end(owner, "takeover") else { return Err(Error::new(Kind::Runtime, "client takeover was superseded")) };
             if let Err(error) = outcome {
@@ -490,7 +484,7 @@ impl ServerShared {
 
     fn owns(&self, client: &str, connection: u64, epoch: Option<u64>) -> bool {
         let owner = self.ownership();
-        owner.fault.is_none() && owner.client.as_deref() == Some(client) && owner.connection == Some(connection) && epoch.is_none_or(|e| e == owner.epoch)
+        !owner.fault && owner.client.as_deref() == Some(client) && owner.connection == Some(connection) && epoch.is_none_or(|e| e == owner.epoch)
     }
 
     fn dispatch(&self, method: &str, params: &Json, client: &str, connection: u64) -> Result<Json> {
@@ -585,13 +579,12 @@ impl ServerShared {
     }
 
     fn owns_locked(&self, owner: &Ownership, client: &str, connection: u64) -> bool {
-        owner.fault.is_none() && owner.client.as_deref() == Some(client) && owner.connection == Some(connection)
+        !owner.fault && owner.client.as_deref() == Some(client) && owner.connection == Some(connection)
     }
 
-    /// `wait_done`: the report of the owner's FIRE `command_id` (null: the one sent last), waited for at most `timeout`;
-    /// `pending`: it plays on. The device gives a report once, so that whoever is given it here is told it, whatever has
-    /// come since. Whose token owns the board no longer is told what became of the FIRE all the same: an `InterruptedError`
-    /// once the SAFE that ended that ownership has succeeded, or why that failed.
+    /// `wait_done`: what the device has to tell of the owner's FIRE `command_id` (null: the one sent last), waited for at
+    /// most `timeout`, and whether there is more to come (`pending`): until the FIRE is known to be over, also once its
+    /// ownership has ended and the SAFE that does it has not succeeded. That it did is an `InterruptedError`.
     fn wait_owner_done(&self, params: &Json) -> Result<Json> {
         let asked = || {
             let command_id = match params.get("command_id")? { Json::Null => None, id => Some(u32::try_from(id.as_int()?).ok().filter(|id| *id > 0)?) };
@@ -601,31 +594,29 @@ impl ServerShared {
         let Some((token, command_id, timeout)) = asked() else {
             return value_error("wait_done requires token, positive command_id (null: the FIRE sent last) and timeout in [0, 1]");
         };
-        let until = Instant::now() + timeout;
-        let answer = |report: Option<&DoneReport>, pending: bool| Ok(Json::object(vec![("report", report.map_or(Json::Null, report_tree)), ("pending", Json::Bool(pending))]));
-        if let Some(owner) = self.named(token) {
-            let command_id = command_id.unwrap_or_else(|| self.streamer.fire_command_id());
-            if let Some(report) = self.streamer.wait_done(Some(timeout), Some(command_id))? {
-                let event = if report.fault().is_empty() { "DONE" } else { "ERROR" };
-                server_log(event, Some(&owner), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}",
+        // Read before the token is compared: it is of the ownership that the token names then, or of one before it.
+        let last = self.streamer.fire_command_id();
+        // Nothing is fired for the next ownership, and no server begins to serve, but after a SAFE that succeeded.
+        if self.ownership().token.as_deref() == Some(token) {
+            let command_id = command_id.unwrap_or(last);
+            let report = self.streamer.wait_done(Some(timeout), Some(command_id))?;
+            if let Some(report) = &report {
+                let (event, fault) = match report.fault() {
+                    fault if fault.is_empty() => ("DONE", fault),
+                    fault => (if report.ended() { "ERROR" } else { "UNREAD" }, format!(" fault={fault:?}")),
+                };
+                server_log(event, self.named(token).as_deref(), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}{fault}",
                     report.status, report.cursor, report.underflow, report.elapsed_seconds * 1e3, report.command_id));
-                return answer(Some(&report), false);
             }
-            let current = !self.streamer.stop_requested() && command_id == self.streamer.fire_command_id() && Some(command_id) == self.streamer.command_id();
-            let pending = self.streamer.is_firing() && current;
-            if self.named(token).is_some() { return answer(None, pending); }
+            let pending = self.streamer.plays(command_id);
+            if report.is_some() || pending || self.named(token).is_some() {
+                return Ok(Json::object(vec![("report", report.as_ref().map_or(Json::Null, report_tree)), ("pending", Json::Bool(pending))]));
+            }
         }
-        // No ownership ends, and no server begins to serve, but by a SAFE that succeeded.
-        let owner = self.settled.wait_timeout_while(self.ownership(), until.saturating_duration_since(Instant::now()), |owner| matches!(owner.fault, Some(Fault::Pending)))
-            .unwrap_or_else(|p| p.into_inner()).0;
-        match &owner.fault {
-            None => Err(Error::new(Kind::Interrupted, "the board was made safe when this client's ownership ended")),
-            Some(Fault::Pending) => answer(None, true),
-            Some(Fault::Failed(why)) => Err(Error::new(Kind::Runtime, why.clone())),
-        }
+        Err(Error::new(Kind::Interrupted, "the board was made safe when this client's ownership ended"))
     }
 
-    /// The owner that `token` names; None when it names nobody (any more).
+    /// The owner that `token` names; None when it owns the board no longer.
     fn named(&self, token: &str) -> Option<String> {
         let owner = self.ownership();
         owner.client.clone().filter(|_| owner.token.as_deref() == Some(token))
@@ -674,7 +665,7 @@ impl ServerShared {
             "close" => safe + bounds.close,
             _ => Duration::ZERO,
         };
-        if taking { let owner = self.ownership(); if owner.client.is_some() || owner.fault.is_some() { budget += 2 * safe; } }
+        if taking { let owner = self.ownership(); if owner.client.is_some() || owner.fault { budget += 2 * safe; } }
         budget.max(DEFAULT_REQUEST_TIMEOUT)
     }
 
@@ -759,7 +750,7 @@ impl PulseRemoteServer {
                     address.rsplit(':').next().unwrap_or(address))))?;
         let address = listener.local_addr()?;
         Ok(PulseRemoteServer { listener, address, thread: None, shared: Arc::new(ServerShared {
-            streamer, ownership: Mutex::new(Ownership { epoch: 0, client: None, connection: None, token: None, fault: None, told: None }), settled: Condvar::new(),
+            streamer, ownership: Mutex::new(Ownership { epoch: 0, client: None, connection: None, token: None, fault: false, told: None }),
             owner_sink: Mutex::new(None), command_lane: Mutex::new(()), peers: AtomicBool::new(peers), connections: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(1), closing: AtomicBool::new(false), served: AtomicBool::new(false),
         }) })

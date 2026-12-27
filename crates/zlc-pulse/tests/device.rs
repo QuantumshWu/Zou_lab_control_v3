@@ -85,32 +85,32 @@ fn a_fire_is_followed_until_the_board_itself_says_that_it_is_over() {
     streamer.fire(1, 1).unwrap();
     line.deaf.store(true, Ordering::SeqCst);
     let unread = news().expect("that it cannot be looked at");
-    assert_eq!((unread.ended(), unread.status, streamer.is_firing()), (false, STATUS_RUNNING, true));
+    assert_eq!((unread.ended(), unread.status, streamer.snapshot().firing), (false, STATUS_RUNNING, true));
     assert!(unread.fault().starts_with("pulse observer failed: TimeoutError: a read was not answered; the line failed "), "{}", unread.fault());
     line.safe_lost.store(true, Ordering::SeqCst);
     let waiter = { let streamer = streamer.clone(); std::thread::spawn(move || streamer.wait_done(Some(Duration::from_millis(300)), None).unwrap()) };
     assert_eq!(streamer.safe().unwrap_err().message, "SAFE was not answered");
-    assert_eq!((waiter.join().unwrap(), streamer.is_firing()), (None, true), "that is known, and a Stop that failed changes nothing");
+    assert_eq!((waiter.join().unwrap(), streamer.snapshot().firing), (None, true), "that is known, and a Stop that failed changes nothing");
     line.deaf.store(false, Ordering::SeqCst);
     ends();
     let report = news().expect("how it ended");
-    assert_eq!((report.outcome(), report.failure(), report.poll_failures > 1, streamer.is_firing()), ("done", None, true, false));
+    assert_eq!((report.outcome(), report.failure(), report.poll_failures > 1, streamer.snapshot().firing), ("done", None, true, false));
     // Another hand makes the board safe, or resets it.
     streamer.fire(1, 1).unwrap();
     line.board.command(CMD_SAFE, 900, 1, 1, None, None).unwrap();
-    assert_eq!((news(), streamer.is_firing()), (None, false));
+    assert_eq!((news(), streamer.snapshot().firing), (None, false));
     // The board has not had it, and says how the one before it ended.
     streamer.fire(1, 1).unwrap();
     ends();
     assert_eq!(news().expect("its report").status, STATUS_DONE);
     line.fire_unsent.store(true, Ordering::SeqCst);
     streamer.fire(1, 1).unwrap_err();
-    assert_eq!((news(), streamer.is_firing(), streamer.snapshot().status), (None, false, STATUS_DONE));
+    assert_eq!((news(), streamer.snapshot().firing, streamer.snapshot().status), (None, false, STATUS_DONE));
     // The board has it, though its answer was lost.
     line.fire_unsent.store(false, Ordering::SeqCst);
     line.fire_lost.store(true, Ordering::SeqCst);
     streamer.fire(1, 1).unwrap_err();
-    while streamer.snapshot().status != STATUS_RUNNING { assert!(streamer.is_firing()); std::thread::sleep(Duration::from_millis(1)); }
+    while streamer.snapshot().status != STATUS_RUNNING { assert!(streamer.snapshot().firing); std::thread::sleep(Duration::from_millis(1)); }
     ends();
     assert_eq!(news().map(|report| (report.outcome(), report.command_id)), Some(("done", streamer.fire_command_id())));
     line.safe_lost.store(false, Ordering::SeqCst);
