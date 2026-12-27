@@ -2057,33 +2057,40 @@ mod tests {
         assert_eq!(last_fire(&host), Some((id, Fate::Safed)));
     }
 
-    /// A FIRE the board has not answered is the run's as any other: what may play of it when the run ends is made SAFE.
-    #[test]
-    fn a_run_ended_with_an_unanswered_fire_leaves_the_board_safe() {
-        use std::time::Instant;
-        use zlc_pulse::transport::{Event, MemoryRegisterTransport, RegisterTransport};
-        type Reply<T> = zlc_pulse::Result<T>;
-        /// A board in memory that carries out a FIRE and no SAFE while its answers to both are `lost`.
-        struct Line { board: MemoryRegisterTransport, lost: std::sync::atomic::AtomicBool }
-        impl RegisterTransport for Line {
-            fn start(&self) -> Reply<()> { self.board.start() }
-            fn close(&self) -> Reply<()> { self.board.close() }
-            fn write_words(&self, rows: &[(u32, u32)], stop: Option<&Event>, deadline: Option<Instant>) -> Reply<()> { self.board.write_words(rows, stop, deadline) }
-            fn read_words(&self, offset: u32, count: u32, stop: Option<&Event>, deadline: Option<Instant>) -> Reply<Vec<u32>> { self.board.read_words(offset, count, stop, deadline) }
-            fn command(&self, code: u32, id: u32, runs: u32, scans: u32, stop: Option<&Event>, deadline: Option<Instant>) -> Reply<(u32, u32)> {
-                let lost = self.lost.load(Ordering::SeqCst) && [zlc_pulse::wire::CMD_FIRE, zlc_pulse::wire::CMD_SAFE].contains(&code);
-                let answer = if lost && code == zlc_pulse::wire::CMD_SAFE { Ok((0, 0)) } else { self.board.command(code, id, runs, scans, stop, deadline) };
-                if lost { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Timeout, "no answer")) } else { answer }
-            }
+    type Reply<T> = zlc_pulse::Result<T>;
+
+    /// A board in memory that carries out a FIRE and no SAFE while its answers to both are `lost`.
+    struct Line { board: zlc_pulse::transport::MemoryRegisterTransport, lost: std::sync::atomic::AtomicBool }
+
+    impl zlc_pulse::transport::RegisterTransport for Line {
+        fn start(&self) -> Reply<()> { self.board.start() }
+        fn close(&self) -> Reply<()> { self.board.close() }
+        fn write_words(&self, rows: &[(u32, u32)], stop: Option<&Event>, deadline: Option<std::time::Instant>) -> Reply<()> { self.board.write_words(rows, stop, deadline) }
+        fn read_words(&self, offset: u32, count: u32, stop: Option<&Event>, deadline: Option<std::time::Instant>) -> Reply<Vec<u32>> { self.board.read_words(offset, count, stop, deadline) }
+        fn command(&self, code: u32, id: u32, runs: u32, scans: u32, stop: Option<&Event>, deadline: Option<std::time::Instant>) -> Reply<(u32, u32)> {
+            let lost = self.lost.load(Ordering::SeqCst) && [zlc_pulse::wire::CMD_FIRE, zlc_pulse::wire::CMD_SAFE].contains(&code);
+            let answer = if lost && code == zlc_pulse::wire::CMD_SAFE { Ok((0, 0)) } else { self.board.command(code, id, runs, scans, stop, deadline) };
+            if lost { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Timeout, "no answer")) } else { answer }
         }
+    }
+
+    /// [`host_of`] a pulse server whose board is a [`Line`].
+    fn lined(name: &str) -> (Arc<Line>, zlc_pulse::remote::PulseRemoteServer, PulseHost, Receiver<PulseEvent>, PathBuf) {
         let config = zlc_pulse::wire::require_streamer_config(&zlc_pulse::wire::load_streamer_config(None).unwrap().source.unwrap()).unwrap();
         let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
-        let line = Arc::new(Line { board: MemoryRegisterTransport::new(&config.params, false, false).unwrap(), lost: false.into() });
+        let line = Arc::new(Line { board: zlc_pulse::transport::MemoryRegisterTransport::new(&config.params, false, false).unwrap(), lost: false.into() });
         let streamer = zlc_pulse::device::PulseStreamer::new(line.clone(), config.params, config.clock_hz, target).unwrap();
         streamer.open().unwrap();
         let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
         server.start().unwrap();
-        let (host, events, document) = host_of("unanswered", Board::remote("127.0.0.1", server.address().port()).unwrap());
+        let (host, events, document) = host_of(name, Board::remote("127.0.0.1", server.address().port()).unwrap());
+        (line, server, host, events, document)
+    }
+
+    /// A FIRE the board has not answered is the run's as any other: what may play of it when the run ends is made SAFE.
+    #[test]
+    fn a_run_ended_with_an_unanswered_fire_leaves_the_board_safe() {
+        let (line, mut server, host, events, document) = lined("unanswered");
         claim(&host, &["scan#1"]);
         let staged = |stage: &str| { let mut run = played(&document, 0); run["stage"] = json!(stage); run_asks(&host, "scan#1", "pulse_run", run) };
         staged("load").unwrap();
@@ -2097,22 +2104,38 @@ mod tests {
             if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after scan#1"), "{line}"); break; }
         }
         assert_eq!((board(&host).playing(), line.board.status()), (Some(false), 0));
-        // Its server gone while it plays, the device is let go all the same, and what may still play is said.
-        claim(&host, &["scan#2"]);
-        let id = run_asks(&host, "scan#2", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap();
-        server.close();
-        let mut host = host; host.close_device("sequencer");
-        let (mut told, mut closed) = (None, None);
-        while closed.is_none() {
-            match events.recv_timeout(Duration::from_secs(30)).expect("the close") {
-                PulseEvent::Log { line, .. } if line.contains("ZLC CLOSED: ") => told = Some(line),
-                PulseEvent::Closed { error, .. } => closed = Some(error),
-                _ => {}
-            }
-        }
-        assert_eq!(closed, Some(None));
-        assert!(told.as_ref().is_some_and(|line| line.contains(&format!("ZLC CLOSED: FIRE {id} could not be followed to its end and may still play: "))), "{told:?}");
+        let mut host = host;
         host.shutdown();
+        server.close();
+    }
+
+    /// A board let go while it plays, that is not known to be safe, is said to play on: by its close, which keeps the
+    /// device, where it answers that it did not go safe; in the device's log where its server is gone, or its computer is
+    /// (`lose_device`), and it is let go all the same.
+    #[test]
+    fn a_board_let_go_that_may_still_play_is_said_to() {
+        for how in ["not safe", "server gone", "lost"] {
+            let (line, mut server, mut host, events, document) = lined(&format!("let_go_{}", how.replace(' ', "_")));
+            claim(&host, &["scan#1"]);
+            let id = run_asks(&host, "scan#1", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap();
+            if how == "server gone" { server.close(); } else { line.lost.store(true, Ordering::SeqCst); }
+            if how == "lost" { host.lose_device("sequencer"); } else { host.close_device("sequencer"); }
+            let said = loop {
+                match events.recv_timeout(Duration::from_secs(30)).expect("what is left there") {
+                    PulseEvent::Log { line, .. } if line.contains("ZLC CLOSED: ") => break line,
+                    PulseEvent::Closed { error, .. } => break error.expect("not safe"),
+                    _ => {}
+                }
+            };
+            assert_eq!(said.contains("ZLC CLOSED: "), how != "not safe", "{how}: {said}");
+            assert!(said.contains(&format!("FIRE {id} could not be followed to its end and may still play: ")), "{how}: {said}");
+            if how == "server gone" {
+                assert!(matches!(events.recv_timeout(Duration::from_secs(30)), Ok(PulseEvent::Closed { error: None, .. })), "let go all the same");
+            }
+            line.lost.store(false, Ordering::SeqCst);
+            host.shutdown();
+            server.close();
+        }
     }
 
     /// Closing the window does not wait for the board: its SAFE close runs on the SAFE lane, however
