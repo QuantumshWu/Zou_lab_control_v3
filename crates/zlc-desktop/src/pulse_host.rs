@@ -1539,6 +1539,15 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
     let mut child = job.spawn(std::process::Command::new(python).env_remove("PYTHONHOME").envs(zlc_plugin_host::plugin_environment(python)).args(["-c", SCAN_RUNNER])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()),
         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW).map_err(|error| error.to_string())?;
+    // Read as it is said: a program that says more than a pipe holds would wait for its reader.
+    fn whole(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(mut stream) = stream { let _ = stream.read_to_end(&mut said); }
+            String::from_utf8_lossy(&said).into_owned()
+        })
+    }
+    let (out, err) = (whole(child.stdout.take()), whole(child.stderr.take()));
     if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(source.as_bytes()); }
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     let status = loop {
@@ -1547,9 +1556,7 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(job);
-    let (mut out, mut err) = (String::new(), String::new());
-    if let Some(mut stdout) = child.stdout.take() { let _ = stdout.read_to_string(&mut out); }
-    if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut err); }
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if !status.success() {
         let last = err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("the interpreter failed").trim().to_owned();
         return Err(last);
