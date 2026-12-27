@@ -190,7 +190,7 @@ pub struct ReadFile {
     pub path: String,
     /// First byte of the page (text, or a long Figure summary).
     pub offset: Option<u64>,
-    /// At most this many bytes (1-64000, default 16000).
+    /// At most this many bytes (1-32000, default 16000).
     pub limit: Option<u64>,
     /// A Figure archive's one section, by name from section_names.
     pub section: Option<String>,
@@ -402,7 +402,7 @@ pub struct GetFit {
     pub panel: String,
     /// First row (facet grids have one row per cell).
     pub offset: Option<u64>,
-    /// At most this many rows (1-4096, default 100).
+    /// At most this many rows (1-150, default 100).
     pub limit: Option<u64>,
 }
 
@@ -445,7 +445,7 @@ pub struct ListPlugins {
 pub struct DeviceLog {
     /// Device instance id from get_state devices.
     pub device: String,
-    /// The newest this many lines (default 200, at most 2000).
+    /// The newest this many lines (default 100, at most 2000).
     pub lines: Option<u64>,
 }
 

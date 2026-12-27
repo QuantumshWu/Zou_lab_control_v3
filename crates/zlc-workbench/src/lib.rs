@@ -585,7 +585,7 @@ impl Workbench {
             "list_plugins" => self.list_plugins(params["type_id"].as_str()).map(Some),
             "get_device_log" => {
                 let device = text(params, "device")?;
-                let lines = params["lines"].as_u64().unwrap_or(200).min(LOG_LINES as u64) as usize;
+                let lines = params["lines"].as_u64().unwrap_or(100).min(LOG_LINES as u64) as usize;
                 Ok(Some(json!({"device": device, "lines": self.device_log(device, lines)})))
             }
             "estimate_node" => self.estimate_node(text(params, "node")?, request).map(|()| None),

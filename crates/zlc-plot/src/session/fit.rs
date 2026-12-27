@@ -335,7 +335,7 @@ impl PlotSession {
     /// what sets its cell apart: why its fit failed, or took the simpler model and what that held.
     pub fn fit_summary(&self, offset: i64, limit: i64) -> Result<Json> {
         if offset < 0 { return Err(PlotError::value("offset must be a non-negative integer")); }
-        if !(1..=4096).contains(&limit) { return Err(PlotError::value("limit must be an integer from 1 to 4096")); }
+        if !(1..=150).contains(&limit) { return Err(PlotError::value("limit must be an integer from 1 to 150")); }
         if self.closed { return Err(PlotError::runtime("plot session is closed")); }
         let (offset, limit) = (offset as usize, limit as usize);
         let generation = self.data_generation();

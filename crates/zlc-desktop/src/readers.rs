@@ -82,7 +82,7 @@ const TEXT: &[&str] = &["json", "txt", "md", "log", "csv", "tsv"];
 pub fn read_file(root: &Path, params: &Value) -> Result<ToolOutput, String> {
     let path = params["path"].as_str().ok_or("path is required")?;
     let offset = params["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = page(params, "limit", 16000, 1..=64000)?;
+    let limit = page(params, "limit", 16000, 1..=32000)?;
     let file = inside(root, path)?;
     if file.is_dir() { return Err(format!("{path:?} is a folder; list it with list_files")); }
     let size = file.metadata().map_err(|error| error.to_string())?.len();
