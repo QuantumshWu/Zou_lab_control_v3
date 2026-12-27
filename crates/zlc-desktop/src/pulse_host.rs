@@ -1135,6 +1135,8 @@ impl PulseHost {
         // Published, the board is the other computer's: nothing here plays it (Stop still makes it safe).
         if drives(action) && self.given.as_ref().is_some_and(|given| given.published) { return Handled::Now(Err(published_refusal(self.editor.board().map(|board| &**board)))); }
         match action {
+            // A look changes nothing: what the last command warned of stays, and no page is told anew.
+            "pulse_state" => return Handled::Now(Ok(self.editor.control_state())),
             // v2 save_preview_image: the drawing as it is, beside the pulse under a fresh name (no dialog).
             "pulse_preview" if command["save"].as_bool() == Some(true) => return self.save_preview(command["path"].as_str().map(str::to_owned), operator, request),
             "pulse_ready" => { self.dpr = command["dpr"].as_f64().filter(|dpr| *dpr > 0.0).unwrap_or(1.0); self.dispatch(); return Handled::Now(Ok(Value::Null)); }
@@ -1830,6 +1832,10 @@ mod tests {
         let synced = ask(&mut host, &events, "pulse_sync", json!({}), None).unwrap();
         assert!(synced["report"].as_str().is_some_and(|said| said.starts_with("Synced from the board")), "{synced}");
         assert_eq!(ask(&mut host, &events, "pulse_hold", json!({}), None), Err("There is no scan to hold a point of".into()));
+        // A look tells the window's page nothing, and leaves what was last warned of.
+        assert!(host.view().is_some() && host.view().is_none());
+        assert_eq!(ask(&mut host, &events, "pulse_state", json!({}), None).unwrap()["last_warning"], "There is no scan to hold a point of");
+        assert!(host.view().is_none());
         assert!(matches!(host.command("pulse_fire", &json!({}), true, 2, None), Handled::Now(Ok(said)) if said["accepted"] == true));
         // A document played by itself: what plays, without the pulse as it is archived.
         ask(&mut host, &events, "pulse_stop", json!({}), None).unwrap();

@@ -315,7 +315,7 @@ fn how_a_board_command_came_out_is_told_once() {
     assert_eq!((came.len(), came[0].0, came[1].clone()), (2, play, (stop, Ok(json!({"stopped": true})))));
     assert!(came[0].1.as_ref().unwrap_err().contains("took its place"), "{came:?}");
     assert!(editor.take_settled().is_empty());
-    assert_eq!((editor.command("pulse_state", &Map::new(), false).is_ok(), editor.begun()), (true, None::<Going>));
+    assert_eq!((editor.command("pulse_validate", &Map::new(), false).is_ok(), editor.begun()), (true, None::<Going>));
     let _ = std::fs::remove_dir_all(&folder);
 }
 

@@ -1724,8 +1724,6 @@ impl Editor {
     /// is said in the window; a remote caller gets it as its answer only.
     pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
         self.begun = None;
-        // A look changes nothing: the last command's words stay as well.
-        if action == "pulse_state" { return Ok(self.control_state()); }
         self.last_warning.clear();
         self.summary_note = None;
         let before = (!operator).then(|| self.control_state());
