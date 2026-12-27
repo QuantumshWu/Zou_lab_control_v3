@@ -97,7 +97,8 @@ drives the device is refused while a run holds it. `get_device_log {device}` is 
 
 `camera_measurement` publishes `@logic/<node>/frames`: whole cycles of `frames_per_cycle` frames, `repeat`
 cycles (0 = until stopped). A blank exposure or ROI field keeps the camera's current value for that field.
-It arms the camera and reports `ready`; the triggers come from the Pulse. For a finite manual capture, open
+It arms the camera and reports `ready`; the triggers come from the Pulse: a run that goes on while its output has no
+`shape` gets none. For a finite manual capture, open
 the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`,
 `pulse_fire`. Then `wait {node, until: "terminal"}` and `pulse_stop` if the pulse repeats forever.
 
