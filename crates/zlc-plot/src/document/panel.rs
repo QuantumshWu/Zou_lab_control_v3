@@ -123,6 +123,7 @@ impl<R: DocumentRead> Panel<R> {
         if let Some(queue) = queue { return self.apply_queue(shared, binding, read, target, queue, own); }
         let schema = PlotSchema::new(read.source().schema.clone());
         let same_source = self.initial_overlay.is_some() || self.source.as_ref().is_some_and(|source| source.signal == binding.signal);
+        let altered = own.changes() || self.configured.as_ref().is_some_and(|previous| previous.signal != binding.signal);
         let candidate = match self.configured.clone() {
             None => {
                 let (start, mut kept) = declared_start(Edit::start(&self.key, binding, target)?, vec![own]);
@@ -143,7 +144,7 @@ impl<R: DocumentRead> Panel<R> {
         self.configured = Some(Configured { signal: binding.signal.clone(), window: binding.window, configuration: candidate.clone() });
         let status = self.status_mut();
         status.error = None;
-        status.edit_error = None;
+        if altered { status.edit_error = None; }
         status.authoring_pending = Some(false);
         status.message = (candidate.has_numerical_work() && candidate.science_changed).then(|| "Preparing numerical results".to_owned());
         Ok(Resolution { configuration: candidate, changed: true, shown: None, failure: None })

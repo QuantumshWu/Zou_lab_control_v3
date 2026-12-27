@@ -100,7 +100,7 @@ pub(crate) struct PanelStatus {
     pub message: Option<String>,
     pub derivation_error: Option<String>,
     /// Queued edits the arriving data refused (and a command's own edit
-    /// refused after them).
+    /// refused after them): said until the panel is changed again.
     pub edit_error: Option<String>,
     /// The edits made while the panel had no read.
     pub queue: Option<Queue>,

@@ -176,6 +176,26 @@ fn a_rolling_panel_frames_a_finite_run_by_its_records() {
     assert_eq!(panel.main_axes().x_limits, (-4.0, 0.0));
 }
 
+/// A setting there were no data to judge by is judged by the first there are: the panel says it was refused over all it
+/// draws from then on, until it is changed again.
+#[test]
+fn what_the_first_data_refuse_is_said_until_the_panel_is_changed_again() {
+    let (runtime, mut panel) = (Runtime::new(), Panel::new());
+    let inputs = |waiting: bool| json!([{"panel": P, "signal": "voltage", "kind": "curve", "window": 100, "epoch": 1, "waiting": waiting}]);
+    let sync = |waiting: bool| json!({"action": "sync_panels", "inputs": inputs(waiting), "targets": {P: {"semantic": {"kind": "curve"}, "size": "2x2"}}});
+    let configure = |semantic: Json| json!({"action": "configure", "panel": P, "inputs": inputs(true), "semantic": semantic});
+    panel.execute(sync(true), None);
+    panel.execute(configure(json!({"gone": 1})), None);
+    let mut read = stream(&runtime, SAMPLES, Some(100));
+    for _ in 0..3 {
+        let (shown, picture) = panel.execute(sync(false), Some(&read));
+        assert_eq!((shown["error"].as_str(), picture.is_some()), (Some("Not applied when data arrived: unknown semantic setting 'gone'"), true));
+        read = stream(&runtime, SAMPLES, Some(100));
+    }
+    assert!(panel.execute(configure(json!({"reduction": "max"})), Some(&read)).0["error"].is_null());
+    assert!(panel.execute(sync(false), Some(&read)).0["error"].is_null());
+}
+
 #[test]
 fn a_waiting_panels_portable_choices_apply_to_its_first_available_signal() {
     let mut panel = Panel::new();

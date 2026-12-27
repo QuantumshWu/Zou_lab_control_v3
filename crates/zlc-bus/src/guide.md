@@ -196,7 +196,8 @@ before Start. Configure the result panel and its fit before Start: the first swe
 a new one's `id` is there. `get_state {panel}` has its `form`: `size_choices` and the `controls` of section
 `semantic` (`kind`, `cell_kind`, `reduction`, and one `fate:<domain>:<axis>` per data axis) and `display`
 (colormap, limits, bins, uncertainty, ...). `configure {panel, semantic: {...}, parameters: {...}, size,
-binding: {window}}` sets them with exactly the values the controls list.
+binding: {window}}` sets them with exactly the values the controls list. Without data yet they are kept for the first
+that come: one those refuse is said in the panel's `error` ("Not applied when data arrived: ...") until it is changed again.
 
 `point_map` colours sites by the selected signal's value in their recorded calibration geometry.
 Use the panel's axis controls to select or reduce extra dimensions.
