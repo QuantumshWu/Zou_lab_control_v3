@@ -1349,7 +1349,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          stopped) or that the board has played another since. Anybody may ask, and again: the board keeps its last one's."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \
-         state none|loaded|playing|stopped|done, command_id, run_repeats (shots per scan point; 0: the first point without end), scan_repeats \
+         state none|loaded|playing|stopped|done, command_id (null until the board has answered the FIRE), run_repeats (shots per scan point; 0: the first point without end), scan_repeats \
          (table sweeps; 0: without end), sent_us, answered_us (this computer's clock when the FIRE was sent and answered), lane, \
          points: [{rising: [seconds after the point begins], duration: seconds}]}. Any client may read it, whoever holds the board."),
     command!("pulse_estimate", PulseEstimate, read, false,

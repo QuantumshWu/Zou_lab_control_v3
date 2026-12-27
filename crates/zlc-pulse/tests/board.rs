@@ -1,7 +1,9 @@
 //! The virtual board (the device on its memory twin, played at wall time into
 //! a world) and the run surface nodes use. The deployed board's manifest
 //! ships with this crate (`fpga/`); no hardware.
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,8 +13,8 @@ use zlc_pulse::run::{ScanRows, describe_document, describe_sequence, done_json, 
 use zlc_pulse::compile::compile_sequence;
 use zlc_pulse::device::DoneReport;
 use zlc_pulse::json::Json;
-use zlc_pulse::transport::Event;
-use zlc_pulse::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
+use zlc_pulse::transport::{Event, MemoryRegisterTransport, RegisterTransport};
+use zlc_pulse::wire::{CMD_FIRE, CMD_SAFE, STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
 
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
@@ -145,25 +147,46 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     board.close().unwrap();
 }
 
-/// A board in memory on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it
-/// that can be cut: its port, and the cut. Of the server's answers the first with `lost` in it does not arrive: its
-/// connection ends instead.
-fn served(plays: bool, lost: Option<&'static str>) -> (zlc_pulse::remote::PulseRemoteServer, u16, impl FnOnce()) {
+/// A board in memory with a line to it that fails as asked: a FIRE is carried out and its answer lost (`fire_lost`), a
+/// SAFE is not carried out (`safe_lost`), or waits for its turn (`safe_waits`).
+struct Line { board: MemoryRegisterTransport, fire_lost: AtomicBool, safe_lost: AtomicBool, safe_waits: Mutex<Option<Arc<Event>>> }
+
+impl RegisterTransport for Line {
+    fn start(&self) -> zlc_pulse::Result<()> { self.board.start() }
+    fn close(&self) -> zlc_pulse::Result<()> { self.board.close() }
+    fn write_words(&self, rows: &[(u32, u32)], stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<()> { self.board.write_words(rows, stop, deadline) }
+    fn read_words(&self, offset: u32, count: u32, stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<Vec<u32>> { self.board.read_words(offset, count, stop, deadline) }
+    fn command(&self, code: u32, id: u32, runs: u32, scans: u32, stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<(u32, u32)> {
+        let lost = |word: &str| Err(zlc_pulse::Error::new(zlc_pulse::Kind::Timeout, format!("{word} was not answered")));
+        if code == CMD_SAFE {
+            let turn = self.safe_waits.lock().unwrap().clone();
+            if let Some(turn) = turn { turn.wait(None); }
+            if self.safe_lost.load(Ordering::SeqCst) { return lost("SAFE"); }
+        }
+        let answer = self.board.command(code, id, runs, scans, stop, deadline);
+        if code == CMD_FIRE && self.fire_lost.load(Ordering::SeqCst) { lost("FIRE") } else { answer }
+    }
+}
+
+/// That board on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it that can be
+/// cut: its port, and the cut, of the one connection that comes from an address or of everything. Of the server's answers
+/// the first with `lost` in it does not arrive: its connection ends instead.
+fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::remote::PulseRemoteServer, u16, impl Fn(Option<SocketAddr>)) {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
     let found = zlc_pulse::wire::load_streamer_config(None).unwrap();
     let config = zlc_pulse::wire::require_streamer_config(found.source.as_ref().unwrap()).unwrap();
     let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
-    let memory = Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&config.params, plays, false).unwrap());
-    let streamer = zlc_pulse::device::PulseStreamer::new(memory, config.params, config.clock_hz, target).unwrap();
+    let line = Arc::new(Line { board: MemoryRegisterTransport::new(&config.params, plays, false).unwrap(), fire_lost: AtomicBool::new(false),
+                               safe_lost: AtomicBool::new(false), safe_waits: Mutex::new(None) });
+    let streamer = zlc_pulse::device::PulseStreamer::new(line.clone(), config.params, config.clock_hz, target).unwrap();
     streamer.open().unwrap();
     let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
     server.start().unwrap();
     let port = server.address().port();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let own = listener.local_addr().unwrap().port();
-    let ends = Arc::new(Mutex::new(Some(Vec::<TcpStream>::new())));
+    let ends = Arc::new(Mutex::new(Some(Vec::<(SocketAddr, [TcpStream; 2])>::new())));
     let (open, gone) = (ends.clone(), Arc::new(AtomicBool::new(false)));
     std::thread::spawn(move || for near in listener.incoming().flatten() {
         let mut open = open.lock().unwrap();
@@ -181,15 +204,21 @@ fn served(plays: bool, lost: Option<&'static str>) -> (zlc_pulse::remote::PulseR
                 for end in [from, to] { let _ = end.shutdown(Shutdown::Both); }
             });
         }
-        ends.extend([near, far]);
+        ends.push((near.peer_addr().unwrap(), [near, far]));
     });
-    (server, own, move || for end in ends.lock().unwrap().take().unwrap() { let _ = end.shutdown(Shutdown::Both); })
+    (line, server, own, move |only| {
+        let mut ends = ends.lock().unwrap();
+        for (from, pair) in ends.iter().flatten() {
+            if only.is_none_or(|only| only == *from) { for end in pair { let _ = end.shutdown(Shutdown::Both); } }
+        }
+        if only.is_none() { *ends = None; }
+    })
 }
 
 /// A pulse whose report is lost on the way here has ended all the same: the board still says how.
 #[test]
 fn a_pulse_whose_report_is_lost_is_known_to_have_ended() {
-    let (mut server, port, _cut) = served(true, Some("DoneReport"));
+    let (_line, mut server, port, _cut) = served(true, Some("DoneReport"));
     let board = Board::remote("127.0.0.1", port).unwrap();
     let id = command_id(&run_document(&board, &pulses().join("imaging_template.json"), &[], None, 1, 1).unwrap());
     let report = board.wait_report(id, Some(Duration::from_secs(10))).unwrap().expect("how it ended");
@@ -205,7 +234,7 @@ fn a_pulse_whose_report_is_lost_is_known_to_have_ended() {
 /// new is sent to it.
 #[test]
 fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
-    let (mut server, port, cut) = served(false, None);
+    let (_line, mut server, port, cut) = served(false, None);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
@@ -219,13 +248,79 @@ fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
     other.close().unwrap();
     board.rejoin().unwrap();
     let second = fire();
-    cut();
+    cut(None);
     let report = board.wait_report(second, Some(Duration::from_secs(10))).unwrap().expect("what is known of it");
     assert_eq!((done_json(Some(&report)).get("status").and_then(Json::as_str), report.ended(), board.playing()), (Some("unread"), false, Some(true)), "{}", report.fault());
     board.safe().unwrap_err();
     assert_eq!(board.last_fire(), Some((second, Fate::Reported(report))));
     let refused = run_document(&board, &document, &[], None, 0, 1).unwrap_err().message;
     assert!(refused.contains(&format!("FIRE {second} could not be followed to its end and may still play: ")), "{refused}");
+    server.close();
+}
+
+/// Whose connection to its server breaks has its board made safe by that server, and what it played is over once the
+/// server says that this was done: not before, and not when it failed.
+#[test]
+fn a_pulse_whose_owner_is_cut_off_is_over_once_its_server_has_made_the_board_safe() {
+    let (line, mut server, port, cut) = served(false, None);
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let document = pulses().join("imaging_template.json");
+    let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
+    let first = fire();
+    let turn = Event::new();
+    *line.safe_waits.lock().unwrap() = Some(turn.clone());
+    cut(Some(board.client_address().unwrap()));
+    // Longer than one wait of the server's: it answers that the board is not safe yet.
+    assert_eq!(board.wait_report(first, Some(Duration::from_millis(1500))).unwrap(), None);
+    assert_eq!((board.snapshot().is_err(), board.playing(), line.board.status()), (true, Some(true), STATUS_RUNNING));
+    turn.set();
+    assert!(refusal(board.wait_report(first, Some(Duration::from_secs(5)))).contains("the board was made safe"));
+    assert_eq!((board.last_fire(), line.board.status()), (Some((first, Fate::Safed)), 0));
+    board.rejoin().unwrap();
+    let second = fire();
+    line.safe_lost.store(true, Ordering::SeqCst);
+    cut(Some(board.client_address().unwrap()));
+    let report = board.wait_report(second, Some(Duration::from_secs(5))).unwrap().expect("what is known of it");
+    assert!(report.fault().contains("disconnect SAFE failed: TimeoutError: SAFE was not answered"), "{}", report.fault());
+    assert_eq!((report.ended(), board.playing(), line.board.status()), (false, Some(true), STATUS_RUNNING));
+    line.safe_lost.store(false, Ordering::SeqCst);
+    board.rejoin().unwrap();
+    assert_eq!((board.last_fire(), line.board.status()), (Some((second, Fate::Safed)), 0));
+    board.wait_report(fire(), Some(Duration::ZERO)).unwrap();
+    board.close().unwrap();
+    server.close();
+}
+
+/// A FIRE plays from when it is sent. One whose answer does not come is made safe; where that is not answered either, the
+/// board may play it, and nothing new is sent there.
+#[test]
+fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe() {
+    let (line, mut server, port, _cut) = served(false, None);
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let document = pulses().join("imaging_template.json");
+    let fire = || run_document(&board, &document, &[], None, 0, 1);
+    let lane = board.trigger_lanes()[0].0.clone();
+    let schedule = || { let said = board.trigger_schedule(&lane).unwrap(); (said.get("state").and_then(Json::as_str).unwrap().to_owned(), said.get("command_id").and_then(Json::as_int)) };
+    let first = command_id(&fire().unwrap());
+    board.safe().unwrap();
+    line.fire_lost.store(true, Ordering::SeqCst);
+    assert!(fire().unwrap_err().message.contains("FIRE was not answered"));
+    assert_eq!((board.playing(), line.board.status(), schedule()), (Some(false), 0, ("loaded".to_owned(), None)), "made safe: what it holds has not been fired");
+    assert!(refusal(board.wait_report(first, None)).contains("the board has not answered its last FIRE"));
+    line.safe_lost.store(true, Ordering::SeqCst);
+    let failed = fire().unwrap_err().message;
+    assert!(failed.contains("FIRE was not answered") && failed.contains("SAFE also failed"), "{failed}");
+    assert_eq!((board.playing(), line.board.status(), schedule()), (Some(true), STATUS_RUNNING, ("playing".to_owned(), None)));
+    line.fire_lost.store(false, Ordering::SeqCst);
+    line.safe_lost.store(false, Ordering::SeqCst);
+    let refused = fire().unwrap_err().message;
+    assert!(refused.starts_with("a FIRE the board has not answered could not be followed to its end and may still play: ") && refused.contains("the board did not go safe: "), "{refused}");
+    assert_eq!(line.board.status(), STATUS_RUNNING, "what is refused reaches nothing");
+    board.safe().unwrap();
+    assert_eq!((board.playing(), line.board.status()), (Some(false), 0));
+    let next = command_id(&fire().unwrap());
+    assert_eq!((board.last_fire(), schedule()), (Some((next, Fate::Playing)), ("playing".to_owned(), Some(next.into()))));
+    board.close().unwrap();
     server.close();
 }
 

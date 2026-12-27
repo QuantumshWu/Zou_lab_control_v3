@@ -159,10 +159,13 @@ device gives a report once; `Board::follow`, on a thread that is there before th
 FIRE is sent, is the only one that asks for it, and where a report is lost on its
 way from a pulse server it is made from what the board says of the FIRE's end.
 
-A FIRE plays until it is known to be over, and only the board says that, everywhere
-the same (`Board::playing`): `get_state`'s `pulse.running`, the schedule's `state`,
-the editor's lamp, the refusal of the next LOAD or FIRE with a sentence naming it.
-So it is over when it has ended, whether or not anybody asked. Each change is told
+A FIRE plays from when it is sent until it is known to be over, and only the board
+says that, everywhere the same (`Board::playing`): `get_state`'s `pulse.running`, the
+schedule's `state`, the editor's lamp, the refusal of the next LOAD or FIRE with a
+sentence naming it. So one that was not answered plays too, until the board has gone
+safe; and one whose connection to its pulse server ends, or whose board another client
+takes, was stopped once that server says that its SAFE has succeeded, not before.
+A FIRE is over when it has ended, whether or not anybody asked. Each change is told
 (`Board::on_change`), and whoever asks (`pulse_wait_done`, a run's watch of it) is
 told the same, as often as it asks. The editor hears so how its own pulse ended, one
 without end too: it says a failure and makes the board safe.
@@ -186,7 +189,7 @@ and says so where it did not.
 - On connect the host registers the board's SAFE as Stop all's safe action for
   output `pulse-streamer`; disconnect unregisters it. `pulse_stop` and `stop_all`
   run `PulseStreamer::safe` (stop observer, `CMD_SAFE`, verified readback) before the
-  result is reported; `stop_all` is never refused (it also stops the runs).
+  result is reported; no run in the way refuses `stop_all`, which stops the runs too.
 - Stop is sticky exactly as in v2: a FIRE still being prepared (Config reread,
   compile, reload) when a Stop arrives is refused instead of being sent after it.
 - Editing, validating, saving and previewing are never blocked: they cannot move

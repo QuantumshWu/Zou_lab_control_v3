@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -375,9 +375,12 @@ fn is_loopback(address: &SocketAddr) -> bool {
 }
 
 // ------------------------------------------------------------------ server
-/// Who owns the board: a client while no takeover or disconnect SAFE is pending (`fault`), and
-/// the owner last told ([`ServerShared::told`]).
-struct Ownership { epoch: u64, client: Option<String>, connection: Option<u64>, token: Option<String>, fault: Option<String>, told: Option<String> }
+/// Who owns the board, and by which token: a client while there is no `fault`, and the owner last
+/// told ([`ServerShared::told`]).
+struct Ownership { epoch: u64, client: Option<String>, connection: Option<u64>, token: Option<String>, fault: Option<Fault>, told: Option<String> }
+
+/// Why nobody can own the board: the SAFE that ends the last ownership has not been answered yet, or it failed (its words).
+enum Fault { Pending, Failed(String) }
 
 /// Hears the board's owner each time it changes: the owning client's address (`ip:port`), or
 /// None while nobody owns it (between an owner's going and the next claim, or after a failed SAFE).
@@ -386,6 +389,8 @@ pub type OwnerSink = Box<dyn Fn(Option<&str>) + Send>;
 struct ServerShared {
     streamer: PulseStreamer,
     ownership: Mutex<Ownership>,
+    /// Told when the SAFE that ends an ownership has an outcome.
+    settled: Condvar,
     owner_sink: Mutex<Option<OwnerSink>>,
     command_lane: Mutex<()>,
     peers: AtomicBool,
@@ -440,49 +445,48 @@ impl ServerShared {
         }
     }
 
-    fn claim(&self, client: &str, connection: u64) -> Result<()> {
-        let (previous, to_drop, transition) = {
-            let mut owner = self.ownership();
-            if owner.client.is_none() && owner.fault.is_none() {
-                owner.epoch += 1;
-                owner.client = Some(client.to_owned());
-                owner.connection = Some(connection);
-                owner.token = Some(token());
-                self.told(&mut owner);
-                return Ok(());
-            }
-            let previous = owner.client.take();
-            let to_drop = owner.connection.take();
-            owner.token = None;
-            owner.epoch += 1;
-            owner.fault = Some("takeover SAFE has not completed".into());
-            self.told(&mut owner);
-            (previous, to_drop, owner.epoch)
-        };
-        if let Some(previous) = &previous { server_log("CLIENT REPLACED", Some(previous), &format!("by={client}")); }
+    /// End the ownership there is (`what`: a takeover or a disconnect): SAFE beside the lane, then on it, and nobody owns
+    /// the board before that has succeeded. The ownership as that settled it, still held, with what the SAFE read back (None:
+    /// the board is not open) or why it failed; None when another end came in between, which settles it.
+    fn end<'a>(&'a self, mut owner: MutexGuard<'a, Ownership>, what: &str) -> Option<(MutexGuard<'a, Ownership>, Result<Option<SafeReadback>>)> {
+        let to_drop = owner.connection.take();
+        owner.client = None;
+        owner.token = None;
+        owner.epoch += 1;
+        owner.fault = Some(Fault::Pending);
+        self.told(&mut owner);
+        let transition = owner.epoch;
+        drop(owner);
         if let Some(old) = to_drop { self.drop_registered(old); }
         let _ = self.streamer.safe();
         let _lane = self.command_lane.lock().unwrap_or_else(|p| p.into_inner());
-        let outcome = self.safe_on_lane();
+        let outcome = self.safe_on_lane()
+            .map_err(|error| Error::new(Kind::Runtime, format!("{what} SAFE failed: {}: {}", error.kind.python_name(), error.message.replace('\n', " "))));
         let mut owner = self.ownership();
-        if owner.epoch != transition { return Err(Error::new(Kind::Runtime, "client takeover was superseded")); }
-        match outcome {
-            Ok(_) => {
-                owner.fault = None;
-                owner.client = Some(client.to_owned());
-                owner.connection = Some(connection);
-                owner.token = Some(token());
-                self.told(&mut owner);
-                Ok(())
+        if owner.epoch != transition { return None; }
+        owner.fault = outcome.as_ref().err().map(|error| Fault::Failed(error.message.clone()));
+        self.settled.notify_all();
+        Some((owner, outcome))
+    }
+
+    fn claim(&self, client: &str, connection: u64) -> Result<()> {
+        let mut owner = self.ownership();
+        if owner.client.is_some() || owner.fault.is_some() {
+            if let Some(previous) = &owner.client { server_log("CLIENT REPLACED", Some(previous), &format!("by={client}")); }
+            let Some((settled, outcome)) = self.end(owner, "takeover") else { return Err(Error::new(Kind::Runtime, "client takeover was superseded")) };
+            if let Err(error) = outcome {
+                drop(settled);
+                server_log("TAKEOVER FAILED", Some(client), &format!("error={:?}", error.message));
+                return Err(error);
             }
-            Err(error) => {
-                let message = format!("takeover SAFE failed: {}: {}", error.kind.python_name(), error.message.replace('\n', " "));
-                owner.fault = Some(message.clone());
-                drop(owner);
-                server_log("TAKEOVER FAILED", Some(client), &format!("error={message:?}"));
-                Err(Error::new(Kind::Runtime, message))
-            }
+            owner = settled;
         }
+        owner.epoch += 1;
+        owner.client = Some(client.to_owned());
+        owner.connection = Some(connection);
+        owner.token = Some(token());
+        self.told(&mut owner);
+        Ok(())
     }
 
     fn owns(&self, client: &str, connection: u64, epoch: Option<u64>) -> bool {
@@ -585,6 +589,9 @@ impl ServerShared {
         owner.fault.is_none() && owner.client.as_deref() == Some(client) && owner.connection == Some(connection)
     }
 
+    /// `wait_done`: the report of the owner's FIRE, waited for at most `timeout`; `pending`: it plays on. Whose token owns
+    /// the board no longer is told what became of it all the same: it was stopped, once the SAFE that ended that ownership has
+    /// succeeded, or why that failed.
     fn wait_owner_done(&self, params: &Json) -> Result<Json> {
         let (Some(token), Some(command_id), Some(timeout)) = (params.get("token").and_then(Json::as_str), params.get("command_id").and_then(Json::as_int),
                                                               params.get("timeout").and_then(Json::as_f64)) else {
@@ -593,90 +600,64 @@ impl ServerShared {
         if params.as_object().is_some_and(|items| items.len() != 3) || command_id <= 0 || !(0.0..=WAIT_SLICE.as_secs_f64()).contains(&timeout) {
             return value_error("wait_done requires token, positive command_id and timeout in [0, 1]");
         }
-        let owner_name = {
-            let owner = self.ownership();
-            if owner.client.is_none() || owner.fault.is_some() || owner.token.as_deref() != Some(token) {
-                return Err(Error::new(Kind::Runtime, "the wait token does not name the current owner"));
-            }
-            owner.client.clone()
-        };
-        let command_id = command_id as u32;
-        let mut report = self.streamer.wait_done(Some(Duration::from_secs_f64(timeout)), Some(command_id))?;
-        let current = !self.streamer.stop_requested() && command_id == self.streamer.fire_command_id() && Some(command_id) == self.streamer.command_id();
-        let pending = self.streamer.is_firing() && current;
-        if !current { report = None; }
-        {
-            let owner = self.ownership();
-            if owner.fault.is_some() || owner.token.as_deref() != Some(token) {
-                return Err(Error::new(Kind::Runtime, "the wait token no longer names the current owner"));
+        let (command_id, timeout) = (command_id as u32, Duration::from_secs_f64(timeout));
+        let until = Instant::now() + timeout;
+        let answer = |report: Option<&DoneReport>, pending: bool| Ok(Json::object(vec![("report", report.map_or(Json::Null, report_tree)), ("pending", Json::Bool(pending))]));
+        if self.named(token).is_some() {
+            let report = self.streamer.wait_done(Some(timeout), Some(command_id))?;
+            let current = !self.streamer.stop_requested() && command_id == self.streamer.fire_command_id() && Some(command_id) == self.streamer.command_id();
+            let pending = self.streamer.is_firing() && current;
+            let report = report.filter(|_| current);
+            if let Some(owner) = self.named(token) {
+                if let Some(report) = &report {
+                    let event = if report.fault().is_empty() { "DONE" } else { "ERROR" };
+                    server_log(event, Some(&owner), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}",
+                        report.status, report.cursor, report.underflow, report.elapsed_seconds * 1e3, report.command_id));
+                }
+                return answer(report.as_ref(), pending);
             }
         }
-        if let Some(report) = &report {
-            let event = if report.fault().is_empty() { "DONE" } else { "ERROR" };
-            server_log(event, owner_name.as_deref(), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}",
-                report.status, report.cursor, report.underflow, report.elapsed_seconds * 1e3, report.command_id));
+        // No ownership ends, and no server begins to serve, but by a SAFE that succeeded.
+        let owner = self.settled.wait_timeout_while(self.ownership(), until.saturating_duration_since(Instant::now()), |owner| matches!(owner.fault, Some(Fault::Pending)))
+            .unwrap_or_else(|p| p.into_inner()).0;
+        match &owner.fault {
+            None => answer(None, false),
+            Some(Fault::Pending) => answer(None, true),
+            Some(Fault::Failed(why)) => Err(Error::new(Kind::Runtime, why.clone())),
         }
-        Ok(Json::object(vec![("report", report.as_ref().map_or(Json::Null, report_tree)), ("pending", Json::Bool(pending))]))
+    }
+
+    /// The owner that `token` names; None when it names nobody (any more).
+    fn named(&self, token: &str) -> Option<String> {
+        let owner = self.ownership();
+        owner.client.clone().filter(|_| owner.token.as_deref() == Some(token))
     }
 
     fn cancel_owner_command(&self, params: &Json, client: &str) -> Result<Json> {
         let Some(token) = params.get("token").and_then(Json::as_str).filter(|_| params.as_object().is_some_and(|items| items.len() == 1)) else {
             return value_error("cancel parameters must be exactly token");
         };
-        let owner_name = {
-            let owner = self.ownership();
-            if owner.client.is_none() || owner.fault.is_some() || owner.token.as_deref() != Some(token) {
-                return Err(Error::new(Kind::Runtime, "the cancel token does not name the current owner"));
-            }
-            owner.client.clone()
-        };
-        server_log("CANCEL", owner_name.as_deref(), &format!("lane={client} action=\"SAFE beside the command lane\""));
+        let owner = self.named(token).ok_or_else(|| Error::new(Kind::Runtime, "the cancel token does not name the current owner"))?;
+        server_log("CANCEL", Some(&owner), &format!("lane={client} action=\"SAFE beside the command lane\""));
         let readback = self.streamer.safe()?;
-        server_log("CANCEL SAFE", owner_name.as_deref(), &format!("stable={} status={} command_id={}", readback.stable(), readback.status, readback.command_id));
+        server_log("CANCEL SAFE", Some(&owner), &format!("stable={} status={} command_id={}", readback.stable(), readback.status, readback.command_id));
         Ok(Json::Null)
     }
 
-    /// Release the owner's outputs: SAFE beside the lane, then on it. `None`
-    /// when this connection no longer owned the board.
+    /// Release the owner's outputs. `None` when this connection no longer owned the board.
     fn client_disconnected(&self, client: Option<(&str, u64)>, reason: &str) -> Option<bool> {
-        let transition = {
-            let mut owner = self.ownership();
-            if let Some((name, connection)) = client {
-                if owner.client.as_deref() != Some(name) || owner.connection != Some(connection) { return None; }
-            }
-            let to_drop = owner.connection.take();
-            owner.client = None;
-            owner.token = None;
-            owner.epoch += 1;
-            owner.fault = Some("disconnect SAFE has not completed".into());
-            self.told(&mut owner);
-            if let Some(old) = to_drop { self.drop_registered(old); }
-            owner.epoch
-        };
-        server_log("AUTO-SAFE", client.map(|(name, _)| name), &format!("reason={reason:?}"));
-        let _ = self.streamer.safe();
-        let _lane = self.command_lane.lock().unwrap_or_else(|p| p.into_inner());
-        let outcome = self.safe_on_lane();
-        let mut owner = self.ownership();
-        if owner.epoch != transition { return None; }
-        match outcome {
-            Ok(readback) => {
-                owner.fault = None;
-                drop(owner);
-                if let Some(readback) = readback {
-                    server_log("AUTO-SAFE DONE", client.map(|(name, _)| name), &format!("stable={} status={} command_id={}", readback.stable(),
-                               readback.status, readback.command_id));
-                }
-                Some(true)
-            }
-            Err(error) => {
-                let message = format!("disconnect SAFE failed: {}: {}", error.kind.python_name(), error.message.replace('\n', " "));
-                owner.fault = Some(message.clone());
-                drop(owner);
-                server_log("AUTO-SAFE FAILED", client.map(|(name, _)| name), &format!("error={message:?}"));
-                Some(false)
-            }
+        let owner = self.ownership();
+        if client.is_some_and(|(name, connection)| owner.client.as_deref() != Some(name) || owner.connection != Some(connection)) { return None; }
+        let name = client.map(|(name, _)| name);
+        server_log("AUTO-SAFE", name, &format!("reason={reason:?}"));
+        let (owner, outcome) = self.end(owner, "disconnect")?;
+        drop(owner);
+        match &outcome {
+            Ok(Some(readback)) => server_log("AUTO-SAFE DONE", name, &format!("stable={} status={} command_id={}", readback.stable(), readback.status, readback.command_id)),
+            Ok(None) => {}
+            Err(error) => server_log("AUTO-SAFE FAILED", name, &format!("error={:?}", error.message)),
         }
+        Some(outcome.is_ok())
     }
 
     /// How long `method` may take on a slow link (JTAG-to-AXI): its own I/O plus,
@@ -777,7 +758,7 @@ impl PulseRemoteServer {
                     address.rsplit(':').next().unwrap_or(address))))?;
         let address = listener.local_addr()?;
         Ok(PulseRemoteServer { listener, address, thread: None, shared: Arc::new(ServerShared {
-            streamer, ownership: Mutex::new(Ownership { epoch: 0, client: None, connection: None, token: None, fault: None, told: None }),
+            streamer, ownership: Mutex::new(Ownership { epoch: 0, client: None, connection: None, token: None, fault: None, told: None }), settled: Condvar::new(),
             owner_sink: Mutex::new(None), command_lane: Mutex::new(()), peers: AtomicBool::new(peers), connections: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(1), closing: AtomicBool::new(false), served: AtomicBool::new(false),
         }) })
@@ -843,8 +824,9 @@ impl Drop for PulseRemoteServer {
 }
 
 // ------------------------------------------------------------------ client
-/// The command lane: its connection while open, and why the last one ended (`ended`) once it has.
-struct ClientLane { stream: Option<TcpStream>, request_id: u64, cancel_token: Option<String>, fire_command_id: Option<u32>,
+/// The command lane: its connection while open, and why the last one ended (`ended`) once it has. `fired`: the FIRE sent
+/// last, by the token it was sent under and its command id.
+struct ClientLane { stream: Option<TcpStream>, request_id: u64, fired: Option<(String, u32)>,
                     description: Option<BoardDescription>, loaded: Option<AppliedState>, ended: Option<String> }
 
 /// The device surface of a board served by another process, plus its TCP
@@ -858,7 +840,8 @@ pub struct RemotePulseStreamer {
     connect_timeout: Duration,
     lane: Mutex<ClientLane>,
     stopping: Mutex<HashSet<ThreadId>>,
-    cancel_token: Mutex<Option<String>>,
+    /// By which its server knows this client on every other connection, while it owns the board.
+    token: Mutex<Option<String>>,
     config: ConfigHolder,
     /// This client's end of its command lane (`ip:port`, as the server names its owner), while connected.
     local: Mutex<Option<SocketAddr>>,
@@ -872,12 +855,13 @@ impl RemotePulseStreamer {
         if port == 0 { return value_error("remote port is outside the TCP range"); }
         Ok(RemotePulseStreamer { host: host.to_owned(), port, automatic_timeout: request_timeout.is_none(),
             request_timeout: request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT), connect_timeout,
-            lane: Mutex::new(ClientLane { stream: None, request_id: 0, cancel_token: None, fire_command_id: None, description: None, loaded: None, ended: None }),
-            stopping: Mutex::new(HashSet::new()), cancel_token: Mutex::new(None), config: ConfigHolder::default(),
+            lane: Mutex::new(ClientLane { stream: None, request_id: 0, fired: None, description: None, loaded: None, ended: None }),
+            stopping: Mutex::new(HashSet::new()), token: Mutex::new(None), config: ConfigHolder::default(),
             local: Mutex::new(None), refusal: Mutex::new(None) })
     }
 
     fn lane(&self) -> MutexGuard<'_, ClientLane> { self.lane.lock().unwrap_or_else(|p| p.into_inner()) }
+    fn token(&self) -> MutexGuard<'_, Option<String>> { self.token.lock().unwrap_or_else(|p| p.into_inner()) }
     pub fn config(&self) -> &ConfigHolder { &self.config }
 
     /// This client's end of its command lane while it is connected: the address its server names
@@ -917,9 +901,7 @@ impl RemotePulseStreamer {
     fn disconnect_locked(&self, lane: &mut ClientLane) {
         if let Some(stream) = lane.stream.take() { drop_connection(&stream); }
         *self.local.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        lane.cancel_token = None;
-        *self.cancel_token.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        lane.fire_command_id = None;
+        *self.token() = None;
         lane.description = None;
         lane.loaded = None;
     }
@@ -1004,7 +986,7 @@ impl RemotePulseStreamer {
             }
         });
         match checked {
-            Ok(token) => { lane.cancel_token = Some(token.clone()); *self.cancel_token.lock().unwrap_or_else(|p| p.into_inner()) = Some(token); Ok(()) }
+            Ok(token) => { *self.token() = Some(token); Ok(()) }
             Err(error) => { self.disconnect_locked(&mut lane); Err(error) }
         }
     }
@@ -1062,7 +1044,6 @@ impl RemotePulseStreamer {
             return Err(Error::new(Kind::Runtime, "Pulse server did not return the load receipt; update the machine that serves the board and restart its pulse server"));
         };
         lane.loaded = Some(AppliedState::new(program, source, authored, rows, run as u64, scan as u64, loaded_at)?);
-        lane.fire_command_id = None;
         Ok(())
     }
 
@@ -1078,7 +1059,6 @@ impl RemotePulseStreamer {
             let same = match (&source, &applied.source) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
             if !same { self.load_locked(&mut lane, program, source, applied.authored_source.clone(), applied.rows.clone())?; }
         }
-        lane.fire_command_id = None;
         if !self.stopping.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             return Err(Error::new(Kind::Runtime, "a Stop arrived while this FIRE was being prepared; it was not sent"));
         }
@@ -1091,30 +1071,26 @@ impl RemotePulseStreamer {
             .filter(|_| receipt.as_object().is_some_and(|items| items.len() == 1)) else {
             return Err(Error::new(Kind::Connection, "Pulse server did not return the FIRE command identity"));
         };
-        lane.fire_command_id = Some(command_id as u32);
+        lane.fired = self.token().clone().map(|token| (token, command_id as u32));
         let applied = lane.loaded.as_ref().ok_or_else(|| Error::new(Kind::Runtime, "no application is loaded"))?.with_repeats(run_repeats, scan_repeats)?;
         lane.loaded = Some(applied.clone());
         Ok(applied)
     }
 
-    /// Await this FIRE's completion on connections of its own, in slices.
+    /// Await the end of the FIRE this client sent last (`command_id`: if that is the one), on connections of its own, in
+    /// slices: its report, or None: it plays on at `timeout`, or it was stopped. Its server says which, also once this
+    /// client owns the board no longer.
     pub fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        let (token, command_id) = {
-            self.refused()?;
-            let lane = self.lane();
-            if lane.stream.is_none() { return Err(Self::not_open(&lane)); }
-            if command_id.is_some() && command_id != lane.fire_command_id { return Ok(None); }
-            (lane.cancel_token.clone(), lane.fire_command_id)
-        };
-        let Some(command_id) = command_id else { return Ok(None) };
+        self.refused()?;
+        let Some((token, command_id)) = self.lane().fired.clone().filter(|(_, fired)| command_id.is_none_or(|asked| asked == *fired)) else { return Ok(None) };
         loop {
             self.refused()?;
             let mut slice = WAIT_SLICE.min(self.request_timeout / 2);
             if let Some(deadline) = deadline { slice = slice.min(deadline.saturating_duration_since(Instant::now())); }
             let mut lane = self.connect().map_err(|error| Error::new(Kind::Connection, format!("{CONNECTION_ENDED} ({})", error.message)))?;
             let request = Json::object(vec![("id", Json::Int(1)), ("method", Json::str("wait_done")), ("params", Json::object(vec![
-                ("token", Json::opt_str(token.as_deref())), ("command_id", Json::Int(command_id.into())), ("timeout", Json::Float(slice.as_secs_f64())),
+                ("token", Json::str(&token)), ("command_id", Json::Int(command_id.into())), ("timeout", Json::Float(slice.as_secs_f64())),
             ]))]);
             let answer = send_frame(&mut lane, &request, Some(Instant::now() + self.request_timeout))
                 .and_then(|()| recv_frame(&mut lane, Some(Instant::now() + self.request_timeout)));
@@ -1140,17 +1116,13 @@ impl RemotePulseStreamer {
             if report.as_ref().is_some_and(|report| report.command_id != command_id) {
                 return Err(Error::new(Kind::Connection, "Pulse completion belongs to another FIRE"));
             }
-            {
-                let lane = self.lane();
-                if lane.cancel_token != token || lane.fire_command_id != Some(command_id) { return Ok(None); }
-            }
             if report.is_some() || !pending { return Ok(report); }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) { return Ok(None); }
         }
     }
 
-    /// The command id of the FIRE this client sent last, while it can still be awaited.
-    pub fn fire_command_id(&self) -> Option<u32> { self.lane().fire_command_id }
+    /// The command id of the FIRE this client sent last.
+    pub fn fire_command_id(&self) -> Option<u32> { self.lane().fired.as_ref().map(|(_, command_id)| *command_id) }
 
     pub fn cursor(&self) -> Result<Option<u32>> {
         let mut lane = self.lane();
@@ -1162,7 +1134,6 @@ impl RemotePulseStreamer {
     /// the server's cancel lane first; the readback comes from the lane after.
     pub fn safe(&self) -> Result<SafeReadback> {
         if let Ok(mut lane) = self.lane.try_lock() {
-            lane.fire_command_id = None;
             return safe_from_remote(&self.call_locked(&mut lane, "safe", Json::Object(vec![]))?);
         }
         let caller = std::thread::current().id();
@@ -1171,7 +1142,6 @@ impl RemotePulseStreamer {
         let result = (|| {
             let mut lane = self.lane();
             self.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
-            lane.fire_command_id = None;
             safe_from_remote(&self.call_locked(&mut lane, "safe", Json::Object(vec![]))?)
         })();
         self.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
@@ -1180,7 +1150,7 @@ impl RemotePulseStreamer {
 
     fn cancel_pending(&self) {
         if self.refusal().is_some() { return; }
-        let Some(token) = self.cancel_token.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
+        let Some(token) = self.token().clone() else { return };
         let Ok(mut lane) = self.connect() else { return };
         let request = Json::object(vec![("id", Json::Int(1)), ("method", Json::str("cancel")), ("params", Json::object(vec![("token", Json::str(token))]))]);
         let _ = send_frame(&mut lane, &request, Some(Instant::now() + self.request_timeout))

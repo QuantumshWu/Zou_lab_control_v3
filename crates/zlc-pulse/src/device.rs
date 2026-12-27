@@ -86,7 +86,7 @@ impl DoneReport {
     }
 
     /// What is known of a FIRE that did not report, `waited` after it was sent: how its board says that it ended (`said`,
-    /// a snapshot), or else `why` it could not be followed there.
+    /// a snapshot), or else `why` it could not be followed there. `command_id` 0: the board has not answered it.
     pub fn without(command_id: u32, waited: Duration, said: &Json, why: String) -> DoneReport {
         let word = |key: &str| said.get(key).and_then(Json::as_int).map(|word| word as u32);
         let mut report = DoneReport { status: word("status").unwrap_or(STATUS_RUNNING), cursor: word("cursor"),
