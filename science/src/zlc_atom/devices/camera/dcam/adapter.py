@@ -848,8 +848,10 @@ class DcamCameraAdapter:
             final_error = error
         try:
             device.release_buffer()
-        except BaseException:
-            raise RuntimeError("qCMOS buffer release failed after cap_stop")
+        except BaseException as error:
+            if final_error is not None:
+                error.add_note(f"qCMOS final transfer query had failed: {final_error}")
+            raise RuntimeError("qCMOS buffer release failed after cap_stop") from error
         with self._state_lock:
             self._armed = False
             self._capture_running = False

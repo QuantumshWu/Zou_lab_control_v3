@@ -24,7 +24,7 @@ TIMEOUT_SECONDS = 20.0
 
 _QUERY = r"""
 $ErrorActionPreference = 'Stop'
-$cards = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like '%s*' })
+$cards = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like '%s*' })
 $rows = @($cards | ForEach-Object {
   $properties = @(Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_LocationPaths, DEVPKEY_Device_BusNumber, DEVPKEY_Device_Address)
   [pscustomobject]@{

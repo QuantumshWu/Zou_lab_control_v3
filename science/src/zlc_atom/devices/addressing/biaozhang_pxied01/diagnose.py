@@ -6,10 +6,8 @@ that Jungo holds the right number of PXIe Cards.  That check is made here with w
 Windows has (PowerShell's ``Get-PnpDevice``, the service and the System32 file): nothing
 is installed, nothing is changed, and it runs only after a failure.
 
-What the vendor's driver package installs (its ``pxie.inf``, ``windrvr6.inf`` and
-``Setup.bat``, read as text): the card is PCI ``VEN_10EE&DEV_8025`` ("PXIe Card", class
-Jungo, service ``WinDriver6``, ``windrvr6.sys``), and ``wdapi1020.dll`` is copied into
-System32, where ``pxie.dll`` loads it from.
+Windows' answers are given as they are, beside what should be there: what the vendor's
+driver package installs (its ``pxie.inf``, ``windrvr6.inf`` and ``Setup.bat``, read as text).
 """
 
 from __future__ import annotations
@@ -17,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from typing import Any, Callable
 
@@ -33,15 +30,18 @@ TIPS = (
 
 #: The card's PCI identity in the vendor's pxie.inf.
 CARD_HARDWARE_ID = "PCI\\VEN_10EE&DEV_8025"
+#: What a computer whose driver is installed has.
+INSTALLED = (f"With the vendor's driver installed the card ({CARD_HARDWARE_ID}) is a \"PXIe Card\" of class Jungo, the service WinDriver6 "
+             "runs, and WDAPI1020.dll, which pxie.dll loads, is in System32.")
 
 _QUERY = r"""
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $devices = @(Get-PnpDevice -PresentOnly | Where-Object {
   $_.InstanceId -like 'PCI\VEN_10EE&DEV_8025*' -or $_.FriendlyName -like '*SMBus*' -or $_.Class -eq 'Jungo' })
 $rows = @($devices | ForEach-Object { [pscustomobject]@{
   name = $_.FriendlyName; class = $_.Class; status = [string]$_.Status; id = $_.InstanceId; problem = [string]$_.Problem;
   location = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_LocationInfo).Data } })
-$service = Get-Service -Name WinDriver6
+$service = Get-Service | Where-Object Name -eq 'WinDriver6'
 [pscustomobject]@{ devices = $rows; service = if ($service) { [string]$service.Status } else { '' } } | ConvertTo-Json -Depth 4 -Compress
 """
 
@@ -60,58 +60,26 @@ def query_devices(run: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
     return {"devices": [devices] if isinstance(devices, dict) else list(devices), "service": str(document.get("service") or "")}
 
 
-def _bus(location: object) -> int | None:
-    found = re.search(r"PCI bus (\d+)", str(location or ""), re.IGNORECASE)
-    return int(found.group(1)) if found else None
-
-
-def conclude(facts: dict[str, Any], wdapi_present: bool) -> list[str]:
-    """What the facts say, one line each (the tips' step 1, then the driver's own files)."""
+def told(facts: dict[str, Any], wdapi_present: bool) -> list[str]:
+    """The facts as Windows gives them, a line each."""
 
     devices = facts.get("devices") or []
-    smbus = [item for item in devices if "smbus" in str(item.get("name") or "").lower()]
-    adlink = [item for item in smbus if "adlink" in str(item.get("name") or "").lower()]
-    cards = [item for item in devices if str(item.get("id") or "").upper().startswith(CARD_HARDWARE_ID)]
-    lines = []
-    if adlink:
-        lines.append("ADLINK SMBus Controller: present" + "".join(f" ({item.get('status')})" for item in adlink[:1]))
-    else:
-        others = ", ".join(sorted({str(item.get("name")) for item in smbus})) or "none"
-        lines.append(f"ADLINK SMBus Controller: NOT among the system devices (SMBus devices present: {others}) -- the "
-                     "chassis bridge is not seen: check the bridge card and its cable, and power the chassis before the PC")
-    if not cards:
-        lines.append("PXIe Card (PCI VEN_10EE DEV_8025): none present -- the card is not seen on the PCI bus")
-    for item in cards:
-        bus = _bus(item.get("location"))
-        where = f"bus {bus}" if bus is not None else str(item.get("location") or "bus unknown")
-        state = str(item.get("status") or "?")
-        trouble = str(item.get("problem") or "")
-        said = f"PXIe Card at {where}: {state}, class {item.get('class') or 'none'}"
-        if str(item.get("class") or "") != "Jungo":
-            said += " -- its driver is not installed (run the vendor's driver setup, see the documentation)"
-        elif state.upper() != "OK":
-            said += f" -- Windows reports a problem ({trouble or 'unknown'}): disable and enable it in Device Manager, or restart"
-        lines.append(said)
-    if cards:
-        lines.append(f"PXIe Cards under Jungo: {sum(str(item.get('class') or '') == 'Jungo' for item in cards)} of {len(cards)} seen "
-                     "(compare with the number of cards in the chassis)")
-    service = str(facts.get("service") or "")
-    lines.append(f"WinDriver6 service: {service}" if service else "WinDriver6 service: not installed (the vendor's driver setup installs it)")
-    lines.append("WDAPI1020.dll in System32: present" if wdapi_present else
-                 "WDAPI1020.dll in System32: missing (the vendor's driver setup copies it there; pxie.dll cannot load without it)")
-    return lines
+    return ["Present devices of the card's id, of SMBus and of class Jungo:",
+            *("  " + " · ".join(f"{field} {item[field]}" for field in ("name", "class", "status", "problem", "location", "id") if item.get(field))
+              for item in devices), *(() if devices else ("  none",)),
+            f"Service WinDriver6: {facts.get('service') or 'none'}",
+            f"WDAPI1020.dll in System32: {'present' if wdapi_present else 'none'}"]
 
 
 def driver_diagnosis(query: Callable[[], dict[str, Any]] = query_devices) -> str:
-    """The diagnosis and the vendor's tips, as an error message's tail."""
+    """What Windows says, what should be there and the vendor's tips, as an error message's tail."""
 
     system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     try:
-        lines = conclude(query(), (system32 / "WDAPI1020.dll").is_file())
-        found = "Driver check (Windows' own device list):\n  " + "\n  ".join(lines)
+        found = "\n".join(told(query(), (system32 / "WDAPI1020.dll").is_file()))
     except Exception as error:  # noqa: BLE001 -- a diagnosis that cannot run is said, the failure stays the failure
-        found = f"Driver check could not run ({type(error).__name__}: {error}); check Device Manager by hand"
-    return f"{found}\n{TIPS}"
+        found = f"Windows could not be asked about its devices ({type(error).__name__}: {error}); look in Device Manager"
+    return f"{found}\n{INSTALLED}\n{TIPS}"
 
 
-__all__ = ["CARD_HARDWARE_ID", "TIPS", "conclude", "driver_diagnosis", "query_devices"]
+__all__ = ["CARD_HARDWARE_ID", "TIPS", "driver_diagnosis", "query_devices", "told"]

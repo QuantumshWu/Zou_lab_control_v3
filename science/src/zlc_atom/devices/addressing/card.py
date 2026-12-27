@@ -340,8 +340,11 @@ class AddressingCard:
             self.safe = False
             try:
                 self._silence_output(number)
-            except Exception:
-                self.end_tone_scan(scan.handle)
+            except Exception as error:
+                try:
+                    self.end_tone_scan(scan.handle)
+                except Exception as cleanup:
+                    error.add_note(f"The tone scan was not ended either: {cleanup}")
                 raise
             self._told()
             return scan.handle
@@ -375,9 +378,12 @@ class AddressingCard:
                     self._program(scan.restore)
                     self.armed[scan.awg] = bool(scan.restore.sequences)
                 self.on_card = scan.on_card
-            except Exception:
+            except Exception as error:
                 # Restoration failed; make a best effort to switch the scan tone off.
-                self._silence_output(scan.awg)
+                try:
+                    self._silence_output(scan.awg)
+                except Exception as cleanup:
+                    error.add_note(f"The scan tone was not switched off either: {cleanup}")
                 raise
             finally:
                 self._told()

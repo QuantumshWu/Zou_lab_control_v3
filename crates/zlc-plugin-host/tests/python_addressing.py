@@ -1033,19 +1033,22 @@ class RealCard(unittest.TestCase):
         with self.assertRaisesRegex(LocationUnavailable, 'within 20 s'):
             query_cards(run=slow)
 
-    def test_the_driver_check_reads_windows_device_list(self):
-        from zlc_atom.devices.addressing.biaozhang_pxied01.diagnose import conclude
+    def test_the_driver_check_gives_windows_device_list_as_it_is(self):
+        from zlc_atom.devices.addressing.biaozhang_pxied01.diagnose import driver_diagnosis
 
-        facts = {'service': 'Running', 'devices': [
-            {'name': 'ADLINK SMBus Controller', 'class': 'System', 'status': 'OK', 'id': r'PCI\VEN_144A&DEV_1', 'location': ''},
-            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'OK', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&1', 'location': 'PCI bus 23, device 0, function 0'},
-            {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'Error', 'problem': 'CM_PROB_FAILED_START', 'id': r'PCI\VEN_10EE&DEV_8025&SUBSYS_000710EE\4&2', 'location': 'PCI bus 7, device 0, function 0'}]}
-        lines = conclude(facts, True)
-        self.assertEqual(lines[0], 'ADLINK SMBus Controller: present (OK)')
-        self.assertEqual(lines[1], 'PXIe Card at bus 23: OK, class Jungo')
-        self.assertIn('PXIe Card at bus 7: Error, class Jungo -- Windows reports a problem (CM_PROB_FAILED_START)', lines[2])
-        self.assertIn('PXIe Cards under Jungo: 2 of 2', lines[3])
-        self.assertEqual(lines[-2:], ['WinDriver6 service: Running', 'WDAPI1020.dll in System32: present'])
+        def asked():
+            return {'service': 'Running', 'devices': [
+                {'name': 'ADLINK SMBus Controller', 'class': 'System', 'status': 'OK', 'id': r'PCI\VEN_144A&DEV_1', 'location': ''},
+                {'name': 'PXIe Card', 'class': 'Jungo', 'status': 'Error', 'problem': 'CM_PROB_FAILED_START', 'id': r'PCI\VEN_10EE&DEV_8025\4&2', 'location': 'PCI bus 7, device 0, function 0'}]}
+
+        def refused():
+            raise RuntimeError('Get-PnpDevice : Access is denied.')
+        said = driver_diagnosis(asked).splitlines()
+        self.assertEqual(said[1:4], [r'  name ADLINK SMBus Controller · class System · status OK · id PCI\VEN_144A&DEV_1',
+                                     r'  name PXIe Card · class Jungo · status Error · problem CM_PROB_FAILED_START · location PCI bus 7, device 0, function 0 · id PCI\VEN_10EE&DEV_8025\4&2',
+                                     'Service WinDriver6: Running'])
+        self.assertIn('  none', driver_diagnosis(lambda: {'devices': [], 'service': ''}).splitlines())
+        self.assertIn('RuntimeError: Get-PnpDevice : Access is denied.', driver_diagnosis(refused))
 
 
 class ConfigFile(unittest.TestCase):
