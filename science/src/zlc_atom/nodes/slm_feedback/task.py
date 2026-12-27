@@ -37,7 +37,7 @@ from zlc_plugin.figures import (
     ImagePointOverlay,
     PlotLabels,
 )
-from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, PluginError
+from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput
 from zlc_plugin.statistics import proportion_uncertainty
 
 from zlc_atom.data import snapshot_from_array
@@ -1054,15 +1054,6 @@ class _ShotBatch:
     snapshot: object
 
 
-def _fit_event(context: object, fit_signal: str) -> object | None:
-    """The Fit signal's current event, or None while it has published nothing."""
-
-    try:
-        return context.read(fit_signal, mode="event")
-    except PluginError:
-        return None
-
-
 def _wait_for_external_fit(
     context: object,
     *,
@@ -1087,14 +1078,16 @@ def _wait_for_external_fit(
         for ancestor in publication.lineage:
             key = dict(ancestor["key"])
             # The acquisition has ended, so its signal's current event is its final one.
-            if key["generation"] == generation and dict(context.read(key["signal"], mode="event").key) == key:
-                return True
+            if key["generation"] == generation:
+                final = context.read(key["signal"], mode="event")
+                if final is not None and dict(final.key) == key:
+                    return True
         return False
 
     checked = previous_key
     while True:
         check_cancelled(context)
-        publication = _fit_event(context, fit_signal)
+        publication = context.read(fit_signal, mode="event")
         if publication is None or dict(publication.key) == checked:
             time.sleep(0.1)
             continue
@@ -3668,7 +3661,7 @@ class SlmFeedbackTask:
                 context.report_progress(
                     f"Ramsey candidate {candidate}: running the acquisition"
                 )
-                before = _fit_event(context, self.source_signal)
+                before = context.read(self.source_signal, mode="event")
                 previous_key = None if before is None else dict(before.key)
                 del before
                 acquisition = context.acquire(self.acquisition_logic, completion="terminal")

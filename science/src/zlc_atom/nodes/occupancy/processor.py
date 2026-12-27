@@ -22,7 +22,7 @@ from zlc_data import (
     owned_snapshot_from_arrays,
 )
 from zlc_data.value import dataset_validity_storage
-from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, PluginError, journal
+from zlc_plugin import DatasetOutputDeclaration, LiveDatasetOutput, journal
 from zlc_data.point_overlay import IMAGE_POINT_OVERLAY_CONTRACT, IMAGE_POINT_OVERLAY_GEOMETRY_RECORD, image_point_overlay_geometry
 
 from zlc_atom.nodes._framework.frames import REST, assign_frames, canonical_frames, check_claims, claim_names
@@ -257,12 +257,9 @@ class OccupancyProcessor:
         if facts or self._context is None:
             return facts
         if self._camera_behind is None:
-            try:
-                read = self._context.read(source.name, mode="event")
-                # A source started again since then has another run's frames behind it.
-                same = read.key["generation"] == source.key["generation"]
-            except PluginError:  # it holds no event any more
-                same = False
+            read = self._context.read(source.name, mode="event")
+            # A source started again since then has another run's frames behind it, or none yet.
+            same = read is not None and read.key["generation"] == source.key["generation"]
             _key, self._camera_behind = recorded_camera(read.lineage if same else ())
         return self._camera_behind
 

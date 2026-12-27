@@ -253,6 +253,8 @@ class WaveguideFrequencyCalibration:
             height, width = self.camera.working_point().sensor_shape_yx
             return 0, 0, int(width), int(height)
         read = context.read(self.roi_source, mode="event")
+        if read is None:
+            raise ValueError(f"{self.roi_source} has published nothing yet, so it names no camera ROI")
         camera, point = recorded_camera(read.lineage)
         if not camera:
             raise ValueError(f"{self.roi_source} is not cut from camera frames, so it names no camera ROI")

@@ -1936,8 +1936,8 @@ impl Inner {
                 .and_then(|run| run.outputs.get(output).map(|declared| declared.signal.to_string())))
         };
         let signal = own.as_deref().unwrap_or(asked);
-        let description = self.runtime.signals().into_iter().rev().find(|item| item.signal.as_ref() == signal)
-            .ok_or_else(|| invalid(format!("{signal} is not a Runtime signal")))?;
+        // Nobody has published it yet, or its run is gone: it holds nothing, which is an answer.
+        let Some(description) = self.runtime.signals().into_iter().rev().find(|item| item.signal.as_ref() == signal) else { return Ok((Value::Null, Vec::new())) };
         let generation = description.generation.clone();
         let read = match params["mode"].as_str().unwrap_or("event") {
             "event" => self.runtime.read_latest(&generation, signal).map(Read::from_event),
@@ -1952,8 +1952,11 @@ impl Inner {
                 self.runtime.read_window(&generation, signal, width).map(Read::from_window)
             }
             other => return Err(invalid(format!("unknown read mode {other:?}"))),
-        }.map_err(|error| CallError::from(error.to_string()))?;
-        Ok((self.encode_read(process.pid(), read, None)?, Vec::new()))
+        };
+        match read {
+            Err(RuntimeError::NoData) => Ok((Value::Null, Vec::new())),
+            read => Ok((self.encode_read(process.pid(), read.map_err(|error| CallError::from(error.to_string()))?, None)?, Vec::new())),
+        }
     }
 
     /// One read for plugin `holder`, leased until the plugin releases it (§6).

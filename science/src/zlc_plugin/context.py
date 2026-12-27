@@ -760,17 +760,20 @@ class RunContext:
 
     # ---------------------------------------------------------- reading
 
-    def read(self, signal: str, *, mode: str = "event", width: int | None = None) -> Read:
-        """Lease one Runtime read: ``event``, ``dataset`` or ``window`` (with ``width``)."""
+    def read(self, signal: str, *, mode: str = "event", width: int | None = None) -> Read | None:
+        """Lease one Runtime read: ``event``, ``dataset`` or ``window`` (with ``width``); None while the signal
+        holds nothing."""
 
         answer = self._request("runtime.read", {"signal": signal, "mode": mode, "width": width})
+        if answer is None:
+            return None
         read = Read(int(answer["lease"]), answer["key"], snapshot_from_wire(answer), answer.get("metadata", {}),
                     tuple(answer.get("lineage") or ()))
         weakref.finalize(read, self._run.instance.process.release_lease, read.lease)
         return read
 
     def current_dataset(self, output_name: str, publication: Read | None = None) -> Any:
-        """The current complete dataset of one of this run's own outputs."""
+        """The current complete dataset of one of this run's own outputs, which has published."""
 
         if publication is not None:
             return publication.snapshot
