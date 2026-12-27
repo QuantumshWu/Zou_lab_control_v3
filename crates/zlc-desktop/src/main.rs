@@ -163,6 +163,28 @@ fn viewer_of_signal(viewers: &BTreeMap<u32, Viewer>, signal: &str) -> Option<u32
     viewers.iter().find(|(number, viewer)| !viewer.closing && viewer_offers(**number, viewer.archive.as_deref(), &viewer.drafts.offered(), signal)).map(|(number, _)| *number)
 }
 
+/// The open Figure Viewer a command is of: the one whose panel or node it names, whose window (`open`), or whose signal
+/// a new panel or node is to read. One that names none of them is of the page it comes from.
+fn viewer_for(viewers: &BTreeMap<u32, Viewer>, from: Option<&windows::Kind>, command: &Value) -> Result<Option<u32>, String> {
+    let named = |field: &str| command[field].as_str().filter(|named| !named.is_empty());
+    let page = match from { Some(windows::Kind::FigureViewer(number)) => Some(*number), _ => None };
+    let of = if let Some(id) = named("panel").or_else(|| command["order"][0].as_str()).or_else(|| named("node")).or_else(|| named("node_id")) { panels::viewer_of(id) }
+        else if let Some(window) = named("window") {
+            let windows::Kind::FigureViewer(number) = windows::Kind::named(&json!(window))? else { return Err(format!("The window {window} shows no Figure")) };
+            Some(number)
+        }
+        else { named("source_signal").or_else(|| named("signal")).and_then(|signal| viewer_of_signal(viewers, signal)).or(page) };
+    match of {
+        Some(number) if viewers.get(&number).is_none_or(|viewer| viewer.closing) => Err(format!("FigureViewer {number} is not open")),
+        of => Ok(of),
+    }
+}
+
+/// The experiment's workbench and each Figure Viewer's own: every logic node is of one of them.
+fn workbenches<'a>(own: &'a zlc_workbench::Workbench, viewers: &'a BTreeMap<u32, Viewer>) -> impl Iterator<Item = &'a zlc_workbench::Workbench> {
+    std::iter::once(own).chain(viewers.values().filter_map(|viewer| viewer.logic.as_ref()).map(viewer_logic::Logic::workbench))
+}
+
 /// Where a Figure Viewer's file dialogs start without a Figure: today's folder, made as v2's viewer makes it.
 fn viewer_folder(workspace: &zlc_workbench::Workspace) -> PathBuf { workspace.day_folder().unwrap_or_else(|_| workspace.data()) }
 
@@ -270,7 +292,8 @@ impl Viewer {
         self.state["logic"] = json!([]);
     }
 
-    /// Setting's Panel rows and a carried title, on this viewer's board (v2 panel_only ConsolePresenter).
+    /// Setting's Panel rows and a carried title, on this viewer's board (v2 panel_only ConsolePresenter): what the
+    /// workbench does for the board's panels, kept with this document.
     fn board_command(&mut self, action: &str, command: &Value) -> Result<Value, String> {
         if action == "order_panels" {
             let wanted: Vec<String> = command["order"].as_array().ok_or("order is required")?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -296,13 +319,16 @@ impl Viewer {
                 entry.interval_ms = interval;
                 json!({"panel": panel, "interval_ms": interval})
             }
-            _ => {
+            "set_panel_overlay" => {
                 // A saved Figure's image keeps the rings it was saved with; no judgement of it runs here.
                 let signal = command["signal"].as_str().unwrap_or("");
                 if !signal.is_empty() { return Err(format!("{signal} judges no sites of this panel's image")); }
                 entry.overlay.clear();
                 json!({"panel": panel, "overlay_signal": ""})
             }
+            // Nobody else reads them: its board has no switches for them.
+            "publish_panel_outputs" => return Err("A Figure Viewer's panel publishes all it makes, to that window alone".into()),
+            _ => return Err(format!("{action} is not for a Figure Viewer's panel")),
         };
         self.settle_board();
         Ok(answer)
@@ -1270,31 +1296,18 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     if let Some(why) = &worker_failed { return Err(worker_stopped(why)); }
-                    // A Figure Viewer's board is its own (v2 panel_only): its order, panel names,
-                    // intervals and Overlay are kept with its document, not the live board's.
-                    if matches!(action.as_str(), "order_panels" | "rename_panel" | "set_panel_interval" | "set_panel_overlay") {
-                        let viewer_number = match &from {
-                            Some(windows::Kind::FigureViewer(number)) => Some(*number),
-                            _ => command["panel"].as_str().or_else(|| command["order"][0].as_str()).and_then(panels::viewer_of),
-                        };
-                        if let Some(number) = viewer_number {
-                            let viewer = viewers.get_mut(&number).filter(|viewer| !viewer.closing).ok_or_else(|| format!("FigureViewer {number} is not open"))?;
+                    // Who is named answers: a Figure Viewer's board and nodes are its own (v2 panel_only), kept with its document.
+                    let of_viewer = viewer_for(&viewers, from.as_ref(), &command)?;
+                    if let Some(number) = of_viewer.filter(|_| zlc_workbench::Workbench::handles(&action)) {
+                        let viewer = viewers.get_mut(&number).expect("it is open");
+                        if ["panel", "order"].iter().any(|named| !command[*named].is_null()) {
                             let result = viewer.board_command(&action, &command)?;
                             return viewer_message(&mut viewer.state, Reply::to(&command["id"], Ok(result)), |message| {
                                 remote::settle(message, &mut remote_pending);
                                 windows.send_to(&windows::Kind::FigureViewer(number), message)
                             });
                         }
-                    }
-                    // A node of a Figure Viewer is its Viewer's: from its window, named, or added to a signal of it (MCP).
-                    if viewer_logic::COMMANDS.contains(&action.as_str()) {
-                        let viewer_number = match &from {
-                            Some(windows::Kind::FigureViewer(number)) => Some(*number),
-                            _ => command["node"].as_str().and_then(panels::viewer_of)
-                                .or_else(|| command["source_signal"].as_str().filter(|_| action == "add_node").and_then(|signal| viewer_of_signal(&viewers, signal))),
-                        };
-                        if let Some(number) = viewer_number {
-                            let viewer = viewers.get_mut(&number).filter(|viewer| !viewer.closing).ok_or_else(|| format!("FigureViewer {number} is not open"))?;
+                        if action == "add_node" || !command["node"].is_null() {
                             if viewer.logic.is_none() {
                                 if zlc_workbench::Plugins::discovering(&builtin) { return Err("The plugin types are still being discovered".into()); }
                                 let proxy = std::sync::Mutex::new(self_proxy.clone());
@@ -1338,22 +1351,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if !tell_replies(&mut workbench, &mut presentation) && action != "device_command" { presentation.mark(present::Owner::Workbench); }
                         return Ok(());
                     }
-                    // A command of an opened Figure goes to its Figure Viewer's document: one
-                    // from that window, of one of its panels, of its data, or `open {window}`.
-                    // A Figure opened anywhere else opens in a Figure Viewer of its own (v2).
-                    let document: u32 = match &from {
-                        Some(windows::Kind::FigureViewer(number)) => *number,
-                        _ => command["panel"].as_str().and_then(panels::viewer_of)
-                            .or_else(|| command["signal"].as_str().filter(|_| action == "add_panel").and_then(|signal| viewer_of_signal(&viewers, signal)))
-                            .or_else(|| command["window"].as_str().filter(|_| action == "open").and_then(windows::Kind::parse)
-                                .and_then(|kind| if let windows::Kind::FigureViewer(number) = kind { Some(number) } else { None }))
-                            .unwrap_or(0),
-                    };
-                    if document != 0 && !viewers.get(&document).is_some_and(|viewer| !viewer.closing) {
-                        return Err(format!("FigureViewer {document} is not open"));
-                    }
+                    // The document a command of a Figure Viewer goes to. A Figure opened anywhere else opens in one of its own (v2).
+                    let document = of_viewer.unwrap_or(0);
                     if action == "open" { if let Some(object) = command.as_object_mut() { object.remove("window"); } }
-                    let in_viewer = document != 0;
+                    let in_viewer = of_viewer.is_some();
                     if in_viewer { command["_document"] = json!(document); }
                     if matches!(action.as_str(), "new_data" | "edit_data" | "data_editor" | "close_data_editor") {
                         // v2 FigureViewer's Edit data / New data: working copies of a Figure's
@@ -1989,6 +1990,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }).map(|json| zlc_bus::door::ToolOutput { json, png: None }));
                         }
                         "list_signals" => answer(remote::list_signals(&runtime, &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
+                        "list_runs" => answer(remote::list_runs(workbenches(&workbench, &viewers), &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
+                        "get_run" => answer(remote::get_run(workbenches(&workbench, &viewers), &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
                         "fit_models" => answer(Ok(zlc_bus::door::ToolOutput { json: run_fit::fit_models(), png: None })),
                         "save_image" | "get_window_image" => {
                             // The same picture the window's Save image… writes; the reply carries it too

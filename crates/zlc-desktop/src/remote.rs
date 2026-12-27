@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::{GetState, ListSignals, RunMilestone, StateSection, Timeout, Wait};
+use zlc_bus::catalog::{GetState, ListRuns, ListSignals, RunMilestone, RunRef, StateSection, Timeout, Wait};
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows::{self, line};
 use zlc_core::runtime::{Moment, PublicationKey, Runtime, Seen, SignalDescription, Standing};
 use zlc_core::schema::{DatasetSchema, DomainRole};
-use zlc_workbench::split_signal;
+use zlc_workbench::{Workbench, split_signal};
 
 use crate::readers::{self, Taken};
 
@@ -589,6 +589,21 @@ pub fn list_signals(runtime: &Runtime, params: &Value) -> Result<Value, String> 
         Some(named) => vec![held.iter().find(|source| &*source.signal == named).map(whole).ok_or_else(|| no_signal(named))?],
     };
     Ok(json!({"signals": told}))
+}
+
+/// `list_runs`: the runs of every workbench, the newest first, a line each.
+pub fn list_runs<'a>(workbenches: impl Iterator<Item = &'a Workbench>, params: &Value) -> Result<Value, String> {
+    let asked: ListRuns = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    let mut runs: Vec<Value> = workbenches.flat_map(|workbench| workbench.list_runs(asked.node.as_deref())).collect();
+    runs.sort_by(|one, other| other["started_at"].as_str().cmp(&one["started_at"].as_str()));
+    runs.truncate(asked.limit.map_or(usize::MAX, |limit| limit as usize));
+    Ok(json!({"runs": runs.iter().map(|run| line(run, &["/run", "/state", "/started_at", "/ended_at", "/error/message"])).collect::<Vec<_>>()}))
+}
+
+/// `get_run`: the run named, whole, of whichever workbench.
+pub fn get_run<'a>(mut workbenches: impl Iterator<Item = &'a Workbench>, params: &Value) -> Result<Value, String> {
+    let asked: RunRef = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+    workbenches.find_map(|workbench| workbench.get_run(&asked.run)).ok_or_else(|| format!("No run {:?} in this session (list_runs names them)", asked.run))
 }
 
 fn no_signal(named: &str) -> String { format!("No signal {named:?} (list_signals names the signals)") }

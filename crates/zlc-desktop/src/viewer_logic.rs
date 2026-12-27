@@ -17,9 +17,6 @@ use crate::derivation::output_prefix;
 use crate::remote::RemoteCall;
 use crate::workbench_host::{self, Builtin};
 
-/// The catalogue commands a Viewer's page and its nodes answer.
-pub const COMMANDS: &[&str] = &["add_node", "rename_node", "edit_node", "check_node", "revert_node", "start_node", "stop_node", "remove_node"];
-
 /// The Viewer a node's plugin instance belongs to, if it is a Viewer's.
 fn viewer_of_instance(instance: &str) -> Option<u32> {
     instance.strip_prefix(NODE_INSTANCE).and_then(crate::panels::viewer_of)
@@ -62,6 +59,8 @@ impl Logic {
         let workbench = Workbench::document(root, Box::new(builtin.clone()))?;
         Ok(Self { workbench, builtin, refused: Vec::new() })
     }
+
+    pub fn workbench(&self) -> &Workbench { &self.workbench }
 
     /// A processor of `type_id` on `viewer`: refused unless its declaration says it can run on saved data.
     fn added(&self, viewer: u32, params: &Value) -> Result<Value, String> {

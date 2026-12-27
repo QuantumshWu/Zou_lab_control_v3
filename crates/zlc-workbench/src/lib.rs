@@ -416,7 +416,7 @@ pub type DeviceUsers = std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>
 
 /// Every command the workbench answers (the catalogue's workbench part).
 pub const COMMANDS: &[&str] = &[
-    "list_plugins", "get_device_log", "estimate_node", "list_runs", "get_run", "read_layout", "list_recipes",
+    "list_plugins", "get_device_log", "estimate_node", "read_layout", "list_recipes",
     "add_device", "remove_device", "edit_device", "edit_simulation", "use_template", "discover_devices", "add_discovered",
     "load_apparatus", "save_apparatus", "apply_devices", "close_device", "reconnect_device", "shut_down_devices", "restart_serial_port",
     "read_device", "tune_device", "device_query", "device_command", "accept_device_risk", "publish_device",
@@ -590,9 +590,6 @@ impl Workbench {
                 Ok(Some(json!({"device": device, "lines": self.device_log(device, lines)})))
             }
             "estimate_node" => self.estimate_node(text(params, "node")?, request).map(|()| None),
-            "list_runs" => Ok(Some(json!({"runs": self.list_runs(params["node"].as_str()).take(params["limit"].as_u64().map_or(usize::MAX, |limit| limit as usize))
-                .map(|run| zlc_core::rows::line(&run, &["/run", "/state", "/started_at", "/ended_at", "/error/message"])).collect::<Vec<_>>()}))),
-            "get_run" => self.get_run(text(params, "run")?).map(Some),
             "read_layout" => { let path = self.workspace.resolve(text(params, "path")?); self.read_layout_file(&path, request, None); Ok(None) }
             "list_recipes" => { self.read_recipes(params["name"].as_str(), None, None, request); Ok(None) }
             "add_device" => self.add_device(params).map(Some),

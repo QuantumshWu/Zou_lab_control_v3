@@ -103,12 +103,11 @@ archive's datasets (`@figure/<k>/<dataset name>`) and its panels' outputs (the r
 page's: a client reads the file's with `read_file`, and `open_recorded_pulse` reads what it needs
 itself, its `key` wanted only where the runs played several pulses). `open {path}`
 opens the Figure in a new window; `open {path, window}` replaces that window's Figure
-(as its File field does); the live board, its camera and its runs go on. A command
-naming a `figure-<n>-<k>` panel, or `add_panel` of a viewer's signal, acts on that
-viewer; a panel cannot be bound to another document's signal. A viewer also runs
-processors on its data: `add_node {type_id, source_signal}` of one of its signals, and
-`edit_node`, `start_node`, `stop_node`, `remove_node` of one of its nodes
-(`figure-<n>-<type>`), act on that viewer's own workbench, whose rows are its `logic` and
+(as its File field does); the live board, its camera and its runs go on. What a command
+names says whose it is: one naming a viewer's panel (`figure-<n>-<k>`) or node
+(`figure-<n>-<type>`) is that viewer's, whichever command, and so is an `add_panel` or
+`add_node` of its signal; a panel cannot be bound to another document's signal. A viewer's
+nodes are processors on its data, in a workbench of its own, whose rows are its `logic` and
 whose offered types are the processors whose declaration needs no device, file or workspace
 resource (its window's Add list). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
 `signals`; closing the window, or opening another Figure in it, removes the nodes and
@@ -378,7 +377,8 @@ semantic/source/overlay edits; display parameters stay editable (v2 §4.5).
 
 ### 3.6 Runs
 A node's row carries its current or last run (`RunRow`). `list_runs` answers this session's,
-newest first; a diagnostics archive's `state.json` has the newest 50 (`runs`).
+of the experiment's nodes and of every Figure Viewer's, newest first; a diagnostics archive's
+`state.json` has the experiment's (`runs`).
 
 ### 3.7 Controls
 Device parameters, node fields, simulation settings and request fields use the panel
@@ -406,7 +406,7 @@ PLUGIN_PROTOCOL §8).
 | `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
-| `list_runs` | `node?`, `limit?` | `{runs}`, those going on and the last 50 that ended: of each, `run`, `state`, when it started and ended, and its error's message |
+| `list_runs` | `node?`, `limit?` | `{runs}`, those going on and the last 50 that ended (of the experiment, and of each Figure Viewer): of each, `run`, `state`, when it started and ended, and its error's message |
 | `get_run` | `run` | `RunRow` + `record`: the run.json in its folder, until it has ended its start.json |
 | `read_layout` | `path` | what `load_layout` would produce (nodes, panels, notes), changing nothing |
 | `list_recipes` | `name?` | `{recipes: [...]}`, each v2 `zlc.experiment-recipe`'s name, title, description and requirements, or the one named with its defaults: the workbench's bundled recipes (`crates/zlc-workbench/recipes`, v2's trap_lifetime), a workspace `recipes/` one of the same name replacing it |
@@ -455,7 +455,7 @@ PLUGIN_PROTOCOL §8).
 | `rename_panel` | `panel`, `title` (null = automatic) | control | Panel name. |
 | `set_panel_interval` | `panel`, `interval_ms` | control | Update interval (100/200/400/800). |
 | `set_panel_overlay` | `panel`, `signal` (one of its entry's `form.overlay_tree`; null/"" = none) | control | v2 Overlay; refused for a Task-frozen panel. |
-| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes; refused for a frozen panel. |
+| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes; refused for a frozen panel, and for a Figure Viewer's, which publishes all it makes, to that window alone. |
 | `set_board` | `paused?`, `selectors?` | control | Pause live display; selectors (plot gestures) on/off. |
 | `save_layout` | `path?` | control | Save layout (`zlc.console-board`, §7.1). Only stopped drafts are written. |
 | `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (the window is told `replaced: false`, `waiting_for`; v2 _replace_board). |
