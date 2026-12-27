@@ -1388,18 +1388,16 @@ impl Workbench {
         let row = live.fields.as_ref().and_then(|fields| fields.as_array())
             .and_then(|fields| fields.iter().find(|item| item["field"]["name"] == field));
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
-        let live_write = row.is_some_and(|item| item["live_write"] == true);
-        let policy = self.tune_policy(id, field, live_write, live.risk.as_deref());
+        let live_write = row.map(|item| item["live_write"] == true);
         // Whether a held device's field is live-safe, and what it is coupled to, the device says with its fields: asked
         // for them where nobody has read them, and the tune is judged by the answer (`fields_to_tune`).
-        if row.is_none() && policy.as_ref().is_err_and(|reason| reason == NOT_LIVE) {
+        if !self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))? {
             if live.fields.is_some() { return Err(format!("{id} has no field {field:?}")); }
             let call = json!({"units": live.units, "reread": false});
             let ticket = self.ticket(Ticket::FieldsToTune { device: id.to_owned(), tune: params.clone(), request });
             self.plugins.call(id, ticket, "fields", &call);
             return Ok(());
         }
-        policy.map_err(|reason| format!("{field}: {reason}"))?;
         let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
         let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
@@ -1417,8 +1415,9 @@ impl Workbench {
         if let Err(error) = judged { self.replies.push((request, Err(error))); }
     }
 
-    /// v2's Device Control field policy: may `field` of `id` be tuned now (else why not).
-    fn tune_policy(&self, id: &str, field: &str, live_write: bool, risk: Option<&str>) -> Result<(), String> {
+    /// v2's Device Control field policy: `field` of `id` may be tuned now, else why not. False: a run holds the device,
+    /// and nobody has read whether the field is live-safe (`live_write`).
+    fn tune_policy(&self, id: &str, field: &str, live_write: Option<bool>, risk: Option<&str>) -> Result<bool, String> {
         if self.devices.get(id).is_some_and(|live| live.published) { return Err(PUBLISHED.into()); }
         if self.device_lost(id).is_some() { return Err("The device is disconnected".into()); }
         let using = self.device_use(id);
@@ -1430,10 +1429,11 @@ impl Workbench {
         let protected: Vec<&str> = claims.iter().filter(|claim| claim.protected.as_ref().is_none_or(|fields| fields.iter().any(|name| coupled.contains(name))))
             .map(|claim| claim.node_name.as_str()).collect();
         if !protected.is_empty() { return Err(format!("Protected by {}", protected.join(", "))); }
-        if claims.is_empty() { return Ok(()); }
+        if claims.is_empty() { return Ok(true); }
+        let Some(live_write) = live_write else { return Ok(false) };
         if !live_write { return Err(NOT_LIVE.into()); }
         if !risk_covers(claims.iter().map(|claim| claim.run.as_str()), risk) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
-        Ok(())
+        Ok(true)
     }
 
     /// `field` and every field its device couples it to, through dependency groups that share a field.
@@ -1462,7 +1462,7 @@ impl Workbench {
         owners.dedup();
         Value::Array(read.as_array().into_iter().flatten().filter_map(|item| {
             let field: fields::Field = serde_json::from_value(item["field"].clone()).ok()?;
-            let live_write = item["live_write"] == true;
+            let live_write = Some(item["live_write"] == true);
             let current = &item["current"];
             let values: Map<String, Value> = [(field.name.clone(), current.clone())].into_iter().collect();
             let mut form = fields::controls(std::slice::from_ref(&field), &values, "tunable", &[]).pop()?;
