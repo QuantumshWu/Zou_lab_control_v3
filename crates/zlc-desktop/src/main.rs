@@ -971,7 +971,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             _ => "window".into(),
         };
         // A presentation beat (present.rs): every event sent has been handled (the loop is about to wait), or the beat's wake.
-        let beat_turn = matches!(&event, Event::MainEventsCleared | Event::UserEvent(AppEvent::Beat));
+        let all_taken = matches!(&event, Event::MainEventsCleared);
+        let beat_turn = all_taken || matches!(&event, Event::UserEvent(AppEvent::Beat));
         let _turn = trace::span("ui.turn", || json!({"event": handles}));
         let _busy = resources::turn(handles);
         let result = (|| -> Result<(), String> {
@@ -2520,7 +2521,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Later(why) | Never(why) => { let _ = asked.call.reply.send(Err(why)); }
             }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now(), &rests); }
+        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now(), &rests, all_taken && !presentation.stale()); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {

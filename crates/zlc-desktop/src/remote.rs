@@ -443,11 +443,12 @@ fn answer(entry: &Pending, accepted: &Value) -> Result<ToolOutput, String> {
 }
 
 /// A client's wait: until a signal has newer data or a node's run a milestone, or `until`. `signal`: with its newest
-/// publication when the wait began; `run`: only that run of the node; `past`: the node's ended run when the wait began
-/// while a new one was still to start; `viewer`: the window of the Figure Viewer whose board holds the node, None for
-/// the live board.
+/// publication when the wait began; `run`: only that run of the node; `past`: the ended run the node had when the wait
+/// began, unless it was at rest; `viewer`: the window of the Figure Viewer whose board holds the node, None for the live
+/// board. `owed`: a run of the node was to come since; `rested`: of the signal, and of the node, whether nothing more
+/// was to come when that was last looked at.
 pub struct Waiter { viewer: Option<String>, signal: Option<(String, Option<PublicationKey>)>, node: Option<(String, RunMilestone)>,
-                    run: Option<String>, past: Option<Value>, pub until: Instant, reply: Reply }
+                    run: Option<String>, past: Option<Value>, owed: bool, rested: [bool; 2], pub until: Instant, reply: Reply }
 
 impl Waiter {
     /// The state of the board it waits on; None once its Figure Viewer has closed.
@@ -514,13 +515,13 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], run
                 return Err(format!("{run} is not {node}'s current run; read get_state {{node}} for the run it has now"));
             }
         }
-        // Started (or following) but its new run has not begun: the ended run shown is not the one waited for.
+        // Started (or following) but its new run has not begun: the ended run shown is not the one waited for, if one is to come (`check_waiters`).
         if run.is_none() && matches!(row["phase"].as_str(), Some("waiting" | "following")) && row["run"].is_object() && terminal(&row["run"]) {
             past = Some(row["run"]["run"].clone());
         }
     } else if run.is_some() { return Err("run names one run of node; give node too".into()); }
     if signal.is_none() && node.is_none() { return Err("wait needs node and/or signal".into()); }
-    Ok(Waiter { viewer, signal, node, run, past, until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
+    Ok(Waiter { viewer, signal, node, run, past, owed: false, rested: [false; 2], until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
 }
 
 /// Which publication of a signal it is, as read_signal names it.
@@ -543,19 +544,19 @@ fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)])
 
 /// Whether no more of a signal comes until somebody starts something: what stands of it is its last, and so is what a
 /// panel is to make it of; and nobody on the way to it has been asked to start (its run is yet to be: the core knows of
-/// it from then on). Nor does more come of a signal nobody publishes (an opened Figure's), nor of `still` (`undrawn`).
-fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, still: &[Arc<str>]) -> bool {
+/// it from then on). Nor does more come of a signal nobody publishes (an opened Figure's), nor of what is `undrawn`.
+fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, rests: &Rests) -> bool {
+    let still: Vec<Arc<str>> = undrawn(runtime, signal, rests).into_iter().map(|(of, _)| of).collect();
     let (mut signal, mut passed, mut shown) = (signal, BTreeSet::new(), true);
     while passed.insert(signal) {
         if still.iter().any(|of| **of == *signal) { return true; }
-        if shown && runtime.standing_while(signal, still) != Standing::Settled { return false; }
+        if shown && runtime.standing_while(signal, &still) != Standing::Settled { return false; }
         (signal, shown) = match publisher(signal, live, viewers) {
             None => return true,
             Some(Publisher::Panel(shows)) => (shows, true),
             Some(Publisher::Node(row)) => match row["phase"].as_str() {
                 Some("idle") => return true,
-                // Its row says what it follows; an edited one, what it is to follow.
-                Some("following") if row["edited"] != true => (row["source_signal"].as_str().unwrap_or_default(), false),
+                Some("following") => (row["follows"].as_str().unwrap_or_default(), false),
                 _ => return false,
             },
         };
@@ -563,9 +564,21 @@ fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Run
     true
 }
 
-/// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
-pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant, rests: &Rests) {
-    waiters.retain(|waiter| {
+/// Whether the node has no run to come until somebody starts something: it is idle, or no more comes of what it makes of
+/// what it follows.
+fn at_rest(row: &Value, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, rests: &Rests) -> bool {
+    match row["phase"].as_str() {
+        Some("idle") => true,
+        Some("following") => row["outputs"].as_array().into_iter().flatten().filter_map(|output| output["signal"].as_str()).all(|signal| ended(signal, live, viewers, runtime, rests)),
+        _ => false,
+    }
+}
+
+/// Answer the waits that have what they wait for, that can have it no more, or whose time is up. The runtime is ahead of
+/// the rows, which say what the window has been told: that no more is to come is answered once it was so at an earlier
+/// look and the rows say all there was to tell by then (`told`: nothing sent is left to be taken up, or to be shown).
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant, rests: &Rests, told: bool) {
+    waiters.retain_mut(|waiter| {
         let Some(accepted) = waiter.board(live, viewers) else {
             let _ = waiter.reply.send(Err(closed(waiter.viewer.as_deref().unwrap_or_default())));
             return false;
@@ -574,26 +587,42 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runti
             let _ = waiter.reply.send(Err(missing));
             return false;
         }
-        let run = watched(accepted, waiter);
+        let mut run = watched(accepted, waiter);
         // Another run of the node replaced the one waited on.
         let current = waiter.run.as_ref().is_none_or(|named| run.is_some_and(|run| run["run"] == named.as_str()));
         let newest = waiter.signal.as_ref().and_then(|(signal, _)| runtime.newest(signal));
         let published = waiter.signal.as_ref().is_none_or(|(_, before)| newest.is_some() && newest != *before);
+        // The signal nothing more has come of yet, and the node whose run has not.
+        let signal = waiter.signal.as_ref().filter(|_| !published).map(|(signal, _)| signal.as_str());
+        let row = waiter.node.as_ref().filter(|_| run.is_none()).and_then(|(node, _)| node_row(accepted, node));
+        let resting = [signal.is_some_and(|signal| ended(signal, live, viewers, runtime, rests)), row.is_some_and(|row| at_rest(row, live, viewers, runtime, rests))];
+        let [no_data, no_run] = [0, 1].map(|part| told && resting[part] && waiter.rested[part]);
+        waiter.rested = resting;
+        waiter.owed |= row.is_some() && !resting[1];
+        // At rest since it was asked: the run it has is the one.
+        if no_run && !waiter.owed && waiter.past.take().is_some() { run = watched(accepted, waiter); }
+        let no_run = no_run && run.is_none();
         let met = published && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, *until)));
-        let (still, why): (Vec<_>, Vec<_>) = waiter.signal.as_ref().filter(|_| !published).map(|(signal, _)| undrawn(runtime, signal, rests)).unwrap_or_default().into_iter().unzip();
-        let rest = !published && waiter.signal.as_ref().is_some_and(|(signal, _)| ended(signal, live, viewers, runtime, &still));
-        // Whose run it was that gives no more of it, where that is a node's.
-        let last = waiter.signal.as_ref().filter(|_| rest).and_then(|(signal, _)| match publisher(signal, live, viewers)? { Publisher::Node(row) => Some(&row["run"]), Publisher::Panel(_) => None });
+        let rest = no_data || no_run;
         if !met && current && !rest && now < waiter.until { return true; }
         let mut report = json!({"timed_out": !met && current && !rest,
             "reached": met && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, *until)))});
         if waiter.signal.is_some() { report["newest"] = json!(newest.as_ref().map(publication)); }
         if waiter.node.is_some() { report["still_current"] = json!(current); }
+        // Whose run it was that gives no more of the signal, where that is a node's.
+        let last = signal.filter(|_| no_data).and_then(|signal| match publisher(signal, live, viewers)? { Publisher::Node(row) => Some(&row["run"]), Publisher::Panel(_) => None });
         if let Some(run) = run.or(last.filter(|run| run.is_object())) { report["run"] = run.clone(); }
-        if let Some(why) = why.first().filter(|_| rest) { report["note"] = json!(why); }
+        let undrawn = signal.filter(|_| no_data).and_then(|signal| undrawn(runtime, signal, rests).into_iter().next()).map(|(_, why)| why);
+        if let Some(why) = undrawn.or_else(|| row.filter(|_| no_run).map(runless)) { report["note"] = json!(why); }
         let _ = waiter.reply.send(Ok(ToolOutput { json: report, png: None }));
         false
     });
+}
+
+/// Why the node came to rest without a run, in its row's words.
+fn runless(row: &Value) -> String {
+    let why = if row["state"] == "idle" { "it was stopped before one began" } else { row["status"].as_str().unwrap_or_default() };
+    format!("No run of {} came: {why}", row["node_id"].as_str().unwrap_or_default())
 }
 
 /// What a signal's axes and its value are, wherever a client is told.
@@ -774,7 +803,11 @@ mod tests {
         let (reply, answers) = mpsc::channel();
         (waiter(&call("wait", params, reply), live, viewers, runtime), answers)
     }
-    fn check(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) { check_waiters(live, viewers, runtime, waiters, now, &|_| None) }
+    /// Look at the waits as the window's turn ends, and again once it has taken up all it was sent.
+    fn check(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) { look(live, viewers, runtime, waiters, now, &|_| None) }
+    fn look(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant, rests: &Rests) {
+        for told in [false, true] { check_waiters(live, viewers, runtime, waiters, now, rests, told); }
+    }
 
     /// A wait is on the board that holds the node it names, and no other's state answers it: a live node's run is not
     /// over, nor another's, because a Figure stands open that has no such node; a Figure's is waited on in its Viewer.
@@ -828,6 +861,72 @@ mod tests {
         check(&live, &[], &runtime, &mut vec![completed.unwrap()], now);
         let answer = answer.try_recv().unwrap().unwrap().json;
         assert_eq!((&answer["reached"], &answer["timed_out"], &answer["run"]["error"]), (&json!(false), &json!(false), &json!("unplugged")));
+    }
+
+    /// A processor at rest is waited for as any node at rest is: its last run is the one. While its source has more to
+    /// give, or it is still to be told of, that is waited for; and where none comes, that is said at once.
+    #[test]
+    fn a_wait_on_a_processor_at_rest_is_answered_by_its_last_run() {
+        const FRAMES: &str = "@logic/camera/frames";
+        const LEVEL: &str = "@logic/derive/level";
+        let (runtime, schema, now) = (Runtime::new(), scalar(), Instant::now());
+        let begin = || runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        let derive = |camera: &Generation| {
+            let made = runtime.begin_consuming("derive", vec![Declaration { signal: LEVEL.into(), schema: schema.clone(), storage: Storage::Latest }], json!({}), FRAMES.into(), Some(camera.id()), None).unwrap();
+            commit(&runtime, &made, LEVEL, &schema, 0);
+            runtime.seal(&made, json!({})).unwrap();
+        };
+        // The derivation follows the camera, whatever its draft now says.
+        let board = |camera: &str, derived: Value| json!({"panels": [], "logic": [
+            {"node_id": "camera", "phase": camera, "run": null, "outputs": [{"signal": FRAMES}]},
+            {"node_id": "derive", "phase": "following", "state": "running", "status": "following Camera/frames (source stopped) · edited", "edited": true, "source_signal": "@logic/other/frames",
+             "follows": FRAMES, "run": derived, "outputs": [{"signal": LEVEL}]}]});
+        let ran = |number: u32, state: &str| json!({"run": format!("derive#{number}"), "state": state});
+        let wait = |live: &Value| { let (wait, answer) = ask(json!({"node": "derive"}), live, &[], &runtime); (vec![wait.unwrap()], answer) };
+        // It has had no run, and there is nothing to make one of.
+        let live = board("idle", Value::Null);
+        let (mut waits, answer) = wait(&live);
+        check(&live, &[], &runtime, &mut waits, now);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "still_current": true,
+            "note": "No run of derive came: following Camera/frames (source stopped) · edited"}));
+        let camera = begin();
+        commit(&runtime, &camera, FRAMES, &schema, 0);
+        derive(&camera);
+        runtime.seal(&camera, json!({})).unwrap();
+        // The camera has ended and what was made of it is there: its last run is the one.
+        let live = board("idle", ran(1, "completed"));
+        let (mut waits, answer) = wait(&live);
+        check(&live, &[], &runtime, &mut waits, now);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": true, "still_current": true, "run": ran(1, "completed")}));
+        // Its row has not been told of its newest run yet: that is the one, not the last it says.
+        let (mut waits, answer) = wait(&live);
+        check_waiters(&live, &[], &runtime, &mut waits, now, &|_| None, false);
+        check_waiters(&board("idle", ran(2, "running")), &[], &runtime, &mut waits, now, &|_| None, true);
+        assert!(answer.try_recv().is_err(), "it goes on");
+        check(&board("idle", ran(2, "failed")), &[], &runtime, &mut waits, now);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "still_current": true, "run": ran(2, "failed")}));
+        // The camera goes: the run that is made of that is waited for, and there is none when it came to nothing.
+        let (going, live) = (board("running", ran(2, "completed")), board("idle", ran(2, "completed")));
+        let ((mut waits, answer), (mut nothing, told)) = (wait(&going), wait(&going));
+        check(&going, &[], &runtime, &mut waits, now);
+        check(&going, &[], &runtime, &mut nothing, now);
+        assert!(answer.try_recv().is_err() && told.try_recv().is_err());
+        check(&board("idle", ran(3, "completed")), &[], &runtime, &mut waits, now);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json["run"], ran(3, "completed"));
+        check(&live, &[], &runtime, &mut nothing, now);
+        let answer = told.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["timed_out"], answer.get("run"), answer["note"].is_string()), (&json!(false), &json!(false), None, true), "not by the run before");
+        // Nor is a Start that came to nothing answered by the run before it.
+        let camera = |phase: &str, state: &str, status: &str| json!({"panels": [], "logic": [{"node_id": "camera", "phase": phase, "state": state, "status": status, "run": {"run": "camera#1", "state": "completed"}}]});
+        for (state, status, why) in [("error", "The camera is gone", "The camera is gone"), ("idle", "completed", "it was stopped before one began")] {
+            let live = camera("waiting", "running", "starting once the draft is checked");
+            let (wait, answer) = ask(json!({"node": "camera"}), &live, &[], &runtime);
+            let mut waits = vec![wait.unwrap()];
+            check(&live, &[], &runtime, &mut waits, now);
+            assert!(answer.try_recv().is_err());
+            check(&camera("idle", state, status), &[], &runtime, &mut waits, now);
+            assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "still_current": true, "note": format!("No run of camera came: {why}")}));
+        }
     }
 
     /// What a client still asked of a Figure Viewer is answered when its window closes, and what it asked of its nodes when
@@ -955,12 +1054,12 @@ mod tests {
         assert!(read(CENTER, &before).is_ok(), "started after that was asked");
         let wait = || { let (wait, answer) = ask(json!({"signal": CENTER}), &live, &[], &runtime); (vec![wait.unwrap()], answer) };
         let (mut waits, answer) = wait();
-        check_waiters(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
+        look(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
         assert!(answer.try_recv().is_err(), "it is drawn");
         paused.set(true);
         let why = format!("{CENTER} is made as panel-1 draws: the board is paused");
         assert_eq!(read(CENTER, &then).err(), Some(Never(why.clone() + &stands)));
-        check_waiters(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
+        look(&live, &[], &runtime, &mut waits, Instant::now(), &rests);
         assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "note": why, "newest": publication(&runtime.newest(CENTER).unwrap())}));
         assert_eq!(taken(&runtime, &json!({"signal": CENTER, "generation": held}), &then, &rests).ok().unwrap().told(&root).unwrap().json["generation"], json!(held));
         paused.set(false);

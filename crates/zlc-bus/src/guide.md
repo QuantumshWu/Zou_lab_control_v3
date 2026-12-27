@@ -310,7 +310,9 @@ never refused.
 A wait ends in one of three ways: `reached`; `reached: false` at once, when what it is for can come no more; or
 `timed_out`, which ends the watching, never the run. `wait {node, until, run?}` is for its run to have completed
 (`until: "ready"`: to be ready; `"request"`: to ask the operator) and answers with the run's row: one that failed,
-was stopped or asks something has not completed. `wait {signal}` is for data newer than the signal has when it is
+was stopped or asks something has not completed. Of a processor it is for the run it makes of its source's, or, with
+that at rest and nothing left to make, for its last one: start the camera or the scan, then wait for the processor.
+`wait {signal}` is for data newer than the signal has when it is
 asked, also of a run still to start; none comes by itself once what publishes it, or what that is made of, is at rest.
 `batch` stops at an error, an unmet `expect`, or a wait that has not reached what it is for; what ran stays done.
 

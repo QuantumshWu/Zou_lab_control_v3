@@ -2312,7 +2312,7 @@ mod tests {
         let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
         let node = &state["logic"][0];
         assert_eq!(keys(node), named(&["node_id", "name", "type_id", "node_kind", "label", "draft_revision", "values", "source_signal", "device_keys", "artifact_inputs",
-            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "state", "status", "phase", "run", "form"]));
+            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "follows", "state", "status", "phase", "run", "form"]));
         assert_eq!(keys(&node["form"]), named(&["description", "source_label", "source_gate", "source_choices", "source_tree", "device_choices", "device_labels", "device_gates",
             "artifact_specs", "selector_fields", "preview_offered", "editor_facts", "editor_facts_error", "editor_facts_pending", "controls"]));
         let device = state["devices"].as_array().unwrap().iter().find(|row| row["instance_id"] == "mot_camera").unwrap();

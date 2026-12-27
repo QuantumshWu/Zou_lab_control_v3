@@ -237,6 +237,7 @@ commands and capabilities are that type's).
  "outputs": [{"signal": "@logic/occupancy/occupied", "contract": "occupancy.occupied", "label": "Occupancy/occupied",
               "shape": "(1) × (2) × (35)" | null}],   // shape: axis sizes per domain once published
  "can_stop": true,                                    // something to stop: a run, a follow, a queued start
+ "follows": "@logic/camera_measurement/frames" | null,   // a processor that follows: the source its runs are of (`source_signal` is the draft's)
  "issues": ["Calibrations must be selected"],        // what keeps it from starting; Start is refused while any
  "can_start": false,                                  // no issues: a Start is taken, and waits for a draft still being checked or a device still opening
  "edited": false,                                     // draft differs from the running configuration
@@ -502,7 +503,10 @@ without `overwrite: true` is refused naming every file there.
 ### 4.5 `wait` (extended)
 `wait {node, until: "completed" | "ready" | "request", timeout_seconds}` answers when
 that node's run reaches it (immediately if it already has) with its `RunRow`, and with
-`reached` false once it has ended otherwise or asks the operator. `wait {signal}` answers when the signal has data newer
+`reached` false once it has ended otherwise or asks the operator. While a run of it is to come -- a Start under way; of a
+processor that follows its source, a run of that still to be gone through -- the run it had before is not the one; when
+that comes to nothing `reached` is false and the reply's `note` says why, without a `run`. A processor whose source is at
+rest, with nothing left to make of it, is answered for by its last run, as any node at rest. `wait {signal}` answers when the signal has data newer
 than when it was asked, of a run still to start too; once none comes by itself -- the node that publishes it, or
 what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. So it does when
 a panel is to make it as it draws and draws nothing (a paused board); the reply's `note` says which. A wait is on

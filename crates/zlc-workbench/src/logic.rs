@@ -2283,6 +2283,7 @@ impl Workbench {
                 "label": self.signal_label(&signal), "shape": signals.iter().find(|item| item.name == signal).map(|item| item.shape.clone())})).collect::<Vec<_>>(),
             "issues": issues, "can_start": issues.is_empty(), "edited": edited,
             "can_stop": phase != "idle",
+            "follows": node.follow.as_ref().map(|following| &following.frozen.draft.source_signal),
             "state": state, "status": status, "phase": phase,
         });
         let mut form = json!({
