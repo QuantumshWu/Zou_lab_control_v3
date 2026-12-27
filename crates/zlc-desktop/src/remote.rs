@@ -179,7 +179,8 @@ impl Things {
 
 /// A document's panels in the board's order, a row each: what the board says of one (its name, how often it is drawn) and
 /// what its drawing says (what it shows, its fit). Until it is first drawn it has what the board says, an Edit's copy,
-/// which is on no board, the other.
+/// which is on no board, the other. Where the axes of its picture stand, each cell's of a grid, is for the window's
+/// pointer on it: a client says what a gesture is to come to (`configure`).
 fn panels(document: &Value) -> Vec<Value> {
     let (board, drawn) = (&document["board"], document["panels"].as_array().map_or(&[][..], Vec::as_slice));
     let entries = board["panels"].as_array().map_or(&[][..], Vec::as_slice);
@@ -199,6 +200,7 @@ fn panels(document: &Value) -> Vec<Value> {
         Value::Object(told)
     }).collect();
     rows.extend(drawn.iter().filter(|row| !entries.iter().any(|entry| entry["panel"] == row["id"])).cloned());
+    for form in rows.iter_mut().filter_map(|row| row[rows::FORM].as_object_mut()) { form.remove("axes"); }
     rows
 }
 
@@ -528,6 +530,8 @@ mod tests {
     fn a_row_named_is_told_with_its_form() {
         let (live, _) = held();
         assert_eq!(read(json!({"node": "camera"})).unwrap(), json!({"logic": [live["logic"][0]]}));
+        // Not where the axes of its picture stand, which is as long as its grid has cells.
+        assert_eq!(panels(&json!({"panels": [{"id": "edit", "form": {"axes": [{"role": "image"}], "models": []}}]})), [json!({"id": "edit", "form": {"models": []}})]);
         assert_eq!(read(json!({"device": "rf"})).unwrap(), json!({"devices": [live["devices"][0]]}));
         assert_eq!(read(json!({"panel": "panel-2"})).unwrap(), json!({"panels": [{"id": "panel-2", "title": "Traps", "name": "Traps", "interval_ms": 100, "kind": "curve",
             "binding": {"signal": "", "window": 1}, "error": "No data", "frozen": "The scan runs", "form": {"signal_tree": [], "controls": [{"name": "x"}]}}]}));

@@ -356,31 +356,6 @@ pub struct ScopeStep {
     pub steps: i64,
 }
 
-/// A pointer event on a panel canvas, as the window sends it.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Pointer {
-    pub panel: String,
-    /// Monotonic browser event time in seconds, unaffected by rendering queues.
-    pub time: Option<f64>,
-    /// press, move, release, double_click, scroll, leave, key or cancel.
-    pub event: String,
-    /// Canvas position as a fraction of its width (0 = left).
-    pub x: Option<f64>,
-    /// Canvas position as a fraction of its height (0 = top).
-    pub y: Option<f64>,
-    /// The one of the panel's form.axes (get_state {panel}) that the gesture acts on.
-    pub axes: Option<Map<String, Value>>,
-    pub button: Option<String>,
-    pub buttons: Option<Vec<String>>,
-    pub modifiers: Option<Vec<String>>,
-    /// Wheel steps for scroll (positive zooms in).
-    pub steps: Option<f64>,
-    pub key: Option<String>,
-    /// The frame sequence the gesture was aimed at (from the panel's frame in get_state).
-    pub displayed_sequence: Option<u64>,
-}
-
 /// A section of the state.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1204,8 +1179,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("reset_view", PanelRef, control, false, "Return a panel to automatic limits."),
     command!("fit", PanelRef, control, false, "Run the panel's configured fit now on the data it shows."),
     command!("scope_step", ScopeStep, control, false, "Step a pinned (scoped) axis to a neighbouring coordinate."),
-    command!("pointer", Pointer, control, false,
-        "A raw canvas gesture (drag a selector, pan, zoom); prefer configure, which states the result directly."),
     command!("close_panel", PanelRef, control, false, "Close a panel and release its input."),
     command!("edit_panel", PanelRef, control, false,
         "Open a board panel's Edit: the panel held still on the data it shows now (edit-<panel>), its settings shared with the panel; close it with close_panel."),
