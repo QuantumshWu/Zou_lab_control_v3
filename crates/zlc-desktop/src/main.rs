@@ -121,6 +121,8 @@ impl Drop for Drawing {
 /// as its window is: its panels (`figure-<n>-<k>`), its accepted state and its archive.
 struct Viewer {
     bindings: panels::Panels, state: Value, pending: bool,
+    /// The client's `open` it was made for: when that fails it goes again (an operator's stays, and says why).
+    made_for: Option<u64>,
     /// Its jobs that are not done yet (Drawing).
     drawing: u32,
     archive: Option<Arc<archive::MountedArchive>>,
@@ -198,7 +200,7 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
 
 impl Viewer {
     fn new(number: u32) -> Self {
-        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, drawing: 0, archive: None, closing: false,
+        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, made_for: None, drawing: 0, archive: None, closing: false,
             drafts: manual::Drafts::default(), waiting: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
             state: json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[], "signals":[]}) }
     }
@@ -1646,7 +1648,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // An opened Figure is read in its own window: its viewer's, or a new one.
                     if action == "open" {
-                        let number = if in_viewer { document } else { take_viewer(&mut viewers, &mut next_viewer) };
+                        let number = if in_viewer { document } else {
+                            let number = take_viewer(&mut viewers, &mut next_viewer);
+                            viewers.get_mut(&number).expect("just made").made_for = command["id"].as_u64().filter(|request| *request >= remote::FIRST_REMOTE_REQUEST);
+                            number
+                        };
                         command["_document"] = json!(number);
                         let kind = windows::Kind::FigureViewer(number);
                         // A new window's file is read while its page loads (its drawing waits for the page).
@@ -1924,6 +1930,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let reply = Reply::to(&json!(completion.request), Err(error.clone()));
                             if in_viewer {
                                 viewer_message(accepted, reply, |message| { remote::settle(message, &mut remote_pending); windows.send_to(&windows::Kind::FigureViewer(document), message) })?;
+                                if viewers.get(&document).is_some_and(|viewer| viewer.made_for == Some(completion.request)) {
+                                    let _ = self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::FigureViewer(document)));
+                                }
                             } else { presentation.reply(reply); }
                             eprintln!("{}", json!({"type":"scientific-error","request":completion.request,"error":error}));
                         }
