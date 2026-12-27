@@ -5,10 +5,11 @@
 //! must never reset or drive another instrument on the bus. Reads wait at most
 //! 10 ms per slice so a deadline and a Stop stay responsive.
 //!
-//! Every serial open of the application words its failure one way ([`OpenFailure`], twinned in
-//! Python as `zlc_atom.devices.open_serial_port`): the OS's error class, its code and text, and
-//! the serial ports this PC does have. Each failure is also told to the [`FaultWatch`]es held
-//! meanwhile: the open or search that holds one carries them to the core (`serial_faults`).
+//! Every serial open of the application says its failure one way ([`OpenFailure`], twinned in
+//! Python as `zlc_atom.devices.open_serial_port`): the port, the system's own words, and the serial
+//! ports this PC does have. The words are for whoever opened it; no code reads them. Each failure is
+//! also told to the [`FaultWatch`]es held meanwhile: the open or search that holds one carries them
+//! to the core (`serial_faults`).
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -37,67 +38,29 @@ fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).
 
 fn last_error(what: &str) -> Error { Error::new(Kind::Io, format!("{what}: {}", std::io::Error::last_os_error())) }
 
-/// Why a serial port could not be opened, by the OS's error code: one table for every serial open
-/// of the application (Python's twin: `zlc_atom.devices.SERIAL_FAULTS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortFault { Absent, Busy, Refused, Other }
-
-impl PortFault {
-    pub fn of(code: u32) -> PortFault {
-        match code {
-            // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_NO_SUCH_DEVICE, ERROR_DEVICE_NOT_CONNECTED: no such port here.
-            2 | 3 | 433 | 1167 => PortFault::Absent,
-            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION: a COM port opens once, and another program holds it.
-            5 | 32 => PortFault::Busy,
-            // ERROR_INVALID_FUNCTION, ERROR_GEN_FAILURE: the name exists and its driver refused the open.
-            1 | 31 => PortFault::Refused,
-            _ => PortFault::Other,
-        }
-    }
-
-    pub fn words(self) -> &'static str {
-        match self { PortFault::Absent => "not present", PortFault::Busy => "in use by another program",
-                     PortFault::Refused => "driver refused", PortFault::Other => "refused" }
-    }
-
-    /// The error type an open failing so is raised as, which the workbench reads: a port that cannot
-    /// be used at all is a stale record of where the device was, and Init looks for the device again;
-    /// a port another program holds still has the device behind it, and looking elsewhere finds nothing.
-    pub fn error_type(self) -> &'static str { if self == PortFault::Busy { "SerialPortBusy" } else { "SerialPortUnusable" } }
-}
-
-/// A serial port that could not be opened, with what the OS said.
+/// A serial port that could not be opened, with the system's words for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenFailure { pub port: String, pub fault: PortFault, pub code: u32, pub detail: String }
+pub struct OpenFailure { pub port: String, pub error: String }
 
 impl OpenFailure {
     /// `step` failed on `port` with the calling thread's last OS error.
     fn last(port: &str, step: &str) -> OpenFailure {
         let error = std::io::Error::last_os_error();
-        let code = error.raw_os_error().unwrap_or(0) as u32;
-        let text = error.to_string();
-        let text = text.trim_end_matches(&format!(" (os error {code})")).trim_end_matches(['.', '\u{3002}', ' ']).to_owned();
-        let failure = OpenFailure { port: port.to_owned(), fault: PortFault::of(code), code, detail: if step.is_empty() { text } else { format!("{step}: {text}") } };
+        let failure = OpenFailure { port: port.to_owned(), error: if step.is_empty() { error.to_string() } else { format!("{step}: {error}") } };
         noticed(&failure);
         failure
     }
 
     /// What the core is told of it beside the answer of the open or search that met it
-    /// (`serial_faults`, PLUGIN_PROTOCOL §7): `{port, fault, code}`, as Python's `zlc_plugin.faults` says one.
-    pub fn fact(&self) -> Json {
-        Json::object(vec![("port", Json::str(com_name(&self.port))), ("fault", Json::str(self.fault.words())), ("code", Json::Int(self.code.into()))])
-    }
-
-    /// The class alone, as a probe lists it beside the other ports it tried.
-    pub fn short(&self) -> String { format!("could not open ({})", self.fault.words()) }
+    /// (`serial_faults`, PLUGIN_PROTOCOL §7): `{port, error}`, as Python's `zlc_plugin.faults` says one.
+    pub fn fact(&self) -> Json { Json::object(vec![("port", Json::str(com_name(&self.port))), ("error", Json::str(&self.error))]) }
 }
 
-/// The one wording of a failed serial open: `COM10 could not be opened: driver refused (os error 1:
-/// Incorrect function) -- serial ports on this PC: COM3 (USB-SERIAL CH340)`. What precedes ` -- ` is
-/// the failure; what follows, the ports there are to choose from.
+/// The one wording of a failed serial open: `COM10 could not be opened: Incorrect function. (os
+/// error 1) -- serial ports on this PC: COM3 (USB-SERIAL CH340)`.
 impl fmt::Display for OpenFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} could not be opened: {} (os error {}: {}) -- {}", self.port, self.fault.words(), self.code, self.detail, ports_here())
+        write!(f, "{} could not be opened: {} -- {}", self.port, self.error, ports_here())
     }
 }
 
@@ -131,7 +94,7 @@ fn noticed(failure: &OpenFailure) {
 
 /// A failed open another process met for this one (the local pulse server's `serial_faults`):
 /// told to the watches held here as one met here is.
-pub fn told(port: &str, code: u32) { noticed(&OpenFailure { port: port.to_owned(), fault: PortFault::of(code), code, detail: String::new() }) }
+pub fn told(port: &str, error: &str) { noticed(&OpenFailure { port: port.to_owned(), error: error.to_owned() }) }
 
 /// The serial ports this PC has, with their friendly names where Windows has them:
 /// `serial ports on this PC: COM3 (USB-SERIAL CH340), COM4`, or that it has none.
@@ -349,14 +312,14 @@ pub enum Probe {
     Matched,
     /// The port could not be opened at all; nothing was asked.
     NotOpened(OpenFailure),
-    /// The port opened and no board of this build answered (`timeout`, `fingerprint mismatch`, ...).
+    /// The port opened and no board of this build answered: why, as it was met.
     NoBoard(String),
     /// Nothing to open: the port or the baud is not one (`UART port is required`).
     Invalid(String),
 }
 
-/// One port a probe tried, as the lines say it: `COM10: could not open (driver refused)`,
-/// `COM4: opened, no board answered (timeout)`.
+/// One port a probe tried, as the lines say it: `COM10: could not be opened: Incorrect function.
+/// (os error 1)`, `COM4: opened, no matching board: UART reply timed out ...`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt { pub port: String, pub probe: Probe }
 
@@ -364,8 +327,8 @@ impl fmt::Display for Attempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.probe {
             Probe::Matched => write!(f, "{}: word63 fingerprint matched", self.port),
-            Probe::NotOpened(failure) => write!(f, "{}: {}", self.port, failure.short()),
-            Probe::NoBoard(why) => write!(f, "{}: opened, no board answered ({why})", self.port),
+            Probe::NotOpened(failure) => write!(f, "{}: could not be opened: {}", self.port, failure.error),
+            Probe::NoBoard(why) => write!(f, "{}: opened, no matching board: {why}", self.port),
             Probe::Invalid(why) => write!(f, "{}: {why}", self.port),
         }
     }
@@ -385,8 +348,6 @@ pub fn find_board_uart(ports: &[String], baud: u64, geometry: StreamerParams, cl
                 let _ = transport.close();
                 match opened {
                     Ok(()) => Probe::Matched,
-                    Err(error) if error.message.contains("layout mismatch") => Probe::NoBoard("fingerprint mismatch".into()),
-                    Err(error) if error.kind == Kind::Timeout => Probe::NoBoard("timeout".into()),
                     Err(error) => Probe::NoBoard(error.message),
                 }
             }
@@ -427,30 +388,24 @@ mod tests {
         assert_eq!(find_board_uart(&[], 115_200, StreamerParams::default(), 1.0e8, &target), (None, Vec::new()), "no free port: nothing opened, nothing tried");
     }
 
-    /// A port that is not there is said with its class and the ports this PC does have, and a probe
-    /// tells it apart from a port that opened with no board behind it.
+    /// A port that would not open is said with the system's own words and the ports this PC does have,
+    /// and a probe tells it apart from a port that opened with no board behind it.
     #[test]
-    fn a_failed_open_names_its_class_and_the_ports_here() {
+    fn a_failed_open_says_the_systems_words_and_the_ports_here() {
         let absent = "COM250";
         let mut link = ComPortLink::new(absent, 115_200).unwrap();
         let failure = link.open_port().unwrap_err();
-        assert_eq!((failure.fault, failure.code, failure.fault.error_type()), (PortFault::Absent, 2, "SerialPortUnusable"));
-        let said = failure.to_string();
-        let (failed, listed) = said.split_once(" -- ").unwrap();
-        assert!(failed.starts_with("COM250 could not be opened: not present (os error 2: "), "{said}");
-        assert_eq!(listed, ports_here());
+        let system = std::io::Error::from_raw_os_error(2).to_string();
+        let listed = ports_here();
+        assert_eq!(failure, OpenFailure { port: absent.into(), error: system.clone() });
+        assert_eq!(failure.to_string(), format!("COM250 could not be opened: {system} -- {listed}"));
         assert!(listed == "this PC has no serial port" || listed.starts_with("serial ports on this PC: "), "{listed}");
         assert_eq!(UartLink::open(&mut link).unwrap_err().message, link.open_port().unwrap_err().to_string());
         let lane = ["d0".to_owned()];
         let target = Target::new(&lane, vec![crate::model::PortSpec::new("probe", "digital", &lane, "", None, None, None, None, None).unwrap()], Vec::new()).unwrap();
         let (found, attempts) = find_board_uart(&[absent.to_owned()], 115_200, StreamerParams::default(), 1.0e8, &target);
-        assert_eq!((found, attempts.len(), attempts[0].to_string()), (None, 1, "COM250: could not open (not present)".to_owned()));
-        assert_eq!(Attempt { port: "COM4".into(), probe: Probe::NoBoard("timeout".into()) }.to_string(), "COM4: opened, no board answered (timeout)");
-        // One table with Python's (zlc_atom.devices.SERIAL_FAULTS): the OS codes by class.
-        let classes: Vec<(u32, &str)> = [2, 3, 433, 1167, 5, 32, 1, 31, 87].iter().map(|code| (*code, PortFault::of(*code).words())).collect();
-        assert_eq!(classes, [(2, "not present"), (3, "not present"), (433, "not present"), (1167, "not present"), (5, "in use by another program"),
-                             (32, "in use by another program"), (1, "driver refused"), (31, "driver refused"), (87, "refused")]);
-        assert_eq!((PortFault::Busy.error_type(), PortFault::Refused.error_type()), ("SerialPortBusy", "SerialPortUnusable"));
+        assert_eq!((found, attempts.len(), attempts[0].to_string()), (None, 1, format!("COM250: could not be opened: {system}")));
+        assert_eq!(Attempt { port: "COM4".into(), probe: Probe::NoBoard("UART reply timed out".into()) }.to_string(), "COM4: opened, no matching board: UART reply timed out");
     }
 
     /// One search probes its ports at once: it takes about one port's probe, not their sum, tries
@@ -468,8 +423,8 @@ mod tests {
                 // The later-listed board answers at once; the earlier one only after a while.
                 "COM12" => Probe::Matched,
                 "COM10" => { std::thread::sleep(timeout / 2); Probe::Matched }
-                "COM7" => Probe::NotOpened(OpenFailure { port: port.into(), fault: PortFault::Refused, code: 1, detail: "Incorrect function".into() }),
-                _ => { std::thread::sleep(timeout); Probe::NoBoard("timeout".into()) }
+                "COM7" => Probe::NotOpened(OpenFailure { port: port.into(), error: "Incorrect function. (os error 1)".into() }),
+                _ => { std::thread::sleep(timeout); Probe::NoBoard("no reply".into()) }
             }
         });
         let took = began.elapsed();
@@ -477,8 +432,8 @@ mod tests {
         assert_eq!(found.as_deref(), Some("COM10"), "the first listed of those that answer");
         assert_eq!(attempts.iter().map(|attempt| attempt.port.as_str()).collect::<Vec<_>>(), listed, "in the listing's order");
         assert_eq!(attempts.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                   ["COM13: opened, no board answered (timeout)", "COM7: could not open (driver refused)", "COM8: opened, no board answered (timeout)",
-                    "COM10: word63 fingerprint matched", "COM11: opened, no board answered (timeout)", "COM12: word63 fingerprint matched"]);
+                   ["COM13: opened, no matching board: no reply", "COM7: could not be opened: Incorrect function. (os error 1)", "COM8: opened, no matching board: no reply",
+                    "COM10: word63 fingerprint matched", "COM11: opened, no matching board: no reply", "COM12: word63 fingerprint matched"]);
         let mut asked = asked.into_inner().unwrap();
         asked.sort();
         let mut each = listed.clone();
@@ -487,20 +442,21 @@ mod tests {
     }
 
     /// A failed open is told to every watch held meanwhile, whichever thread met it, and to none
-    /// started after it; one another process met is told as one met here, classed by its code.
+    /// started after it; one another process met is told as one met here.
     #[test]
     fn a_watch_hears_every_failed_open_while_it_is_held() {
         // Ports no other test opens: tests share the process, and a watch hears them all.
-        let ours = |watch: &FaultWatch| watch.met().iter().map(OpenFailure::fact).map(|fact| fact.compact_text())
-            .filter(|fact| fact.contains("COM251") || fact.contains("COM252")).collect::<Vec<_>>();
+        let ours = |watch: &FaultWatch| watch.met().iter().map(OpenFailure::fact).filter(|fact| ["COM251", "COM252"].iter().any(|port| fact.get("port") == Some(&Json::str(*port)))).collect::<Vec<_>>();
+        let fact = |port: &str, error: &str| Json::object(vec![("port", Json::str(port)), ("error", Json::str(error))]);
+        let system = std::io::Error::from_raw_os_error(2).to_string();
         let watch = FaultWatch::start();
         std::thread::spawn(|| ComPortLink::new("com251", 115_200).unwrap().open_port().unwrap_err()).join().unwrap();
         let later = FaultWatch::start();
-        told("COM252", 31);
-        assert_eq!(ours(&watch), [r#"{"port":"COM251","fault":"not present","code":2}"#, r#"{"port":"COM252","fault":"driver refused","code":31}"#]);
-        assert_eq!(ours(&later), [r#"{"port":"COM252","fault":"driver refused","code":31}"#]);
+        told("COM252", "as that process met it");
+        assert_eq!(ours(&watch), [fact("COM251", &system), fact("COM252", "as that process met it")]);
+        assert_eq!(ours(&later), [fact("COM252", "as that process met it")]);
         drop(watch);
-        told("COM252", 1);
+        told("COM252", "again");
         assert_eq!(ours(&later).len(), 2, "the watches still held hear on");
     }
 }

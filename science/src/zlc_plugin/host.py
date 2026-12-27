@@ -315,9 +315,7 @@ class Process:
                 except BaseException as error:
                     _carry_serial_faults(error, met)
                     raise
-            # What it found (written into the row) apart from what this open alone uses (never written).
-            found: dict[str, Any] = {key: {str(name): value for name, value in dict(answer.get(key) or {}).items()} for key in ("found", "this_open")}
-            found["note"] = str(answer.get("note") or "")
+            found: dict[str, Any] = {"found": {str(name): value for name, value in dict(answer.get("found") or {}).items()}, "note": str(answer.get("note") or "")}
             if met:
                 found["serial_faults"] = met
             self.reply(identity, found, plain=True)

@@ -1,13 +1,12 @@
-//! A serial port its driver refused, and the operator's way out of it.
+//! A serial port that would not open, and a way out of it.
 //!
 //! A USB-serial adapter (CH340, CP210x, FTDI, PL2303) can get stuck: its COM port is listed and
-//! Device Manager says it works, yet every open fails at CreateFile with ERROR_INVALID_FUNCTION or
-//! ERROR_GEN_FAILURE -- the class the one shared serial-open path calls `driver refused`
-//! (`zlc_pulse::serial::PortFault::Refused`, `zlc_atom.devices.SERIAL_FAULTS`). Restarting only the
-//! device node that owns the port clears it. Each open, Reconnect or resolve of a row on this computer
-//! carries the serial ports that would not open on its way ([`SerialFault`], `Event::SerialFaults`); a row
-//! that met one refused offers `restart_serial_port`: the host restarts that node (Windows asks
-//! the operator to allow it), and the row then opens again as Apply opens it.
+//! Device Manager says it works, yet every open of it fails. Restarting only the device node that
+//! owns the port clears it. Each open, Reconnect or resolve of a row on this computer carries the
+//! serial ports that would not open on its way, each with the system's own words ([`SerialFault`],
+//! `Event::SerialFaults`), and the row says them (`unopened_ports`). Whether one is stuck, gone or
+//! open in another program is for whoever reads the words: `restart_serial_port` restarts that node
+//! (Windows asks the operator to allow it), and the row then opens again as Apply opens it.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,30 +14,20 @@ use crate::apparatus::{LiveState, Settling, say_device};
 use crate::logic::in_use;
 use crate::{Event, Host, Ticket, Workbench};
 
-/// The fault class of a serial port whose driver refused the open (`zlc_pulse::serial::PortFault::Refused`'s
-/// words, Python's `SERIAL_FAULTS[1]`): the port exists, and its device node is stuck.
-pub const REFUSED: &str = "driver refused";
-
-/// A serial port an open or a search met that would not open, as the shared serial-open path
-/// classes it (`zlc_pulse::serial::OpenFailure::fact`, `zlc_plugin.faults.serial_fault`): the port,
-/// its fault class's words, the OS error code.
+/// A serial port an open or a search met that would not open, with the system's words for it, as the
+/// shared serial-open path tells it (`zlc_pulse::serial::OpenFailure::fact`, `zlc_plugin.faults.serial_fault`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SerialFault {
-    pub port: String,
-    pub fault: String,
-    #[serde(default)]
-    pub code: Option<u32>,
-}
+pub struct SerialFault { pub port: String, pub error: String }
 
 impl SerialFault {
     /// The faults an answer or an error lists (`serial_faults`, PLUGIN_PROTOCOL §7), each that reads as one.
     pub fn listed(faults: Option<&Value>) -> Vec<SerialFault> {
         faults.and_then(Value::as_array).into_iter().flatten().filter_map(|fact| serde_json::from_value(fact.clone()).ok()).collect()
     }
-
-    /// Its port as the core names one (`serial:COM3`): upper-case, without `\\.\`.
-    fn port_name(&self) -> String { self.port.trim().trim_start_matches(r"\\.\").to_uppercase() }
 }
+
+/// A serial port as the core names one (`serial:COM3`): upper-case, without `\\.\`.
+fn port_name(port: &str) -> String { port.trim().trim_start_matches(r"\\.\").to_uppercase() }
 
 /// What restarting the device node that owns a serial port came to ([`crate::Plugins::restart_port`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,30 +57,29 @@ impl Event {
 impl Workbench {
     /// Serial faults an open (a Reconnect too) or a resolve (`searched`) of row `id` met, kept with its
     /// open under way (said before that open's outcome is: a resolve's go on with the open of what it
-    /// found). They are the row's on the ports it was looking on: an open's on the ports the row names or
-    /// this open takes; a search's on the free ports it probed. A fault an open meets on any other port
-    /// (a scan or another open in the same plugin process, beside it) is not this row's.
+    /// found): each port once, as last met. They are the row's on the ports it was looking on: an open's
+    /// on the ports the row names; a search's on the free ports it probed. A fault an open meets on any
+    /// other port (a scan or another open in the same plugin process, beside it) is not this row's.
     pub(crate) fn serial_faults_met(&mut self, id: &str, faults: Vec<SerialFault>, searched: bool) {
         let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Opening || live.reconnecting) else { return };
         let searched = searched && !live.reconnecting;
         let named: Vec<String> = self.resources_of(&live.entry).into_iter().chain(live.resources.iter().cloned()).collect();
         let Some(live) = self.devices.get_mut(id) else { return };
-        for fault in faults.into_iter().filter(|fault| searched || named.contains(&format!("serial:{}", fault.port_name()))) {
-            if !live.serial_faults.contains(&fault) { live.serial_faults.push(fault); }
+        for SerialFault { port, error } in faults {
+            let port = port_name(&port);
+            if !searched && !named.contains(&format!("serial:{port}")) { continue; }
+            live.serial_faults.retain(|met| met.port != port);
+            live.serial_faults.push(SerialFault { port, error });
         }
     }
 
-    /// The ports row `id`'s open or search met refused by their driver, once each, while it stands
-    /// failed or open: each is its to restart unless another row binds it now (a search never opens
-    /// a bound port, and the row's own are its own).
-    pub(crate) fn refused_ports(&self, id: &str) -> Vec<String> {
+    /// The ports row `id`'s open or search could not open, while it stands failed or open: each is its
+    /// to restart, unless it has it open after all or another row binds it now.
+    pub(crate) fn unopened_ports(&self, id: &str) -> Vec<SerialFault> {
         let Some(live) = self.devices.get(id).filter(|live| matches!(live.state, LiveState::Failed | LiveState::Open) && !live.close_failed) else { return Vec::new() };
-        let others: Vec<String> = self.bound_resources(Some(id)).into_iter().map(|(resource, _)| resource).collect();
-        let mut ports: Vec<String> = Vec::new();
-        for port in live.serial_faults.iter().filter(|fault| fault.fault == REFUSED).map(SerialFault::port_name) {
-            if !ports.contains(&port) && !others.contains(&format!("serial:{port}")) { ports.push(port); }
-        }
-        ports
+        let own = if live.state == LiveState::Open && !live.lost { live.resources.clone() } else { Vec::new() };
+        let taken: Vec<String> = self.bound_resources(Some(id)).into_iter().map(|(resource, _)| resource).chain(own).collect();
+        live.serial_faults.iter().filter(|fault| !taken.contains(&format!("serial:{}", fault.port))).cloned().collect()
     }
 
     /// One restart at a time, and no Init or Apply beside it: the row it opens again is the restart's.
@@ -102,22 +90,22 @@ impl Workbench {
         }
     }
 
-    /// `restart_serial_port`: the device node that owns `port` -- which row `id`'s open or search met
-    /// refused by its driver -- is restarted on this computer (Windows asks the operator to allow
-    /// it), and the row then opens again. Answered once the restart is done (`port_restarted`).
+    /// `restart_serial_port`: the device node that owns `port`, one row `id`'s open or search could not
+    /// open, is restarted on this computer (Windows asks the operator to allow it), and the row then
+    /// opens again. Answered once the restart is done (`port_restarted`).
     pub(crate) fn restart_serial_port(&mut self, id: &str, port: &str, request: u64) -> Result<(), String> {
         self.not_restarting()?;
         if self.settling.is_some() { return Err("a device change is under way; restart the USB device once it is done".into()); }
-        let port = port.trim().trim_start_matches(r"\\.\").to_uppercase();
+        let port = port_name(port);
         let role = self.device_role(id).to_owned();
-        if !self.refused_ports(id).contains(&port) {
-            return Err(format!("{role}: {port} is not a serial port its open or search found refused by its driver"));
+        if !self.unopened_ports(id).iter().any(|fault| fault.port == port) {
+            return Err(format!("{role}: {port} is not a serial port its open or search could not open"));
         }
         // The row opens again once its port's device restarted: not while something outside the workbench drives it.
         if let Some(user) = self.device_use(id).outside { return Err(format!("{role}: {}", in_use(&[user]))); }
         self.restarting = Some(Restarting { port: port.clone(), asked: std::time::Instant::now() });
         let ticket = self.ticket(Ticket::Restart { device: id.to_owned(), port: port.clone(), request });
-        self.log_device(id, &format!("restarting the USB device of {port}, which its driver refused (Windows asks to allow it)"));
+        self.log_device(id, &format!("restarting the USB device of {port} (Windows asks to allow it)"));
         self.plugins.restart_port(ticket, &port);
         Ok(())
     }

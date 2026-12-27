@@ -87,23 +87,17 @@ fn jtag_transport() -> Result<Arc<dyn RegisterTransport>> {
     Ok(Arc::new(JtagAxiRegisterTransport::from_env(&axi_state_dir())?))
 }
 
-/// Why the server did not come up: the error type the application reads (a serial open's own,
-/// `SerialPortUnusable` / `SerialPortBusy`, else the pulse error's Python class) and its words.
-struct Failed { kind: String, message: String }
-
-impl From<Error> for Failed { fn from(error: Error) -> Failed { Failed { kind: error.kind.python_name().into(), message: error.message } } }
-
 /// The board's transport as it was taken: its kind, the UART port, and why (a fallback's reason).
 struct Taken { kind: &'static str, uart_port: Option<String>, reason: String }
 
 /// Each serial port that would not open while `watch` was held, as the application's line carries them.
 fn serial_faults(watch: &FaultWatch) -> Json { Json::Array(watch.met().iter().map(OpenFailure::fact).collect()) }
 
-fn run(options: Options, watch: &FaultWatch) -> std::result::Result<(), Failed> {
+fn run(options: Options, watch: &FaultWatch) -> Result<()> {
     let found = load_streamer_config(options.config.as_deref())?;
     let source = found.source.clone().ok_or_else(|| Error::new(Kind::Value,
         format!("deployment requires a valid streamer_config.json without fallback: {}", found.warnings.join("; "))))?;
-    if !found.warnings.is_empty() { return Err(Error::new(Kind::Value, format!("deployment requires a valid streamer_config.json without fallback: {}", found.warnings.join("; "))).into()); }
+    if !found.warnings.is_empty() { return Err(Error::new(Kind::Value, format!("deployment requires a valid streamer_config.json without fallback: {}", found.warnings.join("; ")))); }
     let config = require_streamer_config(&source)?;
     let target = target_from_config(&config, None, None)?;
     let baud = options.uart_baud.unwrap_or(config.uart_baud);
@@ -139,13 +133,12 @@ fn run(options: Options, watch: &FaultWatch) -> std::result::Result<(), Failed> 
                     (uart_transport(&port, baud, Duration::from_secs(5))?, Taken { kind: "uart", uart_port: Some(port), reason: String::new() })
                 }
                 None => {
-                    // The port the application names that cannot be opened at all, or that another program
-                    // holds, is not a board that failed to answer: neither backend goes on without it, and
-                    // the application looks for the board again (its Init resolve).
+                    // The port the application names that would not open is not a board that failed to answer:
+                    // neither backend goes on without it, and the application looks for the board again (its Init resolve).
                     if let (Some(_), [Attempt { probe: Probe::NotOpened(failure), .. }]) = (&options.uart_port, attempts.as_slice()) {
-                        return Err(Failed { kind: failure.fault.error_type().into(), message: failure.to_string() });
+                        return Err(failure.clone().into());
                     }
-                    if backend == "uart" { return Err(Error::new(Kind::Runtime, format!("explicit UART backend failed; no matching device: {failure}")).into()); }
+                    if backend == "uart" { return Err(Error::new(Kind::Runtime, format!("explicit UART backend failed; no matching device: {failure}"))); }
                     // As v2: a board with no UART answering is reached through its JTAG cable.
                     let reason = format!("auto fallback to jtag-axi after UART probe: {failure}");
                     server_log("BACKEND RESOLVED", None, &format!("requested=auto selected=jtag-axi reason={reason:?}"));
@@ -163,8 +156,8 @@ fn run(options: Options, watch: &FaultWatch) -> std::result::Result<(), Failed> 
     let connected = streamer.open().and_then(|()| streamer.safe());
     match connected {
         Ok(readback) if readback.stable() => server_log("HARDWARE CONNECTED", None, &format!("geometry_handshake=True safe_readback=True status={}", readback.status)),
-        Ok(readback) => { let _ = streamer.close(); return Err(Error::new(Kind::Runtime, format!("initial SAFE readback was not stable: status={}", readback.status)).into()); }
-        Err(error) => { let _ = streamer.close(); return Err(error.into()); }
+        Ok(readback) => { let _ = streamer.close(); return Err(Error::new(Kind::Runtime, format!("initial SAFE readback was not stable: status={}", readback.status))); }
+        Err(error) => { let _ = streamer.close(); return Err(error); }
     }
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console), 1) };
     server.on_owner(|owner| println!("{}", Json::object(vec![("type", Json::str("pulse-owner")), ("owner", Json::opt_str(owner))]).compact_text()));
@@ -208,9 +201,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("fpga") { std::process::exit(zlc_pulse::fpga::command(std::env::args().skip(2))); }
     let options = match options() { Ok(options) => options, Err(message) => { eprintln!("{message}"); std::process::exit(2); } };
     let watch = FaultWatch::start();
-    if let Err(Failed { kind, message }) = run(options, &watch) {
-        eprintln!("ERROR before LISTENING: {kind}: {message}");
-        println!("{}", Json::object(vec![("type", Json::str("pulse-server")), ("error", Json::str(format!("{kind}: {message}"))),
+    if let Err(error) = run(options, &watch) {
+        let error = format!("{}: {}", error.kind.python_name(), error.message);
+        eprintln!("ERROR before LISTENING: {error}");
+        println!("{}", Json::object(vec![("type", Json::str("pulse-server")), ("error", Json::str(error)),
                                          ("serial_faults", serial_faults(&watch))]).compact_text());
         std::process::exit(3);
     }

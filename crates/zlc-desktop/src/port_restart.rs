@@ -185,10 +185,4 @@ mod tests {
         assert_eq!(decoded(&[0xFF, 0xFE, b'o', 0, b'k', 0]), "ok");
         assert_eq!(decoded("设备".as_bytes()), "设备");
     }
-
-    /// The workbench's word for a port its driver refused is the shared serial path's class.
-    #[test]
-    fn the_refused_class_is_the_serial_paths() {
-        assert_eq!(zlc_workbench::REFUSED, zlc_pulse::serial::PortFault::Refused.words());
-    }
 }

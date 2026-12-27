@@ -1783,9 +1783,22 @@ mod tests {
         assert_eq!(resolves(&calls).len(), 2, "Apply looks again");
     }
 
-    /// The shared wording of a serial port that is not there (zlc_pulse::serial::OpenFailure, zlc_atom.devices.SerialPortError).
-    const GONE: &str = "SerialPortUnusable: COM3 could not be opened: not present (os error 2: The system cannot find the file specified) \
-                        -- serial ports on this PC: COM5 (USB-SERIAL CH340)";
+    /// The system's words for a serial open that failed: the port is not there, is open in another program, is stuck.
+    const ABSENT: &str = "The system cannot find the file specified. (os error 2)";
+    const HELD: &str = "Access is denied. (os error 5)";
+    const STUCK: &str = "Incorrect function. (os error 1)";
+
+    /// A row's open that failed on its own serial port: the failure as the shared serial open says it
+    /// (zlc_pulse::serial::OpenFailure, zlc_atom.devices.SerialPortError).
+    fn could_not(port: &str, words: &str) -> String { format!("SerialPortError: {port} could not be opened: {words} -- serial ports on this PC: COM5 (USB-SERIAL CH340)") }
+
+    /// A serial port that would not open, as it is told beside the outcome that met it.
+    fn fault(port: &str, words: &str) -> crate::SerialFault { crate::SerialFault { port: port.into(), error: words.into() } }
+
+    /// Row `id`'s open failing on its own `port`, which would not open.
+    fn unopened(id: &str, port: &str, words: &str) -> Event {
+        Event::met_serial_faults(id, vec![fault(port, words)], Event::Failed { instance: id.into(), error: could_not(port, words) })
+    }
 
     /// Types whose resources share a kind scan one after another (each opens every free port of its
     /// kind at once); a type of another kind and one that binds nothing scan beside them. A type that
@@ -1826,119 +1839,108 @@ mod tests {
         assert_eq!(wb.apparatus_state()["discovered"][0]["parameters"]["port"], "COM5");
     }
 
-    /// A filled-in port is a record of an earlier find: a row whose port cannot be used at all is
-    /// looked for again with its type's resolve (without that port), found elsewhere, pinned and
-    /// opened there, and the Init line and the row's own log say what happened.
+    /// A filled-in port is a record of an earlier find: a row whose port would not open is looked for
+    /// again with its type's resolve (without that port), found elsewhere, pinned and opened there,
+    /// and the Init line and the row's own log say what happened, in the words it failed with.
     #[test]
     fn a_named_port_that_is_gone_is_looked_for_again_and_found_elsewhere() {
         let (mut wb, calls, mut host) = ports_rig("stale", &[("n100", "waveform.n100", json!({"port": "COM3"}))]);
         apply(&mut wb, &mut host, "save_apparatus", json!({"path": "apparatus.json"})).unwrap();
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
         assert_eq!((count(&calls, "open n100 waveform.n100"), resolves(&calls).len()), (1, 0), "a named port opens at once");
-        event(&mut wb, Event::Failed { instance: "n100".into(), error: GONE.into() }, &mut host);
+        event(&mut wb, unopened("n100", "COM3", ABSENT), &mut host);
+        let gone = could_not("COM3", ABSENT);
         let asked = resolves(&calls);
         assert_eq!((asked.len(), &asked[0].1["parameters"]["port"]), (1, &json!("")), "looked for without the port it named");
         assert_eq!((wb.device_rows()[0]["state"].as_str(), wb.device_rows()[0]["resolving"].as_bool()), (Some("opening"), Some(true)));
         assert_eq!(wb.apparatus_state()["busy"], "initializing devices · finding n100's serial port");
         let log = wb.device_log("n100", 10);
-        assert!(log[0].ends_with(&format!("] open failed: {GONE}")) && log[1].ends_with("] looking for it again on the serial ports there are"), "{log:?}");
+        assert!(log[0].ends_with(&format!("] open failed: {gone}")) && log[1].ends_with("] looking for it again on the serial ports there are"), "{log:?}");
         event(&mut wb, Event::Answered { ticket: asked[0].0, result: Ok(json!({"found": {"port": "COM5"}, "note": "N100 streaming on COM5"})) }, &mut host);
         assert_eq!((count(&calls, "open n100 waveform.n100"), wb.apparatus.draft[0].parameters["port"].as_str()), (2, Some("COM5")));
         assert_eq!(wb.apparatus_state()["dirty"], true, "pinned into the apparatus, not saved");
         event(&mut wb, Event::Opened { instance: "n100".into(), working_point: json!({}) }, &mut host);
-        let found = "COM3 could not be opened: not present (os error 2: The system cannot find the file specified); looked again: \
-                     N100 streaming on COM5, written into the apparatus -- Save to keep it";
+        let found = format!("{gone}; looked again: N100 streaming on COM5, written into the apparatus -- Save to keep it");
         assert_eq!(wb.apparatus_state()["report"]["text"], format!("1 device initialized: n100 · n100: {found}"));
         assert!(wb.device_log("n100", 10)[2].ends_with(&format!("] found: {found}")));
+        assert_eq!(wb.device_rows()[0]["unopened_ports"], json!([]), "it has its port");
     }
 
-    /// Looked for again and not found, the row fails with both failures; a port another program holds
-    /// is not looked past; and the open of what a resolve found is not looked for once more. Every
-    /// failure is in the device's own log.
+    /// Whatever kept its port from opening, a row is looked for again, and not found it fails with both
+    /// failures; the open of what a resolve found is not looked for once more, nor is a row that failed
+    /// with its port open. Every failure is in the device's own log.
     #[test]
     fn a_port_looked_for_again_fails_once_with_both_reasons() {
         let (mut wb, calls, mut host) = ports_rig("stale-error", &[("n100", "waveform.n100", json!({"port": "COM3"})),
             ("imu", "waveform.n100", json!({"port": "COM7"})), ("board", "sequencer.local", json!({"uart_port": "COM10"}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        event(&mut wb, Event::Failed { instance: "n100".into(), error: GONE.into() }, &mut host);
+        event(&mut wb, unopened("n100", "COM3", HELD), &mut host);
         let nothing = "RuntimeError: no WHEELTEC N100 streams on the free serial ports (listened to COM5)";
         event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Err(nothing.into()) }, &mut host);
-        let busy = "SerialPortBusy: COM7 could not be opened: in use by another program (os error 5: Access is denied) -- serial ports on this PC: COM7";
-        event(&mut wb, Event::Failed { instance: "imu".into(), error: busy.into() }, &mut host);
-        assert_eq!(resolves(&calls).len(), 1, "a held port is not looked past");
-        // The board's COM10 refused: found again on COM4, whose open then fails the same way -- once.
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 1: Incorrect function) -- this PC has no serial port";
-        event(&mut wb, Event::Failed { instance: "board".into(), error: refused.into() }, &mut host);
+        let silent = "RuntimeError: no packets on COM7";
+        event(&mut wb, Event::Failed { instance: "imu".into(), error: silent.into() }, &mut host);
+        assert_eq!(resolves(&calls).len(), 1, "its port opened: nothing to look for");
+        // The board's COM10 is stuck: found again on COM4, whose open then fails the same way -- once.
+        event(&mut wb, unopened("board", "COM10", STUCK), &mut host);
         assert_eq!(resolves(&calls)[1].1["parameters"]["uart_port"], "");
         event(&mut wb, Event::Answered { ticket: resolves(&calls)[1].0, result: Ok(json!({"found": {"uart_port": "COM4"}, "note": "board UART found on COM4"})) }, &mut host);
-        let again = refused.replace("COM10", "COM4");
-        event(&mut wb, Event::Failed { instance: "board".into(), error: again.clone() }, &mut host);
+        event(&mut wb, unopened("board", "COM4", STUCK), &mut host);
         assert_eq!(resolves(&calls).len(), 2, "what a resolve found is not looked for again");
+        let (both, again) = (format!("{}; looked again: {nothing}", could_not("COM3", HELD)), could_not("COM4", STUCK));
         let rows = wb.device_rows();
         assert_eq!(rows.iter().map(|row| row["state"].as_str().unwrap()).collect::<Vec<_>>(), ["failed", "failed", "failed"]);
-        assert_eq!((rows[0]["error"].as_str(), rows[1]["error"].as_str(), rows[2]["error"].as_str()),
-                   (Some(format!("{GONE}; looked again: {nothing}").as_str()), Some(busy), Some(again.as_str())));
-        assert!(wb.device_log("n100", 10).last().unwrap().ends_with(&format!("] not found: {GONE}; looked again: {nothing}")));
-        assert!(wb.device_log("imu", 10).last().unwrap().ends_with(&format!("] open failed: {busy}")));
+        assert_eq!((rows[0]["error"].as_str(), rows[1]["error"].as_str(), rows[2]["error"].as_str()), (Some(both.as_str()), Some(silent), Some(again.as_str())));
+        assert!(wb.device_log("n100", 10).last().unwrap().ends_with(&format!("] not found: {both}")));
+        assert!(wb.device_log("imu", 10).last().unwrap().ends_with(&format!("] open failed: {silent}")));
         assert!(wb.device_log("board", 10).last().unwrap().ends_with(&format!("] open failed: {again}")));
     }
 
     /// The local board on Auto that came up over JTAG says so on the Init line, from its open: after
     /// Init found no UART for it, the row stays as it was (nothing found to pin), it opens without a
-    /// port this once, and its log says it was not found and what it opens with.
+    /// port, and its log says it was not found and what each port came to.
     #[test]
     fn an_open_says_its_note_on_the_init_line() {
         let (mut wb, calls, mut host) = ports_rig("open-note", &[("sequencer", "sequencer.local", json!({}))]);
         apply(&mut wb, &mut host, "save_apparatus", json!({"path": "apparatus.json"})).unwrap();
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        let tried = "no board UART on the free ports (tried COM4: opened, no board answered (timeout)); it opens over JTAG-to-AXI this time";
-        event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": tried})) }, &mut host);
+        let tried = "no board UART on the free ports (tried COM4: opened, no matching board: UART reply timed out)";
+        event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "note": tried})) }, &mut host);
         assert_eq!((count(&calls, "open sequencer sequencer.local"), wb.apparatus_state()["dirty"].as_bool()), (1, Some(false)), "nothing to write");
-        assert!(wb.device_log("sequencer", 10).last().unwrap().ends_with(&format!("] not found: {tried}")), "a blank row has no port to keep");
+        assert!(wb.device_log("sequencer", 10).last().unwrap().ends_with(&format!("] not found: {tried}")));
         event(&mut wb, Event::Opened { instance: "sequencer".into(), working_point: json!({"note": "opened over JTAG-to-AXI under Auto, not its UART"}) }, &mut host);
         assert_eq!(wb.apparatus_state()["report"]["text"],
                    format!("1 device initialized: sequencer · sequencer: {tried} · sequencer: opened over JTAG-to-AXI under Auto, not its UART"));
     }
 
-    /// The lab's case: the board's COM10 refused by its driver is looked for again; nothing answers, so
-    /// it opens over JTAG this once -- and the row keeps COM10, for the next Init or Apply to open first.
-    /// A search that finds nothing never writes the row; the log says it was not found, what it opens
-    /// with and what the apparatus keeps, and nothing reads as changed.
+    /// The lab's case: the board's COM10 would not open and is looked for again; nothing answers, so the
+    /// row fails with both reasons -- it names a UART, and no other way to the board is taken for it --
+    /// and keeps COM10, for the next Init or Apply to open first. A search that finds nothing never
+    /// writes the row, and nothing reads as changed.
     #[test]
     fn a_search_that_finds_nothing_keeps_the_rows_port() {
         let (mut wb, calls, mut host) = ports_rig("keep-port", &[("board", "sequencer.local", json!({"uart_port": "COM10"}))]);
         apply(&mut wb, &mut host, "save_apparatus", json!({"path": "apparatus.json"})).unwrap();
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 1: Incorrect function) -- serial ports on this PC: COM10 (USB-SERIAL CH340)";
-        event(&mut wb, Event::Failed { instance: "board".into(), error: refused.into() }, &mut host);
+        event(&mut wb, unopened("board", "COM10", STUCK), &mut host);
         assert_eq!(resolves(&calls)[0].1["parameters"]["uart_port"], "", "looked for without the port it named");
-        let tried = "no board UART on the free ports (tried COM13: opened, no board answered (timeout)); it opens over JTAG-to-AXI this time";
-        event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": tried})) }, &mut host);
-        let opens: Vec<(String, Value)> = calls.borrow().4.clone();
-        assert_eq!(opens.iter().map(|(id, parameters)| (id.as_str(), parameters["uart_port"].as_str().unwrap())).collect::<Vec<_>>(),
-                   [("board", "COM10"), ("board", "")], "this open goes without a port (over JTAG)");
+        let tried = "no board UART on the free ports (tried COM13: opened, no matching board: UART reply timed out)";
+        event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "note": tried})) }, &mut host);
+        assert_eq!(count(&calls, "open board sequencer.local"), 1, "not opened another way than its row says");
         assert_eq!(wb.apparatus.draft[0].parameters["uart_port"], "COM10", "the row keeps its last-known port");
+        let failed = format!("{}; looked again: {tried}", could_not("COM10", STUCK));
         let row = &wb.device_rows()[0];
-        assert_eq!((wb.apparatus_state()["dirty"].as_bool(), &row["pending"]), (Some(false), &Value::Null), "nothing written, nothing to apply");
-        let line = format!("COM10 could not be opened: driver refused (os error 1: Incorrect function); looked again: {tried}; \
-                            the apparatus keeps UART port COM10");
-        assert!(wb.device_log("board", 10).last().unwrap().ends_with(&format!("] not found: {line}")), "{:?}", wb.device_log("board", 10));
-        event(&mut wb, Event::Opened { instance: "board".into(), working_point: json!({}) }, &mut host);
-        assert_eq!(wb.apparatus_state()["report"]["text"], format!("1 device initialized: board · board: {line}"));
+        assert_eq!((row["state"].as_str(), row["error"].as_str(), wb.apparatus_state()["dirty"].as_bool()), (Some("failed"), Some(failed.as_str()), Some(false)));
+        assert!(wb.device_log("board", 10).last().unwrap().ends_with(&format!("] not found: {failed}")), "{:?}", wb.device_log("board", 10));
+        assert_eq!(wb.apparatus_state()["report"]["text"], format!("0 devices initialized · 1 failed -- board: {failed}"));
         // What was found is written, and its log says found.
-        apply(&mut wb, &mut host, "shut_down_devices", json!({})).unwrap();
-        event(&mut wb, Event::Closed { instance: "board".into(), error: None }, &mut host);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        assert_eq!(calls.borrow().4.last().unwrap().1["uart_port"], "COM10", "the next Init opens the kept port first");
-        event(&mut wb, Event::Failed { instance: "board".into(), error: refused.into() }, &mut host);
+        assert_eq!(calls.borrow().4.last().unwrap().1["uart_port"], "COM10", "the next Apply opens the kept port first");
+        event(&mut wb, unopened("board", "COM10", STUCK), &mut host);
         event(&mut wb, Event::Answered { ticket: resolves(&calls)[1].0, result: Ok(json!({"found": {"uart_port": "COM13"}, "note": "board UART found on COM13"})) }, &mut host);
         assert_eq!((wb.apparatus.draft[0].parameters["uart_port"].as_str(), calls.borrow().4.last().unwrap().1["uart_port"].as_str()), (Some("COM13"), Some("COM13")));
-        assert!(wb.device_log("board", 10).last().unwrap().ends_with("] found: COM10 could not be opened: driver refused (os error 1: Incorrect function); \
-                                                                 looked again: board UART found on COM13, written into the apparatus -- Save to keep it"));
+        let found = format!("{}; looked again: board UART found on COM13, written into the apparatus -- Save to keep it", could_not("COM10", STUCK));
+        assert!(wb.device_log("board", 10).last().unwrap().ends_with(&format!("] found: {found}")));
     }
-
-    /// A serial fault as the shared serial-open path tells it.
-    fn fault(port: &str, fault: &str, code: u32) -> crate::SerialFault { crate::SerialFault { port: port.into(), fault: fault.into(), code: Some(code) } }
 
     /// The restart a `restart_serial_port` asked of the host, last: (ticket, port).
     fn restart_asked(calls: &Rc<RefCell<Calls>>) -> Option<(u64, String)> {
@@ -1954,30 +1956,29 @@ mod tests {
         wb.take_replies().pop().map(|(_, reply)| reply)
     }
 
-    /// A port its driver refused, met by a row's open and by the search that looked for it again,
-    /// is offered for its USB device's restart once the row failed -- only that port: not one that
-    /// is merely absent, nor one another row binds (met beside it in the same plugin process).
-    /// Restarted, the row opens again as Apply opens it, and the line says so once it settles.
+    /// Each port a row's open, and the search that looked for it again, could not open is said with the
+    /// system's words once the row failed, and any can have its USB device restarted -- not one another
+    /// row binds, nor one only met beside its open in the same plugin process. Restarted, the row opens
+    /// again as Apply opens it, and the line says so once it settles.
     #[test]
-    fn a_port_its_driver_refused_restarts_its_usb_device_and_the_row_opens_again() {
+    fn a_port_that_would_not_open_restarts_its_usb_device_and_the_row_opens_again() {
         let (mut wb, calls, mut host) = ports_rig("refused", &[("n100", "waveform.n100", json!({"port": "COM10"})), ("imu", "waveform.n100", json!({"port": "COM3"}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
         event(&mut wb, Event::Opened { instance: "imu".into(), working_point: json!({}) }, &mut host);
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 31: A device attached to the system is not functioning) \
-                       -- serial ports on this PC: COM10 (USB-SERIAL CH340), COM3";
-        // Its open met its own COM10 refused; COM3 (the imu's) and COM9 (a free port it never names) were met
+        // Its open could not open its own COM10; COM3 (the imu's) and COM9 (a free port it never names) were met
         // beside it in the same plugin process, and are not this open's.
-        event(&mut wb, Event::met_serial_faults("n100", vec![fault(r"\\.\com10", "driver refused", 31), fault("COM3", "driver refused", 1),
-            fault("COM9", "driver refused", 1)], Event::Failed { instance: "n100".into(), error: refused.into() }), &mut host);
-        assert_eq!(wb.device_rows()[0]["refused_ports"], json!([]), "looked for again first: nothing offered while it opens");
-        let nothing = "RuntimeError: no WHEELTEC N100 streams on the free serial ports (listened to COM10, COM5; COM10: could not open (driver refused))";
-        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 31), fault("COM5", "not present", 2)],
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault(r"\\.\com10", STUCK), fault("COM3", HELD), fault("COM9", HELD)],
+            Event::Failed { instance: "n100".into(), error: could_not("COM10", STUCK) }), &mut host);
+        assert_eq!(wb.device_rows()[0]["unopened_ports"], json!([]), "looked for again first: nothing offered while it opens");
+        let nothing = "RuntimeError: no WHEELTEC N100 streams on the free serial ports (listened to COM10, COM5)";
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", STUCK), fault("COM5", HELD)],
             Event::Answered { ticket: resolves(&calls)[0].0, result: Err(nothing.into()) }), &mut host);
         let rows = wb.device_rows();
-        assert_eq!((rows[0]["state"].as_str(), &rows[0]["refused_ports"], &rows[1]["refused_ports"]), (Some("failed"), &json!(["COM10"]), &json!([])));
-        // Only a port the row met refused, and one restart at a time.
-        assert_eq!(restart(&mut wb, &mut host, "n100", "COM5").unwrap().unwrap_err(), "n100: COM5 is not a serial port its open or search found refused by its driver");
-        assert_eq!(restart(&mut wb, &mut host, "imu", "COM3").unwrap().unwrap_err(), "imu: COM3 is not a serial port its open or search found refused by its driver");
+        assert_eq!((rows[0]["state"].as_str(), &rows[0]["unopened_ports"], &rows[1]["unopened_ports"]),
+                   (Some("failed"), &json!([{"port": "COM10", "error": STUCK}, {"port": "COM5", "error": HELD}]), &json!([])));
+        // Only a port the row could not open, and one restart at a time.
+        assert_eq!(restart(&mut wb, &mut host, "n100", "COM9").unwrap().unwrap_err(), "n100: COM9 is not a serial port its open or search could not open");
+        assert_eq!(restart(&mut wb, &mut host, "imu", "COM3").unwrap().unwrap_err(), "imu: COM3 is not a serial port its open or search could not open");
         assert_eq!(restart(&mut wb, &mut host, "n100", " com10"), None, "answered once the host has restarted it");
         let (ticket, port) = restart_asked(&calls).unwrap();
         assert_eq!(port, "COM10");
@@ -1991,9 +1992,9 @@ mod tests {
         assert_eq!(wb.apparatus_state()["busy"], "opening n100 again");
         event(&mut wb, Event::Opened { instance: "n100".into(), working_point: json!({}) }, &mut host);
         assert_eq!(wb.apparatus_state()["report"]["text"], "COM10's USB device restarted · n100 opened again · 2 devices loaded");
-        assert_eq!(wb.device_rows()[0]["refused_ports"], json!([]), "the open that followed met nothing");
+        assert_eq!(wb.device_rows()[0]["unopened_ports"], json!([]), "the open that followed met nothing");
         let log = wb.device_log("n100", 10);
-        assert!(log.iter().any(|line| line.ends_with("] restarting the USB device of COM10, which its driver refused (Windows asks to allow it)")), "{log:?}");
+        assert!(log.iter().any(|line| line.ends_with("] restarting the USB device of COM10 (Windows asks to allow it)")), "{log:?}");
         assert!(log.iter().any(|line| line.ends_with(&format!("] COM10's USB device ({node}) restarted"))), "{log:?}");
     }
 
@@ -2001,10 +2002,9 @@ mod tests {
     /// -- and the row stays as it stood, still offering it.
     #[test]
     fn a_restart_that_did_not_happen_says_why_and_opens_nothing() {
-        let (mut wb, calls, mut host) = ports_rig("refused-outcomes", &[("n100", "waveform.n100", json!({"port": "COM10"}))]);
+        let (mut wb, calls, mut host) = ports_rig("restart-outcomes", &[("n100", "waveform.n100", json!({"port": "COM10"}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 1: Incorrect function) -- this PC has no serial port";
-        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 1)], Event::Failed { instance: "n100".into(), error: refused.into() }), &mut host);
+        event(&mut wb, unopened("n100", "COM10", STUCK), &mut host);
         event(&mut wb, Event::Answered { ticket: resolves(&calls)[0].0, result: Err("RuntimeError: no WHEELTEC N100 streams on the free serial ports".into()) }, &mut host);
         let node = r"FTDIBUS\VID_0403+PID_6001+A50285BIA\0000";
         for (answer, line, severity) in [
@@ -2019,23 +2019,23 @@ mod tests {
             assert!(wb.take_replies().pop().unwrap().1.is_ok());
             assert_eq!((wb.apparatus_state()["report"]["text"].as_str(), wb.apparatus_state()["report"]["severity"].as_str()), (Some(line), Some(severity)));
             assert!(wb.device_log("n100", 1)[0].ends_with(&format!("] {line}")));
-            assert_eq!((count(&calls, "open n100 waveform.n100"), &wb.device_rows()[0]["refused_ports"]), (1, &json!(["COM10"])), "nothing opened: {line}");
+            assert_eq!((count(&calls, "open n100 waveform.n100"), &wb.device_rows()[0]["unopened_ports"]), (1, &json!([{"port": "COM10", "error": STUCK}])), "nothing opened: {line}");
             assert_eq!(wb.apparatus_state()["busy"], Value::Null);
         }
     }
 
-    /// The local board on Auto whose Init search met its UART refused opens over JTAG with that
+    /// The local board on Auto whose Init search could not open its UART opens over JTAG with that
     /// note, and still offers the restart: restarted, it is closed and opened again, and its search
     /// then looks for its UART once more.
     #[test]
-    fn a_board_on_jtag_whose_uart_was_refused_offers_the_restart_and_is_opened_again() {
-        let (mut wb, calls, mut host) = ports_rig("refused-jtag", &[("sequencer", "sequencer.local", json!({}))]);
+    fn a_board_on_jtag_whose_uart_would_not_open_offers_the_restart_and_is_opened_again() {
+        let (mut wb, calls, mut host) = ports_rig("unopened-jtag", &[("sequencer", "sequencer.local", json!({}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
-        let tried = "no board UART on the free ports (tried COM10: could not open (driver refused)); it opens over JTAG-to-AXI this time";
-        event(&mut wb, Event::met_serial_faults("sequencer", vec![fault("COM10", "driver refused", 31)],
-            Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": tried})) }), &mut host);
+        let tried = "no board UART on the free ports (tried COM10: could not be opened: Incorrect function. (os error 1))";
+        event(&mut wb, Event::met_serial_faults("sequencer", vec![fault("COM10", STUCK)],
+            Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "note": tried})) }), &mut host);
         event(&mut wb, Event::Opened { instance: "sequencer".into(), working_point: json!({"note": "opened over JTAG-to-AXI under Auto, not its UART"}) }, &mut host);
-        assert_eq!((wb.device_rows()[0]["state"].as_str(), &wb.device_rows()[0]["refused_ports"]), (Some("open"), &json!(["COM10"])));
+        assert_eq!((wb.device_rows()[0]["state"].as_str(), &wb.device_rows()[0]["unopened_ports"]), (Some("open"), &json!([{"port": "COM10", "error": STUCK}])));
         assert_eq!(restart(&mut wb, &mut host, "sequencer", "COM10"), None);
         event(&mut wb, Event::Answered { ticket: restart_asked(&calls).unwrap().0, result: Ok(json!({"outcome": "restarted", "node": r"USB\VID_10C4&PID_EA60\0001"})) }, &mut host);
         assert_eq!(count(&calls, "close sequencer"), 1, "closed to open again");
@@ -2047,26 +2047,26 @@ mod tests {
                    sequencer: board UART found on COM10, written into the apparatus -- Save to keep it");
     }
 
-    /// A Reconnect that met its port refused offers the restart as an open does; the next try begins with none.
+    /// A Reconnect whose port would not open offers the restart as an open does; the next try begins with none.
     #[test]
-    fn a_reconnect_whose_port_was_refused_offers_the_restart() {
-        let (mut wb, calls, mut host) = ports_rig("refused-reconnect", &[("n100", "waveform.n100", json!({"port": "COM10"}))]);
+    fn a_reconnect_whose_port_would_not_open_offers_the_restart() {
+        let (mut wb, calls, mut host) = ports_rig("unopened-reconnect", &[("n100", "waveform.n100", json!({"port": "COM10"}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
         event(&mut wb, Event::Opened { instance: "n100".into(), working_point: json!({}) }, &mut host);
         let gone = |call: &str, error: &str| Event::Disconnected { instance: "n100".into(), call: call.into(), error: error.into() };
-        let offered = |wb: &Workbench| { let row = wb.device_rows().remove(0); (row["state"].clone(), row["refused_ports"].clone()) };
+        let offered = |wb: &Workbench| { let row = wb.device_rows().remove(0); (row["state"].clone(), row["unopened_ports"].clone()) };
         event(&mut wb, gone("read", "SerialException: the port is gone"), &mut host);
         assert_eq!(offered(&wb), (json!("disconnected"), json!([])));
         wb.apply("reconnect_device", &json!({"device": "n100"}), &Origin::Operator, 7, &mut host);
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 31: A device attached to the system is not functioning)";
-        event(&mut wb, gone("reconnect", refused), &mut host);
-        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 31), fault("COM3", "driver refused", 1)],
-            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(refused.into()) }), &mut host);
-        assert_eq!(offered(&wb), (json!("disconnected"), json!(["COM10"])));
+        let failed = could_not("COM10", STUCK);
+        event(&mut wb, gone("reconnect", &failed), &mut host);
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", STUCK), fault("COM3", HELD)],
+            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(failed.clone()) }), &mut host);
+        assert_eq!(offered(&wb), (json!("disconnected"), json!([{"port": "COM10", "error": STUCK}])));
         wb.apply("reconnect_device", &json!({"device": "n100"}), &Origin::Operator, 8, &mut host);
         assert_eq!(offered(&wb).1, json!([]));
-        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", "driver refused", 31)],
-            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(refused.into()) }), &mut host);
+        event(&mut wb, Event::met_serial_faults("n100", vec![fault("COM10", STUCK)],
+            Event::Answered { ticket: asked(&calls, "reconnect"), result: Err(failed) }), &mut host);
         wb.take_replies();
         assert_eq!(restart(&mut wb, &mut host, "n100", "COM10"), None);
         event(&mut wb, Event::Answered { ticket: restart_asked(&calls).unwrap().0, result: Ok(json!({"outcome": "restarted", "node": r"USB\VID_1A86&PID_7523\5&2F0D1A6F&0&3"})) }, &mut host);
@@ -2075,33 +2075,28 @@ mod tests {
         assert_eq!((offered(&wb), count(&calls, "open n100 waveform.n100")), ((json!("open"), json!([])), 2));
     }
 
-    /// The lab's case: the board's named COM10 refused by its driver; looked for again, nothing answers
-    /// (COM10 refused again, COM13 silent, COM3 the imu's and never probed), so it opens over JTAG this
-    /// once and the row keeps COM10. It offers COM10's restart -- the port it names and searched on --
-    /// and no other; restarted, it is closed and opened again on the COM10 its row still names.
+    /// The lab's case: the board's named COM10 is stuck; looked for again, nothing answers (COM10 stuck
+    /// still, COM13 silent, COM3 the imu's and never probed), so it fails and the row keeps COM10. It
+    /// offers COM10's restart -- the port it names and searched on -- and no other; restarted, it is
+    /// opened again on the COM10 its row still names.
     #[test]
-    fn the_board_that_kept_its_refused_port_offers_its_restart_and_opens_on_it_again() {
-        let (mut wb, calls, mut host) = ports_rig("refused-kept", &[("board", "sequencer.local", json!({"uart_port": "COM10"})), ("imu", "waveform.n100", json!({"port": "COM3"}))]);
+    fn the_board_that_kept_its_stuck_port_offers_its_restart_and_opens_on_it_again() {
+        let (mut wb, calls, mut host) = ports_rig("unopened-kept", &[("board", "sequencer.local", json!({"uart_port": "COM10"})), ("imu", "waveform.n100", json!({"port": "COM3"}))]);
         apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
         event(&mut wb, Event::Opened { instance: "imu".into(), working_point: json!({}) }, &mut host);
-        let refused = "SerialPortUnusable: COM10 could not be opened: driver refused (os error 1: Incorrect function) -- serial ports on this PC: COM10 (USB-SERIAL CH340)";
-        event(&mut wb, Event::met_serial_faults("board", vec![fault("COM10", "driver refused", 1)], Event::Failed { instance: "board".into(), error: refused.into() }), &mut host);
-        let tried = "no board UART on the free ports (tried COM10: could not open (driver refused); COM13: opened, no board answered (timeout)); \
-                     it opens over JTAG-to-AXI this time";
-        event(&mut wb, Event::met_serial_faults("board", vec![fault("COM10", "driver refused", 1), fault("COM3", "driver refused", 1)],
-            Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": tried})) }), &mut host);
-        event(&mut wb, Event::Opened { instance: "board".into(), working_point: json!({"note": "opened over JTAG-to-AXI under Auto, not its UART"}) }, &mut host);
+        event(&mut wb, unopened("board", "COM10", STUCK), &mut host);
+        let tried = "no board UART on the free ports (tried COM10: could not be opened: Incorrect function. (os error 1); COM13: opened, no matching board: UART reply timed out)";
+        event(&mut wb, Event::met_serial_faults("board", vec![fault("COM10", STUCK), fault("COM3", HELD)],
+            Event::Answered { ticket: resolves(&calls)[0].0, result: Ok(json!({"found": {}, "note": tried})) }), &mut host);
         assert_eq!(wb.apparatus.draft[0].parameters["uart_port"], "COM10", "the row keeps its port");
         let rows = wb.device_rows();
-        assert_eq!((rows[0]["state"].as_str(), &rows[0]["refused_ports"], &rows[1]["refused_ports"]), (Some("open"), &json!(["COM10"]), &json!([])));
+        assert_eq!((rows[0]["state"].as_str(), &rows[0]["unopened_ports"], &rows[1]["unopened_ports"]), (Some("failed"), &json!([{"port": "COM10", "error": STUCK}]), &json!([])));
         assert_eq!(restart(&mut wb, &mut host, "board", "COM10"), None);
         event(&mut wb, Event::Answered { ticket: restart_asked(&calls).unwrap().0, result: Ok(json!({"outcome": "restarted", "node": r"USB\VID_1A86&PID_7523\5&2F0D1A6F&0&3"})) }, &mut host);
-        assert_eq!(count(&calls, "close board"), 1, "closed to open again");
-        event(&mut wb, Event::Closed { instance: "board".into(), error: None }, &mut host);
         assert_eq!((resolves(&calls).len(), calls.borrow().4.last().unwrap().1["uart_port"].as_str()), (1, Some("COM10")), "opened on the port its row names");
         event(&mut wb, Event::Opened { instance: "board".into(), working_point: json!({}) }, &mut host);
         assert_eq!(wb.apparatus_state()["report"]["text"], "COM10's USB device restarted · board opened again · 2 devices loaded");
-        assert_eq!(wb.device_rows()[0]["refused_ports"], json!([]));
+        assert_eq!(wb.device_rows()[0]["unopened_ports"], json!([]));
     }
 
     /// Two rows to be found are found one after the other, the second passing over what the first found.

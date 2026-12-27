@@ -1224,7 +1224,7 @@ def discover_n100(
     excluded: frozenset[str] = frozenset(),
     ports: tuple[str, ...] | None = None,
     first: bool = False,
-    unopened: list[str] | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[str, ...]:
     """Every serial port with an FDILink IMU talking on it, found by listening.
 
@@ -1236,8 +1236,8 @@ def discover_n100(
     opened and is passed over, which is the ordinary case on a bench whose
     pulse board owns one; a port the apparatus binds (``excluded``) is not
     even opened.  ``ports``: just these, in order; ``first``: only the first
-    listed that streams; ``unopened``: told each port that could not be
-    opened, with its class (``COM4: could not open (in use by another program)``).
+    listed that streams; ``failures``: told each port that would not open
+    or failed while it was listened to, with its words.
 
     Listening is all it does.  A scan reaches every serial port on the
     bench -- the pulse board's side-channel, an SLM, whatever else is idle
@@ -1248,7 +1248,7 @@ def discover_n100(
 
     listed = free_serial_ports(excluded)[0] if ports is None else ports
     return tuple(port for port, _ in search_serial_ports(
-        listed, lambda device: _streams(device, baud, listen_seconds), first=first, unopened=unopened))
+        listed, lambda device: _streams(device, baud, listen_seconds), first=first, failures=failures))
 
 __all__ = [
     "DEFAULT_BAUD",

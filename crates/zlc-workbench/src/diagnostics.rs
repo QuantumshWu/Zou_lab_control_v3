@@ -135,7 +135,7 @@ journal/session.jsonl
       device_reconnected               reconnect: the operator's Reconnect did not open it), and it is asked
                                        nothing until a Reconnect, or a Stop all, opens it again; `changed`: its
                                        settings that are not what they were before
-    workbench device_port_restart      the USB device behind a serial port a row met refused by its driver,
+    workbench device_port_restart      the USB device behind a serial port a row could not open,
                                        restarted (restart_serial_port): `port`, `outcome` (restarted,
                                        declined at the Windows confirmation, absent: the port is gone,
                                        failed with pnputil's `words`), the device `node`, `ms`; restarted,

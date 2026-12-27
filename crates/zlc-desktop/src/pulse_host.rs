@@ -1593,7 +1593,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
             if line.starts_with("{\"type\":\"pulse-server\"") {
                 let ready: Value = serde_json::from_str(&line).unwrap_or_default();
                 // The ports it could not open are this open's, as if met here.
-                for fault in zlc_workbench::SerialFault::listed(ready.get("serial_faults")) { zlc_pulse::serial::told(&fault.port, fault.code.unwrap_or_default()); }
+                for fault in zlc_workbench::SerialFault::listed(ready.get("serial_faults")) { zlc_pulse::serial::told(&fault.port, &fault.error); }
                 let _ = found.send(ready["error"].as_str().map_or(Ok(ready.clone()), |error| Err(error.to_owned())));
                 break;
             }
@@ -1609,7 +1609,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
             Some(port) => (ready, port),
             None => return ended(child, format!("the local pulse server said it was ready without a port: {ready}")),
         },
-        // Its own words, typed as it raised them: a UART port that cannot be opened is `SerialPortUnusable`.
+        // Its own words, typed as it raised them.
         Ok(Err(error)) => return ended(child, error),
         Err(_) => return ended(child, "the local pulse server did not start (see its log)".into()),
     };
@@ -1622,8 +1622,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
 
 /// Each serial port that would not open while `watch` was held, as the workbench is told them.
 pub fn serial_faults(watch: &zlc_pulse::serial::FaultWatch) -> Vec<zlc_workbench::SerialFault> {
-    watch.met().iter().map(|failure| zlc_workbench::SerialFault { port: zlc_pulse::serial::com_name(&failure.port), fault: failure.fault.words().to_owned(),
-                                                                  code: Some(failure.code) }).collect()
+    watch.met().into_iter().map(|failure| zlc_workbench::SerialFault { port: zlc_pulse::serial::com_name(&failure.port), error: failure.error }).collect()
 }
 
 /// The local server's backend and command line for a row. It never probes a port: Init found
@@ -1648,8 +1647,8 @@ pub const RESOLVE_WAIT: Duration = Duration::from_secs(60);
 /// `resolve` of the local board (`sequencer.local`) before it opens: its UART port, looked for on
 /// the free ports only (a bound one -- an IMU's COM3 -- is never opened) with the server's own
 /// handshake, against the deployed config its server loads. A JTAG or memory board has nothing to
-/// find; `auto` with no UART answering finds nothing and opens this once without a port, over JTAG
-/// (`this_open`: the row keeps the port it had), and `uart` fails with what it tried.
+/// find; `auto` with no UART answering finds nothing (a row without a port then opens over JTAG),
+/// and `uart` fails with what it tried.
 pub fn resolve(type_id: &str, parameters: &Value, excluded: &[String], wait: Duration) -> Result<Value, String> {
     if type_id != "sequencer.local" { return Err(format!("{type_id} finds nothing before it opens")); }
     let backend = parameters["backend"].as_str().unwrap_or("auto").to_owned();
@@ -1677,7 +1676,7 @@ pub fn resolve(type_id: &str, parameters: &Value, excluded: &[String], wait: Dur
     match port {
         Some(port) => Ok(json!({"found": {"uart_port": port}, "note": format!("board UART found on {port}{context}")})),
         None if backend == "uart" => Err(format!("no board UART on the free ports{}", if context.is_empty() { " (no COM port is free)".to_owned() } else { context })),
-        None => Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": format!("no board UART on the free ports{context}; it opens over JTAG-to-AXI this time")})),
+        None => Ok(json!({"found": {}, "note": format!("no board UART on the free ports{context}")})),
     }
 }
 
@@ -2307,10 +2306,10 @@ mod tests {
     fn the_transport_taken_is_said_and_jtag_under_auto_is_noted() {
         let uart = json!({"type": "pulse-server", "port": 1, "transport": "uart", "uart_port": "COM5", "attempts": ["COM5: word63 fingerprint matched"]});
         assert_eq!((transport_taken(&uart), transport_note("auto", &uart)), ("UART COM5".to_owned(), None));
-        let probed = json!({"transport": "jtag-axi", "attempts": ["COM10: opened, no board answered (timeout)"]});
-        assert_eq!((transport_taken(&probed), probe_attempts(&probed)), ("JTAG-to-AXI (Vivado)".to_owned(), vec!["COM10: opened, no board answered (timeout)"]));
+        let probed = json!({"transport": "jtag-axi", "attempts": ["COM10: opened, no matching board: UART reply timed out"]});
+        assert_eq!((transport_taken(&probed), probe_attempts(&probed)), ("JTAG-to-AXI (Vivado)".to_owned(), vec!["COM10: opened, no matching board: UART reply timed out"]));
         assert_eq!(transport_note("auto", &probed).unwrap(),
-                   "opened over JTAG-to-AXI under Auto, not its UART: no board UART answered (COM10: opened, no board answered (timeout))");
+                   "opened over JTAG-to-AXI under Auto, not its UART: no board UART answered (COM10: opened, no matching board: UART reply timed out)");
         // Init found no UART first (its resolve said what it tried): the server was sent to JTAG and probed nothing.
         let sent = json!({"transport": "jtag-axi", "attempts": [], "reason": "explicit jtag-axi backend"});
         assert_eq!(transport_note("auto", &sent).unwrap(), "opened over JTAG-to-AXI under Auto, not its UART");

@@ -458,7 +458,8 @@ def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial, t
     Discovery cannot listen for this sensor -- it speaks only when asked --
     so each candidate port gets one READ request (function 0x03) per
     address and supported baud.  Nothing is ever written to a register.
-    A port that cannot be opened raises (:class:`SerialPortError` with its class).
+    A port that cannot be opened raises (:class:`SerialPortError`), and so does
+    one that fails while it is asked.
     """
 
     port = opener(device, SUPPORTED_BAUDS[0])
@@ -468,8 +469,6 @@ def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial, t
             for address in addresses:
                 if modbus.answers(port, address, timeout=timeout, attempts=1):
                     return address, baud
-    except Exception:  # noqa: BLE001 -- a port that fails mid-probe has no sensor we can use
-        return None
     finally:
         try:
             port.close()
@@ -485,15 +484,16 @@ def discover_hwt3100(
     ports: tuple[str, ...] | None = None,
     first: bool = False,
     opener=open_serial,
-    unopened: list[str] | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[tuple[str, int, int], ...]:
     """``(port, address, baud)`` for every free serial port an HWT3100 answers on, every port asked
     at once (:func:`zlc_atom.devices.search_serial_ports`); ``first``: only the first listed that
-    answers; ``unopened``: told each port that could not be opened, with its class."""
+    answers; ``failures``: told each port that would not open or failed while it was asked, with
+    its words."""
 
     listed = free_serial_ports(excluded)[0] if ports is None else ports
     return tuple((device, *hit) for device, hit in search_serial_ports(
-        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, unopened=unopened))
+        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, failures=failures))
 
 __all__ = [
     "DEFAULT_BAUD",

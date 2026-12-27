@@ -595,8 +595,8 @@ class Smc100Axis:
 def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial) -> list[tuple[int, str, str]]:
     """``(address, version, stage)`` of each controller that answers VE on ``device``.
 
-    TE, VE and ID? only read; nothing is set. A port that cannot be opened (another
-    program holds it, or it is gone) raises (``SerialPortError`` with its class).
+    TE, VE and ID? only read; nothing is set. A port that cannot be opened raises
+    (``SerialPortError``), and so does one that fails while it is asked.
     """
 
     port = opener(device)
@@ -615,8 +615,6 @@ def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial) -
             except Smc100Error:
                 stage = ""
             found.append((address, version, stage))
-    except Exception:  # noqa: BLE001 -- a port that fails mid-probe has no controller we can use
-        return found
     finally:
         try:
             port.close()
@@ -632,18 +630,18 @@ def discover_smc100(
     ports: tuple[str, ...] | None = None,
     first: bool = False,
     opener=open_serial,
-    unopened: list[str] | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[tuple[str, int, str, str], ...]:
     """``(port, address, version, stage)`` for each controller answering on a free serial port, every
     port asked at once (``zlc_atom.devices.search_serial_ports``); ``first``: only the first
-    controller of the first listed port that answers; ``unopened``: told each port that could not be
-    opened, with its class."""
+    controller of the first listed port that answers; ``failures``: told each port that would not
+    open or failed while it was asked, with its words."""
 
     from zlc_atom.devices import free_serial_ports, search_serial_ports
 
     listed = free_serial_ports(excluded)[0] if ports is None else ports
     found = tuple((device, *hit) for device, hits in search_serial_ports(
-        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, unopened=unopened) for hit in hits)
+        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, failures=failures) for hit in hits)
     return found[:1] if first else found
 
 __all__ = [

@@ -316,7 +316,7 @@ struct Things { what: &'static str, section: &'static str, key: &'static str, li
 const NODES: Things = Things { what: "logic node", section: "logic", key: "node_id", line: &["/node_id", "/name", "/type_id", "/state", "/status",
     "/run/run", "/run/state", "/run/progress", "/run/request/request", "/run/request/title", "/run/error"] };
 const DEVICES: Things = Things { what: "device", section: "devices", key: "instance_id", line: &["/instance_id", "/role", "/type_id", "/state", "/pending", "/error",
-    "/close_failed", "/reconnecting", "/refused_ports", "/claimed_by", "/held_by", "/published"] };
+    "/close_failed", "/reconnecting", "/unopened_ports", "/claimed_by", "/held_by", "/published"] };
 const PANELS: Things = Things { what: "panel", section: "panels", key: "id", line: &["/id", "/name", "/kind", "/binding/signal", "/fit/selected", "/fit/error",
     "/frozen", "/error", "/message"] };
 
@@ -675,7 +675,7 @@ mod tests {
     fn held() -> (Value, Value) {
         let form = json!({"controls": [{"name": "x"}]});
         (json!({"type": "state", "saved": null, "document": {"path": "", "title": "Live sources"}, "workspace": {"root": "C:\\lab"}, "apparatus": {"dirty": false},
-            "devices": [{"instance_id": "rf", "state": "open", "pending": null, "refused_ports": [], "fields": [{"name": "power", "current": -3.0, "form": {"units": ["dBm"]}}], "form": form}],
+            "devices": [{"instance_id": "rf", "state": "open", "pending": null, "unopened_ports": [], "fields": [{"name": "power", "current": -3.0, "form": {"units": ["dBm"]}}], "form": form}],
             "logic": [{"node_id": "camera", "state": "running", "values": {"repeat": 0}, "run": {"run": "camera#1", "state": "running", "error": null}, "form": form},
                 {"node_id": "occupancy", "state": "draft", "values": {}, "run": null, "form": form}],
             "board": {"panels": [{"panel": "panel-2", "title": "Traps", "name": "Traps", "interval_ms": 100, "form": {"signal_tree": []}},
@@ -714,7 +714,7 @@ mod tests {
     fn a_section_named_is_told_with_all_its_rows_say() {
         let state = read(json!({"sections": ["devices", "panels", "viewers"]})).unwrap();
         assert!(!state.to_string().contains("form"), "{state}");
-        assert_eq!(state["devices"], json!([{"instance_id": "rf", "state": "open", "pending": null, "refused_ports": [], "fields": [{"name": "power", "current": -3.0}]}]));
+        assert_eq!(state["devices"], json!([{"instance_id": "rf", "state": "open", "pending": null, "unopened_ports": [], "fields": [{"name": "power", "current": -3.0}]}]));
         assert_eq!(state["panels"][1], json!({"id": "panel-1", "title": null, "name": "camera/frames", "interval_ms": 50, "kind": "image",
             "binding": {"signal": "@logic/camera/frames", "window": 1}, "error": null}));
         assert_eq!(state["viewers"][0]["panels"], json!([{"id": "figure-1-1", "name": "data", "kind": "curve", "size": "2x2"}]));

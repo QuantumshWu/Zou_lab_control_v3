@@ -33,7 +33,7 @@ pub use bench::SNAPSHOT_WAIT;
 pub use choices::viewer_signal_tree;
 pub use layout::{INTERVALS, panel_outputs};
 pub use logic::split_signal;
-pub use port_restart::{PortRestart, REFUSED, SerialFault};
+pub use port_restart::{PortRestart, SerialFault};
 pub use types::{TypeCatalog, TypeDescriptor};
 pub use workspace::Workspace;
 
