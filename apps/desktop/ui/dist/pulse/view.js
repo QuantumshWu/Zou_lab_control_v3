@@ -34,7 +34,7 @@ export class PulseEditorView {
     constructor(ctx, board) {
         this.ctx = ctx;
         this.send = (command, feedback) => ctx.transport.send(command, feedback);
-        const say = (text) => { void message("Pulse", text.endsWith(".") ? text : `${text}.`); };
+        const say = (text) => { void message("Pulse", text); };
         this.edit = new EditPage(this.send, say, () => { if (this.tabs.currentKey !== "Edit") {
             this.tabs.setCurrent("Edit");
             this.send({ action: "pulse_page", page: "Edit" });

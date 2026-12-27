@@ -49,12 +49,6 @@ _ADD = (("arithmetic", "+ Arithmetic"), ("comparison", "+ Comparison"), ("logic"
 _VARIABLE_DEFAULTS = {column.name: [] if column.default is None else column.default for column in VARIABLE_COLUMNS}
 
 
-def _sentence(text: str) -> str:
-    """A problem under its line reads as one sentence (v2 show_problem)."""
-    text = str(text).rstrip()
-    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
-
-
 def _boolean(schema) -> bool:
     return schema.value_schema.dtype.kind == "b"
 
@@ -417,7 +411,7 @@ def _card(row, answer, context) -> dict:
             said = lines[stage - 1]
         else:
             said = lines[0]
-        said["error"], said["muted"] = _sentence(detail), muted
+        said["error"], said["muted"] = str(detail), muted
         blocks = "" if muted else str(error)
         # A parked helper's problem blocks nothing; its result says why.
         preview = "→ internal · read by nothing, so not evaluated" if muted else ""

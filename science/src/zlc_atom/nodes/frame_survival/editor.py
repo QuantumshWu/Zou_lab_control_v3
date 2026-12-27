@@ -23,11 +23,6 @@ from .processor import ONE_FRAME, PAIR_RULES, _checked_pairs, _rule_pairs, _sele
 PAIR_MATRIX_FIELDS = ("selection", "pairs", "custom_pairs")
 
 
-def _sentence(text: str) -> str:
-    text = str(text).rstrip()
-    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
-
-
 def pair_matrix_facts(values: Mapping[str, object], source: Sequence | None, *, schema: AuthoringSchema,
                       overrides_field: str, list_field: str, read_overrides, read_list) -> dict:
     """The matrix for one draft (v2 SurvivalForm.update_projection).
@@ -46,7 +41,7 @@ def pair_matrix_facts(values: Mapping[str, object], source: Sequence | None, *, 
             rows = AuthoringSchema((replace(field, enabled_when=None),)).project_values({name: values.get(name, field.default)})[name]
             return tuple(dict(row) for row in rows), reader(rows), ""
         except (TypeError, ValueError) as error:
-            return None, None, _sentence(f"{field.label} cannot be marked on the grid: {error}")
+            return None, None, f"{field.label} cannot be marked on the grid: {error}"
 
     selection = str(values.get("selection", fields["selection"].default))
     rule = selection in PAIR_RULES
@@ -119,10 +114,10 @@ def pair_matrix_facts(values: Mapping[str, object], source: Sequence | None, *, 
     shown = set(published or ())
     parked = [row for row, pair in zip(rows, row_pairs)
               if not row["selected"] and pair not in shown] if selection == "custom" else []
-    facts["note"] = "" if not absent else _sentence("kept, not in this source: " + ", ".join(
-        pair_label(start, end) for start, end, _selected in absent))
-    facts["parked"] = "" if not parked else _sentence("kept, not selected: " + ", ".join(
-        pair_label(row["start"] or "(no start)", row["end"] or "(no end)") for row in parked))
+    facts["note"] = "" if not absent else "kept, not in this source: " + ", ".join(
+        pair_label(start, end) for start, end, _selected in absent)
+    facts["parked"] = "" if not parked else "kept, not selected: " + ", ".join(
+        pair_label(row["start"] or "(no start)", row["end"] or "(no end)") for row in parked)
     return facts
 
 

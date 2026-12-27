@@ -34,12 +34,6 @@ pub fn counted(count: usize, noun: &str) -> String {
     if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
-/// `sentence(text)`: ending in a full stop.
-pub fn sentence(text: &str) -> String {
-    let text = text.trim_end();
-    if text.is_empty() || text.ends_with(['.', '?', '!', '…']) { text.to_owned() } else { format!("{text}.") }
-}
-
 /// `_nanoseconds(value, unit)`: exact before it is a float.
 pub fn nanoseconds(value: Num, unit: &str) -> f64 {
     Decimal::from_f64(value.to_f64()).scale10(nanoseconds_exponent(unit).unwrap_or(0)).to_f64()

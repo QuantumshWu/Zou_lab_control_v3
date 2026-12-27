@@ -1910,7 +1910,7 @@ mod tests {
             let view = host.view().unwrap();
             let why = view["preview"]["status"].as_str().unwrap().to_owned();
             assert!(why.starts_with("Cannot save the preview: ") && view["preview"]["status_word"] == "error", "{why}");
-            if operator { assert_eq!(view["message"]["text"], format!("{why}.")); }
+            if operator { assert_eq!(view["message"]["text"], why); }
             else { assert_eq!((replies(&mut host, &events, 1), &view["message"]), (vec![(5, Err(why))], &Value::Null)); }
         }
         // One that has none as it stands says why, until it is drawn again.

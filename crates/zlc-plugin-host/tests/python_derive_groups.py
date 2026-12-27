@@ -561,7 +561,7 @@ class Fit(unittest.TestCase):
         wrong = {'name': 'a', 'terms': [{'of': 'counts'}, {'of': 'counts'}]}
         rows = _ROWS.draft_values({'variables': [wrong]})['variables']
         card, = derive_editor_facts(rows, '', bundle, None)['cards']
-        self.assertEqual([line['error'] for line in card['lines']], ['', 'choose an operator.'])
+        self.assertEqual([line['error'] for line in card['lines']], ['', 'choose an operator'])
         self.assertEqual(card['problem'], 'a · term 2: choose an operator')
 
 

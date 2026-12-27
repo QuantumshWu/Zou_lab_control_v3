@@ -31,7 +31,7 @@ use crate::items::{BRACKET, COMPONENT, Item, PERIOD, bracket_post_key, post_brac
 use crate::project::{Context, ScheduleRequest, document, empty_schedule, news, period_counts, project_board, project_schedule};
 use crate::session::{BoardLink, Going, Job};
 use crate::target::{TargetRecord, carried_onto, programmable_ports, project_target, retarget_labels, target_from_records};
-use crate::text::{SEPARATOR, counted, number, sentence};
+use crate::text::{SEPARATOR, counted, number};
 
 pub const PREVIEW_PAGE: &str = "Preview";
 pub const SCAN_PAGE: &str = "Scan";
@@ -85,11 +85,8 @@ struct Words(Vec<String>);
 impl Words {
     fn add(&mut self, said: &str) { if !self.0.iter().any(|before| before == said) { self.0.push(said.to_owned()); } }
 
-    /// All of them, a sentence each; the last is as it was said.
-    fn text(&self) -> String {
-        let Some((last, before)) = self.0.split_last() else { return String::new() };
-        before.iter().map(|said| sentence(said) + " ").collect::<String>() + last
-    }
+    /// All of them as they were said, one below the other.
+    fn text(&self) -> String { self.0.join("\n") }
 }
 
 /// What the window shows the operator in a dialog, once (by its `id`): all that was said since its page had the last one.
@@ -1661,7 +1658,7 @@ impl Editor {
             "revision": self.revision, "path": self.path, "dirty": self.dirty(), "page": self.page,
             "title": format!("PulseGUI{SEPARATOR}{}", self.state.sequence.as_ref().map_or("no pulse", |s| s.name.as_str())),
             "summary": summary, "status": status, "dot": word, "busy": busy, "stopping": self.link.stopping,
-            "message": self.message.as_ref().map(|m| json!({"id": m.id, "kind": m.kind.name(), "text": sentence(&m.words.text())})),
+            "message": self.message.as_ref().map(|m| json!({"id": m.id, "kind": m.kind.name(), "text": m.words.text()})),
             "has_pulse": self.state.sequence.is_some(),
             "preview": {"include_off": self.include_off, "size": self.pinned_size, "selectors": self.selectors,
                         "status": self.preview_status.0, "status_word": self.preview_status.1,

@@ -247,7 +247,7 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
         let (kind, text) = said(&mut editor);
         assert!(kind == "warning" && text.starts_with("The pulse failed: ") && text.contains("the simulation is gone"), "{repeats}: {kind} {text}");
         let state = editor.state();
-        assert_eq!((&state["board"]["firing"], state["summary"].as_str(), &state["stopping"], editor.drives()), (&json!(false), Some(text.trim_end_matches('.')), &json!(false), false), "{repeats}");
+        assert_eq!((&state["board"]["firing"], state["summary"].as_str(), &state["stopping"], editor.drives()), (&json!(false), Some(text.as_str()), &json!(false), false), "{repeats}");
     }
     let board = Board::virtual_board(None).unwrap();
     let geometry = board.description().geometry;
@@ -295,7 +295,7 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     // A play and a Stop of a client's that the board does not take while it plays.
     playing(&mut editor);
     line.safe_lost.store(true, std::sync::atomic::Ordering::SeqCst);
-    for (action, failed) in [("pulse_fire", "SAFE was not answered. Firing stopped: "), ("pulse_stop", "Stop failed: ")] {
+    for (action, failed) in [("pulse_fire", "SAFE was not answered\nFiring stopped: "), ("pulse_stop", "Stop failed: ")] {
         shown(&mut editor);
         editor.command(action, &Map::new(), false).unwrap();
         settle(&mut editor);
@@ -331,18 +331,18 @@ fn nothing_said_is_lost_by_what_is_said_next() {
     assert_eq!(editor.command("pulse_edit", &wrong, false).unwrap_err(), "this pulse has no period 'none'");
     for _ in 0..2 { editor.command("pulse_edit", &wrong, true).unwrap_err(); }
     editor.warn("The board was let go");
-    let said = json!({"id": 4, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."});
+    let said = json!({"id": 4, "kind": "warning", "text": "The board was let go\nthis pulse has no period 'none'"});
     assert_eq!(handed_on(&mut editor, false)["message"], said, "no page is up");
     assert_eq!((message(&mut editor), message(&mut editor)), (said, Value::Null));
     // Shown: a new one stands alone, a confirmation as what it is.
     command(&mut editor, "pulse_save", json!({"path": folder.join("one.json").display().to_string()}));
-    assert_eq!(message(&mut editor), json!({"id": 5, "kind": "info", "text": "Saved one.json."}));
+    assert_eq!(message(&mut editor), json!({"id": 5, "kind": "info", "text": "Saved one.json"}));
     // It is saved once its file is written; one that cannot be is not said to be.
     editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true).unwrap();
     assert_eq!(message(&mut editor), Value::Null, "nothing yet");
     let write = editor.take_write().unwrap();
     assert_eq!(editor.written(write, Err("the disk is full".into())).unwrap_err(), "Cannot save: the disk is full");
-    assert_eq!(message(&mut editor), json!({"id": 6, "kind": "warning", "text": "Cannot save: the disk is full."}));
+    assert_eq!(message(&mut editor), json!({"id": 6, "kind": "warning", "text": "Cannot save: the disk is full"}));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -366,7 +366,7 @@ fn an_answer_has_only_what_its_own_command_warned_of() {
         settle(&mut editor);
         let came = editor.take_settled().pop().unwrap().1.unwrap_err();
         assert!(came.starts_with("Firing stopped: "), "{came}");
-        assert_eq!(editor.facts()["last_warning"], format!("{refused}. {came}"));
+        assert_eq!(editor.facts()["last_warning"], format!("{refused}\n{came}"));
     }
     // A pulse a Figure recorded, whose delayed output this board has not.
     command(&mut editor, "pulse_connect", json!({"mode": "virtual"}));
@@ -378,7 +378,7 @@ fn an_answer_has_only_what_its_own_command_warned_of() {
         let opened = editor.open_recorded(&recorded, true, operator).unwrap();
         let said = "This board has no matching gone; those outputs or bindings were dropped from the pulse rather than driven blind";
         assert_eq!(opened, json!({"path": null, "last_warning": said}));
-        assert_eq!(editor.state()["message"]["text"], if operator { json!(format!("{said}.")) } else { Value::Null });
+        assert_eq!(editor.state()["message"]["text"], if operator { json!(said) } else { Value::Null });
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -492,7 +492,7 @@ fn sync_while_holding_a_point_keeps_the_draft_and_its_table() {
     command(&mut editor, "pulse_sync", json!({}));
     let state = editor.state();
     assert_eq!(state["scan"]["points"], 3);
-    assert_eq!(state["message"]["text"], "The board is holding scan point 3 of this pulse; the draft and its scan table are kept.");
+    assert_eq!(state["message"]["text"], "The board is holding scan point 3 of this pulse; the draft and its scan table are kept");
     assert_eq!(editor.control_state()["authored"]["bindings"][0]["scan"], true);
     command(&mut editor, "pulse_stop", json!({}));
     let _ = std::fs::remove_dir_all(&folder);

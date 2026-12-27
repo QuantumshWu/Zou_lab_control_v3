@@ -1240,7 +1240,6 @@ impl Draft {
         let coordinates: Vec<String> = self.location(&self.selected_axis).map(|(_, _, axis)| coordinates_of(&axis).iter().map(coordinate_text).collect()).unwrap_or_default();
         // `_validate_draft_arrays`: one value of the declared dtype and one validity flag per element.
         let can_apply = self.values.dtype() == self.dtype && self.values.len() == product(&self.shape) && self.validity.len() == product(&self.shape);
-        let message = if self.message.is_empty() { String::new() } else { sentence(&self.message) };
         json!({
             "dataset": {"name": self.name, "dtype": dtype_name(self.dtype), "unit": self.unit.clone().unwrap_or_default(), "note": self.note,
                         "source": self.source_text, "dtype_choices": DTYPES.iter().map(|(_, name)| json!([name, name])).collect::<Vec<_>>()},
@@ -1251,7 +1250,7 @@ impl Draft {
             "table": self.table(),
             "dirty": self.dirty(), "modified": self.modified, "can_apply": can_apply,
             "can_save": self.save_ready && !self.modified, "save_suggested": self.suggested(),
-            "message": message, "message_severity": self.severity,
+            "message": self.message, "message_severity": self.severity,
         })
     }
 
@@ -1371,12 +1370,6 @@ fn unflat(shape: &[usize], mut at: usize) -> Vec<usize> {
     index
 }
 
-/// `zlc_ui.status.sentence`: ends in a full stop.
-fn sentence(text: &str) -> String {
-    let text = text.trim_end();
-    if text.is_empty() || text.ends_with(['.', '?', '!', '…']) { text.into() } else { format!("{text}.") }
-}
-
 /// `_expand_snapshot_for_edit`: the dataset's planes as one dense logical tensor
 /// (repeat axes, point axes, cell axes), with validity per element.
 fn expand(snapshot: &Snapshot) -> Result<(Dense, Vec<bool>, Option<Vec<f64>>, Vec<usize>)> {
@@ -1467,14 +1460,14 @@ mod tests {
         draft.intent(&json!({"op": "add_axis", "name": "y", "length": 3, "unit": "", "domain": "cell_data"}));
         assert_eq!(draft.shape, vec![1, 16, 3]);
         draft.intent(&json!({"op": "set_dataset_field", "field": "dtype", "value": "int8"}));
-        assert_eq!(draft.projection()["message"], "that data type would change existing valid values.");
+        assert_eq!(draft.projection()["message"], "that data type would change existing valid values");
         draft.intent(&json!({"op": "edit_axis", "axis_id": "manual.x", "name": "x", "length": 4, "unit": "ms", "domain": "point"}));
         assert_eq!(draft.shape, vec![1, 4, 3]);
         draft.intent(&json!({"op": "delete_axis", "axis_id": "manual.y"}));
         assert_eq!(draft.shape, vec![1, 4, 1]);
-        assert_eq!(draft.projection()["message"], "Removed y; kept coordinate 0.");
+        assert_eq!(draft.projection()["message"], "Removed y; kept coordinate 0");
         draft.intent(&json!({"op": "set_axis_values", "axis_id": "manual.x", "cells": [[0, 0, "1"], [1, 0, "1"]]}));
-        assert_eq!(draft.projection()["message"], "axis values must be unique.");
+        assert_eq!(draft.projection()["message"], "axis values must be unique");
         let apply = match draft.intent(&json!({"op": "apply_preview", "note": "  why "})) { Effect::Apply(apply) => apply, _ => panic!("apply") };
         assert_eq!(apply.signal, "@figure/manual/2/data");
         assert_eq!(apply.metadata["operation"], "manual-create");
