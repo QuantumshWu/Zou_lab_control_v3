@@ -319,7 +319,19 @@ fn what_it_is_to_make_is_owed_from_its_order_on() {
     assert_eq!(settled(), (next.id(), false));
     bench.host.unfollow("doubler");
     bench.end(bench.camera(1));
-    assert_eq!((standing(), bench.runtime.stale(DOUBLED)), ((Settled, true), Some(Stale::Left { signal: DOUBLED.into(), source: FRAMES.into() })));
+    let left = || Some(Stale::Left { signal: DOUBLED.into(), source: FRAMES.into() });
+    assert_eq!((standing(), bench.runtime.stale(DOUBLED)), ((Settled, true), left()));
+    // An order that finds nothing of its source starts no run of it, that could have come to nothing.
+    bench.runtime.withdraw("camera").unwrap();
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!((standing().0, bench.runtime.stale(DOUBLED)), (Settled, Some(Stale::Sourceless { signal: DOUBLED.into(), source: FRAMES.into() })));
+    bench.host.unfollow("doubler");
+    bench.end(bench.recorded(0, json!({})));
+    assert_eq!(bench.runtime.stale(DOUBLED), Some(Stale::Unpublished(FRAMES.into())));
+    bench.host.follow("doubler", doubling()).unwrap();
+    bench.host.unfollow("doubler");
+    bench.end(bench.camera(1));
+    assert_eq!(bench.runtime.stale(DOUBLED), left());
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes

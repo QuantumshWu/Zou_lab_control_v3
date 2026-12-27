@@ -1039,11 +1039,12 @@ impl PluginHost {
     /// prepared for it is the first one's. Waits for no plugin.
     pub fn follow(&self, instance: &str, mut request: RunRequest) -> Result<u64, CallError> {
         let inner = &self.inner;
-        let starting = self.starting(&request);
         let descriptor = inner.node_type(instance)?;
         if !descriptor.is_processor() { return Err(CallError::new(ErrorKind::Invalid, format!("{instance} is not a processor, which alone follows a source"))); }
         let following = inner.follow_source(descriptor.active_input(&request.values), request.source_signal.as_deref(), Start::Replay)?;
         following.runs.makes(request.signals());
+        // One of the run that stands is started with the order, where that has anything.
+        let starting = following.standing.as_ref().is_some_and(|source| source.begun(Duration::ZERO) == Some(true)).then(|| self.starting(&request));
         let order = inner.state.lock().unwrap().ticket();
         self.redirect(instance, Some((Order { number: order, runs: following.runs.clone() }, request.prepared.take())))?;
         let (weak, name) = (Arc::downgrade(inner), instance.to_owned());
@@ -2207,10 +2208,9 @@ const FEED_SLICE: Duration = Duration::from_millis(250);
 /// A following processor's runs ([`PluginHost::follow`]), one for each run of its source that has anything to
 /// evaluate, in the order those began, for as long as its order stands. The core keeps each of its source's
 /// from the first event (`Runtime::follow`), so none is short however late the processor comes to it. What a
-/// run that failed left of its source's goes with it. `starting`: the first, of the source's run that stands.
-fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following, starting: Starting) {
+/// run that failed left of its source's goes with it. `first`: the one started with the order.
+fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following, mut first: Option<Starting>) {
     let mut next: Option<Source> = None;
-    let mut first = following.standing.is_some().then_some(starting);
     while let Some(inner) = weak.upgrade() {
         if !inner.state.lock().unwrap().follows(instance, order) { break; }
         let Some(source) = &next else {
@@ -2218,7 +2218,7 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
             match following.next(FEED_SLICE) { Ok(run) => next = run, Err(_) => break }
             continue;
         };
-        match source.begun(FEED_SLICE) { None => continue, Some(false) => { (next, first) = (None, None); continue; } Some(true) => {} }
+        match source.begun(FEED_SLICE) { None => continue, Some(false) => { next = None; continue; } Some(true) => {} }
         // It begins once the end of the last has been told and it is open: the application opens one
         // lost with its process again, and nothing is begun in it meanwhile.
         let run = uuid::Uuid::new_v4().to_string();
