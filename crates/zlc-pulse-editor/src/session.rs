@@ -42,12 +42,14 @@ pub struct BoardState {
 }
 
 impl BoardState {
-    /// `_board_state_for(sequencer)`: one snapshot, one round trip.
+    /// `_board_state_for(sequencer)`: one snapshot, one round trip. What was fired here plays until its end is
+    /// known; of anything else the board says it.
     pub fn of(board: &Board) -> BoardState {
         match board.snapshot() {
             Err(error) => BoardState { attached: true, answering: false, fault: error.message, ..Default::default() },
             Ok(snapshot) => BoardState {
-                attached: true, answering: true, firing: snapshot.get("firing").and_then(Json::as_bool).unwrap_or(false),
+                attached: true, answering: true,
+                firing: board.playing() == Some(true) || snapshot.get("firing").and_then(Json::as_bool) == Some(true),
                 loaded: snapshot.get("loaded").and_then(Json::as_bool).unwrap_or(false),
                 cursor: snapshot.get("cursor").and_then(Json::as_int).map(|cursor| cursor as u32),
                 applied_digest: snapshot.get("applied_digest").and_then(Json::as_str).unwrap_or("").to_owned(),
@@ -76,7 +78,7 @@ pub enum Job {
     Device { work: Work, done: Arc<Event> },
     /// SAFE, beside whatever the device lane is doing.
     Safe { work: Work },
-    /// A finite run's completion wait.
+    /// The wait for the end of a finite pulse this editor fired.
     Completion { work: Work },
     /// The operator's scan program (Python), run by the host's interpreter.
     Program { source: String, fields: Vec<(String, String)> },
@@ -107,7 +109,8 @@ pub enum Outcome {
     Stopped { result: Result<(), String>, state: BoardState, board: Arc<Board> },
     Synced { operation: u64, discard: bool, operator: bool, result: Result<(Option<AppliedState>, BoardState), String> },
     Polled { operation: u64, epoch: u64, state: BoardState },
-    Completed { run: u64, result: Result<Option<DoneReport>, String>, state: BoardState },
+    /// A finite pulse this editor fired is over (`report`: None when it was stopped).
+    Completed { command_id: u32, report: Option<DoneReport>, state: BoardState },
     Program { source: String, fields: Vec<(String, String)>, table: Result<Option<ScanTable>, String> },
 }
 
@@ -136,9 +139,10 @@ pub struct BoardLink {
     pub(crate) busy_operation: u64,
     /// A Stop's answer held until the command it superseded has delivered (v2 `_status_followups`).
     pub(crate) deferred_stop: Option<Outcome>,
-    /// Bumped when someone else drove the board: a status answer asked before it is stale.
+    /// Bumped when the board changed: a status answer asked before it is stale.
     pub(crate) poll_epoch: u64,
-    pub finite_run: Option<u64>,
+    /// The finite pulse this editor fired last, by its command id, until its end is heard or a later command is given.
+    pub finite_run: Option<u32>,
     /// This editor's own FIRE plays (v2 `_drive_lease`): from its drive until the board stops.
     pub driving: bool,
     /// The run that claims the board, when one does.
@@ -209,11 +213,11 @@ fn parse_endpoint(endpoint: &str) -> Result<(String, u16), String> {
 /// `current` says whether the gesture is still the latest command: a
 /// superseded one (a Stop, another command) touches the board no further and
 /// leaves it SAFE. The FIRE's command id, or None when it was not fired.
-fn drive(board: &Board, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64, scan_repeats: u64,
+fn drive(board: &Arc<Board>, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64, scan_repeats: u64,
          halt_first: bool, current: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
     let mut touched = false;
     let result = (|| -> zlc_pulse::Result<Option<u32>> {
-        if current() && (halt_first || board.snapshot().ok().and_then(|s| s.get("firing").and_then(Json::as_bool)).unwrap_or(false)) {
+        if current() && (halt_first || BoardState::of(board).firing) {
             touched = true;
             board.safe()?;
         }
@@ -401,7 +405,7 @@ impl Editor {
                 (CONNECTION_OFFLINE, _) => Ok(None),
                 (CONNECTION_REMOTE, Some((host, port))) => Board::remote(&host, port).map(Some),
                 _ => Board::virtual_board(None).map(Some),
-            }.map(|board| board.map(|board| { let board = Arc::new(board); let state = BoardState::of(&board); (board, state) }))
+            }.map(|board| board.map(|board| { let state = BoardState::of(&board); (board, state) }))
              .map_err(|error| error.message);
             Outcome::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
         }));
@@ -540,10 +544,16 @@ impl Editor {
         self.jobs.push(Job::Device { work: Box::new(move || Outcome::Polled { operation, epoch, state: BoardState::of(&board) }), done: Arc::new(Event::default()) });
     }
 
-    /// Something else (a node's run) drove the board: a status answer asked
-    /// before it is stale, so ask again. The editor's own command in flight
-    /// is not superseded by it.
-    pub fn board_touched(&mut self) { self.link.poll_epoch += 1; self.link.finite_run = None; self.poll(); }
+    /// What the board holds or plays changed, whoever changed it: whether it plays is known at once, and a
+    /// status answer asked before it is stale, so ask again. The editor's own command in flight is not
+    /// superseded by it, and brings its own state.
+    pub fn board_touched(&mut self) {
+        self.link.poll_epoch += 1;
+        if let (None, Some(firing)) = (&self.link.busy, self.link.board.as_ref().and_then(|board| board.playing())) {
+            self.adopt_board_state(BoardState { firing, ..self.link.state.clone() });
+        }
+        self.poll();
+    }
 
     /// The draft as Hold plays a row of it: the executable pulse with the
     /// armed table's fields, and the table quantized as the board plays it.
@@ -608,7 +618,9 @@ impl Editor {
     /// A status answer, adopted if still current; whether it found the board changed.
     fn polled(&mut self, operation: u64, epoch: u64, state: BoardState) -> bool {
         self.link.poll_in_flight = false;
-        if operation != self.link.operation || epoch != self.link.poll_epoch || self.link.busy.is_some() { return false; }
+        // The board has changed since it was asked.
+        if epoch != self.link.poll_epoch { self.poll(); return false; }
+        if operation != self.link.operation || self.link.busy.is_some() { return false; }
         let changed = state != self.link.state;
         self.adopt_board_state(state);
         changed
@@ -668,15 +680,15 @@ impl Editor {
                         if revision == self.revision { *self.link.digest.borrow_mut() = (revision + 1, digest); }
                         self.summary_note = Some("Started".into());
                         if let (true, Some(command_id)) = (finite, fired) {
-                            self.link.finite_run = Some(operation);
+                            self.link.finite_run = Some(command_id);
                             if let Some(board) = self.link.board.clone() {
                                 self.jobs.push(Job::Completion { work: Box::new(move || {
-                                    let result = board.wait_done(None, Some(command_id)).map_err(|error| error.message);
-                                    Outcome::Completed { run: operation, result, state: BoardState::of(&board) }
+                                    let report = board.wait_report(command_id, None).ok().flatten();
+                                    Outcome::Completed { command_id, report, state: BoardState::of(&board) }
                                 }) });
                             }
                         }
-                        Ok(json!({"playing": true, "until_stop": !finite}))
+                        Ok(json!({"command_id": fired, "until_stop": !finite}))
                     }
                     (Ok(_), Drive::Hold(held)) => {
                         let count = self.state.section.scan_rows.len();
@@ -729,20 +741,15 @@ impl Editor {
                 self.settle(operation, came);
             }
             Outcome::Polled { operation, epoch, state } => { self.polled(operation, epoch, state); }
-            Outcome::Completed { run, result, state } => {
-                if self.link.finite_run != Some(run) { return; }
+            Outcome::Completed { command_id, report, state } => {
+                if self.link.finite_run != Some(command_id) { return; }
                 self.link.finite_run = None;
-                match result {
-                    Err(error) => self.warn(format!("Finite pulse completion failed: {error}")),
-                    Ok(Some(report)) if !report.fault().is_empty() => {
-                        self.warn(format!("Finite pulse stopped: {}", report.fault()));
-                        self.adopt_board_state(state);
-                        let _ = self.stop();
-                        return;
-                    }
-                    Ok(_) => {}
-                }
                 self.adopt_board_state(state);
+                let Some(fault) = report.map(|report| report.fault()).filter(|fault| !fault.is_empty()) else { return };
+                // Not what someone else has fired since.
+                let last = self.link.board.as_ref().and_then(|board| board.last_fire());
+                if last.is_some_and(|(last, _)| last == command_id) { let _ = self.stop(); }
+                self.warn(format!("Finite pulse stopped: {fault}"));
             }
             Outcome::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
         }

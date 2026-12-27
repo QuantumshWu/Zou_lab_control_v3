@@ -331,7 +331,7 @@ fn the_session_board_keeps_its_own_config() {
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
     command(&mut editor, "pulse_config", json!({"op": "edit", "rows": [["other", "1", "µs"]]}));
     command(&mut editor, "pulse_config", json!({"op": "save", "path": folder.join("mine.json").display().to_string()}));
-    let board = std::sync::Arc::new(Board::virtual_board(None).unwrap());
+    let board = Board::virtual_board(None).unwrap();
     board.config().load_values(&[("wait".into(), (4.0, "µs".into()))], "device row").unwrap();
     editor.attach_given(board.clone(), "sequencer");
     assert_eq!(board.config().values(), vec![("wait".to_owned(), (4.0, "µs".to_owned()))]);

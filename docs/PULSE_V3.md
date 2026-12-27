@@ -67,15 +67,16 @@ Run claims: a plugin run's board commands (`pulse_run`, `pulse_wait_done`,
 `pulse_stop`, `pulse_estimate`, `pulse_describe`, `pulse_schedule`) are answered
 where they arrive, by the pulse desk (`pulse_host::PulseDesk`), off the window's
 turn: the plugin host's event reaches the desk before the window hears of it.
-`pulse_run`, `pulse_wait_done` and `pulse_stop` are refused unless the run claims
+`pulse_run` and `pulse_stop` are refused unless the run claims
 the open sequencer device instance, as the window last stated the workbench's runs
 (`Workbench::active_runs`, by each node's plugin instance) -- exactly as a plugin
 device call is refused for an unclaimed device; a run that asks before the window
 has stated it (its start reply still on the way) is judged at the next statement.
-A board attached only by the editor cannot be driven by a run. What a run did to
-the board reaches the window as one coalesced notice; the window makes the Pulse
+A board attached only by the editor cannot be driven by a run. Each change of the
+board, whoever makes it (a run, a client, the editor, a pulse by ending), reaches the
+window as one coalesced notice; the window makes the Pulse
 Editor's view only when something it shows changed, never for an answer. While a run claims the sequencer the editor's
-On Pulse / Hold / Step / Stop and any other client's `pulse_run` / `pulse_wait_done` /
+On Pulse / Hold / Step / Stop and any other client's `pulse_run` /
 `pulse_stop` are refused, "device is in use by <node>" (v2's device-use lease): the
 operator stops the node, whose own Stop makes the board safe. A run's `pulse_stop`
 answers with the SAFE's outcome, before the run goes on.
@@ -88,7 +89,7 @@ The change applies at the next Start; the sequencer's log says it once for the r
 "ZLC PULSE KEPT for <run>: <file> changed during this run; the run keeps playing the
 pulse it began with, and the change applies at the next Start". A run that ends -- its
 node returned, failed or was stopped, or its plugin process died -- with a FIRE of
-its still unreported has the board made SAFE (v2's per-node `finally`).
+its not known to be over has the board made SAFE (v2's per-node `finally`).
 
 The board plugged into this computer (`sequencer.local`) is served by a
 `zlc-pulse-server` this application starts, and the board is that server's loopback
@@ -104,7 +105,7 @@ all's SAFE included, is refused with who holds it: "the pulse board is held by
 192.168.50.1 (bench peer): its pulse server gave that client the board, so this
 application sends it nothing -- withdraw Remote to take it back here"
 (`Board::hold_elsewhere`). What this application played counts as stopped (the
-takeover SAFEd it), its unreported FIRE will not report, and its schedule watchers are
+takeover SAFEd it), a FIRE of its that had not ended will not report, and its schedule watchers are
 told. The device log says `ZLC HELD BY 192.168.50.1 (bench peer): ...`, the Device
 Manager's row and line say "held by 192.168.50.1 (bench peer)" (the device's
 `held_by` fact), and a diagnostics archive carries `board-holder.txt` instead of
@@ -123,7 +124,7 @@ MCP send the same names with the same schemas. `read` commands are offered to a
 read-only MCP client too; every other one is `control`. What a command sets going
 on a lane (a connection, a play, a Stop, a Sync, the scan program) the window
 shows as it goes, its command answered at once; a client's is answered by how it
-came out (`Editor::take_settled`): `pulse_fire` `{playing, until_stop}`,
+came out (`Editor::take_settled`): `pulse_fire` `{command_id, until_stop}`,
 `pulse_hold` / `pulse_step` `{held_point, points}`, `pulse_stop` `{stopped}`,
 `pulse_connect` / `pulse_sync` `{report}`, `pulse_scan` `run` `{points}`, or why not.
 
@@ -140,34 +141,39 @@ came out (`Editor::take_settled`): `pulse_fire` `{playing, until_stop}`,
 | `pulse_page` | control | The page shown (Edit, Preview, Scan, Value Config, Subpulse Config, Target); Preview redraws on show. |
 | `pulse_sync` | control | Bring the board's pulse into the editor; a board playing this draft, or one row of its scan (Hold, Step), keeps the draft and its table; unsaved changes are replaced only with `discard_changes` (the window asks, v2 confirm_pulse_discard). |
 | `pulse_validate` | read | Compile with the loaded Config, without touching the board. |
-| `pulse_connect` | control | Attach the editor to `virtual`, `remote` (`endpoint` host:port), `local` (a pulse server this app starts on the UART; never run in tests) or `offline`. Refused while an apparatus sequencer device holds the board. Opening a board drives it SAFE first. |
+| `pulse_connect` | control | Attach the editor to `virtual`, `remote` (`endpoint` host:port) or `offline`. Refused while an apparatus sequencer device holds the board. Opening a board drives it SAFE first. |
 | `pulse_fire` | control | On Pulse: load what the editor shows and fire it. Multi-point tables normalize infinite Run repeats to 1 (also when generated/loaded), reflected in the editable draft; infinite Scan repeats cycles the whole table. Finite Run repeats are retained. Without a multi-point table, infinite Run repeats retains ordinary continuous playback. |
 | `pulse_hold`, `pulse_step` | control | Play one scan point as an ordinary pulse. |
 | `pulse_describe` | read | `{document}` → `{path, name, api_fields, scan_fields, unscannable, periods}` (what a node's pulse resource resolves to). `api_fields` in played order: `{field_id, label, kind, unit, value}`; `scan_fields` the template's scan slots in slot order: `{field_id, label, kind, unit, value}` (a DAC's unit is the signed code; `value` what the slot holds in the pulse, where a plan's first sweep is centred); both with the column facts `is_dac, limit_lo, limit_hi` (v2 `api_parameter_columns_for` / `scan_columns_for`; v2's seeded `lo, hi` are not stated) and `grid` `{step, ties}`, in the column's unit: the values a scan plan's points are put on (`scan.compile` with the ports' domains, through the quantizer the binding layer aligns a duration, a delay or a DAC code with; a count it takes only whole) -- a duration's or a delay's clock tick, halfway away from zero; a DAC code's or a count's whole numbers, halfway to even -- which the board's wire conversion leaves as they are; `unscannable` maps an API count of an empty bracket to the sentence why; `periods` `{period_id, name, label}`. |
 | `pulse_run` | control | `{document, api_values:{field_id:[number, unit]}, run_repeats, scan_repeats, scan?:{fields, rows}}`: a time converted exactly into its field's unit (any other field takes its own unit only); with `scan` exactly those fields are the board's scan slots (rows in the fields' units and order, quantized to what plays; two rows that play the same, a field the pulse lacks or more fields than the board's slots are refused), without it no slot streams; ABI check, compile, load, fire (a run's `stage: load` loads only and `stage: fire` fires what that load left on the board, v2's load-then-arm-then-fire) → `{command_id, api_values, timing, scan?:{fields, rows as played}}`, to a run also `applied` (v2 sequencer archive snapshot, for its record). `timing` is the program the FIRE plays (Config filled), one run of the table's first row, every loop body replayed at most twice: `{clock_hz, digest, duration_ticks, earliest_lane_delay_ticks, periods:[{period_id, name, label, starts, duration_ticks}], rising_edges:{lane: ticks}}` (non-clock lanes; v2 `frame_visits` / `trigger_edge_ticks`, `bracket_bodies=2`). |
-| `pulse_wait_done` | control | `{command_id, timeout_seconds?}` → `{done, status: done\|error\|underflow, cursor, elapsed_seconds, command_id, fault}`, or `{done: false}` while that FIRE plays; waits off the command lane. A run watches it (`ctx.watch`, `PulseBoard.watch_done`): answered at once and told once, as `run.watched`, when the board reports or the FIRE can no longer report -- nothing polls. See "One report per FIRE". |
+| `pulse_wait_done` | read | `{command_id, timeout_seconds?}` → `{command_id, elapsed_seconds, cursor}` once that FIRE has played, `{timed_out: true}` while it plays, or an error with why it did not play to its end; waits off the command lane. A run watches it (`ctx.watch`, `PulseBoard.watch_done`): answered at once and told once, as `run.watched`, when it is over -- nothing polls -- with `{done, status: done\|error\|underflow\|unread, cursor, elapsed_seconds, command_id, fault}`, `{done: false}` while it plays. See "What became of a FIRE". |
 | `pulse_estimate` | read | `{document, api_points?:[{field_id:[number, unit]}] (≤ 256), scan?:{fields, columns}}` → `{clock_hz, table_ticks, delay_ticks, points:[{api_values, board_rows, first_row_ticks, table_ticks, delay_ticks}]}`: v2 `estimate_scan_time`'s compile loop, on the attached board's geometry with the Config it holds; the node multiplies by its host points, shots per point and sweeps. |
 | `pulse_stop` | control | SAFE now, never queued behind a pending LOAD/FIRE (a superseded On Pulse / Hold goes no further and leaves the board SAFE); refused while a run holds the board. |
 
-## One report per FIRE
+## What became of a FIRE
 
-The board keeps what became of its last FIRE (`Board::last_fire`: pending,
-reported or made safe). Its report is taken exactly once, by whoever waits for it
-(`pulse_wait_done` or a run's watch of it, or the editor's completion lane); until then a LOAD or FIRE
-is refused with a sentence naming that FIRE (the device's own rule, now said
-plainly). `pulse_wait_done` refuses, instead of answering `{done: false}`
-forever, a FIRE that can no longer report: its report already taken, the board
-made safe (Stop, stop_all, a SAFE elsewhere on a remote board), another FIRE sent
-since, or one this board never sent. A waiter blocked on a FIRE that Stop ends is
-answered at once. A FIRE whose board could not be read to its end is told with
-`status: unread` and why in `fault`: nothing was said of a failure, and it may
-still play.
+The board itself waits for the end of every FIRE it sends, and keeps what became
+of the last one (`Board::last_fire`: playing, its report, or made safe). The
+device gives a report once; `Board::follow`, on a thread that is there before the
+FIRE is sent, is the only one that asks for it. So a FIRE is over when it has
+ended, whether or not anybody asked: its schedule says so, the window is told, and
+the next LOAD or FIRE is taken; while it plays they are refused with a sentence
+naming it. Whoever asks (`pulse_wait_done`, a run's watch of it, the editor for
+the finite pulse it fired) is told the same, as often as it asks. `get_state`'s
+`pulse.running` is this (`Board::playing`): true from when a play is answered.
+
+Refused, never waited on: a FIRE that was made safe (Stop, stop_all, a SAFE
+elsewhere on a remote board), one that is not the board's last, one this board
+never sent. A waiter blocked on a FIRE that Stop ends is answered at once. A FIRE
+whose board could not be read to its end, or did not go safe when it was stopped, has
+the report `status: unread`, with why in `fault`: nothing was said of a failure, and
+it may still play.
 
 ## SAFE
 
 - The operator plays a pulse with no arming step, as in v2 (On Pulse, pulse play);
   an AI client does so too, unless AI clients may only read. A run's
-  `pulse_run`, `pulse_wait_done` and `pulse_stop` need the sequencer claimed by
+  `pulse_run` and `pulse_stop` need the sequencer claimed by
   that run; the operator's need it free of other runs.
 - On connect the host registers the board's SAFE as Stop all's safe action for
   output `pulse-streamer`; disconnect unregisters it. `pulse_stop` and `stop_all`

@@ -12,7 +12,7 @@ use zlc_pulse::compile::compile_sequence;
 use zlc_pulse::device::DoneReport;
 use zlc_pulse::json::Json;
 use zlc_pulse::transport::Event;
-use zlc_pulse::wire::{STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
+use zlc_pulse::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
 
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
@@ -66,8 +66,8 @@ fn the_virtual_board_plays_each_run_into_its_world_at_wall_time() {
     let receipt = run_document(&board, &document, &[("duration:long_before".into(), (10.0, "ms".into()))], None, 2, 1).unwrap();
     assert_eq!(receipt.get("api_values").unwrap().get("duration:long_before").and_then(Json::as_f64), Some(0.01));
     let command_id = receipt.get("command_id").and_then(Json::as_int).unwrap() as u32;
-    assert!(board.wait_done(Some(Duration::from_millis(1)), Some(command_id)).unwrap().is_none(), "still playing");
-    let report = board.wait_done(Some(Duration::from_secs(5)), Some(command_id)).unwrap().expect("a report");
+    assert!(board.wait_report(command_id, Some(Duration::from_millis(1))).unwrap().is_none(), "still playing");
+    let report = board.wait_report(command_id, Some(Duration::from_secs(5))).unwrap().expect("a report");
     let elapsed = started.elapsed().as_secs_f64();
     let answer = done_json(Some(&report));
     assert_eq!(answer.get("status").and_then(Json::as_str), Some("done"), "{answer:?}");
@@ -84,7 +84,7 @@ fn the_virtual_board_plays_each_run_into_its_world_at_wall_time() {
     let stopping = Instant::now();
     assert!(board.safe().unwrap().stable());
     assert!(stopping.elapsed() < Duration::from_millis(500), "SAFE reached the run being played");
-    assert!(board.wait_done(Some(Duration::from_millis(50)), Some(command_id)).unwrap().is_none(), "a stopped run reports nothing");
+    assert_eq!(board.last_fire(), Some((command_id, Fate::Safed)), "a stopped run reports nothing");
     assert!(*world.safes.lock().unwrap() >= 2);
     let snapshot = board.snapshot().unwrap();
     assert_eq!(snapshot.get("firing").and_then(Json::as_bool), Some(false));
@@ -98,42 +98,123 @@ fn refusal(result: zlc_pulse::Result<Option<zlc_pulse::device::DoneReport>>) -> 
 }
 
 #[test]
-fn a_fire_reports_once_and_a_fire_that_cannot_report_is_refused() {
+fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     let board = Board::virtual_board(None).unwrap();
     let document = pulses().join("imaging_template.json");
+    let fire = |repeats: u64| run_document(&board, &document, &[], None, repeats, 1).map(|receipt| command_id(&receipt));
     assert!(refusal(board.wait_report(7, Some(Duration::from_millis(1)))).contains("this board has not fired it"));
-    let first = command_id(&run_document(&board, &document, &[], None, 1, 1).unwrap());
-    // Until its report is taken, the next FIRE is refused and says why.
-    let busy = run_document(&board, &document, &[], None, 1, 1).unwrap_err().message;
-    assert!(busy.contains(&format!("FIRE {first} has not reported yet")), "{busy}");
+    let changes = board.changes();
+    let first = fire(1).unwrap();
+    // While it plays, the next FIRE is refused and says why.
+    let busy = fire(1).unwrap_err().message;
+    assert!(busy.contains(&format!("FIRE {first} is still playing")), "{busy}");
     assert!(board.wait_report(first, Some(Duration::from_millis(1))).unwrap().is_none(), "still playing");
-    let report = board.wait_report(first, Some(Duration::from_secs(5))).unwrap().expect("its report");
-    assert_eq!(done_json(Some(&report)).get("status").and_then(Json::as_str), Some("done"));
-    // A board that could not be read to its end said nothing of a failure; one that failed did, read to it or not.
-    for (status, word) in [(STATUS_RUNNING, "unread"), (STATUS_RUNNING | STATUS_ERROR, "error"), (STATUS_UNDERFLOW, "underflow")] {
-        let lost = DoneReport { status, observer_error: "TimeoutError: no answer".into(), ..report.clone() };
-        assert_eq!(done_json(Some(&lost)).get("status").and_then(Json::as_str), Some(word));
-    }
-    assert_eq!(board.last_fire(), Some((first, Fate::Reported)));
-    assert!(refusal(board.wait_report(first, Some(Duration::from_secs(5)))).contains("its report was already taken"));
-    // Taking the report freed the board.
-    let second = command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
+    // It ends, and nobody has asked: that is told, and the board is free.
+    while !board.last_fire().unwrap().1.over() { changes.recv_timeout(Duration::from_secs(5)).expect("its end is told"); }
+    let second = fire(1).unwrap();
     assert_ne!(first, second);
-    assert!(refusal(board.wait_report(first, None)).contains(&format!("FIRE {second} was sent since")));
+    assert!(refusal(board.wait_report(first, None)).contains(&format!("the board's last is FIRE {second}")));
+    // Everybody is told the same, however often.
+    let reports: Vec<_> = (0..3).map(|_| { let board = board.clone(); std::thread::spawn(move || board.wait_report(second, Some(Duration::from_secs(5))).unwrap()) }).collect();
+    let reports: Vec<DoneReport> = reports.into_iter().map(|waiter| waiter.join().unwrap().expect("its report")).collect();
+    assert!(reports.iter().all(|report| *report == reports[0] && report.command_id == second), "{reports:?}");
+    assert_eq!(board.last_fire(), Some((second, Fate::Reported(reports[0].clone()))));
+    // A LOAD leaves it.
+    let held = board.applied().unwrap().unwrap();
+    board.load(held.program.clone(), held.source.clone(), Vec::new()).unwrap();
+    assert_eq!(board.wait_report(second, None).unwrap(), Some(reports[0].clone()));
+    // A board that could not be read to its end said nothing of a failure, and may still play; one that failed did, read to it or not.
+    for (status, word) in [(STATUS_DONE, "done"), (STATUS_RUNNING, "unread"), (STATUS_RUNNING | STATUS_ERROR, "error"), (STATUS_UNDERFLOW, "underflow")] {
+        let observer_error = if word == "done" { "" } else { "TimeoutError: no answer" }.into();
+        let report = DoneReport { status, observer_error, ..reports[0].clone() };
+        assert_eq!((done_json(Some(&report)).get("status").and_then(Json::as_str), Fate::Reported(report).over()), (Some(word), word != "unread"));
+    }
     // A waiter blocked on a FIRE that Stop ends is answered at once, not at its timeout.
-    let shared = Arc::new(board);
-    let waiter = { let board = shared.clone(); std::thread::spawn(move || (Instant::now(), board.wait_report(second, Some(Duration::from_secs(20))))) };
+    let third = fire(0).unwrap();
+    let waiter = { let board = board.clone(); std::thread::spawn(move || (Instant::now(), board.wait_report(third, Some(Duration::from_secs(20))))) };
     std::thread::sleep(Duration::from_millis(100));
-    shared.safe().unwrap();
+    board.safe().unwrap();
     let (started, result) = waiter.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(3), "the waiter was released by SAFE");
-    assert!(refusal(result).contains(&format!("FIRE {second} can no longer report")));
-    assert_eq!(shared.last_fire(), Some((second, Fate::Safed)));
-    assert!(refusal(shared.wait_report(second, None)).contains("the board was made safe"));
+    assert!(refusal(result).contains(&format!("FIRE {third} can no longer report")));
+    assert_eq!(board.last_fire(), Some((third, Fate::Safed)));
+    assert!(refusal(board.wait_report(third, None)).contains("the board was made safe"));
     // After SAFE the board fires again.
-    let third = command_id(&run_document(&shared, &document, &[], None, 1, 1).unwrap());
-    assert!(shared.wait_report(third, Some(Duration::from_secs(5))).unwrap().is_some());
-    shared.close().unwrap();
+    let fourth = fire(1).unwrap();
+    assert!(board.wait_report(fourth, Some(Duration::from_secs(5))).unwrap().is_some());
+    board.close().unwrap();
+}
+
+/// A way to the server at `port` that can be cut: its own port, and the cut.
+fn way(port: u16) -> (u16, impl FnOnce()) {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let own = listener.local_addr().unwrap().port();
+    let ends = Arc::new(Mutex::new(Some(Vec::<TcpStream>::new())));
+    let open = ends.clone();
+    std::thread::spawn(move || for near in listener.incoming().flatten() {
+        let mut open = open.lock().unwrap();
+        let Some(ends) = open.as_mut() else { return };
+        let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        for (from, to) in [(&near, &far), (&far, &near)] {
+            let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+            std::thread::spawn(move || { let _ = std::io::copy(&mut from, &mut to); let _ = to.shutdown(Shutdown::Both); });
+        }
+        ends.extend([near, far]);
+    });
+    (own, move || for end in ends.lock().unwrap().take().unwrap() { let _ = end.shutdown(Shutdown::Both); })
+}
+
+/// Of a board on a server: a pulse is over once another client has the board, whose server stopped it first. One whose
+/// server can no longer be reached may still play, and a Stop that does not reach the board says nothing else.
+#[test]
+fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
+    let found = zlc_pulse::wire::load_streamer_config(None).unwrap();
+    let config = zlc_pulse::wire::require_streamer_config(found.source.as_ref().unwrap()).unwrap();
+    let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
+    let memory = Arc::new(zlc_pulse::transport::MemoryRegisterTransport::new(&config.params, false, false).unwrap());
+    let streamer = zlc_pulse::device::PulseStreamer::new(memory, config.params, config.clock_hz, target).unwrap();
+    streamer.open().unwrap();
+    let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();
+    server.start().unwrap();
+    let (port, cut) = way(server.address().port());
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let document = pulses().join("imaging_template.json");
+    let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
+    assert_eq!(board.playing(), None, "nothing was fired here: the board says");
+    let first = fire();
+    assert_eq!(board.playing(), Some(true));
+    let other = zlc_pulse::remote::RemotePulseStreamer::new("127.0.0.1", port, None, Duration::from_secs(5)).unwrap();
+    other.open().unwrap();
+    assert!(refusal(board.wait_report(first, Some(Duration::from_secs(5)))).contains("the board was made safe"));
+    assert_eq!((board.last_fire(), board.playing()), (Some((first, Fate::Safed)), Some(false)));
+    other.close().unwrap();
+    board.rejoin().unwrap();
+    let second = fire();
+    cut();
+    let report = board.wait_report(second, Some(Duration::from_secs(10))).unwrap().expect("what is known of it");
+    assert_eq!((done_json(Some(&report)).get("status").and_then(Json::as_str), report.ended(), board.playing()), (Some("unread"), false, None), "{}", report.fault());
+    board.safe().unwrap_err();
+    assert_eq!(board.last_fire(), Some((second, Fate::Reported(report))));
+    server.close();
+}
+
+/// A world that fails a pulse ends it, with what failed it; the board then plays the next.
+#[test]
+fn a_pulse_its_world_fails_reports_why() {
+    struct Broken;
+    impl World for Broken { fn play_run(&self, _timeline: &Json, _stop: &Arc<Event>) -> zlc_pulse::Result<()> { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, "the simulation is gone")) } }
+    let board = Board::virtual_board(None).unwrap();
+    board.set_world(Some(Arc::new(Broken)));
+    let document = pulses().join("imaging_template.json");
+    let id = command_id(&run_document(&board, &document, &[], None, 1, 1).unwrap());
+    let report = board.wait_report(id, Some(Duration::from_secs(5))).unwrap().expect("its report");
+    assert_eq!(done_json(Some(&report)).get("status").and_then(Json::as_str), Some("error"));
+    assert!(report.fault().contains("virtual world playback failed: the simulation is gone"), "{}", report.fault());
+    board.set_world(None);
+    let id = command_id(&run_document(&board, &document, &[], None, 1, 1).unwrap());
+    assert_eq!(board.wait_report(id, Some(Duration::from_secs(5))).unwrap().expect("its report").fault(), "");
+    board.close().unwrap();
 }
 
 #[test]
@@ -212,7 +293,7 @@ fn the_board_says_when_a_lane_rises_in_each_shot_and_which_play_that_is() {
     assert_eq!(by_key.get("points"), schedule.get("points"));
 
     // The play ends, and every later change is a new revision.
-    board.wait_done(Some(Duration::from_secs(5)), Some(command_id(&receipt))).unwrap().expect("a report");
+    board.wait_report(command_id(&receipt), Some(Duration::from_secs(5))).unwrap().expect("a report");
     let done = board.trigger_schedule(&lanes[at].0).unwrap();
     assert_eq!(done.get("state").and_then(Json::as_str), Some("done"));
     assert!(done.get("revision").and_then(Json::as_int).unwrap() > revision as i128);

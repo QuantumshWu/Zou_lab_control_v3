@@ -118,15 +118,15 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
 - Directly on the board: `pulse_describe {document}` lists its API fields in play order (field_id, label,
   unit, value), scan fields and periods; `pulse_run {document, api_values: {field_id: [value, unit]},
   run_repeats}` compiles, loads and fires, answering `command_id`; `pulse_wait_done {command_id,
-  timeout_seconds}` reports it once (done, status; a run watches it and is told); `pulse_stop` makes the board
-  safe. `pulse_estimate` times a scan plan. While a run holds the sequencer, only that run plays on it.
+  timeout_seconds}` answers once it has played, or why it did not play to its end; `pulse_stop` makes the board
+  safe. While one plays, the next is refused. `pulse_estimate` times a scan plan. While a run holds the
+  sequencer, only that run plays on it.
 - The Pulse Editor (what the operator sees): `pulse_open {path}`, `pulse_state` (periods, ports, bindings,
   scan table, Config, board), `pulse_edit`, `pulse_scan`, `pulse_config`, `pulse_subpulse`, `pulse_target`,
   `pulse_validate`, `pulse_save`; `get_panel_image {panel: "pulse-preview"}` is the open pulse as a timeline;
   `pulse_fire` plays what it shows with its authored repeats; `pulse_hold` /
-  `pulse_step` hold one scan point. Each is answered by how it came out: a `pulse_fire` once the board plays, or why
-  it does not. Until it is over `pulse.running` is true: `wait_for {tool: "get_state", arguments: {sections:
-  ["pulse"]}, path: ["pulse", "running"], equals: false}`.
+  `pulse_step` hold one scan point. Each is answered by how it came out: a `pulse_fire` once the board plays, with
+  its `command_id`, or why it does not.
 
 `run_repeats` 0 plays until `pulse_stop`. Validating or previewing loads nothing. While a run holds the board
 `pulse_stop` is refused: `stop_node` that node. `stop_all` never is.

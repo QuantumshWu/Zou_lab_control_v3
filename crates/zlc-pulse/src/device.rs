@@ -65,6 +65,15 @@ impl DoneReport {
     }
 
     pub fn link_error(&self) -> bool { self.status & STATUS_LINK_ERROR != 0 }
+
+    /// Whether the board itself said that it is over: one whose end could not be read may still play.
+    pub fn ended(&self) -> bool { self.status & (STATUS_DONE | STATUS_ERROR | STATUS_UNDERFLOW) != 0 }
+
+    /// What is known of a FIRE that could not be followed to its end, `waited` after it was sent, and `why`.
+    pub fn unread(command_id: u32, waited: Duration, why: String) -> DoneReport {
+        DoneReport { status: STATUS_RUNNING, cursor: None, underflow: false, elapsed_seconds: waited.as_secs_f64(), command_id, observer_error: why,
+                     poll_failures: 0, resent_frames: 0, command_seconds: 0.0, report_delay_seconds: 0.0 }
+    }
 }
 
 /// A completed command or terminal run proving that pins are safe.

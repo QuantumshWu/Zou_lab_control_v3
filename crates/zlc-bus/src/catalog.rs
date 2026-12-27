@@ -881,7 +881,7 @@ pub struct PulseSchedule {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseWait {
-    /// The FIRE's command_id from pulse_run.
+    /// The command_id pulse_run or pulse_fire answered: the board's last.
     pub command_id: u64,
     /// At most this long (at most 600; none: not at all). A run that watches the report (ctx.watch) gives none.
     pub timeout_seconds: Option<f64>,
@@ -1287,10 +1287,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("pulse_run", PulseRun, control, false,
         "Play a pulse document on the attached board with these API values (and a scan table): compile, load, fire. The receipt: \
          command_id for pulse_wait_done, the values played, the table as played, timing (period starts, lane rising edges, ticks)."),
-    command!("pulse_wait_done", PulseWait, control, false,
-        "Wait for one FIRE's report, taken once: {done, status done|error|underflow|unread (its board could not be read to its \
-         end; it may still play), cursor, elapsed_seconds, command_id, fault}; {done: false} while it plays. A FIRE that can no longer report (already reported, made safe, replaced) is refused, \
-         and so is any client but the run while a run holds the board (taking the report is that run's). A run that watches it (ctx.watch) is answered at once and told once when the board reports or the FIRE can no longer report."),
+    command!("pulse_wait_done", PulseWait, read, false,
+        "Wait until a pulse has played: its report (command_id, elapsed_seconds, cursor), or timed_out while it plays. An error says why it did not play to its end (it failed, or was \
+         stopped) or that the board has played another since. Anybody may ask, and again: the board keeps its last one's. A run that watches it (ctx.watch) is answered \
+         {done, status done|error|underflow|unread (the board could not be read to its end; it may still play), cursor, elapsed_seconds, command_id, fault} at once, {done: false} while it plays, and told once when it is over."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \
          state none|loaded|playing|stopped|done, command_id, run_repeats (shots per scan point; 0: the first point without end), scan_repeats \
@@ -1320,7 +1320,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Attach the Pulse Editor to the virtual board, a remote pulse server, or nothing (refused while the apparatus owns the board)."),
     command!("pulse_validate", Empty, read, false, "Compile what On Pulse would play, with the loaded Config, without touching the board."),
     command!("pulse_fire", Empty, control, false,
-        "On Pulse: load what the editor shows and play it (Run and Scan repeats as authored). Answers once it plays, `until_stop` if it repeats without end, or why it does not; get_state's pulse says `running` until it is over."),
+        "On Pulse: load what the editor shows and play it (Run and Scan repeats as authored). Answers once it plays, with the command_id for pulse_wait_done, `until_stop` if it repeats without end; or why it does not."),
     command!("pulse_hold", Empty, control, false, "Play the scan point the board is on, held until Stop."),
     command!("pulse_step", PulseStep, control, false, "Hold the scan point delta away from the held one."),
     command!("pulse_sync", PulseDiscard, control, false,
