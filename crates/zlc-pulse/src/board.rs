@@ -467,7 +467,7 @@ impl Board {
 
     /// What did not come about may have begun all the same: the board is made safe, and `error` says so where it was not.
     pub(crate) fn cleared(&self, mut error: Error) -> Error {
-        if let Err(safe) = self.safe() { if safe.message != error.message { error.message += &format!("; SAFE also failed: {}", safe.message); } }
+        if let Err(safe) = self.safe() { error.message += &format!("; SAFE also failed: {}", safe.message); }
         error
     }
 
