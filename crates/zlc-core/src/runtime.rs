@@ -895,16 +895,16 @@ impl DerivedSource {
     fn grouped(&self) -> bool {!self.guarded || self.follower.is_some()}
     fn following<'a>(&self,state:&'a State) -> Option<&'a Following> {state.followers.get(&self.follower?)}
     /// How much it has yet to finish, and by which policy it takes it: of the one run of its
-    /// source it is of, or of all its follower has -- its source starting again changes nothing
-    /// of what its group is. None when nobody says so (any more).
+    /// source it is of, which it may still read when its follower takes no other, or of all its
+    /// follower has -- its source starting again changes nothing of what its group is. None when
+    /// nobody says so (any more).
     fn owed(&self,state:&State) -> Option<(DeliveryPolicy,usize)> {
-        let following=self.following(state)?;
-        let mut runs=following.runs().filter_map(|ticket|state.subscribers.get(ticket));
-        let owed=match self.generation {
-            Some(of)=>runs.find(|run|run.generation==of)?.owed(),
-            None=>runs.map(Subscriber::owed).sum(),
+        let follower=self.follower?;
+        let Some(of)=self.generation else {
+            let following=self.following(state)?;
+            return Some((following.policy,following.runs().filter_map(|ticket|state.subscribers.get(ticket)).map(Subscriber::owed).sum()));
         };
-        Some((following.policy,owed))
+        state.subscribers.values().find(|run|run.follower==Some(follower) && run.generation==of).map(|run|(run.policy,run.owed()))
     }
 }
 
@@ -928,8 +928,8 @@ fn joins_its_source(state:&State,run:&Run,source:&DerivedSource) -> bool {
 /// the source -- or it owes no shot (it answered the last with nothing, as a group of
 /// repeats does until it closes). With more it is catching up. Then its source goes on
 /// showing its newest, and the consumer what it has answered. A consumer that takes only
-/// the newest is never behind. One whose follower is not told, or has gone, keeps its group
-/// until it ends.
+/// the newest is never behind. One that does not say what it reads, or reads no more, keeps
+/// its group until it ends.
 fn owes_its_group(state:&State,run:&Run,source:&DerivedSource) -> bool {
     match source.owed(state) {
         None => true,
