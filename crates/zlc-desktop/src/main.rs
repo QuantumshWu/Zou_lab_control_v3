@@ -394,6 +394,14 @@ fn tell_replies(workbench: &mut zlc_workbench::Workbench, presentation: &mut pre
     any
 }
 
+/// Whether a board holds a panel, drawn yet or not: the live one, or a Viewer's by its window.
+fn holds_panel(bindings: &panels::Panels, viewers: &BTreeMap<u32, Viewer>, window: Option<&str>, panel: &str) -> bool {
+    match window {
+        None => bindings.has(panel),
+        Some(window) => viewers.iter().any(|(number, viewer)| windows::Kind::FigureViewer(*number).key() == window && viewer.bindings.has(panel)),
+    }
+}
+
 /// Whether a client's call names a panel that is held but still to be drawn the first time (one a layout, a recipe or a
 /// run has just added). A wait is for that drawing itself.
 fn undrawn(call: &remote::RemoteCall, bindings: &panels::Panels, accepted: &Value, viewers: &BTreeMap<u32, Viewer>) -> bool {
@@ -2027,11 +2035,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "wait" => {
                             // As the state now stands: a node just started is not one at rest.
                             build_live(&presentation.take_stale(), &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
-                            let holds = |window: Option<&str>, panel: &str| match window {
-                                None => bindings.has(panel),
-                                Some(window) => viewers.iter().any(|(number, viewer)| windows::Kind::FigureViewer(*number).key() == window && viewer.bindings.has(panel)),
-                            };
-                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), holds, &runtime) {
+                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), |window, panel| holds_panel(&bindings, &viewers, window, panel), &runtime) {
                                 Ok(waiter) => waiters.push(waiter),
                                 Err(error) => answer(Err(error)),
                             }
@@ -2449,7 +2453,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             early = still;
             for call in now { let _ = self_proxy.send_event(AppEvent::Remote(call)); }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now()); }
+        if !waiters.is_empty() {
+            remote::check_waiters(&accepted, &viewer_states(&viewers), |window, panel| holds_panel(&bindings, &viewers, window, panel), &runtime, &mut waiters, std::time::Instant::now());
+        }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {

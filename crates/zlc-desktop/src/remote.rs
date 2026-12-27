@@ -298,6 +298,19 @@ impl Waiter {
         let Some(window) = &self.viewer else { return Some(live) };
         viewers.iter().find(|(open, _)| open == window).map(|(_, state)| *state)
     }
+
+    /// What it names that is not there (`board`: its board's state; `held`: as `waiter` has it), said as whoever names
+    /// it is told.
+    fn missing(&self, board: &Value, held: &impl Fn(Option<&str>, &str) -> bool, known: impl Fn(&str) -> bool) -> Option<String> {
+        self.panel.as_ref().filter(|(panel, _)| !held(self.viewer.as_deref(), panel)).map(|(panel, _)| no_panel(panel))
+            .or_else(|| self.node.as_ref().filter(|(node, _)| node_row(board, node).is_none()).map(|(node, _)| no_node(node)))
+            .or_else(|| self.signal.as_ref().filter(|(signal, _)| !known(signal)).map(|(signal, _)| no_signal(signal)))
+    }
+}
+
+/// Whether there is such a signal; one still to begin is known by what will publish it.
+fn known(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> bool {
+    publisher(signal, live, viewers).is_some() || runtime.signals().iter().any(|held| &*held.signal == signal)
 }
 
 fn frame_sequence(accepted: &Value, panel: &str) -> Option<u64> {
@@ -333,8 +346,8 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
     let (viewer, accepted) = if holds(None, live) { (None, live) } else {
         viewers.iter().find(|(window, state)| holds(Some(window), state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
             (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
-            (Some(panel), None) => format!("No panel {panel:?}"),
-            (None, node) => format!("No logic node {:?}", node.unwrap_or_default()),
+            (Some(panel), None) => no_panel(panel),
+            (None, node) => no_node(node.unwrap_or_default()),
         })?
     };
     let panel = match panel {
@@ -344,12 +357,8 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
         }
         None => None,
     };
-    let signal = call.params["signal"].as_str().map(|signal| {
-        let newest = runtime.newest(signal);
-        // One still to begin is known by what will publish it.
-        let known = newest.is_some() || publisher(signal, live, viewers).is_some() || runtime.signals().iter().any(|held| &*held.signal == signal);
-        known.then(|| (signal.to_owned(), newest)).ok_or_else(|| no_signal(signal))
-    }).transpose()?;
+    let signal = call.params["signal"].as_str().map(|signal| known(signal, live, viewers, runtime)
+        .then(|| (signal.to_owned(), runtime.newest(signal))).ok_or_else(|| no_signal(signal))).transpose()?;
     let node = node.map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
     let run = call.params["run"].as_str().map(str::to_owned);
     let mut past = None;
@@ -381,13 +390,18 @@ fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)])
         .flat_map(|rows| rows.as_array().into_iter().flatten()).find(|row| named(&row["outputs"]) || named(&row[rows::FORM]["outputs"]))
 }
 
-/// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
-pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
+/// Answer the waits that have what they wait for, that can have it no more, or whose time is up (`held`: as `waiter`
+/// has it).
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], held: impl Fn(Option<&str>, &str) -> bool, runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
     waiters.retain(|waiter| {
         let Some(accepted) = waiter.board(live, viewers) else {
             let _ = waiter.reply.send(Err(closed(waiter.viewer.as_deref().unwrap_or_default())));
             return false;
         };
+        if let Some(missing) = waiter.missing(accepted, &held, |signal| known(signal, live, viewers, runtime)) {
+            let _ = waiter.reply.send(Err(missing));
+            return false;
+        }
         let run = watched(accepted, waiter);
         // Another run of the node replaced the one waited on.
         let current = waiter.run.as_ref().is_none_or(|named| run.is_some_and(|run| run["run"] == named.as_str()));
@@ -396,15 +410,19 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runti
         let sequence = waiter.panel.as_ref().and_then(|(panel, _)| frame_sequence(accepted, panel));
         let drawn = waiter.panel.as_ref().is_none_or(|(_, after)| sequence.is_some_and(|now| now > *after));
         let met = published && drawn && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, until)));
-        // A signal whose node is at rest gets nothing more.
-        let rest = waiter.signal.as_ref().filter(|_| !published).and_then(|(signal, _)| publisher(signal, live, viewers)).filter(|row| row["phase"] == "idle");
-        if !met && current && rest.is_none() && now < waiter.until { return true; }
-        let mut report = json!({"timed_out": !met && current && rest.is_none(),
+        // A signal whose node is at rest, or that nobody publishes (a saved Figure's), gets nothing more.
+        let of = waiter.signal.as_ref().filter(|_| !published).and_then(|(signal, _)| publisher(signal, live, viewers));
+        let rest = !published && match of {
+            Some(row) => row["phase"] == "idle",
+            None => waiter.signal.as_ref().is_some_and(|(signal, _)| runtime.signals().iter().filter(|held| &*held.signal == signal.as_str()).all(|held| held.sealed)),
+        };
+        if !met && current && !rest && now < waiter.until { return true; }
+        let mut report = json!({"timed_out": !met && current && !rest,
             "reached": met && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, until)))});
         if waiter.signal.is_some() { report["newest"] = json!(newest.as_ref().map(publication)); }
         if waiter.panel.is_some() { report["frame_sequence"] = json!(sequence); }
         if waiter.node.is_some() { report["still_current"] = json!(current); }
-        if let Some(run) = run.or(rest.map(|row| &row["run"])) { report["run"] = run.clone(); }
+        if let Some(run) = run.or(of.filter(|_| rest).map(|row| &row["run"])) { report["run"] = run.clone(); }
         let _ = waiter.reply.send(Ok(ToolOutput { json: report, png: None }));
         false
     });
@@ -439,6 +457,8 @@ pub fn list_signals(runtime: &Runtime, params: &Value) -> Result<Value, String> 
 }
 
 fn no_signal(named: &str) -> String { format!("No signal {named:?} (list_signals names the signals)") }
+fn no_panel(named: &str) -> String { format!("No panel {named:?}") }
+fn no_node(named: &str) -> String { format!("No logic node {named:?}") }
 
 pub use zlc_plot::host::png;
 
@@ -531,10 +551,18 @@ mod tests {
         }
     }
 
+    /// As the program knows it by its bindings: here by the rows of the board.
+    fn holds(live: &Value, viewers: &[(String, &Value)], window: Option<&str>, panel: &str) -> bool {
+        panels(window.map_or(live, |window| viewers.iter().find(|(open, _)| open == window).unwrap().1)).iter().any(|row| row["id"] == panel)
+    }
+
     fn ask(params: Value, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
         let (reply, answers) = mpsc::channel();
-        let held = |window: Option<&str>, panel: &str| panels(window.map_or(live, |window| viewers.iter().find(|(open, _)| open == window).unwrap().1)).iter().any(|row| row["id"] == panel);
-        (waiter(&RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers, held, runtime), answers)
+        (waiter(&RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers, |window, panel| holds(live, viewers, window, panel), runtime), answers)
+    }
+
+    fn check(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
+        check_waiters(live, viewers, |window, panel| holds(live, viewers, window, panel), runtime, waiters, now);
     }
 
     /// A wait is on the board that holds what it names, and no other's state answers it: a live node's run is not
@@ -550,20 +578,20 @@ mod tests {
         let (frame, drawn) = ask(json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)], &runtime);
         let (gone, closed) = ask(json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)], &runtime);
         let (mut waiters, mut second) = (vec![run.unwrap(), frame.unwrap()], vec![gone.unwrap()]);
-        check_waiters(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
+        check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
         assert_eq!(waiters.len(), 2, "neither the run nor the picture has moved on");
         figure["panels"][0]["frame"] = json!({"sequence": 4});
-        check_waiters(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
+        check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
         let answer = drawn.try_recv().unwrap().unwrap().json;
         assert_eq!(answer, json!({"timed_out": false, "reached": true, "frame_sequence": 4}), "it says what was waited for");
         assert!(ran.try_recv().is_err());
         live["logic"][0]["run"] = json!({"run": "camera#1", "state": "completed"});
-        check_waiters(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
+        check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
         let answer = ran.try_recv().unwrap().unwrap().json;
         assert_eq!((&answer["reached"], &answer["still_current"], &answer["run"]["state"]), (&json!(true), &json!(true), &json!("completed")));
         assert!(waiters.is_empty());
         // A Viewer that closes answers the waits on it.
-        check_waiters(&live, &[], &runtime, &mut second, now);
+        check(&live, &[], &runtime, &mut second, now);
         assert_eq!(closed.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
         // What no board has is refused, as get_state refuses it.
         for (params, refused) in [(json!({"panel": "panel-9"}), "No panel \"panel-9\""), (json!({"node": "gone"}), "No logic node \"gone\""),
@@ -578,10 +606,10 @@ mod tests {
         live["logic"][0]["run"] = json!({"run": "camera#2", "state": "stopping", "ready": true});
         let (ready, answer) = ask(json!({"node": "camera", "until": "ready"}), &live, &[], &runtime);
         let mut waiters = vec![ready.unwrap()];
-        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        check(&live, &[], &runtime, &mut waiters, now);
         assert!(answer.try_recv().is_err());
         live["logic"][0]["run"]["state"] = json!("stopped");
-        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        check(&live, &[], &runtime, &mut waiters, now);
         assert_eq!(answer.try_recv().unwrap().unwrap().json["reached"], false);
     }
 
@@ -615,10 +643,10 @@ mod tests {
         let (runtime, now) = (Runtime::new(), Instant::now());
         let (wait, drawn) = ask(json!({"panel": "panel-3"}), &live, &[], &runtime);
         let mut waiters = vec![wait.unwrap()];
-        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        check(&live, &[], &runtime, &mut waiters, now);
         assert!(drawn.try_recv().is_err());
         live["panels"].as_array_mut().unwrap().push(json!({"id": "panel-3", "frame": {"sequence": 1}}));
-        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        check(&live, &[], &runtime, &mut waiters, now);
         assert_eq!(drawn.try_recv().unwrap().unwrap().json["reached"], true);
     }
 
@@ -628,15 +656,9 @@ mod tests {
     fn a_wait_for_data_is_for_data_to_come() {
         const FRAMES: &str = "@logic/camera/frames";
         let runtime = Runtime::new();
-        let (one, value) = (Domain::new(vec![1], vec![], vec![]).unwrap(), Axis::new("zlc_data.scalar".into(), "value".into(), "scalar".into(),
-            Coordinates::Numeric(OwnedBuffer::from_vec(vec![0_i64]).into()), None, None, None, None).unwrap());
-        let schema = DatasetSchema::new(one.clone(), one, Domain::dense(vec![1], vec![value]).unwrap(),
-            ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+        let schema = scalar();
         let begin = || runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
-        let shot = |run: &Generation, ordinal: u64| {
-            let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![1.0_f64]).into(), Validity::Uniform(true), None).unwrap();
-            runtime.commit(run, &Bundle { inputs: vec![Input::Event { signal: FRAMES.into(), ordinal, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
-        };
+        let shot = |run: &Generation, ordinal: u64| commit(&runtime, run, FRAMES, &schema, ordinal);
         let camera = |phase: &str, run: Value| json!({"panels": [], "logic": [{"node_id": "camera", "phase": phase, "run": run, "outputs": [{"signal": FRAMES}]}]});
         let mut waiters = Vec::new();
         let wait = |waiters: &mut Vec<Waiter>, live: &Value, params: Value| { let (wait, answer) = ask(params, live, &[], &runtime); waiters.push(wait.unwrap()); answer };
@@ -644,32 +666,32 @@ mod tests {
         let live = camera("waiting", Value::Null);
         let first = wait(&mut waiters, &live, json!({"signal": FRAMES}));
         let run = begin();
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         assert!(first.try_recv().is_err(), "it has published nothing");
         shot(&run, 0);
         let live = camera("running", json!({"run": "camera#1", "state": "running"}));
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         let answer = first.try_recv().unwrap().unwrap().json;
         assert_eq!((&answer["reached"], &answer["newest"]["ordinal"], answer.get("run")), (&json!(true), &json!(0), None));
         // It has data now; the run ends without more.
         let more = wait(&mut waiters, &live, json!({"signal": FRAMES}));
         runtime.seal(&run, json!({})).unwrap();
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         assert!(more.try_recv().is_err());
         let live = camera("idle", json!({"run": "camera#1", "state": "failed", "error": "unplugged"}));
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         let answer = more.try_recv().unwrap().unwrap().json;
         assert_eq!((&answer["reached"], &answer["timed_out"], &answer["run"]["error"]), (&json!(false), &json!(false), &json!("unplugged")));
         // Started again: the ended run's data, still shown, are not what comes.
         let live = camera("waiting", json!({"run": "camera#1", "state": "failed"}));
         let (again, short) = (wait(&mut waiters, &live, json!({"signal": FRAMES})), wait(&mut waiters, &live, json!({"signal": FRAMES, "timeout_seconds": 0.5})));
         let next = begin();
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         assert!(again.try_recv().is_err() && short.try_recv().is_err(), "a run just begun has no data");
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now() + Duration::from_secs(1));
+        check(&live, &[], &runtime, &mut waiters, Instant::now() + Duration::from_secs(1));
         assert_eq!((short.try_recv().unwrap().unwrap().json, again.try_recv().is_err()), (json!({"timed_out": true, "reached": false, "newest": null}), true));
         shot(&next, 0);
-        check_waiters(&live, &[], &runtime, &mut waiters, Instant::now());
+        check(&live, &[], &runtime, &mut waiters, Instant::now());
         assert_eq!(again.try_recv().unwrap().unwrap().json["reached"], true);
         assert!(ask(json!({"signal": "@logic/gone/frames"}), &live, &[], &runtime).0.err().unwrap().contains("list_signals"));
         // A panel's region just drawn: what it publishes is known before its first; what its board keeps back is none.
@@ -680,6 +702,50 @@ mod tests {
             assert!(ask(json!({"signal": "@logic/panel-1/roi_frame"}), live, viewers, &runtime).0.is_ok());
             assert!(ask(json!({"signal": "@logic/panel-1/roi_sum"}), live, viewers, &runtime).0.is_err());
         }
+    }
+
+    /// A wait on what is taken away is answered as whoever names it now is, not by its time running out; a signal that
+    /// nobody publishes (an opened Figure's) gets nothing more.
+    #[test]
+    fn a_wait_ends_with_what_it_is_on() {
+        const REGION: &str = "@logic/panel-1/roi_frame";
+        let (runtime, now) = (Runtime::new(), Instant::now());
+        let mut live = json!({"panels": [{"id": "panel-1"}], "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": REGION, "published": true}]}}]},
+            "logic": [{"node_id": "camera", "phase": "running", "run": {"run": "camera#1", "state": "running"}, "outputs": []}]});
+        let mut waits = Vec::new();
+        let answers = [json!({"panel": "panel-1"}), json!({"node": "camera"}), json!({"signal": REGION})].map(|params| {
+            let (wait, answer) = ask(params, &live, &[], &runtime);
+            waits.push(wait.unwrap());
+            answer
+        });
+        check(&live, &[], &runtime, &mut waits, now);
+        assert_eq!(waits.len(), 3);
+        for section in ["panels", "logic"] { live[section] = json!([]); }
+        live["board"]["panels"] = json!([]);
+        check(&live, &[], &runtime, &mut waits, now);
+        assert_eq!(answers.map(|answer| answer.try_recv().unwrap().unwrap_err()),
+                   [r#"No panel "panel-1""#, r#"No logic node "camera""#, r#"No signal "@logic/panel-1/roi_frame" (list_signals names the signals)"#]);
+        let schema = scalar();
+        let figure = runtime.begin("figure", vec![Declaration { signal: "@figure/1/data".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        commit(&runtime, &figure, "@figure/1/data", &schema, 0);
+        runtime.seal(&figure, json!({})).unwrap();
+        let (wait, answer) = ask(json!({"signal": "@figure/1/data"}), &live, &[], &runtime);
+        check(&live, &[], &runtime, &mut vec![wait.unwrap()], now);
+        let answer = answer.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["timed_out"], &answer["newest"]["ordinal"]), (&json!(false), &json!(false), &json!(0)));
+    }
+
+    /// One number, valid or not.
+    fn scalar() -> Arc<DatasetSchema> {
+        let (one, value) = (Domain::new(vec![1], vec![], vec![]).unwrap(), Axis::new("zlc_data.scalar".into(), "value".into(), "scalar".into(),
+            Coordinates::Numeric(OwnedBuffer::from_vec(vec![0_i64]).into()), None, None, None, None).unwrap());
+        DatasetSchema::new(one.clone(), one, Domain::dense(vec![1], vec![value]).unwrap(),
+            ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap()
+    }
+
+    fn commit(runtime: &Runtime, run: &Generation, signal: &str, schema: &Arc<DatasetSchema>, ordinal: u64) {
+        let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![1.0_f64]).into(), Validity::Uniform(true), None).unwrap();
+        runtime.commit(run, &Bundle { inputs: vec![Input::Event { signal: signal.into(), ordinal, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
     }
 
     /// A panel command answers with what its panels are now, not with their forms.
