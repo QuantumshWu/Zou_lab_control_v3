@@ -66,15 +66,15 @@ impl Logic {
     /// A processor of `type_id` on `viewer`: refused unless its declaration says it can run on saved data.
     fn added(&self, viewer: u32, params: &Value) -> Result<Value, String> {
         let type_id = params["type_id"].as_str().ok_or("type_id is required")?;
-        let kind = self.workbench.catalog().get(type_id).filter(|item| item.pure_processor())
-            .ok_or_else(|| format!("{type_id} needs more than a dataset: a Figure Viewer runs only processors with no devices, files or resources"))?;
+        let kind = self.workbench.node_type(type_id)?;
+        if !kind.pure_processor() { return Err(format!("{type_id} needs more than a dataset: a Figure Viewer runs only processors with no devices, files or resources")); }
         let number = (1..).find(|number| !self.workbench.has_node(&node_id(viewer, type_id, *number))).expect("a free id");
-        let name = if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) };
+        let name = params["name"].as_str().map(str::to_owned).unwrap_or_else(|| if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) });
         Ok(json!({"type_id": type_id, "node_id": node_id(viewer, type_id, number), "name": name, "source_signal": params["source_signal"],
                   "values": params.get("values").cloned().unwrap_or_else(|| json!({})), "auto_preview": false}))
     }
 
-    /// One catalogue command from the Viewer's page; its answer is in `take_replies`, now or later.
+    /// One catalogue command from the Viewer's page or a client; its answer is in `take_replies`, now or later.
     pub fn command(&mut self, viewer: u32, name: &str, params: &Value, origin: &Origin, request: u64, scope: &mut Scope) {
         let params = if name == "add_node" {
             match self.added(viewer, params) { Ok(params) => params, Err(error) => { self.refused.push((request, Err(error))); return; } }

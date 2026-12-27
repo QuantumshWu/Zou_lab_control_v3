@@ -156,6 +156,11 @@ fn viewer_offers(number: u32, archive: Option<&archive::MountedArchive>, manual:
         || manual.iter().any(|(applied, _)| applied == signal)
 }
 
+/// The open Viewer whose data `signal` is: a panel or a node of it is made there.
+fn viewer_of_signal(viewers: &BTreeMap<u32, Viewer>, signal: &str) -> Option<u32> {
+    viewers.iter().find(|(number, viewer)| !viewer.closing && viewer_offers(**number, viewer.archive.as_deref(), &viewer.drafts.offered(), signal)).map(|(number, _)| *number)
+}
+
 /// Where a Figure Viewer's file dialogs start without a Figure: today's folder, made as v2's viewer makes it.
 fn viewer_folder(workspace: &zlc_workbench::Workspace) -> PathBuf { workspace.day_folder().unwrap_or_else(|_| workspace.data()) }
 
@@ -1260,11 +1265,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             });
                         }
                     }
-                    // A node of a Figure Viewer is its Viewer's: from its window, or named (MCP).
+                    // A node of a Figure Viewer is its Viewer's: from its window, named, or added to a signal of it (MCP).
                     if viewer_logic::COMMANDS.contains(&action.as_str()) {
                         let viewer_number = match &from {
                             Some(windows::Kind::FigureViewer(number)) => Some(*number),
-                            _ => command["node"].as_str().and_then(panels::viewer_of),
+                            _ => command["node"].as_str().and_then(panels::viewer_of)
+                                .or_else(|| command["source_signal"].as_str().filter(|_| action == "add_node").and_then(|signal| viewer_of_signal(&viewers, signal))),
                         };
                         if let Some(number) = viewer_number {
                             let viewer = viewers.get_mut(&number).filter(|viewer| !viewer.closing).ok_or_else(|| format!("FigureViewer {number} is not open"))?;
@@ -1313,8 +1319,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let document: u32 = match &from {
                         Some(windows::Kind::FigureViewer(number)) => *number,
                         _ => command["panel"].as_str().and_then(panels::viewer_of)
-                            .or_else(|| command["signal"].as_str().filter(|_| action == "add_panel").and_then(|signal| viewers.iter()
-                                .find(|(number, viewer)| viewer.archive.as_ref().is_some_and(|archive| archive.offers(signal, **number))).map(|(number, _)| *number)))
+                            .or_else(|| command["signal"].as_str().filter(|_| action == "add_panel").and_then(|signal| viewer_of_signal(&viewers, signal)))
                             .or_else(|| command["window"].as_str().filter(|_| action == "open").and_then(windows::Kind::parse)
                                 .and_then(|kind| if let windows::Kind::FigureViewer(number) = kind { Some(number) } else { None }))
                             .unwrap_or(0),

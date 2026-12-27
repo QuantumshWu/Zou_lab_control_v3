@@ -342,7 +342,8 @@ impl Workbench {
     fn node_mut(&mut self, id: &str) -> Result<&mut Node, String> { self.nodes.iter_mut().find(|node| node.id == id).ok_or_else(|| format!("No logic node {id:?}")) }
     pub(crate) fn run(&self, id: &str) -> Option<&Run> { self.runs.iter().find(|run| run.id == id) }
     pub(crate) fn run_mut(&mut self, id: &str) -> Option<&mut Run> { self.runs.iter_mut().find(|run| run.id == id) }
-    fn node_type(&self, type_id: &str) -> Result<TypeDescriptor, String> {
+    /// The type a node is made of, or why there is none.
+    pub fn node_type(&self, type_id: &str) -> Result<TypeDescriptor, String> {
         self.catalog.get(type_id).filter(|item| !item.is_device()).cloned().ok_or_else(|| format!("No logic node type {type_id:?} is installed"))
     }
 

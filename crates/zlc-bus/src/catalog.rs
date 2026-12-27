@@ -646,7 +646,7 @@ pub struct ShareDecide {
     pub allow: bool,
 }
 
-/// Add a stopped logic node to the board.
+/// Add a stopped logic node to the board, or a processor to an opened Figure.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddNode {
@@ -654,12 +654,18 @@ pub struct AddNode {
     pub type_id: String,
     /// Minted from the type when omitted (occupancy, occupancy2, ...).
     pub node_id: Option<String>,
+    /// What the window calls it (the type's label when omitted).
     pub name: Option<String>,
+    /// Authoring values by field name (list_plugins {type_id}: parameters); the others keep their defaults.
     pub values: Option<Map<String, Value>>,
+    /// The signal it reads (list_signals). One of an opened Figure's (@figure/...) makes it that Figure Viewer's,
+    /// which runs only processors that need nothing but data.
     pub source_signal: Option<String>,
     /// Device argument -> device instance id.
     pub device_keys: Option<Map<String, Value>>,
+    /// Its input files by name: a path, or a list of {path, frames} for frame claims.
     pub artifact_inputs: Option<Map<String, Value>>,
+    /// Whether Start opens the node's declared preview panels.
     pub auto_preview: Option<bool>,
 }
 

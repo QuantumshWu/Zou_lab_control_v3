@@ -237,8 +237,9 @@ in their folder (`pulses/`).
 `save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its
 Figure archive (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is
 refused, naming it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`)
-writes its held snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document and
-panels; `list_signals`: its datasets, `@figure/...`; how the data was taken is in the file, `read_file`).
+writes its held snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document,
+panels and nodes; `list_signals`: its datasets, `@figure/...`; how the data was taken is in the file, `read_file`).
+`add_panel` and `add_node` on one of those signals make a panel or a processor of that window.
 
 `read_signal {signal}` reads a published signal's numbers as a table, a page at a time: each of `rows` has its
 `coordinates` on the `row_axes`, and its `values` (and their `sigma`, where there is one) run along `columns`. A null is
