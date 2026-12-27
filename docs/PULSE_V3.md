@@ -154,6 +154,12 @@ came out (`Editor::take_settled`): `pulse_fire` `{command_id, until_stop}`,
 
 ## What became of a FIRE
 
+One place looks at the board: the device (`PulseStreamer`), from when a FIRE is sent
+until the board itself says that it plays no more. A line that fails ends no look, nor
+does a SAFE that does not reach the board: that it cannot be read is told once, and it
+is read again. How a FIRE ended is told only of one that was seen to play. Every other
+layer passes on what the device says, and none takes what it could not learn for an end.
+
 The board itself follows every FIRE it sends to its end, and keeps what became of
 the last one (`Board::last_fire`: playing, its report, or made safe). A FIRE is one
 from when it is sent: it has a number of its own then (`Fired::number`), and its
@@ -196,8 +202,8 @@ and says so where it did not.
   that run; the operator's need it free of other runs.
 - On connect the host registers the board's SAFE as Stop all's safe action for
   output `pulse-streamer`; disconnect unregisters it. `pulse_stop` and `stop_all`
-  run `PulseStreamer::safe` (stop observer, `CMD_SAFE`, verified readback) before the
-  result is reported; no run in the way refuses `stop_all`, which stops the runs too.
+  run `PulseStreamer::safe` (stop observer, `CMD_SAFE`, verified readback; the board is
+  looked at again where that fails) before the result is reported; no run in the way refuses `stop_all`, which stops the runs too.
 - Stop is sticky exactly as in v2: a FIRE still being prepared (Config reread,
   compile, reload) when a Stop arrives is refused instead of being sent after it.
 - Editing, validating, saving and previewing are never blocked: they cannot move

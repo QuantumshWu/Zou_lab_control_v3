@@ -13,8 +13,11 @@ use zlc_pulse::run::{ScanRows, describe_document, describe_sequence, done_json, 
 use zlc_pulse::compile::compile_sequence;
 use zlc_pulse::device::DoneReport;
 use zlc_pulse::json::Json;
-use zlc_pulse::transport::{Event, MemoryRegisterTransport, RegisterTransport};
-use zlc_pulse::wire::{CMD_FIRE, CMD_SAFE, STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
+use zlc_pulse::transport::{Event, MemoryRegisterTransport};
+use zlc_pulse::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLOW};
+
+mod line;
+use line::Line;
 
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
@@ -161,28 +164,7 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     board.close().unwrap();
 }
 
-/// A board in memory with a line to it that fails as asked: a FIRE is carried out and its answer lost (`fire_lost`), a
-/// SAFE is not carried out (`safe_lost`), or waits for its turn (`safe_waits`).
-struct Line { board: MemoryRegisterTransport, fire_lost: AtomicBool, safe_lost: AtomicBool, safe_waits: Mutex<Option<Arc<Event>>> }
-
-impl RegisterTransport for Line {
-    fn start(&self) -> zlc_pulse::Result<()> { self.board.start() }
-    fn close(&self) -> zlc_pulse::Result<()> { self.board.close() }
-    fn write_words(&self, rows: &[(u32, u32)], stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<()> { self.board.write_words(rows, stop, deadline) }
-    fn read_words(&self, offset: u32, count: u32, stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<Vec<u32>> { self.board.read_words(offset, count, stop, deadline) }
-    fn command(&self, code: u32, id: u32, runs: u32, scans: u32, stop: Option<&Event>, deadline: Option<Instant>) -> zlc_pulse::Result<(u32, u32)> {
-        let lost = |word: &str| Err(zlc_pulse::Error::new(zlc_pulse::Kind::Timeout, format!("{word} was not answered")));
-        if code == CMD_SAFE {
-            let turn = self.safe_waits.lock().unwrap().clone();
-            if let Some(turn) = turn { turn.wait(None); }
-            if self.safe_lost.load(Ordering::SeqCst) { return lost("SAFE"); }
-        }
-        let answer = self.board.command(code, id, runs, scans, stop, deadline);
-        if code == CMD_FIRE && self.fire_lost.load(Ordering::SeqCst) { lost("FIRE") } else { answer }
-    }
-}
-
-/// That board on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it that can be
+/// A board in memory behind a [`Line`] on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it that can be
 /// cut: its port, and the cut, of the one connection that comes from an address or of everything. Of the server's answers
 /// the first with `lost` in it does not arrive: its connection ends instead.
 fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::remote::PulseRemoteServer, u16, impl Fn(Option<SocketAddr>)) {
@@ -191,8 +173,7 @@ fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::rem
     let found = zlc_pulse::wire::load_streamer_config(None).unwrap();
     let config = zlc_pulse::wire::require_streamer_config(found.source.as_ref().unwrap()).unwrap();
     let target = zlc_pulse::manifest::target_from_config(&config, None, None).unwrap();
-    let line = Arc::new(Line { board: MemoryRegisterTransport::new(&config.params, plays, false).unwrap(), fire_lost: AtomicBool::new(false),
-                               safe_lost: AtomicBool::new(false), safe_waits: Mutex::new(None) });
+    let line = Arc::new(Line::new(MemoryRegisterTransport::new(&config.params, plays, false).unwrap()));
     let streamer = zlc_pulse::device::PulseStreamer::new(line.clone(), config.params, config.clock_hz, target).unwrap();
     streamer.open().unwrap();
     let mut server = zlc_pulse::remote::PulseRemoteServer::bind("127.0.0.1:0", streamer, false).unwrap();

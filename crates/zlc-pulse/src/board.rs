@@ -137,7 +137,7 @@ impl VirtualBoard {
     fn wait_done(&self, command_id: Option<u32>) -> Result<Option<DoneReport>> {
         let playback = guard(&self.playback).clone();
         let Some(report) = self.streamer.wait_done(None, command_id)? else { return Ok(None) };
-        let Some(Playback { finished, error, .. }) = playback else { return Ok(Some(report)) };
+        let Some(Playback { finished, error, .. }) = playback.filter(|_| report.ended()) else { return Ok(Some(report)) };
         // The next FIRE needs its thread gone, too.
         finished.wait(None);
         // Its status says only that the world failed it.
