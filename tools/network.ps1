@@ -108,10 +108,10 @@ function Test-ZlcNoProxy([Uri]$Url, [string]$Rules) {
 }
 
 # Pure policy resolver: tests supply all settings and a fake system resolver.
-function Resolve-ZlcProxyPolicy([Uri]$Url, [bool]$GitConfigured, [string]$GitProxy,
+function Resolve-ZlcProxyPolicy([Uri]$Url, [System.Collections.IDictionary]$GitPolicy,
     [System.Collections.IDictionary]$Environment, [scriptblock]$SystemProxy) {
     if (Test-ZlcNoProxy $Url $Environment['NO_PROXY']) { return @{ Source = 'NO_PROXY'; Address = ''; InjectGit = $false } }
-    if ($GitConfigured) { return @{ Source = 'git configuration'; Address = $GitProxy; InjectGit = $false } }
+    if ($GitPolicy.Configured) { return @{ Source = $GitPolicy.Source; Address = $GitPolicy.Address; InjectGit = $false } }
     $names = if ($Url.Scheme -eq 'https') { @('HTTPS_PROXY', 'ALL_PROXY') } else { @('HTTP_PROXY', 'ALL_PROXY') }
     foreach ($name in $names) {
         if ($Environment[$name]) { return @{ Source = $name; Address = [string]$Environment[$name]; InjectGit = $false } }
@@ -156,7 +156,7 @@ function Get-ZlcProxyPolicy([string]$Url, [string]$Git, [string]$RemoteName = ''
     $gitPolicy = Get-ZlcGitProxy $target $Git $RemoteName
     $environment = @{}
     foreach ($name in @('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY')) { $environment[$name] = [Environment]::GetEnvironmentVariable($name) }
-    $policy = Resolve-ZlcProxyPolicy $target $gitPolicy.Configured $gitPolicy.Address $environment {
+    Resolve-ZlcProxyPolicy $target $gitPolicy $environment {
         param($destination)
         $proxy = [Net.WebRequest]::GetSystemWebProxy()
         if ($proxy -and -not $proxy.IsBypassed($destination)) {
@@ -165,8 +165,6 @@ function Get-ZlcProxyPolicy([string]$Url, [string]$Git, [string]$RemoteName = ''
         }
         ''
     }
-    if ($policy.Source -eq 'git configuration') { $policy.Source = $gitPolicy.Source }
-    $policy
 }
 
 function Add-ZlcGitProxyEnvironment([System.Collections.IDictionary]$Environment, $Policy) {
