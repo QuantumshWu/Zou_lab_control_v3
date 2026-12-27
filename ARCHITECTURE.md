@@ -171,8 +171,8 @@ equal clients of the same catalogue ([workbench commands](docs/WORKBENCH_COMMAND
 [pulse](docs/PULSE_V3.md), [MCP](docs/MCP_V2_PARITY.md)). A run claims the devices
 it uses; claimed fields are protected, and Stop drives outputs to their safe state.
 An AI client's come through the program's door, a named pipe open to this Windows user
-on this computer (`crates/zlc-bus/src/door.rs`); a program started read-only carries out
-only the reading ones.
+on this computer (`crates/zlc-bus/src/door.rs`); while the operator lets AI clients only
+look, the program carries out only the reading ones.
 
 ## Devices across computers
 

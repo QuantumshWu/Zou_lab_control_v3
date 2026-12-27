@@ -65,7 +65,7 @@ v2, with the reason).
 | Loopback only, bearer token, any `Origin` refused. | A named pipe for this Windows user on this computer: no port, no token, and no browser reaches it. | different |
 | `allow_control` (default on): off offers only read tools. | The operator's switch at the running window (Devices, AI clients; `--mcp-read-only` starts it off): the tools that change something are listed and refused, saying why; `list_experiments` says what clients may do. | different: the list of tools is the same whichever program runs |
 | Remote file access confined to the workspace, `.mcp` excluded. | `list_files`/`read_file` confined to the workspace; relative paths of every remote command resolve against the workspace root; absolute command paths are accepted as the window's file dialogs accept them. | different for command paths (typed readers only; nothing returns arbitrary file content) |
-| GUI owner 5 s answer limit. | A call is answered when it has settled, however long that takes: how long to wait is the client's. `list_experiments` answers meanwhile. | different: v3's turn does not block on device work |
+| GUI owner 5 s answer limit. | A call is answered by how it came out ([workbench commands](WORKBENCH_COMMANDS.md) §1); a Start, a board or devices still going on after 30 s are answered so, with `timed_out: true`. `list_experiments` answers meanwhile. | different: v3's turn does not block on device work |
 
 Replies made usable on the way (found by the end-to-end check): `get_fit` answers with the fit table itself
 (it was a panel summary with the table under `result`); panel commands answer with the row of the panel they

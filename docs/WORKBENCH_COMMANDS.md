@@ -106,11 +106,11 @@ opens the Figure in a new window; `open {path, window}` replaces that window's F
 (as its File field does); the live board, its camera and its runs go on. A command
 naming a `figure-<n>-<k>` panel, or `add_panel` of a viewer's signal, acts on that
 viewer; a panel cannot be bound to another document's signal. A viewer also runs
-processors on its data: `add_node {type_id, source_signal}`, `edit_node`, `start_node`,
-`stop_node`, `remove_node` from its window (or naming a node `figure-<n>-<type>`) act on
-that viewer's own workbench, whose rows are its `logic` and whose offered types are the
-processors whose declaration needs no device, file or workspace resource (its window's Add
-list; `add_node` from a remote client is the live board's). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
+processors on its data: `add_node {type_id, source_signal}` of one of its signals, and
+`edit_node`, `start_node`, `stop_node`, `remove_node` of one of its nodes
+(`figure-<n>-<type>`), act on that viewer's own workbench, whose rows are its `logic` and
+whose offered types are the processors whose declaration needs no device, file or workspace
+resource (its window's Add list). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
 `signals`; closing the window, or opening another Figure in it, removes the nodes and
 their signals. A run there is of the data that stands: started while a processor its source
 comes through is at work, it waits for that one, and then for what a panel makes of its
