@@ -100,7 +100,7 @@ cycles (0 = until stopped). A blank exposure or ROI field keeps the camera's cur
 It arms the camera and reports `ready`; the triggers come from the Pulse: a run that goes on while its output has no
 `shape` gets none. For a finite manual capture, open
 the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`,
-`pulse_fire`. Then `wait {node, until: "terminal"}` and `pulse_stop` if the pulse repeats forever.
+`pulse_fire`. Then `wait {node}`, and `pulse_stop` if the pulse repeats forever.
 
 Calibration and Seamless Scan run their own acquisition and Pulse: start them once, not the camera by hand.
 Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
@@ -281,8 +281,10 @@ real atom survival.
 
 ## errors
 
-A refused command answers an error saying why; nothing changed. Unknown fields or values: read that row's
-form (`get_state {node}`, `{device}` or `{panel}`). Issues and run errors name fields by their labels on screen.
+A command that is refused changes nothing, and its error says why. One whose work fails on the way (a Start,
+`apply_devices` with a device that does not open) answers an error too: `get_state` shows how the rest stands.
+Unknown fields or values: read that row's form (`get_state {node}`, `{device}` or `{panel}`). Issues and run
+errors name fields by their labels on screen.
 
 A node's row: `phase` (idle, following, waiting, starting, running, stopping, removing), `state`/`status`
 (the window's words), `issues` (what blocks Start), `run` (state, ready, progress, request, error,
@@ -290,10 +292,12 @@ directory, artifacts). `start_node` on a running node restarts it; `edit_node` w
 draft (`edited` is true), `revert_node` puts the running configuration back. `stop_node` and `stop_all` are
 never refused.
 
-`wait {node, until, run?}` answers with `reached` and the run row; a request answers a ready or terminal wait
-early (`reached: false`). `wait {signal}` is for data newer than the signal has when it is asked, also of a run still
-to start; with the node that publishes it at rest it answers at once (`reached: false`, and that node's run).
-`timed_out` only ends the watching, never the run. `batch` stops at an error, a
-refusal, an unmet `expect`, a timed-out or unmatched wait, or a run that stopped or failed; what ran stays
-done. `list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and
+A wait ends in one of three ways: `reached`; `reached: false` at once, when what it is for can come no more; or
+`timed_out`, which ends the watching, never the run. `wait {node, until, run?}` is for its run to have completed
+(`until: "ready"`: to be ready; `"request"`: to ask the operator) and answers with the run's row: one that failed,
+was stopped or asks something has not completed. `wait {signal}` is for data newer than the signal has when it is
+asked, also of a run still to start; with the node that publishes it at rest none comes. `batch` stops at an
+error, an unmet `expect`, or a wait that has not reached what it is for; what ran stays done.
+
+`list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and
 `seconds_since_answer` since it last answered one.

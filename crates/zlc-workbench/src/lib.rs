@@ -939,18 +939,6 @@ impl Workbench {
 
     /// The record an outside driver keeps of the devices it holds (see [`DeviceUsers`]).
     pub fn device_users(&self) -> DeviceUsers { self.device_users.clone() }
-
-    /// A node's run, when it has reached `until` (`ready`, `terminal`, `request`).
-    pub fn wait_reached(&self, node: &str, until: &str) -> Option<Value> {
-        let node = self.node(node)?;
-        let run = node.run.as_deref().and_then(|run| self.run(run))?;
-        let reached = match until {
-            "ready" => run.ready || run.terminal(),
-            "request" => run.request.is_some() || run.terminal(),
-            _ => run.terminal(),
-        };
-        reached.then(|| run.row())
-    }
 }
 
 #[cfg(test)]

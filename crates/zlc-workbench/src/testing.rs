@@ -370,7 +370,7 @@ mod tests {
         event(&mut workbench,progress(2), &mut host);
         assert_eq!(workbench.console_report.0, "seamless_scan: point 2/3");
         event(&mut workbench,Event::RunRequest { run: "seamless_scan#1".into(), request: json!({"request": "seamless_scan#1:1", "kind": "manual-axis", "title": "Move the knob"}) }, &mut host);
-        assert_eq!(workbench.wait_reached("seamless_scan", "request").unwrap()["request"]["kind"], "manual-axis");
+        assert_eq!(workbench.run("seamless_scan#1").unwrap().row()["request"]["kind"], "manual-axis");
         assert!(apply(&mut workbench, &mut host, "answer_request", json!({"node": "seamless_scan", "request": "old", "response": {}})).is_err());
         apply(&mut workbench, &mut host, "answer_request", json!({"node": "seamless_scan", "request": "seamless_scan#1:1", "response": {}})).unwrap();
         apply(&mut workbench, &mut host, "stop_node", json!({"node": "seamless_scan"})).unwrap();

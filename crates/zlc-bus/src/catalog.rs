@@ -4,6 +4,7 @@
 //! vocabulary.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use schemars::{JsonSchema, Schema, generate::SchemaSettings, transform::RecursiveTransform};
 use serde::de::DeserializeOwned;
@@ -129,6 +130,32 @@ impl JsonSchema for Quantity {
     }
 }
 
+/// The longest a wait may last, in seconds.
+pub const WAIT_SECONDS: f64 = 1800.0;
+
+/// How long a wait may last: 30 s when nothing is said.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Timeout(pub Duration);
+
+impl Default for Timeout { fn default() -> Self { Self(Duration::from_secs(30)) } }
+
+impl TryFrom<f64> for Timeout {
+    type Error = String;
+    fn try_from(seconds: f64) -> Result<Self, String> {
+        if (0.0..=WAIT_SECONDS).contains(&seconds) { Ok(Self(Duration::from_secs_f64(seconds))) } else { Err(format!("a wait is of 0 to {WAIT_SECONDS} s, not {seconds}")) }
+    }
+}
+
+impl JsonSchema for Timeout {
+    fn inline_schema() -> bool { true }
+    fn schema_name() -> std::borrow::Cow<'static, str> { "Timeout".into() }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let said = format!("At most this long, in seconds (default {}, at most {WAIT_SECONDS}).", Self::default().0.as_secs());
+        schemars::json_schema!({"type": "number", "minimum": 0, "maximum": WAIT_SECONDS, "description": said})
+    }
+}
+
 /// One step of a JSON path: an object key or a list index.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -147,8 +174,7 @@ pub struct WaitFor {
     /// The value the field must equal.
     #[schemars(extend("type" = ["number", "string", "boolean", "null"]))]
     pub equals: Value,
-    /// At most this long (default 30, at most 1800).
-    pub timeout_seconds: Option<f64>,
+    pub timeout_seconds: Option<Timeout>,
 }
 
 /// Already-decided commands, run in order.
@@ -415,19 +441,19 @@ pub struct Wait {
     /// Wait until this panel shows a frame newer than `after_sequence` (default: its current one).
     pub panel: Option<String>,
     pub after_sequence: Option<u64>,
-    /// Wait until this logic node's run reaches `until` (default terminal); an operator request
-    /// answers a ready or terminal wait early with reached false. Refused when it has no run and none was asked for.
+    /// Wait until this logic node's run is as `until` says. One that has ended otherwise, or asks the operator
+    /// something, answers at once with reached false. Refused when it has no run and none was asked for.
     pub node: Option<String>,
+    /// completed (default), ready, or request: it asks the operator.
     pub until: Option<RunMilestone>,
     /// Only this run of the node (e.g. "calibration#2"); refused once another run is the node's.
     pub run: Option<String>,
-    /// At most this long (default 30, at most 1800).
-    pub timeout_seconds: Option<f64>,
+    pub timeout_seconds: Option<Timeout>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum RunMilestone { Ready, Terminal, Request }
+pub enum RunMilestone { #[default] Completed, Ready, Request }
 
 // ---- Workbench (docs/WORKBENCH_COMMANDS.md §4) ----
 
@@ -882,9 +908,8 @@ pub struct PulseSchedule {
 #[serde(deny_unknown_fields)]
 pub struct PulseWait {
     /// The command_id pulse_run or pulse_fire answered: the board's last.
-    pub command_id: u64,
-    /// At most this long (at most 600; none: not at all). A run that watches the report (ctx.watch) gives none.
-    pub timeout_seconds: Option<f64>,
+    pub command_id: u32,
+    pub timeout_seconds: Option<Timeout>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1165,9 +1190,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("read_file", ReadFile, read, true,
         "A workspace file: text a page of bytes at a time, a PNG/JPEG as an image, a Figure archive (.npz) as a summary of its datasets, sections and members."),
     command!(Calls "wait_for", WaitFor, true,
-        "Re-read a read command until one field of its reply equals a value, at most timeout_seconds; answers matched or timed_out with the last reply."),
+        "Re-read a read command until one field of its reply equals a value: that reply as `result`, or the last one with timed_out."),
     command!(Calls "batch", Batch, false,
-        "Run already-decided commands in order (at most 16); stops at the first error, refusal, unmet wait or unmet expect; earlier effects stay."),
+        "Run already-decided commands in order (at most 16); stops at the first that is refused or fails, that timed_out, whose wait has not reached what it is for, or that is not as its `expect`; earlier effects stay."),
     command!("close_experiment", CloseExperiment, control, false,
         "Close the experiment as the window's close button does: stop every run, close the devices, end the program."),
     command!("show_window", ShowWindow, control, false,
@@ -1179,7 +1204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("get_fit", GetFit, read, false,
         "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
     command!("wait", Wait, read, true,
-        "Block until a node's run is ready or terminal (or asks the operator), a signal has newer data, or a panel shows a newer frame, at most timeout_seconds."),
+        "Wait until a node's run has completed (or is ready, or asks the operator), a signal has newer data, or a panel shows a newer frame: reached; or false at once when that can come no more; or timed_out."),
     command!("stop_all", Empty, control, false,
         "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Never refused."),
     command!("add_panel", AddPanel, control, false,
@@ -1369,7 +1394,7 @@ mod tests {
             ("stop_all", json!({})),
             ("edit_node", json!({"node": "occupancy", "values": {"model_kind": "default"}, "expected_draft_revision": 3})),
             ("answer_request", json!({"node": "calibration", "request": "calibration#1:1", "response": null})),
-            ("wait", json!({"node": "calibration", "until": "terminal"})),
+            ("wait", json!({"node": "calibration", "until": "completed"})),
             ("get_state", json!({"device": "rf", "sections": ["pulse", "stop_all"]})),
             ("read_signal", json!({"signal": "@logic/occupancy/counts", "dataset": true, "path": "data/counts.npz"})),
             ("device_query", json!({"device": "stage"})),
@@ -1390,6 +1415,15 @@ mod tests {
             ("get_state", json!({"sections": ["runs"]})),
         ];
         for (name, params) in bad { assert!(find(name).unwrap().validate(&params).is_err(), "{name} {params}"); }
+        // Every command that waits has one limit, and says it.
+        for (name, mut params) in [("wait", json!({"node": "n"})), ("wait_for", json!({"tool": "get_state", "path": [], "equals": 1})), ("pulse_wait_done", json!({"command_id": 1}))] {
+            assert_eq!(find(name).unwrap().tool()["inputSchema"]["properties"]["timeout_seconds"],
+                       json!({"type": ["number", "null"], "minimum": 0, "maximum": 1800.0, "description": "At most this long, in seconds (default 30, at most 1800)."}));
+            for (seconds, taken) in [(json!(0), true), (json!(1800), true), (Value::Null, true), (json!(1800.5), false), (json!(-1), false), (json!(1e300), false)] {
+                params["timeout_seconds"] = seconds.clone();
+                assert_eq!(find(name).unwrap().validate(&params).is_ok(), taken, "{name} {seconds}");
+            }
+        }
     }
 
     /// A client that makes its model's words of a schema drops what names no type, with its description, and takes

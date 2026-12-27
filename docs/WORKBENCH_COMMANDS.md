@@ -495,9 +495,9 @@ asks as the Edit page does, Overwrite sending `save_as {path, overwrite: true}`.
 without `overwrite: true` is refused naming every file there.
 
 ### 4.5 `wait` (extended)
-`wait {node, until: "ready" | "terminal" | "request", timeout_seconds}` answers when
-that node's run reaches it (immediately if it already has) with its `RunRow`; a run
-that ends before `ready` answers too. `wait {signal}` answers when the signal has data newer
+`wait {node, until: "completed" | "ready" | "request", timeout_seconds}` answers when
+that node's run reaches it (immediately if it already has) with its `RunRow`, and with
+`reached` false once it has ended otherwise or asks the operator. `wait {signal}` answers when the signal has data newer
 than when it was asked, of a run still to start too; once the node that publishes it is at
 rest it answers with `reached` false and that node's run. `wait {panel}` answers with a newer
 frame. A wait is on the board that has the panel and node it names, the live one or a Figure

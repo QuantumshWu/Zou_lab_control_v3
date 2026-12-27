@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::{GetState, ListSignals, StateSection};
+use zlc_bus::catalog::{GetState, ListSignals, RunMilestone, StateSection, Wait};
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows::{self, line};
@@ -31,9 +31,6 @@ pub struct RemoteCall { pub origin: Origin, pub name: String, pub params: Value,
 pub fn answered(name: &str, answer: &mpsc::Receiver<Result<ToolOutput, String>>) -> Result<ToolOutput, String> {
     answer.recv().unwrap_or_else(|_| Err(format!("{name} was dropped without an answer; whether it was done is not known: read the state before doing it again.")))
 }
-
-/// The longest a wait may watch (v2 `lab_wait`).
-pub const WAIT_SECONDS: f64 = 1800.0;
 
 /// `ending`: whether the instrument is closing.
 struct DesktopHost { send: Mutex<Box<dyn Fn(RemoteCall) -> Result<(), String> + Send>>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime }
@@ -306,7 +303,7 @@ pub fn settle(accepted: &Value, asked: &mut Asked) {
 /// `signal`: with its newest publication when the wait began; `run`: only that run of the node; `past`: the node's
 /// ended run when the wait began while a new one was still to start; `viewer`: the window of the Figure Viewer whose
 /// board holds the panel and the node, None for the live board.
-pub struct Waiter { viewer: Option<String>, signal: Option<(String, Option<PublicationKey>)>, panel: Option<(String, u64)>, node: Option<(String, String)>,
+pub struct Waiter { viewer: Option<String>, signal: Option<(String, Option<PublicationKey>)>, panel: Option<(String, u64)>, node: Option<(String, RunMilestone)>,
                     run: Option<String>, past: Option<Value>, pub until: Instant, reply: Reply }
 
 impl Waiter {
@@ -346,19 +343,24 @@ fn watched<'a>(accepted: &'a Value, waiter: &Waiter) -> Option<&'a Value> {
 
 fn terminal(run: &Value) -> bool { matches!(run["state"].as_str(), Some("completed" | "stopped" | "failed")) }
 
-/// Whether the run has reached `until` itself (not merely ended first); one that is stopping is not ready any more.
-fn reached(run: &Value, until: &str) -> bool {
-    match until { "ready" => run["ready"] == true && run["state"] == "running", "request" => run["request"].is_object(), _ => terminal(run) }
+/// Whether the run is as `until` says; one that is stopping is not ready any more.
+fn reached(run: &Value, until: RunMilestone) -> bool {
+    match until {
+        RunMilestone::Ready => run["ready"] == true && run["state"] == "running",
+        RunMilestone::Request => run["request"].is_object(),
+        RunMilestone::Completed => run["state"] == "completed",
+    }
 }
 
 /// Whether a node wait is answered now: reached, ended, or the run asks the operator (v2: a review
 /// releases the wait so it can be answered).
-fn settled(run: &Value, until: &str) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
+fn settled(run: &Value, until: RunMilestone) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
 
 /// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
 /// `held`: whether that board (a Viewer's by its window) holds a panel, drawn yet or not.
 pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], held: impl Fn(Option<&str>, &str) -> bool, runtime: &Runtime) -> Result<Waiter, String> {
-    let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
+    let asked: Wait = serde_json::from_value(call.params.clone()).map_err(|error| error.to_string())?;
+    let (panel, node) = (asked.panel.as_deref(), asked.node.as_deref());
     let holds = |window: Option<&str>, state: &Value| panel.is_none_or(|panel| held(window, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
     let (viewer, accepted) = if holds(None, live) { (None, live) } else {
         viewers.iter().find(|(window, state)| holds(Some(window), state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
@@ -369,15 +371,15 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
     };
     let panel = match panel {
         Some(panel) => {
-            let after = call.params["after_sequence"].as_u64().or_else(|| frame_sequence(accepted, panel)).unwrap_or(0);
+            let after = asked.after_sequence.or_else(|| frame_sequence(accepted, panel)).unwrap_or(0);
             Some((panel.to_owned(), after))
         }
         None => None,
     };
-    let signal = call.params["signal"].as_str().map(|signal| known(signal, live, viewers, runtime)
+    let signal = asked.signal.as_deref().map(|signal| known(signal, live, viewers, runtime)
         .then(|| (signal.to_owned(), runtime.newest(signal))).ok_or_else(|| no_signal(signal))).transpose()?;
-    let node = node.map(|node| (node.to_owned(), call.params["until"].as_str().unwrap_or("terminal").to_owned()));
-    let run = call.params["run"].as_str().map(str::to_owned);
+    let node = node.map(|node| (node.to_owned(), asked.until.unwrap_or_default()));
+    let run = asked.run;
     let mut past = None;
     if let Some((node, _)) = &node {
         let row = node_row(accepted, node).expect("the board that holds it");
@@ -393,8 +395,7 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
         }
     } else if run.is_some() { return Err("run names one run of node; give node too".into()); }
     if panel.is_none() && signal.is_none() && node.is_none() { return Err("wait needs node, signal and/or panel".into()); }
-    let seconds = call.params["timeout_seconds"].as_f64().unwrap_or(30.0).clamp(0.0, WAIT_SECONDS);
-    Ok(Waiter { viewer, signal, panel, node, run, past, until: Instant::now() + Duration::from_secs_f64(seconds), reply: call.reply.clone() })
+    Ok(Waiter { viewer, signal, panel, node, run, past, until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
 }
 
 /// Which publication of a signal it is, as read_signal names it.
@@ -426,7 +427,7 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], held: impl Fn(O
         let published = waiter.signal.as_ref().is_none_or(|(_, before)| newest.is_some() && newest != *before);
         let sequence = waiter.panel.as_ref().and_then(|(panel, _)| frame_sequence(accepted, panel));
         let drawn = waiter.panel.as_ref().is_none_or(|(_, after)| sequence.is_some_and(|now| now > *after));
-        let met = published && drawn && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, until)));
+        let met = published && drawn && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, *until)));
         // A signal whose node is at rest, or that nobody publishes (a saved Figure's), gets nothing more.
         let of = waiter.signal.as_ref().filter(|_| !published).and_then(|(signal, _)| publisher(signal, live, viewers));
         let rest = !published && match of {
@@ -435,7 +436,7 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], held: impl Fn(O
         };
         if !met && current && !rest && now < waiter.until { return true; }
         let mut report = json!({"timed_out": !met && current && !rest,
-            "reached": met && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, until)))});
+            "reached": met && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, *until)))});
         if waiter.signal.is_some() { report["newest"] = json!(newest.as_ref().map(publication)); }
         if waiter.panel.is_some() { report["frame_sequence"] = json!(sequence); }
         if waiter.node.is_some() { report["still_current"] = json!(current); }
@@ -481,6 +482,8 @@ pub use zlc_plot::host::png;
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use zlc_core::dataset::{DataBlock, Validity};
     use zlc_core::runtime::{Bundle, Declaration, Generation, Input, Storage};
@@ -628,6 +631,12 @@ mod tests {
         live["logic"][0]["run"]["state"] = json!("stopped");
         check(&live, &[], &runtime, &mut waiters, now);
         assert_eq!(answer.try_recv().unwrap().unwrap().json["reached"], false);
+        // Nor has one that failed completed.
+        live["logic"][0]["run"] = json!({"run": "camera#3", "state": "failed", "error": "unplugged"});
+        let (completed, answer) = ask(json!({"node": "camera"}), &live, &[], &runtime);
+        check(&live, &[], &runtime, &mut vec![completed.unwrap()], now);
+        let answer = answer.try_recv().unwrap().unwrap().json;
+        assert_eq!((&answer["reached"], &answer["timed_out"], &answer["run"]["error"]), (&json!(false), &json!(false), &json!("unplugged")));
     }
 
     /// What a client still asked of a Figure Viewer is answered when its window closes, and what it asked of its nodes when

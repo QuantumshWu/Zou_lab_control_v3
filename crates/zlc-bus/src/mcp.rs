@@ -185,8 +185,8 @@ fn serve(doors: &str, messages: impl BufRead, out: impl Write + Send + 'static) 
     Ok(())
 }
 
-/// The longest a call may take, in seconds, for a client that has a limit: a wait of 1800 s, and some.
-const CALL_SECONDS: u64 = 1860;
+/// The longest a call may take, in seconds, for a client that has a limit: the longest wait, and some.
+const CALL_SECONDS: u64 = catalog::WAIT_SECONDS as u64 + 60;
 
 /// How `client` is told of this program.
 pub fn client_config(client: &str) -> Result<String, String> {
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))), "No experiment 8 is running. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
         assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("may only look"));
         let steps = reply(&call(&entry, "batch", json!({"experiment": 9, "calls": [{"tool": "get_state"}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["bench"], "equals": "C:/other"}}, {"tool": "stop_all"}]})));
-        assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["matched"].clone()), (json!(2), json!(true)), "{steps}");
+        assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["timed_out"].clone()), (json!(2), json!(false)), "{steps}");
         let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
         assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use zlc_bus::catalog::PulseWait;
 use zlc_core::control::SafeActions;
 use zlc_plot::configuration::PlotLabels;
 use zlc_plot::configuration::resolve::Defaults;
@@ -697,7 +698,7 @@ impl PulseDesk {
     /// it (`_watch`) is answered at once -- the report if it is in, else not done -- and told once when that FIRE
     /// is over. Whoever waits is answered once it has played, or why it has not: at the latest after `timeout_seconds`.
     fn wait(&self, who: Who, board: Arc<Board>, command: Value, reply: Reply) {
-        let id = command["command_id"].as_u64().unwrap_or(0) as u32;
+        let PulseWait { command_id: id, timeout_seconds } = match serde_json::from_value(crate::remote::parameters(&command)) { Ok(asked) => asked, Err(error) => return reply(Err(error.to_string())) };
         if let (Who::Run { hosted, .. }, Some(watch)) = (&who, command["_watch"].as_str()) {
             let told = |report: zlc_pulse::Result<Option<zlc_pulse::device::DoneReport>>| report.map(|report| to_value(&done_json(report.as_ref()))).map_err(|error| error.message);
             let now = board.wait_report(id, Some(Duration::ZERO));
@@ -714,7 +715,7 @@ impl PulseDesk {
             });
             return;
         }
-        let timeout = Duration::from_secs_f64(command["timeout_seconds"].as_f64().unwrap_or(0.0).clamp(0.0, 600.0));
+        let timeout = timeout_seconds.unwrap_or_default().0;
         let _ = std::thread::Builder::new().name("zlc-pulse-wait".into()).spawn(move || reply(match board.wait_report(id, Some(timeout)) {
             Ok(None) => Ok(json!({"timed_out": true})),
             Ok(Some(report)) if report.fault().is_empty() => Ok(json!({"command_id": id, "elapsed_seconds": report.elapsed_seconds, "cursor": report.cursor})),
