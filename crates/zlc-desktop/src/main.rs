@@ -2028,8 +2028,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "get_panel_image" => {
                             let panel = call.params["panel"].as_str().unwrap_or("");
-                            let row = std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state))
-                                .find_map(|state| state["panels"].as_array()?.iter().find(|row| row["id"] == panel));
+                            let row = remote::row(std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)), panel);
                             let shows = drawn.get(panel);
                             let picture = if panel == pulse_host::PREVIEW_PANEL { pulse.picture().map(|(_, front)| front) } else {
                                 shows.and_then(|shows| shows.front.as_ref()).ok_or_else(|| row.map_or_else(|| remote::no_panel(panel), |row|
@@ -2062,7 +2061,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 &|panel| std::iter::once(&bindings).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| &viewer.bindings)).any(|set| set.has(panel)),
                                 &|node| workbenches(&workbench, &viewers).any(|held| held.has_node(node)), &|device| workbench.has_device(device));
                             next_remote += 1;
-                            match there.and_then(|()| remote::command_for(&call, next_remote, &accepted, &root)) {
+                            let row = call.params["panel"].as_str().and_then(|panel| remote::row(std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)), panel));
+                            match there.and_then(|()| remote::command_for(&call, next_remote, row, &root)) {
                                 Ok(command) => {
                                     remote_pending.ask(next_remote, &call, note);
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;

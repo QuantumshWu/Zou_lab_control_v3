@@ -161,8 +161,13 @@ pub fn named(params: &Value, panel: &dyn Fn(&str) -> bool, node: &dyn Fn(&str) -
     Ok(())
 }
 
-/// The command a tool call becomes.
-pub fn command_for(call: &RemoteCall, id: u64, accepted: &Value, root: &std::path::Path) -> Result<Value, String> {
+/// The row of a panel, in whichever window's state it is.
+pub fn row<'a>(mut states: impl Iterator<Item = &'a Value>, panel: &str) -> Option<&'a Value> {
+    states.find_map(|state| state["panels"].as_array()?.iter().find(|row| row["id"] == panel))
+}
+
+/// The command a tool call becomes; `row`: of the panel it is for, as that is shown.
+pub fn command_for(call: &RemoteCall, id: u64, row: Option<&Value>, root: &std::path::Path) -> Result<Value, String> {
     let mut command = call.params.clone();
     workspace_paths(&mut command, root);
     let object = command.as_object_mut().ok_or("tool arguments must be an object")?;
@@ -170,23 +175,31 @@ pub fn command_for(call: &RemoteCall, id: u64, accepted: &Value, root: &std::pat
         && object.get("path").is_none_or(Value::is_null) {
         return Err(format!("{} needs a path: a remote client has no file dialog", call.name));
     }
-    if call.name == "configure" {
-        if let Some(selectors) = object.get("selectors").cloned() {
-            object.insert("selectors".into(), wire_selectors(&selectors, object["panel"].as_str().unwrap_or(""), accepted)?);
-        }
-    }
+    if call.name == "configure" { whole_settings(object, row)?; }
     object.insert("id".into(), json!(id));
     object.insert("action".into(), json!(call.name));
     object.insert("_origin".into(), json!(match &call.origin { Origin::Operator => "operator".to_owned(), Origin::Remote(name) => name.clone() }));
     Ok(command)
 }
 
+/// A panel's settings as the plot takes them, of what a client gave: a null is as if it were left out, but where it says
+/// something itself (the automatic range, the overview), and an axis left out of the range is automatic.
+fn whole_settings(settings: &mut Map<String, Value>, row: Option<&Value>) -> Result<(), String> {
+    settings.retain(|name, given| !given.is_null() || matches!(name.as_str(), "viewport" | "facet_focus"));
+    for name in ["fit", "binding"] {
+        if let Some(given) = settings.get_mut(name).and_then(Value::as_object_mut) { given.retain(|_, value| !value.is_null()); }
+    }
+    if let Some(range) = settings.get_mut("viewport").and_then(Value::as_object_mut) {
+        for axis in ["x", "y"] { range.entry(axis).or_insert(Value::Null); }
+    }
+    if let Some(selectors) = settings.get_mut("selectors") { *selectors = wire_selectors(selectors, row)?; }
+    Ok(())
+}
+
 /// Remote selectors carry no revision; each kind's continues from the panel's.
-fn wire_selectors(selectors: &Value, panel: &str, accepted: &Value) -> Result<Value, String> {
-    let current = accepted["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel))
-        .map(|row| row["target"]["selectors"].clone()).unwrap_or(Value::Null);
+fn wire_selectors(selectors: &Value, row: Option<&Value>) -> Result<Value, String> {
     let mut revisions: BTreeMap<String, u64> = BTreeMap::new();
-    for selector in current.as_array().into_iter().flatten() {
+    for selector in row.and_then(|row| row["target"]["selectors"].as_array()).into_iter().flatten() {
         if let (Some(kind), Some(revision)) = (selector["kind"].as_str(), selector["revision"].as_u64()) {
             let entry = revisions.entry(kind.to_owned()).or_default();
             *entry = (*entry).max(revision);
@@ -724,6 +737,19 @@ mod tests {
             (json!({"device": "gone"}), "No device \"gone\" (get_state names the devices)"), (json!({"panel": "panel-9"}), "No panel \"panel-9\" (get_state names the panels)")] {
             assert_eq!(read(params).unwrap_err(), refused);
         }
+    }
+
+    /// What a client leaves out of a panel's settings, or gives as null, is put in for the plot, which takes them whole; a
+    /// selector goes on from the panel's own, in whichever window that is.
+    #[test]
+    fn a_panels_settings_are_taken_whole() {
+        let states = [json!({"panels": []}), json!({"panels": [{"id": "figure-1-2", "target": {"selectors": [{"kind": "area", "revision": 3}]}}]})];
+        let area = json!({"x": [1, 2], "y": [3, 4]});
+        let given = json!({"panel": "figure-1-2", "size": null, "binding": null, "fit": {"model": "gaussian_offset", "options": null}, "viewport": {"x": [1, 2]}, "facet_focus": null,
+            "selectors": [{"kind": "area", "value": area}, {"kind": "threshold", "value": 5}]});
+        let told = command_for(&call("configure", given, mpsc::channel().0), 7, row(states.iter(), "figure-1-2"), std::path::Path::new("")).unwrap();
+        assert_eq!(parameters(&told), json!({"panel": "figure-1-2", "fit": {"model": "gaussian_offset"}, "viewport": {"x": [1, 2], "y": null}, "facet_focus": null,
+            "selectors": [{"kind": "area", "value": area, "facet_index": null, "revision": 4}, {"kind": "threshold", "value": 5, "facet_index": null, "revision": 1}]}));
     }
 
     /// A call that names what nobody has is refused before anything is done, as a read of it is.
