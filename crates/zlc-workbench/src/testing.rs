@@ -1236,6 +1236,25 @@ mod tests {
         }
     }
 
+    /// A device a node needs is still opening: no fault of its draft. The row says so and offers
+    /// Start, and a Start waits for the device.
+    #[test]
+    fn a_start_waits_for_a_device_that_is_still_opening() {
+        let root = scratch("opening_start");
+        std::fs::write(root.join("apparatus.json"), RIG).unwrap();
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let mut wb = Workbench::new(&root, Box::new(FakePlugins { calls: calls.clone(), catalog: catalog() })).unwrap();
+        let mut host = FakeHost::default();
+        apply(&mut wb, &mut host, "apply_devices", json!({})).unwrap();
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement", "device_keys": {"camera": "mot_camera"}}));
+        let row = wb.state(&host)["logic"][0].clone();
+        assert_eq!((&row["status"], &row["issues"], &row["can_start"]), (&json!("Draft: mot_camera is still opening"), &json!([]), &json!(true)));
+        assert_eq!(apply(&mut wb, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap()["phase"], "checking");
+        assert!(calls.borrow().1.is_empty(), "it waits");
+        event(&mut wb, Event::Opened { instance: "mot_camera".into(), working_point: json!({"tunable": true}) }, &mut host);
+        assert_eq!(calls.borrow().1.len(), 1, "the device is open: it starts");
+    }
+
     /// A layout loads its nodes with their devices named before the devices open: what a node
     /// asked then (its camera not yet open) is asked again once the camera opens, and again when
     /// it fails, so a Start reads the bench as it is now, not as it was while loading.
@@ -2844,7 +2863,8 @@ mod tests {
         }
         assert_eq!(sent(&calls), answered.get(), "each question sent is answered");
         let node = wb.node("lanes").unwrap();
-        assert!(wb.issues(node, &[], &FakeHost::default()).is_empty(), "{:?}", wb.issues(node, &[], &FakeHost::default()));
+        let admission = wb.admission(node, None, &FakeHost::default());
+        assert!(admission.issues.is_empty() && !admission.waits(), "{:?}", admission.issues);
         assert_eq!(wb.node_row(node, &[], &FakeHost::default())["form"]["editor_facts_pending"], false);
     }
 
@@ -2924,7 +2944,8 @@ mod tests {
         assert_eq!(wb.node("lanes").unwrap().check, 2, "checked again at each change");
         assert_eq!(calls.borrow().2.len(), before, "asked nothing");
         let node = wb.node("lanes").unwrap();
-        assert!(wb.issues(node, &[], &FakeHost::default()).is_empty(), "{:?}", wb.issues(node, &[], &FakeHost::default()));
+        let admission = wb.admission(node, None, &FakeHost::default());
+        assert!(admission.issues.is_empty() && !admission.waits(), "{:?}", admission.issues);
         apply(&mut wb, &mut host, "check_node", json!({"node": "lanes"})).unwrap();
         assert_eq!(calls.borrow().2.len(), before + 2, "the operator's Check asks each again");
     }
@@ -4288,7 +4309,7 @@ mod tests {
         wb.apply("add_node", &json!({"type_id": "player", "values": {"pulse": "a.json"}}), &Origin::Operator, 1, &mut host);
         wb.on_event(Event::Opened { instance: node_instance("player"), working_point: Value::Null }, &mut host);
         let row = |wb: &Workbench| wb.node_row(wb.node("player").unwrap(), &[], &FakeHost::default());
-        assert!(wb.issues(wb.node("player").unwrap(), &[], &FakeHost::default()).contains(&crate::logic::READING.to_owned()));
+        assert_eq!(wb.admission(wb.node("player").unwrap(), None, &FakeHost::default()).checking, ["Reading the files the draft names…"]);
         assert_eq!(row(&wb)["can_start"], true, "{}", row(&wb));
         let (works, _) = handed();
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is read on the turn");

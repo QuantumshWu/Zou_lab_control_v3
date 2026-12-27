@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Host, Workbench, apparatus::{LiveState, MAINTENANCE_WAIT}, logic::{Node, being_checked}};
+use crate::{Host, Workbench, apparatus::{LiveState, MAINTENANCE_WAIT}, logic::Node};
 
 /// What a client's command sets going, with what stood before it.
 pub(crate) enum Going {
@@ -132,8 +132,8 @@ impl Workbench {
 
     /// Why a draft cannot start, once it has been checked.
     fn checked_issues(&self, node: &Node, host: &dyn Host) -> Option<Vec<String>> {
-        let issues = self.issues_from(node, &host.signals(), Some(0), host);
-        (!issues.iter().any(|issue| being_checked(issue))).then_some(issues)
+        let admission = self.admission(node, Some(0), host);
+        admission.checking.is_empty().then_some(admission.issues)
     }
 
     /// How a node's Start came out, `begun` of them having come to anything before: the run that began, that it follows its

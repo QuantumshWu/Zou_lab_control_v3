@@ -237,8 +237,9 @@ commands and capabilities are that type's).
  "outputs": [{"signal": "@logic/occupancy/occupied", "contract": "occupancy.occupied", "label": "Occupancy/occupied",
               "shape": "(1) × (2) × (35)" | null}],   // shape: axis sizes per domain once published
  "can_stop": true,                                    // something to stop: a run, a follow, a queued start
- "issues": ["Calibrations must be selected"],        // admission; Start is refused while any
- "can_start": false, "edited": false,                 // edited: draft differs from the running configuration
+ "issues": ["Calibrations must be selected"],        // what keeps it from starting; Start is refused while any
+ "can_start": false,                                  // no issues: a Start is taken, and waits for a draft still being checked or a device still opening
+ "edited": false,                                     // draft differs from the running configuration
  "state": "idle" | "draft" | "running" | "warning" | "error",   // the v2 row state
  "status": "Draft: Calibrations must be selected",    // the v2 status text
  "phase": "idle" | "following" | "waiting" | "starting" | "running" | "stopping" | "removing",

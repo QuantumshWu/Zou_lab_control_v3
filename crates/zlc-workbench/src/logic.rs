@@ -301,20 +301,21 @@ const FRAMES_QUERY: &str = "describe_output_frames";
 const RESTARTED: &str = "it was restarted";
 /// A run asking the operator to set a physical axis by hand (v2 manual_axis_setting).
 const MANUAL_AXIS: &str = "manual-axis";
-/// Admission issues that only mean "not yet": a Start waits them out.
-pub(crate) const CHECKING: &str = "Checking the draft…";
-const STARTING_PLUGIN: &str = " is starting its plugin";
-/// A device the draft needs is still opening or reopening (Init/Apply in flight): a Start waits for it.
-pub(crate) const DEVICE_OPENING: &str = " is still opening";
-/// The files the draft names are being read (off the owner turn): a Start waits for them.
-pub(crate) const READING: &str = "Reading the files the draft names…";
+/// Whether a draft can start: what a Start of it waits for, and what is wrong with it.
+#[derive(Default)]
+pub(crate) struct Admission {
+    /// It is not checked yet: its plugin is starting, the files it names are being read, or its plugin has not answered for it.
+    pub checking: Vec<String>,
+    /// The devices it needs that are opening or reopening (Init/Apply in flight).
+    pub opening: Vec<String>,
+    /// What keeps it from starting, in v2's order.
+    pub issues: Vec<String>,
+}
 
-/// Whether an admission issue only says that the draft is still being checked.
-pub(crate) fn being_checked(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) }
-
-/// Whether an admission issue only means "not yet": Start waits it out (v2's start_camera
-/// opened the camera, then started).
-pub(crate) fn waiting(issue: &str) -> bool { being_checked(issue) || issue.ends_with(DEVICE_OPENING) }
+impl Admission {
+    /// Not everything it needs is in yet: a Start waits (v2's start_camera opened the camera, then started).
+    pub(crate) fn waits(&self) -> bool { !self.checking.is_empty() || !self.opening.is_empty() }
+}
 
 /// The paths an artifact input names, as written (a path, or claims of `{path, frames}`; a
 /// claim's empty path is one not chosen yet).
@@ -895,8 +896,7 @@ impl Workbench {
     fn start_checked(&mut self, id: &str, host: &mut dyn Host) {
         let Some(node) = self.node(id) else { return };
         let Some((origin, acquisition, from)) = node.start_after_check.clone() else { return };
-        let signals = host.signals();
-        if self.issues_from(node, &signals, Some(from), host).iter().any(|issue| waiting(issue)) { return; }
+        if self.admission(node, Some(from), host).waits() { return; }
         if let Ok(node) = self.node_mut(id) { node.start_after_check = None; node.error = None; }
         let parent = acquisition.clone();
         if let Err(error) = self.start_from(id, None, &origin, acquisition, (from, true), host) {
@@ -1115,9 +1115,7 @@ impl Workbench {
         node.rechecked = node.check;
         node.error = None;
         self.send_queries(id);
-        let signals = host.signals();
-        let node = self.node(id).unwrap();
-        Ok(json!({"node": id, "issues": self.issues(node, &signals, host)}))
+        Ok(json!({"node": id, "issues": self.admission(self.node(id).unwrap(), None, host).issues}))
     }
 
     pub(crate) fn revert_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
@@ -1138,25 +1136,25 @@ impl Workbench {
         Ok(json!({"node": id, "draft_revision": self.node(id).map(|node| node.revision), "draft_revision_before": before}))
     }
 
-    /// Admission: every reason the draft cannot start now, in v2's order (`signals`: the host's).
-    pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Vec<String> { self.issues_from(node, signals, None, host) }
-
     /// Why the node's plugin answers nothing yet, or never will.
     fn unopened(node: &Node) -> Option<String> {
         match &node.instance {
             Instance::Failed(error) => Some(format!("{} could not start its plugin: {error}", node.name)),
-            Instance::Opening => Some(format!("{}{STARTING_PLUGIN}", node.name)),
+            Instance::Opening => Some(format!("{} is starting its plugin", node.name)),
             Instance::Open => None,
         }
     }
 
-    /// The issues of the draft as the page reads them (the newest answers, checked at this check),
+    /// Whether the draft can start, as the page reads it (the newest answers, checked at this check),
     /// or as a Start does (`start`: its click's check; the answers `standing` since).
-    pub(crate) fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
-        let Some(descriptor) = self.catalog.get(&node.type_id) else { return vec![format!("{} is not installed", node.type_id)] };
+    pub(crate) fn admission(&self, node: &Node, start: Option<u64>, host: &dyn Host) -> Admission {
+        let Some(descriptor) = self.catalog.get(&node.type_id) else {
+            return Admission { issues: vec![format!("{} is not installed", node.type_id)], ..Admission::default() };
+        };
         let spec = descriptor.node();
-        let mut issues: Vec<String> = Self::unopened(node).into_iter().collect();
-        if node.reading.is_some() || node.start_reading.is_some() { issues.push(READING.into()); }
+        let Admission { mut checking, mut opening, mut issues } = Admission::default();
+        if node.instance == Instance::Opening { checking.extend(Self::unopened(node)); } else { issues.extend(Self::unopened(node)); }
+        if node.reading.is_some() || node.start_reading.is_some() { checking.push("Reading the files the draft names…".into()); }
         issues.extend(node.resource_issues.iter().cloned());
         issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node)));
         let answer = |name: &str| match start { None => node.answers.get(name).map(|(_, answer)| answer), Some(from) => self.standing(node, name, from) };
@@ -1170,7 +1168,7 @@ impl Workbench {
         if let Some(Ok(Value::Array(found))) = answer(ADMIT) { issues.extend(found.iter().filter_map(Value::as_str).map(str::to_owned)); }
         // A draft query its plugin could not answer is the draft's issue (v2 raised it where it finalized the draft).
         for name in DRAFT_QUERIES { if let Some(Err(error)) = answer(name) { issues.push(format!("{name}: {error}")); } }
-        if outstanding && node.instance == Instance::Open { issues.push(CHECKING.into()); }
+        if outstanding && node.instance == Instance::Open { checking.push("Checking the draft…".into()); }
         // v2: an acquisition the draft names (its field enabled) must be a measurement that
         // reports what the node waits for; none named is the node running without one.
         let effective = fields::effective(&descriptor.parameters, &node.draft.values);
@@ -1190,10 +1188,10 @@ impl Workbench {
             let options = self.device_options(&requirement.capability);
             let key = node.draft.device_keys.get(&requirement.argument).map(String::as_str).unwrap_or("");
             // Opening, or closed by an Apply that reopens it with new settings.
-            let opening = self.devices.iter().find(|(id, live)| (live.state == crate::apparatus::LiveState::Opening || live.reopen.is_some())
+            let coming = self.devices.iter().find(|(id, live)| (live.state == crate::apparatus::LiveState::Opening || live.reopen.is_some())
                 && (key.is_empty() || key == id.as_str()) && self.catalog.get(&live.entry.type_id).is_some_and(|item| item.capabilities.contains(&requirement.capability)));
-            if let Some((id, _)) = opening.filter(|_| !options.iter().any(|(open, _)| open == key)) {
-                issues.push(format!("{}{DEVICE_OPENING}", self.device_role(id)));
+            if let Some((id, _)) = coming.filter(|_| !options.iter().any(|(open, _)| open == key)) {
+                opening.push(format!("{} is still opening", self.device_role(id)));
             } else if options.is_empty() {
                 issues.push(format!("{} needs a {} and this apparatus has none open", descriptor.label(), requirement.capability));
             } else if !options.iter().any(|(id, _)| id == key) {
@@ -1244,8 +1242,7 @@ impl Workbench {
             }
         }
         issues.extend(self.artifact_issues(node, &node.missing_artifacts));
-        let _ = signals;
-        issues
+        Admission { checking, opening, issues }
     }
 
     /// What the draft's artifact inputs lack: one not chosen, or a file `missing` (as read) names.
@@ -1330,12 +1327,11 @@ impl Workbench {
         // Why the last Start was refused says nothing of this one.
         self.node_mut(id)?.error = None;
         let node = self.node(id).unwrap();
-        let signals = host.signals();
         let running = acquisition.as_ref().and(self.configured(node)).cloned();
         if running.is_none() || reopened {
-            let issues = self.issues_from(node, &signals, Some(from), host);
-            // The plugin has not answered for this draft yet: Start once it has.
-            if !issues.is_empty() && issues.iter().all(|issue| waiting(issue)) {
+            let admission = self.admission(node, Some(from), host);
+            // Nothing is wrong with it so far, and not everything is in yet: it starts once it is.
+            if admission.issues.is_empty() && admission.waits() {
                 self.cancel_start(id, "superseded by another Start");
                 self.node_mut(id)?.start_after_check = Some((origin.to_owned(), acquisition, from));
                 // A Start is a boundary, as a Check is: what waits to be asked goes.
@@ -1343,7 +1339,7 @@ impl Workbench {
                 self.readmit(id);
                 return Ok(json!({"node": id, "phase": "checking"}));
             }
-            if let Some(first) = issues.first() {
+            if let Some(first) = admission.issues.first() {
                 let error = format!("Draft: {first}");
                 self.node_mut(id)?.error = Some(first.clone());
                 return Err(error);
@@ -2133,11 +2129,10 @@ impl Workbench {
     pub(crate) fn node_row(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Value {
         let descriptor = self.catalog.get(&node.type_id);
         // A draft its plugin is still starting for, checking, or reading the files of, shows what the
-        // newest answers it has say (its type's for a new node), Start offered; a Start waits for its
-        // own (v2 answered at once).
+        // newest answers it has say (its type's for a new node); a Start waits for its own (v2 answered at once).
         let known = descriptor.is_some_and(|item| item.node().queries.iter()
             .filter(|name| DRAFT_QUERIES.contains(&name.as_str()) && ![ADMIT_SOURCE, ADMIT].contains(&name.as_str())).all(|name| node.answers.contains_key(name)));
-        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && being_checked(issue))).collect();
+        let Admission { checking, opening, issues } = self.admission(node, None, host);
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
         let running = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
@@ -2180,7 +2175,7 @@ impl Workbench {
              node.error.clone().unwrap_or_else(|| format!("following {} ({})", self.signal_label(source), if sealed { "source stopped" } else { "waiting for the signal" })))
         } else if let Some(error) = &node.error {
             ("idle", "error", error.clone())
-        } else if let Some(first) = issues.first() {
+        } else if let Some(first) = issues.iter().chain(&opening).chain(checking.iter().filter(|_| !known)).next() {
             ("idle", "draft", format!("Draft: {first}"))
         } else {
             ("idle", "idle", run.map(|run| run.state.clone()).unwrap_or_else(|| "not started".to_owned()))
