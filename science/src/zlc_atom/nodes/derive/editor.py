@@ -153,14 +153,14 @@ def _domain_counted(word: str, axes: Sequence) -> list[dict] | None:
 
 
 def _inputs(bundle: Sequence[Mapping], inputs: Mapping, changing: Mapping) -> list:
-    """The Inputs row: each member, what it is, and its axes by domain."""
+    """The Inputs row: each member, what it is, and its axes by domain (none known before it publishes)."""
 
     rows = []
     for member in bundle:
         name = str(member["name"])
         schema = inputs[name]
         if schema is None:
-            rows.append({"name": name, "kind": "waiting for its first publication", "axes": [], "tip": ""})
+            rows.append({"name": name, "kind": "waiting for its first publication", "axes": None, "tip": ""})
             continue
         value = schema.value_schema
         axes, lines = [], []

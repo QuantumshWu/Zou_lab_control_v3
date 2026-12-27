@@ -60,7 +60,8 @@ type Statistic = { current: string | null; choices: [string, boolean][]; over: s
 type Card = { row: Variable; lines: Line[]; statistic: Statistic; preview: string; problem: string;
   add_terms: Record<string, { term: Term; pending_at: string | null }> };
 type Facts = EditorFacts & {
-  inputs: { name: string; kind: string; axes: { text: string; domain: string }[]; tip: string }[];
+  /** `axes`: null before the input's first publication. */
+  inputs: { name: string; kind: string; axes: { text: string; domain: string }[] | null; tip: string }[];
   members: string[]; problem: string; empty: string; footer: string; cards: Card[]; add: [string, string][];
   /** Each pick's values once, by id: a line's axis names its list. */
   label_sets: Record<string, LabelSet>;
@@ -453,13 +454,13 @@ export class DeriveVariablesEditor implements NodeEditor {
       const name = element("span", "derive-input-name", input.name);
       const kind = element("span", "note", input.kind);
       const axes = element("span", "derive-input-axes");
-      input.axes.forEach((axis, index) => {
+      input.axes?.forEach((axis, index) => {
         if (index) axes.append(" × ");
         const word = element("span", "", axis.text);
         word.style.color = DOMAIN_INK[axis.domain] ?? "";
         axes.append(word);
       });
-      if (!input.axes.length && !input.kind.startsWith("waiting")) axes.append("one value");
+      if (input.axes?.length === 0) axes.append("one value");
       for (const node of [name, kind, axes]) node.title = input.tip;
       return [name, kind, axes];
     }));
