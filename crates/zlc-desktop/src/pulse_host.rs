@@ -1571,7 +1571,6 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
 /// `heard` takes what the server says besides how it came up ([`Said`]): each change of its board's
 /// owner, and every other line as v2's device log wrote it (`[HH:MM:SS] ZLC <event> ...`).
 fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<(Arc<Board>, Served), String> {
-    use std::io::BufRead;
     let server = std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("zlc-pulse-server.exe");
     if !server.is_file() { return Err(format!("{} is not built", server.display())); }
     let (backend, arguments) = server_arguments(parameters)?;
@@ -1584,7 +1583,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
     let stdout = child.stdout.take().ok_or("no server output")?;
     let (found, said) = mpsc::channel::<Result<Value, String>>();
     std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in zlc_core::process::lines(stdout) {
             let record: Value = serde_json::from_str(&line).unwrap_or_default();
             if record["type"] != "pulse-server" { heard(server_said(&line, &record)); continue; }
             // Its one line on how it came up (zlc-pulse-server): ready, with the transport it took, or why it could not.

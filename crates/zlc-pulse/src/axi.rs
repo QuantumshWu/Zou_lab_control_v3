@@ -124,7 +124,7 @@ impl TclLauncher for VivadoLauncher {
                        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let sender = sender.clone();
             let _ = std::thread::Builder::new().name("zlc-vivado-axi-reader".into()).spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(std::result::Result::ok) {
+                for line in zlc_core::process::lines(stream) {
                     if sender.send(line).is_err() { return; }
                 }
             });
