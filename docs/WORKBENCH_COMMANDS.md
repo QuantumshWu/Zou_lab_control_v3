@@ -137,6 +137,8 @@ closes the experiment. Each page is sent only the sections its view reads (TaskC
 the live board and the workbench; Devices: the workbench; a FigureViewer: its `viewer`;
 PulseGUI: `pulse`; a device's windows: `devices`) and its own plot fronts; each numbers
 its commands from its own base (`?base=`, a multiple of 1e12 per window made).
+While a point review is open it alone takes input and stays in front (v2's application modal dialog); a window
+takes none while its own file dialog is up.
 `show_window {window}` brings one forward and answers once it is on screen (a window just made:
 once its page has drawn its first whole state; an error if it closes or is hidden first); `close_window {window}` closes one as its ×
 does (a Figure Viewer drops its Figure; a control or PulseGUI hides; a log ends; a device's editor ends with its draft;
