@@ -413,8 +413,8 @@ def _card(row, answer, context) -> dict:
         # The line a problem at ``stage`` stands under.
         if stage == "statistic" and (row["statistic"] or row["over"]):
             said = statistic
-        elif stage.startswith("term ") and int(stage.split()[1]) - 1 < len(lines):
-            said = lines[int(stage.split()[1]) - 1]
+        elif isinstance(stage, int) and stage <= len(lines):
+            said = lines[stage - 1]
         else:
             said = lines[0]
         said["error"], said["muted"] = _sentence(detail), muted
