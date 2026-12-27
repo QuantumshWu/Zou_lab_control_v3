@@ -1481,16 +1481,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
                             .map(|row| row["run"]["request"].clone()).filter(|request| request["kind"] == "point-selection" && request["request"] == command["request"])
                             .ok_or_else(|| format!("{node} asks no such point review"))?;
-                        // A request naming its image and its points is drawn; one without, or not drawn, is reviewed by its list.
-                        let drawn = match (request["payload"]["output_name"].as_str().filter(|name| !name.is_empty()), request["payload"]["points"].as_array()) {
-                            (Some(output), Some(points)) => points.iter().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
-                                .collect::<Option<Vec<_>>>().ok_or_else(|| "A review point is [id, label, x, y]".to_owned())
-                                .and_then(|points| bindings.review(&runtime, node, &format!("@logic/{node}/{output}"), points)).map(|panel| {
-                                    // v2's review plot: an Image panel at the 4x4 preset.
-                                    pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
-                                }),
-                            _ => Ok(()),
-                        };
+                        // Its picture not drawn, it is reviewed by its list.
+                        let (image, points) = (request["payload"]["output_name"].as_str().unwrap_or_default(), request["payload"]["points"].as_array());
+                        let drawn = points.into_iter().flatten().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
+                            .collect::<Option<Vec<_>>>().ok_or_else(|| "A review point is [id, label, x, y]".to_owned())
+                            .and_then(|points| bindings.review(&runtime, node, &format!("@logic/{node}/{image}"), points)).map(|panel| {
+                                // v2's review plot: an Image panel at the 4x4 preset.
+                                pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
+                            });
                         // v2's review window: a screen fit titled with the request's words; the others wait for it.
                         let kind = windows::Kind::Review(node.to_owned());
                         windows.show(&kind, target)?;

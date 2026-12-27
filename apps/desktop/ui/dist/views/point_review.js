@@ -30,12 +30,11 @@ class PointReview {
     restore;
     confirm;
     press = null;
-    drawn;
     /** `answered`: the confirm's excluded ids, or null for Stop. */
     constructor(host, row, request, answered) {
         this.host = host;
         const payload = request.payload;
-        this.points = payload.points ?? (payload.point_ids ?? []).map(id => [id, id, NaN, NaN]);
+        this.points = payload.points ?? [];
         this.initial = new Set(payload.excluded_point_ids ?? []);
         this.excluded = new Set(this.initial);
         this.panel = `review-${row.node_id}`;
@@ -46,7 +45,7 @@ class PointReview {
         const list = element("div", "point-list");
         let widest = 0;
         for (const [id, label, x, y] of this.points) {
-            const text = Number.isFinite(x) ? `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})` : label;
+            const text = `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})`;
             widest = Math.max(widest, wordsWidth(text));
             const box = checkBox(text, kept => this.commit(kept ? [...this.excluded].filter(item => item !== id) : [...this.excluded, id], [...this.selected]));
             box.title = id;
@@ -89,9 +88,6 @@ class PointReview {
         this.surface.addEventListener("pointermove", event => this.move(event), { capture: true });
         this.surface.addEventListener("pointerup", event => this.up(event), { capture: true });
         this.surface.addEventListener("lostpointercapture", () => { this.press = null; this.band.hidden = true; });
-        // A request that names no points (an older plugin) is reviewed by its list alone.
-        this.drawn = Boolean(payload.points);
-        this.root.classList.toggle("listed", !this.drawn);
         this.show();
     }
     /** Each accepted state: the surface takes the review's picture once the host has drawn it. */
@@ -172,8 +168,7 @@ class PointReview {
         this.excluded = new Set(excluded);
         this.selected = new Set(selected);
         this.show();
-        if (this.drawn)
-            this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
+        this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
     }
     show() {
         for (const [id, box] of this.boxes)

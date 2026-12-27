@@ -1550,9 +1550,7 @@ class CalibrationTask:
                     "Exclude unwanted sites, then continue with the retained SiteMap."
                 ),
                 payload={
-                    "producer": "",
                     "output_name": SITE_REVIEW_DECLARATION.name,
-                    "point_ids": candidate.site_ids,
                     "points": points,
                     "confirm_label": "Continue calibration",
                 },

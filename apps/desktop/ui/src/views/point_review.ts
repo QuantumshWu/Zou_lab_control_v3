@@ -43,12 +43,11 @@ class PointReview {
   private restore: HTMLButtonElement;
   private confirm: HTMLButtonElement;
   private press: { x: number; y: number } | null = null;
-  private drawn: boolean;
 
   /** `answered`: the confirm's excluded ids, or null for Stop. */
   constructor(private host: ReviewHost, row: LogicRow, request: Request, answered: (excluded: string[] | null) => void) {
-    const payload = request.payload as { point_ids?: string[]; points?: Point[]; confirm_label?: string; excluded_point_ids?: string[] };
-    this.points = payload.points ?? (payload.point_ids ?? []).map(id => [id, id, NaN, NaN] as Point);
+    const payload = request.payload as { points?: Point[]; confirm_label?: string; excluded_point_ids?: string[] };
+    this.points = payload.points ?? [];
     this.initial = new Set(payload.excluded_point_ids ?? []);
     this.excluded = new Set(this.initial);
     this.panel = `review-${row.node_id}`;
@@ -59,7 +58,7 @@ class PointReview {
     const list = element("div", "point-list");
     let widest = 0;
     for (const [id, label, x, y] of this.points) {
-      const text = Number.isFinite(x) ? `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})` : label;
+      const text = `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})`;
       widest = Math.max(widest, wordsWidth(text));
       const box = checkBox(text,
         kept => this.commit(kept ? [...this.excluded].filter(item => item !== id) : [...this.excluded, id], [...this.selected]));
@@ -102,9 +101,6 @@ class PointReview {
     this.surface.addEventListener("pointermove", event => this.move(event), { capture: true });
     this.surface.addEventListener("pointerup", event => this.up(event), { capture: true });
     this.surface.addEventListener("lostpointercapture", () => { this.press = null; this.band.hidden = true; });
-    // A request that names no points (an older plugin) is reviewed by its list alone.
-    this.drawn = Boolean(payload.points);
-    this.root.classList.toggle("listed", !this.drawn);
     this.show();
   }
 
@@ -177,7 +173,7 @@ class PointReview {
     this.excluded = new Set(excluded);
     this.selected = new Set(selected);
     this.show();
-    if (this.drawn) this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
+    this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
   }
 
   private show(): void {
