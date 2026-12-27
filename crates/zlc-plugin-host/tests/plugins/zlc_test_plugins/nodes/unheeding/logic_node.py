@@ -6,7 +6,8 @@
 - ``numpy``: one large SVD after another, each one C call (``SIZE`` square: about a second here);
 - ``swallowing``: counts, and takes the first interrupt for a failure of its own and goes on;
 - ``calling``: asks the core again and again (``ctx.core("slow")``), each answer long in coming;
-- ``sealing``: counts, seals its run accepting a Stop, counts three seconds more and returns.
+- ``sealing``: counts, seals its run accepting a Stop, counts three seconds more and returns;
+- ``failing``: heeds the Stop, and what it does as it leaves goes wrong.
 
 Each leaves through its ``finally``, which asks the core once more (``ctx.core("cleanup")``):
 a device call its cleanup must not skip.
@@ -16,6 +17,7 @@ import time
 
 import numpy as np
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
+from zlc_atom.nodes._framework.pulse import check_cancelled
 from zlc_plugin import NodeKind, NodeType
 
 #: The matrix the ``numpy`` mode decomposes.
@@ -50,11 +52,20 @@ class Unheeding:
                 while time.monotonic() - began < 3.5:
                     count = _step(count)
                 return {"counted": count > 0}
+            if self.mode == "failing":
+                try:
+                    while True:
+                        check_cancelled(context)
+                        time.sleep(0.01)
+                finally:
+                    raise RuntimeError("the shutter did not close")
             swallowed = self.mode != "swallowing"
             count = 0
             while True:
                 try:
-                    count = _step(count)
+                    # The whole loop inside: wherever the interrupt lands, this is what takes it.
+                    while True:
+                        count = _step(count)
                 except BaseException:
                     if swallowed:
                         raise

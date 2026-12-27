@@ -39,6 +39,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from zlc_atom.authoring import AuthoringField, TunableField, TuneRefused
+from zlc_plugin import PluginError
 from zlc_plugin.link import not_after_stop
 from zlc_atom.devices.motion.contract import (
     AXIS_UNITS,
@@ -430,7 +431,7 @@ class Smc100Axis:
                     f"{final.words} at {where}"
                 )
             if self._stop_requested.is_set():
-                raise RuntimeError(f"Stop ended the move to {target:g} {unit} at {where} ({final.words})")
+                raise PluginError("cancelled", f"Stop ended the move to {target:g} {unit} at {where} ({final.words})")
             if final.kind != READY:
                 raise RuntimeError(
                     f"the move to {target:g} {unit} ended {final.words}"

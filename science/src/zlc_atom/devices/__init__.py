@@ -6,6 +6,7 @@ import re
 import threading
 import time
 
+from zlc_plugin import PluginError
 from zlc_plugin.faults import serial_fault
 
 
@@ -150,7 +151,7 @@ class RecordQueue:
             if self._failure is not None:
                 raise RuntimeError(f"{self._what} failed while arming: {self._failure}") from self._failure
             if not self._armed:
-                raise RuntimeError(f"{self._what} stopped before becoming ready")
+                raise PluginError("cancelled", f"{self._what} stopped before becoming ready")
 
     def push(self, record: object) -> bool:
         """Keep one complete record; failures stop acceptance without dropping."""

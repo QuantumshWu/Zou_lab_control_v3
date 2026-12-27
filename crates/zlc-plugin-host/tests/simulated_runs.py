@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "science" / "src"))
+from zlc_plugin import PluginError  # noqa: E402
 from zlc_plugin.context import RunStatement, Watched  # noqa: E402
 from zlc_plugin.figures import figure_request  # noqa: E402
 
@@ -35,10 +36,6 @@ READOUT_GAP_SECONDS = 0.004
 LOADING_SECONDS = 0.005
 #: What the board's report says of a FIRE it failed (``Core.fails_after``).
 FAULT = "the scan bank underran"
-
-
-class Stopped(RuntimeError):
-    """The core refused a seal after a Stop (``run.begin_terminal``): the run ends stopped."""
 
 
 @dataclass(frozen=True)
@@ -218,7 +215,7 @@ class Context:
 
     def seal_terminal(self, *, accept_stop=False, partial=False):
         if self.stop and not accept_stop:
-            raise Stopped("the run was stopped before its terminal commit")
+            raise PluginError("cancelled", "the run was stopped before its terminal commit")
         # A seal that accepts a Stop keeps the work and ends the run stopped (the core's outcome).
         self.stop_accepted = self.stop and accept_stop
         self.sealed = True
@@ -381,4 +378,4 @@ class Bench:
             close()
 
 
-__all__ = ["FAULT", "Bench", "Context", "Core", "Pulse", "Stopped"]
+__all__ = ["FAULT", "Bench", "Context", "Core", "Pulse"]

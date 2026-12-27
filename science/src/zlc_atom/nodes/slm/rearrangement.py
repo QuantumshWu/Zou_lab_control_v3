@@ -201,10 +201,10 @@ def run_rearrangement(
             else:
                 receipt = wait_playback(playback)
             outcome["playback"] = receipt
+            check_stop()
             if (receipt["cancelled"] or receipt["played_frames"] != result["motion_frames"]
                     or not receipt["authored_timing_completed"]):
                 raise RuntimeError("SLM sequence did not complete all authored frames and time slots")
-            check_stop()
             return result, receipt
         except BaseException as error:
             if playback is not None:

@@ -85,7 +85,7 @@ def refusal(error: BaseException) -> bool:
     """Whether ``error`` is a word of this program (a value refused, a call a contract does not have)
     rather than something the instrument or its link did: the link is not asked about then."""
 
-    return isinstance(error, (PluginError, Refused)) or type(error).__name__ == "TuneRefused"
+    return isinstance(error, (PluginError, Refused))
 
 
 def settings(adapter: object) -> dict[str, Any]:

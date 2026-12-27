@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import numpy as np
 from zlc_durable import strict_json_loads
+from zlc_plugin import PluginError
 from .endpoint import (
     bind_exclusive,
     drop_connection,
@@ -863,7 +864,7 @@ class _RemoteSlmAdapter:
         if upload["stop"].is_set():
             if upload["error"] is not None:
                 raise upload["error"]
-            raise RuntimeError("SLM phase sequence cancelled before accepting its frame")
+            raise PluginError("cancelled", "SLM phase sequence cancelled before accepting its frame")
         if type(index) is not int or index != upload["submitted"] or index >= len(self._sequence_intervals):
             raise ValueError("SLM streaming frame index is not the next declared frame")
         frame = np.asarray(codes)
@@ -891,7 +892,7 @@ class _RemoteSlmAdapter:
                         upload["queue"].not_full.wait(0.01)
         if upload["error"] is not None:
             raise upload["error"]
-        raise RuntimeError("SLM phase sequence cancelled before accepting its frame")
+        raise PluginError("cancelled", "SLM phase sequence cancelled before accepting its frame")
 
     def _stop_sequence_upload(self) -> None:
         upload = self._sequence_upload

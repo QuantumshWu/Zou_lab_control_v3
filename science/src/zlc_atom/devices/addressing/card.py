@@ -40,6 +40,7 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from zlc_plugin import PluginError
 from zlc_plugin.link import not_after_stop
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
@@ -353,7 +354,7 @@ class AddressingCard:
         with self._lock:
             scan = self._scan
             if scan is None or scan.handle != session:
-                raise RuntimeError("this tone scan has ended or was stopped")
+                raise PluginError("cancelled", "this tone scan has ended or was stopped")
             if level is not None:
                 self._scan = scan = replace(scan, amplitude=level)
             self._call("ssb_param_set", scan.awg, scan.tone, frequency, scan.amplitude, 0)

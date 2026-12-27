@@ -33,7 +33,7 @@ from .blocks import Arena, Attachments
 from .declare import ADMIT, NODE_INSTANCE, QUERY_OPTIONAL, QUERY_PARAMETERS, DeviceType, NodeKind, NodeType, Opened, field_json
 from .describe import describe, find
 from .faults import watching_serial_faults
-from .wire import (PROTOCOL, Channel, Decoder, Encoder, PluginError, error_payload, plain, raise_remote)
+from .wire import (PROTOCOL, Channel, Decoder, Encoder, PluginError, error_payload, plain, raise_remote, words)
 
 
 #: Where the bench's device code narrates (v2 _ServerLogBuffer.SOURCES).
@@ -917,7 +917,7 @@ class Instance:
         nothing holds the instrument's port when it is plugged in again, and the core is told."""
 
         self._let_go()
-        self.lost = _Lost(f"{type(error).__name__}: {error}", before)
+        self.lost = _Lost(words(error, named=True), before)
         self._tell_link("lost", call=call, error=self.lost.error)
 
     def _let_go(self) -> None:
@@ -1119,7 +1119,7 @@ def device_info(adapter: object) -> dict[str, str] | None:
     try:
         facts = dict(read() or {})
     except Exception as error:  # noqa: BLE001 - what it says of itself never fails its open
-        return {"error": f"{type(error).__name__}: {error}"}
+        return {"error": words(error, named=True)}
     return {str(name): str(value).strip() for name, value in facts.items() if value is not None and str(value).strip()}
 
 
@@ -1627,6 +1627,8 @@ class RunStopped(BaseException):
     as for any exception, so a device is left as its run's cleanup leaves it.
     """
 
+    kind = "cancelled"
+
     def __init__(self, *args: object) -> None:
         super().__init__(*(args or (f"the run did not leave within {STOP_GRACE_SECONDS:g} s of its Stop; the host stopped it",)))
         # Raised by the interpreter where the run's code was: it is the frame below this one.
@@ -1823,18 +1825,18 @@ class _Stopper:
                     self._pending = True
                     self.interrupts += 1
 
-    def ending(self, failure: BaseException | None) -> dict[str, Any] | None:
-        """How a stopped run says it was stopped by the host (``run.finish``'s error of a
-        ``stopped`` run): where its own code was, with the traceback the interrupt left; None
-        when the run left by itself."""
+    def ending(self, error: dict[str, Any] | None) -> dict[str, Any] | None:
+        """What a stopped run's end says besides that it was stopped (``run.finish``'s error of a
+        ``stopped`` run): where its own code was when the host had to stop it, and what went wrong as
+        it left -- which ``error``, how it left, is unless it is its Stop itself.  None when neither."""
 
+        wrong = error if error is not None and error["kind"] != "cancelled" else None
         if self.landed is None:
-            return None
+            return wrong
         own, innermost = self.landed
         inside = "" if innermost == own else f", inside {innermost}"
-        payload = error_payload(failure if isinstance(failure, RunStopped) else RunStopped(), kind="cancelled")
-        payload["message"] = f"Stop was not answered within {STOP_GRACE_SECONDS:g} s; the host stopped the run at {own}{inside}"
-        return payload
+        enforced = f"Stop was not answered within {STOP_GRACE_SECONDS:g} s; the host stopped the run at {own}{inside}"
+        return {**(error or error_payload(RunStopped())), "message": enforced if wrong is None else f"{enforced}\n{wrong['message']}"}
 
 
 class Run:
@@ -2037,18 +2039,15 @@ class Run:
             outcome = str(decision["outcome"])
             if decision["run_exit_writer"]:
                 self._exit_writer(outcome, failure or PluginError("cancelled", "the run was stopped"))
-            error = None
-            if failure is not None and outcome != "stopped":
-                error = error_payload(failure, kind="invalid") if intent == "invalid" else error_payload(failure)
-            elif outcome == "stopped":
-                # Only a Stop the host had to enforce says how it ended (the operator's line, the journal's run end).
-                error = self.stopper.ending(failure)
+            error = None if failure is None else error_payload(failure, kind="invalid" if intent == "invalid" else None)
+            if outcome == "stopped":
+                error = self.stopper.ending(error)
             if self.exit_failure is not None:
                 unsaved = error_payload(self.exit_failure)
                 if error is None:
                     error = unsaved
                 else:
-                    error["message"] += f"; what the run had measured could not be saved: {unsaved['message']}"
+                    error["message"] += f"\nWhat the run had measured could not be saved: {unsaved['message']}"
                     error["traceback"] += unsaved["traceback"]
             # Finish is the core's restart barrier. Retire the local runner and
             # settle unread deliveries before the core can announce completion.
@@ -2060,7 +2059,8 @@ class Run:
             # local outcome fallback: the disconnected host owns run retirement.
             if intent != "invalid":
                 self._exit_writer("failed", failure or ending_error)
-            print(f"{self.instance.name}: terminal handshake failed: {ending_error}", file=sys.stderr)
+            unsaid = "" if failure is None else f"; the run had ended with: {words(failure, named=True)}"
+            print(f"{self.instance.name}: terminal handshake failed: {words(ending_error, named=True)}{unsaid}", file=sys.stderr)
         finally:
             self.instance.runs.pop(self.run_id, None)
             self._end_deliveries()

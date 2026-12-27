@@ -350,7 +350,9 @@ the grace is refused at once with `RunStopped`. While the run is handling an exc
 by the first. The exception lands between bytecodes: a C call under way (a numpy SVD)
 finishes first. The run's error then says `Stop was not answered within 2 s; the host
 stopped the run at <node module:line (function)>`, the innermost line of the node's
-package; the console ends the run with `<node> stopped: <that>` (a warning), once.
+package; the console ends the run with `<node> stopped: <that>` (a warning), once. An
+error other than its Stop (section 7) that a stopped run leaves with, by itself or
+stopped by the host, went wrong on its way out: the run's error says it as well.
 
 ### 4.1 Conformance
 
@@ -376,7 +378,8 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   may declare several, each named for the place its frames take in its protocol (a
   photograph before a move and one after it, each with its own overlay).
 - (c) Every task node, run against simulated devices, answers a Stop in its acquisition
-  and in its analysis within the grace above, by itself: it leaves by an error, or returns
+  and in its analysis within the grace above, by itself: it leaves by its Stop (kind
+  `cancelled`, section 7) and no other error, or returns
   from a `seal_terminal(accept_stop=True)` that keeps its work as a stopped run. The runs
   (`tests/simulated_runs.py`) open the simulated world, board, site camera and SLM through
   their own factories; the core's pulse commands play each FIRE into the world. A run this
@@ -959,8 +962,11 @@ flight; overflow ends that subscription with an error, never a silent drop.
 
 ## 7. Errors, cancellation, timeouts, Stop all
 
-Every error is `{kind, type, message, traceback}`. `kind` keeps v2's command
-outcome distinctions:
+Every error is `{kind, type, message, traceback}`. `message` is its one text, given alike to
+a window and to an AI client: its own words, its notes, the errors it is a group of and the
+one it was raised from, a line each. A window short of room cuts it where it shows it;
+the `traceback` is in the run's record, a device open's in the session journal. `kind`
+keeps v2's command outcome distinctions:
 
 | kind | Meaning | Device state |
 |---|---|---|
@@ -969,7 +975,7 @@ outcome distinctions:
 | `failed` | The operation raised after it may have acted | unknown |
 | `timeout` | No reply by `deadline_ms` | unknown |
 | `lost` | The process exited or stopped answering | unknown |
-| `cancelled` | Stopped by `run.stop` | as reported |
+| `cancelled` | Stopped by `run.stop`, or left because it was: an `InterruptedError`, a `PluginError("cancelled", ...)` | as reported |
 | `stale_run`, `unknown_op`, `not_claimed` | Protocol/authority refusals | known old |
 
 A `query`'s reply carries `refused`, `timeout`, `lost` or `cancelled` only of its host:

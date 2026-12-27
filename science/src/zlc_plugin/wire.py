@@ -253,6 +253,8 @@ class PluginError(RuntimeError):
 class Refused(ValueError):
     """Rejected before anything was written: the device is as it was."""
 
+    kind = "refused"
+
 
 class DeviceHeld(PluginError):
     """The device's SDK says another client has it open (pylon's exclusive open): this
@@ -263,15 +265,49 @@ class DeviceHeld(PluginError):
         super().__init__("refused", message)
 
 
+class _RemoteTraceback(str):
+    """The note a received error carries its far traceback in: for a printed traceback, and no words of the error's."""
+
+
+def words(error: BaseException, *, named: bool = False) -> str:
+    """All that ``error`` says, for whoever reads it: its own words, its notes, the errors it is a group of and the
+    one it was raised from, each with all that says in turn, a line each.  ``named``: beginning with its type, as
+    every error within it does, and a ``KeyError``, whose words are its key alone."""
+
+    said: list[str] = []
+    seen: list[BaseException] = []
+
+    def tell(error: BaseException, named: bool) -> None:
+        if any(error is told for told in seen):
+            return
+        seen.append(error)
+        name, own = type(error).__name__, str(error).strip()
+        said.append(f"{name}: {own}" if own and (named or isinstance(error, KeyError)) else own or name)
+        said.extend(note for note in getattr(error, "__notes__", ()) if not isinstance(note, _RemoteTraceback))
+        for inner in (*(error.exceptions if isinstance(error, BaseExceptionGroup) else ()), error.__cause__):
+            if inner is not None:
+                tell(inner, True)
+
+    tell(error, named)
+    return "\n".join(said)
+
+
+def kind_of(error: BaseException) -> str:
+    """The kind it is (§7): the one it states, a Stop's for work that left because it was told to
+    (``InterruptedError``), else ``failed``."""
+
+    stated = "cancelled" if isinstance(error, InterruptedError) else getattr(error, "kind", None)
+    return stated if isinstance(stated, str) and stated in KINDS else "failed"
+
+
+def is_stop(error: BaseException) -> bool:
+    """Whether ``error`` is only how what was stopped left, and nothing that went wrong."""
+
+    return kind_of(error) == "cancelled"
+
+
 def error_payload(error: BaseException, *, kind: str | None = None) -> dict[str, Any]:
-    if kind is None:
-        if isinstance(error, PluginError):
-            kind = error.kind
-        elif isinstance(error, Refused) or type(error).__name__ == "TuneRefused":
-            kind = "refused"
-        else:
-            kind = "failed"
-    payload = {"kind": kind, "type": _qualified(type(error)), "message": str(error),
+    payload = {"kind": kind or kind_of(error), "type": _qualified(type(error)), "message": words(error),
                "traceback": "".join(traceback.format_exception(error))}
     # The serial ports that would not open on the way to it, as the call that watched them put them on it.
     faults = getattr(error, "serial_faults", None)
@@ -280,7 +316,7 @@ def error_payload(error: BaseException, *, kind: str | None = None) -> dict[str,
     return payload
 
 
-_BUILTIN = {name: getattr(builtins, name) for name in ("TimeoutError", "ValueError", "TypeError", "RuntimeError", "KeyError", "LookupError",
+_BUILTIN = {name: getattr(builtins, name) for name in ("TimeoutError", "ValueError", "TypeError", "RuntimeError", "LookupError",
                          "IndexError", "NotImplementedError", "PermissionError", "FileNotFoundError", "OSError",
                          "MemoryError", "ArithmeticError", "ZeroDivisionError", "AttributeError")}
 
@@ -311,7 +347,7 @@ def raise_remote(error: dict[str, Any]) -> None:
         exception = PluginError(kind if kind in KINDS else "failed", message,
                                 remote_type=remote_type, remote_traceback=remote_traceback)
     if remote_traceback:
-        exception.add_note(f"Remote traceback:\n{remote_traceback}")
+        exception.add_note(_RemoteTraceback(f"Remote traceback:\n{remote_traceback}"))
     raise exception
 
 
