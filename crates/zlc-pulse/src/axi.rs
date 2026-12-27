@@ -17,7 +17,7 @@
 //! and [`FakeVivado`] the twin the tests use (a memory board behind a Tcl
 //! session that understands exactly the blocks this transport writes).
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -171,7 +171,11 @@ impl Drop for VivadoProcess {
     fn drop(&mut self) { if !self.ended { self.end(false); } }
 }
 
-fn record_diagnostic(state_dir: &Path, name: &str, text: &str) { let _ = std::fs::write(state_dir.join(format!("{name}.log")), text); }
+/// `text` kept as `name`.log beside the transport's working files: where, if it could be written.
+fn record_diagnostic(state_dir: &Path, name: &str, text: &str) -> Option<PathBuf> {
+    let path = state_dir.join(format!("{name}.log"));
+    std::fs::write(&path, text).ok().map(|()| path)
+}
 
 // ------------------------------------------------------------------ the Tcl it writes
 fn byte_address(word: u32) -> Result<u32> {
@@ -240,14 +244,6 @@ pub fn wrap_tcl(lines: &[String], marker: &str) -> String {
              if {{[dict exists $zlc_axi_options -errorinfo]}} {{ puts [dict get $zlc_axi_options -errorinfo] }}\n\
              }} else {{\n    puts \"{marker}_OK\"\n}}\n\
              puts \"{marker}_END\"\nflush stdout\n", lines.join("\n"))
-}
-
-/// `what` went wrong, and everything Vivado printed in the block `marker` opens, as it came: a caught
-/// error is its last line (the trace behind it stays in the action's log).
-fn told(what: String, output: &str, marker: &str) -> Error {
-    let said = output.split_once(&format!("{marker}_BEGIN")).map_or(output, |(_, said)| said);
-    let said = said.split_once(&format!("{marker}_TRACE")).map_or(said, |(said, _)| said).replace(&format!("{marker}_ERROR "), "");
-    Error::new(Kind::Runtime, if said.trim().is_empty() { what } else { format!("{what}: {}", said.trim()) })
 }
 
 fn init_tcl(hw_server_url: &str, probes: Option<&Path>) -> Vec<String> {
@@ -372,14 +368,23 @@ impl JtagAxiRegisterTransport {
         let text = wrap_tcl(lines, &marker);
         let written = state.session.as_mut().ok_or_else(|| Error::new(Kind::Runtime, "persistent Vivado transport is not running; call start() explicitly"))?
             .write(&text);
-        if written.is_err() {
+        if let Err(error) = written {
             self.fail(state, true);
-            return Err(Error::new(Kind::Runtime, format!("Vivado stopped before {action}")));
+            return Err(Error::new(Kind::Runtime, format!("Vivado stopped before {action}: {error}")));
         }
         let output = self.read_until(state, &marker, deadline, stop)?;
         record_diagnostic(&self.state_dir, action, &output);
-        if output.contains(&format!("{marker}_ERROR")) { return Err(told(format!("persistent Vivado {action} failed"), &output, &marker)); }
+        if let Some((_, error)) = output.split_once(&format!("{marker}_ERROR ")) {
+            let error = error.split_once(&format!("{marker}_TRACE")).map_or(error, |(error, _)| error).trim();
+            return Err(self.failure(Kind::Runtime, format!("persistent Vivado {action} failed: {error}"), &output));
+        }
         Ok(output)
+    }
+
+    /// `what` went wrong, and where all that Vivado had printed by then is: it prints every word it writes.
+    fn failure(&self, kind: Kind, what: String, printed: &str) -> Error {
+        let kept = record_diagnostic(&self.state_dir, "failure", printed).map_or_else(String::new, |path| format!(" (all it printed: {})", path.display()));
+        Error::new(kind, format!("{what}{kept}"))
     }
 
     fn read_until(&self, state: &mut AxiState, marker: &str, deadline: Instant, stop: Option<&Event>) -> Result<String> {
@@ -401,7 +406,7 @@ impl JtagAxiRegisterTransport {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.fail(state, false);
-                return Err(Error { kind: Kind::Timeout, ..told(format!("Vivado action timed out waiting for {marker}"), &lines.join("\n"), marker) });
+                return Err(self.failure(Kind::Timeout, format!("Vivado action timed out waiting for {marker}"), &lines.join("\n")));
             }
             let session = state.session.as_mut().ok_or_else(|| Error::new(Kind::Runtime, "persistent Vivado process exited unexpectedly"))?;
             match session.read_line(remaining.min(READ_SLICE)) {
@@ -413,7 +418,7 @@ impl JtagAxiRegisterTransport {
                 }
                 Err(_) => {
                     self.fail(state, false);
-                    return Err(told("persistent Vivado process exited unexpectedly".into(), &lines.join("\n"), marker));
+                    return Err(self.failure(Kind::Runtime, "persistent Vivado process exited unexpectedly".into(), &lines.join("\n")));
                 }
             }
         }
@@ -740,8 +745,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("zlc-axi-launch-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let missing = VivadoLauncher { vivado: folder.join("no-vivado.exe") }.launch(&folder).err().unwrap();
-        assert!(missing.message.contains("was not found"), "{}", missing.message);
-        assert!(std::fs::read_to_string(folder.join("start_failure.log")).unwrap().contains("was not found"));
+        assert!(missing.message.contains("no-vivado.exe"), "{}", missing.message);
+        assert!(missing.message.ends_with(&std::fs::read_to_string(folder.join("start_failure.log")).unwrap()), "{}", missing.message);
         // cmd.exe stands in for Vivado's Tcl prompt: it answers a line and leaves on `exit`.
         let mut session = VivadoLauncher { vivado: std::path::PathBuf::from("cmd.exe") }.launch(&folder).unwrap();
         session.write("echo zlc-ready\r\n").unwrap();
