@@ -64,6 +64,11 @@ impl Kind {
             Kind::Installer => "installation".into(),
         }
     }
+    /// The window a client names.
+    pub fn named(name: &Value) -> Result<Kind, String> {
+        name.as_str().and_then(Kind::parse).ok_or_else(|| format!("No window is called {name}: the names are devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, \
+            slm-editor:<device>, addressing-editor:<device> and review:<node>"))
+    }
     pub fn parse(key: &str) -> Option<Kind> {
         match key {
             "devices" => Some(Kind::Devices), "task-console" => Some(Kind::TaskConsole), "pulse-editor" => Some(Kind::PulseEditor),
@@ -333,7 +338,7 @@ impl Windows {
     /// `kind`'s window as it is on screen, a PNG (`Pixels::capture`).
     pub fn capture(&self, kind: &Kind, done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) -> Result<(), String> {
         if self.setup.headless { return Err(NO_WINDOWS.into()); }
-        self.get(kind).and_then(|window| window.screen.as_ref()).ok_or_else(|| format!("The {} window is not open", kind.title()))?.pixels.capture(done)
+        self.get(kind).and_then(|window| window.screen.as_ref()).ok_or_else(|| format!("The window {} is not open", kind.key()))?.pixels.capture(done)
     }
 
     /// What a page says of its own picture mappings.

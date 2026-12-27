@@ -1105,10 +1105,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => (action, command),
                     };
-                    if action == "close_window" && command.get("window").is_some_and(|window| !window.is_null()) {
+                    if action == "close_window" {
                         // One window, as its × closes it (MCP addresses it by name).
-                        let kind = command["window"].as_str().and_then(windows::Kind::parse).filter(|kind| windows.get(kind).is_some() && listed(kind, &viewers))
-                            .ok_or_else(|| format!("No open window {}", command["window"]))?;
+                        let kind = windows::Kind::named(&command["window"])?;
+                        if windows.get(&kind).is_none() || !listed(&kind, &viewers) { return Err(format!("The window {} is not open", kind.key())); }
+                        // One that is the program's own closes with it, by the command that asks about what is unsaved.
+                        if matches!(kind, windows::Kind::Devices | windows::Kind::TaskConsole) || standalone && kind == windows::Kind::PulseEditor {
+                            return Err(format!("The window {} closes with the program: close_experiment does", kind.key()));
+                        }
                         self_proxy.send_event(AppEvent::CloseWindow(kind)).map_err(|_| "event loop closed".to_owned())?;
                         let state = json!({"type":"state", "request": command["id"], "error": null, "result": {"closed": command["window"]}});
                         remote::settle(&state, &mut remote_pending);
@@ -1118,10 +1122,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // The page asked about each unsaved draft and the operator chose Discard.
                         discard_pulse = true;
                         return self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::PulseEditor)).map_err(|_| "event loop closed".to_owned());
-                    }
-                    if action == "close_window" {
-                        if !origin.is_operator() { return Err("Name the window to close".into()); }
-                        return self_proxy.send_event(AppEvent::Close("close_window".into())).map_err(|_| "event loop closed".to_owned());
                     }
                     if action == "stop_all" {
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
@@ -1163,8 +1163,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if action == "show_window" {
                         if windows.headless() { return Err(windows::NO_WINDOWS.into()); }
-                        let kind = command["window"].as_str().and_then(windows::Kind::parse)
-                            .ok_or("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, slm-editor:<device>, addressing-editor:<device> or review:<node>")?;
+                        let kind = windows::Kind::named(&command["window"])?;
                         match &kind {
                             // A review window is its run's request's: it opens with it, never on its own.
                             windows::Kind::Review(node) if windows.get(&kind).is_none() => return Err(format!("{node} has no open point review")),
@@ -1997,16 +1996,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             // The file named, else the next free name in today's folder (looked for with the writing, off this thread).
                             let path = (call.name == "save_image").then(|| (call.params["path"].as_str().map(|path| root.join(path)), workbench.workspace().today()));
                             // The named window's picture (MCP addresses windows by name); the Task Console's by default.
-                            let Some(shown) = call.params["window"].as_str().map_or(Some(windows::Kind::TaskConsole), windows::Kind::parse) else {
-                                answer(Err("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device> or log:<device>".into())); return Ok(());
-                            };
+                            let shown = call.params.get("window").filter(|window| !window.is_null()).map_or(Ok(windows::Kind::TaskConsole), windows::Kind::named);
                             let reply = call.reply.clone();
-                            let captured = windows.capture(&shown, move |png| {
+                            let captured = shown.and_then(|shown| windows.capture(&shown, move |png| {
                                 let _ = reply.send(png.and_then(|png| Ok(zlc_bus::door::ToolOutput { json: match path {
                                     Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
                                     None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
                                 }, png: Some(png) })));
-                            });
+                            }));
                             if let Err(error) = captured { answer(Err(error)); }
                         }
                         "close_experiment" => {

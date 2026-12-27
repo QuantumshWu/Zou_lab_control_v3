@@ -66,17 +66,16 @@ pub struct PanelRef {
 pub struct SaveImage {
     /// A .png file; omitted, the window asks (a remote client's goes to today's data folder).
     pub path: Option<String>,
-    /// Which window: devices, task-console (default), figure-viewer or pulse-editor.
+    /// Which window, by its name in get_state windows; omitted, task-console.
     pub window: Option<String>,
 }
 
-/// Close one of the instrument's windows, as its × does: a Figure Viewer drops its Figure, a
-/// control or the Pulse Editor hides, a log ends; Devices or TaskConsole closes the experiment.
+/// Close one of the instrument's windows, as its × does.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloseWindow {
-    /// A window from get_state windows (e.g. figure-viewer-2, log:camera).
-    pub window: Option<String>,
+    /// Its name in get_state windows (e.g. figure-viewer-2, log:camera).
+    pub window: String,
 }
 
 /// Show one of the instrument's windows in front; the answer comes once it is on screen (its `windows` then list it visible).
@@ -96,7 +95,7 @@ pub struct ShowWindow {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WindowRef {
-    /// devices, task-console (default), figure-viewer or pulse-editor.
+    /// Which window, by its name in get_state windows; omitted, task-console.
     pub window: Option<String>,
 }
 
@@ -1157,7 +1156,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("save_image", SaveImage, control, false,
         "Save image…: one window as it is on screen (its view, controls and every plot) as a PNG; the reply also carries the image."),
     command!("close_window", CloseWindow, control, false,
-        "Close a window as its × does: a Figure Viewer drops its Figure, a control or the Pulse Editor hides, a log ends; Devices or TaskConsole closes the experiment. get_state windows names them."),
+        "Close a window as its × does: a Figure Viewer drops its Figure, a control or the Pulse Editor hides, a log ends, an SLM's or addressing card's editor ends with its draft, \
+        a point review is rejected, which stops its run. Devices and TaskConsole close with the program (close_experiment)."),
     command!("read_signal", ReadSignal, read, true,
         "A published signal's numbers, the latest publication's or the whole dataset's: a page of them as a table, or with `path` all of them in a file for a program (guide files). A number that cannot be used (not taken yet, not valid, not finite) is null."),
     command!("list_files", ListFiles, read, true,

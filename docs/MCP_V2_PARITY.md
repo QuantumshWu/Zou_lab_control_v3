@@ -43,7 +43,7 @@ v2, with the reason).
 | `lab_initialize()` | Init the authored apparatus. | `apply_devices`. | present |
 | `lab_close(scope=session)` | Shut down devices. | `shut_down_devices`. | present |
 | `lab_close(scope=experiment, decision)` | Close the application; unsaved drafts first answer `needs_confirmation` with discard/cancel. | `close_experiment {discard_changes?}`: refused while the Pulse Editor holds unsaved changes unless `discard_changes`. | added |
-| `lab_close(scope=editor, device_id)` | Close one Control window. | — | different: a v3 editor window is a view of shared state (`show_window` brings it back); closing it changes nothing a client needs |
+| `lab_close(scope=editor, device_id)` | Close one Control window. | — | different: `close_window {window}`, which closes any window as its × does. The Pulse Editor is a view of shared state and hides; an SLM's or addressing card's editor ends with its draft |
 | `lab_run_recipe(name, parameters, start)` | Apply a recipe's layout, start its followers and entry node. | `run_recipe`. | present |
 | `lab_action(logic.add / update / rename / validate / start / stop / revert / remove)` | Logic rows. | `add_node` / `edit_node` / `rename_node` / `check_node` / `start_node` / `stop_node` / `revert_node` / `remove_node`. | present |
 | `lab_action(panel.add / update / remove / edit / refresh / save)` | Panels. | `add_panel` / `configure` (+ `rename_panel`, `set_panel_interval`, `set_panel_overlay`, `publish_panel_outputs`) / `close_panel` / `edit_panel` / `refresh_panel_edit` / `save`. | present |
