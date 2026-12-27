@@ -70,6 +70,13 @@ impl Workspace {
     }
 }
 
+/// The file that `name` in a field or a command means: a file name alone is in `folder`, its kind's; one with a folder is
+/// from the workspace's root; a whole path is itself.
+pub fn file_named(root: &Path, folder: &str, name: &str) -> PathBuf {
+    let name = Path::new(name.trim());
+    if name.components().count() > 1 { root.join(name) } else { root.join(folder).join(name) }
+}
+
 /// One workspace resource a draft names: its field's spec, the label its issue uses, the text selected.
 #[derive(Clone, Debug)]
 pub struct ResourceAsk { pub spec: crate::types::WorkspaceResource, pub label: String, pub selected: String }

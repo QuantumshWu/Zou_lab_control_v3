@@ -6,7 +6,7 @@
 //! instrument state reports that request settled. Queries are answered from the
 //! accepted state, the runtime and the last accepted front of each panel.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -19,6 +19,7 @@ use zlc_core::rows::{self, line};
 use zlc_core::runtime::{Moment, PublicationKey, Runtime, Seen, SignalDescription, Stale};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 use zlc_workbench::{Due, Known, Rests, Workbench, held, split_signal};
+use zlc_workbench::workspace::{LAYOUTS, PULSES, file_named};
 
 use crate::readers::{self, Taken};
 
@@ -135,13 +136,18 @@ pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), Strin
         .map_err(|error| format!("The door for AI clients: {error}"))
 }
 
-/// A remote client's relative file paths are the workspace's (v2: workspace-relative), as the workbench reads its own.
-pub fn workspace_paths(params: &mut Value, root: &std::path::Path) {
+/// The files the command `name` names are the workspace's, as a node's field names one ([`file_named`]).
+pub fn workspace_paths(name: &str, params: &mut Value, root: &Path) {
     let Some(object) = params.as_object_mut() else { return };
     for key in ["path", "document"] {
-        if let Some(Value::String(path)) = object.get_mut(key) {
-            if !path.is_empty() && std::path::Path::new(path.as_str()).is_relative() { *path = root.join(&*path).display().to_string(); }
-        }
+        let Some(Value::String(file)) = object.get_mut(key) else { continue };
+        let folder = match (name, key) {
+            _ if file.is_empty() => continue,
+            (_, "document") | ("pulse_open" | "pulse_save", _) => PULSES,
+            ("load_layout" | "save_layout", _) => LAYOUTS,
+            _ => "",
+        };
+        *file = file_named(root, folder, file).display().to_string();
     }
 }
 
@@ -161,9 +167,9 @@ pub fn row<'a>(mut states: impl Iterator<Item = &'a Value>, panel: &str) -> Opti
 }
 
 /// The command a tool call becomes; `row`: of the panel it is for, as that is shown.
-pub fn command_for(call: &RemoteCall, id: u64, row: Option<&Value>, root: &std::path::Path) -> Result<Value, String> {
+pub fn command_for(call: &RemoteCall, id: u64, row: Option<&Value>, root: &Path) -> Result<Value, String> {
     let mut command = call.params.clone();
-    workspace_paths(&mut command, root);
+    workspace_paths(&call.name, &mut command, root);
     let object = command.as_object_mut().ok_or("tool arguments must be an object")?;
     if matches!(call.name.as_str(), "open" | "save_layout" | "load_layout" | "save_apparatus" | "load_apparatus" | "pulse_open")
         && object.get("path").is_none_or(Value::is_null) {
@@ -696,7 +702,7 @@ mod tests {
         let area = json!({"x": [1, 2], "y": [3, 4]});
         let given = json!({"panel": "figure-1-2", "size": null, "binding": null, "fit": {"model": "gaussian_offset", "options": null}, "viewport": {"x": [1, 2]}, "facet_focus": null,
             "selectors": [{"kind": "area", "value": area}, {"kind": "threshold", "value": 5}]});
-        let told = command_for(&call("configure", given, mpsc::channel().0), 7, row(states.iter(), "figure-1-2"), std::path::Path::new("")).unwrap();
+        let told = command_for(&call("configure", given, mpsc::channel().0), 7, row(states.iter(), "figure-1-2"), Path::new("")).unwrap();
         assert_eq!(parameters(&told), json!({"panel": "figure-1-2", "fit": {"model": "gaussian_offset"}, "viewport": {"x": [1, 2], "y": null}, "facet_focus": null,
             "selectors": [{"kind": "area", "value": area, "facet_index": null, "revision": 4}, {"kind": "threshold", "value": 5, "facet_index": null, "revision": 1}]}));
     }
@@ -849,14 +855,14 @@ mod tests {
             runtime.commit(&fit, &Bundle { inputs: vec![Input::Event { signal: CENTER.into(), ordinal: 0, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![shown] }).unwrap();
         };
         assert_eq!(read(FRAMES, &Moment::default()).err(), Some(Never("@logic/camera/frames has not published (list_signals names the signals)".into())));
+        assert_eq!(taken(&runtime, &json!({"signal": FRAMES}), &Moment::default(), &rests, &|signal| (signal == FRAMES).then(|| "the camera is unplugged".into())).err(),
+                   Some(Never("@logic/camera/frames has not published: the camera is unplugged".into())));
         let camera = expose(1);
         draw(&camera);
         let (before, live) = (runtime.moment(CENTER), json!({"panels": [{"id": "panel-1", "binding": {"signal": FRAMES}}],
             "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": CENTER, "published": true}]}}]}}));
         assert_eq!(read(CENTER, &before).unwrap()["ordinal"], 0);
         // The next run: what stands of the fit is of the one before.
-        assert_eq!(taken(&runtime, &json!({"signal": FRAMES}), &Moment::default(), &rests, &|signal| (signal == FRAMES).then(|| "the camera is unplugged".into())).err(),
-                   Some(Never("@logic/camera/frames has not published: the camera is unplugged".into())));
         runtime.seal(&camera, json!({})).unwrap();
         let camera = expose(2);
         let then = runtime.moment(CENTER);
@@ -878,6 +884,19 @@ mod tests {
         paused.set(false);
         draw(&camera);
         assert!(read(CENTER, &then).is_ok());
+    }
+
+    /// A file is named from the workspace's root; a pulse or a layout named by itself is in the folder of its kind.
+    #[test]
+    fn a_pulse_named_without_a_folder_is_in_its_own() {
+        let root = Path::new("C:/lab/workspace");
+        for (command, field, named, meant) in [("pulse_run", "document", "mot.json", "C:/lab/workspace/pulses/mot.json"), ("pulse_run", "document", "pulses/mot.json", "C:/lab/workspace/pulses/mot.json"),
+            ("pulse_save", "path", "mot.json", "C:/lab/workspace/pulses/mot.json"), ("load_layout", "path", "day.json", "C:/lab/workspace/layouts/day.json"),
+            ("read_signal", "path", "all.npz", "C:/lab/workspace/all.npz"), ("pulse_open", "path", "D:/pulses/mot.json", "D:/pulses/mot.json")] {
+            let mut params = json!({field: named});
+            workspace_paths(command, &mut params, root);
+            assert_eq!(Path::new(params[field].as_str().unwrap()), Path::new(meant), "{command} {named}");
+        }
     }
 
     /// The newest of a signal, as who has it has seen it.

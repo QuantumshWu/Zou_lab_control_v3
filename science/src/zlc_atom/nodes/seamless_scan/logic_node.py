@@ -63,7 +63,7 @@ SEAMLESS_SCAN_SCHEMA = AuthoringSchema(
             "Pulse template",
             "",
             required=True,
-            description="Pulse filename relative to workspace/pulses (for example imaging.json), or an absolute path.",
+            description="A Pulse file of the workspace's pulses folder, by its name (imaging.json).",
         ),
         AuthoringField(
             "plan",

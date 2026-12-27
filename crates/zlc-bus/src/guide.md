@@ -247,8 +247,8 @@ profiles, and `fit: {model, fit_all_facets: true}` fits each. `focus {panel, ind
 `list_files {directory}` and `read_file {path}` read the workspace (relative paths are from its root): text
 a page of bytes at a time (`offset`, `next_offset`), PNG/JPEG as an image, a Figure archive (`.npz`) as its
 datasets and sections (`dataset`, `plot` with the recipe and fit, `source`, `lineage`; `section` picks one).
-Relative paths in other commands are from the workspace root too, except resource fields (a pulse), which name a file
-in their folder (`pulses/`).
+Relative paths in other commands are from the workspace root too; a pulse or a layout named without a folder is the one
+in `pulses/` or `layouts/`, which is how a node's pulse field names it.
 
 `save {panel, path: "data/.../result.png"}` writes the panel's picture (a PNG, or a PDF/SVG by the suffix) and its
 Figure archive (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is

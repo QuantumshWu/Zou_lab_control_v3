@@ -812,7 +812,7 @@ pub struct RunRecipe {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseDocument {
-    /// Path of a zlc.pulse JSON document.
+    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
     pub document: String,
 }
 
@@ -820,7 +820,7 @@ pub struct PulseDocument {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseRun {
-    /// Path of a zlc.pulse JSON document.
+    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
     pub document: String,
     /// API field id (pulse_describe) -> [number, unit]; converted exactly into the field's own unit.
     pub api_values: Option<BTreeMap<String, Quantity>>,
@@ -860,7 +860,7 @@ pub struct PulseScanPlan {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseEstimate {
-    /// Path of a zlc.pulse JSON document.
+    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
     pub document: String,
     /// One API timing combination per entry (field id -> [number, unit]); at most 256; none: the authored values.
     pub api_points: Option<Vec<BTreeMap<String, Quantity>>>,
@@ -913,7 +913,7 @@ pub struct PulseWait {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseOpen {
-    /// Path of a zlc.pulse JSON document; the window may omit it to ask with a file dialog.
+    /// A zlc.pulse JSON document; one named without a folder is in pulses/. The window may omit it to ask with a file dialog.
     pub path: Option<String>,
     /// Replace unsaved changes (otherwise refused).
     pub discard_changes: Option<bool>,
@@ -922,7 +922,7 @@ pub struct PulseOpen {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseSave {
-    /// Where to save (.json); omitted saves to the open file's path (the window asks when there is none).
+    /// Where to save (.json; without a folder: in pulses/); omitted saves to the open file's path (the window asks when there is none).
     pub path: Option<String>,
     /// The window asks where, whatever the open file's path.
     pub save_as: Option<bool>,
