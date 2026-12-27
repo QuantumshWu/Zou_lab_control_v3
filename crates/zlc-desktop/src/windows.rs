@@ -189,7 +189,7 @@ impl Windows {
             None
         } else { Some(self.screen(kind, target, first_request)?) };
         self.open.push(AppWindow { kind: kind.clone(), screen, ready: false, first_request, painted: false, wanted: visible, waiting: Default::default() });
-        self.admit();
+        if self.reviewing() { self.admit(); }
         Ok(())
     }
 
@@ -300,18 +300,21 @@ impl Windows {
         if let Some(window) = self.get_mut(kind) { window.wanted = false; }
         if let Some(window) = self.window(kind) { chrome::set_visible(window, false); }
     }
+    /// Whether a point review is open.
+    fn reviewing(&self) -> bool { self.open.iter().any(|window| matches!(window.kind, Kind::Review(_))) }
     /// v2's review dialog was application modal: while a point review is open, the windows that are none take no input.
+    /// Said as one opens or goes, and as a window is made while one is open, never else: a window whose file dialog is
+    /// open takes none either, and that is the dialog's to say.
     fn admit(&self) {
-        let review = |kind: &Kind| matches!(kind, Kind::Review(_));
-        let asked = self.open.iter().any(|window| review(&window.kind));
-        for (kind, screen) in self.screens() { screen.window.set_enable(!asked || review(kind)); }
+        let asked = self.reviewing();
+        for (kind, screen) in self.screens() { screen.window.set_enable(!asked || matches!(kind, Kind::Review(_))); }
     }
     /// The window and its page are gone (v2: a closed log, a closed Figure).
     pub fn close(&mut self, kind: &Kind) {
         let Some(at) = self.open.iter().position(|window| window.kind == *kind) else { return };
         let closed = self.open.remove(at);
         // Before a review itself goes: the window it came from is then the one in front.
-        self.admit();
+        if matches!(kind, Kind::Review(_)) { self.admit(); }
         drop(closed);
     }
     pub fn get(&self, kind: &Kind) -> Option<&AppWindow> { self.open.iter().find(|window| window.kind == *kind) }
