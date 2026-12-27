@@ -7,9 +7,10 @@
 //! on a memory transport that does not finish by itself, and a playback thread
 //! that advances STATUS and CURSOR the way the RTL does, one run at a time,
 //! handing each run to the [`World`] (the simulation's `simulation.board`).
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use zlc_core::journal::{self, json, Value};
@@ -247,13 +248,22 @@ impl Fired {
 /// Counts [`Fired::number`].
 static FIRES: AtomicU64 = AtomicU64::new(1);
 
-/// Why what a Stop has ended came to nothing.
+/// Why what a Stop has ended came to nothing, and what was asked of a board that is let go.
 pub const STOPPED: &str = "a Stop came after this was asked for and ended it";
+pub const LET_GO: &str = "the board this was asked of has been let go";
 
-/// Leave to play on a board, taken when a play is asked for ([`Board::leave`]) and shown when it begins. The board's next
-/// Stop takes back all that it has given ([`Board::stop`]): what was asked for before that, begun or not, plays no more.
+/// Leave to play on a board, taken when a play is asked for ([`Board::leave`]) and shown when it begins. It stands until it
+/// is taken back, and then says why. The board's next Stop takes back all that it has given ([`Board::stop`]): what was asked
+/// for before that, begun or not, plays no more. A board let go gives none that stands ([`Board::let_go`]).
 #[derive(Clone, Default)]
-pub struct Leave(Arc<()>);
+pub struct Leave(Arc<OnceLock<&'static str>>);
+
+impl Leave {
+    fn stands(&self) -> Result<()> { self.0.get().map_or(Ok(()), |why| Err(Error::new(Kind::Interrupted, *why))) }
+
+    /// Why a LOAD or a FIRE came to nothing: what took its leave back and cut it off, rather than what that made of it on the way.
+    fn cut(&self, error: Error) -> Error { self.stands().err().unwrap_or(error) }
+}
 
 /// What the board holds and plays, as whoever aligns to its triggers needs it (`revision` counts every change), and
 /// when that was sent and answered (this computer's clock, microseconds since the Unix epoch).
@@ -315,15 +325,18 @@ impl Play {
 }
 
 /// What is played, and whoever is told each change of it ([`Board::on_change`]): under one lock, so that who finds a
-/// change finds it told. `stopping`: how many are making the board safe now ([`Board::ending`]); nothing is fired then.
-/// `leave`: what a play has to show to begin.
+/// change finds it told. `stopping`: how many are making the board safe now ([`Safing`]). `leave`: what a play that is asked
+/// for now has to show when it begins.
 struct Kept { play: Play, watchers: Vec<Box<dyn Fn(u64) -> bool + Send>>, stopping: u32, leave: Leave }
 
-impl Kept {
-    /// Refused once a Stop has come since `leave` was given.
-    fn stands(&self, leave: &Leave) -> Result<()> {
-        if Arc::ptr_eq(&self.leave.0, &leave.0) { return Ok(()); }
-        Err(Error::new(Kind::Interrupted, STOPPED))
+/// The board is being made safe, counted in [`Kept::stopping`] from when that is asked for until it is done or given up:
+/// nothing is fired meanwhile, and nobody else says what became of the last FIRE.
+struct Safing<B: Deref<Target = Board>>(B);
+
+impl<B: Deref<Target = Board>> Drop for Safing<B> {
+    fn drop(&mut self) {
+        guard(&self.0.kept).stopping -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -433,9 +446,9 @@ impl Board {
     /// became of it, and nothing is fired: the last FIRE is the one that this has ended.
     fn ending<T>(&self, make_safe: impl FnOnce() -> Result<T>) -> Result<T> {
         guard(&self.kept).stopping += 1;
+        let _safing = Safing(self);
         let made = make_safe();
-        self.change(|Kept { play, stopping, .. }| {
-            *stopping -= 1;
+        self.change(|Kept { play, .. }| {
             let Some(number) = play.last.as_ref().map(|last| last.number) else { return false };
             let now = match &made {
                 Ok(_) => Fate::Safed,
@@ -478,16 +491,14 @@ impl Board {
         self.changed.wait_while(guard(&self.kept), |kept| kept.stopping > 0).unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether what has this `leave` may begin: not once a Stop has come, nor while the last FIRE is not known to be over.
-    /// What is asked for after a Stop begins after it.
+    /// Whether what has this `leave` may begin: not once that has been taken back, nor while the last FIRE is not known to be
+    /// over. What is asked for after a Stop begins once that has made the board safe.
     fn begins(&self, leave: &Leave) -> Result<()> {
+        leave.stands()?;
         let kept = self.settled();
-        kept.stands(leave)?;
+        leave.stands()?;
         kept.play.free()
     }
-
-    /// Why a LOAD or a FIRE came to nothing: a Stop that cut it off, rather than what that made of it on the way.
-    fn cut(&self, leave: &Leave, error: Error) -> Error { guard(&self.kept).stands(leave).err().unwrap_or(error) }
 
     /// LOAD a program (and its table), with the `leave` of the play it is for. Refused once a Stop has taken that back, and
     /// while the last FIRE is not known to be over; one that fails leaves the board safe.
@@ -496,7 +507,7 @@ impl Board {
         let (began, sent_us, row_count) = (Instant::now(), journal::now_us(), rows.len());
         let loaded = match &self.link { Link::Virtual(board) => board.streamer.load(program, source, rows), Link::Remote(client) => client.load(program, source, rows) };
         self.say("load", json!({"rows": row_count, "ms": began.elapsed().as_secs_f64() * 1e3, "error": loaded.as_ref().err().map(|error| error.message.clone())}));
-        let loaded = loaded.map_err(|error| self.cleared(self.cut(leave, error)));
+        let loaded = loaded.map_err(|error| self.cleared(leave.cut(error)));
         self.holds(sent_us);
         loaded
     }
@@ -606,7 +617,7 @@ impl Board {
         let mut sent = (Instant::now(), journal::now_us());
         let sending = || {
             let kept = &mut *guard(&self.kept);
-            kept.stands(leave)?;
+            leave.stands()?;
             if kept.stopping > 0 { return Err(Error::new(Kind::Runtime, "the board was made safe while this FIRE was being prepared; it was not sent")); }
             let play = &mut kept.play;
             play.free()?;
@@ -621,7 +632,7 @@ impl Board {
         // Said once the board has answered: `ms` earlier is when the FIRE was sent.
         self.say("fire", json!({"run_repeats": run_repeats, "scan_repeats": scan_repeats, "ms": sent.0.elapsed().as_secs_f64() * 1e3,
             "command_id": fired.as_ref().ok().map(|(_, id)| *id), "error": fired.as_ref().err().map(|error| error.message.clone())}));
-        let fired = fired.map_err(|error| { let error = self.cleared(self.cut(leave, error)); self.holds(sent.1); error });
+        let fired = fired.map_err(|error| { let error = self.cleared(leave.cut(error)); self.holds(sent.1); error });
         if let Ok((applied, command_id)) = &fired {
             // It has its command id now, and what became of it meanwhile stands.
             self.change(|Kept { play, .. }| {
@@ -721,14 +732,23 @@ impl Board {
         match &self.link { Link::Virtual(board) => board.streamer.cursor(), Link::Remote(client) => client.cursor() }
     }
 
-    /// Stop: from now on nothing plays that was asked for before, begun or not. What it answers makes the board safe, and
-    /// may wait for that: to be run off a window's turn.
+    /// Stop: from now on nothing plays that was asked for before, begun or not, and what is asked for after it begins once
+    /// the board is safe. What this answers makes it so, and may wait for that: to be run off a window's turn.
     #[must_use = "the board is made safe by what a Stop answers"]
     pub fn stop(self: &Arc<Self>) -> impl FnOnce() -> Result<SafeReadback> + Send + 'static {
-        guard(&self.kept).leave = Leave::default();
-        let board = self.clone();
-        move || board.safe()
+        let safing = {
+            let mut kept = guard(&self.kept);
+            // A board let go gives no other.
+            if kept.leave.0.set(STOPPED).is_ok() { kept.leave = Leave::default(); }
+            kept.stopping += 1;
+            Safing(self.clone())
+        };
+        move || safing.0.safe()
     }
+
+    /// The board is let go: from now on it gives no leave that stands, and none that it has given does. What plays there goes
+    /// on until the board is made safe, by its [`Board::close`] at the latest.
+    pub fn let_go(&self) { let _ = guard(&self.kept).leave.0.set(LET_GO); }
 
     /// SAFE now; a FIRE that plays is stopped and will not report. One that would not stop may still play. What has leave
     /// to play begins after it all the same: that is the board's Stop to take back.
@@ -751,6 +771,7 @@ impl Board {
     /// SAFE, then let the connection go. Its error says what may still play there, where anything may: the board did not go
     /// safe, or (a `ConnectionError`) the connection had gone before, so that nobody could be told to make it so.
     pub fn close(&self) -> Result<()> {
+        self.let_go();
         let closed = self.ending(|| match &self.link {
             Link::Virtual(board) => { let _ = board.safe(); board.streamer.close() }
             Link::Remote(client) => client.close(),

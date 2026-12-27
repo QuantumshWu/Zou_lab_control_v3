@@ -204,8 +204,27 @@ fn a_stop_ends_whatever_was_asked_for_before_it() {
         if let Err(why) = play.join().unwrap() { assert_eq!(why.message, zlc_pulse::board::STOPPED); }
         assert_ne!(board.playing(), Some(true), "nor after its asker has been answered");
     }
+    // Asked for after it, a play begins once the board is safe, and is not ended by it.
+    let safe = board.stop();
+    let after = { let (board, leave, document) = (board.clone(), board.leave(), document.clone()); std::thread::spawn(move || zlc_pulse::run::run_document(&board, &leave, &document, &[], None, 0, 1)) };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!after.is_finished(), "that Stop goes on");
+    safe().unwrap();
+    let next = command_id(&after.join().unwrap().unwrap());
+    assert_eq!(last(&board), Some((Some(next), Fate::Playing)));
+    // One that nobody carries out keeps nobody off the board.
+    drop(board.stop());
+    board.safe().unwrap();
     let next = command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
-    assert_eq!(last(&board), Some((Some(next), Fate::Playing)), "asked for after it");
+    // A board let go gives no leave that stands, before a Stop of it or after.
+    let early = board.leave();
+    board.let_go();
+    assert_eq!(last(&board), Some((Some(next), Fate::Playing)), "until it is made safe");
+    let late = board.leave();
+    board.stop()().unwrap();
+    let given = [early, late, board.leave()];
+    for leave in &given { assert_eq!(load(leave).unwrap_err().message, zlc_pulse::board::LET_GO); }
+    assert_eq!(last(&board), Some((Some(next), Fate::Safed)));
     board.close().unwrap();
 }
 

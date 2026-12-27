@@ -370,6 +370,7 @@ impl Editor {
         self.device_available()?;
         let target = if mode == CONNECTION_REMOTE { Some(parse_endpoint(endpoint)?) } else { None };
         let previous = self.link.board.clone();
+        if let Some(previous) = &previous { previous.let_go(); }
         let (mode_owned, endpoint_owned) = (mode.to_owned(), endpoint.to_owned());
         self.submit_device(Doing::Connecting, move |operation| {
             let released = previous.and_then(|previous| let_go(&previous));

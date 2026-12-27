@@ -1348,6 +1348,12 @@ impl PulseHost {
         let post = self.post.clone();
         let given = self.given.take().expect("checked");
         let board = self.editor.board().cloned();
+        // A Stop, whatever the board's lane is at; that this did not make it safe its close says, in its turn there.
+        if let Some(board) = &board {
+            board.let_go();
+            let safe = board.stop();
+            self.desk.safe_lane().run(move || { let _ = safe(); });
+        }
         self.desk.set_device(None);
         self.editor.detach_given();
         // No board: each watch is told nothing is held any more.
@@ -1377,6 +1383,7 @@ impl PulseHost {
     pub fn shutdown(&mut self) -> Vec<u64> {
         if self.closing.is_some() || self.closed { return Vec::new(); }
         let board = self.editor.board().cloned();
+        if let Some(board) = &board { board.let_go(); }
         let served = self.given.take().and_then(|mut given| given.child.take());
         self.safe_actions.unregister(SAFE_OUTPUT);
         let (done, closing) = mpsc::channel::<()>();
@@ -2127,6 +2134,24 @@ mod tests {
             assert_eq!(last_fire(&host).map(|(_, fate)| fate), Some(Fate::Playing));
             board(&host).safe().unwrap();
         }
+    }
+
+    /// Closing the sequencer is its Stop: at once, whatever the board's lane is at, and nothing that waited there plays.
+    #[test]
+    fn nothing_plays_on_a_sequencer_that_is_being_closed() {
+        let (mut host, events, document) = host("closing");
+        let board = board(&host);
+        let first = ask(&mut host, &events, "pulse_run", played(&document, 0), None).unwrap()["command_id"].as_u64().unwrap() as u32;
+        let (free, held) = channel::<()>();
+        host.desk.device_lane().run(move || { let _ = held.recv(); });
+        assert!(matches!(host.command("pulse_run", &played(&document, 0), false, 2, None), Handled::Later));
+        host.close_device("sequencer");
+        assert!(board.wait_report(first, Some(Duration::from_secs(10))).unwrap_err().message.contains("the board was made safe"), "while its lane is at something else");
+        drop(free);
+        let (_, answer) = replies(&mut host, &events, 1).remove(0);
+        assert!(answer.unwrap_err().ends_with(zlc_pulse::board::LET_GO));
+        assert_eq!(board.last_fire().map(|last| (last.command_id, last.fate)), Some((Some(first), Fate::Safed)), "nothing more was fired");
+        host.shutdown();
     }
 
     /// A run that ends with its FIRE unreported -- its process died, say -- leaves the board SAFE.

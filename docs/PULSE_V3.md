@@ -225,8 +225,11 @@ connection had gone and nothing is held any more.
   when it is asked for (`Board::leave`) and shows it at its LOAD and at its FIRE; a Stop takes
   back all that was given, from when it is pressed. So nothing waits for a play to have come
   through: what had not begun is refused ("a Stop came after this was asked for and ended
-  it"), and what is asked for after the Stop plays after it. A SAFE that is no Stop (before a
-  LOAD, after a failure, at a run's end) takes nobody's leave.
+  it"), and what is asked for after the Stop begins once that has made the board safe. A SAFE
+  that is no Stop (before a LOAD, after a failure, at a run's end) takes nobody's leave.
+- A board that is let go (the device closed, the editor connected elsewhere, the program
+  ended) gives no leave any more (`Board::let_go`): what still waited for it is refused, and
+  closing the device sends its SAFE at once, whatever the board's lane is at.
 - A run that was told to stop plays no more: its `pulse_run` is refused, and it ends as stopped.
 - Editing, validating, saving and previewing are never blocked: they cannot move
   atoms. The board digest comparison ("is the board playing what I see?") is a
