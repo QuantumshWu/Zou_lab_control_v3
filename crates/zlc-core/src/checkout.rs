@@ -35,9 +35,11 @@ pub const LOCAL: &str = ".local";
 
 /// This checkout's runtime folder, `<checkout>\.local`; `ZLC_V3_LOCAL` names
 /// another (a harness that keeps several instruments of one checkout apart).
-pub fn local_root() -> PathBuf {
-    std::env::var_os("ZLC_V3_LOCAL").filter(|value| !value.is_empty()).map(PathBuf::from).unwrap_or_else(|| root().join(LOCAL))
-}
+/// AI clients come to a program by it (zlc-bus, door.rs).
+pub fn local_root() -> PathBuf { local_named().unwrap_or_else(|| root().join(LOCAL)) }
+
+/// The runtime folder that `ZLC_V3_LOCAL` names, if it does.
+pub fn local_named() -> Option<PathBuf> { std::env::var_os("ZLC_V3_LOCAL").filter(|value| !value.is_empty()).map(PathBuf::from) }
 
 /// One subfolder of [`local_root`]: `webview2` (the windows' browser profile),
 /// `logs` (zlc-desktop's output when nobody redirected it),

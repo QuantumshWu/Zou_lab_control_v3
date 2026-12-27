@@ -1199,7 +1199,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!(Entry "guide", GuideTopic, true,
         "How things are done here, by topic (start with overview); with a tool's name as the topic, what that tool takes. Changes nothing."),
     command!(Entry "list_experiments", Empty, true,
-        "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
+        "The programs of this ZLC running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
         Starts nothing. Every other tool but guide takes that number as `experiment`: the program the call is for."),
     command!("get_state", GetState, read, true,
         "What the instrument is and does now. Without arguments a line for each device, logic node (with its latest run) and panel: what it is and how it stands, what is not said being none or no; and the board, the pulse board, Figure Viewers, windows. \

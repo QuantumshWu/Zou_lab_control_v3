@@ -11,10 +11,12 @@
 //! shape: a client leaves what its revision does not know in a result unread.
 
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use zlc_core::checkout;
 
 use crate::catalog::{self, Answered, COMMANDS, CommandSpec, EXPERIMENT, GuideTopic};
 use crate::compose::{self, Answer, Wanted};
@@ -34,11 +36,11 @@ const INTRODUCTION: Duration = Duration::from_secs(3);
 /// A JSON-RPC error.
 fn error(code: i64, message: impl Into<String>) -> Value { json!({"code": code, "message": message.into()}) }
 
-/// The client of this process, and the programs behind `doors` that it can reach.
-struct Entry { doors: String, client: Mutex<String> }
+/// The client of this process, and the runtime folder of the programs that it can reach.
+struct Entry { folder: PathBuf, client: Mutex<String> }
 
 impl Entry {
-    fn new(doors: &str) -> Self { Self { doors: doors.to_owned(), client: Mutex::new("mcp-client".into()) } }
+    fn new(folder: &Path) -> Self { Self { folder: folder.to_owned(), client: Mutex::new("mcp-client".into()) } }
 
     /// The result of a request, or its error; `wanted`: whether the client still waits for it.
     fn answer(&self, method: &str, params: &Value, wanted: Wanted) -> Result<Value, Value> {
@@ -83,7 +85,11 @@ impl Entry {
         if spec.answered == Answered::Entry {
             return Ok(match spec.name {
                 "guide" => guide::guide(spec.read::<GuideTopic>(Value::Object(arguments))?.topic.as_deref().unwrap_or("overview"))?,
-                _ => { spec.read::<catalog::Empty>(Value::Object(arguments))?; json!({"experiments": self.experiments()}) }
+                _ => {
+                    spec.read::<catalog::Empty>(Value::Object(arguments))?;
+                    let running = self.experiments();
+                    if running.is_empty() { json!({"experiments": running, "note": self.none()}) } else { json!({"experiments": running}) }
+                }
             }.into());
         }
         let number = arguments.get(EXPERIMENT).cloned().unwrap_or_default();
@@ -100,15 +106,18 @@ impl Entry {
     /// The program a call names. One that names none is refused, however few run: the one running now need not be
     /// the one the caller has in mind (that has ended, and another workspace's runs).
     fn named(&self, number: &Value) -> Result<Found, String> {
-        if let Some(door) = door::found(&self.doors).into_iter().find(|door| compose::same(number, &json!(door.number))) { return Ok(door); }
+        if let Some(door) = door::found(&self.folder).into_iter().find(|door| compose::same(number, &json!(door.number))) { return Ok(door); }
         let why = if number.is_null() { "Say which experiment this is for: `experiment`, its number".to_owned() } else { format!("No experiment {number} is running") };
         let running: Vec<String> = self.experiments().iter().map(|row| format!("{} ({}, {})", row[EXPERIMENT], row["kind"].as_str().unwrap_or_default(), row["workspace"].as_str().unwrap_or("not answering"))).collect();
-        Err(format!("{why}. Nothing was done. Running now: {}.", if running.is_empty() { "none (its operator starts ZLC)".to_owned() } else { running.join(", ") }))
+        Err(format!("{why}. Nothing was done. {}", if running.is_empty() { self.none() } else { format!("Running now: {}.", running.join(", ")) }))
     }
+
+    /// What a client is told while there is no program it can reach: one that does run is another installation's.
+    fn none(&self) -> String { format!("No ZLC runs whose runtime folder is {}, and this zlc-mcp reaches no other. Its operator starts it.", self.folder.display()) }
 
     /// What each program running says of itself; one that says nothing in time is named all the same.
     fn experiments(&self) -> Vec<Value> {
-        let found = door::found(&self.doors);
+        let found = door::found(&self.folder);
         let mut rows: Vec<Value> = found.iter().map(|door| json!({EXPERIMENT: door.number, "kind": door.kind.word(), "answers": false})).collect();
         let (told, said) = mpsc::channel();
         for (index, door) in found.into_iter().enumerate() {
@@ -168,7 +177,7 @@ fn result(answer: Result<Answer, String>) -> Value {
 }
 
 /// Answer the client on stdin and stdout until stdin ends.
-pub fn serve_stdio() -> std::io::Result<()> { serve(door::DOORS, std::io::stdin().lock(), std::io::stdout()) }
+pub fn serve_stdio() -> std::io::Result<()> { serve(&checkout::local_root(), std::io::stdin().lock(), std::io::stdout()) }
 
 /// The requests that still wait for an answer, and where it goes.
 struct Client<W> { entry: Entry, waiting: Mutex<Vec<Value>>, out: Mutex<W> }
@@ -201,8 +210,8 @@ impl<W: Write + Send + 'static> Client<W> {
     }
 }
 
-fn serve(doors: &str, messages: impl BufRead, out: impl Write + Send + 'static) -> std::io::Result<()> {
-    let client = Arc::new(Client { entry: Entry::new(doors), waiting: Mutex::new(Vec::new()), out: Mutex::new(out) });
+fn serve(folder: &Path, messages: impl BufRead, out: impl Write + Send + 'static) -> std::io::Result<()> {
+    let client = Arc::new(Client { entry: Entry::new(folder), waiting: Mutex::new(Vec::new()), out: Mutex::new(out) });
     for line in messages.split(b'\n') {
         let line = line?;
         if line.iter().all(u8::is_ascii_whitespace) { continue; }
@@ -222,10 +231,23 @@ const CALL_SECONDS: u64 = catalog::WAIT_SECONDS as u64 + 60;
 
 /// How `client` is told of this program.
 pub fn client_config(client: &str) -> Result<String, String> {
-    let command = std::env::current_exe().map_err(|error| error.to_string())?.display().to_string();
+    let command = std::env::current_exe().map_err(|error| error.to_string())?;
+    let folder = checkout::local_named().map(std::path::absolute).transpose().map_err(|error| error.to_string())?;
+    registration(client, &command, folder.as_deref())
+}
+
+/// `folder`: the runtime folder of the programs it is for, where that is not its checkout's: a client starts it with no
+/// more than it has been told.
+fn registration(client: &str, command: &Path, folder: Option<&Path>) -> Result<String, String> {
+    let (command, folder) = (command.display().to_string(), folder.map(|folder| folder.display().to_string()));
     match client {
-        "claude" => Ok(serde_json::to_string_pretty(&json!({"mcpServers": {"zlc": {"type": "stdio", "command": command, "args": []}}})).unwrap()),
-        "codex" => Ok(format!("[mcp_servers.zlc]\ncommand = {}\nargs = []\ntool_timeout_sec = {CALL_SECONDS}\n", Value::from(command))),
+        "claude" => {
+            let mut server = json!({"type": "stdio", "command": command, "args": []});
+            if let Some(folder) = folder { server["env"] = json!({"ZLC_V3_LOCAL": folder}); }
+            Ok(serde_json::to_string_pretty(&json!({"mcpServers": {"zlc": server}})).unwrap())
+        }
+        "codex" => Ok(format!("[mcp_servers.zlc]\ncommand = {}\nargs = []\ntool_timeout_sec = {CALL_SECONDS}\n{}", Value::from(command),
+            folder.map(|folder| format!("env = {{ ZLC_V3_LOCAL = {} }}\n", Value::from(folder))).unwrap_or_default())),
         _ => Err("client is claude or codex".into()),
     }
 }
@@ -237,7 +259,7 @@ mod tests {
     use zlc_core::control::Origin;
 
     use super::*;
-    use crate::door::{Host, Kind, ToolOutput, open, tests::{doors, ending, may}};
+    use crate::door::{Host, Kind, ToolOutput, open, tests::{Folder, ending, may}};
 
     /// A program that names its workspace in every reply, and whose run takes its time.
     struct Bench(&'static str);
@@ -257,17 +279,18 @@ mod tests {
 
     #[test]
     fn a_call_is_for_the_program_it_names() {
-        let doors = doors("named");
-        let entry = Entry::new(&doors);
-        assert_eq!(reply(&call(&entry, "list_experiments", json!({}))), json!({"experiments": []}));
+        let folder = Folder::of("named");
+        let entry = Entry::new(&folder);
+        let none = format!("No ZLC runs whose runtime folder is {}, and this zlc-mcp reaches no other. Its operator starts it.", folder.display());
+        assert_eq!(reply(&call(&entry, "list_experiments", json!({}))), json!({"experiments": [], "note": none}));
         assert!(reply(&call(&entry, "guide", json!({})))["content"].as_str().unwrap().contains("node_id"), "the guide needs no program");
-        assert_eq!(refusal(&call(&entry, "get_state", json!({}))), "Say which experiment this is for: `experiment`, its number. Nothing was done. Running now: none (its operator starts ZLC).");
+        assert_eq!(refusal(&call(&entry, "get_state", json!({}))), format!("Say which experiment this is for: `experiment`, its number. Nothing was done. {none}"));
         // With one running too: it need not be the one the caller has in mind.
-        open(&doors, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), may(true)).unwrap();
+        open(&folder, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), may(true)).unwrap();
         assert!(refusal(&call(&entry, "stop_all", json!({}))).ends_with("Nothing was done. Running now: 7 (experiment, C:/lab)."));
         assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 7, "node": "scan"}))), json!({"bench": "C:/lab", "tool": "get_state", "params": {"node": "scan"}, "origin": "remote client 'mcp-client'"}));
-        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), may(true)).unwrap();
-        open(&doors, Kind::Experiment, 9, Arc::new(Bench("C:/other")), may(false)).unwrap();
+        open(&folder, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), may(true)).unwrap();
+        open(&folder, Kind::Experiment, 9, Arc::new(Bench("C:/other")), may(false)).unwrap();
         assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 5})))["bench"], "C:/figures");
         assert_eq!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))), "No experiment 8 is running. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
         assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("may only look"));
@@ -279,11 +302,13 @@ mod tests {
         let steps = reply(&twice(7));
         assert_eq!((steps["completed"].clone(), steps["results"][0]["result"]["params"].clone()), (json!(true), json!({"node": "scan"})), "{steps}");
         assert_eq!(refusal(&twice(9)), "This call is for experiment 7, and its get_state names 9. Nothing was done: ask each in a call of its own.");
-        let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
+        let answer = reply(&call(&entry, "list_experiments", json!({})));
+        assert!(answer.get("note").is_none());
+        let listed = answer["experiments"].clone();
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
         assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");
         // One that ends over a call: what became of it is not known.
-        ending(&doors, 11);
+        ending(&folder, 11);
         assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 11, "panel": "p"}))).contains("Whether that was done is not known"));
         for (tool, arguments) in [("guide", json!({"subject": "scan"})), ("list_experiments", json!({"all": true})), ("wait_for", json!({"experiment": 7})), ("start_node", json!({"experiment": 7}))] {
             assert!(refusal(&call(&entry, tool, arguments)).starts_with(&format!("invalid arguments for {tool}: ")), "{tool}");
@@ -292,9 +317,9 @@ mod tests {
 
     #[test]
     fn each_revision_of_the_protocol_is_answered() {
-        let doors = doors("revisions");
-        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
-        let entry = Entry::new(&doors);
+        let folder = Folder::of("revisions");
+        open(&folder, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
+        let entry = Entry::new(&folder);
         let ask = |method: &str, params: Value| entry.answer(method, &params, &|| true);
         // Before 2026-07-28: `initialize`, whose client is every later call's.
         for (asked, spoken) in [("2024-11-05", "2024-11-05"), ("2025-06-18", "2025-06-18"), ("2031-01-01", "2025-11-25")] {
@@ -343,10 +368,10 @@ mod tests {
 
     #[test]
     fn requests_are_answered_as_they_are_done_and_one_taken_back_is_not() {
-        let doors = doors("stdio");
-        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
+        let folder = Folder::of("stdio");
+        open(&folder, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
         let ((ask, asked), (tell, told)) = (mpsc::channel(), mpsc::channel());
-        let server = std::thread::spawn(move || serve(&doors, BufReader::new(Lines(asked)), Said(tell)));
+        let server = std::thread::spawn(move || serve(&folder, BufReader::new(Lines(asked)), Said(tell)));
         let send = |line: &str| ask.send(format!("{line}\r\n").into_bytes()).unwrap();
         let mut said = Vec::new();
         let mut next = || loop {
@@ -375,6 +400,19 @@ mod tests {
         assert_eq!(both, [Some(6), Some(7)], "several at once");
         drop(ask);
         server.join().unwrap().unwrap();
-        assert!(client_config("claude").unwrap().contains("mcpServers") && client_config("codex").unwrap().starts_with("[mcp_servers.zlc]\ncommand = \"") && client_config("other").is_err());
+    }
+
+    /// A client is told where this program is, and of the runtime folder that was named to it, which it would not know.
+    #[test]
+    fn a_client_is_told_all_that_this_program_is_started_with() {
+        let (command, folder) = (Path::new(r"C:\zlc\bin\ai\zlc-mcp.exe"), Path::new(r"C:\bench two\local"));
+        let claude = |folder| serde_json::from_str::<Value>(&registration("claude", command, folder).unwrap()).unwrap()["mcpServers"]["zlc"].clone();
+        let server = json!({"type": "stdio", "command": r"C:\zlc\bin\ai\zlc-mcp.exe", "args": []});
+        assert_eq!(claude(None), server);
+        assert_eq!((claude(Some(folder))["env"].clone(), claude(Some(folder))["command"].clone()), (json!({"ZLC_V3_LOCAL": r"C:\bench two\local"}), server["command"].clone()));
+        let codex = "[mcp_servers.zlc]\ncommand = \"C:\\\\zlc\\\\bin\\\\ai\\\\zlc-mcp.exe\"\nargs = []\ntool_timeout_sec = 1860\n";
+        assert_eq!(registration("codex", command, None).unwrap(), codex);
+        assert_eq!(registration("codex", command, Some(folder)).unwrap(), format!("{codex}env = {{ ZLC_V3_LOCAL = \"C:\\\\bench two\\\\local\" }}\n"));
+        assert!(registration("other", command, None).is_err());
     }
 }

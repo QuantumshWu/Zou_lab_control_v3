@@ -1,5 +1,5 @@
-//! `zlc-mcp`: what an AI client starts to reach the experiments running on this
-//! computer (mcp.rs); it never starts one.
+//! `zlc-mcp`: what an AI client starts to reach the experiments that its
+//! installation of ZLC runs (mcp.rs); it never starts one.
 //! `zlc-mcp --client-config claude|codex` prints what the client is to be told of it.
 fn main() {
     let mut args = std::env::args().skip(1);

@@ -137,7 +137,7 @@ impl Host for DesktopHost {
 /// Open this program's door to AI clients; `operate`: whether they may change anything, as its operator has it.
 pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, operate: Arc<AtomicBool>, ending: Arc<AtomicBool>, root: PathBuf)
                  -> Result<(), String> {
-    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root }), operate)
+    door::open(&zlc_core::checkout::local_root(), kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root }), operate)
         .map_err(|error| format!("The door for AI clients: {error}"))
 }
 

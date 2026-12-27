@@ -1,9 +1,13 @@
 //! The door of a running program: how an AI client's calls reach it, from this
 //! computer and this Windows user only.
 //!
-//! Each program has one named pipe, `\\.\pipe\zou-lab-control.<kind>.<number>`
+//! Each program has one named pipe, `\\.\pipe\zou-lab-control.<folder>.<kind>.<number>`
 //! (its process number). The name alone says that it runs and what it is, and
 //! goes with the process: nothing is written down that could be out of date.
+//! `<folder>` stands for the runtime folder it writes in (`checkout::local_root`),
+//! by which it is looked for: a caller comes to the programs of its own
+//! installation, never to another checkout's, nor to one that a test has started
+//! with a folder of its own, nor that test to the one on the bench.
 //!
 //! One connection is one call. The caller sends a line of JSON, `{client, tool,
 //! arguments}`, and is sent a line back: `{reply, picture?}` or `{refused}`. A
@@ -15,6 +19,7 @@
 //! `zlc-mcp` (mcp.rs) is the caller: it speaks the AI clients' protocol, and
 //! this is all it needs of the program.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,8 +51,10 @@ impl Kind {
     pub fn word(self) -> &'static str { match self { Kind::Experiment => "experiment", Kind::FigureViewer => "figure-viewer", Kind::PulseEditor => "pulse-editor" } }
 }
 
-/// What the doors on this computer are called; a test's own have another name.
-pub const DOORS: &str = "zou-lab-control";
+/// What the doors of the programs that write in `folder` are called, however that is spelt: it has to be there.
+fn doors(folder: &Path) -> std::io::Result<String> {
+    Ok(format!("zou-lab-control.{}", crate::digest(folder.canonicalize()?.as_os_str().as_encoded_bytes().iter().copied())))
+}
 
 /// A running program's door, as its pipe's name says it.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,18 +84,21 @@ impl Found {
     pub fn ask(&self, call: &Value) -> Result<Value, Lost> { pipe::ask(&self.pipe, call) }
 }
 
-/// The doors open on this computer, in the order of their numbers.
-pub fn found(doors: &str) -> Vec<Found> {
-    let mut found: Vec<Found> = pipe::names().iter().filter_map(|name| Found::named(doors, name)).collect();
+/// The doors open on this computer of the programs that write in `folder`, in the order of their numbers.
+pub fn found(folder: &Path) -> Vec<Found> {
+    // One that is not there has nobody writing in it.
+    let Ok(doors) = doors(folder) else { return Vec::new() };
+    let mut found: Vec<Found> = pipe::names().iter().filter_map(|name| Found::named(&doors, name)).collect();
     found.sort_by_key(|door| door.number);
     found
 }
 
-/// Open the door of program `number` to `host`, for as long as the process runs; `operate`: whether callers may
-/// change anything, as the program has it when they call.
-pub fn open(doors: &str, kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicBool>) -> std::io::Result<()> {
+/// Open the door of program `number`, which writes in `folder`, to `host`, for as long as the process runs; `operate`:
+/// whether callers may change anything, as the program has it when they call.
+pub fn open(folder: &Path, kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicBool>) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
     let desk = Desk { kind, number, host, operate, in_flight: AtomicU64::new(0), answered: Mutex::new(None) };
-    pipe::serve(&Found::new(doors, kind, number).pipe, move |line| desk.answer(line))
+    pipe::serve(&Found::new(&doors(folder)?, kind, number).pipe, move |line| desk.answer(line))
 }
 
 /// What is behind a door: whom it lets do what, and how its calls stand.
@@ -105,7 +115,7 @@ const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator 
 /// What a caller with the tools of another release is told where that shows: in the program's facts, and where it is
 /// refused what this program does not know. A client that was open over an update keeps the tools it began with.
 const ANOTHER_RELEASE: &str = "This AI client's zlc-mcp is of another release than the program, so its tools and guide need not be the program's. \
-    Restart the AI client, once; told this again, it is registered to another folder's, and is to be registered to bin\\ai\\zlc-mcp.exe of this ZLC's.";
+    Restart the AI client, once.";
 
 impl Desk {
     fn answer(&self, line: &str) -> Value {
@@ -315,16 +325,28 @@ mod pipe {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::{Read, Write};
+    use std::path::PathBuf;
 
     use super::*;
 
-    /// Doors of one test alone.
-    pub fn doors(test: &str) -> String { format!("zlc-test-{}-{test}", std::process::id()) }
+    /// The runtime folder of one test's programs alone.
+    pub struct Folder(PathBuf);
+    impl Folder {
+        pub fn of(test: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("zlc-door-{}-{test}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+    }
+    impl std::ops::Deref for Folder { type Target = Path; fn deref(&self) -> &Path { &self.0 } }
+    impl Drop for Folder { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
     pub fn may(operate: bool) -> Arc<AtomicBool> { Arc::new(AtomicBool::new(operate)) }
 
+    fn program(folder: &Path, number: u32) -> Found { Found::new(&doors(folder).unwrap(), Kind::Experiment, number) }
+
     /// A program that ends over every call.
-    pub fn ending(doors: &str, number: u32) { pipe::serve(&Found::new(doors, Kind::Experiment, number).pipe, |_| panic!("the program ends")).unwrap(); }
+    pub fn ending(folder: &Path, number: u32) { pipe::serve(&program(folder, number).pipe, |_| panic!("the program ends")).unwrap(); }
 
     /// A program that answers with what it was asked, a picture of the bytes asked for, or not at all.
     struct Echo(&'static str);
@@ -345,13 +367,18 @@ pub(crate) mod tests {
 
     #[test]
     fn a_door_is_found_by_its_name_and_answers_each_call_by_itself() {
-        let doors = doors("one");
-        assert!(found(&doors).is_empty());
-        open(&doors, Kind::Experiment, 7001, Arc::new(Echo("C:/lab")), may(true)).unwrap();
+        let folder = Folder::of("one");
+        assert!(found(&folder).is_empty());
+        open(&folder, Kind::Experiment, 7001, Arc::new(Echo("C:/lab")), may(true)).unwrap();
         let operate = may(false);
-        open(&doors, Kind::FigureViewer, 42, Arc::new(Echo("C:/lab")), operate.clone()).unwrap();
-        assert!(open(&doors, Kind::Experiment, 7001, Arc::new(Echo("another")), may(true)).is_err(), "its name is taken");
-        let [figure, lab] = <[Found; 2]>::try_from(found(&doors)).unwrap();
+        open(&folder, Kind::FigureViewer, 42, Arc::new(Echo("C:/lab")), operate.clone()).unwrap();
+        assert!(open(&folder, Kind::Experiment, 7001, Arc::new(Echo("another")), may(true)).is_err(), "its name is taken");
+        // They are found by the folder they write in, however it is spelt, and by no other: one that is there, or is not.
+        let (other, spelt) = (Folder::of("other"), folder.display().to_string().to_uppercase());
+        open(&other, Kind::Experiment, 7001, Arc::new(Echo("C:/other")), may(true)).unwrap();
+        assert_eq!((found(&folder.join("gone")), found(&other).len()), (Vec::new(), 1));
+        assert_eq!([found(Path::new(&spelt)), found(&other.join("..").join(folder.file_name().unwrap()))], [found(&folder), found(&folder)]);
+        let [figure, lab] = <[Found; 2]>::try_from(found(&folder)).unwrap();
         assert_eq!([(figure.kind, figure.number), (lab.kind, lab.number)], [(Kind::FigureViewer, 42), (Kind::Experiment, 7001)]);
         // Its facts, and a call: checked, run for the client that made it, its answer an object.
         let facts = lab.ask(&json!({})).unwrap()["reply"].clone();
@@ -385,16 +412,16 @@ pub(crate) mod tests {
         assert!(refused(&lab, call("get_fit", json!({"panel": "p"}))).starts_with("ZLC failed on this get_fit"));
         assert_eq!(lab.ask(&json!({})).unwrap()["reply"]["calls_in_flight"], 0);
         // One that ends over a call was asked; one that had ended before was not.
-        ending(&doors, 7003);
-        assert_eq!(Found::new(&doors, Kind::Experiment, 7003).ask(&call("get_state", json!({}))), Err(Lost::Unanswered));
-        assert_eq!(Found::new(&doors, Kind::Experiment, 7002).ask(&json!({})), Err(Lost::Gone));
+        ending(&folder, 7003);
+        assert_eq!(program(&folder, 7003).ask(&call("get_state", json!({}))), Err(Lost::Unanswered));
+        assert_eq!(program(&folder, 7002).ask(&json!({})), Err(Lost::Gone));
     }
 
     #[test]
     fn calls_run_side_by_side_and_a_large_answer_comes_whole() {
-        let doors = doors("many");
-        open(&doors, Kind::Experiment, 1, Arc::new(Echo("")), may(true)).unwrap();
-        let door = found(&doors).pop().unwrap();
+        let folder = Folder::of("many");
+        open(&folder, Kind::Experiment, 1, Arc::new(Echo("")), may(true)).unwrap();
+        let door = found(&folder).pop().unwrap();
         // One asks for 5 MiB and comes to read them only when forty others have been answered.
         let mut slow = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\{}", door.pipe)).unwrap();
         writeln!(slow, "{}", call("get_panel_image", json!({"panel": "p"}))).unwrap();

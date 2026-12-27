@@ -94,8 +94,13 @@ is told to. That is done once: zlc-mcp needs no experiment running, offers the s
 whichever runs, and keeps nothing from one call to the next.
 
 A call reaches the program through its door (`crates/zlc-bus/src/door.rs`), the named pipe
-`\\.\pipe\zou-lab-control.<kind>.<process number>`. It is there while the program is, for this
+`\\.\pipe\zou-lab-control.<folder>.<kind>.<process number>`. It is there while the program is, for this
 Windows user on this computer alone; there is no port, no token and no file about what runs.
+`<folder>` stands for the runtime folder, the checkout's `.local` or the one `ZLC_V3_LOCAL` names. A zlc-mcp comes to
+the programs that have the same one: another checkout's, or an instrument that a test has started with a folder of its
+own, is never taken for the one on the bench. So whoever starts an instrument with `ZLC_V3_LOCAL` starts the zlc-mcp of
+its clients with the same (`--client-config` prints it along, asked with it). With none running, a client is told which
+folder was looked for.
 `list_experiments` names what runs: `experiment` (the number), `kind`, `workspace`, what
 clients may do, and whether it answers its callers. Every other call but `guide` says which
 program it is for, `experiment`; one that says none, or one no longer running, is refused with
@@ -132,7 +137,7 @@ it is up.
 It ends by `close_experiment`, or with the program that started it: a pipe given to it as standard input closes when
 that program ends (or closes it), and the instrument then closes as by the window's ×. With no such pipe (a console,
 `NUL`) it runs until `close_experiment`. Beside another instrument give it folders of its own: `--workspace`, and
-`ZLC_V3_LOCAL` for its logs and local data.
+`ZLC_V3_LOCAL` for its logs and local data, by which its clients also come to it.
 
 ## Other computers of the lab (v2's Remote and Browser sharing)
 

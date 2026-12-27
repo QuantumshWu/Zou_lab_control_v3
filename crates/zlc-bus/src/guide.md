@@ -33,9 +33,10 @@ the first that did not come about.
 What you read is of the run started last. Asked before that has published anything, a read is answered once it has;
 when it ended without any, the reply's `note` says that what it gives is of the run before.
 
-Which experiment. `list_experiments` names the programs that run on this computer: `experiment` (its number), `kind`
-(an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`, whether you may operate it or only
-look. Every other call but `guide` gives that number, `experiment`: the program it is for. No call starts a program.
+Which experiment. `list_experiments` names the programs that run on this computer of the ZLC your zlc-mcp belongs to:
+`experiment` (its number), `kind` (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`,
+whether you may operate it or only look. Every other call but `guide` gives that number, `experiment`: the program it
+is for. No call starts a program.
 A number that no longer runs is refused, naming what does: ZLC was closed or started anew, so read the state again.
 
 Topics: setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files, recipes,

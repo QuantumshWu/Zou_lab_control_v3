@@ -37,7 +37,7 @@ next started.
   board on this computer, also the FPGA build's `fpga` command). The UI is served
   from `apps\desktop\ui`, whose compiled `dist\` is tracked in git.
 - `bin\ai\zlc-mcp.exe` (downloaded with the engine): what an AI client starts to reach the
-  experiments running on this computer (`zlc-mcp --client-config claude` or `codex`).
+  experiments this checkout runs (`zlc-mcp --client-config claude` or `codex`).
 - `bin\scripts\*.bat`: every step for scripting and automation, the same
   `tools\*.ps1` installation.exe runs. Each runs from any folder and pauses on
   an error (set `ZLC_NO_PAUSE=1` for automation).
@@ -68,7 +68,7 @@ Everything stays inside the checkout:
   browser profile), `logs` (zlc-desktop's errors and plugin output and installation.exe's
   steps, one file per run, the last 20 of each kept), `vivado` (the pulse server's
   JTAG session), and the plugins' `simulation`, `slm_gpu_cache` and `cupy` caches.
-  `ZLC_V3_LOCAL` names another.
+  `ZLC_V3_LOCAL` names another. AI clients come to a program by it: `zlc-mcp.exe` has the same.
 
 An executable finds the UI, `science\src`, the FPGA tree, fonts and recipes from
 where it sits in the checkout, so a release built on one machine runs from any
