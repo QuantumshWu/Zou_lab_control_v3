@@ -72,13 +72,14 @@ SEAMLESS_SCAN_SCHEMA = AuthoringSchema(
             "",
             required=True,
             description=(
-                'JSON text: {"axes":[{"port":"device:rf:frequency","values":[500,501,502],"unit":"MHz"}]}. '
-                'Axes are outermost first; values is the explicit ordered numeric point list, not [start,stop,count]. '
+                'JSON text: {"axes":[{"port":"device:rf:frequency","range":{"start":500,"stop":510,"count":201},"unit":"MHz"}]}. '
+                'Axes are outermost first. An axis gives its range (count evenly spaced points, both ends included) '
+                'or, for points of your own, their list in order ("values":[500,501,503]). '
                 'Ports: device:<device_id>:<field>, pulse:param:<scan field_id>, api:<API field_id>, manual:<name>. '
                 'Use device Control metadata or the Pulse field/binding catalog for IDs and units. '
                 'Only authored axes are scanned; omitted Pulse scan slots retain their authored value. '
-                'The optional Values input bank uses mode="values" and value_text="500,501,502" '
-                'while values retains the independent Range bank. Manual axes require the human operator. '
+                'With mode="values", as a list typed in the editor is kept, the points are those of value_text ("500,501,502"). '
+                'Manual axes require the human operator. '
                 'Every listed axis is scanned; remove an axis to stop scanning it.'
             ),
         ),
