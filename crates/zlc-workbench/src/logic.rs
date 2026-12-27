@@ -368,18 +368,30 @@ impl Workbench {
         let (mut allowed, mut pending) = (BTreeSet::new(), vec![task.id.clone()]);
         while let Some(id) = pending.pop() {
             let Some(node) = self.node(&id).filter(|_| allowed.insert(id.clone())) else { continue };
-            let Some(descriptor) = self.catalog.get(&node.type_id) else { continue };
             let draft = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
-            let effective = fields::effective(&descriptor.parameters, &draft.values);
-            let acquisition = descriptor.node().acquisition_input.as_ref().filter(|field| descriptor.parameters.iter()
-                .find(|item| &item.name == *field).is_none_or(|item| fields::enabled(item, &effective)));
-            if let Some(chosen) = acquisition.and_then(|field| draft.values.get(field)).and_then(Value::as_str).filter(|chosen| !chosen.trim().is_empty()) {
-                pending.push(chosen.to_owned());
-            }
+            pending.extend(self.acquisition(node, draft).map(|(_, chosen)| chosen).filter(|chosen| !chosen.is_empty()).map(str::to_owned));
             pending.extend(self.producer(&draft.source_signal, host).filter(|other| self.is_processor(other)).map(|other| other.id.clone()));
         }
         allowed.remove(&task.id);
         allowed
+    }
+
+    /// The field by which a node of this type names the one that takes its shots, and the one `draft` names (none: "").
+    fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
+        let descriptor = self.catalog.get(&node.type_id)?;
+        let named = descriptor.node().acquisition_input.as_ref()?;
+        let field = descriptor.parameters.iter().find(|field| field.name == *named).filter(|field| fields::enabled(field, &fields::effective(&descriptor.parameters, &draft.values)))?;
+        Some((field, draft.values.get(named).and_then(Value::as_str).unwrap_or_default().trim()))
+    }
+
+    /// Why a node that plays for its shots would get none of its source, started by this draft: what it comes through
+    /// does not run, and is not the one the run starts itself.
+    fn sourceless(&self, node: &Node, draft: &Draft, host: &dyn Host) -> Option<String> {
+        let (field, chosen) = self.acquisition(node, draft)?;
+        let rests = |other: &&Node| other.follow.is_none() && !other.starting() && self.active_run(other).is_none_or(|run| run.state == "stopping");
+        let idle: Vec<String> = self.chain(self.producer(&draft.source_signal, host), host).filter(|other| other.id != chosen).filter(rests)
+            .map(|other| format!("{} does not run: {}start it first", other.name, if self.is_processor(other) { String::new() } else { format!("choose it as {}, or ", field.label) })).collect();
+        (!idle.is_empty()).then(|| idle.join("; "))
     }
 
     /// What the strip is told outside a command (v2 ConsolePresenter._report): new notes,
@@ -1335,6 +1347,7 @@ impl Workbench {
             }
         }
         let node = self.node(id).unwrap();
+        if let Some(error) = self.sourceless(node, running.as_ref().map_or(&node.draft, |frozen| &frozen.draft), host) { self.node_mut(id)?.error = Some(error.clone()); return Err(error); }
         let frozen = if let Some(running) = running { running } else {
             let values = self.draft_values(node);
             // Start is a boundary at which named files are read again: off the turn, the Start

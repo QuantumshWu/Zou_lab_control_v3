@@ -169,8 +169,10 @@ Its `form.editor_facts` list the members, axes and labels; issues read `<name> Â
 
 ## scan
 
-Seamless Scan (`seamless_scan`) plays a pulse over a scan plan, restarting its acquisition node itself, and
-publishes `@logic/<node>/scan` from its source signal. `plan` is JSON text `{"axes": [{"port": ...,
+Seamless Scan (`seamless_scan`) plays a pulse over a scan plan and publishes `@logic/<node>/scan` from its source
+signal. `acquisition_logic` names the node that takes the shots, the camera's: the scan restarts it and waits until it
+is ready. Left blank, that node must run already; the processors between it and the scan are started once, by you.
+`plan` is JSON text `{"axes": [{"port": ...,
 "values": [...], "unit": ...}]}`; the ports (`pulse:param:<field_id>`, `api:<field_id>`, device fields) are
 in its `form.editor_facts`. Every listed axis is scanned. `repeats` are complete sweeps;
 `shots_per_point` repeat one point before the next. `estimate_node {node}` gives the plan's Pulse time

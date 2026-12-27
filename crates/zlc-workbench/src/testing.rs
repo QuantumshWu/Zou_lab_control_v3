@@ -2371,6 +2371,33 @@ mod tests {
                    (Value::Null, json!("device changes did not apply: device maintenance still waits for camera_measurement"), json!("apply")));
     }
 
+    /// A scan plays for its shots: started with nothing to take them it would play in vain and end by blaming the camera.
+    #[test]
+    fn a_scan_whose_source_does_not_run_does_not_play() {
+        let (root, mut wb, calls, mut host) = rig("sourceless", catalog());
+        std::fs::write(root.join("calibration.json"), "{}").unwrap();
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
+        add_open_node(&mut wb, &mut host, json!({"type_id": "occupancy", "source_signal": "@logic/camera_measurement/frames",
+            "artifact_inputs": {"calibrations": [{"path": "calibration.json", "frames": ["rest"]}]}}));
+        add_open_node(&mut wb, &mut host, json!({"type_id": "seamless_scan", "source_signal": "@logic/occupancy/occupied"}));
+        let scan = json!({"node": "seamless_scan"});
+        assert_eq!(apply(&mut wb, &mut host, "start_node", scan.clone()).unwrap_err(),
+                   "occupancy does not run: start it first; camera_measurement does not run: choose it as Acquisition, or start it first");
+        apply(&mut wb, &mut host, "start_node", json!({"node": "occupancy"})).unwrap();
+        // The camera started by hand, or by the scan itself.
+        apply(&mut wb, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        apply(&mut wb, &mut host, "start_node", scan.clone()).unwrap();
+        assert!(at(&calls, "start seamless_scan#1").is_some());
+        for (node, run) in [("seamless_scan", "seamless_scan#1"), ("camera_measurement", "camera_measurement#1")] {
+            apply(&mut wb, &mut host, "stop_node", json!({"node": node})).unwrap();
+            finished(&mut wb, &mut host, run);
+        }
+        assert!(apply(&mut wb, &mut host, "start_node", scan.clone()).unwrap_err().starts_with("camera_measurement does not run"));
+        apply(&mut wb, &mut host, "edit_node", json!({"node": "seamless_scan", "values": {"acquisition_logic": "camera_measurement"}})).unwrap();
+        apply(&mut wb, &mut host, "start_node", scan).unwrap();
+        assert!(at(&calls, "start seamless_scan#2").is_some());
+    }
+
     /// A client's command, asked as `request`: what it is told by then, and nothing when it is still owed its reply.
     fn client(workbench: &mut Workbench, host: &mut FakeHost, name: &str, params: Value, request: u64) -> Option<Result<Value, String>> {
         workbench.take_replies();
