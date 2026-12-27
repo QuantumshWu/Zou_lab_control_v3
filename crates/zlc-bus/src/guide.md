@@ -100,12 +100,12 @@ drives the device is refused while a run holds it. `get_device_log {device}` is 
 
 ## acquisition
 
-`camera_measurement` publishes `@logic/<node>/frames`: whole cycles of `frames_per_cycle` frames, `repeat`
-cycles (0 = until stopped). A blank exposure or ROI field keeps the camera's current value for that field.
-It arms the camera and reports `ready`; the triggers come from the Pulse: a run that goes on while its output has no
-`shape` gets none. For a finite manual capture, open
-the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`,
-`pulse_fire`. Then `wait {node}`, and `pulse_stop` if the pulse repeats forever.
+`camera_measurement` publishes `@logic/<node>/frames` (axes `repeat`, `frame`, `spatial-y`, `spatial-x`): whole
+cycles of `frames_per_cycle` frames, `repeat` cycles (0 = until stopped). A blank exposure or ROI field keeps the
+camera's current value for that field. It arms the camera and reports `ready`; the triggers come from the Pulse: a run
+that goes on while its output has no `shape` gets none. For a finite manual capture, open the pulse in the Pulse Editor
+first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`, `pulse_fire`. Then `wait {node}`, and
+`pulse_stop` if the pulse repeats forever.
 
 Calibration and Seamless Scan run their own acquisition and Pulse: start them once, not the camera by hand.
 Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
@@ -177,8 +177,10 @@ statistic?, over?, publish?}`; a term is `{of}` (a member or another variable), 
 optionally with a pick `at` (an axis or a domain) and `labels` (a list; `first`/`last` follow the axis);
 every term after the first has `op` (`+ - * /`, comparisons, `and`, `or`, `and not`, `where`, `where not`).
 Example: `{"name": "survived", "terms": [{"of": "occupied", "at": "frame", "labels": ["last"]},
-{"op": "where", "of": "occupied", "at": "frame", "labels": ["0"]}], "statistic": "mean", "over": ["Site"]}`.
-Its `form.editor_facts` list the members, axes and labels; issues read `<name> · term k: <reason>`.
+{"op": "where", "of": "occupied", "at": "frame", "labels": ["0"]}], "statistic": "mean", "over": ["Site"]}`;
+the mean brightness of each camera frame: `{"name": "brightness", "terms": [{"of": "frames"}], "statistic": "mean",
+"over": ["spatial-y", "spatial-x"]}`. Its `form.editor_facts` list the members, axes and labels once the source has
+published; issues read `<name> · term k: <reason>`.
 
 ## scan
 
