@@ -77,10 +77,11 @@ instrument takes. What must not be changed is refused with the reason: a field a
 device does not take. An unprotected live-safe field of a held device needs the operator's `accept_device_risk`.
 
 `devices[i].fields` is what each field read last (null: nobody has read them yet), in its `unit`, and whether it can
-be tuned now (`editable`, else the `reason`); its limits and other units are in `get_state {device}` (`fields[].form`). `read_device {device}` reads
-them all from the instrument again, however slow it is (about ten seconds for a SUIN TFG2934A): for a change made at
-its front panel, not for one of yours. With `reread: false` it answers from the last reading, asking the instrument
-nothing; with `unasked: true` an instrument that takes over a second answers as it was last read or set.
+be tuned now (`editable`, else the `reason`); its limits and other units are in `get_state {device}`
+(`fields[].form`). `read_device {device}` reads them all from the instrument again, however slow it is (about ten
+seconds for a SUIN TFG2934A): for a change made at its front panel, not for one of yours. With `reread: false` it
+answers from the last reading, asking the instrument nothing; with `unasked: true` an instrument that takes over a
+second answers as it was last read or set.
 `units: {field: "MHz"}` reads a field in another unit; with `keep: true` the apparatus keeps it as the operator's.
 
 No run is not no output. What is put out now: `get_state` `pulse` (`running`, the `held_point`, `claimed_by`) for the
@@ -116,8 +117,8 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
 - Directly on the board: `pulse_describe {document}` lists its API fields in play order (field_id, label,
   unit, value), scan fields and periods; `pulse_run {document, api_values: {field_id: [value, unit]},
   run_repeats}` compiles, loads and fires, answering `command_id`; `pulse_wait_done {command_id,
-  timeout_seconds}` reports it once (done, status; a run watches it and is told); `pulse_stop` makes the board safe. `pulse_estimate`
-  times a scan plan. While a run holds the sequencer, only that run plays on it.
+  timeout_seconds}` reports it once (done, status; a run watches it and is told); `pulse_stop` makes the board
+  safe. `pulse_estimate` times a scan plan. While a run holds the sequencer, only that run plays on it.
 - The Pulse Editor (what the operator sees): `pulse_open {path}`, `pulse_state` (periods, ports, bindings,
   scan table, Config, board), `pulse_edit`, `pulse_scan`, `pulse_config`, `pulse_subpulse`, `pulse_target`,
   `pulse_validate`, `pulse_save`; `get_panel_image {panel: "pulse-preview"}` is the open pulse as a timeline;
@@ -213,8 +214,9 @@ value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell.
 `not_enabled`), `parameter_names`/`parameter_units`, `fixed_parameters`, `sample_axes`, and a row per cell, a page at
 a time (`offset`/`limit`, `next_offset`): `coordinates`, `values` and `standard_errors` in the parameters' order,
 `reduced_chi_square`. A number there is a result; null is none (the fit failed, and `message` says why; the
-parameter was fixed; no error could be had). The fit's parameters are published as signals, each with its uncertainty, so another panel can plot e.g.
-`@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them (`get_state {panel}`: `form.outputs`).
+parameter was fixed; no error could be had). The fit's parameters are published as signals, each with its uncertainty,
+so another panel can plot e.g. `@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them
+(`get_state {panel}`: `form.outputs`).
 
 A cloud's size and place: draw an area around it on its image panel (see plot); `add_panel {signal:
 "@logic/<panel>/roi_frame", kind: "curve"}` is the area's profile along x, averaged over its other axes; then
@@ -229,23 +231,24 @@ profiles, and `fit: {model, fit_all_facets: true}` fits each. `focus {panel, ind
 `list_files {directory}` and `read_file {path}` read the workspace (relative paths are from its root): text
 a page of bytes at a time (`offset`, `next_offset`), PNG/JPEG as an image, a Figure archive (`.npz`) as its
 datasets and sections (`dataset`, `plot` with the recipe and fit, `source`, `lineage`; `section` picks one).
-Relative paths in other commands are from
-the workspace root too, except resource fields (a pulse), which name a file in their folder (`pulses/`).
+Relative paths in other commands are from the workspace root too, except resource fields (a pulse), which name a file
+in their folder (`pulses/`).
 
-`save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its Figure archive
-(`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is refused, naming
-it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`) writes its held
-snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document and panels;
-`list_signals`: its datasets, `@figure/...`; how the data was taken is in the file, `read_file`).
+`save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its
+Figure archive (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is
+refused, naming it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`)
+writes its held snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document and
+panels; `list_signals`: its datasets, `@figure/...`; how the data was taken is in the file, `read_file`).
 
 `read_signal {signal}` reads a published signal's numbers as a table, a page at a time: each of `rows` has its
 `coordinates` on the `row_axes`, and its `values` (and their `sigma`, where there is one) run along `columns`. A null is
 no number to use: not taken yet, not valid or not finite. `dataset: true` reads a finite run's dataset so far or a
-monitor's retained history. That is for looking. For a program that computes, `read_signal {signal, dataset, path: "data/counts.npz"}` writes all of it to a new file (any
-folder; never over a file that is there) and answers what it is, `saved` and `bytes`, without the numbers. The file is a
-NumPy archive like a saved Figure's `.npz`: `data` (repeat, point, then the value's own axes), with `data.validity` and
-`data.sigma` where there are such. `numpy.load` opens it for the numbers; `zlc_data.figure_archive.read_archive`
-(the checkout's `science/src`) gives its axes, units and how it was taken as well.
+monitor's retained history. That is for looking. For a program that computes, `read_signal {signal, dataset, path:
+"data/counts.npz"}` writes all of it to a new file (any folder; never over a file that is there) and answers what it
+is, `saved` and `bytes`, without the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat,
+point, then the value's own axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it
+for the numbers; `zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it
+was taken as well.
 
 ## recipes
 

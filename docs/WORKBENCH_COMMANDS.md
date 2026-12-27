@@ -35,7 +35,8 @@ than the reply, so a client's is answered by how it came out (`outcome.rs`):
 | `load_layout`, `clear_board` | the board is there and its drafts are checked | `{notes, issues: {node_id: [...]}}` |
 | `run_recipe` | its entry node's run has begun (`start: false`: as `load_layout`) | `{recipe, nodes, notes, result_panels, node, run}` |
 
-After 30 s, what still goes on is answered with the window's reply and `timed_out: true`.
+After 30 s, what still goes on is answered with the window's reply and `timed_out: true`. How the pulse
+commands are answered: `docs/PULSE_V3.md`, the MCP tools.
 
 ## 2. Identities and names
 
@@ -512,7 +513,8 @@ Viewer's, and is refused when none has them.
 - A plugin crash is that device's error state (v2): the runs that claim it stop with the
   error, and `apply_devices` reopens it.
 - `stop_all` stops every run and drives every registered output safe: the pulse board's
-  SAFE and each open device's `physical_outputs` (PLUGIN_PROTOCOL §7). Never refused.
+  SAFE and each open device's `physical_outputs` (PLUGIN_PROTOCOL §7). Never refused to whoever may
+  operate.
   Every output is asked at once, off the window's turn; the state's `stop_all.state` is
   `making_safe` until each has answered, then `safe` or `not_safe` (with `failures`),
   and the command is answered then.
