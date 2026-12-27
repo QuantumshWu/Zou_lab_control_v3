@@ -451,7 +451,8 @@ fn a_fire_is_known_by_its_sending_and_not_by_its_answer() {
     load_sequence(&board, &board.leave(), &read_document(&document).unwrap().1, &[], None).unwrap();
     let turn = Event::new();
     *line.safe_waits.lock().unwrap() = Some(turn.clone());
-    board.fire(&board.leave(), 0, 1).unwrap_err();
+    let broken = board.fire(&board.leave(), 0, 1).unwrap_err().message;
+    assert!(broken.starts_with("the connection to the pulse server ended") && broken.ends_with("; SAFE also failed"), "why once: {broken}");
     let sent = board.last_fire().unwrap();
     assert_eq!((sent.command_id, board.playing(), line.board.status()), (None, Some(true), STATUS_RUNNING), "the board plays it");
     turn.set();
