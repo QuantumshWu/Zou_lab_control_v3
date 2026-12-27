@@ -24,7 +24,7 @@ use crate::model::Sequence;
 use crate::remote::RemotePulseStreamer;
 use crate::schedule::{run_duration_seconds, trigger_edge_ticks, trigger_windows_by_channel};
 use crate::transport::{Event, MemoryRegisterTransport, RegisterTransport};
-use crate::wire::{STATUS_DONE, STATUS_ERROR, STATUS_LOADED, STATUS_RUNNING, load_streamer_config, require_streamer_config};
+use crate::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, load_streamer_config, require_streamer_config};
 
 /// The world side of the virtual board: what one played run does.
 pub trait World: Send + Sync {
@@ -236,6 +236,12 @@ pub struct Fired {
 impl Fired {
     /// What a sentence calls it.
     pub fn name(&self) -> String { self.command_id.map_or_else(|| "a FIRE the board has not answered".to_owned(), |command_id| format!("FIRE {command_id}")) }
+
+    /// That it may still play, and why nobody knows; None while it plays, and once it is over.
+    fn lost(&self) -> Option<String> {
+        let Fate::Reported(report) = &self.fate else { return None };
+        report.failure().filter(|_| !report.ended()).map(|failure| format!("{} {failure}", self.name()))
+    }
 }
 
 /// Counts [`Fired::number`].
@@ -274,11 +280,9 @@ impl Play {
     /// Nothing new is sent while the last FIRE is not known to be over.
     fn free(&self) -> Result<()> {
         let Some(last) = self.last.as_ref().filter(|last| !last.fate.over()) else { return Ok(()) };
-        let fire = last.name();
-        Err(Error::new(Kind::Runtime, match &last.fate {
-            Fate::Reported(report) => format!("{fire} {}; nothing new is sent to the board until it has been made safe (pulse_stop) or connected again",
-                                              report.failure().unwrap_or_default()),
-            _ => format!("{fire} is still playing, so nothing new is sent to the board; pulse_wait_done answers once it has ended, pulse_stop ends it now"),
+        Err(Error::new(Kind::Runtime, match last.lost() {
+            Some(lost) => format!("{lost}; nothing new is sent to the board until it has been made safe (pulse_stop) or connected again"),
+            None => format!("{} is still playing, so nothing new is sent to the board; pulse_wait_done answers once it has ended, pulse_stop ends it now", last.name()),
         }))
     }
 
@@ -292,14 +296,13 @@ impl Play {
     }
 
     /// What became of the last FIRE, which did not report: what its board says of it now (`said`, a snapshot that plays
-    /// nothing), or `why` nothing is known. One the board has not answered was made safe or never begun, whatever the board
-    /// says of an end: that is of the one before it.
+    /// nothing), or `why` nothing is known.
     fn without_report(&self, said: Option<&Json>, why: String) -> Fate {
-        let command_id = self.last.as_ref().and_then(|last| last.command_id);
-        if said.is_some() && command_id.is_none() { return Fate::Safed; }
+        let command_id = self.last.as_ref().and_then(|last| last.command_id).unwrap_or(0);
         let waited = Duration::from_micros(journal::now_us().saturating_sub(self.sent_us));
-        let report = DoneReport::without(command_id.unwrap_or(0), waited, said.unwrap_or(&Json::Null), why);
-        if [0, STATUS_LOADED].contains(&report.status) { Fate::Safed } else { Fate::Reported(report) }
+        let report = DoneReport::without(command_id, waited, said.unwrap_or(&Json::Null), why);
+        // A board that neither plays nor says how it ended was made safe.
+        if !report.ended() && report.status & STATUS_RUNNING == 0 { Fate::Safed } else { Fate::Reported(report) }
     }
 }
 
@@ -607,26 +610,38 @@ impl Board {
         kept.play.last.clone().filter(|last| last.number == number && !last.fate.over())
     }
 
+    /// What became of FIRE `fired`, whose wait gave no report: the board plays it no more, or (`lost`) could not be asked
+    /// or will not say.
+    fn unreported(&self, fired: &Fired, lost: Option<Error>) -> Fate {
+        let known = |said: Option<&Json>, why: String| guard(&self.kept).play.without_report(said, why);
+        match lost {
+            Some(error) if error.kind != Kind::Connection => known(None, error.message),
+            // One that was not answered was made safe or never begun: an end that the board speaks of is of the one before it.
+            lost if fired.command_id.is_none() => lost.map_or(Fate::Safed, |error| known(None, error.message)),
+            lost => match self.snapshot() {
+                Ok(said) if said.get("firing").and_then(Json::as_bool) == Some(true) => Fate::Playing,
+                // It plays no more: the board still knows how it ended, though its report was lost on the way here.
+                Ok(said) => known(Some(&said), lost.map_or_else(|| "it plays no more and gave no report".into(), |error| error.message)),
+                Err(unsaid) => known(None, lost.unwrap_or(unsaid).message),
+            },
+        }
+    }
+
     /// Follow FIRE `number` to its end, and keep what became of it. The board gives a report once: here alone it is asked,
-    /// and asked again for as long as the FIRE is not known to be over, whatever could not be learned of it before. That
-    /// ends with the next FIRE too, and when nobody holds the board any more.
+    /// and asked again for as long as the FIRE is not known to be over, unless whoever serves it will not say. That ends
+    /// with the next FIRE too.
     fn follow(board: &Weak<Board>, number: u64) {
         while let Some(board) = board.upgrade() {
             let Some(fired) = board.unended(number) else { return };
             let waited = match &board.link { Link::Virtual(board) => board.wait_done(fired.command_id), Link::Remote(client) => client.wait_done(None, fired.command_id) };
+            let refused = waited.as_ref().is_err_and(|error| error.kind != Kind::Connection);
             let now = match waited {
                 Ok(Some(report)) => Fate::Reported(report),
                 // The board is no longer this application's, and its server has made it safe.
                 Err(error) if error.kind == Kind::Interrupted => Fate::Safed,
                 unsaid => {
                     if board.unended(number).is_none() { return; }
-                    match (board.snapshot(), unsaid.err()) {
-                        // The wait failed, and it plays on.
-                        (Ok(said), _) if said.get("firing").and_then(Json::as_bool) == Some(true) => Fate::Playing,
-                        // It plays no more: the board still knows how it ended, though its report was lost on the way here.
-                        (Ok(said), lost) => guard(&board.kept).play.without_report(Some(&said), lost.map_or_else(|| "it plays no more and gave no report".into(), |error| error.message)),
-                        (Err(unsaid), lost) => guard(&board.kept).play.without_report(None, lost.unwrap_or(unsaid).message),
-                    }
+                    board.unreported(&fired, unsaid.err())
                 }
             };
             let news = board.change(|Kept { play, .. }| play.told(number, now.clone()));
@@ -635,7 +650,7 @@ impl Board {
                 board.say("report", json!({"command_id": report.command_id, "status": report.status, "elapsed_seconds": report.elapsed_seconds,
                     "cursor": report.cursor, "underflow": report.underflow, "observer_error": report.observer_error}));
             }
-            if now.over() { return; }
+            if now.over() || refused { return; }
             drop(board);
             std::thread::sleep(AGAIN);
         }
@@ -688,12 +703,17 @@ impl Board {
         match &self.link { Link::Virtual(board) => Ok(board.streamer.applied()), Link::Remote(client) => client.applied() }
     }
 
-    /// SAFE, then let the connection go.
+    /// SAFE, then let the connection go. A `ConnectionError`: it had gone, so that nobody could be told to make the board
+    /// safe, and what this application fired last may still play.
     pub fn close(&self) -> Result<()> {
-        self.ending(|| match &self.link {
+        let closed = self.ending(|| match &self.link {
             Link::Virtual(board) => { let _ = board.safe(); board.streamer.close() }
             Link::Remote(client) => client.close(),
-        })
+        });
+        match closed {
+            Err(error) if error.kind == Kind::Connection => self.last_fire().and_then(|last| last.lost()).map_or(Ok(()), |lost| Err(Error::new(Kind::Connection, lost))),
+            closed => closed,
+        }
     }
 }
 

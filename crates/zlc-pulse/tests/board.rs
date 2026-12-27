@@ -164,10 +164,19 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     board.close().unwrap();
 }
 
-/// A board in memory behind a [`Line`] on a server of its own, which plays each FIRE at once (`plays`) or not at all; and a way to it that can be
-/// cut: its port, and the cut, of the one connection that comes from an address or of everything. Of the server's answers
-/// the first with `lost` in it does not arrive: its connection ends instead.
-fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::remote::PulseRemoteServer, u16, impl Fn(Option<SocketAddr>)) {
+/// What becomes of the words that pass on the way to a server.
+#[derive(Clone, Copy)]
+enum Way {
+    Clear,
+    /// The first answer with this in it does not arrive: its connection ends instead.
+    Loses(&'static str),
+    /// An older server: it will not say what became of a FIRE that it has not answered, and does not say that this plays.
+    Older,
+}
+
+/// A board in memory behind a [`Line`] on a server of its own, which plays each FIRE at once (`plays`) or not at all; and
+/// the `way` to it, that can be cut: its port, and the cut, of the one connection that comes from an address or of everything.
+fn served(plays: bool, way: Way) -> (Arc<Line>, zlc_pulse::remote::PulseRemoteServer, u16, impl Fn(Option<SocketAddr>)) {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     let found = zlc_pulse::wire::load_streamer_config(None).unwrap();
@@ -187,14 +196,22 @@ fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::rem
         let mut open = open.lock().unwrap();
         let Some(ends) = open.as_mut() else { return };
         let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        for (from, to, lost) in [(&near, &far, None), (&far, &near, lost)] {
+        for (from, to, answers) in [(&near, &far, false), (&far, &near, true)] {
             let (mut from, mut to, gone) = (from.try_clone().unwrap(), to.try_clone().unwrap(), gone.clone());
             std::thread::spawn(move || {
                 let mut bytes = vec![0; 1 << 16];
                 while let Ok(count @ 1..) = from.read(&mut bytes) {
-                    let said = String::from_utf8_lossy(&bytes[..count]);
-                    if lost.is_some_and(|lost| said.contains(lost)) && !gone.swap(true, Ordering::SeqCst) { break; }
-                    if to.write_all(&bytes[..count]).is_err() { break; }
+                    let said = &mut bytes[..count];
+                    let find = |said: &[u8], word: &str| said.windows(word.len()).position(|part| part == word.as_bytes());
+                    match way {
+                        Way::Loses(lost) if answers && find(said, lost).is_some() && !gone.swap(true, Ordering::SeqCst) => break,
+                        Way::Older => {
+                            let (word, by) = if answers { ("\"firing\":true", "\"firing\":null") } else { ("\"wait_done\"", "\"wait_d0ne\"") };
+                            if let Some(at) = find(said, word) { said[at..at + word.len()].copy_from_slice(by.as_bytes()); }
+                        }
+                        _ => {}
+                    }
+                    if to.write_all(said).is_err() { break; }
                 }
                 for end in [from, to] { let _ = end.shutdown(Shutdown::Both); }
             });
@@ -213,13 +230,34 @@ fn served(plays: bool, lost: Option<&'static str>) -> (Arc<Line>, zlc_pulse::rem
 /// A pulse whose report is lost on the way here has ended all the same: the board still says how.
 #[test]
 fn a_pulse_whose_report_is_lost_is_known_to_have_ended() {
-    let (_line, mut server, port, _cut) = served(true, Some("DoneReport"));
+    let (_line, mut server, port, _cut) = served(true, Way::Loses("DoneReport"));
     let board = Board::remote("127.0.0.1", port).unwrap();
     let id = command_id(&run_document(&board, &pulses().join("imaging_template.json"), &[], None, 1, 1).unwrap());
     let report = board.wait_report(id, Some(Duration::from_secs(10))).unwrap().expect("how it ended");
     assert_eq!((report.outcome(), report.failure(), report.command_id, board.playing()), ("done", None, id, Some(false)));
     assert!(server.streamer().wait_done(Some(Duration::ZERO), Some(id)).unwrap().is_none(), "its server had given its report, once");
     assert_eq!(report.command_seconds, 0.0, "and this is not that report");
+    server.close();
+    board.close().expect("nothing plays there, and there is nobody to let go of");
+}
+
+/// A server that will not say what became of a FIRE is not asked again, and what it says of its board is not taken for
+/// that: the pulse may still play until the board is made safe.
+#[test]
+fn a_server_that_will_not_say_is_not_taken_to_have_stopped_the_pulse() {
+    let (line, mut server, port, _cut) = served(false, Way::Older);
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let unanswered = |are: bool| { line.fire_lost.store(are, Ordering::SeqCst); line.safe_lost.store(are, Ordering::SeqCst); };
+    load_sequence(&board, &read_document(&pulses().join("imaging_template.json")).unwrap().1, &[], None).unwrap();
+    unanswered(true);
+    board.fire(0, 1).unwrap_err();
+    assert_eq!(board.snapshot().unwrap().get("firing"), Some(&Json::Null), "it does not say that this plays");
+    let until = Instant::now() + Duration::from_secs(10);
+    while Arc::weak_count(&board) > 0 { assert!(Instant::now() < until, "it is asked still"); std::thread::sleep(Duration::from_millis(20)); }
+    assert_eq!((board.playing(), line.board.status()), (Some(true), STATUS_RUNNING));
+    unanswered(false);
+    board.safe().unwrap();
+    assert_eq!((last(&board), line.board.status()), (Some((None, Fate::Safed)), 0));
     board.close().unwrap();
     server.close();
 }
@@ -229,7 +267,7 @@ fn a_pulse_whose_report_is_lost_is_known_to_have_ended() {
 /// new is sent to it.
 #[test]
 fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
-    let (_line, mut server, port, cut) = served(false, None);
+    let (_line, mut server, port, cut) = served(false, Way::Clear);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
@@ -249,7 +287,12 @@ fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
     board.safe().unwrap_err();
     assert_eq!(last(&board), Some((Some(second), Fate::Reported(report))));
     let refused = run_document(&board, &document, &[], None, 0, 1).unwrap_err().message;
-    assert!(refused.contains(&format!("FIRE {second} could not be followed to its end and may still play: ")), "{refused}");
+    let lost = format!("FIRE {second} could not be followed to its end and may still play: ");
+    assert!(refused.contains(&lost), "{refused}");
+    // Nor does letting it go: there is nobody to make the board safe.
+    let left = board.close().unwrap_err();
+    assert!(left.kind == zlc_pulse::Kind::Connection && left.message.starts_with(&lost), "{}", left.message);
+    assert_eq!(board.playing(), Some(true));
     server.close();
 }
 
@@ -258,7 +301,7 @@ fn a_pulse_lost_with_its_connection_is_not_taken_for_a_stopped_one() {
 /// on, to its own end or until the board is made safe.
 #[test]
 fn a_pulse_whose_owner_is_cut_off_is_over_once_its_server_has_made_the_board_safe() {
-    let (line, mut server, port, cut) = served(false, None);
+    let (line, mut server, port, cut) = served(false, Way::Clear);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     let fire = || command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
@@ -299,7 +342,7 @@ fn a_pulse_whose_owner_is_cut_off_is_over_once_its_server_has_made_the_board_saf
 /// board may play it, and nothing new is sent there.
 #[test]
 fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe() {
-    let (line, mut server, port, _cut) = served(false, None);
+    let (line, mut server, port, _cut) = served(false, Way::Clear);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     let fire = || run_document(&board, &document, &[], None, 0, 1);
@@ -333,7 +376,7 @@ fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe(
 /// any other, and one that could not be sent leaves the last, and what became of that.
 #[test]
 fn a_fire_is_known_by_its_sending_and_not_by_its_answer() {
-    let (line, mut server, port, _cut) = served(false, Some(r#""result":{"command_id""#));
+    let (line, mut server, port, _cut) = served(false, Way::Loses(r#""result":{"command_id""#));
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
     load_sequence(&board, &read_document(&document).unwrap().1, &[], None).unwrap();

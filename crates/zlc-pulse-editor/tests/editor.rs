@@ -247,6 +247,11 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     assert!(kind == "warning" && text.starts_with("The pulse could not be followed to its end and may still play: "), "{kind} {text}");
     let state = editor.state();
     assert_eq!((&state["board"]["answering"], &state["control"]["running"], editor.drives()), (&json!(false), &json!(true), false));
+    // Letting that board go says so again: there was nobody to make it safe.
+    command(&mut editor, "pulse_connect", json!({"mode": "virtual"}));
+    let (kind, text) = said(&mut editor);
+    assert!(kind == "warning" && text.starts_with("The previous board was let go, but FIRE ") && text.contains(" could not be followed to its end and may still play: "), "{kind} {text}");
+    assert_eq!(editor.state()["control"]["running"], json!(false), "the next one plays nothing");
     let _ = std::fs::remove_dir_all(&folder);
 }
 

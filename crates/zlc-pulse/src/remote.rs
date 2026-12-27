@@ -337,14 +337,12 @@ fn recv_frame(stream: &mut TcpStream, deadline: Option<Instant>) -> Result<Optio
     Ok(Some(json::parse(&text, "remote JSON")?))
 }
 
-/// An exception the server raised while handling one request.
-#[derive(Clone, Debug)]
-pub struct RemoteError { pub remote_type: String, pub message: String }
-
+/// What the server raised while it handled a request. A `ConnectionError` is the client's own: nobody was there to ask,
+/// or to answer; one of the server's is of its line to the board.
 fn remote_error(remote_type: &str, message: &str) -> Error {
     let kind = match remote_type {
         "ValueError" => Kind::Value, "TypeError" => Kind::Type, "KeyError" => Kind::Key, "TimeoutError" => Kind::Timeout,
-        "ConnectionError" | "ConnectionResetError" => Kind::Connection, "InterruptedError" => Kind::Interrupted, _ => Kind::Runtime,
+        "InterruptedError" => Kind::Interrupted, _ => Kind::Runtime,
     };
     Error::new(kind, format!("{remote_type}: {message}"))
 }
@@ -996,14 +994,14 @@ impl RemotePulseStreamer {
         Ok(description)
     }
 
-    /// Ask the server to close the board, then let the connection go. A client refused its server
-    /// ([`Self::refuse`]) only lets its connection go: the board is not its to close.
+    /// Ask the server to close the board, then let the connection go, which a `ConnectionError` has done too: the server
+    /// did not hear or answer this. A client refused its server ([`Self::refuse`]) only lets its connection go: the board
+    /// is not its to close.
     pub fn close(&self) -> Result<()> {
         let mut lane = self.lane();
-        if lane.stream.is_none() || self.refusal().is_some() { self.disconnect_locked(&mut lane); return Ok(()); }
-        let result = self.call_locked(&mut lane, "close", Json::Object(vec![]));
+        let closed = if self.refusal().is_some() { Ok(Json::Null) } else { self.call_locked(&mut lane, "close", Json::Object(vec![])) };
         self.disconnect_locked(&mut lane);
-        match result { Err(error) if error.message.starts_with(CONNECTION_ENDED) => Ok(()), other => other.map(|_| ()) }
+        closed.map(|_| ())
     }
 
     /// Drop the TCP connection without asking the server to close the board.
@@ -1080,7 +1078,8 @@ impl RemotePulseStreamer {
 
     /// Await the end of the FIRE this client sent last (`command_id`: if that is the one), answered or not, on connections
     /// of its own, in slices: its report, or None: it plays on at `timeout`, or this client stopped it. Its server says what
-    /// became of it also once this client owns the board no longer: `Interrupted`, when it has made the board safe.
+    /// became of it also once this client owns the board no longer: `Interrupted`, when it has made the board safe. Where
+    /// it could not be asked that is a `ConnectionError`; any other says that it will not tell, whoever asks again.
     pub fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         self.refused()?;

@@ -1332,7 +1332,12 @@ impl PulseHost {
         let instance = instance.to_owned();
         let plugins = self.desk.plugins();
         self.desk.device_lane().run(move || {
-            let error = board.and_then(|board| board.close().err()).map(|error| error.message);
+            let (left, error) = match board.map_or(Ok(()), |board| board.close()) {
+                // Its connection had gone: the device is let go all the same, and what may still play there is said.
+                Err(error) if error.kind == zlc_pulse::Kind::Connection => (Some(error.message), None),
+                closed => (None, closed.err().map(|error| error.message)),
+            };
+            if let Some(left) = left { post(PulseEvent::Log { instance: instance.clone(), line: stamped(&format!("ZLC CLOSED: {left}")) }); }
             if let Some(served) = given.child { served.end(); }
             if let (Some(host), Some(world)) = (plugins, &given.world) { let _ = host.close(world); }
             if closed { post(PulseEvent::Closed { instance, error }); }
@@ -2091,8 +2096,22 @@ mod tests {
             if let PulseEvent::Log { line, .. } = events.recv_timeout(Duration::from_secs(30)).expect("the SAFE") { assert!(line.contains("ZLC SAFE after scan#1"), "{line}"); break; }
         }
         assert_eq!((board(&host).playing(), line.board.status()), (Some(false), 0));
-        let mut host = host; host.shutdown();
+        // Its server gone while it plays, the device is let go all the same, and what may still play is said.
+        claim(&host, &["scan#2"]);
+        let id = run_asks(&host, "scan#2", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap();
         server.close();
+        let mut host = host; host.close_device("sequencer");
+        let (mut told, mut closed) = (None, None);
+        while closed.is_none() {
+            match events.recv_timeout(Duration::from_secs(30)).expect("the close") {
+                PulseEvent::Log { line, .. } if line.contains("ZLC CLOSED: ") => told = Some(line),
+                PulseEvent::Closed { error, .. } => closed = Some(error),
+                _ => {}
+            }
+        }
+        assert_eq!(closed, Some(None));
+        assert!(told.as_ref().is_some_and(|line| line.contains(&format!("ZLC CLOSED: FIRE {id} could not be followed to its end and may still play: "))), "{told:?}");
+        host.shutdown();
     }
 
     /// Closing the window does not wait for the board: its SAFE close runs on the SAFE lane, however

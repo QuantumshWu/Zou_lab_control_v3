@@ -218,6 +218,13 @@ fn drive(board: &Arc<Board>, program: Arc<CompiledProgram>, source: Arc<Sequence
     Ok(fired)
 }
 
+/// Let `board` go: what may still play there, where its connection had gone before it could be told to stop.
+fn let_go(board: &Board) -> Option<String> {
+    let left = board.close().err().filter(|error| error.kind == Kind::Connection)?.message;
+    Some(format!("The previous board was let go, but {left}. If its pulse server still runs, that drives the board safe when a client disconnects; if it \
+                  does not, THAT SEQUENCE IS STILL PLAYING and the board must be stopped another way."))
+}
+
 /// The table words of what a scan loaded: each axis in its own decimals,
 /// a digit-wide minus, padded with figure spaces to its widest.
 fn applied_scan_text(source: &Sequence, rows: &[Vec<u64>], digest: &str, geometry: &zlc_pulse::wire::StreamerParams)
@@ -344,7 +351,7 @@ impl Editor {
     /// The apparatus opened its sequencer device: the session's board.
     pub fn attach_given(&mut self, board: Arc<Board>, label: &str) {
         let had_sequence = self.state.sequence.is_some();
-        if let Some(old) = self.link.board.take() { if self.link.locked.is_none() { let _ = old.close(); } }
+        if let Some(old) = self.link.board.take() && self.link.locked.is_none() && let Some(left) = let_go(&old) { self.warn(left); }
         self.link.locked = Some(label.to_owned());
         // v2 PE:1306: the session's board brings its own Config (the device row's file), which this editor shows as loaded.
         self.config_loaded_path = board.config().source();
@@ -378,11 +385,7 @@ impl Editor {
         let (mode_owned, endpoint_owned) = (mode.to_owned(), endpoint.to_owned());
         let operation = self.link.operation + 1;
         self.submit_device("Connecting...", Box::new(move || {
-            let mut released = None;
-            if let Some(previous) = previous {
-                if BoardState::of(&previous).firing { if let Err(error) = previous.safe() { if error.kind == Kind::Connection { released = Some(error.message); } } }
-                let _ = previous.close();
-            }
+            let released = previous.and_then(|previous| let_go(&previous));
             let result = match (mode_owned.as_str(), target) {
                 (CONNECTION_OFFLINE, _) => Ok(None),
                 (CONNECTION_REMOTE, Some((host, port))) => Board::remote(&host, port).map(Some),
@@ -615,11 +618,7 @@ impl Editor {
                 // Delivered whatever superseded it (v2 always_deliver): the old board is
                 // hung up and the new one dialled, and only this takes the one and drops the other.
                 self.command_delivered(operation);
-                if let Some(error) = released {
-                    self.warn(format!("The pulse server connection ended before the previous board could be told to stop ({error}). If that server \
-                                       is still running it drives the board safe when a client disconnects; if it is not, THAT SEQUENCE IS STILL \
-                                       PLAYING and the board must be stopped another way."));
-                }
+                if let Some(left) = released { self.warn(left); }
                 let had_sequence = self.state.sequence.is_some();
                 self.forget();
                 let came = match result {

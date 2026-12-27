@@ -167,8 +167,11 @@ command id once the board has answered; one that could not be sent is none, and
 leaves the last. The device gives a report once; `Board::follow`, on a thread that is
 there before the FIRE is sent, is the only one that asks for it, and where a report is
 lost on its way from a pulse server it is made from what the board says of the FIRE's
-end. It asks until that end is known, each second again where nothing could be
-learned: a Stop, a wait or a connection that failed says nothing of what the board does.
+end. It asks until that end is known, each second again where nobody could be asked: a
+Stop, a wait or a connection that failed says nothing of what the board does. A pulse
+server of an earlier release will not say what became of a FIRE it has not answered, or
+of one whose ownership has ended: it is asked no more then, nor is it believed that such
+a FIRE does not play, and that stands until the board is made safe.
 
 A FIRE plays from when it is sent until it is known to be over, and only the board
 says that, everywhere the same (`Board::playing`): `get_state`'s `pulse.running`, the
@@ -194,7 +197,9 @@ the report `status: unread`, with why in `fault`: nothing was said of a failure,
 it may still play. Nothing new is sent to that board until it is known to have ended,
 made safe by a Stop, by its server or by connecting again; it no longer keeps the
 editor's hold on the sequencer, so that it can be reconnected. A LOAD or a FIRE that fails leaves the board safe (`Board::cleared`),
-and says so where it did not.
+and says so where it did not. So does a board that is let go (`Board::close`) when its
+connection had gone before: nobody could tell it to stop. The editor says it when it
+connects elsewhere, and a device in its log when it is closed.
 
 ## SAFE
 
