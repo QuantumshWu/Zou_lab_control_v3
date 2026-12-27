@@ -109,7 +109,9 @@ fn fresh_image_path(today: &std::path::Path) -> PathBuf {
 const SCIENCE_ACTIONS: &[&str] = &["ready", "sync_panels", "close", "describe", "get_fit", "close_panel", "save", "open", "drop_document",
     "present_archive", "pointer", "configure", "scope_step", "focus", "reset_view", "fit"];
 
-struct PendingArchive {data:Arc<archive::MountedArchive>,bindings:panels::Panels,request:u64,document:u32}
+/// A Figure as read, to be drawn once its viewer's page has given its device ratio: its panels take the place of those
+/// shown when all of them are drawn. `request`: the `open` this answers.
+struct Candidate { data: Arc<archive::MountedArchive>, bindings: panels::Panels, request: u64 }
 
 /// A Figure Viewer's job while it is being done (science::Job::drawing): its Viewer counts it until this goes.
 struct Drawing { document: u32, proxy: std::sync::Mutex<tao::event_loop::EventLoopProxy<AppEvent>> }
@@ -121,7 +123,8 @@ impl Drop for Drawing {
 /// as its window is: its panels (`figure-<n>-<k>`), its accepted state and its archive.
 struct Viewer {
     bindings: panels::Panels, state: Value, pending: bool,
-    /// The client's `open` it was made for: when that fails it goes again (an operator's stays, and says why).
+    /// The client's `open` it was made for, no other Figure being opened in it since: when that fails it goes again (an
+    /// operator's stays, and says why).
     made_for: Option<u64>,
     /// Its jobs that are not done yet (Drawing).
     drawing: u32,
@@ -130,9 +133,7 @@ struct Viewer {
     closing: bool,
     /// Its data working copies (Edit data / New data) and their published Applies.
     drafts: manual::Drafts,
-    /// An opened archive's presentation while its new window's page is not up yet: the file is read
-    /// meanwhile, its panels are drawn once the page has given its device ratio.
-    waiting: Option<Value>,
+    candidate: Option<Candidate>,
     /// A preview panel's first target (the archive recipe it starts from), until its document holds it.
     targets: BTreeMap<String, Value>,
     /// The generation each applied copy's signal publishes in.
@@ -206,11 +207,14 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
 impl Viewer {
     fn new(number: u32) -> Self {
         Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, made_for: None, drawing: 0, archive: None, closing: false,
-            drafts: manual::Drafts::default(), waiting: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
+            drafts: manual::Drafts::default(), candidate: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
             state: json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[], "signals":[]}) }
     }
 
     fn settle_board(&mut self) { settle_board(&mut self.board, &mut self.state); }
+
+    /// The Figure read for it, when that is what `command` draws.
+    fn drawing_of(&self, command: &Value) -> Option<&Candidate> { self.candidate.as_ref().filter(|_| command["action"] == "present_archive") }
 
     /// It is drawn again when a signal of its own moved on: another run, its first publication, or its end, with the last
     /// of it to show.
@@ -228,11 +232,11 @@ impl Viewer {
     /// come to by now.
     fn drawn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>) -> bool {
         self.follow_derived(number, &runtime.signals());
-        self.drawing == 0 && !self.due() && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
+        self.drawing == 0 && self.candidate.is_none() && !self.due() && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
     }
 
     /// Its logic with the signals this Viewer offers in reach: `work`, then whatever it makes known goes to the page.
-    fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
+    fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut remote::Asked,
                   work: impl FnOnce(&mut viewer_logic::Logic, &mut viewer_logic::Scope)) -> Result<(), String> {
         let Some(mut logic) = self.logic.take() else { return Ok(()) };
         let drawn = self.drawn(number, runtime, queue);
@@ -357,7 +361,7 @@ fn build_live(due: &present::Due, state: &mut Value, workbench: &zlc_workbench::
 /// may have changed are made again first (`build`); its board's new pictures follow the rows that
 /// frame them, and the windows let go of the panels it no longer has (`kept`: every document's).
 /// Then the pulse board's view.
-fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
+fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::Windows, remote_pending: &mut remote::Asked,
            pulse: &mut pulse_host::PulseHost, build: impl FnOnce(&present::Due, &mut Value), kept: impl FnOnce(&Value) -> Vec<String>) -> Result<(), String> {
     let _present = trace::span("ui.present", || json!({"workbench": due.workbench, "pulse": due.pulse, "replies": due.replies.len(), "fronts": due.fronts.len()}));
     if due.workbench || due.signals { build(&due, accepted); }
@@ -496,13 +500,24 @@ fn live_device(state: &Value, device: &str) -> bool {
         .any(|row| row["instance_id"] == device && matches!(row["state"].as_str(), Some("open" | "disconnected"))))
 }
 
-/// The Figure Viewer a new Figure opens in: a new one, its window made as it is shown (v2: one per Figure).
-fn take_viewer(viewers: &mut BTreeMap<u32, Viewer>, next: &mut u32) -> u32 {
+/// A new Figure Viewer, which a Figure opens in (v2: one per Figure), and its window; or neither.
+fn new_viewer(viewers: &mut BTreeMap<u32, Viewer>, next: &mut u32, windows: &mut windows::Windows, target: &tao::event_loop::EventLoopWindowTarget<AppEvent>) -> Result<u32, String> {
     let number = *next;
     *next += 1;
+    windows.show(&windows::Kind::FigureViewer(number), target)?;
     viewers.insert(number, Viewer::new(number));
-    number
+    Ok(number)
 }
+
+/// What clients asked that waits for the worker and will not reach it: the commands of the queue, the Figures read.
+fn given_up(queue: &mut VecDeque<Value>, viewers: &mut BTreeMap<u32, Viewer>) -> Vec<u64> {
+    queue.drain(..).map(|command| command["id"].clone()).chain(viewers.values_mut().filter_map(|viewer| viewer.candidate.take()).map(|candidate| json!(candidate.request)))
+        .filter_map(|request| remote::of_client(&request)).collect()
+}
+
+const CLOSING: &str = "The instrument is closing";
+/// What a command for the scientific worker is told once that is no more.
+fn worker_stopped(why: &str) -> String { format!("The scientific worker has stopped ({why}): restart the instrument") }
 
 /// v2 `_apply_data_draft`, the viewer's part: publish the copy under its own
 /// producer (descending from the dataset or Apply it edits) and show it in its
@@ -764,12 +779,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut queue: VecDeque<Value> = VecDeque::new();
     // show_window requests answered once their windows are on screen (windows.rs `showing`).
     let mut shows: Vec<(windows::Kind, Value)> = Vec::new();
-    let mut active = false;
+    // The request of the job the worker is at.
+    let mut active: Option<Value> = None;
     let mut closing = false;
     // Closing, in order and each off the window's turn, which goes on answering meanwhile: the document's
     // close (the worker's last job) and the board's SAFE close (PulseHost::shutdown), then the plugins'.
     let (mut document_closed, mut plugins_closing) = (false, false);
-    let mut worker_failed = false;
+    // Why the worker is no more.
+    let mut worker_failed: Option<String> = None;
     // Who began the close (the journal's `app ended` says it): a window's ×, the operator's Close, a client's close_experiment.
     let mut closed_by: Option<String> = None;
     let mut sequence = 0u64;
@@ -799,7 +816,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     // The operator agreed to discard the Pulse Editor's drafts: its close goes ahead.
     let mut discard_pulse = false;
-    let mut pending_archive:Option<PendingArchive>=None;
     // What Stop all drives safe: the pulse board and every open device's outputs.
     let safe_actions = zlc_core::control::SafeActions::new();
     accepted["share"] = share.state();
@@ -899,7 +915,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
-    let mut remote_pending: std::collections::BTreeMap<u64, remote::Pending> = Default::default();
+    let mut remote_pending = remote::Asked::default();
     // What clients asked before it could be answered, asked again once it can: while the plugin types are still being
     // read every type would be unknown and the list of them empty, and what a panel shows is said with its first drawing.
     let mut early: Vec<remote::RemoteCall> = Vec::new();
@@ -914,10 +930,15 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", json!({"type": "started", "pid": std::process::id()}));
     event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
-        let error_request = match &event {
-            Event::UserEvent(AppEvent::Command { command, .. }) => command.get("id").cloned(),
-            _ => None,
+        // Whose command this turn is at: an error on the way is its answer. What else will not be done, and why.
+        let mut asked = match &event {
+            Event::UserEvent(AppEvent::Command { command, .. }) => command["id"].clone(),
+            Event::UserEvent(AppEvent::Completed(completion)) => json!(completion.request),
+            _ => Value::Null,
         };
+        let mut undone: Vec<(u64, String)> = Vec::new();
+        // What a client's command of this turn changes, unless it is refused.
+        let mut change: Option<(u64, Value)> = None;
         // What this turn of the loop handles: the journal's count of the loop's use names its longest turn
         // by it (resources.rs), and so does the opt-in timing (ZLC_V3_TRACE), one span per turn.
         let handles: std::borrow::Cow<'static, str> = match &event {
@@ -998,13 +1019,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::Close(by)) => {
                     closed_by.get_or_insert(by);
-                    if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
+                    if worker_failed.is_some() { *flow = ControlFlow::Exit; return Ok(()); }
                     if !closing {
                         closing = true;
                         ending.store(true, Ordering::Release);
                         builtin.stop_all();
                         pulse.shutdown();
-                        queue.clear();
+                        undone.extend(given_up(&mut queue, &mut viewers).into_iter().map(|request| (request, CLOSING.to_owned())));
                         queue.push_back(json!({"id":0,"action":"close"}));
                     }
                 }
@@ -1026,9 +1047,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let read = zlc_bus::catalog::find(&action).is_some_and(|spec| spec.read_only);
                     if !read && !matches!(action.as_str(), "sync_panels"|"pointer"|"map_ready"|"frame_consumed"|"mappings_released"|"describe"|"ready") {
                         zlc_core::journal::note_with("app", "action", || json!({"action": action, "window": from.as_ref().map(|kind| format!("{kind:?}")), "command": command}));
-                        if let Some(client) = command["_origin"].as_str().filter(|origin| *origin != "operator") {
+                        if let (Some(client), Some(request)) = (command["_origin"].as_str().filter(|origin| *origin != "operator"), command["id"].as_u64()) {
                             let of = ["node", "device", "panel", "document", "path"].iter().find_map(|key| command[*key].as_str());
-                            accepted["clients"]["last"] = json!({"client": client, "command": action, "of": of, "at": zlc_core::process::local_time(zlc_core::journal::now_us())});
+                            change = Some((request, json!({"client": client, "command": action, "of": of, "at": zlc_core::process::local_time(zlc_core::journal::now_us())})));
                         }
                     }
                     if matches!(action.as_str(), "map_ready"|"frame_consumed"|"mappings_released") {
@@ -1256,7 +1277,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         pulse_answer(&mut presentation, request, handled);
                         return Ok(());
                     }
-                    if worker_failed { return Err("Scientific worker stopped; restart after the displayed error".into()); }
+                    if let Some(why) = &worker_failed { return Err(worker_stopped(why)); }
                     // A Figure Viewer's board is its own (v2 panel_only): its order, panel names,
                     // intervals and Overlay are kept with its document, not the live board's.
                     if matches!(action.as_str(), "order_panels" | "rename_panel" | "set_panel_interval" | "set_panel_overlay") {
@@ -1603,7 +1624,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             windows::Kind::TaskConsole => { share.set_dpr(ratio.unwrap_or(1.0)); queue.push_back(json!({"id":0,"action":"ready","dpr":ratio})); }
                             windows::Kind::FigureViewer(number) => {
                                 queue.push_back(json!({"id":0,"action":"ready","dpr":ratio,"_document":number}));
-                                if let Some(present) = viewers.get_mut(number).and_then(|viewer| viewer.waiting.take()) { queue.push_back(present); }
                             }
                             windows::Kind::PulseEditor => { pulse.dpr = ratio.unwrap_or(1.0); pulse.dispatch(); }
                             // A review draws the live document's panel at the Task Console's ratio.
@@ -1652,24 +1672,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if kind == windows::Kind::Devices && !opened {
                             opened = true;
                             if let Some(path) = initial_path.take() {
-                                let number = take_viewer(&mut viewers, &mut next_viewer);
-                                windows.show(&windows::Kind::FigureViewer(number), target)?;
+                                let number = new_viewer(&mut viewers, &mut next_viewer, &mut windows, target)?;
                                 queue.push_back(json!({"id":0,"action":"open","path":path,"_document":number}));
                             }
                         }
                         return Ok(());
-                    }
-                    // An opened Figure is read in its own window: its viewer's, or a new one.
-                    if action == "open" {
-                        let number = if in_viewer { document } else {
-                            let number = take_viewer(&mut viewers, &mut next_viewer);
-                            viewers.get_mut(&number).expect("just made").made_for = command["id"].as_u64().filter(|request| *request >= remote::FIRST_REMOTE_REQUEST);
-                            number
-                        };
-                        command["_document"] = json!(number);
-                        let kind = windows::Kind::FigureViewer(number);
-                        // A new window's file is read while its page loads (its drawing waits for the page).
-                        windows.show(&kind, target)?;
                     }
                     // The scientific worker answers its own actions only: any other is refused here, by name,
                     // instead of failing inside the worker (a missing panel read as a KeyError).
@@ -1677,6 +1684,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if !SCIENCE_ACTIONS.contains(&queued) { return Err(format!("Unknown command {queued:?}")); }
                     if queue.back_mut().is_some_and(|last| pointer_queue::merge_scroll(last, &command)) { return Ok(()); }
                     if queue.len() >= 64 { return Err("Scientific command queue is full; no command was silently dropped".into()); }
+                    // An opened Figure is read in its own window: its viewer's, or a new one, whose page loads meanwhile.
+                    if action == "open" {
+                        let number = if in_viewer { windows.show(&windows::Kind::FigureViewer(document), target)?; document }
+                            else { new_viewer(&mut viewers, &mut next_viewer, &mut windows, target)? };
+                        if let Some(viewer) = viewers.get_mut(&number) { viewer.made_for = remote::of_client(&command["id"]).filter(|_| !in_viewer); }
+                        command["_document"] = json!(number);
+                    }
                     if let Some(number) = command["_document"].as_u64() { remote::in_viewer(&mut remote_pending, &command, number as u32); }
                     let request = command["id"].clone();
                     // An operator's edit of one panel goes before the hovers waiting for the worker.
@@ -1685,33 +1699,30 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     queue.insert(at, command);
                     if action != "pointer" { windows.send(&json!({"type":"busy", "request":request}))?; }
                 }
+                // A client's, given as the closing began.
+                Event::UserEvent(AppEvent::Command { command, .. }) if remote::of_client(&command["id"]).is_some() => return Err(CLOSING.into()),
                 Event::UserEvent(AppEvent::Completed(mut completion)) => {
-                    active = false;
+                    active = None;
                     let document = completion.document;
                     let in_viewer = document != 0;
                     if completion.action == "drop_document" {
                         // A closed Figure Viewer's last job: its document and its archive go.
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                         viewers.remove(&document);
-                        // A Figure still waiting for its page goes with the window.
-                        if pending_archive.as_ref().is_some_and(|candidate| candidate.document == document) { pending_archive = None; }
                     } else if let (Some(decoded), Some(viewer)) = (completion.imported.take(), viewers.get_mut(&document)) {
                         // Parsing has not touched the viewer's document. Only
                         // a fully rendered candidate can replace its panels.
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                         let ids=viewer.bindings.reserve_ids(decoded.items.len())?;
                         let data=Arc::new(archive::MountedArchive::mount(runtime.clone(),decoded,ids)?);
-                        let candidate=panels::Panels::from_inputs(&runtime,&data.inputs(),&panels::viewer_prefix(document))?;
-                        pending_archive=Some(PendingArchive{data,bindings:candidate,request:completion.request,document});
-                        // A new window draws its Figure at its page's device ratio: the drawing waits for the page.
-                        let present = json!({"id":completion.request,"action":"present_archive","_document":document});
-                        if windows.get(&windows::Kind::FigureViewer(document)).is_some_and(|window| window.ready) { queue.push_front(present); }
-                        else { viewer.waiting = Some(present); }
+                        let bindings=panels::Panels::from_inputs(&runtime,&data.inputs(),&panels::viewer_prefix(document))?;
+                        let before=viewer.candidate.replace(Candidate{data,bindings,request:completion.request});
+                        if let Some(request)=before.and_then(|before| remote::of_client(&json!(before.request))) { undone.push((request, remote::another_figure(document))); }
                     } else if in_viewer && !viewers.contains_key(&document) {
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                     } else {
                     if completion.action=="present_archive" {
-                        let candidate=pending_archive.take().ok_or("Figure candidate is no longer available")?;
+                        let candidate=viewers.get_mut(&document).and_then(|viewer| viewer.candidate.take()).ok_or("Figure candidate is no longer available")?;
                         let failure=match &completion.result {
                             Err(error)=>Some(error.clone()),
                             Ok((state,fronts))=>candidate.data.items().iter().find_map(|item|{
@@ -1943,9 +1954,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let reply = Reply::to(&json!(completion.request), Err(error.clone()));
                             if in_viewer {
                                 viewer_message(accepted, reply, |message| { remote::settle(message, &mut remote_pending); windows.send_to(&windows::Kind::FigureViewer(document), message) })?;
-                                if viewers.get(&document).is_some_and(|viewer| viewer.made_for == Some(completion.request)) {
-                                    let _ = self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::FigureViewer(document)));
-                                }
                             } else { presentation.reply(reply); }
                             eprintln!("{}", json!({"type":"scientific-error","request":completion.request,"error":error}));
                         }
@@ -1959,7 +1967,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::PluginsClosed) => *flow = ControlFlow::Exit,
                 Event::UserEvent(AppEvent::WorkerError(error)) => {
-                    worker_failed = true; active = false; queue.clear();
+                    worker_failed = Some(error.clone());
                     if closing { *flow = ControlFlow::Exit; }
                     return Err(error);
                 }
@@ -1967,8 +1975,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::DerivationError(error)) => return Err(format!("Scientific derivation: {error}")),
                 Event::UserEvent(AppEvent::Remote(call)) => {
                     let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
-                    if closing { answer(Err("The instrument is closing".into())); return Ok(()); }
-                    if (active || !queue.is_empty()) && undrawn(&call, &bindings, &accepted, &viewers) || pulse_undrawn(&call, &mut pulse) { early.push(call); return Ok(()); }
+                    if closing { answer(Err(CLOSING.into())); return Ok(()); }
+                    if (active.is_some() || !queue.is_empty()) && undrawn(&call, &bindings, &accepted, &viewers) || pulse_undrawn(&call, &mut pulse) { early.push(call); return Ok(()); }
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
@@ -2041,12 +2049,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 Err(error) => answer(Err(error)),
                             }
                         }
-                        _ if !types_known => early.push(call),
+                        name if !types_known && zlc_workbench::Workbench::handles(name) => early.push(call),
                         _ => {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
                                 Ok(command) => {
-                                    remote_pending.insert(next_remote, remote::pending(&call));
+                                    remote_pending.ask(next_remote, &call);
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
                                 }
                                 Err(error) => answer(Err(error)),
@@ -2317,13 +2325,19 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             // A panel held inside its update interval may now take its new data.
             if cadence.owed(std::time::Instant::now()) { pending.store(true, Ordering::Release); }
-            if !active && !worker_failed {
+            if active.is_none() && worker_failed.is_none() {
                 let mut inputs = Vec::new();
+                // A Figure that has been read goes first, once its page's device ratio is the worker's.
+                let read = viewers.iter().filter(|_| !closing).find_map(|(number, viewer)| {
+                    let up = windows.get(&windows::Kind::FigureViewer(*number)).is_some_and(|window| window.ready)
+                        && !queue.iter().any(|command| command["action"] == "ready" && command["_document"] == *number);
+                    viewer.candidate.as_ref().filter(|_| up).map(|candidate| json!({"id":candidate.request,"action":"present_archive","_document":number}))
+                });
                 // v2 Pause freezes only the picture: the live board's new data waits (pending stays set) until Resume.
                 let live = !closing && !workbench.paused() && pending.load(Ordering::Acquire);
                 // A Viewer whose panels read what has moved on (a node's result, a region's).
                 let viewer_due = viewers.iter().filter(|_| !closing).find(|(_, viewer)| viewer.due()).map(|(number, _)| *number);
-                let board = if !live || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
+                let board = if !live || read.is_some() || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
                     pending.store(false, Ordering::Release);
                     presentation.mark(present::Owner::Signals);
                     None
@@ -2334,11 +2348,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         .map(|held| json!({"id":0,"action":"sync_panels","held":held}))
                 };
                 let synced = board.is_some();
-                let command = board.or_else(|| queue.pop_front()).or_else(|| viewer_due.map(|number| {
+                let command = read.or(board).or_else(|| queue.pop_front()).or_else(|| viewer_due.map(|number| {
                     viewers.get_mut(&number).expect("found above").pending = false;
                     json!({"id":0,"action":"sync_panels","_document":number})
                 }));
                 if let Some(mut command) = command {
+                    asked = command["id"].clone();
                     board_last = synced;
                     let document = command.as_object_mut().and_then(|object| object.remove("_document")).and_then(|document| document.as_u64()).unwrap_or(0) as u32;
                     let in_viewer = document != 0;
@@ -2348,10 +2363,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         Arc::new(Drawing { document, proxy: std::sync::Mutex::new(self_proxy.clone()) }) as science::Drawing
                     });
                     let (shown, set) = match viewers.get(&document) { Some(viewer) => (&viewer.state, &viewer.bindings), None => (&accepted, &bindings) };
-                    let importing=if command["action"]=="present_archive" {
-                        Some(pending_archive.as_ref().filter(|candidate|candidate.request==command["id"].as_u64().unwrap_or(0))
-                            .ok_or("Figure candidate belongs to another request")?)
-                    }else{None};
                     // Authoring belongs to the native accepted panel, not to a
                     // solver cache. A missing fit RESULT cannot erase its request.
                     // A panel the workbench added (a layout, a preview) is prepared with its target;
@@ -2359,12 +2370,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let prepared = pending_targets.iter().filter(|_| !in_viewer)
                         .chain(viewers.get(&document).into_iter().flat_map(|viewer| viewer.targets.iter()));
                     let (targets, target_requests) = panels::authored(shown, prepared, &command);
-                    command["targets"] = Value::Object(targets);
-                    if let Some(candidate)=importing {command["targets"]=Value::Object(candidate.data.targets());}
+                    let figure = viewers.get(&document).and_then(|viewer| viewer.drawing_of(&command)).map(|candidate| candidate.data.clone());
+                    command["targets"] = Value::Object(figure.as_ref().map_or(targets, |figure| figure.targets()));
                     command["target_requests"]=Value::Object(target_requests);
                     command["published_outputs"]=Value::Object(workbench.published_outputs());
-                    if let Some(candidate)=importing {
-                        inputs=candidate.data.inputs();
+                    if let Some(figure) = &figure {
+                        inputs = figure.inputs();
                     } else if command["action"] == "sync_panels" && in_viewer {
                         if let Some(viewer) = viewers.get_mut(&document) {
                             viewer.bindings.sync_generations(&runtime);
@@ -2389,24 +2400,29 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "inputs":inputs.iter().map(|input|json!({"panel":input.panel,"window":input.window,"epoch":input.epoch,
                             "source":input.read.as_ref().map(|read|trace::key(read.key())),
                             "overlay":input.overlay.as_ref().map(|read|trace::key(read.key()))})).collect::<Vec<_>>()}));
-                    if !in_viewer && importing.is_none() { panels::journal_drawn(&inputs); cadence.dispatch(std::time::Instant::now()); }
-                    let selected=importing.map(|candidate|&candidate.bindings).unwrap_or(viewers.get(&document).map_or(&bindings, |viewer| &viewer.bindings));
-                    let archive=importing.map(|candidate|candidate.data.clone());
+                    if !in_viewer { panels::journal_drawn(&inputs); cadence.dispatch(std::time::Instant::now()); }
+                    let selected = viewers.get(&document).map_or(&bindings, |viewer| viewer.drawing_of(&command).map_or(&viewer.bindings, |candidate| &candidate.bindings));
                     if let Err(error) = sender.send(science::Job{ticket,command,inputs,authorities:selected.authorities(),
-                        intents:selected.intent_authorities(),archive,document:importing.map_or(document, |candidate| candidate.document),drawing}) {
-                        worker_failed = true;
+                        intents:selected.intent_authorities(),archive:figure,document,drawing}) {
+                        worker_failed = Some(error.to_string());
                         if closing { *flow = ControlFlow::Exit; }
-                        return Err(error.to_string());
+                        return Err(worker_stopped(&error.to_string()));
                     }
-                    active = true;
+                    active = Some(asked.clone());
                 }
             }
             Ok(())
         })();
         if let Err(error) = result {
             eprintln!("{}", json!({"type":"desktop-error","error":error}));
-            presentation.reply(Reply::to(&error_request.unwrap_or(Value::Null), Err(error)));
+            presentation.reply(Reply::to(&asked, Err(error)));
         }
+        if let Some(why) = &worker_failed {
+            // Nor what it was at and what waits for it.
+            let at = active.take().and_then(|request| remote::of_client(&request));
+            undone.extend(at.into_iter().chain(given_up(&mut queue, &mut viewers)).map(|request| (request, worker_stopped(why))));
+        }
+        for (request, why) in undone { presentation.reply(Reply::to(&json!(request), Err(why))); }
         // show_window's answers waiting for their windows: shown, or gone or hidden again before they were.
         shows.retain(|(kind, request)| {
             let answer = match windows.showing(kind) {
@@ -2426,6 +2442,16 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 |state| panel_ids(state).into_iter().chain(viewers.values().flat_map(|viewer| panel_ids(&viewer.state)))
                     .chain([pulse_host::PREVIEW_PANEL.to_owned()]).chain(slm.panels()).collect());
             if let Err(error) = presented { eprintln!("{}", json!({"type":"desktop-error","error":format!("Cannot present: {error}")})); }
+        }
+        // What clients were refused by now: a Figure Viewer made for an `open` that was goes again, and a command that was has
+        // changed nothing; any other is what a client last changed (the Device Manager).
+        let refused = std::mem::take(&mut remote_pending.refused);
+        for (number, _) in viewers.iter().filter(|(_, viewer)| !viewer.closing && viewer.made_for.is_some_and(|request| refused.contains(&request))) {
+            let _ = self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::FigureViewer(*number)));
+        }
+        if let Some((_, change)) = change.filter(|(request, _)| !refused.contains(request)) {
+            accepted["clients"]["last"] = change;
+            presentation.mark(present::Owner::Live);
         }
         // v2's opening rules: Init opens TaskConsole in front of Devices; Shut down puts Devices back.
         let now = matches!(accepted["apparatus"]["action"].as_str(), Some("apply" | "shut_down"));
@@ -2448,7 +2474,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if !early.is_empty() && (types_known || closing) {
-            let drawing = !closing && (active || !queue.is_empty());
+            let drawing = !closing && (active.is_some() || !queue.is_empty());
             let (still, now): (Vec<_>, Vec<_>) = std::mem::take(&mut early).into_iter()
                 .partition(|call| drawing && undrawn(call, &bindings, &accepted, &viewers) || !closing && pulse_undrawn(call, &mut pulse));
             early = still;
@@ -2480,7 +2506,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             pulse.await_shutdown();
             if let Ok(host) = &plugins { host.shutdown(); }
             runtime.close();
-            drop(pending_archive.take());viewers.clear();
+            viewers.clear();
             if let Some(listener) = watch_listener.take() {
                 if listener.join().is_err() { eprintln!("Runtime change listener panicked"); }
             }
@@ -2488,7 +2514,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             // What was written to the run log so far is in its file before the process ends.
             diagnostics::drain();
             // The last act: what every part said while closing (a plugin's close, its process's end) is on disk.
-            journal_ended(if worker_failed { "scientific worker failed" } else { "closed" }, json!({"closed_by": closed_by}));
+            journal_ended(if worker_failed.is_some() { "scientific worker failed" } else { "closed" }, json!({"closed_by": closed_by}));
         }
     });
 }

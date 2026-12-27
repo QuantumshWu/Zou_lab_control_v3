@@ -5,7 +5,7 @@
 //! and completion path then run unchanged, and the call is answered when the
 //! instrument state reports that request settled. Queries are answered from the
 //! accepted state, the runtime and the last accepted front of each panel.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -75,7 +75,7 @@ pub fn workspace_paths(params: &mut Value, root: &std::path::Path) {
     }
 }
 
-/// The command a tool call becomes, or None for calls answered elsewhere.
+/// The command a tool call becomes.
 pub fn command_for(call: &RemoteCall, id: u64, accepted: &Value, root: &std::path::Path) -> Result<Value, String> {
     let mut command = call.params.clone();
     workspace_paths(&mut command, root);
@@ -136,28 +136,42 @@ pub fn parameters(command: &Value) -> Value {
 /// A pending remote command. `panel`: the one its reply tells of, which it names or makes (`makes`); a Figure opened
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
 /// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of.
-pub struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32> }
+struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32> }
+
+/// What clients have asked and are still to be answered, by request; and which of it was refused, for the end of the turn.
+#[derive(Default)]
+pub struct Asked { waiting: BTreeMap<u64, Pending>, pub refused: BTreeSet<u64> }
+
+impl Asked {
+    pub fn ask(&mut self, request: u64, call: &RemoteCall) { self.waiting.insert(request, pending(call)); }
+    fn of(&mut self, command: &Value) -> Option<&mut Pending> { command["id"].as_u64().and_then(|request| self.waiting.get_mut(&request)) }
+}
+
+/// The request, when it is a client's.
+pub fn of_client(request: &Value) -> Option<u64> { request.as_u64().filter(|request| *request >= FIRST_REMOTE_REQUEST) }
 
 /// The command, if it is a client's, makes `panel`: that one its reply tells of.
-pub fn makes(pending: &mut BTreeMap<u64, Pending>, command: &Value, panel: &str) {
-    if let Some(asked) = command["id"].as_u64().and_then(|request| pending.get_mut(&request)) { asked.panel = Some(panel.to_owned()); }
+pub fn makes(asked: &mut Asked, command: &Value, panel: &str) {
+    if let Some(pending) = asked.of(command) { pending.panel = Some(panel.to_owned()); }
 }
 
 /// The command, if it is a client's, is of the Figure Viewer `number`.
-pub fn in_viewer(pending: &mut BTreeMap<u64, Pending>, command: &Value, number: u32) {
-    if let Some(asked) = command["id"].as_u64().and_then(|request| pending.get_mut(&request)) { asked.viewer = Some(number); }
+pub fn in_viewer(asked: &mut Asked, command: &Value, number: u32) {
+    if let Some(pending) = asked.of(command) { pending.viewer = Some(number); }
 }
 
 /// A Figure Viewer's window has closed, or only its nodes are gone (`nodes`: another Figure is opened in it): what clients
 /// still asked of it is answered.
-pub fn viewer_gone(pending: &mut BTreeMap<u64, Pending>, number: u32, nodes: bool) {
-    let window = crate::windows::Kind::FigureViewer(number).key();
-    pending.retain(|_, asked| {
-        if asked.viewer != Some(number) || nodes && !asked.workbench { return true; }
-        let _ = asked.reply.send(Err(if nodes { format!("Another Figure was opened in the window {window}") } else { closed(&window) }));
+pub fn viewer_gone(asked: &mut Asked, number: u32, nodes: bool) {
+    asked.waiting.retain(|_, pending| {
+        if pending.viewer != Some(number) || nodes && !pending.workbench { return true; }
+        let _ = pending.reply.send(Err(if nodes { another_figure(number) } else { closed(&crate::windows::Kind::FigureViewer(number).key()) }));
         false
     });
 }
+
+/// Why something of a Figure Viewer will not be done: the Figure it was of has made way for another.
+pub fn another_figure(number: u32) -> String { format!("Another Figure was opened in the window {}", crate::windows::Kind::FigureViewer(number).key()) }
 
 fn closed(window: &str) -> String { format!("The window {window} was closed") }
 
@@ -249,7 +263,7 @@ fn facts(section: &str, document: &Value, lines: bool) -> Value {
     match section { "board" => but(&["panels", "frozen"]), "document" => but(&["info", "flow"]), _ => document[section].clone() }
 }
 
-pub fn pending(call: &RemoteCall) -> Pending {
+fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
@@ -257,10 +271,11 @@ pub fn pending(call: &RemoteCall) -> Pending {
 }
 
 /// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries.
-pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
+pub fn settle(accepted: &Value, asked: &mut Asked) {
     let Some(request) = accepted["request"].as_u64() else { return };
-    let Some(entry) = pending.remove(&request) else { return };
+    let Some(entry) = asked.waiting.remove(&request) else { return };
     if let Some(error) = accepted["error"].as_str() {
+        asked.refused.insert(request);
         let _ = entry.reply.send(Err(error.to_owned()));
         return;
     }
@@ -268,6 +283,7 @@ pub fn settle(accepted: &Value, pending: &mut BTreeMap<u64, Pending>) {
     if let Some(existing) = accepted["saved"]["exists"].as_array().filter(|_| entry.save) {
         let files: Vec<&str> = existing.iter().filter_map(Value::as_str).collect();
         let one = files.len() == 1;
+        asked.refused.insert(request);
         let _ = entry.reply.send(Err(format!("Nothing was saved: {} already exist{}. Pass overwrite: true to write over {}.",
                                              files.join(" and "), if one { "s" } else { "" }, if one { "it" } else { "them" })));
         return;
@@ -472,8 +488,8 @@ mod tests {
 
     fn answer(save: bool, accepted: &Value) -> Result<Value, String> {
         let (reply, answers) = mpsc::channel();
-        let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save, viewer: None })]);
-        settle(accepted, &mut pending);
+        let mut asked = Asked { waiting: BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save, viewer: None })]), ..Asked::default() };
+        settle(accepted, &mut asked);
         answers.recv().unwrap().map(|output| output.json)
     }
 
@@ -617,10 +633,10 @@ mod tests {
     /// they go with the Figure they read.
     #[test]
     fn a_figure_viewer_that_goes_answers_what_was_asked_of_it() {
-        let mut asked = BTreeMap::new();
+        let mut asked = Asked::default();
         let mut ask = |request: u64, name: &str, viewer: Option<u32>| {
             let (reply, answers) = mpsc::channel();
-            asked.insert(request, pending(&RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params: json!({}), reply }));
+            asked.ask(request, &RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params: json!({}), reply });
             if let Some(number) = viewer { in_viewer(&mut asked, &json!({"id": request}), number); }
             answers
         };
@@ -630,7 +646,7 @@ mod tests {
         assert!(panel.try_recv().is_err());
         viewer_gone(&mut asked, 1, false);
         assert_eq!(panel.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
-        assert!(other.try_recv().is_err() && board.try_recv().is_err() && asked.len() == 2);
+        assert!(other.try_recv().is_err() && board.try_recv().is_err() && asked.waiting.len() == 2);
     }
 
     /// What a layout or a recipe loads is on the board before it is drawn: the list of panels has it, and a wait on it
@@ -755,7 +771,8 @@ mod tests {
         live["request"] = json!(7);
         let answer = |name: &str, params: Value, new: Option<&str>, accepted: &Value| {
             let (reply, answers) = mpsc::channel();
-            let mut asked = BTreeMap::from([(7, pending(&RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params, reply }))]);
+            let mut asked = Asked::default();
+            asked.ask(7, &RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params, reply });
             if let Some(panel) = new { makes(&mut asked, &json!({"id": 7}), panel); }
             settle(accepted, &mut asked);
             answers.recv().unwrap().unwrap().json
