@@ -128,11 +128,12 @@ shows as it goes, its command answered at once; a client's is answered by how it
 came out (`Editor::take_settled`): `pulse_fire` `{command_id, until_stop}`,
 `pulse_hold` / `pulse_step` `{held_point, points}`, `pulse_stop` `{stopped}`,
 `pulse_connect` / `pulse_sync` `{report}`, `pulse_scan` `run` `{points}`, or why not.
-Every answer to a client carries what the editor warned of since its command
-(`last_warning`; in a refusal, before its reason): that the board a `pulse_connect`
-let go may still play, that an edit unbound a field. The window tells the operator
-the same in a dialog: what is said before it was sent the last message is said in
-one with that.
+Every answer carries what the editor warned of in carrying its command out, and
+nothing of another's (`last_warning`; in a refusal, before its reason): that the
+board a `pulse_connect` let go may still play, that an edit unbound a field. The
+window tells the operator the same in a dialog, but for what a client's command
+says at once; what is said before it was sent the last message is said in one with
+that, each thing once.
 
 | Command | Access | Meaning |
 |---|---|---|

@@ -1360,7 +1360,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          board it is refused (device is in use by <node>): stop that node, whose own Stop makes the board safe."),
     command!("pulse_state", Empty, read, false,
         "The Pulse Editor's facts: the open pulse (`authored`: all that pulse_edit writes, in its words, and the outputs), scan table, Config, \
-         Subpulse draft, board, last warning."),
+         Subpulse draft, board, and `last_warning`: all that was warned of since the last command, whosever that was."),
     command!("pulse_open", PulseOpen, control, false, "Open a pulse document in the Pulse Editor."),
     command!("pulse_save", PulseSave, control, false, "Save the Pulse Editor's draft as a zlc.pulse document (the file names the pulse)."),
     command!("pulse_new", PulseDiscard, control, false, "Start a new two-period pulse on the attached (or deployed) board."),

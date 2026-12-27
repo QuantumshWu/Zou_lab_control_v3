@@ -316,16 +316,55 @@ fn nothing_said_is_lost_by_what_is_said_next() {
     editor.warn("The board was let go");
     assert_eq!(editor.command("pulse_edit", &wrong, false).unwrap_err(), "this pulse has no period 'none'");
     for _ in 0..2 { editor.command("pulse_edit", &wrong, true).unwrap_err(); }
-    assert_eq!(message(&mut editor), json!({"id": 3, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."}));
+    editor.warn("The board was let go");
+    assert_eq!(message(&mut editor), json!({"id": 4, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."}));
     // Shown: a new one stands alone, a confirmation as what it is.
     command(&mut editor, "pulse_save", json!({"path": folder.join("one.json").display().to_string()}));
-    assert_eq!(message(&mut editor), json!({"id": 4, "kind": "info", "text": "Saved one.json."}));
+    assert_eq!(message(&mut editor), json!({"id": 5, "kind": "info", "text": "Saved one.json."}));
     // It is saved once its file is written; one that cannot be is not said to be.
     editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true).unwrap();
-    assert_eq!(message(&mut editor)["id"], 4, "nothing yet");
+    assert_eq!(message(&mut editor)["id"], 5, "nothing yet");
     let write = editor.take_write().unwrap();
     assert_eq!(editor.written(write, Err("the disk is full".into())).unwrap_err(), "Cannot save: the disk is full");
-    assert_eq!(message(&mut editor), json!({"id": 5, "kind": "warning", "text": "Cannot save: the disk is full."}));
+    assert_eq!(message(&mut editor), json!({"id": 6, "kind": "warning", "text": "Cannot save: the disk is full."}));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// An answer has what its own command warned of, and nothing that another's did meanwhile; a look has all of it. What a
+/// client's command warns of is its answer's alone, whichever way it comes in.
+#[test]
+fn an_answer_has_only_what_its_own_command_warned_of() {
+    let (folder, mut editor) = connected("own_words");
+    let (wrong, refused) = (args(json!({"edit": "period_remove", "period_id": "none"})), "this pulse has no period 'none'");
+    let file = folder.join("one.json").display().to_string();
+    // A save, and a play that comes to nothing, each with another's refusal while it goes on.
+    editor.board().unwrap().close().unwrap();
+    for operator in [true, false] {
+        editor.command("pulse_save", &args(json!({"path": file})), operator).unwrap();
+        let write = editor.take_write().unwrap();
+        assert_eq!(editor.command("pulse_edit", &wrong, !operator).unwrap_err(), refused);
+        assert_eq!(editor.written(write, Ok(())), Ok(json!({"path": file})));
+        editor.command("pulse_fire", &Map::new(), operator).unwrap();
+        assert_eq!(editor.command("pulse_edit", &wrong, !operator).unwrap_err(), refused);
+        editor.take_settled();
+        settle(&mut editor);
+        let came = editor.take_settled().pop().unwrap().1.unwrap_err();
+        assert!(came.starts_with("Firing stopped: "), "{came}");
+        assert_eq!(editor.facts()["last_warning"], format!("{refused}. {came}"));
+    }
+    // A pulse a Figure recorded, whose delayed output this board has not.
+    command(&mut editor, "pulse_connect", json!({"mode": "virtual"}));
+    command(&mut editor, "pulse_edit", json!({"edit": "delay", "port_key": "cooling", "value": 1, "unit": "µs"}));
+    command(&mut editor, "pulse_save", json!({"path": file}));
+    let recorded = std::fs::read_to_string(&file).unwrap().replace("\"cooling\"", "\"gone\"");
+    for operator in [true, false] {
+        let shown = shown(&mut editor)["message"]["id"].clone();
+        let opened = editor.open_recorded(&recorded, true, operator).unwrap();
+        let said = "This board has no matching gone; those outputs or bindings were dropped from the pulse rather than driven blind";
+        assert_eq!(opened, json!({"path": null, "last_warning": said}));
+        let message = editor.state()["message"].clone();
+        assert_eq!((message["id"] != shown, message["text"] == format!("{said}.")), (operator, true), "{message}");
+    }
     let _ = std::fs::remove_dir_all(&folder);
 }
 

@@ -481,7 +481,7 @@ impl Editor {
     pub fn sync(&mut self, discard: bool) -> Result<Value, String> {
         self.device_available()?;
         let board = self.link.board.clone().ok_or(UNCONNECTED)?;
-        let operator = self.operator;
+        let operator = !self.client;
         self.submit_device(Doing::Syncing, move |operation| {
             let result = board.applied().map(|applied| (applied, BoardState::of(&board))).map_err(|error| error.message);
             Outcome::Synced { operation, discard, operator, result }
@@ -579,6 +579,7 @@ impl Editor {
     /// changed. A status answer that finds the board as it was changes nothing: the window's view
     /// is not made again for it (the status poll asks twice a second).
     pub fn deliver(&mut self, outcome: Outcome) -> bool {
+        self.begin();
         match outcome {
             Outcome::Polled { operation, epoch, state } => {
                 self.link.poll_in_flight = false;

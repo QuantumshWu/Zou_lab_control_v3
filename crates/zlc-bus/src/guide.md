@@ -133,7 +133,7 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
   what the pulse has not is refused. `get_panel_image {panel: "pulse-preview"}` is the open pulse as a timeline;
   `pulse_fire` plays what it shows with its authored repeats; `pulse_hold` /
   `pulse_step` hold one scan point. Each is answered by how it came out: a `pulse_fire` once the board plays, with
-  its `command_id`, or why it does not; `last_warning` beside it is what the editor warned of meanwhile (a board let
+  its `command_id`, or why it does not; `last_warning` beside it is what the editor warned of in doing so (a board let
   go that may still play).
 
 `run_repeats` 0 plays until `pulse_stop`. Validating or previewing loads nothing. While a run holds the board

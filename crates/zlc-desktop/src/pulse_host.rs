@@ -1130,14 +1130,16 @@ impl PulseHost {
         if operator { Handled::Now(Ok(json!({"accepted": true}))) } else { Handled::Later }
     }
 
-    /// The preview was saved, or not: for the window, and the answer of a client's command (`request`).
+    /// The preview was saved, or not: the Preview page says so, and the operator is told why not in a dialog, a client by
+    /// the answer of its command (`request`).
     pub fn preview_saved(&mut self, request: Option<u64>, result: Result<PathBuf, String>) {
         self.dirty = true;
-        let result = match result {
-            Ok(path) => { self.editor.set_preview_status(format!("saved {}", path.display()), "task"); Ok(json!({"saved": [path]})) }
-            Err(error) => { let why = format!("Cannot save the preview: {error}"); self.editor.warn(why.clone()); Err(why) }
-        };
-        if let Some(request) = request { self.answer(request, Handled::Now(result)); }
+        let result = result.map_err(|error| format!("Cannot save the preview: {error}"));
+        match &result {
+            Ok(path) => self.editor.set_preview_status(format!("saved {}", path.display()), "task"),
+            Err(why) => { self.editor.set_preview_status(why.clone(), "error"); if request.is_none() { self.editor.warn(why.clone()); } }
+        }
+        if let Some(request) = request { self.answer(request, Handled::Now(result.map(|path| json!({"saved": [path]})))); }
     }
 
     /// One `pulse_*` command the window or a client of the bus gave (the operator's path already
@@ -1182,7 +1184,7 @@ impl PulseHost {
         let Turn { action, args, operator, request, leave } = turn;
         // Published, the board is the other computer's: nothing here plays it (Stop still makes it safe).
         if drives(&action) && self.given.as_ref().is_some_and(|given| given.published) { return Handled::Now(Err(published_refusal(self.editor.board().map(|board| &**board)))); }
-        let answer = if action == OPEN_RECORDED { self.editor.open_recorded(args["document"].as_str().unwrap_or(""), args["discard_changes"] == true) }
+        let answer = if action == OPEN_RECORDED { self.editor.open_recorded(args["document"].as_str().unwrap_or(""), args["discard_changes"] == true, operator) }
                      else { self.editor.command_by(leave, &action, &args, operator) };
         if answer.is_ok() && matches!(action.as_str(), "pulse_fire" | "pulse_hold" | "pulse_step") { self.desk.editor_played(&self.editor.path); }
         self.dirty = true;
@@ -1913,6 +1915,17 @@ mod tests {
         let picture = document.with_file_name("picture.png");
         let saved = ask(&mut host, &events, "pulse_preview", json!({"save": true, "path": picture.display().to_string()}), None);
         assert_eq!((saved, picture.is_file()), (Ok(json!({"saved": [picture]})), true));
+        // One that cannot be written: the page says so to either, and the operator alone is told in a dialog.
+        for operator in [false, true] {
+            assert!(matches!(host.command("pulse_preview", &json!({"save": true, "path": document.join("no folder.png").display().to_string()}), operator, 5, None), Handled::Later) != operator);
+            let PulseEvent::PreviewSaved { request, result } = events.recv_timeout(Duration::from_secs(30)).expect("the saving") else { panic!("the saving") };
+            host.preview_saved(request, result);
+            let view = host.view().unwrap();
+            let why = view["preview"]["status"].as_str().unwrap().to_owned();
+            assert!(why.starts_with("Cannot save the preview: ") && view["preview"]["status_word"] == "error", "{why}");
+            if operator { assert_eq!(view["message"]["text"], format!("{why}.")); }
+            else { assert_eq!((replies(&mut host, &events, 1), &view["message"]), (vec![(5, Err(why))], &Value::Null)); }
+        }
         // One that has none as it stands says why, until it is drawn again.
         assert!(ask(&mut host, &events, "pulse_preview", json!({"size": "0x0"}), None).unwrap_err().contains("0x0"));
         ask(&mut host, &events, "pulse_edit", json!({"edit": "binding", "field_kind": "duration", "period_id": "load", "scan": false, "source": "config"}), None).unwrap();
