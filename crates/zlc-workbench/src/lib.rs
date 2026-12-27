@@ -13,6 +13,7 @@ mod choices;
 pub mod diagnostics;
 mod layout;
 mod logic;
+mod outcome;
 mod port_restart;
 
 pub mod scan;
@@ -370,6 +371,8 @@ pub struct Workbench {
     pub(crate) tickets: BTreeMap<u64, Ticket>,
     pub(crate) next_ticket: u64,
     pub(crate) replies: Vec<(u64, Result<Value, String>)>,
+    /// The replies owed to clients whose command's work goes on, each by its request.
+    pub(crate) owed: BTreeMap<u64, outcome::Owed>,
     pub(crate) logs: BTreeMap<String, VecDeque<String>>,
     /// How often each device instance has been opened in this process (or refused before it could
     /// be): every device seen this session, and whether an open is a retry.
@@ -458,7 +461,7 @@ impl Workbench {
             report: (String::new(), "idle"), settling: None, settling_since: None,
             // v2 set_deriving(False) when the console is built.
             console_report: ("selectors disabled".into(), "task"), notes_said: Vec::new(), task_said: None, panel_said: None, run_said: None,
-            tickets: BTreeMap::new(), next_ticket: 1, replies: Vec::new(), logs: BTreeMap::new(), device_opens: BTreeMap::new(), applied_simulation: None, scan: None,
+            tickets: BTreeMap::new(), next_ticket: 1, replies: Vec::new(), owed: BTreeMap::new(), logs: BTreeMap::new(), device_opens: BTreeMap::new(), applied_simulation: None, scan: None,
             resolution: None, found: Vec::new(), restarting: None, bundles: BTreeMap::new(), bundles_stale: false,
             selection_restore: BTreeMap::new(), routed_selections: BTreeMap::new(), device_users: DeviceUsers::default(), follows_sources: false,
             diagnostic_documents: None })
@@ -510,8 +513,10 @@ impl Workbench {
     }
 
     /// Apply one validated command. Its reply is queued for
-    /// [`Workbench::take_replies`] under `request`, now or when the plugin answers.
+    /// [`Workbench::take_replies`] under `request`, now or when the plugin answers; a client's, when what the command
+    /// set going has come out (`outcome`).
     pub fn apply(&mut self, name: &str, params: &Value, origin: &Origin, request: u64, host: &mut dyn Host) {
+        if !origin.is_operator() { self.owe(name, params, request); }
         let result = self.dispatch(name, params, origin, request, host);
         if let Err(error) = &result { zlc_core::journal::note("workbench", "refused", json!({"name": name, "request": request, "error": error})); }
         match result {
@@ -529,6 +534,7 @@ impl Workbench {
         self.refresh_stale_bundles(host);
         self.launch_pending(host);
         self.poll_recipe(host);
+        self.tell_outcomes(std::time::Instant::now(), host);
         self.sync_console_report(host);
     }
 
@@ -802,6 +808,7 @@ impl Workbench {
         self.refresh_bundles(host);
         self.open_previews(host);
         self.launch_pending(host);
+        self.tell_outcomes(std::time::Instant::now(), host);
         self.sync_console_report(host);
         before != self.board.panels.len()
     }

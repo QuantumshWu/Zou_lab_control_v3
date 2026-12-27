@@ -307,9 +307,12 @@ pub(crate) const DEVICE_OPENING: &str = " is still opening";
 /// The files the draft names are being read (off the owner turn): a Start waits for them.
 pub(crate) const READING: &str = "Reading the files the draft names…";
 
+/// Whether an admission issue only says that the draft is still being checked.
+pub(crate) fn being_checked(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) }
+
 /// Whether an admission issue only means "not yet": Start waits it out (v2's start_camera
 /// opened the camera, then started).
-pub(crate) fn waiting(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) || issue.ends_with(DEVICE_OPENING) }
+pub(crate) fn waiting(issue: &str) -> bool { being_checked(issue) || issue.ends_with(DEVICE_OPENING) }
 
 /// The paths an artifact input names, as written (a path, or claims of `{path, frames}`; a
 /// claim's empty path is one not chosen yet).
@@ -1123,17 +1126,21 @@ impl Workbench {
     /// Admission: every reason the draft cannot start now, in v2's order (`signals`: the host's).
     pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Vec<String> { self.issues_from(node, signals, None, host) }
 
+    /// Why the node's plugin answers nothing yet, or never will.
+    fn unopened(node: &Node) -> Option<String> {
+        match &node.instance {
+            Instance::Failed(error) => Some(format!("{} could not start its plugin: {error}", node.name)),
+            Instance::Opening => Some(format!("{}{STARTING_PLUGIN}", node.name)),
+            Instance::Open => None,
+        }
+    }
+
     /// The issues of the draft as the page reads them (the newest answers, checked at this check),
     /// or as a Start does (`start`: its click's check; the answers `standing` since).
-    fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
+    pub(crate) fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
         let Some(descriptor) = self.catalog.get(&node.type_id) else { return vec![format!("{} is not installed", node.type_id)] };
         let spec = descriptor.node();
-        let mut issues = Vec::new();
-        match &node.instance {
-            Instance::Failed(error) => issues.push(format!("{} could not start its plugin: {error}", node.name)),
-            Instance::Opening => issues.push(format!("{}{STARTING_PLUGIN}", node.name)),
-            Instance::Open => {}
-        }
+        let mut issues: Vec<String> = Self::unopened(node).into_iter().collect();
         if node.reading.is_some() || node.start_reading.is_some() { issues.push(READING.into()); }
         issues.extend(node.resource_issues.iter().cloned());
         issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node)));
@@ -1305,6 +1312,8 @@ impl Workbench {
             return Err(format!("{} changed (draft revision {} is not {expected}); read it again", node.name, node.revision));
         }
         let reopened = self.reopen_failed(id);
+        // Why the last Start was refused says nothing of this one.
+        self.node_mut(id)?.error = None;
         let node = self.node(id).unwrap();
         let signals = host.signals();
         let running = acquisition.as_ref().and(self.configured(node)).cloned();
@@ -1774,8 +1783,8 @@ impl Workbench {
     pub(crate) fn estimate_node(&mut self, id: &str, request: u64) -> Result<(), String> {
         let node = self.node(id).ok_or_else(|| format!("No logic node {id:?}"))?;
         let answers = self.catalog.get(&node.type_id).is_some_and(|item| item.node().queries.iter().any(|name| name == "estimate_run"));
-        if !answers || node.instance != Instance::Open {
-            self.replies.push((request, Ok(json!({"status": "unknown", "reason": format!("{} gives no estimate", node.name)}))));
+        if let Some(reason) = if answers { Self::unopened(node) } else { Some(format!("{} gives no estimate", node.name)) } {
+            self.replies.push((request, Ok(json!({"status": "unknown", "reason": reason}))));
             return Ok(());
         }
         let args = json!({"values": self.draft_values(node), "devices": self.device_infos(&node.draft.device_keys), "resources": node.resources});
@@ -2109,7 +2118,7 @@ impl Workbench {
         // own (v2 answered at once).
         let known = descriptor.is_some_and(|item| item.node().queries.iter()
             .filter(|name| DRAFT_QUERIES.contains(&name.as_str()) && ![ADMIT_SOURCE, ADMIT].contains(&name.as_str())).all(|name| node.answers.contains_key(name)));
-        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && (issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN)))).collect();
+        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && being_checked(issue))).collect();
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
         let running = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);

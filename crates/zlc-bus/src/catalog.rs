@@ -442,7 +442,7 @@ pub struct Wait {
     pub panel: Option<String>,
     pub after_sequence: Option<u64>,
     /// Wait until this logic node's run reaches `until` (default terminal); an operator request
-    /// answers a ready or terminal wait early with reached false.
+    /// answers a ready or terminal wait early with reached false. Refused when it has no run and none was asked for.
     pub node: Option<String>,
     pub until: Option<RunMilestone>,
     /// Only this run of the node (e.g. "calibration#2"); refused once another run is the node's.
@@ -1232,7 +1232,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("save_apparatus", SaveApparatus, control, false,
         "Save the apparatus draft as a zlc.installation file; replacing one it did not read in full needs replace_unread."),
     command!("apply_devices", Empty, control, false,
-        "Init/Apply: open the devices the draft adds or changes, close those it removes (stopping runs that hold them). apparatus.action says which."),
+        "Init/Apply: open the devices the draft adds or changes, close those it removes (stopping runs that hold them). Answers when they have, with each one's state, or which did not and why."),
     command!("close_device", DeviceRef, control, false, "Close one open device (its runs stop first); apply_devices reopens it."),
     command!("reconnect_device", DeviceRef, control, false,
         "Connect a disconnected device to its instrument again, once its cable or power is back. apparatus.report says which settings the instrument has not kept; none is set for you."),
@@ -1257,16 +1257,16 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("share_stop", Empty, control, false, "Browser sharing off; every watching browser is told."),
     command!("share_decide", ShareDecide, control, false, "Allow or Reject a browser asking to watch, or Disconnect one."),
     // Workbench: logic nodes and runs.
-    command!("add_node", AddNode, control, false, "Add a logic node (measurement, processor or task) as a stopped draft."),
+    command!("add_node", AddNode, control, false, "Add a logic node (measurement, processor or task) as a stopped draft; answers with the issues that keep it from starting."),
     command!("rename_node", RenameNode, control, false, "Rename a logic node; references use its id, so nothing rewires."),
     command!("edit_node", EditNode, control, false,
-        "Edit a node's draft: authoring values, source signal, devices, artifact files, auto preview. issues in get_state say what blocks Start."),
-    command!("check_node", NodeRef, control, false, "Re-read a node's files and re-check its draft."),
+        "Edit a node's draft: authoring values, source signal, devices, artifact files, auto preview; answers with the issues that keep it from starting."),
+    command!("check_node", NodeRef, control, false, "Re-read a node's files and check its draft again: its issues."),
     command!("revert_node", NodeRef, control, false, "Make a running node's draft its running configuration again."),
     command!("estimate_node", NodeRef, read, false, "The node type's estimate of a run with this draft (duration, shots), when it gives one."),
     command!("start_node", StartNode, control, false,
-        "Start (or restart) a node: claims its devices, starts its run; a processor follows its source. Task runs get a run directory."),
-    command!("stop_node", NodeRef, control, false, "Stop a node's run (its data is kept and sealed; a processor's signals are withdrawn, as v2). Never refused."),
+        "Start (or restart) a node: claims its devices, starts its run; a processor follows its source. Answers with the run that began, or why none did. Task runs get a run directory."),
+    command!("stop_node", NodeRef, control, false, "Stop a node's run; answers when it has ended (its data is kept and sealed; a processor's signals are withdrawn, as v2). Never refused."),
     command!("remove_node", NodeRef, control, false, "Remove a node; a running one stops first."),
     command!("answer_request", AnswerRequest, control, false, "Answer the operator request a running node is waiting on."),
     command!("list_runs", ListRuns, read, true, "Runs of this session, newest first (get_state has each node's latest on its row)."),
@@ -1281,7 +1281,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("set_board", SetBoard, control, false, "Pause or resume live display; turn plot gestures on or off."),
     command!("save_layout", OptionalPath, control, false, "Save the board (logic drafts and panels) as a zlc.console-board file."),
     command!("load_layout", LoadLayout, control, false,
-        "Replace the board from a zlc.console-board file; refused while nodes run unless stop_running. Notes say what could not be kept."),
+        "Replace the board from a zlc.console-board file; refused while nodes run unless stop_running. notes say what could not be kept, issues what keeps each node from starting."),
     command!("read_layout", PathRef, read, true, "What a layout file would load, without loading it."),
     command!("set_diagnostics", SetDiagnostics, control, false,
         "Set how much memory the data of recent publications is kept within for a diagnostics archive (MiB; 0 keeps none). Every \
@@ -1294,7 +1294,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("clear_board", ClearBoard, control, false, "Remove every logic node and panel; refused while nodes run unless stop_running."),
     command!("list_recipes", RecipeName, read, true, "Experiment recipes in the workspace, or one with its parameters and defaults."),
     command!("run_recipe", RunRecipe, control, false,
-        "Load a recipe's layout with parameters and start its nodes; the reply names the result panels."),
+        "Load a recipe's layout with parameters and start its nodes; answers with the result panels and the run its last node began, or which node did not start and why."),
     // Pulse: the board and its documents (docs/PULSE_V3.md).
     command!("pulse_describe", PulseDocument, read, false,
         "A pulse document's API fields in the order it plays them and its scan slots (field_id, label, kind, unit, value, is_dac, \
@@ -1358,9 +1358,10 @@ pub fn instructions() -> String {
          chain already computes occupancy and conditional survival; panels pool repeats, facet by site and fit. \
          Configure panels and fits before Start; read results with get_fit and read_signal, not external scripts. A \
          program that needs a signal's data whole reads the file read_signal {path} writes (guide files).\n\
-         A reply means the command was applied, not that a run or the hardware finished: wait {node, until} or \
-         wait_for a field. Never replay an uncertain Start, Fire or Apply: read get_state first. batch runs \
-         already-decided steps and stops at the first refusal. stop_all is never refused.")
+         A reply is how the command came out: the run that began or why none did, a draft's issues, each device's \
+         state; timed_out when it still goes on after 30 s. A run goes on after its Start: wait {node, until}. Never \
+         replay an uncertain Start, Fire or Apply: read get_state first. batch runs already-decided steps and stops \
+         at the first that did not come about. stop_all is never refused.")
 }
 
 #[cfg(test)]

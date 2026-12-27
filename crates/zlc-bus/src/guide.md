@@ -23,10 +23,12 @@ when the operator names a node, find it in `get_state` `logic[].name`. Signals a
 `@logic/<node_id>/<output>`; a panel's ROI and fit outputs are `@logic/<panel>/<output>`. Runs are
 `<node_id>#<n>`.
 
-Replies. A command's reply means it was applied. A run, a device opening or a Fire finishes later: read it
-with `wait {node, until}`, `wait_for` (a field of a read command equals a value) or `get_state`. When a reply
-is lost or uncertain, read the state before doing anything again; never repeat a Start, Fire or Apply on a
-guess. `batch` runs steps you have already decided, in order, and stops at the first refusal.
+Replies. A command's reply is how it came out: a Start's is the run that began, or why none did; an edit's, the
+`issues` that keep the node from starting; an Apply's, each device's state. An error did not come about, and says why.
+What takes longer than 30 s is answered then with `timed_out: true` and goes on: `get_state` tells the rest. A run
+goes on after its Start: `wait {node, until}`. When a reply is lost, read the state before doing anything again;
+never repeat a Start, Fire or Apply on a guess. `batch` runs steps you have already decided, in order, and stops at
+the first that did not come about.
 
 Which experiment. `list_experiments` names the programs that run on this computer: `experiment` (its number), `kind`
 (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`, whether you may operate it or only
@@ -43,15 +45,15 @@ layouts), `data/<YYYY_MM_DD>/` (runs, saved figures, screenshots), `recipes/`. `
 ["workspace"]}` names them.
 
 1. Devices: `load_apparatus {path}` or `add_device`, then `apply_devices` (Init). See devices.
-2. Nodes: `add_node {type_id, values, source_signal, device_keys, artifact_inputs}` adds a stopped draft.
-   `get_state {node}` says what it is set to, its `issues` and `can_start`, and in its
-   `form` what it can be: `controls` (each field with its choices, unit and problem), `source_choices`,
+2. Nodes: `add_node {type_id, values, source_signal, device_keys, artifact_inputs}` adds a stopped draft and answers
+   with its `issues`: what keeps it from starting. `get_state {node}` says what it is set to, and in its `form`
+   what it can be: `controls` (each field with its choices, unit and problem), `source_choices`,
    `device_choices`. `edit_node` changes the draft; `start_node` starts it once `issues` is empty.
 3. Panels: `add_panel {signal, kind}` and `configure`. See plot and fit.
 
 `save_layout {path: "layouts/<name>.json"}` keeps the board (node drafts and panels); `load_layout {path}` brings it back
 (`read_layout` shows what it would load). A row whose device or source no longer fits loads with a note and
-an issue that says what to choose.
+an issue that says what to choose: `load_layout` answers with both.
 
 `shut_down_devices` stops every run and closes every device. `close_experiment` closes the application;
 it is refused while the Pulse Editor holds unsaved changes unless `discard_changes` (or `pulse_save` first).
@@ -60,10 +62,9 @@ it is refused while the Pulse Editor holds unsaved changes unless `discard_chang
 
 `add_device {type_id, instance_id?, role?, parameters?}` adds a draft row (its Init settings in
 `parameters`; `get_state {device}` lists them in `form.controls`). `apply_devices` opens what the draft adds or
-changes and closes what it removes; `apparatus.action` says whether it would Init, Apply or Shut down. Opening is
-asynchronous: wait for the row's `state` to be `open` (or `failed`, with `error`), e.g.
-`wait_for {tool: "get_state", arguments: {device: "camera"}, path: ["devices", 0, "state"], equals: "open"}`.
-A failed device does not stop the others; the operator may keep rows that cannot open here on purpose.
+changes and closes what it removes; `apparatus.action` says whether it would Init, Apply or Shut down. It answers
+when they have, with each one's state. One that did not open makes it an error that names it and says why; the
+others are open all the same, and the operator may keep rows that cannot open here on purpose.
 `disconnected` is an open device whose instrument stopped answering (`error`): nothing starts on it, and nothing
 opens it again by itself. `reconnect_device {device}` does, once the instrument is back: `apparatus.report` says
 which settings it has not kept (its power was off); they are not set for you.
@@ -246,7 +247,8 @@ A recipe is an ordinary layout plus named parameters. `list_recipes` lists them 
 replaces a bundled one of the same name); `list_recipes {name}` gives its parameters, defaults,
 requirements, completion and save notes. `run_recipe {name, parameters, start}` loads it (refused while
 nodes run), starts its followers and then its entry node; `start: false` only prepares. The reply names the
-result panels. Nothing is initialized, sent or calibrated for you.
+result panels and the entry node's run, or says which node did not start and why. Nothing is initialized, sent or
+calibrated for you.
 
 ## lifetime
 

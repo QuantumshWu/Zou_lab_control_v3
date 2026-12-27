@@ -105,6 +105,10 @@ impl Logic {
     /// The Runtime's signals changed.
     pub fn runtime_changed(&mut self, scope: &mut Scope) { self.settle(scope); }
 
+    /// Whether a client waits for how its command comes out, and what is due by now (`Workbench::poll`).
+    pub fn owes(&self) -> bool { self.workbench.owes() }
+    pub fn poll(&mut self, scope: &mut Scope) { self.workbench.poll(std::time::Instant::now(), scope); }
+
     pub fn take_replies(&mut self) -> Vec<(u64, Result<Value, String>)> {
         let mut replies = std::mem::take(&mut self.refused);
         replies.extend(self.workbench.take_replies());

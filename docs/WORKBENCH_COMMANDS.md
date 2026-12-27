@@ -21,6 +21,22 @@ A command is checked against its catalogue schema, applied, and answered with th
 settled `state`. Nothing
 blocks the turn: plugin work is a request whose completion is an event.
 
+What a command sets going (a draft's check, a Start, devices opening) goes on after it. The window's is
+answered at once, that it was taken, or why not: its state shows the rest. A client sees no more of it
+than the reply, so a client's is answered by how it came out (`outcome.rs`):
+
+| A client's command | Answered when | Its reply, or an error that says why it did not come about |
+|---|---|---|
+| `add_node`, `edit_node`, `revert_node`, `check_node` | the draft has been checked | the window's, and `issues`: what keeps it from starting |
+| `start_node` | the run has begun | `{node, run}`; of a processor, `{node, phase: "following"}` |
+| `stop_node` | the run has ended | `{node, run, state}` |
+| `remove_node` | the node is gone | `{node, removed}` |
+| `apply_devices`, `close_device`, `shut_down_devices` | none is opening or closing | `{report, devices: {instance_id: state}}`: the Device Manager's line, which is the error when one failed |
+| `load_layout`, `clear_board` | the board is there and its drafts are checked | `{notes, issues: {node_id: [...]}}` |
+| `run_recipe` | its entry node's run has begun (`start: false`: as `load_layout`) | `{recipe, nodes, notes, result_panels, node, run}` |
+
+After 30 s, what still goes on is answered with the window's reply and `timed_out: true`.
+
 ## 2. Identities and names
 
 - **Device instance** `instance_id`: stable identity and claim key, unique, v2's rule
@@ -438,9 +454,9 @@ PLUGIN_PROTOCOL §8).
 | `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes; refused for a frozen panel. |
 | `set_board` | `paused?`, `selectors?` | control | Pause live display; selectors (plot gestures) on/off. |
 | `save_layout` | `path?` | control | Save layout (`zlc.console-board`, §7.1). Only stopped drafts are written. |
-| `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (`replaced: false`, `waiting_for`; v2 _replace_board). |
+| `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (the window is told `replaced: false`, `waiting_for`; v2 _replace_board). |
 | `clear_board` | `stop_running?` | control | Clear: same rule, empty board. |
-| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, each once the one before it has started (one that does not start ends the recipe, with a note), their runs acting for the client that ran it; the reply names the new panel ids. |
+| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, each once the one before it has started (one that does not start ends the recipe, with a note), their runs acting for the client that ran it. |
 
 `path?` may be omitted only by the window (file dialog). Existing panel commands keep
 their schema except that `add_panel`'s `signal` is optional (v2 adds a blank panel whose

@@ -176,7 +176,7 @@ pub fn catalog() -> Value {
 
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use crate::{Event, Workbench, workspace};
     use zlc_core::control::node_instance;
     use zlc_core::control::Origin;
@@ -2363,12 +2363,111 @@ mod tests {
         apply(&mut workbench, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
         apply(&mut workbench, &mut host, "edit_device", json!({"device": "mot_camera", "parameters": {"exposure_seconds": 0.07}})).unwrap();
         apply(&mut workbench, &mut host, "apply_devices", json!({})).unwrap();
-        workbench.poll(std::time::Instant::now());
+        workbench.poll(std::time::Instant::now(), &mut host);
         assert_eq!(workbench.apparatus_state()["busy"], "applying device changes");
-        workbench.poll(std::time::Instant::now() + std::time::Duration::from_secs(31));
+        workbench.poll(std::time::Instant::now() + std::time::Duration::from_secs(31), &mut host);
         let state = workbench.apparatus_state();
         assert_eq!((state["busy"].clone(), state["report"]["text"].clone(), state["action"].clone()),
                    (Value::Null, json!("device changes did not apply: device maintenance still waits for camera_measurement"), json!("apply")));
+    }
+
+    /// A client's command, asked as `request`: what it is told by then, and nothing when it is still owed its reply.
+    fn client(workbench: &mut Workbench, host: &mut FakeHost, name: &str, params: Value, request: u64) -> Option<Result<Value, String>> {
+        workbench.take_replies();
+        workbench.apply(name, &params, &Origin::Remote("ai".into()), request, host);
+        settle(workbench, host);
+        told(workbench, request)
+    }
+
+    fn told(workbench: &mut Workbench, request: u64) -> Option<Result<Value, String>> {
+        workbench.take_replies().into_iter().find(|(asked, _)| *asked == request).map(|(_, reply)| reply)
+    }
+
+    fn finished(workbench: &mut Workbench, host: &mut FakeHost, run: &str) {
+        event(workbench, Event::RunFinished { run: run.into(), outcome: "stopped".into(), error: None, generation: None }, host);
+    }
+
+    /// A client is told how the Start, Stop or change it asked for came out; the window, at once, that it was taken.
+    #[test]
+    fn a_client_is_told_how_its_node_command_came_out() {
+        let mut catalog = catalog();
+        catalog["types"][2]["node"]["queries"] = json!(["admit"]);
+        let (root, mut wb, calls, mut host) = rig("outcomes", catalog);
+        std::fs::write(root.join("calibration.json"), "{}").unwrap();
+        let checked = |wb: &mut Workbench, host: &mut FakeHost, found: Value| event(wb, Event::Answered { ticket: asked(&calls, "admit"), result: Ok(found) }, host);
+        // A draft: once its plugin is open and has checked it, with what keeps it from starting.
+        let wrong = "Frames per cycle exceeds the pulse's frames";
+        assert_eq!(client(&mut wb, &mut host, "add_node", json!({"type_id": "camera_measurement"}), 11), None, "its plugin is still to open");
+        event(&mut wb, Event::Opened { instance: node_instance("camera_measurement"), working_point: Value::Null }, &mut host);
+        assert_eq!(told(&mut wb, 11), None, "its draft is still being checked");
+        checked(&mut wb, &mut host, json!([wrong]));
+        assert_eq!(told(&mut wb, 11), Some(Ok(json!({"node": "camera_measurement", "issues": [wrong]}))));
+        // A Start: refused by the check, taken back meanwhile, begun, begun again once the last run has ended.
+        let camera = json!({"node": "camera_measurement"});
+        assert_eq!(client(&mut wb, &mut host, "start_node", camera.clone(), 12), Some(Err(format!("Draft: {wrong}"))));
+        let edited = json!({"node": "camera_measurement", "values": {"repeat": 3}});
+        assert!(apply(&mut wb, &mut host, "edit_node", edited).is_ok(), "the window's is answered while it is checked");
+        assert_eq!(client(&mut wb, &mut host, "start_node", camera.clone(), 13), None);
+        wb.apply("stop_node", &camera, &Origin::Operator, 1, &mut host);
+        assert_eq!(told(&mut wb, 13), Some(Err("camera_measurement was stopped before it began".into())));
+        assert_eq!(client(&mut wb, &mut host, "start_node", camera.clone(), 14), None);
+        checked(&mut wb, &mut host, json!([]));
+        assert_eq!(told(&mut wb, 14), Some(Ok(json!({"node": "camera_measurement", "run": "camera_measurement#1"}))));
+        event(&mut wb, Event::RunStarted { run: "camera_measurement#1".into() }, &mut host);
+        assert_eq!(client(&mut wb, &mut host, "start_node", camera.clone(), 15), None, "the run it replaces has not ended");
+        finished(&mut wb, &mut host, "camera_measurement#1");
+        assert_eq!(told(&mut wb, 15), Some(Ok(json!({"node": "camera_measurement", "run": "camera_measurement#2"}))));
+        // A processor has no run until its source's next: it follows.
+        add_open_node(&mut wb, &mut host, json!({"type_id": "occupancy", "source_signal": "@logic/camera_measurement/frames",
+            "artifact_inputs": {"calibrations": [{"path": "calibration.json", "frames": ["rest"]}]}}));
+        assert_eq!(client(&mut wb, &mut host, "start_node", json!({"node": "occupancy"}), 16), Some(Ok(json!({"node": "occupancy", "phase": "following"}))));
+        // A Stop: once the run has ended; past its time, what the command said, and that it is not all.
+        assert_eq!(client(&mut wb, &mut host, "stop_node", camera.clone(), 17), None);
+        wb.poll(std::time::Instant::now() + std::time::Duration::from_secs(31), &mut host);
+        assert_eq!(told(&mut wb, 17), Some(Ok(json!({"node": "camera_measurement", "stopping": true, "timed_out": true}))));
+        assert_eq!(client(&mut wb, &mut host, "stop_node", camera.clone(), 18), None);
+        assert_eq!(client(&mut wb, &mut host, "remove_node", camera.clone(), 19), None);
+        finished(&mut wb, &mut host, "camera_measurement#2");
+        let replies: BTreeMap<u64, Result<Value, String>> = wb.take_replies().into_iter().collect();
+        assert_eq!(replies, BTreeMap::from([(18, Ok(json!({"node": "camera_measurement", "run": "camera_measurement#2", "state": "stopped"}))),
+            (19, Ok(json!({"node": "camera_measurement", "removed": true})))]));
+        assert_eq!(client(&mut wb, &mut host, "stop_node", json!({"node": "occupancy"}), 20), Some(Ok(json!({"node": "occupancy", "stopping": false}))), "nothing of it ran");
+        assert!(!wb.owes());
+    }
+
+    /// So are a device change, a board and a recipe.
+    #[test]
+    fn a_client_is_told_how_its_devices_and_its_board_came_out() {
+        let (_root, mut wb, _calls, mut host) = rig("outcomes-devices", catalog());
+        // A device change: once every device it opens or closes has, or why one did not.
+        let exposure = |seconds: f64| json!({"device": "mot_camera", "parameters": {"exposure_seconds": seconds}});
+        let reopened = |wb: &mut Workbench, host: &mut FakeHost, result: Result<(), &str>| {
+            event(wb, Event::Closed { instance: "mot_camera".into(), error: None }, host);
+            event(wb, match result {
+                Ok(()) => Event::Opened { instance: "mot_camera".into(), working_point: json!({}) },
+                Err(error) => Event::Failed { instance: "mot_camera".into(), error: error.into() },
+            }, host);
+        };
+        apply(&mut wb, &mut host, "edit_device", exposure(0.07)).unwrap();
+        assert_eq!(client(&mut wb, &mut host, "apply_devices", json!({}), 11), None);
+        reopened(&mut wb, &mut host, Ok(()));
+        assert_eq!(told(&mut wb, 11), Some(Ok(json!({"report": "device changes applied · 2 devices loaded", "devices": {"mot_camera": "open", "sequencer": "open"}}))));
+        apply(&mut wb, &mut host, "edit_device", exposure(0.08)).unwrap();
+        assert_eq!(client(&mut wb, &mut host, "apply_devices", json!({}), 12), None);
+        reopened(&mut wb, &mut host, Err("no camera answers"));
+        assert_eq!(told(&mut wb, 12), Some(Err("device changes applied · 1 device loaded · 1 failed -- mot_camera: no camera answers".into())));
+        // Another device's failure is not this one's.
+        assert_eq!(client(&mut wb, &mut host, "close_device", json!({"device": "sequencer"}), 13), None);
+        event(&mut wb, Event::Closed { instance: "sequencer".into(), error: None }, &mut host);
+        assert_eq!(told(&mut wb, 13).unwrap().unwrap()["devices"], json!({"mot_camera": "failed", "sequencer": "draft"}));
+        // A board: once it is there and its drafts are checked, with what keeps each from starting.
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
+        let layout = apply(&mut wb, &mut host, "save_layout", json!({"path": "one.layout.json"})).unwrap();
+        assert_eq!(client(&mut wb, &mut host, "load_layout", json!({"path": layout["path"]}), 14), None, "its node's plugin is still to open");
+        event(&mut wb, Event::Opened { instance: node_instance("camera_measurement"), working_point: Value::Null }, &mut host);
+        let loaded = told(&mut wb, 14).unwrap().unwrap();
+        assert_eq!(loaded, json!({"notes": [], "issues": {"camera_measurement": ["Camera measurement needs a camera.adapter and this apparatus has none open"]}}));
+        assert_eq!(client(&mut wb, &mut host, "clear_board", json!({}), 15), Some(Ok(json!({"issues": {}}))));
     }
 
     /// A run started with what a region set does not make it the node's own: the region,
@@ -3588,7 +3687,7 @@ mod tests {
         for (ticket,_,read) in handed().0 { wb.on_event(Event::Answered{ticket,result:read()},&mut host); }
         assert!(wb.node("occupancy").unwrap().starting());
         wb.apply("remove_node",&json!({"node":"occupancy"}),&Origin::Operator,30,&mut host);
-        let ended=|wb:&Workbench|wb.board.recipe_start.is_none()&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed");
+        let ended=|wb:&Workbench|wb.board.recipe.as_ref().is_some_and(|recipe|recipe.ended.is_some())&&wb.notes.iter().any(|note|note=="recipe: occupancy did not start: it was removed");
         assert!(ended(&wb),"{:?}",wb.notes);
         settle(&mut wb,&mut host);
         // Or before any is asked: one of the same name added later starts nothing.
@@ -3601,6 +3700,21 @@ mod tests {
             "artifact_inputs":{"calibrations":[{"path":"calibration.json","frames":["rest"]}]}})).unwrap();
         for node in ["camera_measurement","occupancy","seamless_scan"] { event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host); }
         assert_eq!(calls.borrow().1.len(),begun);
+        // A client is told what its last node's Start came to, or why the recipe did not get there.
+        for (request,file) in [(41,Some("{}")),(42,None)] {
+            if file.is_none() { std::fs::remove_file(root.join("calibration.json")).unwrap(); }
+            assert_eq!(client(&mut wb,&mut host,"run_recipe",json!({"name":"short","parameters":{}}),request),None);
+            for node in ["camera_measurement","occupancy","seamless_scan"] {
+                assert_eq!(told(&mut wb,request),None);
+                event(&mut wb,Event::Opened{instance:node_instance(node),working_point:Value::Null},&mut host);
+            }
+            let reply=told(&mut wb,request).unwrap();
+            if file.is_none() { assert!(reply.as_ref().unwrap_err().contains("calibration.json does not exist"),"{reply:?}"); continue; }
+            let run=wb.node("seamless_scan").unwrap().run.clone().unwrap();
+            assert_eq!(reply,Ok(json!({"recipe":"short","nodes":["occupancy","seamless_scan"],"notes":[],"result_panels":[],"node":"seamless_scan","run":run})));
+            finished(&mut wb,&mut host,&run);
+            apply(&mut wb,&mut host,"stop_node",json!({"node":"occupancy"})).unwrap();
+        }
     }
 
     /// On saved data, where a processor's run is of what stands, one that reads another starts once that is done,

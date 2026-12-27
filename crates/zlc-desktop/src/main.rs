@@ -378,9 +378,13 @@ fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::W
     told
 }
 
-/// The workbench's answers to the commands it took, each a reply of its own.
-fn workbench_replies(workbench: &mut zlc_workbench::Workbench) -> Vec<Reply> {
-    workbench.take_replies().into_iter().map(|(request, result)| Reply::to(&json!(request), result)).collect()
+/// The workbench's answers to the commands it took, each a reply of its own: whether there were any.
+fn tell_replies(workbench: &mut zlc_workbench::Workbench, presentation: &mut present::Presentation) -> bool {
+    let replies = workbench.take_replies();
+    let any = !replies.is_empty();
+    if any { presentation.mark(present::Owner::Workbench); }
+    for (request, result) in replies { presentation.reply(Reply::to(&json!(request), result)); }
+    any
 }
 
 /// Whether a client's call names a panel that is held but still to be drawn the first time (one a layout, a recipe or a
@@ -917,6 +921,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(viewer) = viewers.get_mut(&number) {
                                 viewer.closing = true;
                                 viewer.close_logic(number, &runtime);
+                                remote::viewer_gone(&mut remote_pending, number, false);
                                 for panel in panel_ids(&viewer.state) { queue.push_back(json!({"id":0,"action":"close_panel","panel":panel,"_document":number})); }
                                 queue.push_back(json!({"id":0,"action":"drop_document","_document":number}));
                             }
@@ -1242,6 +1247,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                     if let Ok(proxy) = proxy.lock() { let _ = proxy.send_event(AppEvent::ViewerWorkbench { viewer: number, event }); }
                                 }), core_calls.clone())?);
                             }
+                            remote::in_viewer(&mut remote_pending, &command, number);
                             let (params, request) = (remote::parameters(&command), command["id"].as_u64().unwrap_or(0));
                             return viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending,
                                 |logic, scope| logic.command(number, &action, &params, &origin, request, scope));
@@ -1268,12 +1274,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if action == "set_panel_overlay" { pending.store(true, Ordering::Release); }
                         // What the panels publish, the worker is told with every job: with this one, whatever is drawn or not.
                         if action == "publish_panel_outputs" { queue.push_back(json!({"id":0,"action":"describe"})); }
-                        let replies = workbench_replies(&mut workbench);
                         // A device command handed to its device changes nothing here until the device
                         // answers (an SLM Editor's paint stroke is one): no state goes out for it now.
-                        if replies.is_empty() && action == "device_command" { return Ok(()); }
-                        presentation.mark(present::Owner::Workbench);
-                        for reply in replies { presentation.reply(reply); }
+                        if !tell_replies(&mut workbench, &mut presentation) && action != "device_command" { presentation.mark(present::Owner::Workbench); }
                         return Ok(());
                     }
                     // A command of an opened Figure goes to its Figure Viewer's document: one
@@ -1629,6 +1632,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if !SCIENCE_ACTIONS.contains(&queued) { return Err(format!("Unknown command {queued:?}")); }
                     if queue.back_mut().is_some_and(|last| pointer_queue::merge_scroll(last, &command)) { return Ok(()); }
                     if queue.len() >= 64 { return Err("Scientific command queue is full; no command was silently dropped".into()); }
+                    if let Some(number) = command["_document"].as_u64() { remote::in_viewer(&mut remote_pending, &command, number as u32); }
                     let request = command["id"].clone();
                     // An operator's edit of one panel goes before the hovers waiting for the worker.
                     let edit = matches!(command["action"].as_str(), Some("configure"|"scope_step"|"focus"|"reset_view"|"fit"));
@@ -1677,6 +1681,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(viewer) = viewers.get_mut(&document) {
                                 // Its processors read the Figure it replaces, and go with it.
                                 viewer.close_logic(document, &runtime);
+                                remote::viewer_gone(&mut remote_pending, document, true);
                                 let mut next=candidate.bindings;next.continue_ids_from(&viewer.bindings);
                                 viewer.bindings=next;
                                 drop(viewer.archive.replace(candidate.data));
@@ -2050,6 +2055,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         workbench_host::deliver(&mut workbench, &builtin, &mut host);
                         presentation.mark(present::Owner::Workbench);
                     }
+                    tell_replies(&mut workbench, &mut presentation);
                 }
                 // What its nodes wait for may be there now, or be made of another panel's region and drawn next.
                 Event::UserEvent(AppEvent::Drawn(number)) => if let Some(viewer) = viewers.get_mut(&number) {
@@ -2123,9 +2129,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     workbench_host::deliver(&mut workbench, &builtin, &mut host);
                     workbench.on_runtime(&mut host);
                     presentation.mark(present::Owner::Workbench);
-                    let replies = workbench_replies(&mut workbench);
-                    if !closing { for reply in replies { presentation.reply(reply); } }
-                    else { for reply in replies { reply.send(&mut accepted, |message| remote::settle(message, &mut remote_pending)); } }
+                    tell_replies(&mut workbench, &mut presentation);
                     tell_editor_claims(&mut pulse, &workbench);
                     presentation.mark(present::Owner::Pulse);
                     // What the sequencer states of itself (its trigger lanes, how often each rises in what it holds)
@@ -2240,8 +2244,15 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 Event::UserEvent(AppEvent::PulsePoll) => {
                     if !closing {
-                        // An Apply or Close that waited 30 s for the runs it stopped gives up and says so.
-                        if workbench.poll(std::time::Instant::now()) { presentation.mark(present::Owner::Workbench); }
+                        // An Apply or Close that waited 30 s for the runs it stopped gives up and says so; a client that waited
+                        // as long for how its command comes out is told that it goes on.
+                        let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
+                            queue: &mut queue, targets: &mut pending_targets };
+                        if workbench.poll(std::time::Instant::now(), &mut host) { presentation.mark(present::Owner::Workbench); }
+                        tell_replies(&mut workbench, &mut presentation);
+                        for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| viewer.logic.as_ref().is_some_and(viewer_logic::Logic::owes)) {
+                            viewer.logic_turn(*number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.poll(scope))?;
+                        }
                         tell_editor_claims(&mut pulse, &workbench);
                         // What the sequencer states of itself (its trigger lanes, how often each rises in what it holds)
                         // reaches the workbench when it changes, as any device's facts do.

@@ -15,8 +15,9 @@ pub const FORMAT: &str = "zlc.installation";
 const ENTRY_KEYS: [&str; 4] = ["instance_id", "role", "type_id", "parameters"];
 /// A device entry's optional key: the unit the operator reads each field in (field -> spelling).
 const UNITS: &str = "units";
-/// How long an Apply or Close waits for the runs it stopped (v2 device maintenance).
-const MAINTENANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an Apply or Close waits for the runs it stopped (v2 device maintenance), and a client's reply for what its
+/// command set going.
+pub(crate) const MAINTENANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One device of the apparatus. `units`: the spelling the operator picked in Device Control for each
 /// field they read in another (field -> unit), kept with the apparatus; a field not named is read,
@@ -1081,9 +1082,16 @@ impl Workbench {
         Ok(json!({"opening": opened, "closing": closing.iter().map(|(id, _)| id).collect::<Vec<_>>(), "stopping": stopped}))
     }
 
+    /// What ends when its time is up: a device change (whether one did), a client's reply.
+    pub fn poll(&mut self, now: std::time::Instant, host: &mut dyn Host) -> bool {
+        let given_up = self.maintenance_over(now);
+        self.tell_outcomes(now, host);
+        given_up
+    }
+
     /// v2's device maintenance waits 30 s for the runs it stopped: a device still held then
     /// is left as it is, the change not applied, and the line says who it waited for.
-    pub fn poll(&mut self, now: std::time::Instant) -> bool {
+    fn maintenance_over(&mut self, now: std::time::Instant) -> bool {
         let Some(since) = self.settling_since else { return false };
         if now.duration_since(since) < MAINTENANCE_WAIT || !matches!(self.settling, Some(Settling::Apply | Settling::Close(_) | Settling::Restart { .. })) { return false; }
         let held: Vec<String> = self.devices.iter().filter(|(id, live)| live.close_pending && !self.claiming_nodes(id).is_empty())

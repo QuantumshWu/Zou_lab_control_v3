@@ -135,13 +135,31 @@ pub fn parameters(command: &Value) -> Value {
 
 /// A pending remote command. `panel`: the one its reply tells of, which it names or makes (`makes`); a Figure opened
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
-/// `save`: a `save`, whose files already there are a refusal.
-pub struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool }
+/// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of.
+pub struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32> }
 
 /// The command, if it is a client's, makes `panel`: that one its reply tells of.
 pub fn makes(pending: &mut BTreeMap<u64, Pending>, command: &Value, panel: &str) {
     if let Some(asked) = command["id"].as_u64().and_then(|request| pending.get_mut(&request)) { asked.panel = Some(panel.to_owned()); }
 }
+
+/// The command, if it is a client's, is of the Figure Viewer `number`.
+pub fn in_viewer(pending: &mut BTreeMap<u64, Pending>, command: &Value, number: u32) {
+    if let Some(asked) = command["id"].as_u64().and_then(|request| pending.get_mut(&request)) { asked.viewer = Some(number); }
+}
+
+/// A Figure Viewer's window has closed, or only its nodes are gone (`nodes`: another Figure is opened in it): what clients
+/// still asked of it is answered.
+pub fn viewer_gone(pending: &mut BTreeMap<u64, Pending>, number: u32, nodes: bool) {
+    let window = crate::windows::Kind::FigureViewer(number).key();
+    pending.retain(|_, asked| {
+        if asked.viewer != Some(number) || nodes && !asked.workbench { return true; }
+        let _ = asked.reply.send(Err(if nodes { format!("Another Figure was opened in the window {window}") } else { closed(&window) }));
+        false
+    });
+}
+
+fn closed(window: &str) -> String { format!("The window {window} was closed") }
 
 /// Things a client names: what one is, its section, the key it is named by there, and where its row says what the
 /// thing is and how it stands: its line in the list of everything.
@@ -247,7 +265,7 @@ pub fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
-        save: call.name == "save" }
+        save: call.name == "save", viewer: None }
 }
 
 /// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries.
@@ -310,9 +328,9 @@ fn watched<'a>(accepted: &'a Value, waiter: &Waiter) -> Option<&'a Value> {
 
 fn terminal(run: &Value) -> bool { matches!(run["state"].as_str(), Some("completed" | "stopped" | "failed")) }
 
-/// Whether the run has reached `until` itself (not merely ended first).
+/// Whether the run has reached `until` itself (not merely ended first); one that is stopping is not ready any more.
 fn reached(run: &Value, until: &str) -> bool {
-    match until { "ready" => run["ready"] == true, "request" => run["request"].is_object(), _ => terminal(run) }
+    match until { "ready" => run["ready"] == true && run["state"] == "running", "request" => run["request"].is_object(), _ => terminal(run) }
 }
 
 /// Whether a node wait is answered now: reached, ended, or the run asks the operator (v2: a review
@@ -349,6 +367,7 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
     let mut past = None;
     if let Some((node, _)) = &node {
         let row = node_row(accepted, node).expect("the board that holds it");
+        if row["phase"] == "idle" && !row["run"].is_object() { return Err(format!("{node} has no run to wait for, and none was asked for: {}", row["status"].as_str().unwrap_or("not started"))); }
         if let Some(run) = &run {
             if node_run(accepted, node).is_none_or(|current| current["run"] != run.as_str()) {
                 return Err(format!("{run} is not {node}'s current run; read get_state {{node}} for the run it has now"));
@@ -378,7 +397,7 @@ fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)])
 pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
     waiters.retain(|waiter| {
         let Some(accepted) = waiter.board(live, viewers) else {
-            let _ = waiter.reply.send(Err(format!("The window {} was closed", waiter.viewer.as_deref().unwrap_or_default())));
+            let _ = waiter.reply.send(Err(closed(waiter.viewer.as_deref().unwrap_or_default())));
             return false;
         };
         let run = watched(accepted, waiter);
@@ -444,7 +463,7 @@ mod tests {
 
     fn answer(save: bool, accepted: &Value) -> Result<Value, String> {
         let (reply, answers) = mpsc::channel();
-        let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save })]);
+        let mut pending = BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save, viewer: None })]);
         settle(accepted, &mut pending);
         answers.recv().unwrap().map(|output| output.json)
     }
@@ -560,6 +579,39 @@ mod tests {
             (json!({"panel": "figure-1-1", "node": "camera"}), "No board has both the panel \"figure-1-1\" and the logic node \"camera\"")] {
             assert_eq!(ask(params, &live, &[(window.clone(), &figure)], &runtime).0.err().unwrap(), refused);
         }
+        // Nor is a run waited for that nobody asked for; one that is stopping is ready no more, and ends the wait when it has ended.
+        live["logic"][1]["phase"] = json!("idle");
+        live["logic"][1]["status"] = json!("Draft: Occupancy needs a source");
+        assert_eq!(ask(json!({"node": "occupancy"}), &live, &[], &runtime).0.err().unwrap(),
+                   "occupancy has no run to wait for, and none was asked for: Draft: Occupancy needs a source");
+        live["logic"][0]["run"] = json!({"run": "camera#2", "state": "stopping", "ready": true});
+        let (ready, answer) = ask(json!({"node": "camera", "until": "ready"}), &live, &[], &runtime);
+        let mut waiters = vec![ready.unwrap()];
+        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        assert!(answer.try_recv().is_err());
+        live["logic"][0]["run"]["state"] = json!("stopped");
+        check_waiters(&live, &[], &runtime, &mut waiters, now);
+        assert_eq!(answer.try_recv().unwrap().unwrap().json["reached"], false);
+    }
+
+    /// What a client still asked of a Figure Viewer is answered when its window closes, and what it asked of its nodes when
+    /// they go with the Figure they read.
+    #[test]
+    fn a_figure_viewer_that_goes_answers_what_was_asked_of_it() {
+        let mut asked = BTreeMap::new();
+        let mut ask = |request: u64, name: &str, viewer: Option<u32>| {
+            let (reply, answers) = mpsc::channel();
+            asked.insert(request, pending(&RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params: json!({}), reply }));
+            if let Some(number) = viewer { in_viewer(&mut asked, &json!({"id": request}), number); }
+            answers
+        };
+        let (node, panel, other, board) = (ask(1, "start_node", Some(1)), ask(2, "configure", Some(1)), ask(3, "start_node", Some(2)), ask(4, "start_node", None));
+        viewer_gone(&mut asked, 1, true);
+        assert_eq!(node.try_recv().unwrap().unwrap_err(), "Another Figure was opened in the window figure-viewer-1");
+        assert!(panel.try_recv().is_err());
+        viewer_gone(&mut asked, 1, false);
+        assert_eq!(panel.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
+        assert!(other.try_recv().is_err() && board.try_recv().is_err() && asked.len() == 2);
     }
 
     /// What a layout or a recipe loads is on the board before it is drawn: the list of panels has it, and a wait on it
