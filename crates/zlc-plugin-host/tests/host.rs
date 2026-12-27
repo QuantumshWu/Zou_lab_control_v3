@@ -251,7 +251,7 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
 }
 
 #[test]
-fn a_run_follows_only_an_exact_input_and_what_ends_early_leaves_with_its_signals() {
+fn a_run_follows_only_an_exact_input_and_what_ends_early_keeps_what_it_published() {
     let Some((host, runtime, _safe, events)) = host() else { return };
     let finished = |run: &str| loop {
         match events.recv_timeout(Duration::from_secs(60)).expect("run events") {
@@ -310,14 +310,14 @@ fn a_run_follows_only_an_exact_input_and_what_ends_early_leaves_with_its_signals
     host.close("reader").unwrap();
     assert!(!present(reading));
 
-    // A processor stopped while its source runs is withdrawn (v2): its signals go.
+    // A processor stopped while its source runs keeps what it published, as every run does.
     host.open("doubler", "doubler", json!({}), json!({})).unwrap();
     let doubled = "@logic/doubler/doubled";
     let run = host.start_run("doubler", request(json!({}), Some(frames), ("doubled", doubled))).unwrap();
     published(doubled);
     host.stop_run("doubler", &run).unwrap();
     assert_eq!(finished(&run).0, "stopped");
-    assert!(!present(doubled) && present(frames));
+    assert!(present(doubled) && present(frames));
     host.stop_run("holder", &holder).unwrap();
     assert_eq!(finished(&holder).0, "stopped");
     host.shutdown();

@@ -2345,6 +2345,16 @@ impl Follower {
         Ok(())
     }
 
+    /// Its signal, once nothing more comes of that until something is started ([`Runtime::standing`]). Not of one that is
+    /// made of what nobody has published yet: the Runtime does not know of that.
+    pub fn at_rest(&self) -> Option<Arc<str>> {
+        let inner = self.inner.upgrade()?;
+        let state = inner.state.lock().unwrap();
+        let signal = &state.followers.get(&self.ticket)?.signal;
+        let from = made_of(&state, signal, &[]).last()?;
+        (holds(&state, from).is_some() && standing(&state, signal, Outlook::default()) == Standing::Settled).then(|| signal.clone())
+    }
+
     /// Interrupt one wait, for the next run or on the run taken, for control work: nothing is consumed.
     pub fn wake(&self) -> Result<()> {
         let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
@@ -2358,16 +2368,6 @@ impl Follower {
 
     /// It hands over no more, and who waits for a run is told so (`Closed`): nothing is owed of it from here on. The run
     /// it handed over last can be read on.
-    /// Its signal, once nothing more comes of that until something is started ([`Runtime::standing`]). Not of one that is
-    /// made of what nobody has published yet: the Runtime does not know of that.
-    pub fn at_rest(&self) -> Option<Arc<str>> {
-        let inner = self.inner.upgrade()?;
-        let state = inner.state.lock().unwrap();
-        let signal = &state.followers.get(&self.ticket)?.signal;
-        let from = made_of(&state, signal, &[]).last()?;
-        (holds(&state, from).is_some() && standing(&state, signal, Outlook::default()) == Standing::Settled).then(|| signal.clone())
-    }
-
     pub fn end(&self) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut garbage = Garbage::default();
@@ -3900,8 +3900,8 @@ mod tests {
         // whatever its own or its source's run state: while it has no result of the
         // source's newest shots -- not begun on the new run, not published, still taking a
         // replaced run's queue -- the board keeps the last shot both have; all flip together.
-        // It leaves when it ends before its source (v2: failed, stopped), its signals with it,
-        // or when nobody follows its source for it any more (its completed run keeps its signals).
+        // It leaves when nobody follows its source for it any more, or has that run of the source in
+        // hand (it failed, it was stopped); its signals stay.
         let plane=Runtime::new();let schema=schema();
         let declaration=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
         let of=|source:&Arc<Publication>,ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,&["occupied"],ordinal)};
@@ -3914,17 +3914,19 @@ mod tests {
         let judge=|camera:&Generation|plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
         let camera=plane.begin("camera",declaration("frames"),json!({})).unwrap();
         let shot0=frame(&camera,0);
+        let in_hand=follower.next(Duration::ZERO).unwrap().unwrap();
         let occupancy=judge(&camera);
         plane.commit(&occupancy,&of(&shot0,0)).unwrap();
         let shot1=frame(&camera,1);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
-        // Failed while its source runs: its host withdraws it, and the picture goes on.
-        plane.retire(&occupancy).unwrap();
-        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
+        // Failed while its source runs: its host lets go of that run, and the picture goes on.
+        plane.seal(&occupancy,json!({"status":"failed"})).unwrap();
+        drop(in_hand);
+        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,0))]);
         // Begun again: no result yet, the picture keeps what it shows.
         let occupancy=judge(&camera);
         frame(&camera,2);
-        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
+        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,0))]);
         plane.commit(&occupancy,&of(&shot1,1)).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,1))]);
         // The camera starts again while the processor still takes the replaced run's queue,
@@ -3947,7 +3949,7 @@ mod tests {
         drop(follower);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,2)),Ok((true,0))]);
-        // Withdrawn (a stopped processor, a removed node): its signals leave.
+        // Withdrawn (a removed node): its signals leave.
         plane.withdraw("occupancy").unwrap();
         assert!(plane.signals().iter().all(|signal|signal.signal.as_ref()!="occupied"));
         assert!(matches!(plane.withdraw("occupancy"),Err(RuntimeError::UnknownGeneration)));

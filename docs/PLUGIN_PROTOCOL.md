@@ -646,10 +646,9 @@ delivered and the run is no route of that signal (v2: `source_name` only for exa
 
 A delivery waits as long as its run: answered when the run takes it, refused
 (`stale_run`, its leases let go) when the run ends first, lost with the process; how
-long a run leaves its input waiting is not a health fact (an untracked request). A
-processor that ends before its source (stopped, failed, its source run replaced) is
-withdrawn with its signals (v2); one completed with its source is sealed. Closing a
-node instance withdraws its last run.
+long a run leaves its input waiting is not a health fact (an untracked request).
+However a run ends, a processor's like any other, it is sealed, and what it published
+stands until the node runs again. Closing a node instance withdraws its last run.
 
 A processor is a member of its source signal's same-shot group while it has answered the
 source's newest shot or is to: its run while that consumes its source and keeps up with it,
