@@ -11,7 +11,7 @@ use zlc_workbench::{services::Service,scan::execution};
 struct ScanContext<'a>(&'a RunContext);
 impl execution::Context for ScanContext<'_>{
     fn check_active(&self)->Result<(),String>{self.0.check_running().map_err(|e|e.message)}
-    fn input_next(&self,t:Duration,terminal:bool)->Result<Option<Read>,String>{self.0.input_next(t,terminal).map_err(|e|e.message)}
+    fn input_next(&self,t:Duration)->Result<Option<Read>,String>{self.0.input_next(t).map_err(|e|e.message)}
     fn input_drain(&self,t:Duration)->Result<usize,String>{self.0.input_drain(t).map_err(|e|e.message)}
     fn input_await_new_source(&self)->Result<(),String>{self.0.input_await_new_source().map_err(|e|e.message)}
     fn input_generation(&self)->Result<Option<GenerationId>,String>{self.0.input_generation().map_err(|e|e.message)}

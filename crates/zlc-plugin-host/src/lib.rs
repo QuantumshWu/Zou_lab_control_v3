@@ -2353,7 +2353,7 @@ fn feed(weak: &Weak<Inner>, instance: &str, run: &str, process: &PluginProcess, 
                 if last.replace(delivery.generation).is_some_and(|last| last != delivery.generation) { to.refs.reset(); }
                 if !to.data(input.spec(), &delivery.reads) { return; }
             }
-            Ok(Step::Nothing | Step::Over(_)) => {}
+            Ok(Step::Nothing | Step::Over) => {}
             Err(error) => { to.send("failed", json!({"error": format!("input: {error}")})); return; }
         }
     }

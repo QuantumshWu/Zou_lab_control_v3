@@ -51,8 +51,8 @@ impl RunContext {
         let run=Inner::run_named(&mut state,&self.instance,&self.run)?;
         Ok((run.fed.core_input.clone().ok_or_else(||CallError::new(ErrorKind::Invalid,"this run has no core-consumed exact input"))?,run.stop.0.clone()))
     }
-    pub fn input_next(&self,timeout:Duration,terminal_errors:bool)->Result<Option<Read>,CallError>{
-        let(input,stop)=self.input()?;let answer=input.lock().unwrap().next(timeout,&stop,terminal_errors)?;
+    pub fn input_next(&self,timeout:Duration)->Result<Option<Read>,CallError>{
+        let(input,stop)=self.input()?;let answer=input.lock().unwrap().next(timeout,&stop)?;
         self.check_running()?;Ok(answer)
     }
     pub fn input_drain(&self,quiet:Duration)->Result<usize,CallError>{

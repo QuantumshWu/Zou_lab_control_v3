@@ -2345,6 +2345,16 @@ impl Follower {
 
     /// It hands over no more, and who waits for a run is told so (`Closed`): nothing is owed of it from here on. The run
     /// it handed over last can be read on.
+    /// Its signal, once nothing more comes of that until something is started ([`Runtime::standing`]). Not of one that is
+    /// made of what nobody has published yet: the Runtime does not know of that.
+    pub fn at_rest(&self) -> Option<Arc<str>> {
+        let inner = self.inner.upgrade()?;
+        let state = inner.state.lock().unwrap();
+        let signal = &state.followers.get(&self.ticket)?.signal;
+        let from = made_of(&state, signal, &[]).last()?;
+        (holds(&state, from).is_some() && standing(&state, signal, Outlook::default()) == Standing::Settled).then(|| signal.clone())
+    }
+
     pub fn end(&self) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut garbage = Garbage::default();

@@ -9,16 +9,14 @@ use zlc_core::runtime::{Delivery, FollowerTicket, GenerationId, Read, RuntimeErr
 use crate::{CallError, ErrorKind, Feed, Following, InputSpec, Source};
 
 const CONTROL_SLICE: Duration = Duration::from_millis(20);
-/// Why a source that ends during collection fails the scan rather than being followed to its next run.
-const FIXED_SOURCE: &str = "a scan's source cannot change once collection began";
 
 pub(crate) struct ExactInput { following: Following, current: Option<Source> }
 
 /// What came of an exact input.
 pub(crate) enum Step {
     Event(Arc<Delivery>),
-    /// The source's run ended, as this says: the next one takes its place.
-    Over(&'static str),
+    /// The source's run is over, or was before this one began: the next one takes its place.
+    Over,
     Nothing,
 }
 
@@ -47,28 +45,28 @@ impl ExactInput {
     /// The next thing that comes, within `wait`. A run is read to its end before the next one is.
     pub fn step(&mut self, wait: Duration) -> Result<Step, RuntimeError> {
         if self.current.is_none() { self.current = self.following.next(wait)?; }
-        let over = match self.current.as_ref().map(|source| &source.feed) {
+        match self.current.as_ref().map(|source| &source.feed) {
             None => return Ok(Step::Nothing),
-            // It had ended before this run began: the world before it.
-            Some(Feed::Sealed(_)) => "the source run had already ended",
+            Some(Feed::Sealed(_)) => {}
             Some(Feed::Live(run)) => match run.next(wait) {
                 Ok(Some(delivery)) => return Ok(Step::Event(delivery)),
                 Ok(None) => return Ok(Step::Nothing),
-                Err(RuntimeError::Sealed | RuntimeError::UnknownGeneration) => "the source run ended during collection",
+                Err(RuntimeError::Sealed | RuntimeError::UnknownGeneration) => {}
                 Err(error) => return Err(error),
             },
-        };
+        }
         self.current = None;
-        Ok(Step::Over(over))
+        Ok(Step::Over)
     }
 
-    /// One event, with its immutable payload and provenance still owned natively.
-    /// Between segments, the end of a source run can be drained; during collection it
-    /// is a failure rather than a promise that a replacement source will arrive.
-    pub fn next(&mut self, timeout: Duration, stop: &AtomicBool, terminal_errors: bool) -> Result<Option<Read>, CallError> {
+    /// One event, with its immutable payload and provenance still owned natively; None at the timeout. A source of
+    /// which nothing more comes is an error, not a wait.
+    pub fn next(&mut self, timeout: Duration, stop: &AtomicBool) -> Result<Option<Read>, CallError> {
         let deadline = Instant::now() + timeout;
         loop {
             check_stop(stop)?;
+            // Asked before looking: whatever had come by then is there to be found.
+            let rests = self.following.runs.at_rest();
             match self.step(deadline.saturating_duration_since(Instant::now()).min(CONTROL_SLICE)).map_err(failure)? {
                 Step::Event(delivery) => {
                     let [read] = &*delivery.reads else {
@@ -76,9 +74,11 @@ impl ExactInput {
                     };
                     return Ok(Some(read.clone()));
                 }
-                Step::Over(said) if terminal_errors => return Err(CallError::new(ErrorKind::Failed, format!("{said}; {FIXED_SOURCE}"))),
-                Step::Over(_) => {}
-                Step::Nothing => if Instant::now() >= deadline { return Ok(None); },
+                Step::Over => {}
+                Step::Nothing => {
+                    if let Some(signal) = rests { return Err(CallError::new(ErrorKind::Failed, format!("nothing more comes of {signal}"))); }
+                    if Instant::now() >= deadline { return Ok(None); }
+                }
             }
         }
     }
@@ -94,7 +94,7 @@ impl ExactInput {
             if Instant::now() >= deadline {
                 return Err(CallError::new(ErrorKind::Timeout, "the source did not become quiet before the scan segment"));
             }
-            match self.next(quiet, stop, false)? {
+            match self.next(quiet, stop)? {
                 Some(_) => dropped += 1,
                 None => return Ok(dropped),
             }
@@ -144,25 +144,51 @@ mod tests {
         let (runtime, stop) = (Runtime::new(), AtomicBool::new(false));
         let old = begin(&runtime);
         let mut input = input(&runtime);
-        assert!(input.next(Duration::ZERO, &stop, false).unwrap().is_none());
+        assert!(input.next(Duration::ZERO, &stop).unwrap().is_none());
         shot(&runtime, &old, 0);
         input.await_new_source().unwrap();
         runtime.seal(&old, json!({"status": "stopped"})).unwrap();
-        assert!(input.next(Duration::ZERO, &stop, true).unwrap().is_none());
         let new = begin(&runtime);
+        assert!(input.next(Duration::ZERO, &stop).unwrap().is_none(), "it has begun, and its shots are to come");
         shot(&runtime, &new, 5);
         shot(&runtime, &new, 6);
-        let read = input.next(Duration::ZERO, &stop, true).unwrap().unwrap();
+        let read = input.next(Duration::ZERO, &stop).unwrap().unwrap();
         assert_eq!((read.key().generation, value(&read)), (new.id(), 5.0), "had from its first event, however late it is asked for");
         assert_eq!(input.generation(), Some(new.id()));
         runtime.seal(&new, json!({"status": "completed"})).unwrap();
-        assert_eq!(value(&input.next(Duration::ZERO, &stop, true).unwrap().unwrap()), 6.0, "its end comes after its last event");
-        let ended = input.next(Duration::ZERO, &stop, true).err().unwrap().message;
-        assert!(ended.contains("source run ended during collection") && ended.contains("cannot change once collection began"), "{ended}");
+        assert_eq!(value(&input.next(Duration::ZERO, &stop).unwrap().unwrap()), 6.0, "its end comes after its last event");
+        // It is over, and nobody has started another: there is nothing to wait for.
+        let (asked, ended) = (Instant::now(), input.next(Duration::from_secs(5), &stop).err().unwrap().message);
+        assert_eq!(ended, format!("nothing more comes of {SIGNAL}"));
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+        assert_eq!(input.drain(Duration::ZERO, &stop).err().unwrap().message, ended, "nor is there anything to fire for");
+    }
+
+    /// A source somebody makes of another: nothing more comes of it once that is over and all of it was gone through, be it
+    /// that what was made of it came to nothing. One the Runtime knows nothing of yet may still be made.
+    #[test]
+    fn what_a_source_is_made_of_says_whether_more_of_it_comes() {
+        const MADE: &str = "mean/value";
+        let (runtime, stop) = (Runtime::new(), AtomicBool::new(false));
+        let runs = |signal: &str| Arc::new(runtime.follow(signal, false, ReadMode::Event, DeliveryPolicy::Follow, Start::Current).unwrap());
+        let input = |signal: &str| ExactInput::new(Following { runs: runs(signal), standing: None, input: Arc::new(InputSpec { name: "source".into(), bundle: false }) });
+        let mut unknown = input("panel/region");
+        assert!(unknown.next(Duration::ZERO, &stop).unwrap().is_none(), "nobody has published it: it may be a panel's to make");
+        // A processor of the camera, whose run is to publish the source.
+        let (maker, mut made) = (runs(SIGNAL), input(MADE));
+        maker.makes([MADE.into()]);
+        let camera = begin(&runtime);
+        shot(&runtime, &camera, 0);
+        let taken = maker.next(Duration::ZERO).unwrap().unwrap();
+        assert!(made.next(Duration::ZERO, &stop).unwrap().is_none(), "it is at the camera's run");
+        // It is done with that run and published nothing: the camera going on brings no more of it.
+        drop(taken);
+        runtime.seal(&camera, json!({"status": "stopped"})).unwrap();
+        assert_eq!(made.next(Duration::from_secs(5), &stop).err().unwrap().message, format!("nothing more comes of {MADE}"));
     }
 
     /// A run of the source that ended, with another in its place, before its last events were read
-    /// keeps them: the newer one is read after it, and a scan that is collecting fails at the change.
+    /// keeps them: the newer one is read after it.
     #[test]
     fn a_source_run_is_read_to_its_end_before_the_next_one() {
         let (runtime, stop) = (Runtime::new(), AtomicBool::new(false));
@@ -173,22 +199,15 @@ mod tests {
         runtime.seal(&first, json!({"status": "stopped"})).unwrap();
         let second = begin(&runtime);
         shot(&runtime, &second, 0);
-        let taken: Vec<_> = (0..3).map(|_| input.next(Duration::ZERO, &stop, false).unwrap().unwrap()).map(|read| (read.key().generation, value(&read))).collect();
+        let taken: Vec<_> = (0..3).map(|_| input.next(Duration::ZERO, &stop).unwrap().unwrap()).map(|read| (read.key().generation, value(&read))).collect();
         assert_eq!(taken, [(first.id(), 0.0), (first.id(), 1.0), (second.id(), 0.0)]);
-        shot(&runtime, &second, 1);
-        runtime.seal(&second, json!({"status": "stopped"})).unwrap();
-        let third = begin(&runtime);
-        shot(&runtime, &third, 0);
-        assert_eq!(value(&input.next(Duration::ZERO, &stop, true).unwrap().unwrap()), 1.0);
-        let ended = input.next(Duration::ZERO, &stop, true).err().unwrap().message;
-        assert!(ended.contains("source run ended during collection"), "{ended}");
     }
 
     #[test]
     fn stop_interrupts_waiting_for_a_run_that_has_not_begun() {
         let (runtime, stop) = (Runtime::new(), Arc::new(AtomicBool::new(false)));
         let (mut input, observed, started) = (input(&runtime), stop.clone(), Instant::now());
-        let waiter = std::thread::spawn(move || input.next(Duration::from_secs(1), &observed, true));
+        let waiter = std::thread::spawn(move || input.next(Duration::from_secs(1), &observed));
         std::thread::sleep(Duration::from_millis(30));
         stop.store(true, Ordering::Release);
         let error = match waiter.join().unwrap() { Err(error) => error, Ok(_) => panic!("a stopped input kept waiting") };

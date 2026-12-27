@@ -220,7 +220,7 @@ fn native_scan_reports_source_end_and_cancels_a_quiet_collection() {
         if cancel { assert_eq!(outcome, "stopped", "{error}"); }
         else {
             assert_eq!(outcome, "failed");
-            assert!(error.contains("the source run ended during collection"), "{error}");
+            assert!(error.contains(&format!("nothing more comes of {SOURCE}, after 0 of the scan's 12 shots")), "{error}");
         }
     }
 }
@@ -233,11 +233,22 @@ fn a_source_run_the_core_begins_after_the_scan_is_collected_from_its_first_shot(
     for stood in [false, true] {
         let Some(h) = harness() else { return };
         let schema = sample_schema(2, 0);
+        let camera = || h.runtime.begin("raw camera", vec![Declaration { signal: "@test/camera/raw".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
         if stood {
-            let before = source(&h.runtime, schema.clone(), Storage::Latest);
-            publish(&h.runtime, &before, schema.clone(), 40, None);
-            h.runtime.seal(&before, json!({"status": "completed"})).unwrap();
+            // The region's value of the camera's run before.
+            let shot = |run: &Generation, signal: &str, parents: Vec<Arc<Publication>>| {
+                let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![40u16; schema.value_len()]).into(), Validity::Uniform(true), None).unwrap();
+                let input = Input::Event { signal: signal.into(), ordinal: 40, data, origin: None, shot_time: None };
+                h.runtime.commit(run, &Bundle { inputs: vec![input], metadata: json!({}), parents }).unwrap().publications[0].clone()
+            };
+            let before = camera();
+            let raw = shot(&before, "@test/camera/raw", vec![]);
+            let region = h.runtime.begin_derived("camera", vec![Declaration { signal: SOURCE.into(), schema: schema.clone(), storage: Storage::Latest }], json!({}),
+                raw.key(), None).unwrap();
+            shot(&region, SOURCE, vec![raw]);
+            for over in [&region, &before] { h.runtime.seal(over, json!({"status": "completed"})).unwrap(); }
         }
+        let _camera = camera();
         let run = start(&h, "collect", true);
         ready(&h, &run);
         let source = source(&h.runtime, schema.clone(), Storage::Latest);

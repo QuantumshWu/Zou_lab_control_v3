@@ -172,8 +172,8 @@ impl SourceBundle {
 }
 
 /// Why a run's source run ended while it ran, when an upstream node's end explains it: the
-/// words (`occupancy was stopped because it was restarted`), and the run that asked for that end (a run's own
-/// acquisition restarts are no cause of its failure).
+/// words (`occupancy was stopped because it was restarted`, `occupancy failed: <its error>`), and the run
+/// that asked for that end (a run's own acquisition restarts are no cause of its failure).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLost { pub cause: String, pub by: Option<String> }
 
@@ -2040,7 +2040,8 @@ impl Workbench {
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
-        if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
+        let own = said.as_ref().filter(|_| failed).map(|said| SourceLost { cause: format!("{name} failed: {said}"), by: None });
+        if let Some(passed) = lost.or(own) { self.sources_lost(&node_id, &passed, host); }
         // How it ended, in its line's place (a removed node's "removed" then follows).
         // A stopped run says how it ended only when it did not end as asked: the plugin host had to
         // stop it (zlc_plugin.host._Stopper), or something went wrong as it left.

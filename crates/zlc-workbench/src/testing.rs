@@ -3741,7 +3741,7 @@ mod tests {
         event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"survival#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"reader#1".into(),outcome:"failed".into(),
-            error:Some(json!({"message":"the source run ended during collection; a scan's source cannot change once collection began"})),generation:None},&mut host);
+            error:Some(json!({"message":"nothing more comes of @logic/survival/survival, after 3 of the scan's 12 shots"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"beside#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         let error=|wb:&Workbench,node:&str|wb.node(node).unwrap().error.clone().unwrap();
         // The run's row says why it failed in the node's words.
@@ -3749,7 +3749,7 @@ mod tests {
             let (told,said)=(wb.get_run(run).unwrap(),error(&wb,node)); assert!(said.ends_with(told["error"].as_str().unwrap()),"{run}: {told}; {said}");
         }
         assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was stopped because it was restarted)"),"{}",error(&wb,"survival"));
-        assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was stopped because it was restarted)"),"{}",error(&wb,"reader"));
+        assert!(error(&wb,"reader").ends_with("after 3 of the scan's 12 shots (occupancy was stopped because it was restarted)"),"{}",error(&wb,"reader"));
         // A failure no upstream end explains says only what it says.
         apply(&mut wb,&mut host,"start_node",json!({"node":"reader"})).unwrap();
         let again=round(&mut wb,"reader",&mut host);
