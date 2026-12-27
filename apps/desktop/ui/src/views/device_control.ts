@@ -14,7 +14,7 @@
 // field opens in it next time, and is recorded and scanned in it.
 import {
   Field, StatusStrip, alignUnitPickers, approximateText, command, defaultUnit, element, readoutText, setChecked, setElided, setState, shifted, statusDot, switchButton, titleRow,
-  type FieldSpec, type Value, heldNote, showHeld,
+  type FieldSpec, type StatusWord, type Value, heldNote, showHeld,
 } from "../fluent/index.js";
 import { queueStatus, type ViewContext } from "../shell.js";
 import type { DeviceRow, FieldRow, TunableField } from "../workbench.js";
@@ -84,7 +84,7 @@ export class DeviceControlView {
   private active: (Tune & { request: number }) | null = null;
   private queued = new Map<string, Tune>();
   /** The strip's last word of its own (v2 show_status): "applied <field>" until the next read. */
-  private note: string | null = null;
+  private note: [string, StatusWord] | null = null;
   /** The read this page has in flight: one at a time, however often it is asked for. */
   private reading = -1;
   /** Whether that one asks the instrument for everything, and whether one that does was asked for meanwhile. */
@@ -174,7 +174,7 @@ export class DeviceControlView {
       if (!spec.editable || device.state !== "open") { this.cancelLive(row); this.queued.delete(spec.name); }
       else if (!spec.live_write) this.cancelLive(row);
       if (completed?.row === row) {
-        if (!failed) this.note = `applied ${spec.name}`;
+        if (!failed) this.note = [`applied ${spec.name}`, "idle"];
         if (row.revision === completed.revision && (spec.unit ?? "") === completed.unit && row.unitRequest === null) {
           row.applied = failed ? "" : "Applied";
           row.error = failed ? this.ctx.transport.lastError : "";
@@ -256,9 +256,13 @@ export class DeviceControlView {
       return command(label, () => {
         this.ctx.transport.request({ action: "device_command", device: this.device?.instance_id, command: name }, `${label}…`).then(answer => {
           this.read(true);
-          this.note = typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`;
+          this.note = [typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`, "idle"];
           this.status();
-        }, () => this.read(true));
+        }, (error: Error) => {
+          this.read(true);
+          this.note = [`${label}: ${error.message}`, "error"];
+          this.status();
+        });
       }).root;
     }));
   }
@@ -275,7 +279,7 @@ export class DeviceControlView {
     // v2's words: ready (or that it has nothing to tune) once read, what the last Apply did.
     const fields = this.device?.fields;
     const [text, word] = queueStatus(this.ctx.transport, this.device?.state === "disconnected" ? [`Disconnected: ${this.device.error ?? ""}`, "warning"]
-      : [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
+      : (fields && this.note) ?? [!fields ? "refreshing device settings" : fields.length ? "ready" : "No runtime controls", "idle"]);
     this.strip.show(text, word);
   }
 
@@ -435,6 +439,8 @@ export class DeviceLogView {
   private text = readoutText("No interactions recorded yet.");
   private timer = 0;
   private shown = "";
+  /** The log as last read. */
+  private log = "";
   /** The read in flight, and whether one has been answered (read, or refused): the log the window shows is there. */
   private asking = -1;
   private answered = false;
@@ -451,19 +457,23 @@ export class DeviceLogView {
 
   private poll(): void { this.asking = this.ctx.transport.send({ action: "get_device_log", device: this.id, lines: 2000 }); }
 
-  /** A state the window was sent: the answer to its newest read is shown (a refused one leaves the text as it is). */
+  /** A state the window was sent: the answer to its newest read is shown; why one was refused, under the log as last read. */
   accept(request: number | undefined, failed: boolean, result: unknown): void {
     if (request === undefined || request !== this.asking) return;
     this.answered = true;
-    if (failed) return;
-    const lines = Array.isArray(result) ? result : Array.isArray((result as { lines?: unknown })?.lines) ? (result as { lines: unknown[] }).lines : typeof result === "string" ? result.split("\n") : [];
-    const words = lines.length ? lines.map(String).join("\n") : "No interactions recorded yet.";
+    if (!failed) this.log = this.linesOf(result);
+    const words = failed ? `${this.log}\n${this.ctx.transport.lastError}`.trim() : this.log;
     if (words === this.shown) return;
     this.shown = words;
     const follow = this.text.scrollTop >= this.text.scrollHeight - this.text.clientHeight - 4;
     const position = this.text.scrollTop;
     this.text.textContent = words;
     this.text.scrollTop = follow ? this.text.scrollHeight : position;
+  }
+
+  private linesOf(result: unknown): string {
+    const lines = Array.isArray(result) ? result : Array.isArray((result as { lines?: unknown })?.lines) ? (result as { lines: unknown[] }).lines : typeof result === "string" ? result.split("\n") : [];
+    return lines.length ? lines.map(String).join("\n") : "No interactions recorded yet.";
   }
 
   stop(): void { window.clearInterval(this.timer); }

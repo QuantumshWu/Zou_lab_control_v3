@@ -120,6 +120,7 @@ class SlmEditorWindow {
     // ------------------------------------------------------------- building
     build(catalog) {
         this.built = true;
+        this.root.replaceChildren(this.tabs.root);
         const pattern = element("div", "slm-page");
         // Paint · Intensity · Selectors · Size · Preset… · Clear
         const edit = frame(true, "slm-row");
@@ -355,6 +356,9 @@ class SlmEditorWindow {
     }
     show() {
         const state = this.state;
+        // Refused before it opened: why, where its pages would be.
+        if (!this.built && this.refusal)
+            this.root.replaceChildren(element("p", "note wrap", this.refusal));
         if (!state || !this.built)
             return;
         const [text, word] = this.refusal ? [this.refusal, "error"] : [state.status, state.status_word];

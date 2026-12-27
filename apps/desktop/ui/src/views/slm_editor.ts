@@ -134,6 +134,7 @@ class SlmEditorWindow implements View {
   // ------------------------------------------------------------- building
   private build(catalog: Catalog): void {
     this.built = true;
+    this.root.replaceChildren(this.tabs.root);
     const pattern = element("div", "slm-page");
     // Paint · Intensity · Selectors · Size · Preset… · Clear
     const edit = frame(true, "slm-row");
@@ -362,6 +363,8 @@ class SlmEditorWindow implements View {
 
   private show(): void {
     const state = this.state;
+    // Refused before it opened: why, where its pages would be.
+    if (!this.built && this.refusal) this.root.replaceChildren(element("p", "note wrap", this.refusal));
     if (!state || !this.built) return;
     const [text, word] = this.refusal ? [this.refusal, "error" as StatusWord] : [state.status, state.status_word];
     if (this.statusLine.textContent !== text) this.statusLine.textContent = text;
