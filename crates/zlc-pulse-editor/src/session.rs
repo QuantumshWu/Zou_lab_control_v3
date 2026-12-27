@@ -22,7 +22,7 @@ use zlc_pulse::scan::{ScanTable, prepare_scan_application, resolve_scan_point, s
 use zlc_pulse::transport::Event;
 use zlc_pulse::{Error, Kind};
 
-use crate::editor::{CONNECTION_GIVEN, CONNECTION_OFFLINE, CONNECTION_REMOTE, CONNECTION_VIRTUAL, Editor, EditorState};
+use crate::editor::{Answer, CONNECTION_GIVEN, CONNECTION_OFFLINE, CONNECTION_REMOTE, CONNECTION_VIRTUAL, Editor, EditorState};
 use crate::project::period_counts;
 use crate::text::{SEPARATOR, counted, number};
 
@@ -85,6 +85,13 @@ pub enum Job {
 impl Job {
     pub(crate) fn program(source: String, fields: Vec<(String, String)>) -> Job { Job::Program { source, fields } }
 }
+
+/// What a command set going on a lane, over with that lane's answer: a board command, by its number, or the scan program.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Going { Board(u64), Program }
+
+const SUPERSEDED: &str = "Another pulse command took its place before it was done; the board was made safe";
+const UNSAVED: &str = "This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse";
 
 /// What a play gesture was.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -270,6 +277,7 @@ impl Editor {
 
     fn submit_device(&mut self, summary: &str, work: Work) {
         self.supersede();
+        self.begun = Some(Going::Board(self.link.operation));
         self.link.busy_operation = self.link.operation;
         self.link.busy = Some(summary.to_owned());
         self.summary_note = None;
@@ -280,6 +288,21 @@ impl Editor {
 
     /// The jobs the last commands produced, for the host's lanes.
     pub fn take_jobs(&mut self) -> Vec<Job> { std::mem::take(&mut self.jobs) }
+
+    /// What the last command set going, if it is not answered with that.
+    pub fn begun(&self) -> Option<Going> { self.begun }
+
+    /// How what was set going came out, since this was last asked.
+    pub fn take_settled(&mut self) -> Vec<(Going, Answer)> { std::mem::take(&mut self.settled) }
+
+    /// A board command came out.
+    fn settle(&mut self, operation: u64, came: Answer) { self.settled.push((Going::Board(operation), came)); }
+
+    /// Something did not come about: the window is told, and whoever asked for it.
+    fn refuse(&mut self, why: String) -> Answer { self.warn(why.clone()); Err(why) }
+
+    /// Something came about, in a sentence: likewise.
+    fn report(&mut self, said: String) -> Answer { self.done(said.clone()); Ok(json!({"report": said})) }
 
     /// Whether the attached board changed since the last call (the host
     /// moves Stop all's SAFE action with it), and the board now.
@@ -474,10 +497,10 @@ impl Editor {
     /// its node is stopped instead, and its own Stop makes the board safe.
     pub fn stop(&mut self) -> Result<Value, String> {
         self.last_warning.clear();
-        if self.link.stopping { return Ok(json!({"accepted": true})); }
-        if let Some(holder) = &self.link.claimed_by { return Err(format!("device is in use by {holder}")); }
-        let Some(board) = self.link.board.clone() else { return Ok(json!({"accepted": false})) };
+        if self.link.stopping { self.begun = Some(Going::Board(self.link.operation)); return Ok(json!({"accepted": true})); }
+        let board = self.require_board()?;
         self.supersede();
+        self.begun = Some(Going::Board(self.link.operation));
         self.link.finite_run = None;
         self.link.stopping = true;
         self.summary_note = Some("Stopping...".into());
@@ -604,17 +627,18 @@ impl Editor {
                 }
                 let had_sequence = self.state.sequence.is_some();
                 self.forget();
-                match result {
+                let came = match result {
                     Ok(None) => {
                         self.link.mode = CONNECTION_OFFLINE.into();
                         self.link.endpoint = endpoint;
                         self.link.status = "edit only".into();
                         self.link.word = "idle";
-                        self.done("Disconnected; this editor is now edit only");
+                        self.report("Disconnected; this editor is now edit only".into())
                     }
                     Ok(Some((board, state))) => {
                         self.adopt(board, state, &mode, &endpoint);
                         if !had_sequence { self.start_new_pulse(); }
+                        Ok(json!({"report": self.link.status}))
                     }
                     Err(error) => {
                         self.link.mode = CONNECTION_OFFLINE.into();
@@ -622,20 +646,21 @@ impl Editor {
                         self.link.status = format!("failed: {error}");
                         self.link.word = "error";
                         let name = if mode == CONNECTION_REMOTE { format!("remote {endpoint}") } else { mode };
-                        self.warn(format!("Cannot connect to {name}: {error}"));
+                        self.refuse(format!("Cannot connect to {name}: {error}"))
                     }
-                }
+                };
+                self.settle(operation, came);
                 self.deliver_deferred_stop();
             }
             Outcome::Drove { operation, drive, revision, result, state, source, rows, finite } => {
                 self.command_delivered(operation);
                 // A superseded gesture left the board SAFE; what superseded it reports the board.
-                if operation != self.link.operation { self.deliver_deferred_stop(); return; }
+                if operation != self.link.operation { self.settle(operation, Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return; }
                 self.adopt_board_state(state.clone());
                 // v2: what the board reports holding IS what this revision plays -- its Config
                 // filled in -- not the digest of the editor's own compile.
                 let digest = state.applied_digest.clone();
-                match (result, drive) {
+                let came = match (result, drive) {
                     (Ok(fired), Drive::Fire) => {
                         self.link.held_point = None;
                         let geometry = self.compiler_target().map(|(g, _)| g).ok();
@@ -651,24 +676,27 @@ impl Editor {
                                 }) });
                             }
                         }
+                        Ok(json!({"playing": true, "until_stop": !finite}))
                     }
                     (Ok(_), Drive::Hold(held)) => {
                         let count = self.state.section.scan_rows.len();
                         self.link.held_point = Some(held);
                         self.link.held_program = Some((revision, digest));
                         self.say_scan(format!("Held at scan point {} of {count}", crate::text::figure_padded(&(held + 1).to_string(), &count.to_string())), "task");
+                        Ok(json!({"held_point": held, "points": count}))
                     }
                     (Err(error), Drive::Fire) => {
                         let message = format!("Firing stopped: {error}");
                         self.summary_note = Some(message.clone());
-                        self.warn(message);
+                        self.refuse(message)
                     }
                     (Err(error), Drive::Hold(held)) => {
                         self.link.held_point = Some(held);
                         self.say_scan(format!("Cannot hold that point: {error}"), "error");
-                        self.warn(format!("Cannot hold scan point {}: {error}", held + 1));
+                        self.refuse(format!("Cannot hold scan point {}: {error}", held + 1))
                     }
-                }
+                };
+                self.settle(operation, came);
             }
             Outcome::Stopped { result, state, board } => {
                 // Heard after the command it superseded, which may yet change the board (v2).
@@ -679,24 +707,26 @@ impl Editor {
                 self.link.stopping = false;
                 // A Connect delivered meanwhile: the board this Stop made safe is no longer
                 // this editor's, and the Connect said what became of it.
-                if !self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board)) { return; }
+                let here = self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board));
                 let worked = result.is_ok() && state.answering && !state.firing;
-                self.adopt_board_state(state);
-                if worked { self.summary_note = Some("Stopped".into()); }
+                if here { self.adopt_board_state(state); }
+                let came = if worked { if here { self.summary_note = Some("Stopped".into()); } Ok(json!({"stopped": true})) }
                 else {
                     let message = match result { Err(error) => format!("Stop failed: {error}"), Ok(()) => "The board did not confirm SAFE".into() };
-                    self.summary_note = Some(message.clone());
-                    self.warn(message);
-                }
+                    if here { self.summary_note = Some(message.clone()); self.refuse(message) } else { Err(message) }
+                };
+                // No command is taken while a Stop goes on: the latest is the Stop.
+                self.settle(self.link.operation, came);
             }
             Outcome::Synced { operation, discard, operator, result } => {
                 self.command_delivered(operation);
                 // v2: a superseded Sync is not delivered; what superseded it reports the board.
-                if operation != self.link.operation { self.deliver_deferred_stop(); return; }
-                match result {
-                    Err(error) => self.warn(format!("Cannot sync from the board: {error}")),
-                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator); }
-                }
+                if operation != self.link.operation { self.settle(operation, Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return; }
+                let came = match result {
+                    Err(error) => self.refuse(format!("Cannot sync from the board: {error}")),
+                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator) }
+                };
+                self.settle(operation, came);
             }
             Outcome::Polled { operation, epoch, state } => { self.polled(operation, epoch, state); }
             Outcome::Completed { run, result, state } => {
@@ -732,11 +762,10 @@ impl Editor {
     /// `_adopt_applied`: the board's pulse as the draft (asked first when it
     /// would replace unsaved work; a board playing this draft, or one row of
     /// its scan as Hold and Step resolved it, keeps the draft and its table).
-    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool, operator: bool) {
-        let Some(applied) = applied else { self.warn("The board has no pulse applied yet; there is nothing to sync"); return };
+    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool, operator: bool) -> Answer {
+        let Some(applied) = applied else { return self.refuse("The board has no pulse applied yet; there is nothing to sync".into()) };
         let Some(source) = applied.source.clone() else {
-            self.warn("The board is holding a compiled program it was given without its pulse, so there is nothing an editor can show");
-            return;
+            return self.refuse("The board is holding a compiled program it was given without its pulse, so there is nothing an editor can show".into());
         };
         let adopted = applied.authored_source.clone().unwrap_or_else(|| source.clone());
         // The board's wire carries no bracket names: the copy is read under this draft's.
@@ -745,23 +774,20 @@ impl Editor {
             **current == *adopted || self.execution_sequence().is_ok_and(|execution| execution == *adopted)
         });
         if playing_this {
-            self.done(format!("Synced from the board{SEPARATOR}{}", period_counts(&source.periods)));
-            return;
+            return self.report(format!("Synced from the board{SEPARATOR}{}", period_counts(&source.periods)));
         }
         if let Some(held) = self.link.held_point.filter(|_| self.scan_armed()) {
             let point = self.scan_points().ok().and_then(|(source, effective)| {
                 effective.get(held).and_then(|row| resolve_scan_point(&source, Some(row)).ok())
             });
             if point.is_some_and(|point| point == *adopted) {
-                self.done(format!("The board is holding scan point {} of this pulse; the draft and its scan table are kept", held + 1));
-                return;
+                return self.report(format!("The board is holding scan point {} of this pulse; the draft and its scan table are kept", held + 1));
             }
         }
         if self.dirty() && !discard {
             // v2 asked whether to discard (confirm_pulse_discard): the window asks, then syncs again.
-            if operator { self.ask_sync_discard(); }
-            else { self.warn("This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse"); }
-            return;
+            if operator { self.ask_sync_discard(); return Err(UNSAVED.into()); }
+            return self.refuse(UNSAVED.into());
         }
         let geometry = self.compiler_target().map(|(g, _)| g).ok();
         let rows: Vec<Vec<f64>> = match (&geometry, applied.rows.is_empty()) {
@@ -783,7 +809,7 @@ impl Editor {
         candidate.section.scan_source_dirty = scan_dirty;
         candidate.section.scan_repeats = sweeps;
         self.accept_state(candidate);
-        self.done(format!("Synced from the board{SEPARATOR}{}{}", period_counts(&source.periods),
-                          if points > 0 { format!("{SEPARATOR}{}", counted(points, "scan point")) } else { String::new() }));
+        self.report(format!("Synced from the board{SEPARATOR}{}{}", period_counts(&source.periods),
+                            if points > 0 { format!("{SEPARATOR}{}", counted(points, "scan point")) } else { String::new() }))
     }
 }

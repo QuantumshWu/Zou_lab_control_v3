@@ -120,7 +120,12 @@ another editor has connected since, that one now holds the board").
 
 Editor commands edit the open document; device commands act on the board. UI and
 MCP send the same names with the same schemas. `read` commands are offered to a
-read-only MCP client too; every other one is `control`.
+read-only MCP client too; every other one is `control`. What a command sets going
+on a lane (a connection, a play, a Stop, a Sync, the scan program) the window
+shows as it goes, its command answered at once; a client's is answered by how it
+came out (`Editor::take_settled`): `pulse_fire` `{playing, until_stop}`,
+`pulse_hold` / `pulse_step` `{held_point, points}`, `pulse_stop` `{stopped}`,
+`pulse_connect` / `pulse_sync` `{report}`, `pulse_scan` `run` `{points}`, or why not.
 
 | Command | Access | Meaning |
 |---|---|---|

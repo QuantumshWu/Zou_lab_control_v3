@@ -121,10 +121,12 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
 - The Pulse Editor (what the operator sees): `pulse_open {path}`, `pulse_state` (periods, ports, bindings,
   scan table, Config, board), `pulse_edit`, `pulse_scan`, `pulse_config`, `pulse_subpulse`, `pulse_target`,
   `pulse_validate`, `pulse_save`; `pulse_fire` plays what it shows with its authored repeats; `pulse_hold` /
-  `pulse_step` hold one scan point.
+  `pulse_step` hold one scan point. Each is answered by how it came out: a `pulse_fire` once the board plays, or why
+  it does not. Until it is over `pulse.running` is true: `wait_for {tool: "get_state", arguments: {sections:
+  ["pulse"]}, path: ["pulse", "running"], equals: false}`.
 
-`run_repeats` 0 plays until `pulse_stop`. Validating or previewing loads nothing. `pulse_stop` and
-`stop_all` are never refused.
+`run_repeats` 0 plays until `pulse_stop`. Validating or previewing loads nothing. While a run holds the board
+`pulse_stop` is refused: `stop_node` that node. `stop_all` never is.
 
 ## calibration
 

@@ -28,7 +28,7 @@ use crate::args::{py_str, py_truthy};
 use crate::edits::{self, NEW_PULSE_PERIOD_NS, cleared, control_edit_arguments, new_pulse, port_everywhere, reordered_sequence};
 use crate::items::{BRACKET, COMPONENT, Item, PERIOD, bracket_post_key, post_bracket, sequence_item_order, unique_id};
 use crate::project::{Context, ScheduleRequest, empty_schedule, period_counts, project_board, project_schedule};
-use crate::session::{BoardLink, Job};
+use crate::session::{BoardLink, Going, Job};
 use crate::target::{TargetRecord, carried_onto, programmable_ports, project_target, retarget_labels, target_from_records};
 use crate::text::{SEPARATOR, counted, number, readable, sentence};
 
@@ -116,6 +116,9 @@ pub struct Editor {
     pub last_warning: String,
     pub(crate) summary_note: Option<String>,
     pub(crate) jobs: Vec<Job>,
+    /// What the last command set going, and how what was set going came out, for whoever asked and sees no window.
+    pub(crate) begun: Option<Going>,
+    pub(crate) settled: Vec<(Going, Answer)>,
     /// Whether the command running came from the window (v2 `present`): a confirmation is then said in a dialog.
     pub(crate) operator: bool,
     /// The schedule's cards last sent, to take back the unchanged ones (`project::Cards`).
@@ -166,7 +169,7 @@ impl Editor {
             subpulse_path: String::new(), subpulse_visible: None, scan_progress: (String::new(), "task"), scan_running: false,
             target_feedback: (String::new(), "idle"), target_feedback_at: 0, include_off: false, pinned_size: None, selectors: true, page: "Edit".into(),
             preview_status: (String::new(), "task"), message: None, messages: 0, last_warning: String::new(), summary_note: None,
-            jobs: Vec::new(), operator: false, cards: Default::default(), resolution: Default::default(), writes: Vec::new(), marks: None,
+            jobs: Vec::new(), begun: None, settled: Vec::new(), operator: false, cards: Default::default(), resolution: Default::default(), writes: Vec::new(), marks: None,
         }
     }
 
@@ -1319,6 +1322,7 @@ impl Editor {
         let source = self.state.section.scan_source.clone();
         let fields = self.scan_fields();
         self.jobs.push(Job::program(source, fields));
+        self.begun = Some(Going::Program);
         Ok(json!({"accepted": true}))
     }
 
@@ -1330,10 +1334,11 @@ impl Editor {
             Ok(None) => Err("The scan program did not assign scan_table".to_owned()),
             Ok(Some(table)) => self.take_table(&table, fields, Some(source), "while generating the table. Generate it again.").map_err(|e| e.message),
         };
-        match outcome {
-            Ok(count) => self.say_scan(format!("{} ready", counted(count, "scan point")), "task"),
-            Err(message) => { self.say_scan(message.clone(), "error"); self.warn(message); }
+        match &outcome {
+            Ok(count) => self.say_scan(format!("{} ready", counted(*count, "scan point")), "task"),
+            Err(message) => { self.say_scan(message.clone(), "error"); self.warn(message.clone()); }
         }
+        self.settled.push((Going::Program, outcome.map(|count| json!({"points": count}))));
     }
 
     // ------------------------------------------------------------- Preview settings
@@ -1692,6 +1697,7 @@ impl Editor {
     pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
         self.last_warning.clear();
         self.summary_note = None;
+        self.begun = None;
         let shown = self.message.as_ref().map(|m| m.id);
         self.operator = operator;
         let result = self.dispatch(action, args);

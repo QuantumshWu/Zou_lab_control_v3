@@ -1294,7 +1294,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "The Pulse ticks a scan plan schedules, compiled for the attached board with its Config: per API point the board table's \
          ticks, its first row's and the output-delay bound; sums over the points; clock_hz."),
     command!("pulse_stop", Empty, control, false,
-        "Drive the pulse board SAFE now; what the editor plays stops. While a run holds the board it is refused (device is in use by \
+        "Drive the pulse board SAFE now: what plays on it stops. While a run holds the board it is refused (device is in use by \
          <node>): stop that node, whose own Stop makes the board safe."),
     command!("pulse_state", Empty, read, false,
         "The Pulse Editor's facts: open document, periods, bindings, ports, scan table, Config, board state, last warning."),
@@ -1314,7 +1314,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Attach the Pulse Editor to the virtual board, a remote pulse server, or nothing (refused while the apparatus owns the board)."),
     command!("pulse_validate", Empty, read, false, "Compile what On Pulse would play, with the loaded Config, without touching the board."),
     command!("pulse_fire", Empty, control, false,
-        "On Pulse: load what the editor shows and play it (Run and Scan repeats as authored)."),
+        "On Pulse: load what the editor shows and play it (Run and Scan repeats as authored). Answers once it plays, `until_stop` if it repeats without end, or why it does not; get_state's pulse says `running` until it is over."),
     command!("pulse_hold", Empty, control, false, "Play the scan point the board is on, held until Stop."),
     command!("pulse_step", PulseStep, control, false, "Hold the scan point delta away from the held one."),
     command!("pulse_sync", PulseDiscard, control, false,

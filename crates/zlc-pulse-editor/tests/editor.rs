@@ -249,6 +249,24 @@ fn the_scan_page_says_where_the_board_is() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// What a command set going is told for by its number, once: a play that a Stop came before did not come about.
+#[test]
+fn how_a_board_command_came_out_is_told_once() {
+    use zlc_pulse_editor::session::Going;
+    let (folder, mut editor) = connected("outcomes");
+    editor.take_settled();
+    let mut ask = |action: &str| { let taken = editor.command(action, &Map::new(), false); assert!(taken.is_ok(), "{action}: {taken:?}"); editor.begun().unwrap() };
+    let (play, stop, again) = (ask("pulse_fire"), ask("pulse_stop"), ask("pulse_stop"));
+    assert_eq!(stop, again, "one Stop");
+    settle(&mut editor);
+    let came = editor.take_settled();
+    assert_eq!((came.len(), came[0].0, came[1].clone()), (2, play, (stop, Ok(json!({"stopped": true})))));
+    assert!(came[0].1.as_ref().unwrap_err().contains("took its place"), "{came:?}");
+    assert!(editor.take_settled().is_empty());
+    assert_eq!((editor.command("pulse_state", &Map::new(), false).is_ok(), editor.begun()), (true, None::<Going>));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// The status poll asks twice a second: an answer that finds the board as it was changes nothing
 /// the window shows (no view is made of it); one that finds it changed does.
 #[test]
@@ -338,6 +356,7 @@ fn infinite_scan_cycles_advance_after_program_generation_and_from_held_point() {
         } else { panic!("expected scan program"); }
     }
     assert_eq!(editor.state()["scan"]["points"], 3);
+    assert_eq!(editor.take_settled().last(), Some(&(zlc_pulse_editor::session::Going::Program, Ok(json!({"points": 3})))));
     for runs in [0, 4] {
         command(&mut editor, "pulse_step", json!({"delta":1}));
         command(&mut editor, "pulse_edit", json!({"edit":"run_repeats", "repeats":runs}));

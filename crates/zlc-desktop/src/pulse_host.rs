@@ -31,7 +31,7 @@ use zlc_pulse::scan::ScanTable;
 use zlc_pulse::scan_plan::{ScanPlanRequest, effective_inner, prepare_application};
 use zlc_pulse::transport::Event;
 use zlc_pulse_editor::editor::{Answer, Deployed, Editor, Writes};
-use zlc_pulse_editor::session::{Job, Outcome};
+use zlc_pulse_editor::session::{Going, Job, Outcome};
 use zlc_pulse_editor::{tables, to_value};
 use zlc_plugin_host::{HostEvent, PluginHost};
 
@@ -837,6 +837,8 @@ pub struct PulseHost {
     dirty: bool,
     /// Editor commands whose files are being written: the view waits for them.
     writing: usize,
+    /// What clients' commands set going, each with the request that is answered by how it comes out.
+    owed: Vec<(Going, u64)>,
     /// Closing the window: told once the board's close, begun by `shutdown`, has ended.
     closing: Option<mpsc::Receiver<()>>,
     /// The board's close at the window's close has ended.
@@ -860,7 +862,7 @@ impl PulseHost {
                     preview: Lane::new("pulse-preview"), post, safe_actions, given: None, python, session: Arc::new(Mutex::new(None)),
                     dpr: 1.0, preview_busy: false, preview_key: String::new(), preview_wanted: false, frame: None, frames: 0,
                     axes: Vec::new(), pointers: Default::default(), pointer_busy: false, users: Default::default(),
-                    facts: Value::Null, facts_of: None, dirty: true, writing: 0, closing: None, closed: false }
+                    facts: Value::Null, facts_of: None, dirty: true, writing: 0, owed: Vec::new(), closing: None, closed: false }
     }
 
     /// The pulse section of a state message: the editor's view plus the preview's frame.
@@ -951,6 +953,9 @@ impl PulseHost {
     /// A lane's answer to the editor: whether what the window shows may have changed.
     pub fn deliver(&mut self, outcome: Outcome) {
         if self.editor.deliver(outcome) { self.dirty = true; }
+        for (going, came) in self.editor.take_settled() {
+            for (_, request) in self.owed.extract_if(.., |(owed, _)| *owed == going) { (self.post)(PulseEvent::Reply { request, result: came.clone() }); }
+        }
         self.dispatch();
     }
 
@@ -1141,7 +1146,12 @@ impl PulseHost {
         if action == "pulse_preview" && args.get("selectors") == Some(&Value::Bool(false)) { self.pointer(json!({"event": "cancel", "x": 0.0, "y": 0.0})); }
         let writes = self.editor.take_writes();
         self.dispatch();
-        let Some(writes) = writes else { return Handled::Now(answer) };
+        let Some(writes) = writes else {
+            // The window shows what its command set going as it goes; a client is answered by how it came out (`deliver`).
+            let Some(going) = self.editor.begun().filter(|_| !operator) else { return Handled::Now(answer) };
+            self.owed.push((going, request));
+            return Handled::Later;
+        };
         // On the board's lane: a FIRE after a save plays what was saved.
         self.writing += 1;
         let post = self.post.clone();
@@ -1770,6 +1780,25 @@ mod tests {
                 _ => Handled::Later,
             };
         }
+    }
+
+    /// A client's pulse command is answered by how it came out; the window's as soon as it is taken, to be shown as it goes.
+    #[test]
+    fn a_clients_pulse_command_is_answered_by_how_it_came_out() {
+        let (mut host, events, document) = host("outcomes");
+        ask(&mut host, &events, "pulse_open", json!({"path": document.display().to_string(), "discard_changes": true}), None).unwrap();
+        assert_eq!(ask(&mut host, &events, "pulse_fire", json!({}), None), Ok(json!({"playing": true, "until_stop": true})));
+        assert_eq!(ask(&mut host, &events, "pulse_stop", json!({}), None), Ok(json!({"stopped": true})));
+        let synced = ask(&mut host, &events, "pulse_sync", json!({}), None).unwrap();
+        assert!(synced["report"].as_str().is_some_and(|said| said.starts_with("Synced from the board")), "{synced}");
+        assert_eq!(ask(&mut host, &events, "pulse_hold", json!({}), None), Err("There is no scan to hold a point of".into()));
+        assert!(matches!(host.command("pulse_fire", &json!({}), true, 2, None), Handled::Now(Ok(said)) if said["accepted"] == true));
+        // The board does not take it.
+        board(&host).close().unwrap();
+        let refused = ask(&mut host, &events, "pulse_stop", json!({}), None).unwrap_err();
+        assert!(refused.starts_with("Stop failed: "), "{refused}");
+        let refused = ask(&mut host, &events, "pulse_fire", json!({}), None).unwrap_err();
+        assert!(refused.starts_with("Firing stopped: "), "{refused}");
     }
 
     fn played(document: &Path, repeats: u64) -> Value {
