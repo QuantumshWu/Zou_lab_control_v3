@@ -936,8 +936,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     remote::open_door(kind, move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
         .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), clients_operate.clone(), ending.clone(), root.clone())?;
     let self_proxy = event_loop.create_proxy();
-    // The operator's file dialogs, each on its own thread; their answers come back as events.
-    let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
     let mut remote_pending = remote::Asked::default();
     // What clients have asked that is still to be taken up.
     let mut early: Vec<remote::Early> = Vec::new();
@@ -1117,7 +1115,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 let data = workbench.workspace().data();
                                 let spec = dialog::Spec::file(spec["title"].as_str().unwrap_or(""), spec["filter"].as_str().unwrap_or(""),
                                                               spec["save"] == true, data.join(spec["name"].as_str().unwrap_or("")), data);
-                                return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                                return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                             };
                             ("device_command".to_owned(), json!({"id": command["id"], "action": "device_command", "device": device, "command": format!("editor_{file}"), "arguments": {"path": path}}))
                         }
@@ -1225,7 +1223,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             // `save`: a file to write (a device editor's Export…), the Save dialog asking before it overwrites one.
                             let filter = command["filter"].as_str().unwrap_or("").to_owned();
                             let choose = if !file { dialog::Choose::Folder } else if command["save"] == true { dialog::Choose::Save(filter) } else { dialog::Choose::Open(filter) };
-                            return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
+                            return windows.ask(dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
                         };
                         let chosen = folder.as_ref().and_then(|folder| std::path::Path::new(path).strip_prefix(folder).ok())
                             .filter(|inside| !inside.as_os_str().is_empty()).map_or_else(|| path.to_owned(), |inside| inside.display().to_string());
@@ -1244,7 +1242,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             None => {
                                 let spec = dialog::Spec::file("Save screenshot", "PNG images (*.png)", true,
                                                               workbench.workspace().today().join("screenshot.png"), workbench.workspace().data());
-                                return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                                return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                             }
                         };
                         let saved = self_proxy.clone();
@@ -1286,7 +1284,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // The window asks where a file goes when its command does not say (v2: Save Pulse always asks).
                         if origin.is_operator() {
                             if let Some((title, filter, save, start, home)) = remote::parameters(&command).as_object().and_then(|args| pulse.editor.file_dialog(&action, args)) {
-                                return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file(title, filter, save, start, home), dialog::Ask::new(from, command), true);
+                                return windows.ask(dialog::Spec::file(title, filter, save, start, home), dialog::Ask::new(from, command), true);
                             }
                         }
                         let request = command["id"].as_u64().unwrap_or(0);
@@ -1326,7 +1324,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let ask = dialog::Ask::new(from.clone(), command);
                             // The save dialog asked before replacing a file: it may replace one not read in full.
                             let ask = if action == "save_apparatus" { ask.marking("/replace_unread", json!(true)) } else { ask };
-                            return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file(title, filter, save, start, home), ask, origin.is_operator());
+                            return windows.ask(dialog::Spec::file(title, filter, save, start, home), ask, origin.is_operator());
                         }
                         let request = command["id"].as_u64().unwrap_or(0);
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
@@ -1411,7 +1409,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                                 else { home.join(&suggested) };
                                     // A cancelled Save as saved nothing, whatever an earlier save did.
                                     let ask = dialog::Ask::new(from.clone(), command).at("/intent/path").marking("/intent/asked", json!(true)).unanswered(json!({"saved": null}));
-                                    return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file("Save edited figure", "Saved figure archives (*.npz)", true, start, home), ask, origin.is_operator());
+                                    return windows.ask(dialog::Spec::file("Save edited figure", "Saved figure archives (*.npz)", true, start, home), ask, origin.is_operator());
                                 };
                                 let applies = viewer.drafts.get_mut(&editor).map_or(0, |draft| draft.applies);
                                 queue.push_back(manual::save_command(&command["id"], &panel, document, &path, asked, overwrite));
@@ -1586,7 +1584,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let home = viewer_folder(workbench.workspace());
                         let start = shown.filter(|path| !path.is_empty()).map_or_else(|| home.clone(), PathBuf::from);
                         let spec = dialog::Spec { choose: dialog::Choose::Figure(crate::figure_file::FILTER.into()), title: "Open figure — choose data or its image preview".into(), start, home };
-                        return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                        return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                     }
                     // Coalesce only unsent pointer movement from the same panel.
                     // Press/release/configure/file operations keep exact order.
@@ -2089,7 +2087,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::ImageSaved { request, result }) => { if !closing { presentation.reply(Reply::to(&json!(request), result)); } }
                 // A dialog answered: its command runs with the chosen path, else its window is told nothing was chosen.
-                Event::UserEvent(AppEvent::Answered { ask, answer }) => match dialogs.answered(ask, answer) {
+                Event::UserEvent(AppEvent::Answered { ask, answer }) => match windows.answered(ask, answer) {
                     dialog::Answered::Run { window, command } => self_proxy.send_event(AppEvent::Command { window, command }).map_err(|_| "event loop closed".to_owned())?,
                     dialog::Answered::Reply { window: Some(window), reply } => windows.send_to(&window, &reply)?,
                     dialog::Answered::Reply { window: None, reply } => windows.send(&reply)?,

@@ -17,7 +17,7 @@ use tao::{dpi::{LogicalSize, PhysicalPosition}, event_loop::{EventLoopProxy, Eve
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use crate::{chrome, frame, pixels::Pixels, science::Front, AppEvent};
+use crate::{chrome, dialog::{Answer, Answered, Ask, Dialogs, Spec}, frame, pixels::Pixels, science::Front, AppEvent};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Kind {
@@ -166,10 +166,10 @@ pub struct Setup { pub ui_root: PathBuf, pub browser_args: String, pub devtools:
 /// Browser sharing (share.rs) shows the Task Console window: its states and its pictures.
 /// Every page shares the first one's WebView2 environment (its browser process): a window made later is only its controller.
 pub struct Windows { open: Vec<AppWindow>, context: WebContext, setup: Setup, proxy: EventLoopProxy<AppEvent>, share: Option<crate::share::Share>, made: u64,
-                     environment: Option<ICoreWebView2Environment> }
+                     environment: Option<ICoreWebView2Environment>, dialogs: Dialogs }
 
 impl Windows {
-    pub fn new(context: WebContext, setup: Setup, proxy: EventLoopProxy<AppEvent>) -> Self { Self { open: Vec::new(), context, setup, proxy, share: None, made: 0, environment: None } }
+    pub fn new(context: WebContext, setup: Setup, proxy: EventLoopProxy<AppEvent>) -> Self { Self { open: Vec::new(), context, setup, proxy, share: None, made: 0, environment: None, dialogs: Default::default() } }
 
     pub fn set_share(&mut self, share: crate::share::Share) { self.share = Some(share); }
 
@@ -189,7 +189,7 @@ impl Windows {
             None
         } else { Some(self.screen(kind, target, first_request)?) };
         self.open.push(AppWindow { kind: kind.clone(), screen, ready: false, first_request, painted: false, wanted: visible, waiting: Default::default() });
-        if self.reviewing() { self.admit(); }
+        self.admit();
         Ok(())
     }
 
@@ -288,9 +288,11 @@ impl Windows {
         let _ = self.proxy.send_event(AppEvent::Activate(kind.clone()));
     }
 
-    /// The second half of `show`, unless the window was hidden again meanwhile.
+    /// The second half of `show`, unless the window was hidden again meanwhile. While a point review is open it is that
+    /// which comes to the front: the one that takes input.
     pub fn activate(&self, kind: &Kind) {
-        if let Some(window) = self.window(kind).filter(|window| window.is_visible()) { window.set_focus(); }
+        let front = if matches!(kind, Kind::Review(_)) { kind } else { self.review().unwrap_or(kind) };
+        if let Some(window) = self.window(front).filter(|window| window.is_visible()) { window.set_focus(); }
     }
 
     /// Whether any window is on screen or about to be (the application ends with its last, as v2's did).
@@ -300,21 +302,33 @@ impl Windows {
         if let Some(window) = self.get_mut(kind) { window.wanted = false; }
         if let Some(window) = self.window(kind) { chrome::set_visible(window, false); }
     }
-    /// Whether a point review is open.
-    fn reviewing(&self) -> bool { self.open.iter().any(|window| matches!(window.kind, Kind::Review(_))) }
-    /// v2's review dialog was application modal: while a point review is open, the windows that are none take no input.
-    /// Said as one opens or goes, and as a window is made while one is open, never else: a window whose file dialog is
-    /// open takes none either, and that is the dialog's to say.
-    fn admit(&self) {
-        let asked = self.reviewing();
-        for (kind, screen) in self.screens() { screen.window.set_enable(!asked || matches!(kind, Kind::Review(_))); }
+    /// Ask the operator, in the window that gave it, for the path `ask` waits for: its answer comes back as an event
+    /// (`Answered`). A client (`operator` false) or a run is refused.
+    pub fn ask(&mut self, spec: Spec, ask: Ask, operator: bool) -> Result<(), String> {
+        let (parent, proxy) = (self.hwnd(ask.window()), self.proxy.clone());
+        self.dialogs.ask(parent, spec, ask, operator, move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); })
     }
+    /// `ask`'s dialog has ended: what its answer leads to. Windows let its window have input and brought it to the front
+    /// by that, whatever else is open.
+    pub fn answered(&mut self, ask: Ask, answer: Answer) -> Answered {
+        let answered = self.dialogs.answered(ask, answer);
+        self.admit();
+        if let Some(review) = self.review() { self.activate(review); }
+        answered
+    }
+    /// The point review that is open, if one is.
+    fn review(&self) -> Option<&Kind> { self.kinds().find(|kind| matches!(kind, Kind::Review(_))) }
+    /// Whether `kind`'s window takes input: not while its own file dialog is open, nor, unless it is one, while a point
+    /// review is (v2's review dialog was application modal).
+    fn takes_input(&self, kind: &Kind) -> bool { !self.dialogs.open(kind) && (matches!(kind, Kind::Review(_)) || self.review().is_none()) }
+    /// Each window told whether it takes input: as one is made or goes, and as a dialog ends.
+    fn admit(&self) { for (kind, screen) in self.screens() { screen.window.set_enable(self.takes_input(kind)); } }
     /// The window and its page are gone (v2: a closed log, a closed Figure).
     pub fn close(&mut self, kind: &Kind) {
         let Some(at) = self.open.iter().position(|window| window.kind == *kind) else { return };
         let closed = self.open.remove(at);
         // Before a review itself goes: the window it came from is then the one in front.
-        if matches!(kind, Kind::Review(_)) { self.admit(); }
+        self.admit();
         drop(closed);
     }
     pub fn get(&self, kind: &Kind) -> Option<&AppWindow> { self.open.iter().find(|window| window.kind == *kind) }
@@ -324,7 +338,7 @@ impl Windows {
     pub fn kinds(&self) -> impl Iterator<Item = &Kind> { self.open.iter().map(|window| &window.kind) }
     pub fn kind_of(&self, id: WindowId) -> Option<Kind> { self.screens().find(|(_, screen)| screen.window.id() == id).map(|(kind, _)| kind.clone()) }
     /// A dialog's parent: the window that asked, else the one in front.
-    pub fn hwnd(&self, kind: Option<&Kind>) -> isize {
+    fn hwnd(&self, kind: Option<&Kind>) -> isize {
         kind.and_then(|kind| self.window(kind)).or_else(|| self.screens().map(|(_, screen)| &screen.window).find(|window| window.is_visible()))
             .or_else(|| self.screens().next().map(|(_, screen)| &screen.window)).map_or(0, |window| window.hwnd())
     }
@@ -477,5 +491,30 @@ mod tests {
         assert_eq!(Kind::parse("addressing-editor:card a").map(|kind| kind.page()), Some("addressing-editor&device=card%20a".into()));
         assert_eq!(Kind::parse("addressing-editorx:card"), None);
         assert_eq!(owner("slm-slm1-target"), Kind::Editor(Editor::Slm, "slm1".into()));
+    }
+
+    /// Input goes to a point review while one is open, and never to a window whose own file dialog is, whichever of the
+    /// two ends first.
+    #[test]
+    fn a_window_takes_input_but_for_an_open_review_and_its_own_dialog() {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        let events = tao::event_loop::EventLoopBuilder::<AppEvent>::with_user_event().with_any_thread(true).build();
+        let setup = Setup { ui_root: PathBuf::new(), browser_args: String::new(), devtools: false, parked: None, headless: true };
+        let mut windows = Windows::new(WebContext::new(None), setup, events.create_proxy());
+        let (console, pulse, review) = (Kind::TaskConsole, Kind::PulseEditor, Kind::Review("calibration".into()));
+        for kind in [&console, &pulse] { windows.make(kind, &events, true).unwrap(); }
+        let input = |windows: &Windows| [&console, &pulse, &review].map(|kind| windows.takes_input(kind));
+        assert_eq!(input(&windows), [true, true, true]);
+        windows.dialogs.claim(&Some(pulse.clone())).unwrap();
+        assert_eq!(input(&windows), [true, false, true]);
+        windows.make(&review, &events, true).unwrap();
+        assert_eq!(input(&windows), [false, false, true]);
+        windows.close(&review);
+        assert_eq!(input(&windows), [true, false, true]);
+        windows.make(&review, &events, true).unwrap();
+        windows.answered(Ask::new(Some(pulse.clone()), serde_json::json!({"id": 1, "action": "pulse_open"})), Ok(None));
+        assert_eq!(input(&windows), [false, false, true]);
+        windows.close(&review);
+        assert_eq!(input(&windows), [true, true, true]);
     }
 }

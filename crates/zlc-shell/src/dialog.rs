@@ -57,6 +57,9 @@ impl<K: Ord + Clone> Dialogs<K> {
         if self.open.insert(window) { Ok(()) } else { Err("This window's file dialog is open: answer it first".into()) }
     }
 
+    /// Whether `window` has a dialog open.
+    pub fn is_open(&self, window: &K) -> bool { self.open.contains(window) }
+
     /// `window`'s dialog answered: it may ask again.
     pub fn release(&mut self, window: &K) { self.open.remove(window); }
 
