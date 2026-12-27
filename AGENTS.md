@@ -30,6 +30,17 @@ and the Figure Viewer froze on them.
 - **A commit that adds a persisted field, a saved section or a journal event type** says in its
   message what reads it.
 
+## Errors are given on as they are
+
+- **An error reaches whoever reads it in its own words**, an AI client or the person at the window:
+  the system's, the driver's, the instrument's or ours. Code adds where it happened; it does not
+  sort it, translate it or replace it with a guess at the cause.
+- **No code decides by what a sentence says**, our own sentences included: no match on a message's
+  text, its beginning or its end.
+  - First ask whether the decision is needed at all. Most are not: drop it.
+  - A decision that is needed reads the program's own state: a field, a type, a count, a record's
+    `type`. What lacks one gets one where the fact arises.
+
 ## How changes are made
 
 - One topic per commit. Never mix a new record or log with an unrelated change.
