@@ -101,7 +101,7 @@ impl VivadoLauncher {
     pub fn from_env() -> VivadoLauncher { VivadoLauncher { vivado: default_vivado() } }
 }
 
-struct VivadoProcess { child: std::process::Child, stdin: Option<std::process::ChildStdin>, lines: mpsc::Receiver<Option<String>>,
+struct VivadoProcess { child: std::process::Child, stdin: Option<std::process::ChildStdin>, lines: mpsc::Receiver<String>,
                        _job: zlc_core::process::Job, ended: bool }
 
 impl TclLauncher for VivadoLauncher {
@@ -118,18 +118,15 @@ impl TclLauncher for VivadoLauncher {
         let mut child = job.spawn(std::process::Command::new(&self.vivado).args(["-mode", "tcl", "-nolog", "-nojournal"]).current_dir(state_dir)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()),
             windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .map_err(|error| failed(if error.kind() == std::io::ErrorKind::NotFound { format!("Vivado executable was not found: {:?}", self.vivado.display().to_string()) }
-                                    else { format!("Vivado could not start ({}): {error}", self.vivado.display()) }))?;
+            .map_err(|error| failed(format!("{}: {error}", self.vivado.display())))?;
         let (sender, lines) = mpsc::channel();
         for stream in [child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
                        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let sender = sender.clone();
             let _ = std::thread::Builder::new().name("zlc-vivado-axi-reader".into()).spawn(move || {
-                for line in BufReader::new(stream).lines() {
-                    let Ok(line) = line else { break };
-                    if sender.send(Some(line)).is_err() { return; }
+                for line in BufReader::new(stream).lines().map_while(std::result::Result::ok) {
+                    if sender.send(line).is_err() { return; }
                 }
-                let _ = sender.send(None);
             });
         }
         let stdin = child.stdin.take();
@@ -146,10 +143,10 @@ impl TclSession for VivadoProcess {
     fn read_line(&mut self, timeout: Duration) -> Result<Option<String>> {
         if self.ended { return Err(Error::new(Kind::Connection, "Vivado has exited")); }
         match self.lines.recv_timeout(timeout) {
-            Ok(Some(line)) => Ok(Some(line)),
+            Ok(line) => Ok(Some(line)),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            // stdout and stderr each end with None; either one means the process is going.
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => { self.ended = true; Err(Error::new(Kind::Connection, "Vivado has exited")) }
+            // stdout and stderr have both ended, and every line they carried is taken.
+            Err(mpsc::RecvTimeoutError::Disconnected) => { self.ended = true; Err(Error::new(Kind::Connection, "Vivado has exited")) }
         }
     }
 
@@ -231,7 +228,7 @@ pub fn parse_read(output: &str, marker: &str, count: u32) -> Result<Vec<u32>> {
 
 /// The block around an action: private transaction names cleared before and
 /// after (a failed run_hw_axi skips its own delete, and one Xicom fault must not
-/// poison the SAFE after it), the body's error caught and printed.
+/// poison the SAFE after it), the body's error caught and printed, its trace behind it.
 pub fn wrap_tcl(lines: &[String], marker: &str) -> String {
     format!("puts \"{marker}_BEGIN\"\n\
              catch {{delete_hw_axi_txn -quiet [get_hw_axi_txns -quiet zlc_w]}}\n\
@@ -239,10 +236,18 @@ pub fn wrap_tcl(lines: &[String], marker: &str) -> String {
              set zlc_axi_code [catch {{\n{}\n}} zlc_axi_result zlc_axi_options]\n\
              catch {{delete_hw_axi_txn -quiet [get_hw_axi_txns -quiet zlc_w]}}\n\
              catch {{delete_hw_axi_txn -quiet [get_hw_axi_txns -quiet zlc_r]}}\n\
-             if {{$zlc_axi_code}} {{\n    puts \"{marker}_ERROR $zlc_axi_result\"\n    \
+             if {{$zlc_axi_code}} {{\n    puts \"{marker}_ERROR $zlc_axi_result\"\n    puts \"{marker}_TRACE\"\n    \
              if {{[dict exists $zlc_axi_options -errorinfo]}} {{ puts [dict get $zlc_axi_options -errorinfo] }}\n\
              }} else {{\n    puts \"{marker}_OK\"\n}}\n\
              puts \"{marker}_END\"\nflush stdout\n", lines.join("\n"))
+}
+
+/// `what` went wrong, and everything Vivado printed in the block `marker` opens, as it came: a caught
+/// error is its last line (the trace behind it stays in the action's log).
+fn told(what: String, output: &str, marker: &str) -> Error {
+    let said = output.split_once(&format!("{marker}_BEGIN")).map_or(output, |(_, said)| said);
+    let said = said.split_once(&format!("{marker}_TRACE")).map_or(said, |(said, _)| said).replace(&format!("{marker}_ERROR "), "");
+    Error::new(Kind::Runtime, if said.trim().is_empty() { what } else { format!("{what}: {}", said.trim()) })
 }
 
 fn init_tcl(hw_server_url: &str, probes: Option<&Path>) -> Vec<String> {
@@ -373,10 +378,7 @@ impl JtagAxiRegisterTransport {
         }
         let output = self.read_until(state, &marker, deadline, stop)?;
         record_diagnostic(&self.state_dir, action, &output);
-        if output.contains(&format!("{marker}_ERROR")) {
-            let detail = output.lines().map(str::trim).find(|line| line.starts_with("ERROR:")).unwrap_or("Vivado Tcl action returned an error");
-            return Err(Error::new(Kind::Runtime, format!("persistent Vivado {action} failed: {detail}")));
-        }
+        if output.contains(&format!("{marker}_ERROR")) { return Err(told(format!("persistent Vivado {action} failed"), &output, &marker)); }
         Ok(output)
     }
 
@@ -399,7 +401,7 @@ impl JtagAxiRegisterTransport {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.fail(state, false);
-                return Err(Error::new(Kind::Timeout, format!("Vivado action timed out waiting for {marker}")));
+                return Err(Error { kind: Kind::Timeout, ..told(format!("Vivado action timed out waiting for {marker}"), &lines.join("\n"), marker) });
             }
             let session = state.session.as_mut().ok_or_else(|| Error::new(Kind::Runtime, "persistent Vivado process exited unexpectedly"))?;
             match session.read_line(remaining.min(READ_SLICE)) {
@@ -411,7 +413,7 @@ impl JtagAxiRegisterTransport {
                 }
                 Err(_) => {
                     self.fail(state, false);
-                    return Err(Error::new(Kind::Runtime, "persistent Vivado process exited unexpectedly"));
+                    return Err(told("persistent Vivado process exited unexpectedly".into(), &lines.join("\n"), marker));
                 }
             }
         }
@@ -422,23 +424,9 @@ impl JtagAxiRegisterTransport {
     /// a block that never ends is a broken transport.
     fn discard_abandoned(&self, state: &mut AxiState, deadline: Instant) -> Result<()> {
         let Some(marker) = state.abandoned.clone() else { return Ok(()) };
-        let end = format!("{marker}_END");
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.fail(state, false);
-                return Err(Error::new(Kind::Timeout, format!("the abandoned Vivado reply {marker} never finished")));
-            }
-            let session = state.session.as_mut().ok_or_else(|| Error::new(Kind::Runtime, "persistent Vivado process exited unexpectedly"))?;
-            match session.read_line(remaining.min(READ_SLICE)) {
-                Ok(None) => continue,
-                Ok(Some(line)) => if line.contains(&end) { state.abandoned = None; return Ok(()); },
-                Err(_) => {
-                    self.fail(state, false);
-                    return Err(Error::new(Kind::Runtime, "persistent Vivado process exited unexpectedly"));
-                }
-            }
-        }
+        self.read_until(state, &marker, deadline, None)?;
+        state.abandoned = None;
+        Ok(())
     }
 }
 
@@ -536,9 +524,9 @@ pub struct FakeConduct {
     pub targets: usize,
     /// The next block never finishes (Vivado wedged on the cable).
     pub hang_next: bool,
-    /// The interpreter exits on the next block.
-    pub exit_next: bool,
-    /// The next `run_hw_axi` raises this (a Xicom fault).
+    /// The interpreter says this and exits on the next block.
+    pub exit_next: Option<String>,
+    /// The next `run_hw_axi` prints this and fails (a Xicom fault).
     pub fail_run: Option<String>,
     /// Every block written, as text.
     pub blocks: Vec<String>,
@@ -602,7 +590,10 @@ impl FakeSession {
                 self.txns.insert(name, Txn { address, len, write, data: String::new() });
             }
             Some("run_hw_axi") => {
-                if let Some(error) = self.conduct().fail_run.take() { return Err(error); }
+                if let Some(error) = self.conduct().fail_run.take() {
+                    out.push(format!("ERROR: [Labtools 27-3176] {error}"));
+                    return Err("ERROR: [Common 17-39] 'run_hw_axi' failed due to earlier errors.".into());
+                }
                 let txn = self.txns.get_mut(words.get(1).copied().unwrap_or("")).ok_or("no such transaction")?;
                 if txn.address % 4 != 0 { return Err("unaligned AXI address".into()); }
                 let word = txn.address / 4;
@@ -663,7 +654,8 @@ impl FakeSession {
             return;
         };
         let (latency, hang) = { let mut conduct = self.conduct(); conduct.blocks.push(text.to_owned()); (conduct.latency, std::mem::take(&mut conduct.hang_next)) };
-        if std::mem::take(&mut self.conduct().exit_next) { self.exited = true; return; }
+        let last_words = self.conduct().exit_next.take();
+        if let Some(words) = last_words { self.exited = true; self.output.push_back((Instant::now(), words)); return; }
         let mut out = vec![format!("{marker}_BEGIN")];
         let start = lines.iter().position(|line| line.starts_with("set zlc_axi_code [catch {")).map_or(lines.len(), |at| at + 1);
         let stop = lines.iter().position(|line| line.starts_with("} zlc_axi_result")).unwrap_or(lines.len());
@@ -685,7 +677,7 @@ impl FakeSession {
         if hang { out.truncate(1); }
         else {
             match failure {
-                Some(error) => { out.push(format!("ERROR: [Labtools 27-3176] {error}")); out.push(format!("{marker}_ERROR {error}")); out.push(error); }
+                Some(error) => { out.push(format!("{marker}_ERROR {error}")); out.push(format!("{marker}_TRACE")); out.push(format!("{error}\n    while executing")); }
                 None => out.push(format!("{marker}_OK")),
             }
             out.push(format!("{marker}_END"));

@@ -136,8 +136,9 @@ fn a_wedged_vivado_times_out_ends_the_session_and_restarts_on_start() {
     assert_eq!(fake.conduct().launches, 2);
     assert_eq!(transport.read_word(ctrl::LAYOUT_ID, None, None).unwrap(), board.word(ctrl::LAYOUT_ID));
     // An interpreter that exits mid-session is the same: the next action is refused until start.
-    fake.conduct().exit_next = true;
-    assert!(transport.read_word(ctrl::STATUS, None, None).unwrap_err().message.contains("exited unexpectedly"));
+    fake.conduct().exit_next = Some("ERROR: [Common 17-345] no licence".into());
+    assert_eq!(transport.read_word(ctrl::STATUS, None, None).unwrap_err().message,
+        "persistent Vivado process exited unexpectedly: ERROR: [Common 17-345] no licence");
     assert!(transport.read_word(ctrl::STATUS, None, None).is_err());
     transport.close().unwrap();
 }
@@ -149,7 +150,7 @@ fn a_hardware_fault_fails_its_action_and_two_targets_fail_the_start() {
     transport.start().unwrap();
     fake.conduct().fail_run = Some("Xicom AXI transaction failed".into());
     let error = transport.write_words(&[(ctrl::CLK_ENABLE, 1)], None, None).unwrap_err();
-    assert_eq!(error.message, "persistent Vivado axi_write failed: ERROR: [Labtools 27-3176] Xicom AXI transaction failed");
+    assert_eq!(error.message, "persistent Vivado axi_write failed: ERROR: [Labtools 27-3176] Xicom AXI transaction failed\nERROR: [Common 17-39] 'run_hw_axi' failed due to earlier errors.");
     transport.write_words(&[(ctrl::CLK_ENABLE, 1)], None, None).expect("the session survives a failed transaction");
     assert_eq!(board.word(ctrl::CLK_ENABLE), 1);
     transport.close().unwrap();
@@ -157,7 +158,7 @@ fn a_hardware_fault_fails_its_action_and_two_targets_fail_the_start() {
     fake.conduct().targets = 2;
     let streamer = PulseStreamer::new(transport, geometry(), 50e6, target()).unwrap();
     let error = streamer.open().unwrap_err();
-    assert!(error.message.contains("Expected exactly one Vivado hardware target"), "{error}");
+    assert!(error.message.ends_with("persistent Vivado transport_start failed: Expected exactly one Vivado hardware target"), "{error}");
 }
 
 #[test]
