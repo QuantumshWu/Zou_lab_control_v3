@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use caseless::Caseless;
 
 use zlc_core::control::{NODE_INSTANCE, node_instance};
+use zlc_core::runtime::Seen;
 
 use crate::apparatus::Reread;
 use crate::{Host, RunSpec, SignalInfo, Ticket, TypeDescriptor, Workbench, fields, text, workspace};
@@ -129,6 +130,9 @@ impl Node {
     /// Its Start was accepted and has not taken effect: it waits for the draft's check, its plugin's, or others' runs.
     pub(crate) fn starting(&self) -> bool { self.start_after_check.is_some() || self.preparing.is_some() || self.pending.is_some() }
 
+    /// Why nothing began of what was asked of it.
+    pub(crate) fn unbegun(&self) -> String { self.error.clone().unwrap_or_else(|| format!("{} was stopped before it began", self.name)) }
+
     /// The draft revision and check its questions are asked for now.
     fn stamp(&self) -> Stamp { (self.revision, self.check) }
 
@@ -176,6 +180,10 @@ pub struct SourceLost { pub cause: String, pub by: Option<String> }
 pub struct Run {
     pub id: String,
     pub node: String,
+    /// Which of its node's Starts it is of (`Node::begun`), and, of a processor that follows its source, the run of that it
+    /// goes through.
+    pub start: u64,
+    pub of: Option<Seen>,
     /// starting, running, stopping, completed, stopped, failed.
     pub state: String,
     pub ready: bool,
@@ -381,7 +389,7 @@ impl Workbench {
     }
 
     /// The field by which a node of this type names the one that takes its shots, and the one `draft` names (none: "").
-    fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
+    pub(crate) fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
         let descriptor = self.catalog.get(&node.type_id)?;
         let named = descriptor.node().acquisition_input.as_ref()?;
         let field = descriptor.parameters.iter().find(|field| field.name == *named).filter(|field| fields::enabled(field, &fields::effective(&descriptor.parameters, &draft.values)))?;
@@ -1427,7 +1435,7 @@ impl Workbench {
         node.pending = Some(PendingStart { frozen, origin, acquisition, prepared: Some(token) });
     }
 
-    fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
+    pub(crate) fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
 
     /// The node follows its source from now on: the plugin host runs it on each run of that, and says so (`run_followed`).
     fn follow_source(&mut self, id: &str, pending: PendingStart) -> Result<(), String> {
@@ -1437,12 +1445,14 @@ impl Workbench {
         Ok(())
     }
 
-    /// The node a node reads: by the Start under way, else as it runs or is drafted.
-    fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> {
+    /// The signal a node reads: by the Start under way, else as it runs or is drafted.
+    pub(crate) fn source<'a>(&'a self, node: &'a Node) -> &'a str {
         let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
-        let draft = starting.or_else(|| self.configured(node).filter(|_| node.start_after_check.is_none()).map(|frozen| &frozen.draft)).unwrap_or(&node.draft);
-        self.producer(&draft.source_signal, host)
+        &starting.or_else(|| self.configured(node).filter(|_| node.start_after_check.is_none()).map(|frozen| &frozen.draft)).unwrap_or(&node.draft).source_signal
     }
+
+    /// The node that comes from.
+    fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> { self.producer(self.source(node), host) }
 
     /// This node, the one it reads if it is a processor, and so on up to the first that is none.
     fn chain<'a>(&'a self, from: Option<&'a Node>, host: &dyn Host) -> impl Iterator<Item = &'a Node> {
@@ -1640,14 +1650,14 @@ impl Workbench {
         }).collect();
         spec.folder = folder;
         spec.prepared = pending.prepared;
-        self.run_begins(&mut spec, frozen, claims, preview_baseline, pending.acquisition, started_at)?;
+        self.run_begins(&mut spec, frozen, claims, preview_baseline, pending.acquisition, started_at, None)?;
         self.plugins.start(&spec);
         Ok(())
     }
 
     /// The plugin host began a run of a node that follows its source: it is the node's as one started here is. One
     /// of an order that stands no more was asked to stop, and is no run of this board.
-    pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str) {
+    pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str, of: Seen) {
         let Some(node) = instance.strip_prefix(NODE_INSTANCE).and_then(|id| self.node(id)) else { return };
         let Some(Following { mut spec, frozen, .. }) = node.follow.clone().filter(|following| following.order == order) else { return };
         let claims = self.frozen_claims(&node.type_id, &frozen);
@@ -1655,16 +1665,18 @@ impl Workbench {
         let before = self.runs.iter().rev().filter(|run| run.node == node.id).find_map(|run| run.generation.clone());
         let baseline = frozen.previews.iter().map(|preview| (self.preview_signal(node, preview), before.clone())).collect();
         let id = node.id.clone();
-        let begun = self.run_begins(&mut spec, frozen, claims, baseline, None, workspace::utc_now());
+        let begun = self.run_begins(&mut spec, frozen, claims, baseline, None, workspace::utc_now(), Some(of));
         if begun.is_ok() { self.plugins.adopt(&spec.run, instance, hosted); self.run_started(&spec.run); }
         self.node_mut(&id).unwrap().error = begun.err();
     }
 
     /// A run of the node begins, `spec.run` its new id: its row, its line on the strip and its journal entry.
-    /// `baseline`: the generation each preview's signal had before it.
+    /// `baseline`: the generation each preview's signal had before it. `of`: the run of its source it goes through, where
+    /// its node follows that since its last Start; without, it is what a Start comes to.
     fn run_begins(&mut self, spec: &mut RunSpec, frozen: Frozen, claims: Vec<Claim>, baseline: BTreeMap<String, Option<String>>,
-                  acquisition: Option<(String, u64, String)>, started_at: String) -> Result<(), String> {
+                  acquisition: Option<(String, u64, String)>, started_at: String, of: Option<Seen>) -> Result<(), String> {
         let id = spec.node_id.clone();
+        let start = self.node(&id).map_or(0, |node| node.begun) + u64::from(of.is_none());
         let sequence = self.run_sequences.get(&id).copied().unwrap_or(0).checked_add(1).ok_or("run sequence exhausted")?;
         spec.run = format!("{id}#{sequence}");
         let snapshot_owner = acquisition.as_ref().filter(|(_, _, completion)| completion == "ready")
@@ -1672,7 +1684,7 @@ impl Workbench {
         if let Some((parent, _, _)) = &acquisition { if let Some(parent) = self.run_mut(parent) { parent.children.push(spec.run.clone()); } }
         let parent = acquisition.as_ref().map(|(parent, _, completion)| json!([parent, completion]));
         self.run_sequences.insert(id.clone(), sequence);
-        self.runs.push(Run { id: spec.run.clone(), node: id.clone(), state: "starting".into(), ready: false,
+        self.runs.push(Run { id: spec.run.clone(), node: id.clone(), start, of, state: "starting".into(), ready: false,
             started_at, ended_at: None, progress: None, request: None, directory: None, artifacts: Vec::new(), generation: None, stop_reason: None,
             source_lost: None, error: None, claims, frozen, start_record: spec.folder.as_ref().map(|folder| folder.record.clone()),
             previewed: BTreeSet::new(), preview_baseline: baseline, preview_panels: Vec::new(),
@@ -2283,7 +2295,6 @@ impl Workbench {
                 "label": self.signal_label(&signal), "shape": signals.iter().find(|item| item.name == signal).map(|item| item.shape.clone())})).collect::<Vec<_>>(),
             "issues": issues, "can_start": issues.is_empty(), "edited": edited,
             "can_stop": phase != "idle",
-            "follows": node.follow.as_ref().map(|following| &following.frozen.draft.source_signal),
             "state": state, "status": status, "phase": phase,
         });
         let mut form = json!({

@@ -178,8 +178,10 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use crate::{Event, Workbench, workspace};
+    use crate::{Due, Known};
     use zlc_core::control::node_instance;
     use zlc_core::control::Origin;
+    use zlc_core::runtime::{Generation, Runtime, Seen};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -222,11 +224,35 @@ mod tests {
     }
 
     /// The plugin host runs a following processor on the next run of its source: its run here.
-    fn round(workbench: &mut Workbench, node: &str, host: &mut FakeHost) -> String {
+    fn round(workbench: &mut Workbench, node: &str, host: &mut FakeHost) -> String { round_of(workbench, node, some_run(), host) }
+
+    /// On that one.
+    fn round_of(workbench: &mut Workbench, node: &str, of: Seen, host: &mut FakeHost) -> String {
         let order = workbench.node(node).unwrap().follow.as_ref().unwrap_or_else(|| panic!("{node} follows nothing")).order;
-        event(workbench, Event::Followed { instance: node_instance(node), order, hosted: format!("host-{node}") }, host);
+        event(workbench, Event::Followed { instance: node_instance(node), order, hosted: format!("host-{node}"), of }, host);
         workbench.node(node).unwrap().run.clone().unwrap()
     }
+
+    /// A run of `signal` that has published `shots` of it.
+    fn acquired(runtime: &Runtime, signal: &str, shots: u64) -> Generation {
+        use zlc_core::dataset::{DataBlock, Validity};
+        use zlc_core::runtime::{Bundle, Declaration, Input, Storage};
+        use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
+        use zlc_core::{DType, OwnedBuffer};
+        let (one, value) = (Domain::new(vec![1], vec![], vec![]).unwrap(), Axis::new("zlc_data.scalar".into(), "value".into(), "scalar".into(),
+            Coordinates::Numeric(OwnedBuffer::from_vec(vec![0_i64]).into()), None, None, None, None).unwrap());
+        let schema = DatasetSchema::new(one.clone(), one, Domain::dense(vec![1], vec![value]).unwrap(),
+            ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+        let run = runtime.begin(signal, vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        for ordinal in 0..shots {
+            let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![1.0_f64]).into(), Validity::Uniform(true), None).unwrap();
+            runtime.commit(&run, &Bundle { inputs: vec![Input::Event { signal: signal.into(), ordinal, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
+        }
+        run
+    }
+
+    /// The whole of a run of some source, where which one it is makes no difference.
+    fn some_run() -> Seen { let runtime = Runtime::new(); let run = acquired(&runtime, "frames", 1); runtime.whole("frames", run.id()) }
 
     /// Where a call in these words stands among all of them.
     fn at(calls: &Rc<RefCell<Calls>>, line: &str) -> Option<usize> { calls.borrow().0.iter().position(|call| call == line) }
@@ -2312,7 +2338,7 @@ mod tests {
         let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
         let node = &state["logic"][0];
         assert_eq!(keys(node), named(&["node_id", "name", "type_id", "node_kind", "label", "draft_revision", "values", "source_signal", "device_keys", "artifact_inputs",
-            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "follows", "state", "status", "phase", "run", "form"]));
+            "auto_preview", "outputs", "issues", "can_start", "edited", "can_stop", "state", "status", "phase", "run", "form"]));
         assert_eq!(keys(&node["form"]), named(&["description", "source_label", "source_gate", "source_choices", "source_tree", "device_choices", "device_labels", "device_gates",
             "artifact_specs", "selector_fields", "preview_offered", "editor_facts", "editor_facts_error", "editor_facts_pending", "controls"]));
         let device = state["devices"].as_array().unwrap().iter().find(|row| row["instance_id"] == "mot_camera").unwrap();
@@ -2525,11 +2551,117 @@ mod tests {
         let order = wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
         wb.apply("start_node", &occupancy, &Origin::Remote("ai".into()), 12, &mut host);
         let ticket = wb.node("occupancy").unwrap().preparing.unwrap();
-        wb.on_event(Event::Followed { instance: node_instance("occupancy"), order, hosted: "next".into() }, &mut host);
+        wb.on_event(Event::Followed { instance: node_instance("occupancy"), order, hosted: "next".into(), of: some_run() }, &mut host);
         assert_eq!(wb.node("occupancy").unwrap().run.as_deref(), Some("occupancy#1"));
         assert_eq!(told(&mut wb, 12), None);
         wb.on_event(Event::Answered { ticket, result: Err("not now".into()) }, &mut host);
         assert_eq!(told(&mut wb, 12), Some(Err("not now".into())));
+    }
+
+    /// What this board knows of what is to come.
+    fn known(workbench: &Workbench) -> Known<'static> { Known { begin: workbench.to_begin(), come: workbench.to_come(), made: Vec::new(), rests: &|_| None } }
+    fn due(workbench: &Workbench, node: &str, runtime: &Runtime) -> Due { workbench.due(node, None, runtime, &known(workbench)).unwrap() }
+    fn came(workbench: &Workbench, due: &Due, runtime: &Runtime) -> Option<Result<String, String>> {
+        workbench.came(due, runtime, &known(workbench)).map(|came| came.map(|run| run.id.clone()))
+    }
+
+    /// Of a processor, the run that is made of all there was of its source as the wait was asked is the one waited for: a
+    /// Start its source had been given counts, and what the window was told by the time that is looked at does not.
+    #[test]
+    fn a_processor_is_waited_for_by_the_run_of_its_source() {
+        const FRAMES: &str = "@logic/camera_measurement/frames";
+        let mut catalog = catalog();
+        catalog["types"][3]["node"]["artifact_inputs"] = json!([]);
+        let (_root, mut wb, _calls, mut host) = rig("wait-follower", catalog);
+        let runtime = Runtime::new();
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
+        add_open_node(&mut wb, &mut host, json!({"type_id": "occupancy", "source_signal": FRAMES}));
+        assert_eq!(wb.due("occupancy", None, &runtime, &known(&wb)).err().unwrap(), "occupancy has no run to wait for, and none was asked for");
+        apply(&mut wb, &mut host, "start_node", json!({"node": "occupancy"})).unwrap();
+        // There is nothing to make a run of.
+        assert_eq!(came(&wb, &due(&wb, "occupancy", &runtime), &runtime), Some(Err(format!("No run of occupancy came: nothing newer came of {FRAMES}"))));
+        // The camera's Start is accepted; its run begins, and then what is made of that.
+        let ask_camera = |wb: &mut Workbench, host: &mut FakeHost| {
+            wb.apply("start_node", &json!({"node": "camera_measurement"}), &Origin::Operator, 1, host);
+            wb.node("camera_measurement").unwrap().preparing.unwrap()
+        };
+        let begun = |wb: &mut Workbench, host: &mut FakeHost, ticket: u64| {
+            let started = runtime.starting([FRAMES.into()]);
+            event(wb, Event::Answered { ticket, result: Ok(json!({"prepared": "test"})) }, host);
+            started
+        };
+        let ticket = ask_camera(&mut wb, &mut host);
+        let first = due(&wb, "occupancy", &runtime);
+        assert_eq!(came(&wb, &first, &runtime), None);
+        let started = begun(&mut wb, &mut host, ticket);
+        assert_eq!((came(&wb, &first, &runtime), wb.node("camera_measurement").unwrap().run.as_deref()), (None, Some("camera_measurement#1")));
+        let camera = acquired(&runtime, FRAMES, 1);
+        drop(started);
+        assert_eq!(came(&wb, &first, &runtime), None, "the occupancy is yet to be told of it");
+        round_of(&mut wb, "occupancy", runtime.whole(FRAMES, camera.id()), &mut host);
+        // So whoever asks now is answered by that run too: it is of all there is.
+        for due in [&first, &due(&wb, "occupancy", &runtime)] { assert_eq!(came(&wb, due, &runtime), Some(Ok("occupancy#1".into()))); }
+        runtime.seal(&camera, json!({})).unwrap();
+        for run in ["occupancy#1", "camera_measurement#1"] { event(&mut wb, Event::RunFinished { run: run.into(), outcome: "completed".into(), error: None, generation: None }, &mut host); }
+        for due in [&first, &due(&wb, "occupancy", &runtime)] { assert_eq!(came(&wb, due, &runtime), Some(Ok("occupancy#1".into()))); }
+        // The next run of the camera comes to nothing: that is said once it is known to be over, with why.
+        let ticket = ask_camera(&mut wb, &mut host);
+        let next = due(&wb, "occupancy", &runtime);
+        let started = begun(&mut wb, &mut host, ticket);
+        runtime.seal(&acquired(&runtime, FRAMES, 0), json!({})).unwrap();
+        drop(started);
+        assert_eq!((came(&wb, &first, &runtime), came(&wb, &next, &runtime)), (Some(Ok("occupancy#1".into())), None));
+        event(&mut wb, Event::RunFinished { run: "camera_measurement#2".into(), outcome: "failed".into(), error: Some(json!({"message": "unplugged"})), generation: None }, &mut host);
+        let nothing = |why: &str| Some(Err(format!("No run of occupancy came: {why}")));
+        assert_eq!(came(&wb, &next, &runtime), nothing(&format!("nothing newer came of {FRAMES}: unplugged")));
+        // It is stopped before it is told of the one after.
+        let ticket = ask_camera(&mut wb, &mut host);
+        let last = due(&wb, "occupancy", &runtime);
+        drop(begun(&mut wb, &mut host, ticket));
+        acquired(&runtime, FRAMES, 1);
+        assert_eq!(came(&wb, &last, &runtime), None);
+        apply(&mut wb, &mut host, "stop_node", json!({"node": "occupancy"})).unwrap();
+        assert_eq!(came(&wb, &last, &runtime), nothing("occupancy was stopped before it began"));
+        // At rest, the last run it had is the one; one that is named is, whichever it was.
+        assert_eq!(came(&wb, &due(&wb, "occupancy", &runtime), &runtime), Some(Ok("occupancy#1".into())));
+        let named = |node: &str, run: &str| wb.due(node, Some(run), &runtime, &known(&wb));
+        assert_eq!(came(&wb, &named("camera_measurement", "camera_measurement#1").ok().unwrap(), &runtime), Some(Ok("camera_measurement#1".into())));
+        assert_eq!(named("occupancy", "camera_measurement#1").err().unwrap(), "No run \"camera_measurement#1\" of occupancy in this session (list_runs names them)");
+    }
+
+    /// Of a Start that was accepted, the run it comes to is the one waited for, or why it came to none: not the run before it.
+    /// Of a scan under way, more shots are to come between its points as well.
+    #[test]
+    fn a_start_is_waited_for_by_the_run_it_comes_to() {
+        const FRAMES: &str = "@logic/camera_measurement/frames";
+        let (_root, mut wb, _calls, mut host) = rig("wait-start", catalog());
+        let runtime = Runtime::new();
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
+        add_open_node(&mut wb, &mut host, json!({"type_id": "seamless_scan", "values": {"acquisition_logic": "camera_measurement"}, "source_signal": FRAMES}));
+        apply(&mut wb, &mut host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+        let over = |wb: &mut Workbench, host: &mut FakeHost, run: &str| event(wb, Event::RunFinished { run: run.into(), outcome: "completed".into(), error: None, generation: None }, host);
+        over(&mut wb, &mut host, "camera_measurement#1");
+        let camera = |wb: &Workbench| due(wb, "camera_measurement", &runtime);
+        assert_eq!(came(&wb, &camera(&wb), &runtime), Some(Ok("camera_measurement#1".into())));
+        for (refused, why) in [(true, "not now"), (false, "camera_measurement was stopped before it began")] {
+            wb.apply("start_node", &json!({"node": "camera_measurement"}), &Origin::Operator, 1, &mut host);
+            let (ticket, asked) = (wb.node("camera_measurement").unwrap().preparing.unwrap(), camera(&wb));
+            assert_eq!(came(&wb, &asked, &runtime), None);
+            if refused { event(&mut wb, Event::Answered { ticket, result: Err("not now".into()) }, &mut host); }
+                else { apply(&mut wb, &mut host, "stop_node", json!({"node": "camera_measurement"})).unwrap(); }
+            assert_eq!(came(&wb, &asked, &runtime), Some(Err(format!("No run of camera_measurement came: {why}"))));
+        }
+        wb.apply("start_node", &json!({"node": "camera_measurement"}), &Origin::Operator, 1, &mut host);
+        let asked = camera(&wb);
+        assert_eq!(wb.to_begin(), [FRAMES.into()]);
+        settle(&mut wb, &mut host);
+        assert_eq!((came(&wb, &asked, &runtime), wb.to_begin(), wb.to_come()), (Some(Ok("camera_measurement#2".into())), vec![], vec![FRAMES.into()]));
+        over(&mut wb, &mut host, "camera_measurement#2");
+        assert!(wb.to_come().is_empty());
+        apply(&mut wb, &mut host, "start_node", json!({"node": "seamless_scan"})).unwrap();
+        assert!(wb.to_begin().is_empty() && wb.to_come().contains(&FRAMES.into()), "its camera is begun again at each point");
+        over(&mut wb, &mut host, "seamless_scan#1");
+        assert!(wb.to_come().is_empty());
     }
 
     /// So are a device change, a board and a recipe.
@@ -3597,7 +3729,7 @@ mod tests {
         assert_eq!(wb.run("occupancy#1").unwrap().state,"stopping");
         assert_eq!(calls.borrow().1.last().unwrap().source_signal,"@logic/next_camera/frames");
         // The order it had began one more before it was taken back.
-        let late=|order|Event::Followed{instance:node_instance("occupancy"),order,hosted:"late".into()};
+        let late=|order|Event::Followed{instance:node_instance("occupancy"),order,hosted:"late".into(),of:some_run()};
         event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
         event(&mut wb,late(first),&mut host);
         assert_eq!(wb.runs.len(),1);

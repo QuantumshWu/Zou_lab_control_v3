@@ -179,7 +179,7 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     // A processor that follows its source is run by the host itself, on the run that stands first.
     let order = host.follow("doubler", doubling).unwrap();
     let run = loop {
-        if let HostEvent::Followed { instance, order: given, run } = events.recv_timeout(Duration::from_secs(60)).expect("its first run") {
+        if let HostEvent::Followed { instance, order: given, run, .. } = events.recv_timeout(Duration::from_secs(60)).expect("its first run") {
             assert_eq!((instance.as_str(), given), ("doubler", order));
             break run;
         }

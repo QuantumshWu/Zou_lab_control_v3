@@ -15,6 +15,7 @@ mod layout;
 mod logic;
 mod outcome;
 mod port_restart;
+mod wait;
 
 pub mod scan;
 
@@ -26,15 +27,17 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 use zlc_core::control::Origin;
 use zlc_core::rows::FORM;
+use zlc_core::runtime::Seen;
 
 use apparatus::Reread;
 
 pub use bench::SNAPSHOT_WAIT;
 pub use choices::viewer_signal_tree;
 pub use layout::{INTERVALS, panel_outputs};
-pub use logic::split_signal;
+pub use logic::{Run, split_signal};
 pub use port_restart::{PortRestart, SerialFault};
 pub use types::{TypeCatalog, TypeDescriptor};
+pub use wait::{Due, Known, Rests, held};
 pub use workspace::Workspace;
 
 /// Work the owner turn hands off (prepare off the turn, apply on it): reading or writing a
@@ -148,8 +151,9 @@ pub enum Event {
     Unanswered { ticket: u64, error: String },
     Log { instance: String, line: String },
     RunStarted { run: String },
-    /// The plugin host began the run `hosted` of a processor that follows its source, by `order`: on a run its source began.
-    Followed { instance: String, order: u64, hosted: String },
+    /// The plugin host began the run `hosted` of a processor that follows its source, by `order`: on a run its source
+    /// began, which it goes through (`of`).
+    Followed { instance: String, order: u64, hosted: String, of: Seen },
     /// A Task's run directory was made (with its `start.json`) by the start, off the owner turn.
     RunDirectory { run: String, directory: PathBuf },
     RunReady { run: String },
@@ -186,7 +190,7 @@ impl Event {
             Event::Unanswered { ticket, error } => json!({"fact": "answered", "ticket": ticket, "error": error}),
             Event::Log { instance, line } => json!({"fact": "log", "instance": instance, "line": line}),
             Event::RunStarted { run } => json!({"fact": "run_started", "run": run}),
-            Event::Followed { instance, order, hosted } => json!({"fact": "followed", "instance": instance, "order": order, "hosted": hosted}),
+            Event::Followed { instance, order, hosted, .. } => json!({"fact": "followed", "instance": instance, "order": order, "hosted": hosted}),
             Event::RunDirectory { run, directory } => json!({"fact": "run_directory", "run": run, "directory": directory}),
             Event::RunReady { run } => json!({"fact": "run_ready", "run": run}),
             Event::RunProgress { run, message, current, total } => json!({"fact": "run_progress", "run": run, "message": message, "current": current, "total": total}),
@@ -686,7 +690,7 @@ impl Workbench {
             }
             Event::Log { instance, line } => self.log_line(&instance, line),
             Event::RunStarted { run } => self.run_started(&run),
-            Event::Followed { instance, order, hosted } => self.run_followed(&instance, order, &hosted),
+            Event::Followed { instance, order, hosted, of } => self.run_followed(&instance, order, &hosted, of),
             Event::RunDirectory { run, directory } => self.run_directory(&run, directory),
             Event::RunReady { run } => self.run_ready(&run),
             Event::RunProgress { run, message, current, total } => {

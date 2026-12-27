@@ -78,7 +78,7 @@ impl Bench {
     /// The order and the run of the next round.
     fn followed(&self) -> (u64, String) {
         match self.next(LONG).expect("a round") {
-            HostEvent::Followed { instance, order, run } => { assert_eq!(instance, "doubler"); (order, run) }
+            HostEvent::Followed { instance, order, run, .. } => { assert_eq!(instance, "doubler"); (order, run) }
             event => panic!("instead of a round: {event:?}"),
         }
     }

@@ -39,7 +39,7 @@ use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
 use zlc_core::dataset::DataBlock;
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
-    ReadMode, RunRecord, Runtime, RuntimeError, Start, Starting, Storage, Subscription};
+    ReadMode, RunRecord, Runtime, RuntimeError, Seen, Start, Starting, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 use zlc_core::store::Snapshot;
 
@@ -213,7 +213,8 @@ pub enum HostEvent {
     Displaced { instance: String, reason: String },
     /// A processor that follows its source by `order` (what [`PluginHost::follow`] answered) goes into `run`,
     /// for a run its source began: told after the end of the one before it, and before anything else of this one.
-    Followed { instance: String, order: u64, run: String },
+    /// `of`: what it goes through, the whole of that run of its source.
+    Followed { instance: String, order: u64, run: String, of: Seen },
     RunReady { instance: String, run: String },
     RunProgress { instance: String, run: String, message: String, current: Option<u64>, total: Option<u64> },
     /// A run is over, by its own end or lost with its instance: told once for every run that started, by what
@@ -2231,7 +2232,8 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
             let starting = first.take().unwrap_or_else(|| inner.runtime.starting(request.signals()));
             Inner::enter(&mut state, instance, &run, &request, starting, source.fed(request.source_signal.as_deref()), false)
         };
-        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone() });
+        let of = inner.runtime.whole(request.source_signal.as_deref().unwrap_or_default(), source.generation);
+        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone(), of });
         if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }
         inner.settled.notify_all();
         let source = next.take().expect("the run it begins on");

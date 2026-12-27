@@ -438,12 +438,13 @@ pub struct Wait {
     /// Wait until this signal has data newer than it has now, also of a run still to start; answered at once with
     /// reached false when no more of it comes by itself: what publishes it, or what that is made of, is at rest.
     pub signal: Option<String>,
-    /// Wait until this logic node's run is as `until` says. One that has ended otherwise, or asks the operator
-    /// something, answers at once with reached false. Refused when it has no run and none was asked for.
+    /// Wait until this logic node's run is as `until` says: the run it is to have, by a Start or by the source it
+    /// follows, else its last. One that has ended otherwise, or asks the operator something, answers at once with
+    /// reached false. Refused when it has no run and none was asked for.
     pub node: Option<String>,
     /// completed (default), ready, or request: it asks the operator.
     pub until: Option<RunMilestone>,
-    /// Only this run of the node (e.g. "calibration#2"); refused once another run is the node's.
+    /// This run of the node (e.g. "calibration#2"), whichever it has had since.
     pub run: Option<String>,
     pub timeout_seconds: Option<Timeout>,
 }

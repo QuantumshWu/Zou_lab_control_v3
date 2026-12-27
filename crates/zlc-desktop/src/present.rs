@@ -120,9 +120,6 @@ impl Presentation {
         std::mem::take(&mut self.due)
     }
 
-    /// Whether what the live document's views show is behind what the application holds.
-    pub fn stale(&self) -> bool { self.due.workbench || self.due.signals }
-
     /// The live document's views that are stale, to be made now for a reader of the held state
     /// (MCP get_state); the document itself is still told at the beat.
     pub fn take_stale(&mut self) -> Due {
@@ -194,9 +191,8 @@ mod tests {
         let _ = presentation.take(start + beat * 2);
         // A reader of the held state takes the stale views; the document is still told at the beat.
         presentation.mark(Owner::Workbench);
-        assert!(presentation.stale());
         let stale = presentation.take_stale();
-        assert!(stale.workbench && !stale.live && !presentation.stale());
+        assert!(stale.workbench && !stale.live);
         let due = presentation.take(start + beat * 4);
         assert!(!due.workbench && due.live);
     }

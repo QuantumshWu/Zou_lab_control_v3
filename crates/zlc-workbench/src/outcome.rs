@@ -141,7 +141,7 @@ impl Workbench {
     fn started(&self, id: &str, begun: u64) -> Option<Result<Value, String>> {
         let Some(node) = self.node(id) else { return Some(Err(format!("{id} was removed before it began"))) };
         if node.starting() { return None; }
-        Some(if node.begun == begun { Err(node.error.clone().unwrap_or_else(|| format!("{} was stopped before it began", node.name))) }
+        Some(if node.begun == begun { Err(node.unbegun()) }
             else if node.follow.is_some() { Ok(json!({"node": id, "phase": "following"})) }
             else { Ok(json!({"node": id, "run": node.run})) })
     }
