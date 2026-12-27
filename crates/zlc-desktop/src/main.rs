@@ -2020,7 +2020,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 .find_map(|state| state["panels"].as_array()?.iter().find(|row| row["id"] == panel));
                             let picture = if panel == pulse_host::PREVIEW_PANEL { pulse.picture().map(|(sequence, front)| (json!(sequence), front)) } else {
                                 latest_fronts.get(panel).map(|front| (shown.map_or(Value::Null, |row| row["frame"]["sequence"].clone()), front))
-                                    .ok_or_else(|| if shown.is_some() { format!("{panel} has no accepted picture yet") } else { format!("No panel {panel:?}") })
+                                    .ok_or_else(|| shown.map_or_else(|| format!("No panel {panel:?}"), |row|
+                                        format!("{panel} has no picture: {}", row["error"].as_str().or(row["message"].as_str()).unwrap_or("it is not drawn yet"))))
                             };
                             match picture {
                                 Ok((sequence, front)) => {
