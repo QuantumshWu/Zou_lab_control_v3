@@ -2868,6 +2868,8 @@ mod tests {
         let (mut wb,calls,mut host)=acquisition_pair(true);
         apply(&mut wb,&mut host,"stop_node",json!({"node":"camera_measurement"})).unwrap();
         assert_eq!(count(&calls,"acquired seamless_scan#1 55 false"),1);
+        let name=&wb.node("camera_measurement").unwrap().name;
+        assert_eq!(snapshot_reply(&calls,"seamless_scan#1",55),Some(Err(format!("{name} did not start: the operator pressed Stop"))),"the scan is told whose start came to nothing");
     }
     #[test]
     fn ready_is_not_terminal() {
