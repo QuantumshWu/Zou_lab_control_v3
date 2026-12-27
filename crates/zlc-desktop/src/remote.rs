@@ -422,7 +422,8 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runti
     });
 }
 
-fn schema_json(schema: &DatasetSchema) -> Value {
+/// What a signal's axes and its value are, wherever a client is told.
+pub(crate) fn schema_json(schema: &DatasetSchema) -> Value {
     let domains = [("repeat", DomainRole::Repeat), ("point", DomainRole::Point), ("cell", DomainRole::Cell)];
     let mut result = serde_json::Map::new();
     for (name, role) in domains {

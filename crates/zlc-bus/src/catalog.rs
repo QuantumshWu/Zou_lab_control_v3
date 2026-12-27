@@ -204,9 +204,9 @@ pub struct ReadSignal {
     pub signal: String,
     /// Refuse unless the signal's latest publication is of this run generation (from a previous read).
     pub generation: Option<String>,
-    /// First value of the page, in the flattened physical storage (C order).
+    /// First value of the page, counted through its shape (C order): the next_offset of the page before.
     pub offset: Option<u64>,
-    /// At most this many values (1-4096, default 256).
+    /// At most this many values (1-2000, default 500): whole rows, or a piece of one that is longer.
     pub limit: Option<u64>,
     /// The whole dataset: a finite run's dataset so far, or a monitor's retained history; default the latest publication.
     pub dataset: Option<bool>,
@@ -1173,7 +1173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("close_window", CloseWindow, control, false,
         "Close a window as its × does: a Figure Viewer drops its Figure, a control or the Pulse Editor hides, a log ends; Devices or TaskConsole closes the experiment. get_state windows names them."),
     command!("read_signal", ReadSignal, read, true,
-        "A published signal's numbers, a page of them, or with `path` all of them in a file for a program (guide files): values (non-finite as null), validity, sigma, and per value every axis's code, coordinate and label; the latest publication or the whole dataset."),
+        "A published signal's numbers, the latest publication's or the whole dataset's: a page of them as a table, or with `path` all of them in a file for a program (guide files). A number that cannot be used (not taken yet, not valid, not finite) is null."),
     command!("list_files", ListFiles, read, true,
         "The workspace's files and folders, workspace-relative, a page at a time."),
     command!("read_file", ReadFile, read, true,
