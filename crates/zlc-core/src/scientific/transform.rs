@@ -1,4 +1,5 @@
 //! Typed schema alignment and bit-preserving tensor selection.
+use crate::restrict::{Indices,gather_buffer};
 use crate::schema::{DatasetSchema,DomainRole};
 use super::Tensor;
 use super::tensor::product;
@@ -14,11 +15,10 @@ pub fn selected(planes:Vec<Option<Tensor>>,steps:&[SelectionStep],expand:bool)->
         let Some(mut tensor)=plane else{return Ok(None)};
         for SelectionStep{axis,indexes,drop} in &steps{
             if *axis>=tensor.shape.len()||indexes.is_empty()||indexes.iter().any(|i|*i>=tensor.shape[*axis])||(*drop&&indexes.len()!=1){return Err("invalid selection dimension or indexes".into());}
-            let inner=product(&tensor.shape[axis+1..])?;let outer=product(&tensor.shape[..*axis])?;
+            tensor.validate()?;
             let mut shape=tensor.shape.clone();if *drop{shape.remove(*axis);}else{shape[*axis]=indexes.len();}
-            let mut chosen=Vec::new();chosen.try_reserve_exact(product(&shape)?).map_err(|e|format!("selection is too large: {e}"))?;
-            for row in 0..outer{for coordinate in indexes{for column in 0..inner{chosen.push((row*tensor.shape[*axis]+coordinate)*inner+column);}}}
-            tensor=tensor.gather(&chosen,shape)?;
+            let picks=tensor.shape.iter().enumerate().map(|(d,size)|if d==*axis{Indices::List(indexes.clone())}else{Indices::all(*size)}).collect::<Vec<_>>();
+            tensor=Tensor{values:gather_buffer(&tensor.values,&tensor.shape,&picks.iter().collect::<Vec<_>>()),shape};
         }
         if expand{tensor.shape.push(1);}Ok(Some(tensor))
     }).collect()
