@@ -159,8 +159,32 @@ pub enum RuntimeError {
     SourceSuperseded,
     SubscriptionOverflow { events: usize, referenced_bytes: usize }, InvalidLayout(String), Closed,
 }
+/// As whoever reads the refusal is told it: an operator at a panel, an AI client, a plugin's log.
 impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDeclaration(why) | Self::InvalidLayout(why) => f.write_str(why),
+            Self::OwnerRunning => f.write_str("its publisher's run before this one has not ended"),
+            Self::SignalOwned(signal) => write!(f, "{signal} is published by another run"),
+            Self::UnknownGeneration => f.write_str("the data of that run is no longer held"),
+            Self::Sealed => f.write_str("the run has ended"),
+            Self::UnknownSignal(signal) => write!(f, "the run publishes no signal {signal}"),
+            Self::NoData => f.write_str("nothing has been published yet"),
+            Self::SchemaChanged(signal) => write!(f, "the axes, units or data type of {signal} are not those its run declared"),
+            Self::OutOfOrder(signal) => write!(f, "{signal} was published out of order"),
+            Self::EmptyBundle => f.write_str("no signal is named"),
+            Self::DuplicateSignal(signal) => write!(f, "{signal} is named twice"),
+            Self::InvalidMetadata => f.write_str("the metadata is not an object"),
+            Self::CounterExhausted => f.write_str("the count of publications is at its end"),
+            Self::HistoryNotRetained => f.write_str("no history of that length is kept of the signal"),
+            Self::PublicationExpired => f.write_str("that publication is no longer held"),
+            Self::InvalidWindow => f.write_str("the length asked for is out of range"),
+            Self::SourceSuperseded => f.write_str("the run it was derived from has been replaced by a newer one"),
+            Self::SubscriptionOverflow { events, referenced_bytes } =>
+                write!(f, "the reader fell behind: {events} publications ({} MiB) waited for it", referenced_bytes >> 20),
+            Self::Closed => f.write_str("the program is closing"),
+        }
+    }
 }
 impl std::error::Error for RuntimeError {}
 type Result<T> = std::result::Result<T, RuntimeError>;

@@ -933,7 +933,7 @@ exactly as `zlc_data.codec.dataset_schema_to_tree` writes it and
 `zlc_archive::tree::schema_from_tree` reads it (one grammar for archives and
 plugins). An output's schema is declared once at `run.begin`; a commit's block
 uses it unless it carries `"schema": tree`, which must then equal the declaration
-(Runtime refuses `SchemaChanged`). Validity, sigma, typed axes, units and
+(else the Runtime refuses it, naming the signal). Validity, sigma, typed axes, units and
 coordinate frames survive as they are; nothing is inferred from names.
 
 **Reads.** `runtime.read` returns `{lease, key: {generation, signal, revision,

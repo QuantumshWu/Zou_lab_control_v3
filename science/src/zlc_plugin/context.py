@@ -55,7 +55,7 @@ class RunStatement:
         """A commit carries ``name``: the first commit states it; a later one needs it stated.
 
         A Latest output keeps the shape it was stated with: the core takes an event of another
-        shape as a changed schema (``SchemaChanged``), whenever it comes.
+        shape as a changed schema and refuses it, whenever it comes.
         """
 
         if name in self.outputs:
