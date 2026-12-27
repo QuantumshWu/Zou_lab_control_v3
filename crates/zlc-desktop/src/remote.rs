@@ -102,14 +102,15 @@ fn undrawn(runtime: &Runtime, signal: &str, rests: &Rests) -> Vec<(Arc<str>, Str
     }).collect()
 }
 
-/// What is said beside the data of `signal` when they are not of the run started last.
+/// What is said beside the data of `signal` when they are of an earlier run than the last.
 pub fn of_a_run_before(runtime: &Runtime, signal: &str) -> Option<String> {
     Some(match runtime.stale(signal)? {
         Stale::Unpublished(of) => format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."),
         Stale::Left { signal, source } => {
             let node = split_signal(&signal).map_or("its node", |(node, _)| node);
-            format!("{signal} was made of an earlier run of {source} than the last: start {node} to have it made of that.")
+            format!("{signal} was made of an earlier run of {source} than the last: start {node} to make it anew.")
         }
+        Stale::Sourceless { signal, source } => format!("There is nothing now of {source}, which {signal} is made of: this is of a run before."),
     })
 }
 
@@ -907,7 +908,9 @@ mod tests {
         for run in [&made, &next] { runtime.seal(run, json!({})).unwrap(); }
         assert_eq!(of_a_run_before(&runtime, LEVEL), None);
         begin(FRAMES);
-        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("@logic/derive/level was made of an earlier run of @logic/camera/frames than the last: start derive to have it made of that."));
+        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("@logic/derive/level was made of an earlier run of @logic/camera/frames than the last: start derive to make it anew."));
+        runtime.withdraw(FRAMES).unwrap();
+        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("There is nothing now of @logic/camera/frames, which @logic/derive/level is made of: this is of a run before."));
     }
 
     /// A signal is read once there is all of it there was when it was asked, held as it then is; of a run that is named,

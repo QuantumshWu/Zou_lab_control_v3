@@ -816,6 +816,8 @@ struct Run {
 }
 impl Run {
     fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() }
+    /// It is over, and has published nothing of a signal it declared.
+    fn came_to_nothing(&self, signal: &str) -> bool { self.sealed && self.signals[signal].latest.is_none() }
     /// What stands of a signal it declared, by itself.
     fn standing(&self, signal: &str) -> Standing {
         if self.sealed { Standing::Settled } else if self.signals[signal].latest.is_none() { Standing::Owed } else { Standing::Open }
@@ -839,13 +841,16 @@ pub enum Standing {
     /// It is the last of it until something is started.
     Settled,
 }
-/// Why what stands of a signal is not of the run started last ([`Runtime::stale`]).
+/// Why what stands of a signal is of an earlier run than the last ([`Runtime::stale`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Stale {
     /// The last run of this signal, itself or one it is of, is over with nothing of it published.
     Unpublished(Arc<str>),
     /// `signal`, itself or one it is of, was made of a run of `source` before the last, and nobody makes it anew.
     Left { signal: Arc<str>, source: Arc<str> },
+    /// There is nothing of `source`, which `signal`, itself or one it is of, is made of: no longer, or not yet of one that
+    /// its maker was given since.
+    Sourceless { signal: Arc<str>, source: Arc<str> },
 }
 /// What somebody has seen of a signal: which publication, and when that was acquired (`RunRecord::acquired`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1737,16 +1742,18 @@ impl Runtime {
         Some((of.into(), Maker::of(&state, of).map(|maker| maker.source().clone())))
     }
 
-    /// Why what stands of `signal` is not of the run started last, by the nearest of those it is of. None: it is, or who
-    /// makes it is to have it so (`standing`).
+    /// Why what stands of `signal` is of an earlier run than the last, by the nearest of those it is of. None: it is of
+    /// that, or who makes it is to have it so (`standing`).
     pub fn stale(&self, signal: &str) -> Option<Stale> {
         let state = self.inner.state.lock().unwrap();
-        along(signal, |signal| Some(is_of(&state, signal)?.0)).find_map(|signal| {
-            let run = holds(&state, signal)?;
-            if run.passed_over || run.sealed && run.signals[signal].latest.is_none() { return Some(Stale::Unpublished(signal.into())); }
-            let (source, Some(of)) = is_of(&state, signal)? else { return None };
-            let other = standing(&state, source, &[]) == Standing::Owed || holds(&state, source).is_some_and(|now| now.token.id != of);
-            other.then(|| Stale::Left { signal: signal.into(), source: source.clone() })
+        let stands = |signal| Some((signal, holds(&state, signal)?));
+        along(signal, |signal| Some(is_of(&state, signal)?.0)).map_while(stands).find_map(|(signal, run)| {
+            if run.passed_over || run.came_to_nothing(signal) { return Some(Stale::Unpublished(signal.into())); }
+            let (source, of) = is_of(&state, signal)?;
+            let (now, owed) = (holds(&state, source), standing(&state, source, &[]) == Standing::Owed);
+            if now.is_none() && !owed { return Some(Stale::Sourceless { signal: signal.into(), source: source.clone() }); }
+            let other = owed || now.is_some_and(|now| Some(now.token.id) != of && !now.came_to_nothing(source));
+            (of.is_some() && other).then(|| Stale::Left { signal: signal.into(), source: source.clone() })
         })
     }
 
@@ -3410,8 +3417,54 @@ mod tests {
         drop(started);
         let unpublished=||Some(Stale::Unpublished("image".into()));
         assert_eq!(stale(),[unpublished(),unpublished(),None],"that came to nothing");
-        run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        let last=run_of(&plane,&schema,"camera",&["image"],0..1,false);
         assert_eq!(stale(),[left("occupied","image"),left("occupied","image"),None]);
+        // A run of its source is over with nothing of it published: making it anew would not help.
+        plane.seal(&last,json!({})).unwrap();
+        run_of(&plane,&schema,"camera",&["image"],0..0,true);
+        assert_eq!(stale(),[unpublished(),unpublished(),None]);
+    }
+
+    /// What something was made of can go, and its maker can be given a source that has yet to publish: what stands was made
+    /// before, whether anybody follows that or not, until there is something of it.
+    #[test]
+    fn what_has_nothing_to_be_made_of_is_known_to_be_of_an_earlier_run() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let make=|name:&str,source:&str,of:&Generation| {
+            let run=plane.begin_consuming(name,vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(of.id()),None).unwrap();
+            plane.commit(&run,&bundle(&schema,&[name],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            run
+        };
+        let without=|signal:&str,source:&str|Some(Stale::Sourceless {signal:signal.into(),source:source.into()});
+        let stale=||["level","shown"].map(|signal|plane.stale(signal));
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let level=make("level","image",&camera);
+        make("shown","level",&level);
+        assert_eq!(stale(),[None,None]);
+        plane.withdraw("camera").unwrap();
+        assert_eq!(stale(),[without("level","image"),without("level","image")]);
+        // Who follows it has nothing to make it of either; of what is to be made anew nothing is said.
+        let follower=follow_newest(&plane,"image");
+        follower.makes(["level".into()]);
+        assert_eq!(stale(),[without("level","image"),without("level","image")]);
+        let started=plane.starting(["image".into()]);
+        assert_eq!((stale(),plane.standing("level")),([None,Some(Stale::Left {signal:"shown".into(),source:"level".into()})],Standing::Owed));
+        drop(started);
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let hand=taken(&follower);
+        let level=make("level","image",&camera);
+        drop(hand);
+        make("shown","level",&level);
+        assert_eq!(stale(),[None,None]);
+        // Its maker is given another source, which is not there yet.
+        drop(follower);
+        let other=follow_newest(&plane,"other");
+        other.makes(["level".into()]);
+        assert_eq!(stale(),[without("level","other"),without("level","other")]);
+        // Of what does not stand itself there is nothing to say.
+        plane.withdraw("shown").unwrap();
+        assert_eq!(plane.stale("shown"),None);
     }
 
     /// Signals can come to be made of each other, by a panel between them given another: what stands of them is told all the same.

@@ -31,8 +31,8 @@ never repeat a Start, Fire or Apply on a guess. `batch` runs steps you have alre
 the first that did not come about.
 
 What you read is of the run started last. Asked before that has published anything, a read is answered once it has.
-When what it gives is of a run before all the same, the reply's `note` says so: the last ended without any, or a
-processor at rest made it of an earlier run of its source.
+When what it gives is of a run before all the same, the reply's `note` says so: the last ended without any, a
+processor at rest made it of an earlier run of its source, or there is nothing now of what it is made of.
 
 Which experiment. `list_experiments` names the programs that run on this computer of the ZLC your zlc-mcp belongs to:
 `experiment` (its number), `kind` (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`,
