@@ -6,9 +6,10 @@
 import { EditableCombo, Segmented, SpinBox, assign, checked, confirm, drawBadges, element, hidePopup, isShown, setChecked, setText, setTitle, showPopup, switchButton } from "../fluent/index.js";
 import type { FieldVM } from "./types.js";
 
-/** v2 confirm_pulse_discard: the one question Open, Clear all and a recorded pulse ask before the draft goes. */
-export const confirmPulseDiscard = (): Promise<boolean> =>
-  confirm("Unsaved Pulse", "Discard unsaved Pulse edits?", { confirmText: "Discard" });
+/** v2 confirm_pulse_discard: the one question Open, Clear all and a recorded pulse ask before the draft goes; Sync's
+ * comes from the editor, with what else it had to say. */
+export const confirmPulseDiscard = (text = "Discard unsaved Pulse edits?"): Promise<boolean> =>
+  confirm("Unsaved Pulse", text, { confirmText: "Discard" });
 
 export type PulseCommand = { action: string; [key: string]: unknown };
 export type Send = (command: PulseCommand, feedback?: string) => number;

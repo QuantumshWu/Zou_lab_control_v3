@@ -34,7 +34,7 @@ fn temp(name: &str) -> std::path::PathBuf {
 fn pulse(name: &str) -> (std::path::PathBuf, Editor) {
     let folder = temp(name);
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
-    assert!(editor.start_new_pulse());
+    editor.start_new_pulse().unwrap();
     edit(&mut editor, json!({"edit": "period_add", "before_item": null}));
     edit(&mut editor, json!({"edit": "period_add", "before_item": null}));
     let ids: Vec<String> = editor.state()["schedule"]["periods"].as_array().unwrap().iter().map(|p| p["period_id"].as_str().unwrap().to_owned()).collect();

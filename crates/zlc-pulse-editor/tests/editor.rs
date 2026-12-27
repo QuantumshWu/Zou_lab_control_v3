@@ -43,7 +43,17 @@ fn written(editor: &mut Editor, answer: zlc_pulse_editor::editor::Answer) -> zlc
     editor.written(writes, result, answer)
 }
 
+/// As the host does once a beat: the window is sent what there is to show.
+fn shown(editor: &mut Editor) -> Value {
+    let mut state = editor.state();
+    let sent = state.clone();
+    editor.recycle(&mut state);
+    sent
+}
+
+/// The operator's command, given in a window that has been sent all before it.
 fn command(editor: &mut Editor, action: &str, value: Value) -> Value {
+    shown(editor);
     let answer = editor.command(action, &args(value), true);
     let answer = written(editor, answer);
     settle(editor);
@@ -60,7 +70,7 @@ fn temp(name: &str) -> std::path::PathBuf {
 fn author_save_reopen_connect_fire_and_stop() {
     let folder = temp("flow");
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
-    assert!(editor.start_new_pulse());
+    editor.start_new_pulse().unwrap();
     let state = editor.state();
     assert_eq!(state["schedule"]["periods"].as_array().unwrap().len(), 2);
     assert_eq!(state["title"], "PulseGUI · untitled");
@@ -121,7 +131,7 @@ fn author_save_reopen_connect_fire_and_stop() {
 fn scan_table_hold_and_value_config() {
     let folder = temp("scan");
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
-    assert!(editor.start_new_pulse());
+    editor.start_new_pulse().unwrap();
     command(&mut editor, "pulse_edit", json!({"edit": "binding", "field_kind": "duration", "period_id": "period1", "scan": true, "source": "default"}));
     let table = folder.join("points.csv");
     std::fs::write(&table, "# a sweep\nduration:period1\n1000\n2000\n3000\n").unwrap();
@@ -166,7 +176,7 @@ fn scan_table_hold_and_value_config() {
 fn connected(name: &str) -> (std::path::PathBuf, Editor) {
     let folder = temp(name);
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
-    assert!(editor.start_new_pulse());
+    editor.start_new_pulse().unwrap();
     command(&mut editor, "pulse_connect", json!({"mode": "virtual"}));
     (folder, editor)
 }
@@ -253,6 +263,29 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     let (kind, text) = said(&mut editor);
     assert!(kind == "warning" && text.starts_with("The previous board was let go, but FIRE ") && text.contains(" may still play: ")
             && text.contains("the board did not go safe: ") && text.contains("STILL PLAYING"), "{kind} {text}");
+    // Whatever became of the connection asked for, and whoever asked: that is said after it.
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    for (elsewhere, then) in [(json!({"mode": "offline"}), "Disconnected; this editor is now edit only"),
+                              (json!({"mode": "remote", "endpoint": nobody}), "Cannot connect to remote ")] {
+        for operator in [true, false] {
+            line.safe_lost.store(false, std::sync::atomic::Ordering::SeqCst);
+            playing(&mut editor);
+            line.safe_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            shown(&mut editor);
+            editor.take_settled();
+            editor.command("pulse_connect", &args(elsewhere.clone()), operator).unwrap();
+            settle(&mut editor);
+            let (kind, text) = said(&mut editor);
+            let whole = |text: &str| text.starts_with("The previous board was let go, but FIRE ") && text.contains("STILL PLAYING and the board must be stopped another way. ");
+            assert!(kind == "warning" && whole(&text) && text.contains(then), "{elsewhere}: {kind} {text}");
+            let (_, answer) = editor.take_settled().pop().unwrap();
+            let warned = editor.facts()["last_warning"].as_str().unwrap().to_owned();
+            match answer {
+                Ok(answer) => assert!(answer["report"] == then && warned.contains("STILL PLAYING") && answer["last_warning"] == warned.as_str(), "{answer}"),
+                Err(why) => assert!(whole(&why) && why.contains(then) && why == warned, "{why}"),
+            }
+        }
+    }
     line.safe_lost.store(false, std::sync::atomic::Ordering::SeqCst);
     // The board of a server that goes away while it plays.
     playing(&mut editor);
@@ -267,6 +300,30 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     let (kind, text) = said(&mut editor);
     assert!(kind == "warning" && text.starts_with("The previous board was let go, but FIRE ") && text.contains(" could not be followed to its end and may still play: "), "{kind} {text}");
     assert_eq!(editor.state()["control"]["running"], json!(false), "the next one plays nothing");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// What the editor says stands until the window has been sent it, whatever is said next; a client's command leaves it as it is.
+#[test]
+fn nothing_said_is_lost_by_what_is_said_next() {
+    let folder = temp("said");
+    let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
+    editor.start_new_pulse().unwrap();
+    let wrong = args(json!({"edit": "period_remove", "period_id": "none"}));
+    let message = |editor: &mut Editor| shown(editor)["message"].clone();
+    editor.warn("The board was let go");
+    assert_eq!(editor.command("pulse_edit", &wrong, false).unwrap_err(), "this pulse has no period 'none'");
+    for _ in 0..2 { editor.command("pulse_edit", &wrong, true).unwrap_err(); }
+    assert_eq!(message(&mut editor), json!({"id": 3, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."}));
+    // Shown: a new one stands alone, a confirmation as what it is.
+    command(&mut editor, "pulse_save", json!({"path": folder.join("one.json").display().to_string()}));
+    assert_eq!(message(&mut editor), json!({"id": 4, "kind": "info", "text": "Saved one.json."}));
+    // It is saved once its file is written; one that cannot be is not said to be.
+    let answer = editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true);
+    assert_eq!(message(&mut editor)["id"], 4, "nothing yet");
+    let writes = editor.take_writes().unwrap();
+    assert_eq!(editor.written(writes, Err("the disk is full".into()), answer).unwrap_err(), "Cannot save: the disk is full");
+    assert_eq!(message(&mut editor), json!({"id": 5, "kind": "warning", "text": "Cannot save: the disk is full."}));
     let _ = std::fs::remove_dir_all(&folder);
 }
 

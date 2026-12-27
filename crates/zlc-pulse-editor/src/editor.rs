@@ -40,10 +40,6 @@ pub const CONNECTION_VIRTUAL: &str = "virtual";
 pub const CONNECTION_REMOTE: &str = "remote";
 pub const CONNECTION_OFFLINE: &str = "offline";
 pub const CONNECTION_GIVEN: &str = "given";
-/// The message kind of Sync's question before the board's pulse replaces
-/// unsaved work (v2 confirm_pulse_discard): the window asks it, and a yes is
-/// `pulse_sync {discard_changes: true}`.
-pub const SYNC_DISCARD: &str = "sync_discard";
 pub use zlc_pulse::codec::{CONFIG_VALUES_DIRECTORY, CURRENT_CONFIG_VALUES};
 
 /// The deployed board as this computer's files describe it: what a pulse is
@@ -65,9 +61,25 @@ impl Deployed {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EditorState { pub sequence: Option<Arc<Sequence>>, pub section: EditorSection }
 
-/// One sentence for the operator: a refusal (`warning`) or a confirmation (`info`).
+/// What is said to the operator, from the least to what waits for an answer: a message is the greatest of what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Saying {
+    /// A confirmation.
+    Info,
+    /// A refusal, or what the editor or the board let go.
+    Warning,
+    /// Sync's question before the board's pulse replaces unsaved work (v2 confirm_pulse_discard): the window asks it, and
+    /// a yes is `pulse_sync {discard_changes: true}`.
+    SyncDiscard,
+}
+
+impl Saying {
+    fn name(self) -> &'static str { match self { Saying::Info => "info", Saying::Warning => "warning", Saying::SyncDiscard => "sync_discard" } }
+}
+
+/// What the window shows the operator in a dialog, once (by its `id`): a sentence, or several said before it was sent.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Message { pub id: u64, pub kind: &'static str, pub text: String }
+pub struct Message { pub id: u64, pub kind: Saying, pub text: String }
 
 /// What a command answered (for a remote caller) beside the state it left.
 pub type Answer = std::result::Result<Value, String>;
@@ -113,6 +125,9 @@ pub struct Editor {
     // ---- words
     pub(crate) message: Option<Message>,
     pub(crate) messages: u64,
+    /// The last message a window was sent (`recycle`).
+    sent: u64,
+    /// All that was warned of since the last command.
     pub last_warning: String,
     pub(crate) summary_note: Option<String>,
     pub(crate) jobs: Vec<Job>,
@@ -133,11 +148,11 @@ pub struct Editor {
 }
 
 /// What says which drafts are saved where: a command that writes files changes it at once, and it
-/// is put back when they cannot be written.
+/// is put back when they cannot be written. `then`: what the command says of them once they are.
 struct Marks {
     saved: EditorState, path: String, config_path: String, config_saved_rows: Vec<[String; 3]>, config_loaded_path: String,
     config_loaded_values: ConfigValues, config_read_error: String, subpulse_saved: Option<Subpulse>, subpulse_path: String,
-    instance_saved: BTreeMap<String, Subpulse>, summary_note: Option<String>,
+    instance_saved: BTreeMap<String, Subpulse>, then: Option<Box<dyn FnOnce(&mut Editor) + Send>>,
     board_config: Option<(ConfigValues, String, Option<PathBuf>)>, operator: bool,
 }
 
@@ -179,7 +194,7 @@ impl Editor {
             component_context: String::new(), selected_subpulse: String::new(), subpulse_draft: None, subpulse_saved: None, instance_saved: BTreeMap::new(),
             subpulse_path: String::new(), subpulse_visible: None, scan_progress: (String::new(), "task"), scan_running: false,
             target_feedback: (String::new(), "idle"), target_feedback_at: 0, include_off: false, pinned_size: None, selectors: true, page: "Edit".into(),
-            preview_status: (String::new(), "task"), message: None, messages: 0, last_warning: String::new(), summary_note: None,
+            preview_status: (String::new(), "task"), message: None, messages: 0, sent: 0, last_warning: String::new(), summary_note: None,
             jobs: Vec::new(), begun: None, settled: Vec::new(), operator: false, cards: Default::default(), resolution: Default::default(), writes: Vec::new(), marks: None,
         }
     }
@@ -218,10 +233,21 @@ impl Editor {
                 config_saved_rows: self.config_saved_rows.clone(), config_loaded_path: self.config_loaded_path.clone(),
                 config_loaded_values: self.config_loaded_values.clone(), config_read_error: self.config_read_error.clone(),
                 subpulse_saved: self.subpulse_saved.clone(), subpulse_path: self.subpulse_path.clone(), instance_saved: self.instance_saved.clone(),
-                summary_note: self.summary_note.clone(), board_config: self.link.board.as_ref().map(|board| board.config().held()),
+                then: None, board_config: self.link.board.as_ref().map(|board| board.config().held()),
                 operator: self.operator });
         }
         self.writes.push((path.to_path_buf(), bytes));
+    }
+
+    /// What this command says of the files it writes (`write`), said once they are on the disk.
+    fn once_written(&mut self, then: impl FnOnce(&mut Editor) + Send + 'static) {
+        if let Some(marks) = &mut self.marks { marks.then = Some(Box::new(then)); }
+    }
+
+    /// v2 save_pulse: a document saved is said to the operator (a dialog), else left in the summary.
+    fn once_saved(&mut self, target: &Path, what: &str) {
+        let (said, operator) = (format!("{what} {}", target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into())), self.operator);
+        self.once_written(move |editor| if operator { editor.done(said) } else { editor.summary_note = Some(said) });
     }
 
     /// The files the last command wrote, if it wrote any.
@@ -236,16 +262,17 @@ impl Editor {
     pub fn written(&mut self, writes: Writes, result: std::result::Result<(), String>, answer: Answer) -> Answer {
         // Whatever the pages showed of those files is worked out again.
         self.revision += 1;
-        let Err(error) = result else { return answer };
+        let Err(error) = result else {
+            if let Some(then) = writes.marks.then { then(self); }
+            return answer;
+        };
         let Marks { saved, path, config_path, config_saved_rows, config_loaded_path, config_loaded_values, config_read_error,
-                    subpulse_saved, subpulse_path, instance_saved, summary_note, board_config, .. } = writes.marks;
+                    subpulse_saved, subpulse_path, instance_saved, board_config, .. } = writes.marks;
         (self.saved, self.path, self.config_path, self.config_saved_rows, self.config_loaded_path) = (saved, path, config_path, config_saved_rows, config_loaded_path);
         (self.config_loaded_values, self.config_read_error, self.subpulse_saved, self.subpulse_path) = (config_loaded_values, config_read_error, subpulse_saved, subpulse_path);
-        (self.instance_saved, self.summary_note) = (instance_saved, summary_note);
+        self.instance_saved = instance_saved;
         if let (Some(board), Some(held)) = (&self.link.board, board_config) { board.config().restore(held); }
-        let message = format!("Cannot save: {error}");
-        if writes.operator { self.warn(message.clone()); } else { self.last_warning = message.clone(); }
-        Err(message)
+        Err(self.refused(writes.operator, format!("Cannot save: {error}")))
     }
 
     /// Subpulse files changed on the disk: what the pages show of them is worked out again.
@@ -277,23 +304,62 @@ impl Editor {
     pub fn state_folder(&self) -> String { self.save_folder().display().to_string() }
 
     // ------------------------------------------------------------- words
+    /// Say `text` to the operator. The window takes what there is once a beat: a message it has not been sent is said
+    /// with this one, never lost by it; the same said twice is said once.
+    fn say(&mut self, kind: Saying, text: &str) {
+        let unsent = self.message.take().filter(|message| message.id > self.sent);
+        self.messages += 1;
+        let text = sentence(text);
+        let (kind, text) = match unsent {
+            Some(before) if before.text.ends_with(&text) => (before.kind.max(kind), before.text),
+            Some(before) => (before.kind.max(kind), format!("{} {text}", before.text)),
+            None => (kind, text),
+        };
+        self.message = Some(Message { id: self.messages, kind, text });
+    }
+
     pub fn warn(&mut self, text: impl Into<String>) {
         let text = text.into();
-        self.last_warning = text.clone();
-        self.messages += 1;
-        self.message = Some(Message { id: self.messages, kind: "warning", text: sentence(&text) });
+        self.warned(&text);
+        self.say(Saying::Warning, &text);
     }
 
-    /// Sync's question (`SYNC_DISCARD`), for the window to ask.
-    pub(crate) fn ask_sync_discard(&mut self) {
-        self.messages += 1;
-        self.message = Some(Message { id: self.messages, kind: SYNC_DISCARD, text: "Discard unsaved Pulse edits?".into() });
+    /// Sync's question, for the window to ask.
+    pub(crate) fn ask_sync_discard(&mut self) { self.say(Saying::SyncDiscard, "Discard unsaved Pulse edits?"); }
+
+    pub(crate) fn done(&mut self, text: impl Into<String>) { self.say(Saying::Info, &text.into()); }
+
+    /// One more thing warned of since the last command.
+    fn warned(&mut self, text: &str) {
+        if !self.last_warning.is_empty() { self.last_warning = sentence(&self.last_warning) + " "; }
+        self.last_warning += text;
     }
 
-    pub(crate) fn done(&mut self, text: impl Into<String>) {
-        self.messages += 1;
-        self.message = Some(Message { id: self.messages, kind: "info", text: sentence(&text.into()) });
+    /// Something did not come about: the operator is told in the window, a client by its answer. What is answered: why,
+    /// after what else was warned of since the command.
+    fn refused(&mut self, operator: bool, why: String) -> String {
+        if operator { self.warn(why); } else { self.warned(&why); }
+        self.last_warning.clone()
     }
+
+    /// `answer` for whoever asked and sees no window: with what was warned of since the command, which the window shows
+    /// the operator.
+    fn told(&self, mut answer: Value) -> Value {
+        if let (Some(told), false) = (answer.as_object_mut(), self.last_warning.is_empty()) { told.insert("last_warning".into(), json!(self.last_warning)); }
+        answer
+    }
+
+    /// What a command set going came out: its answer.
+    pub(crate) fn settle(&mut self, going: Going, came: Answer) {
+        let came = came.map(|answer| self.told(answer));
+        self.settled.push((going, came));
+    }
+
+    /// What was set going did not come about: the window is told, and whoever asked for it.
+    pub(crate) fn refuse(&mut self, why: String) -> Answer { Err(self.refused(true, why)) }
+
+    /// It came about, in a sentence: likewise.
+    pub(crate) fn report(&mut self, said: String) -> Answer { self.done(said.clone()); Ok(json!({"report": said})) }
 
     // ------------------------------------------------------------- state
     /// Replace authoring atomically (`_accept_state`).
@@ -413,25 +479,20 @@ impl Editor {
 
     // ------------------------------------------------------------- documents
     /// `start_new_pulse`: on the board this bench has. Nothing in it is anybody's work yet: it is unsaved once it is edited.
-    pub fn start_new_pulse(&mut self) -> bool {
+    pub fn start_new_pulse(&mut self) -> std::result::Result<(), String> {
         let target = self.link.board_target.clone().or_else(|| self.deployed.as_ref().map(|d| d.target.clone()));
         let step = self.link.board_step_ns.or_else(|| self.compiler_target().ok().map(|(_, clock)| 1e9 / clock));
-        let candidate = match (target, step) {
+        let sequence = match (target, step) {
             (Some(target), Some(step)) => new_pulse(target, step),
             _ => Err(Error::new(Kind::Runtime, "no streamer config was found, so the deployed board is unknown")),
-        };
-        match candidate {
-            Ok(sequence) => {
-                self.accept_state(EditorState { sequence: Some(Arc::new(sequence)), section: EditorSection::default() });
-                self.saved = self.state.clone();
-                self.path.clear();
-                self.component_context.clear();
-                self.selected_subpulse.clear();
-                self.instance_saved.clear();
-                true
-            }
-            Err(error) => { self.warn(format!("Cannot start a pulse for this board: {error}")); false }
-        }
+        }.map_err(|error| format!("Cannot start a pulse for this board: {error}"))?;
+        self.accept_state(EditorState { sequence: Some(Arc::new(sequence)), section: EditorSection::default() });
+        self.saved = self.state.clone();
+        self.path.clear();
+        self.component_context.clear();
+        self.selected_subpulse.clear();
+        self.instance_saved.clear();
+        Ok(())
     }
 
     /// `open_pulse(path)`.
@@ -490,9 +551,7 @@ impl Editor {
         self.write(&target, document_to_tree(&sequence, &self.state.section).readable().into_bytes());
         self.path = target.display().to_string();
         self.saved = self.state.clone();
-        // v2 save_pulse: said to the operator (a dialog), else left in the summary.
-        let said = format!("Saved {}", target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into()));
-        if self.operator { self.done(said); } else { self.summary_note = Some(said); }
+        self.once_saved(&target, "Saved");
         Ok(json!({"path": self.path}))
     }
 
@@ -692,7 +751,7 @@ impl Editor {
             _ => {
                 let (action, positional) = control_edit_arguments(&edit, args).map_err(|e| e.message)?;
                 if (action == "insert_period") && self.state.sequence.is_none() {
-                    return if self.start_new_pulse() { Ok(Value::Null) } else { Err(self.last_warning.clone()) };
+                    return self.start_new_pulse().map(|()| Value::Null);
                 }
                 if action == "insert_spacer" && self.state.sequence.is_none() { return Err("Add a period first: a spacer is time between periods".into()); }
                 let positional = if action == "reorder_items" { vec![self.authored_items(&positional[0])?] } else { positional };
@@ -1071,8 +1130,7 @@ impl Editor {
                         }
                     }
                 }
-                let said = format!("Saved Subpulse {}", target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into()));
-                if self.operator { self.done(said); } else { self.summary_note = Some(said); }
+                self.once_saved(&target, "Saved Subpulse");
             }
             "insert" | "insert_file" => {
                 let (fragment, chosen) = if action == "insert_file" {
@@ -1306,7 +1364,8 @@ impl Editor {
                 };
                 let bytes = crate::tables::named_npy(&self.state.section.scan_fields, &self.state.section.scan_rows);
                 self.write(&path, bytes);
-                self.say_scan(format!("Saved {}", path.display()), "task");
+                let said = format!("Saved {}", path.display());
+                self.once_written(move |editor| editor.say_scan(said, "task"));
                 Ok(json!({"path": path.display().to_string()}))
             }
             "clear" => {
@@ -1345,11 +1404,11 @@ impl Editor {
             Ok(None) => Err("The scan program did not assign scan_table".to_owned()),
             Ok(Some(table)) => self.take_table(&table, fields, Some(source), "while generating the table. Generate it again.").map_err(|e| e.message),
         };
-        match &outcome {
-            Ok(count) => self.say_scan(format!("{} ready", counted(*count, "scan point")), "task"),
-            Err(message) => { self.say_scan(message.clone(), "error"); self.warn(message.clone()); }
-        }
-        self.settled.push((Going::Program, outcome.map(|count| json!({"points": count}))));
+        let came = match outcome {
+            Ok(count) => { self.say_scan(format!("{} ready", counted(count, "scan point")), "task"); Ok(json!({"points": count})) }
+            Err(why) => { self.say_scan(why.clone(), "error"); self.refuse(why) }
+        };
+        self.settle(Going::Program, came);
     }
 
     // ------------------------------------------------------------- Preview settings
@@ -1611,7 +1670,7 @@ impl Editor {
             "revision": self.revision, "path": self.path, "dirty": self.dirty(), "page": self.page,
             "title": format!("PulseGUI{SEPARATOR}{}", self.state.sequence.as_ref().map_or("no pulse", |s| s.name.as_str())),
             "summary": summary, "status": status, "dot": word, "busy": self.link.busy, "stopping": self.link.stopping,
-            "message": self.message.as_ref().map(|m| json!({"id": m.id, "kind": m.kind, "text": m.text})),
+            "message": self.message.as_ref().map(|m| json!({"id": m.id, "kind": m.kind.name(), "text": m.text})),
             "last_warning": self.last_warning,
             "has_pulse": self.state.sequence.is_some(),
             "preview": {"include_off": self.include_off, "size": self.pinned_size, "selectors": self.selectors,
@@ -1626,9 +1685,10 @@ impl Editor {
             ("subpulse", self.subpulse_page()), ("target", self.target_page()), ("board", self.link.state.to_json())])
     }
 
-    /// The schedule cards of the state last made, once it is sent: the next
-    /// state takes back each one that is unchanged.
+    /// A state made is sent: its message is told, and its schedule cards come
+    /// back for the next state, which takes each one that is unchanged.
     pub fn recycle(&mut self, state: &mut Value) {
+        if let Some(told) = state.pointer("/message/id").and_then(Value::as_u64) { self.sent = told; }
         let cards = state.get_mut("schedule").and_then(|schedule| schedule.get_mut("periods")).map(Value::take);
         if let Some(Value::Array(cards)) = cards { self.cards.get_mut().recycle(cards); }
     }
@@ -1712,33 +1772,22 @@ impl Editor {
         state
     }
 
-    /// What a client's command came to: what it answers, or else what it changed of [`Editor::control_state`]; and what
-    /// the editor warned of, which the operator would be told in the window.
-    fn came_to(&self, answer: Value, before: &Value) -> Value {
-        let mut told = if answer.is_null() { news(before, &self.control_state()) } else { answer };
-        if let (Some(told), false) = (told.as_object_mut(), self.last_warning.is_empty()) { told.insert("last_warning".into(), json!(self.last_warning)); }
-        told
-    }
-
     /// One `pulse_*` command, whoever sent it. A refusal the operator caused
     /// is said in the window; a remote caller gets it as its answer only.
+    /// A client's command without an answer of its own answers what it
+    /// changed of [`Editor::control_state`].
     pub fn command(&mut self, action: &str, args: &Map<String, Value>, operator: bool) -> Answer {
         self.begun = None;
         self.last_warning.clear();
         self.summary_note = None;
-        let before = (!operator).then(|| self.control_state());
-        let shown = self.message.as_ref().map(|m| m.id);
+        let before = (!operator).then(|| (self.control_state(), self.message.clone(), self.messages));
         self.operator = operator;
-        let result = self.dispatch(action, args);
+        let result = self.dispatch(action, args).map_err(|why| self.refused(operator, why));
         self.operator = false;
-        if let Err(message) = &result {
-            if operator { self.warn(message.clone()); } else { self.last_warning = message.clone(); }
-        }
-        if !operator && self.message.as_ref().map(|m| m.id) != shown {
-            // What a remote command made the editor say is its answer, not the operator's dialog.
-            if let Some(message) = self.message.take() { self.messages = message.id; }
-        }
-        match before { Some(before) => result.map(|answer| self.came_to(answer, &before)), None => result }
+        let Some((before, message, messages)) = before else { return result };
+        // What a client's command made the editor say is its answer, not the operator's dialog.
+        (self.message, self.messages) = (message, messages);
+        result.map(|answer| self.told(if answer.is_null() { news(&before, &self.control_state()) } else { answer }))
     }
 
     fn dispatch(&mut self, action: &str, args: &Map<String, Value>) -> Answer {
@@ -1753,7 +1802,7 @@ impl Editor {
                 if self.dirty() && !flag(args, "discard_changes") {
                     return Err("Pulse has unsaved changes; save it or explicitly pass discard_changes=true to replace the draft".into());
                 }
-                if self.start_new_pulse() { Ok(Value::Null) } else { Err(self.last_warning.clone()) }
+                self.start_new_pulse().map(|()| Value::Null)
             }
             "pulse_clear" => self.clear_all(flag(args, "discard_changes")),
             "pulse_edit" => self.pulse_edit(args),

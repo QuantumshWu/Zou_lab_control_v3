@@ -291,15 +291,6 @@ impl Editor {
     /// How what was set going came out, since this was last asked.
     pub fn take_settled(&mut self) -> Vec<(Going, Answer)> { std::mem::take(&mut self.settled) }
 
-    /// A board command came out.
-    fn settle(&mut self, operation: u64, came: Answer) { self.settled.push((Going::Board(operation), came)); }
-
-    /// Something did not come about: the window is told, and whoever asked for it.
-    fn refuse(&mut self, why: String) -> Answer { self.warn(why.clone()); Err(why) }
-
-    /// Something came about, in a sentence: likewise.
-    fn report(&mut self, said: String) -> Answer { self.done(said.clone()); Ok(json!({"report": said})) }
-
     /// Whether the attached board changed since the last call (the host
     /// moves Stop all's SAFE action with it), and the board now.
     pub fn take_board_change(&mut self) -> Option<Option<Arc<Board>>> {
@@ -315,6 +306,7 @@ impl Editor {
     pub fn set_claimed_by(&mut self, run: Option<String>) -> bool { std::mem::replace(&mut self.link.claimed_by, run) != self.link.claimed_by }
 
     // ------------------------------------------------------------- the attached board
+    /// `board` is this editor's now: the open pulse is put on it, or a new one started for it.
     fn adopt(&mut self, board: Arc<Board>, state: BoardState, mode: &str, endpoint: &str) {
         let description = board.description().clone();
         let name = board.name().to_owned();
@@ -328,6 +320,7 @@ impl Editor {
         if self.state.sequence.is_none() {
             self.link.board_target = Some(description.target.clone());
             self.link.board_step_ns = Some(description.time_step_ns());
+            if let Err(why) = self.start_new_pulse() { self.warn(why); }
         } else {
             self.align_sequence_to(&description);
         }
@@ -351,7 +344,6 @@ impl Editor {
 
     /// The apparatus opened its sequencer device: the session's board.
     pub fn attach_given(&mut self, board: Arc<Board>, label: &str) {
-        let had_sequence = self.state.sequence.is_some();
         if let Some(old) = self.link.board.take() && self.link.locked.is_none() && let Some(left) = let_go(&old) { self.warn(left); }
         self.link.locked = Some(label.to_owned());
         // v2 PE:1306: the session's board brings its own Config (the device row's file), which this editor shows as loaded.
@@ -364,7 +356,6 @@ impl Editor {
         }
         let state = BoardState::of(&board);
         self.adopt(board, state, CONNECTION_GIVEN, "");
-        if !had_sequence { self.start_new_pulse(); }
     }
 
     /// The apparatus closed it: the editor is offline again.
@@ -419,7 +410,6 @@ impl Editor {
 
     /// `request_fire`: On Pulse.
     pub fn fire(&mut self) -> Result<Value, String> {
-        self.last_warning.clear();
         self.device_available()?;
         if self.state.sequence.is_none() { return Err("No pulse is open".into()); }
         let board = self.require_board()?;
@@ -481,7 +471,6 @@ impl Editor {
     /// command. A run holding the board refuses it, as v2's device use did:
     /// its node is stopped instead, and its own Stop makes the board safe.
     pub fn stop(&mut self) -> Result<Value, String> {
-        self.last_warning.clear();
         if self.link.stopping { self.begun = Some(Going::Board(self.link.operation)); return Ok(json!({"accepted": true})); }
         let board = self.require_board()?;
         self.supersede();
@@ -620,7 +609,6 @@ impl Editor {
                 // hung up and the new one dialled, and only this takes the one and drops the other.
                 self.command_delivered(operation);
                 if let Some(left) = released { self.warn(left); }
-                let had_sequence = self.state.sequence.is_some();
                 self.forget();
                 let came = match result {
                     Ok(None) => {
@@ -632,7 +620,6 @@ impl Editor {
                     }
                     Ok(Some((board, state))) => {
                         self.adopt(board, state, &mode, &endpoint);
-                        if !had_sequence { self.start_new_pulse(); }
                         Ok(json!({"report": self.link.status}))
                     }
                     Err(error) => {
@@ -644,13 +631,13 @@ impl Editor {
                         self.refuse(format!("Cannot connect to {name}: {error}"))
                     }
                 };
-                self.settle(operation, came);
+                self.settle(Going::Board(operation), came);
                 self.deliver_deferred_stop();
             }
             Outcome::Drove { operation, drive, revision, result, state, source, rows, finite } => {
                 self.command_delivered(operation);
                 // A superseded gesture left the board SAFE; what superseded it reports the board.
-                if operation != self.link.operation { self.settle(operation, Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
+                if operation != self.link.operation { self.settle(Going::Board(operation), Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
                 if let Ok(Some(command_id)) = result { self.link.fired = Some(command_id); }
                 self.adopt_board_state(state.clone());
                 // v2: what the board reports holding IS what this revision plays -- its Config
@@ -683,7 +670,7 @@ impl Editor {
                         self.refuse(format!("Cannot hold scan point {}: {error}", held + 1))
                     }
                 };
-                self.settle(operation, came);
+                self.settle(Going::Board(operation), came);
             }
             Outcome::Stopped { result, state, board } => {
                 // Heard after the command it superseded, which may yet change the board (v2).
@@ -703,17 +690,17 @@ impl Editor {
                     if here { self.summary_note = Some(message.clone()); self.refuse(message) } else { Err(message) }
                 };
                 // No command is taken while a Stop goes on: the latest is the Stop.
-                self.settle(self.link.operation, came);
+                self.settle(Going::Board(self.link.operation), came);
             }
             Outcome::Synced { operation, discard, operator, result } => {
                 self.command_delivered(operation);
                 // v2: a superseded Sync is not delivered; what superseded it reports the board.
-                if operation != self.link.operation { self.settle(operation, Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
+                if operation != self.link.operation { self.settle(Going::Board(operation), Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
                 let came = match result {
                     Err(error) => self.refuse(format!("Cannot sync from the board: {error}")),
                     Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator) }
                 };
-                self.settle(operation, came);
+                self.settle(Going::Board(operation), came);
             }
             Outcome::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
         }

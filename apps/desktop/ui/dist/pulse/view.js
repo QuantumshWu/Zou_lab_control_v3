@@ -92,7 +92,7 @@ export class PulseEditorView {
             this.shownMessage = pulse.message.id;
             // v2 Sync: replacing unsaved work with the board's pulse asks first, then syncs again.
             if (pulse.message.kind === "sync_discard") {
-                void confirmPulseDiscard().then(discard => { if (discard)
+                void confirmPulseDiscard(pulse.message.text).then(discard => { if (discard)
                     this.send({ action: "pulse_sync", discard_changes: true }, "Syncing…"); });
             }
             else
