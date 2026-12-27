@@ -21,11 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rayon::prelude::*;
+use zlc_core::schema::DomainRole;
 
 use serde_json::{json, Map, Value as Json};
 
 use crate::configuration::controls::{describe_panel, plot_kinds};
-use crate::configuration::data_contract::{schema_structure, PlotSchema};
+use crate::configuration::data_contract::{schema_structure, PlotSchema, PRIMARY_INDEX};
 use crate::configuration::error::{PlotError, Result};
 use crate::configuration::ordered::OrderedMap;
 use crate::configuration::resolve::{InteractionUpdates, ResolvedConfiguration};
@@ -360,8 +361,13 @@ impl<R: DocumentRead> FigureDocument<R> {
             let schema = PlotSchema::new(read.source().schema.clone());
             let mut structure = schema_structure(&schema);
             if let Some(counts) = &read.source().repeat_counts {
-                structure[0] = read.source().schema.domain(zlc_core::schema::DomainRole::Repeat).axes().iter().zip(counts)
+                structure[0] = read.source().schema.domain(DomainRole::Repeat).axes().iter().zip(counts)
                     .filter(|(axis, _)| axis.coordinate_of().is_none()).map(|(axis, count)| (axis.name().to_owned(), *count)).collect();
+            }
+            // v2 counts a history by the shots it holds: its window fills as they arrive.
+            if let Some(held) = read.source().events_held() {
+                structure[1] = read.source().schema.domain(DomainRole::Point).axes().iter().filter(|axis| axis.coordinate_of().is_none())
+                    .map(|axis| (axis.name().to_owned(), if axis.role() == PRIMARY_INDEX { held } else { axis.len() })).collect();
             }
             Json::Array(structure.iter().map(|group| Json::Array(group.iter().map(|(name, size)| json!([name, size])).collect())).collect())
         });

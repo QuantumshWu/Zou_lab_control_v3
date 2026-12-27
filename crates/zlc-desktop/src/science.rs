@@ -99,9 +99,7 @@ struct Document { figure: FigureDocument<HostRead>, reads: BTreeMap<(Arc<str>,us
 
 pub struct Science { documents: BTreeMap<u32, Document>, services: SessionServices, current: u32,
     derivatives: Derivations, derivative_errors:BTreeMap<String,String>, overlays:LiveOverlays, overlay_errors:BTreeMap<String,String>,
-    pending:Option<PendingEffects>, report:Arc<dyn Fn(String)+Send+Sync>, selected:Arc<dyn Fn(SelectionNote)+Send+Sync>,
-    /// Each history panel's shots held at its last read.
-    held:BTreeMap<String,usize> }
+    pending:Option<PendingEffects>, report:Arc<dyn Fn(String)+Send+Sync>, selected:Arc<dyn Fn(SelectionNote)+Send+Sync> }
 
 impl Science {
     pub fn new(runtime: Runtime, report: Arc<dyn Fn(String)+Send+Sync>, notify:Arc<dyn Fn()+Send+Sync>, selected:Arc<dyn Fn(SelectionNote)+Send+Sync>) -> Self {
@@ -109,7 +107,7 @@ impl Science {
             defaults: Arc::new(Defaults::default()), registry: None, interaction: InteractionDefaults::default() };
         Self { documents: BTreeMap::new(), services, current: 0,
             derivatives: Derivations::new(runtime,report.clone(),notify), derivative_errors: BTreeMap::new(), overlays: LiveOverlays::default(),
-            overlay_errors: BTreeMap::new(), pending: None, report, selected, held: BTreeMap::new() }
+            overlay_errors: BTreeMap::new(), pending: None, report, selected }
     }
 
     pub(crate) fn open(&self, path: &str) -> Result<DecodedArchive,String> {
@@ -236,14 +234,8 @@ impl Science {
             command["inputs"] = json!(inputs);
         }
         drop(binding_span);
-        // v2 counts a history by the shots it holds (its window fills as they arrive);
-        // a panel inside its update interval keeps the read it shows.
-        let kept: BTreeSet<&str> = command["held"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        for (panel,read) in reads.iter().filter(|(panel, _)| !kept.contains(panel.as_str())) {
-            if let ReadKind::Window(window) = read.read.kind() { self.held.insert(panel.clone(), window.entries().len()); }
-        }
         let publisher=self.derivatives.publisher(job.authorities.clone());
-        let mut execution = {
+        let execution = {
             let _scientific = crate::trace::span("science.execute",||json!({"job":job.ticket}));
             self.documents.get_mut(&at).expect("made").figure.execute(&command.to_string(), reads, Some(&publisher), overlays).map_err(|error|error_text(&error))?
         };
@@ -255,12 +247,6 @@ impl Science {
                 else {groups.push((roots,vec![panel.clone()]));}
             }
             outcome.cohorts=groups.into_iter().map(|(_,members)|members).collect();
-        }
-        for item in execution.state["panels"].as_array_mut().into_iter().flatten() {
-            let Some(count) = item["id"].as_str().and_then(|id| self.held.get(id)) else { continue };
-            for axis in item["structure"][1].as_array_mut().into_iter().flatten() {
-                if axis[0] == "source index" { axis[1] = json!(count); }
-            }
         }
         for (panel,read) in &execution.presented {
             crate::trace::point("job.presented_source",||json!({"job":job.ticket,"panel":panel,"source":crate::trace::key(read.read.key())}));

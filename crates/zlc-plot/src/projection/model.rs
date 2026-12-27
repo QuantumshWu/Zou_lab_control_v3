@@ -521,6 +521,13 @@ fn event_block(read: &Read) -> &Arc<DataBlock> {
 }
 
 impl Source {
+    /// How many events a history window holds: its axis spans the whole window from the start, filled or not.
+    pub fn events_held(&self) -> Option<usize> {
+        let SourceData::Segments(placed) = &self.data else { return None };
+        let window = self.schema.domain(DomainRole::Point).axes().iter().find(|axis| axis.role() == PRIMARY_INDEX)?.len();
+        let rows = |schema: &DatasetSchema| schema.domain(DomainRole::Repeat).size() * schema.domain(DomainRole::Point).size();
+        (placed.iter().map(|(_, block)| rows(block.schema())).sum::<usize>() * window).checked_div(rows(&self.schema))
+    }
     /// A runtime read with nothing carried: what `Snapshot::from_read`
     /// carries over, converted afresh (the reference the carry is held to).
     pub fn from_read(read: &Read) -> Result<Self, ProjectionError> {
