@@ -169,12 +169,15 @@ pub fn parameters(command: &Value) -> Value {
 /// A pending remote command. `panel`: the one its reply tells of, which it names or makes (`makes`); a Figure opened
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
 /// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of. `jobs`: its jobs for
-/// the scientific worker that are not done yet, with all they make; `answer`: what it is told once they are.
-struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32>, jobs: u32, answer: Option<Result<ToolOutput, String>> }
+/// the scientific worker that are not done yet, with all they make; `answer`: what it is told once they are. `change`:
+/// what it changes once it is done.
+struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32>, jobs: u32, answer: Option<Result<ToolOutput, String>>,
+                 change: Option<Value> }
 
-/// What clients have asked and are still to be answered, by request; and which of it was refused, for the end of the turn.
+/// What clients have asked and are still to be answered, by request; and for the end of the turn, which of it was refused
+/// and what the last of it that was done has changed.
 #[derive(Default)]
-pub struct Asked { waiting: BTreeMap<u64, Pending>, pub refused: BTreeSet<u64> }
+pub struct Asked { waiting: BTreeMap<u64, Pending>, pub refused: BTreeSet<u64>, pub changed: Option<Value> }
 
 impl Asked {
     pub fn ask(&mut self, request: u64, call: &RemoteCall) { self.waiting.insert(request, pending(call)); }
@@ -202,6 +205,11 @@ pub fn of_client(request: &Value) -> Option<u64> { request.as_u64().filter(|requ
 /// The command, if it is a client's, makes `panel`: that one its reply tells of.
 pub fn makes(asked: &mut Asked, command: &Value, panel: &str) {
     if let Some(pending) = asked.of(command) { pending.panel = Some(panel.to_owned()); }
+}
+
+/// What the command, if it is a client's, changes once it is done.
+pub fn changes(asked: &mut Asked, command: &Value, change: Value) {
+    if let Some(pending) = asked.of(command) { pending.change = Some(change); }
 }
 
 /// A job of the command goes to the scientific worker: if it is a client's, it is answered once all that makes is made.
@@ -321,7 +329,7 @@ fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
-        save: call.name == "save", viewer: None, jobs: 0, answer: None }
+        save: call.name == "save", viewer: None, jobs: 0, answer: None, change: None }
 }
 
 /// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries. Its first answer
@@ -330,7 +338,8 @@ pub fn settle(accepted: &Value, asked: &mut Asked) {
     let Some(request) = accepted["request"].as_u64() else { return };
     let Some(entry) = asked.waiting.get_mut(&request) else { return };
     let answer = answer(entry, accepted);
-    if answer.is_err() { asked.refused.insert(request); }
+    let change = entry.change.take();
+    if answer.is_err() { asked.refused.insert(request); } else if change.is_some() { asked.changed = change; }
     if answer.is_err() || entry.answer.is_none() { entry.answer = Some(answer); }
     asked.give(request);
 }
@@ -794,6 +803,23 @@ mod tests {
         asked.made(5, Some("panel-1/roi: ValueError: no pixels".into()));
         assert_eq!(half.try_recv().unwrap().unwrap_err(), "The panel is as asked, but not all it makes is there: panel-1/roi: ValueError: no pixels");
         assert_eq!((asked.waiting.len(), asked.refused.iter().copied().collect::<Vec<_>>()), (0, vec![4]), "the last changed its panel");
+    }
+
+    /// What a client last changed is what was done last: what is still under way, or was refused after a while, is not.
+    #[test]
+    fn what_a_client_last_changed_is_what_has_been_done() {
+        let (mut asked, (reply, _answers)) = (Asked::default(), mpsc::channel());
+        for (request, name) in [(1, "start_node"), (2, "set_board"), (3, "open")] {
+            asked.ask(request, &call(name, json!({}), reply.clone()));
+            changes(&mut asked, &json!({"id": request}), json!(name));
+        }
+        assert_eq!(asked.changed.take(), None);
+        settle(&json!({"request": 2, "result": null}), &mut asked);
+        assert_eq!(asked.changed.take(), Some(json!("set_board")));
+        settle(&json!({"request": 3, "error": "No such file"}), &mut asked);
+        assert_eq!(asked.changed.take(), None);
+        settle(&json!({"request": 1, "result": {"run": "camera#1"}}), &mut asked);
+        assert_eq!(asked.changed.take(), Some(json!("start_node")), "asked first, done last");
     }
 
     /// A wait for data is for what comes after it was asked: neither what the signal has, nor that a run is still to

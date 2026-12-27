@@ -928,8 +928,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             _ => Value::Null,
         };
         let mut undone: Vec<(u64, String)> = Vec::new();
-        // What a client's command of this turn changes, unless it is refused.
-        let mut change: Option<(u64, Value)> = None;
         // What this turn of the loop handles: the journal's count of the loop's use names its longest turn
         // by it (resources.rs), and so does the opt-in timing (ZLC_V3_TRACE), one span per turn.
         let handles: std::borrow::Cow<'static, str> = match &event {
@@ -1038,10 +1036,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let read = zlc_bus::catalog::find(&action).is_some_and(|spec| spec.read_only);
                     if !read && !matches!(action.as_str(), "sync_panels"|"pointer"|"map_ready"|"frame_consumed"|"mappings_released"|"describe"|"ready") {
                         zlc_core::journal::note_with("app", "action", || json!({"action": action, "window": from.as_ref().map(|kind| format!("{kind:?}")), "command": command}));
-                        if let (Some(client), Some(request)) = (command["_origin"].as_str().filter(|origin| *origin != "operator"), command["id"].as_u64()) {
-                            let of = ["node", "device", "panel", "document", "path"].iter().find_map(|key| command[*key].as_str());
-                            change = Some((request, json!({"client": client, "command": action, "of": of, "at": zlc_core::process::local_time(zlc_core::journal::now_us())})));
-                        }
+                        let of = ["node", "device", "panel", "document", "path"].iter().find_map(|key| command[*key].as_str());
+                        remote::changes(&mut remote_pending, &command, json!({"client": command["_origin"], "command": action, "of": of}));
                     }
                     if matches!(action.as_str(), "map_ready"|"frame_consumed"|"mappings_released") {
                         // A page's own mappings: they are its window's.
@@ -2445,13 +2441,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     .chain([pulse_host::PREVIEW_PANEL.to_owned()]).chain(slm.panels()).collect());
             if let Err(error) = presented { eprintln!("{}", json!({"type":"desktop-error","error":format!("Cannot present: {error}")})); }
         }
-        // What clients were refused by now: a Figure Viewer made for an `open` that was goes again, and a command that was has
-        // changed nothing; any other is what a client last changed (the Device Manager).
+        // A Figure Viewer made for a client's `open` that was refused goes again.
         let refused = std::mem::take(&mut remote_pending.refused);
         for (number, _) in viewers.iter().filter(|(_, viewer)| !viewer.closing && viewer.made_for.is_some_and(|request| refused.contains(&request))) {
             let _ = self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::FigureViewer(*number)));
         }
-        if let Some((_, change)) = change.filter(|(request, _)| !refused.contains(request)) {
+        // What a client last changed (the Device Manager), once it is done.
+        if let Some(mut change) = remote_pending.changed.take() {
+            change["at"] = json!(zlc_core::process::local_time(zlc_core::journal::now_us()));
             accepted["clients"]["last"] = change;
             presentation.mark(present::Owner::Live);
         }
