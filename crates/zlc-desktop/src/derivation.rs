@@ -318,7 +318,7 @@ impl Derivations {
     }
     /// A panel's ROI reads `source`; refuse a chain of panels that reaches itself.
     fn dependency(&mut self,panel:&str,source:&str)->Result<(),String> {
-        let producer=|signal:&str|signal.strip_prefix("@logic/").and_then(|rest|rest.rsplit_once('/')).map(|(producer,_)|producer.to_owned());
+        let producer=|signal:&str|zlc_workbench::split_signal(signal).map(|(producer,_)|producer.to_owned());
         let mut next=producer(source);
         while let Some(current)=next {
             if current==panel {return Err("A derived signal cannot depend on itself".into());}
