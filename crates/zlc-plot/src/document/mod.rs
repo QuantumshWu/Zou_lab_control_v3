@@ -106,6 +106,14 @@ pub(crate) struct PanelStatus {
     pub given: Option<(String, i64, Arc<zlc_core::schema::DatasetSchema>)>,
 }
 
+impl PanelStatus {
+    /// It cannot show what it was given: nothing of it is still being made.
+    pub(crate) fn failed(&mut self, why: String) {
+        self.error = Some(why);
+        self.message = None;
+    }
+}
+
 /// What a panel's front shows (`panel_sources[key]`).
 #[derive(Clone, Debug)]
 pub(crate) struct PanelSource { pub signal: String, pub window: i64, pub epoch: u64 }

@@ -388,7 +388,7 @@ impl<R: DocumentRead> Panel<R> {
         });
         match outcome {
             Ok(outcome) => outcome,
-            Err(error) => { self.status_mut().error = Some(status_text(&error)); (None, false) }
+            Err(error) => { self.status_mut().failed(status_text(&error)); (None, false) }
         }
     }
 

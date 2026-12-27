@@ -97,8 +97,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
                 status.error = None;
                 status.message = Some(binding.reason().unwrap_or("Waiting for data").to_owned());
             } else {
-                status.error = Some(binding.reason().unwrap_or("No source read is available").to_owned());
-                status.message = None;
+                status.failed(binding.reason().unwrap_or("No source read is available").to_owned());
             }
             return Ok(());
         };
@@ -114,7 +113,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
     if let Err(error) = outcome {
         if let (Some(publisher), Some(read)) = (publisher.filter(|_| live_data), &job.read) { publisher.unfitted(&binding.panel, read); }
         let status = job.panel.status_mut();
-        status.error = Some(error.message);
+        status.failed(error.message);
         status.authoring_pending = Some(false);
     }
 }

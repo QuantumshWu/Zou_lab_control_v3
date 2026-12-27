@@ -413,6 +413,12 @@ fn undrawn(call: &remote::RemoteCall, bindings: &panels::Panels, accepted: &Valu
         && (bindings.has(panel) || viewers.values().any(|viewer| viewer.bindings.has(panel))))
 }
 
+/// The panels whose new pictures wait for the next turn (`cohorts`: which are of one shot): pictures of a shot are shown
+/// together, so one superseded as it was drawn holds those back. One that cannot be drawn says why itself, and holds none.
+fn held_back(cohorts: &[Vec<String>], superseded: impl Fn(&String) -> bool) -> BTreeSet<String> {
+    cohorts.iter().filter(|cohort| cohort.iter().any(&superseded)).flatten().cloned().collect()
+}
+
 /// Whether a client's call is for the open pulse's picture, to look at or as a file, and that is still being drawn.
 fn pulse_undrawn(call: &remote::RemoteCall, pulse: &mut pulse_host::PulseHost) -> bool {
     let wants = match call.name.as_str() {
@@ -1786,14 +1792,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Ok((mut state, mut fronts)) => {
                             if !in_viewer { answered_rows = state["panels"].clone(); }
-                            // Same-shot presentation is all-or-nothing. A failed
-                            // or superseded member cannot leave its siblings a
-                            // shot ahead; unrelated components remain independent.
-                            for cohort in &completion.cohorts {
-                                if cohort.iter().any(|id|stale.contains(id) || stale_targets.contains(id) || !fronts.contains_key(id)) {
-                                    stale.extend(cohort.iter().cloned());
-                                }
-                            }
+                            stale.extend(held_back(&completion.cohorts, |id| stale.contains(id) || stale_targets.contains(id)));
                             if superseded && completion.request != 0 { state["error"] = json!(superseded_error); }
                             if !in_viewer { state["share"] = share.state(); }
                             // Each document offers its own data: the opened Figure's, or the apparatus's.
@@ -2563,6 +2562,14 @@ mod tests {
         viewer.bindings.remove(&panel);
         runtime.retire(&region).unwrap();
         assert!(viewer.drawn(1, &runtime, &queue));
+    }
+
+    /// A panel that cannot be drawn is no part of what its shot's others wait for.
+    #[test]
+    fn only_a_superseded_picture_holds_its_shots_others_back() {
+        let shots = [vec!["image".to_owned(), "sites".into(), "grid".into()], vec!["other".into()]];
+        assert!(held_back(&shots, |_| false).is_empty());
+        assert_eq!(held_back(&shots, |id| id == "sites").into_iter().collect::<Vec<_>>(), ["grid", "image", "sites"]);
     }
 
     /// Beside a board whose data is always due, a waiting pointer and a Viewer's drawing each go every other time; any other
