@@ -66,10 +66,10 @@ impl Shown<'_> {
 }
 
 /// `read_signal`: what there is of the signal, held, once that is all there was as it was asked (`then`); else when it will
-/// be, and what is missing. Of a run that is named, whatever there is.
-pub fn taken(runtime: &Runtime, params: &Value, then: &Moment, rests: &Rests) -> Result<Taken, Turn> {
+/// be, and what is missing. Of a run that is named, whatever there is. `failed`: why who is to publish a signal does not.
+pub fn taken(runtime: &Runtime, params: &Value, then: &Moment, rests: &Rests, failed: &dyn Fn(&str) -> Option<String>) -> Result<Taken, Turn> {
     let asked = readers::asked(params).map_err(Turn::Never)?;
-    let latest = readers::latest(runtime, &asked);
+    let latest = readers::latest(runtime, &asked, failed);
     let seen = latest.as_ref().ok().map(|(_, publication)| publication.seen());
     if asked.generation.is_none() && runtime.behind(&asked.signal, seen.as_ref(), then) {
         return Err(owed(runtime, &asked.signal, rests).unwrap_or_else(|| Turn::Later(format!("{} is not as far yet as it was when it was asked", asked.signal))));
@@ -835,7 +835,7 @@ mod tests {
         let (runtime, schema, root) = (Runtime::new(), scalar(), PathBuf::from("."));
         let paused = std::cell::Cell::new(false);
         let rests = |panel: &str| (paused.get() && panel == "panel-1").then(|| "the board is paused".to_owned());
-        let read = |signal: &str, then: &Moment| taken(&runtime, &json!({"signal": signal}), then, &rests).map(|taken| taken.told(&root).unwrap().json);
+        let read = |signal: &str, then: &Moment| taken(&runtime, &json!({"signal": signal}), then, &rests, &|_| None).map(|taken| taken.told(&root).unwrap().json);
         let expose = |shots: u64| {
             let run = runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
             for ordinal in 0..shots { commit(&runtime, &run, FRAMES, &schema, ordinal); }
@@ -855,6 +855,8 @@ mod tests {
             "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": CENTER, "published": true}]}}]}}));
         assert_eq!(read(CENTER, &before).unwrap()["ordinal"], 0);
         // The next run: what stands of the fit is of the one before.
+        assert_eq!(taken(&runtime, &json!({"signal": FRAMES}), &Moment::default(), &rests, &|signal| (signal == FRAMES).then(|| "the camera is unplugged".into())).err(),
+                   Some(Never("@logic/camera/frames has not published: the camera is unplugged".into())));
         runtime.seal(&camera, json!({})).unwrap();
         let camera = expose(2);
         let then = runtime.moment(CENTER);
@@ -872,7 +874,7 @@ mod tests {
         assert_eq!(read(CENTER, &then).err(), Some(Never(why.clone() + &stands)));
         look(&live, &[FRAMES], &runtime, &mut waits, Instant::now(), &rests);
         assert_eq!(answer.try_recv().unwrap().unwrap().json, json!({"timed_out": false, "reached": false, "note": why, "newest": publication(&runtime.newest(CENTER).unwrap())}));
-        assert_eq!(taken(&runtime, &json!({"signal": CENTER, "generation": held}), &then, &rests).ok().unwrap().told(&root).unwrap().json["generation"], json!(held));
+        assert_eq!(taken(&runtime, &json!({"signal": CENTER, "generation": held}), &then, &rests, &|_| None).ok().unwrap().told(&root).unwrap().json["generation"], json!(held));
         paused.set(false);
         draw(&camera);
         assert!(read(CENTER, &then).is_ok());

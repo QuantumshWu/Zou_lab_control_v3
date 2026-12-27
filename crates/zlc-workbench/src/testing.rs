@@ -3755,6 +3755,13 @@ mod tests {
         let again=round(&mut wb,"reader",&mut host);
         event(&mut wb,Event::RunFinished{run:again.clone(),outcome:"failed".into(),error:Some(json!({"message":"bad input"})),generation:None},&mut host);
         assert!(error(&wb,"reader").ends_with("bad input"),"{}",error(&wb,"reader"));
+        // One that fails by itself says why to those it takes with it, and to who asks for what it publishes.
+        let fails=|wb:&mut Workbench,run:String,message:&str,host:&mut _|event(wb,Event::RunFinished{run,outcome:"failed".into(),error:Some(json!({"message":message})),generation:None},host);
+        let (occupancy,survival)=(round(&mut wb,"occupancy",&mut host),round(&mut wb,"survival",&mut host));
+        fails(&mut wb,occupancy,"no such mask",&mut host);
+        fails(&mut wb,survival,"its source is gone",&mut host);
+        assert!(error(&wb,"survival").ends_with("its source is gone (occupancy failed: no such mask)"),"{}",error(&wb,"survival"));
+        assert!(wb.failed("@logic/occupancy/occupied").unwrap().ends_with("no such mask") && wb.failed("@logic/camera_measurement/frames").is_none());
     }
 
     /// A following processor's runs are the plugin host's, begun by the order that stands: a restart stops the

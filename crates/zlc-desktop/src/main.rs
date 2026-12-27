@@ -2488,6 +2488,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         // Why a panel draws nothing more by itself, if it does not.
         let rests = |panel: &str| worker_failed.as_deref().map(worker_stopped)
             .or_else(|| (workbench.paused() && bindings.has(panel)).then(|| "the board is paused (set_board {paused: false})".to_owned()));
+        // Why who is to publish a signal does not.
+        let failed = |signal: &str| boards(&accepted, &workbench, &viewers).iter().find_map(|board| board.nodes?.failed(signal).map(str::to_owned));
         // A client's call is taken up once what it is of is there: the plugin types read, the pulse or its panel drawn, and
         // what is read of a signal, or of a panel, with all there was of it as it was asked.
         for asked in std::mem::take(&mut early) {
@@ -2497,7 +2499,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .find(|(set, _)| set.has(panel));
             let turn = if closing { Now }
                 else if call.name == "read_signal" {
-                    match remote::taken(&runtime, &call.params, &asked.then, &rests) {
+                    match remote::taken(&runtime, &call.params, &asked.then, &rests, &failed) {
                         // Its numbers are told of what is held, off this thread and no picture's (pixels::off_thread): there may be many.
                         Ok(taken) => {
                             let (root, reply) = (root.clone(), call.reply.clone());

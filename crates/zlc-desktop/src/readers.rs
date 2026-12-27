@@ -250,14 +250,15 @@ pub fn asked(params: &Value) -> Result<ReadSignal, String> {
     Ok(asked)
 }
 
-/// The run that publishes the signal, only `generation` where that is named, and its latest publication.
-pub fn latest(runtime: &Runtime, asked: &ReadSignal) -> Result<(SignalDescription, Arc<Publication>), String> {
+/// The run that publishes the signal, only `generation` where that is named, and its latest publication. `failed`: why who
+/// is to publish it does not, where that says so.
+pub fn latest(runtime: &Runtime, asked: &ReadSignal, failed: &dyn Fn(&str) -> Option<String>) -> Result<(SignalDescription, Arc<Publication>), String> {
     let name = asked.signal.as_str();
     let held = runtime.signals().into_iter().find(|held| *held.signal == *name && held.published);
     if asked.generation.as_ref().is_some_and(|named| held.as_ref().is_none_or(|held| held.generation.id().as_uuid().to_string() != *named)) {
         return Err("This signal's run is no longer that generation; read the current one before using this result".into());
     }
-    let held = held.ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?;
+    let held = held.ok_or_else(|| format!("{name} has not published{}", failed(name).map_or_else(|| " (list_signals names the signals)".into(), |why| format!(": {why}"))))?;
     let latest = runtime.read_latest(&held.generation, name).map_err(|error| format!("{name}: {error}"))?;
     Ok((held, latest))
 }
@@ -412,7 +413,7 @@ pub fn plot_catalog(params: &Value) -> Result<ToolOutput, String> {
 #[cfg(test)]
 pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<ToolOutput, String> {
     use crate::remote::Turn;
-    crate::remote::taken(runtime, params, &runtime.moment(params["signal"].as_str().unwrap()), &|_| None)
+    crate::remote::taken(runtime, params, &runtime.moment(params["signal"].as_str().unwrap()), &|_| None, &|_| None)
         .map_err(|turn| match turn { Turn::Later(why) | Turn::Never(why) => why, Turn::Now => unreachable!() })?.told(root)
 }
 
