@@ -24,8 +24,10 @@ checkout's release in a console window of its own. Either way the download is
 `tools\fetch_engine.ps1`: the archive (a `.tar.xz`) from the GitHub release, its size and
 sha256 checked, unpacked by `tools\tar_xz.cs` (Windows PowerShell compiles it: Windows 10's
 `tar.exe` has no xz) beside the live engine as `bin\engine.next` and renamed
-in. An engine still running is never replaced: the download waits in
-`bin\engine.next` and goes in when the programs next start.
+in. While a program runs from `bin\engine` nothing is replaced: the download waits in
+`bin\engine.next` and goes in when the programs next start. An AI client's `zlc-mcp` holds
+nothing up: its folder is put aside while it runs, and the client has the new one when it is
+next started.
 
 `bin` holds the rest:
 
@@ -63,8 +65,7 @@ Everything stays inside the checkout:
   `build_release.bat`) and `bin\engine\` and `bin\ai\` (not in git: downloaded
   by `installation.exe`, or built by `build_release.bat`): the release.
 - `.local\` (not in git): what running programs write -- `webview2` (the windows'
-  browser profile), `mcp` (the MCP token and this checkout's running-instrument
-  records), `logs` (zlc-desktop's errors and plugin output and installation.exe's
+  browser profile), `logs` (zlc-desktop's errors and plugin output and installation.exe's
   steps, one file per run, the last 20 of each kept), `vivado` (the pulse server's
   JTAG session), and the plugins' `simulation`, `slm_gpu_cache` and `cupy` caches.
   `ZLC_V3_LOCAL` names another.

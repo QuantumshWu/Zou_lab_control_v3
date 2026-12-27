@@ -28,8 +28,8 @@ __pycache__/
 /bin/ai/
 /bin/engine.next/
 /bin/engine.next.partial/
-/bin/engine.old/
-/bin/ai.old/
+/bin/engine.old*/
+/bin/ai.old*/
 # Atom Workbench is a standalone release artifact; its sources live in apps/.
 /atom_workbench.exe
 # Its figures and exports, beside it (apps/atom-workbench/desktop-native/src/files.rs `home`).
