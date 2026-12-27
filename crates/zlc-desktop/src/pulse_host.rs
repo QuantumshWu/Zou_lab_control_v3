@@ -628,6 +628,8 @@ impl PulseDesk {
             }
             if let Some((path, _)) = &pin { lock(&desk.0.played).insert(path.clone()); }
             if let Some(hosted) = &hosted { desk.played(hosted, pin, fired, loaded); }
+            // The whole pulse and the board as applied are for a run's record.
+            else if let Some(receipt) = result.as_mut().ok().and_then(Value::as_object_mut) { receipt.remove("applied"); }
             reply(result);
             desk.notice();
         });
@@ -1830,6 +1832,11 @@ mod tests {
         assert!(synced["report"].as_str().is_some_and(|said| said.starts_with("Synced from the board")), "{synced}");
         assert_eq!(ask(&mut host, &events, "pulse_hold", json!({}), None), Err("There is no scan to hold a point of".into()));
         assert!(matches!(host.command("pulse_fire", &json!({}), true, 2, None), Handled::Now(Ok(said)) if said["accepted"] == true));
+        // A document played by itself: what plays, without the pulse as it is archived.
+        ask(&mut host, &events, "pulse_stop", json!({}), None).unwrap();
+        let receipt = ask(&mut host, &events, "pulse_run", played(&document, 1), None).unwrap();
+        assert_eq!(receipt.as_object().unwrap().keys().collect::<Vec<_>>(), ["command_id", "api_values", "timing"], "{receipt}");
+        ask(&mut host, &events, "pulse_wait_done", json!({"command_id": receipt["command_id"], "timeout_seconds": 30}), None).unwrap();
         // The board does not take it.
         board(&host).close().unwrap();
         let refused = ask(&mut host, &events, "pulse_stop", json!({}), None).unwrap_err();
