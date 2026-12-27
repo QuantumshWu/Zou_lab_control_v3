@@ -165,7 +165,7 @@ pub enum PathStep { Key(String), Index(u64) }
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitFor {
-    /// A command that only reads (get_state, list_signals, get_fit, pulse_state, ...); not wait, wait_for or batch.
+    /// A command that only reads, and at once (get_state, list_signals, get_fit, pulse_state, ...): not one that waits itself.
     pub tool: String,
     /// Its arguments.
     pub arguments: Option<Map<String, Value>>,
@@ -191,7 +191,7 @@ pub struct BatchCall {
     /// Any command but batch, guide and list_experiments.
     pub tool: String,
     pub arguments: Option<Map<String, Value>>,
-    /// Top-level reply fields that must equal these values for the batch to go on.
+    /// Top-level reply fields that must equal these values for the batch to go on. (A wait that timed out or cannot come to its end stops it without this.)
     pub expect: Option<Map<String, Value>>,
 }
 
@@ -1164,6 +1164,8 @@ impl CommandSpec {
         json!({"name": self.name, "description": self.summary, "inputSchema": schema, "annotations": {"readOnlyHint": self.read_only}})
     }
     pub fn validate(&self, params: &Value) -> Result<(), String> { (self.validate)(params) }
+    /// Whether its reply is waited for by itself: it takes how long at most.
+    pub fn waits(&self) -> bool { !(self.schema)()["properties"]["timeout_seconds"].is_null() }
     /// A client's arguments as what the command takes.
     pub fn read<T: DeserializeOwned>(&self, arguments: Value) -> Result<T, String> { serde_json::from_value(arguments).map_err(|error| self.refused(error)) }
     /// Why a client's arguments are refused, and where it stands what the command takes: not every client shows its model the schema.
@@ -1346,13 +1348,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          command_id for pulse_wait_done, the values played, the table as played, timing (period starts, lane rising edges, ticks)."),
     command!("pulse_wait_done", PulseWait, read, false,
         "Wait until a pulse has played: its report (command_id, elapsed_seconds, cursor), or timed_out while it plays. An error says why it did not play to its end (it failed, or was \
-         stopped) or that the board has played another since. Anybody may ask, and again: the board keeps its last one's. A run that watches it (ctx.watch) is answered \
-         {done, status done|error|underflow|unread (the board could not be read to its end; it may still play), cursor, elapsed_seconds, command_id, fault} at once, {done: false} while it plays, and told once when it is over."),
+         stopped) or that the board has played another since. Anybody may ask, and again: the board keeps its last one's."),
     command!("pulse_schedule", PulseSchedule, read, false,
         "When one digital lane of the attached board rises in every shot it holds or plays, for whoever that lane triggers: {revision, \
          state none|loaded|playing|stopped|done, command_id, run_repeats (shots per scan point; 0: the first point without end), scan_repeats \
          (table sweeps; 0: without end), sent_us, answered_us (this computer's clock when the FIRE was sent and answered), lane, \
-         points: [{rising: [seconds after the point begins], duration: seconds}]}. Any client may read it, whoever holds the board; a node's run that watches it (ctx.watch) is told each change as the board makes it, never asking again."),
+         points: [{rising: [seconds after the point begins], duration: seconds}]}. Any client may read it, whoever holds the board."),
     command!("pulse_estimate", PulseEstimate, read, false,
         "The Pulse ticks a scan plan schedules, compiled for the attached board with its Config: per API point the board table's \
          ticks, its first row's and the output-delay bound; sums over the points; clock_hz."),

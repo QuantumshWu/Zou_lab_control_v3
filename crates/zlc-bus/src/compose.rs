@@ -39,8 +39,8 @@ pub fn same(one: &Value, other: &Value) -> bool {
 }
 
 pub fn wait_for(request: WaitFor, ask: Ask, wanted: Wanted) -> Result<Answer, String> {
-    if request.tool == "wait" || !catalog::find(&request.tool).is_some_and(|spec| spec.read_only && spec.answered == Answered::Program) {
-        return Err(format!("wait_for re-reads a command that only reads; {} is not one (use wait for runs and frames)", request.tool));
+    if !catalog::find(&request.tool).is_some_and(|spec| spec.read_only && spec.answered == Answered::Program && !spec.waits()) {
+        return Err(format!("wait_for reads again and again a command that only reads, and at once; {} is not one: call it by itself", request.tool));
     }
     let arguments = Value::Object(request.arguments.unwrap_or_default());
     let deadline = Instant::now() + request.timeout_seconds.unwrap_or_default().0;
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!((timed["timed_out"].clone(), timed["result"]["logic"][0]["state"].clone()), (json!(true), json!("running")));
         // A field that is not there is said at once, not waited for.
         assert!(wait_for(told(json!({"tool": "get_state", "path": ["gone"], "equals": 1})), &ask, &|| true).unwrap_err().contains("no field [\"gone\"]"));
-        for tool in ["start_node", "wait", "wait_for", "batch", "guide", "nothing"] {
+        for tool in ["start_node", "wait", "pulse_wait_done", "wait_for", "batch", "guide", "nothing"] {
             assert!(wait_for(told(json!({"tool": tool, "path": [], "equals": 1})), &ask, &|| true).unwrap_err().contains("is not one"), "{tool}");
         }
     }
