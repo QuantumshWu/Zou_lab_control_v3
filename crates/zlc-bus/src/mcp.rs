@@ -48,6 +48,11 @@ impl Entry {
             refused["data"] = json!({"supported": [REVISION], "requested": revision});
             return Err(refused);
         }
+        // This revision has no session: each request of it says these two for itself.
+        let required = ["protocolVersion", "clientCapabilities"];
+        if method == "server/discover" || required.iter().any(|field| !said(field).is_null()) {
+            if let Some(field) = required.iter().find(|field| said(field).is_null()) { return Err(error(-32602, format!("_meta lacks io.modelcontextprotocol/{field}"))); }
+        }
         let server = json!({"name": "zlc-mcp", "version": env!("CARGO_PKG_VERSION")});
         match method {
             "initialize" => {
@@ -81,7 +86,9 @@ impl Entry {
                 _ => { spec.read::<catalog::Empty>(Value::Object(arguments))?; json!({"experiments": self.experiments()}) }
             }.into());
         }
-        let door = self.named(arguments.remove(EXPERIMENT))?;
+        let number = arguments.get(EXPERIMENT).cloned().unwrap_or_default();
+        let door = self.named(&number)?;
+        for_one_program(spec.name, &mut arguments, &number)?;
         let ask = |tool: &str, arguments: Value| asked(&door, client, tool, arguments);
         match spec.name {
             "wait_for" => compose::wait_for(spec.read(Value::Object(arguments))?, &ask, wanted),
@@ -92,9 +99,8 @@ impl Entry {
 
     /// The program a call names. One that names none is refused, however few run: the one running now need not be
     /// the one the caller has in mind (that has ended, and another workspace's runs).
-    fn named(&self, number: Option<Value>) -> Result<Found, String> {
-        let number = number.unwrap_or_default();
-        if let Some(door) = door::found(&self.doors).into_iter().find(|door| number == door.number) { return Ok(door); }
+    fn named(&self, number: &Value) -> Result<Found, String> {
+        if let Some(door) = door::found(&self.doors).into_iter().find(|door| compose::same(number, &json!(door.number))) { return Ok(door); }
         let why = if number.is_null() { "Say which experiment this is for: `experiment`, its number".to_owned() } else { format!("No experiment {number} is running") };
         let running: Vec<String> = self.experiments().iter().map(|row| format!("{} ({}, {})", row[EXPERIMENT], row["kind"].as_str().unwrap_or_default(), row["workspace"].as_str().unwrap_or("not answering"))).collect();
         Err(format!("{why}. Nothing was done. Running now: {}.", if running.is_empty() { "none (its operator starts ZLC)".to_owned() } else { running.join(", ") }))
@@ -121,6 +127,24 @@ impl Entry {
         rows.retain(|row| !row.is_null());
         rows
     }
+}
+
+/// Take the program's number out of a call's arguments, and out of what a wait_for or a batch asks in turn: that is asked
+/// of the same program, which it may name again, but no other.
+fn for_one_program(tool: &str, arguments: &mut Map<String, Value>, number: &Value) -> Result<(), String> {
+    if let Some(own) = arguments.remove(EXPERIMENT).filter(|own| !compose::same(own, number)) {
+        return Err(format!("This call is for experiment {number}, and its {tool} names {own}. Nothing was done: ask each in a call of its own."));
+    }
+    let steps: Vec<&mut Map<String, Value>> = match tool {
+        "wait_for" => vec![arguments],
+        "batch" => arguments.get_mut("calls").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut).collect(),
+        _ => Vec::new(),
+    };
+    for step in steps {
+        let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if let Some(arguments) = step.get_mut("arguments").and_then(Value::as_object_mut) { for_one_program(&tool, arguments, number)?; }
+    }
+    Ok(())
 }
 
 /// What the program behind `door` answers one call.
@@ -158,29 +182,37 @@ impl<W: Write> Client<W> {
     }
 }
 
-/// Each request on a thread of its own, so that a long wait holds up no other.
+impl<W: Write + Send + 'static> Client<W> {
+    /// One message. Each request is answered on a thread of its own, so that a long wait holds up no other.
+    fn take(self: Arc<Self>, mut message: Value) {
+        match (message.get("id").cloned(), message["method"].as_str().map(str::to_owned)) {
+            (Some(id), Some(method)) => {
+                self.waiting.lock().unwrap().push(id.clone());
+                let params = message.get_mut("params").map(Value::take).unwrap_or_default();
+                std::thread::spawn(move || {
+                    let answer = self.entry.answer(&method, &params, &|| self.waiting.lock().unwrap().contains(&id));
+                    let wanted = { let mut waiting = self.waiting.lock().unwrap(); waiting.iter().position(|one| *one == id).map(|at| waiting.swap_remove(at)) };
+                    if let Some(id) = wanted { self.say(id, answer); }
+                });
+            }
+            (None, Some(note)) => if note == "notifications/cancelled" { self.waiting.lock().unwrap().retain(|id| *id != message["params"]["requestId"]); },
+            (id, None) => self.say(id.unwrap_or_default(), Err(error(-32600, "Not a request"))),
+        }
+    }
+}
+
 fn serve(doors: &str, messages: impl BufRead, out: impl Write + Send + 'static) -> std::io::Result<()> {
     let client = Arc::new(Client { entry: Entry::new(doors), waiting: Mutex::new(Vec::new()), out: Mutex::new(out) });
     for line in messages.split(b'\n') {
         let line = line?;
         if line.iter().all(u8::is_ascii_whitespace) { continue; }
-        let mut message: Value = match serde_json::from_slice(&line) {
-            Ok(message) => message,
+        let messages = match serde_json::from_slice(&line) {
+            // Several at once, as 2025-03-26 has it.
+            Ok(Value::Array(several)) if !several.is_empty() => several,
+            Ok(one) => vec![one],
             Err(why) => { client.say(Value::Null, Err(error(-32700, why.to_string()))); continue; }
         };
-        match (message.get("id").cloned(), message["method"].as_str().map(str::to_owned)) {
-            (Some(id), Some(method)) => {
-                client.waiting.lock().unwrap().push(id.clone());
-                let (client, params) = (client.clone(), message.get_mut("params").map(Value::take).unwrap_or_default());
-                std::thread::spawn(move || {
-                    let answer = client.entry.answer(&method, &params, &|| client.waiting.lock().unwrap().contains(&id));
-                    let wanted = { let mut waiting = client.waiting.lock().unwrap(); waiting.iter().position(|one| *one == id).map(|at| waiting.swap_remove(at)) };
-                    if let Some(id) = wanted { client.say(id, answer); }
-                });
-            }
-            (None, Some(note)) => if note == "notifications/cancelled" { client.waiting.lock().unwrap().retain(|id| *id != message["params"]["requestId"]); },
-            (id, None) => client.say(id.unwrap_or_default(), Err(error(-32600, "Not a request"))),
-        }
+        for message in messages { client.clone().take(message); }
     }
     Ok(())
 }
@@ -241,6 +273,12 @@ mod tests {
         assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("may only look"));
         let steps = reply(&call(&entry, "batch", json!({"experiment": 9, "calls": [{"tool": "get_state"}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["bench"], "equals": "C:/other"}}, {"tool": "stop_all"}]})));
         assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["timed_out"].clone()), (json!(2), json!(false)), "{steps}");
+        // What it asks in turn may name the program again, but no other.
+        let twice = |other: i64| call(&entry, "batch", json!({"experiment": 7, "calls": [{"tool": "get_state", "arguments": {"experiment": 7.0, "node": "scan"}},
+            {"tool": "wait_for", "arguments": {"experiment": 7, "tool": "get_state", "arguments": {"experiment": other}, "path": ["bench"], "equals": "C:/lab"}}]}));
+        let steps = reply(&twice(7));
+        assert_eq!((steps["completed"].clone(), steps["results"][0]["result"]["params"].clone()), (json!(true), json!({"node": "scan"})), "{steps}");
+        assert_eq!(refusal(&twice(9)), "This call is for experiment 7, and its get_state names 9. Nothing was done: ask each in a call of its own.");
         let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
         assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");
@@ -276,7 +314,8 @@ mod tests {
         assert!(image.get("structuredContent").is_none(), "with it, a client drops the picture");
         let refused = ask("tools/list", json!({"_meta": meta("2027-01-01")})).unwrap_err();
         assert_eq!((refused["code"].clone(), refused["data"].clone()), (json!(-32022), json!({"supported": [REVISION], "requested": "2027-01-01"})));
-        for (method, params, code) in [("resources/list", json!({}), -32601), ("tools/call", json!({"name": "stop_everything"}), -32602), ("tools/call", json!({"name": "get_state", "arguments": [1]}), -32602)] {
+        for (method, params, code) in [("resources/list", json!({}), -32601), ("tools/call", json!({"name": "stop_everything"}), -32602), ("tools/call", json!({"name": "get_state", "arguments": [1]}), -32602),
+            ("server/discover", json!({}), -32602), ("tools/list", json!({"_meta": {"io.modelcontextprotocol/protocolVersion": REVISION}}), -32602)] {
             assert_eq!(ask(method, params).unwrap_err()["code"], code, "{method}");
         }
         // The tools are all there, whatever runs; each but those answered here names its program.
@@ -330,6 +369,10 @@ mod tests {
             let answer = next();
             assert_eq!((answer["id"].clone(), answer["error"]["code"].clone()), (id, json!(code)), "{line}");
         }
+        send(r#"[{"jsonrpc":"2.0","id":6,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":7,"method":"ping"}]"#);
+        let mut both = [next()["id"].as_i64(), next()["id"].as_i64()];
+        both.sort();
+        assert_eq!(both, [Some(6), Some(7)], "several at once");
         drop(ask);
         server.join().unwrap().unwrap();
         assert!(client_config("claude").unwrap().contains("mcpServers") && client_config("codex").unwrap().starts_with("[mcp_servers.zlc]\ncommand = \"") && client_config("other").is_err());

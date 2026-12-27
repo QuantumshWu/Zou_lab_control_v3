@@ -104,8 +104,8 @@ const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator 
 
 /// What a caller with the tools of another release is told where that shows: in the program's facts, and where it is
 /// refused what this program does not know. A client that was open over an update keeps the tools it began with.
-const ANOTHER_RELEASE: &str = "This AI client's zlc-mcp is of another release than the program, so its tools and guide need not be the program's: \
-    restart the AI client, which then has the program's.";
+const ANOTHER_RELEASE: &str = "This AI client's zlc-mcp is of another release than the program, so its tools and guide need not be the program's. \
+    Restart the AI client, once; told this again, it is registered to another folder's, and is to be registered to bin\\ai\\zlc-mcp.exe of this ZLC's.";
 
 impl Desk {
     fn answer(&self, line: &str) -> Value {
