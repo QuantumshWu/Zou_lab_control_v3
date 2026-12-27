@@ -525,6 +525,7 @@ mod tests {
         assert!(failed["message"].as_str().is_some_and(|why| !why.is_empty()), "{failed}");
         let page = service.execute(json!({"id": 5, "action": "get_fit", "panel": "end", "offset": 1, "limit": 1})).message["result"].clone();
         assert_eq!((&page["rows"][0]["index"], &page["rows"].as_array().unwrap().len(), &page["next_offset"]), (&json!(1), &1, &Value::Null), "{page}");
+        assert_eq!(page["rows"][0]["coordinates"], json!(["B"]), "a cell is named as the window names it");
     }
 
     #[test]

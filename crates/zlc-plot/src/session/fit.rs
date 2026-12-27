@@ -368,7 +368,9 @@ impl PlotSession {
             let mut rest = index;
             let mut positions = vec![0; sizes.len()];
             for (slot, size) in sizes.iter().enumerate().rev() { positions[slot] = rest % size; rest /= size; }
-            for (axis, position) in axes.iter().zip(positions) { coordinates.push(scalar_value(&axis.coordinates[position]).to_json()); }
+            for (axis, position) in axes.iter().zip(positions) {
+                coordinates.push(axis.labels.as_ref().map_or_else(|| scalar_value(&axis.coordinates[position]).to_json(), |labels| json!(&*labels[position])));
+            }
             let mut row = json!({"index": index, "coordinates": coordinates, "values": null, "standard_errors": null, "reduced_chi_square": null});
             if let Some(result) = outcome.filter(|result| result.success) {
                 row["values"] = result.parameter_values.iter().map(|value| finite_or_null(*value)).collect();
