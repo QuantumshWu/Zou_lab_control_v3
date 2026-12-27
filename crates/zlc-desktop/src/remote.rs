@@ -243,13 +243,6 @@ fn facts(section: &str, document: &Value, lines: bool) -> Value {
     match section { "board" => but(&["panels", "frozen"]), "document" => but(&["info", "flow"]), _ => document[section].clone() }
 }
 
-/// Whether a document has the panel. Its board has it from when it is added; its row among `panels` is made with its
-/// first drawing, after a command that loaded it has answered (an Edit's copy has that row alone).
-fn has_panel(document: &Value, panel: &str) -> bool {
-    let named = |rows: &Value, key: &str| rows.as_array().is_some_and(|rows| rows.iter().any(|row| row[key] == panel));
-    named(&document["board"]["panels"], "panel") || named(&document["panels"], "id")
-}
-
 pub fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
@@ -327,11 +320,12 @@ fn reached(run: &Value, until: &str) -> bool {
 fn settled(run: &Value, until: &str) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
 
 /// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
-pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> Result<Waiter, String> {
+/// `held`: whether that board (a Viewer's by its window) holds a panel, drawn yet or not.
+pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], held: impl Fn(Option<&str>, &str) -> bool, runtime: &Runtime) -> Result<Waiter, String> {
     let (panel, node) = (call.params["panel"].as_str(), call.params["node"].as_str());
-    let holds = |state: &Value| panel.is_none_or(|panel| has_panel(state, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
-    let (viewer, accepted) = if holds(live) { (None, live) } else {
-        viewers.iter().find(|(_, state)| holds(state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
+    let holds = |window: Option<&str>, state: &Value| panel.is_none_or(|panel| held(window, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
+    let (viewer, accepted) = if holds(None, live) { (None, live) } else {
+        viewers.iter().find(|(window, state)| holds(Some(window), state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
             (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
             (Some(panel), None) => format!("No panel {panel:?}"),
             (None, node) => format!("No logic node {:?}", node.unwrap_or_default()),
@@ -529,7 +523,8 @@ mod tests {
 
     fn ask(params: Value, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
         let (reply, answers) = mpsc::channel();
-        (waiter(&RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers, runtime), answers)
+        let held = |window: Option<&str>, panel: &str| panels(window.map_or(live, |window| viewers.iter().find(|(open, _)| open == window).unwrap().1)).iter().any(|row| row["id"] == panel);
+        (waiter(&RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers, held, runtime), answers)
     }
 
     /// A wait is on the board that holds what it names, and no other's state answers it: a live node's run is not
@@ -567,13 +562,13 @@ mod tests {
         }
     }
 
-    /// What a layout or a recipe loads is on the board before it is drawn: a client that asks for the panel it was just
-    /// told of is told what the board says of it, and a wait on it ends with its first picture.
+    /// What a layout or a recipe loads is on the board before it is drawn: the list of panels has it, and a wait on it
+    /// ends with its first picture.
     #[test]
     fn a_panel_just_loaded_is_there_before_it_is_drawn() {
         let (mut live, _) = held();
-        live["board"]["panels"].as_array_mut().unwrap().push(json!({"panel": "panel-3", "interval_ms": 100, "form": {"signal_tree": []}}));
-        assert_eq!(get_state(&json!({"panel": "panel-3"}), &live, &[], |_| None).unwrap(), json!({"panels": [{"id": "panel-3", "interval_ms": 100, "form": {"signal_tree": []}}]}));
+        live["board"]["panels"].as_array_mut().unwrap().push(json!({"panel": "panel-3", "name": "Loaded", "interval_ms": 100, "form": {"signal_tree": []}}));
+        assert_eq!(get_state(&json!({}), &live, &[], |_| None).unwrap()["panels"][2], json!({"id": "panel-3", "name": "Loaded"}));
         let (runtime, now) = (Runtime::new(), Instant::now());
         let (wait, drawn) = ask(json!({"panel": "panel-3"}), &live, &[], &runtime);
         let mut waiters = vec![wait.unwrap()];

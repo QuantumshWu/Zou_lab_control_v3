@@ -383,6 +383,13 @@ fn workbench_replies(workbench: &mut zlc_workbench::Workbench) -> Vec<Reply> {
     workbench.take_replies().into_iter().map(|(request, result)| Reply::to(&json!(request), result)).collect()
 }
 
+/// Whether a client's call names a panel that is held but still to be drawn the first time (one a layout, a recipe or a
+/// run has just added). A wait is for that drawing itself.
+fn undrawn(call: &remote::RemoteCall, bindings: &panels::Panels, accepted: &Value, viewers: &BTreeMap<u32, Viewer>) -> bool {
+    call.name != "wait" && call.params["panel"].as_str().is_some_and(|panel| !shows_panel(accepted, viewers, &json!(panel))
+        && (bindings.has(panel) || viewers.values().any(|viewer| viewer.bindings.has(panel))))
+}
+
 fn shows_panel(accepted: &Value, viewers: &BTreeMap<u32, Viewer>, panel: &Value) -> bool {
     std::iter::once(accepted).chain(viewers.values().map(|viewer| &viewer.state))
         .any(|state| state["panels"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == *panel)))
@@ -854,9 +861,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
     let mut remote_pending: std::collections::BTreeMap<u64, remote::Pending> = Default::default();
-    // What clients ask while the plugin types are still being read waits for them: answered before, every type would be
-    // unknown and the list of them empty. None once they are known, or will never be (no plugin host, a Pulse Editor alone).
-    let mut early: Option<Vec<remote::RemoteCall>> = (plugins.is_ok() && !matches!(mode, Mode::PulseEditor(_))).then(Vec::new);
+    // What clients asked before it could be answered, asked again once it can: while the plugin types are still being
+    // read every type would be unknown and the list of them empty, and what a panel shows is said with its first drawing.
+    let mut early: Vec<remote::RemoteCall> = Vec::new();
+    // The plugin types are known, or never will be (no plugin host, a Pulse Editor alone).
+    let mut types_known = plugins.is_err() || matches!(mode, Mode::PulseEditor(_));
     let mut waiters: Vec<remote::Waiter> = Vec::new();
     let mut latest_fronts: std::collections::BTreeMap<String, science::Front> = Default::default();
     let mut next_remote = remote::FIRST_REMOTE_REQUEST;
@@ -1900,6 +1909,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Event::UserEvent(AppEvent::Remote(call)) => {
                     let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
                     if closing { answer(Err("The instrument is closing".into())); return Ok(()); }
+                    if (active || !queue.is_empty()) && undrawn(&call, &bindings, &accepted, &viewers) { early.push(call); return Ok(()); }
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
@@ -1962,12 +1972,16 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "wait" => {
                             // As the state now stands: a node just started is not one at rest.
                             build_live(&presentation.take_stale(), &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
-                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), &runtime) {
+                            let holds = |window: Option<&str>, panel: &str| match window {
+                                None => bindings.has(panel),
+                                Some(window) => viewers.iter().any(|(number, viewer)| windows::Kind::FigureViewer(*number).key() == window && viewer.bindings.has(panel)),
+                            };
+                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), holds, &runtime) {
                                 Ok(waiter) => waiters.push(waiter),
                                 Err(error) => answer(Err(error)),
                             }
                         }
-                        _ if early.is_some() => early.get_or_insert_default().push(call),
+                        _ if !types_known => early.push(call),
                         _ => {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
@@ -2088,7 +2102,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             trace::point("startup.catalog", || json!({}));
                             builtin.catalog_ready();
                             workbench.refresh_catalog();
-                            for call in early.take().into_iter().flatten() { let _ = self_proxy.send_event(AppEvent::Remote(call)); }
+                            types_known = true;
                             // What the open Viewers can add is known now.
                             for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| !viewer.closing) {
                                 viewer.state["processor_types"] = workbench.pure_processors();
@@ -2355,6 +2369,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             if let windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::Editor(_, device) = &kind {
                 if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
+        }
+        if !early.is_empty() && (types_known || closing) {
+            let drawing = !closing && (active || !queue.is_empty());
+            let (still, now): (Vec<_>, Vec<_>) = std::mem::take(&mut early).into_iter().partition(|call| drawing && undrawn(call, &bindings, &accepted, &viewers));
+            early = still;
+            for call in now { let _ = self_proxy.send_event(AppEvent::Remote(call)); }
         }
         if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now()); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;

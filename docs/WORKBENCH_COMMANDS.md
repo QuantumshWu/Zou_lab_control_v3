@@ -64,8 +64,9 @@ shows its model:
 - a row named (`node`, `device`, `panel`): that row whole, alone or beside the sections.
 
 To a client a panel is one row, what the board says of it and what its drawing says, in the
-board's order; until it is first drawn it has what the board says, and `board` is what is not
-one panel's. The sections (`zlc_bus::catalog::StateSection`; another name is refused with their
+board's order, and `board` is what is not one panel's. Until it is first drawn (a layout, a
+recipe or a run has just added it) the list has what the board says of it, and a call that names
+it is answered once it has been drawn. The sections (`zlc_bus::catalog::StateSection`; another name is refused with their
 list): `workspace`, `apparatus`, `devices`, `logic`, `board`, `panels`, `pulse` (the board and
 what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers` (`[{window,
 document, panels, logic}]`), `windows`, `share`, `stop_all`, `diagnostics`. Signals are
