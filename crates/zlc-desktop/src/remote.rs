@@ -105,7 +105,7 @@ fn undrawn(runtime: &Runtime, signal: &str, rests: &Rests) -> Vec<(Arc<str>, Str
 /// What is said beside the data of `signal` when they are not of the last run, or may not be ([`Runtime::stale`]).
 pub fn stale(runtime: &Runtime, signal: &str) -> Option<String> {
     Some(match runtime.stale(signal)? {
-        Stale::Unpublished(of) => format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."),
+        Stale::Unpublished(of) => format!("The run started last of what publishes {of} has published nothing of it: this was made before."),
         Stale::Left { signal, source } => {
             let node = split_signal(&signal).map_or("its node", |(node, _)| node);
             format!("{signal} was made of an earlier run of {source} than the last: start {node} to make it anew.")
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(stale(&runtime, FRAMES), None);
         drop(started);
         assert_eq!(shows(&then), Now);
-        assert_eq!(stale(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this is of the run before."));
+        assert_eq!(stale(&runtime, FRAMES).as_deref(), Some("The run started last of what publishes @logic/camera/frames has published nothing of it: this was made before."));
         let next = begin(FRAMES);
         commit(&runtime, &next, FRAMES, &schema, 0);
         assert!(matches!(shows(&then), Later(_)));
