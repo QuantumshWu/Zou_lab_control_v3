@@ -50,8 +50,11 @@ pub struct Board {
     pub selectors: bool,
     pub path: Option<PathBuf>,
     pub dirty: bool,
-    /// A replacement waiting for the runs it stopped, and what it says when it is done.
-    pub pending: Option<(Loaded, &'static str)>,
+    /// Which board this is: each that is to take the place of the one there is has a number of its own, the newest `asked`.
+    pub number: u64,
+    asked: u64,
+    /// A replacement waiting for the runs it stopped: its number, it, and what it says when it is done.
+    pub pending: Option<(u64, Loaded, &'static str)>,
     /// The recipe this board was loaded for.
     pub recipe: Option<Recipe>,
 }
@@ -62,7 +65,7 @@ pub struct Board {
 pub struct Recipe { pub order: Vec<String>, pub asked: usize, pub origin: String, pub ended: Option<String> }
 
 impl Default for Board {
-    fn default() -> Self { Self { panels: Vec::new(), paused: false, selectors: true, path: None, dirty: false, pending: None, recipe: None } }
+    fn default() -> Self { Self { panels: Vec::new(), paused: false, selectors: true, path: None, dirty: false, number: 0, asked: 0, pending: None, recipe: None } }
 }
 
 impl Board {
@@ -373,18 +376,21 @@ impl Workbench {
             self.stop_all(host);
         }
         let notes = loaded.notes.clone();
-        self.board.pending = Some((loaded, done));
-        if self.commit_board(host, false) { return Ok(json!({"replaced": true, "waiting_for": []})); }
+        self.board.asked += 1;
+        let board = self.board.asked;
+        self.board.pending = Some((board, loaded, done));
+        if self.commit_board(host, false) { return Ok(json!({"board": board, "replaced": true, "waiting_for": []})); }
         self.console_report = (format!("stopping {}; the board is replaced when they have stopped", running.join(", ")), "task");
         // v2 says what the layout could not keep at once; the replacement then says only `done`.
         if !notes.is_empty() { self.console_report = (notes.join("\n"), "warning"); }
-        Ok(json!({"replaced": false, "waiting_for": self.anything_runs()}))
+        Ok(json!({"board": board, "replaced": false, "waiting_for": self.anything_runs()}))
     }
 
     /// The board that waits replaces the current one once nothing runs (`waited`: it has been said to wait). Whether it did.
     pub(crate) fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
         if self.board.pending.is_none() || !self.anything_runs().is_empty() { return false; }
-        let (loaded, done) = self.board.pending.take().unwrap();
+        let (number, loaded, done) = self.board.pending.take().unwrap();
+        self.board.number = number;
         self.board.recipe = None;
         let said = loaded.notes.clone();
         for panel in std::mem::take(&mut self.board.panels) { host.close_panel(&panel.panel); }
@@ -419,7 +425,7 @@ impl Workbench {
         // v2: an empty board is left as it is ("the board is already empty").
         if self.board.panels.is_empty() && self.nodes.is_empty() {
             self.console_report = ("the board is already empty".into(), "idle");
-            return Ok(json!({"replaced": false, "waiting_for": []}));
+            return Ok(json!({"board": self.board.number, "replaced": false, "waiting_for": []}));
         }
         self.replace_board(Loaded { nodes: Vec::new(), panels: Vec::new(), notes: Vec::new(), path: None, renamed: BTreeMap::new() }, "board cleared",
             stop_running, "Clearing the board needs stop_running=true while Logic is active", host)
@@ -577,7 +583,7 @@ impl Workbench {
             "paused": self.board.paused, "selectors": self.board.selectors,
             "report": {"text": self.console_report.0, "severity": self.console_report.1},
             "active_task": self.active_task().map(|task| task.id.clone()), "frozen": frozen,
-            "pending_load": self.board.pending.as_ref().map(|(loaded, _)| loaded.path.clone())})
+            "pending_load": self.board.pending.as_ref().map(|(_, loaded, _)| loaded.path.clone())})
     }
 
     /// Read recipes off the owner turn: `name`'s with `parameters` (None: as written), or each one.
@@ -626,7 +632,7 @@ impl Workbench {
         let order: Vec<String> = followers.iter().copied().chain([entry]).map(str::to_owned).collect();
         if start { self.board.recipe = Some(Recipe { order: order.clone(), asked: 0, origin: origin.to_owned(), ended: None }); }
         self.poll_recipe(host);
-        Ok(json!({"recipe": name, "replaced": reply["replaced"], "nodes": order, "notes": notes,
+        Ok(json!({"recipe": name, "board": reply["board"], "replaced": reply["replaced"], "nodes": order, "notes": notes,
             "result_panels": recipe["result_panels"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|saved| renamed.get(saved)).collect::<Vec<_>>()}))
     }
 

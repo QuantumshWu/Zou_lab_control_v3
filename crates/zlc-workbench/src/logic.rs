@@ -48,6 +48,8 @@ pub struct Node {
     pub rechecked: u64,
     /// The current, else the last, run.
     pub run: Option<String>,
+    /// Counts the Starts of it that came to a run, or to following its source.
+    pub begun: u64,
     /// A refused Start or a failed run; cleared by the next draft change.
     pub error: Option<String>,
     pub follow: Option<Following>,
@@ -119,7 +121,7 @@ impl Node {
     /// catalogue's) until its own process answers its draft.
     pub(crate) fn new(id: String, name: String, type_id: String, draft: Draft, auto_preview: bool, descriptor: Option<&TypeDescriptor>) -> Self {
         let answers = descriptor.map(|item| item.node().answers.iter().map(|(query, answer)| (query.clone(), ((0, 0), Ok(answer.clone())))).collect()).unwrap_or_default();
-        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, run: None, error: None, follow: None,
+        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, run: None, begun: 0, error: None, follow: None,
                pending: None, preparing: None, removing: false, preview_panels: BTreeMap::new(), instance: Instance::Opening, answers, asks: BTreeMap::new(), resources: Map::new(), resource_issues: Vec::new(),
                missing_artifacts: Vec::new(), reading: None, start_reading: None, start_read: None, start_after_check: None }
     }
@@ -1555,10 +1557,13 @@ impl Workbench {
         let parent = pending.acquisition.clone();
         let token = pending.prepared.clone();
         let started = if follows { self.follow_source(id, pending) } else { self.launch(id, claims, pending, host) };
-        if let Err(error) = started {
-            if let Some(token) = token { self.discard_prepared(id, &token); }
-            if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
-            self.node_mut(id).unwrap().error = Some(error);
+        match started {
+            Ok(()) => self.node_mut(id).unwrap().begun += 1,
+            Err(error) => {
+                if let Some(token) = token { self.discard_prepared(id, &token); }
+                if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
+                self.node_mut(id).unwrap().error = Some(error);
+            }
         }
         true
     }

@@ -2466,6 +2466,25 @@ mod tests {
         assert!(!wb.owes());
     }
 
+    /// A Start refused is told as that, also when the source its node still follows begins its next run meanwhile.
+    #[test]
+    fn a_client_is_told_how_its_restart_of_a_follower_came_out() {
+        let mut catalog = catalog();
+        catalog["types"][3]["node"]["artifact_inputs"] = json!([]);
+        let (_root, mut wb, _calls, mut host) = rig("outcomes-restart", catalog);
+        add_open_node(&mut wb, &mut host, json!({"type_id": "occupancy", "source_signal": "@logic/camera_measurement/frames"}));
+        let occupancy = json!({"node": "occupancy"});
+        assert_eq!(client(&mut wb, &mut host, "start_node", occupancy.clone(), 11), Some(Ok(json!({"node": "occupancy", "phase": "following"}))));
+        let order = wb.node("occupancy").unwrap().follow.as_ref().unwrap().order;
+        wb.apply("start_node", &occupancy, &Origin::Remote("ai".into()), 12, &mut host);
+        let ticket = wb.node("occupancy").unwrap().preparing.unwrap();
+        wb.on_event(Event::Followed { instance: node_instance("occupancy"), order, hosted: "next".into() }, &mut host);
+        assert_eq!(wb.node("occupancy").unwrap().run.as_deref(), Some("occupancy#1"));
+        assert_eq!(told(&mut wb, 12), None);
+        wb.on_event(Event::Answered { ticket, result: Err("not now".into()) }, &mut host);
+        assert_eq!(told(&mut wb, 12), Some(Err("not now".into())));
+    }
+
     /// So are a device change, a board and a recipe.
     #[test]
     fn a_client_is_told_how_its_devices_and_its_board_came_out() {
@@ -2495,10 +2514,19 @@ mod tests {
         add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
         let layout = apply(&mut wb, &mut host, "save_layout", json!({"path": "one.layout.json"})).unwrap();
         assert_eq!(client(&mut wb, &mut host, "load_layout", json!({"path": layout["path"]}), 14), None, "its node's plugin is still to open");
+        // Written to another file meanwhile, it is the same board.
+        apply(&mut wb, &mut host, "save_layout", json!({"path": "two.layout.json"})).unwrap();
         event(&mut wb, Event::Opened { instance: node_instance("camera_measurement"), working_point: Value::Null }, &mut host);
         let loaded = told(&mut wb, 14).unwrap().unwrap();
         assert_eq!(loaded, json!({"notes": [], "issues": {"camera_measurement": ["Camera measurement needs a camera.adapter and this apparatus has none open"]}}));
         assert_eq!(client(&mut wb, &mut host, "clear_board", json!({}), 15), Some(Ok(json!({"issues": {}}))));
+        // One that another takes the place of is told so, be both of the same file.
+        assert_eq!(client(&mut wb, &mut host, "load_layout", json!({"path": layout["path"]}), 16), None);
+        wb.apply("load_layout", &json!({"path": layout["path"]}), &Origin::Remote("ai".into()), 17, &mut host);
+        settle(&mut wb, &mut host);
+        assert_eq!(wb.take_replies(), [(16, Err("another board has taken its place".to_owned()))]);
+        event(&mut wb, Event::Opened { instance: node_instance("camera_measurement"), working_point: Value::Null }, &mut host);
+        assert!(told(&mut wb, 17).unwrap().is_ok() && !wb.owes());
     }
 
     /// A run started with what a region set does not make it the node's own: the region,
