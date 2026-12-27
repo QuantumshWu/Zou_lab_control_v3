@@ -489,7 +489,6 @@ mod tests {
                    [json!([1, 1]), json!([1, 1]), json!([2, 2]), json!([2, 2]), json!([null, null]), json!([null, null])]);
     }
 
-    fn table(runtime: &Runtime, params: Value) -> [Value; 5] {
     /// What is kept of a node that runs until stopped is read as it stands, however long the window it is kept for.
     #[test]
     fn the_shots_kept_of_a_monitor_are_read_before_its_window_is_full() {
@@ -508,6 +507,7 @@ mod tests {
         assert_eq!((said["scope"].clone(), said["total"].clone(), said["rows"][0]["values"].clone()), (json!("dataset"), json!(4), json!([7, 8, null, 10])), "{said}");
     }
 
+    fn table(runtime: &Runtime, params: Value) -> [Value; 5] {
         let mut said = read_signal(runtime, Path::new("."), &params).unwrap().json;
         ["row_axes", "columns", "rows", "offset", "next_offset"].map(|key| said[key].take())
     }
