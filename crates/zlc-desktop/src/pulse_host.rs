@@ -417,7 +417,13 @@ impl PulseDesk {
                 let action = params["command"].as_str().unwrap_or("").to_owned();
                 let mut command = params.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
                 let host = self.plugins();
-                let reply: Reply = Box::new(move |result| if let Some(host) = host { host.respond(ticket, result.map_err(refused)); });
+                // Its SAFE is asked for by a run that leaves; the rest, to go on.
+                let leaves = action == "pulse_stop";
+                let reply: Reply = Box::new(move |result| match host {
+                    Some(host) if leaves => host.respond(ticket, result.map_err(refused)),
+                    Some(host) => host.grant(ticket, result),
+                    None => {}
+                });
                 // As every catalogue command is: its parameters checked, a control one written in the journal.
                 let spec = zlc_bus::catalog::find(&action).expect("the run commands are catalogue commands");
                 if let Err(error) = spec.validate(&crate::remote::parameters(&command)) { reply(Err(format!("Invalid {action}: {error}"))); return None; }
@@ -2765,8 +2771,8 @@ mod tests {
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }
 
-    /// A run that watches its FIRE's report is told it when the board has it (nobody polls); one
-    /// stopped meanwhile is told its FIRE can no longer report, and no wait outlives it.
+    /// A run that watches its FIRE's report is told it when the board has it (nobody polls); one stopped meanwhile,
+    /// with the board made safe at once (Stop all), leaves by its Stop, and no wait outlives it.
     #[test]
     fn a_run_is_told_its_report_and_its_wait_ends_with_it() {
         let Some(python) = std::env::var_os("ZLC_PLUGIN_PYTHON") else { return };
@@ -2777,7 +2783,7 @@ mod tests {
         let finished = |run: &str, stop: bool| loop {
             match plugin_events.recv_timeout(Duration::from_secs(30)).expect("a run event") {
                 HostEvent::Request { op, params, .. } => panic!("the window was asked {op} {params}: the desk answers the board's commands"),
-                HostEvent::RunReady { run: id, .. } if id == run && stop => { plugins.stop_run("fire", &id).unwrap(); }
+                HostEvent::RunReady { run: id, .. } if id == run && stop => { plugins.stop_run("fire", &id).unwrap(); board(&pulse).safe().unwrap(); }
                 HostEvent::RunFinished { run: id, outcome, result, error, .. } if id == run => break (outcome, result, error),
                 HostEvent::Failed { reason, .. } => panic!("plugin failed: {reason}"),
                 _ => {}
@@ -2790,8 +2796,7 @@ mod tests {
         no_watch_left(&pulse);
         let run = start(&plugins, "fire", json!({"document": document.display().to_string(), "repeats": 0}));
         let (_, result, _) = finished(&run, true);
-        assert_eq!(result["first_done"], false);
-        assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled") || error.contains("can no longer report")), "{result}");
+        assert_eq!((&result["first_done"], &result["error"]), (&json!(false), &json!("cancelled")));
         no_watch_left(&pulse);
         plugins.shutdown(); let mut pulse = pulse; pulse.shutdown();
     }
@@ -2838,19 +2843,19 @@ mod tests {
             run
         };
         let ended = |run: &str| loop {
-            if let HostEvent::RunFinished { run: over, outcome, .. } = plugin_events.recv_timeout(Duration::from_secs(30)).expect("its end") { if over == run { break outcome; } }
+            if let HostEvent::RunFinished { run: over, outcome, error, .. } = plugin_events.recv_timeout(Duration::from_secs(30)).expect("its end") { if over == run { break (outcome, error); } }
         };
         plugins.open("fire", "fire_watcher", json!({}), json!({})).unwrap();
         let run = waiting();
         plugins.stop_run("fire", &run).unwrap();
         claim(&pulse, &["fire"]);
-        assert_eq!(ended(&run), "stopped");
+        assert_eq!(ended(&run), ("stopped".to_owned(), None), "its Stop is no failure of its FIRE");
         assert_eq!(board(&pulse).last_fire(), None, "told to stop, it plays no more");
         assert!(lock(&pulse.desk.0.runs).is_empty());
         lock(&pulse.desk.0.held).claims = None;
         let run = waiting();
         assert!(plugins.spi("echo", "crash", json!([]), json!({}), Duration::from_secs(10)).is_err());
-        assert_eq!(ended(&run), "failed");
+        assert_eq!(ended(&run).0, "failed");
         claim(&pulse, &["fire"]);
         let (sender, drained) = channel();
         pulse.desk.device_lane().run(move || { let _ = sender.send(()); });

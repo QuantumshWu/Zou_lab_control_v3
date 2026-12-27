@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 import numpy as np
 
 from .declare import NODE_INSTANCE, DatasetOutputDeclaration
-from .wire import PluginError
+from .wire import PluginError, raise_remote
 
 if TYPE_CHECKING:
     from .host import Run
@@ -289,20 +289,21 @@ class Watched:
     """A catalogue read a run watches (:meth:`RunContext.watch`): answered once when the watch
     begins, then told by the core each time what it reads changes -- nothing asks again.
 
-    ``latest`` is the newest answer, the same object until something new is told; a read the
-    core could not answer is raised there. :meth:`wait` sleeps until something new is told.
+    ``latest`` is the newest answer, the same object until something new is told; why the core
+    has none is raised there, as an answer's error is (``cancelled`` once the run was told to
+    stop). :meth:`wait` sleeps until something new is told.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Condition()
-        self._told: tuple[Any, str | None] | None = None
+        self._told: tuple[Any, dict[str, Any] | None] | None = None
         self._count = 0
 
     def tell(self, told: Mapping[str, Any]) -> None:
         """What the core told: ``{value}`` or ``{error}``."""
 
         with self._lock:
-            self._told = (told.get("value"), None if told.get("error") is None else str(told["error"]))
+            self._told = (told.get("value"), told.get("error"))
             self._count += 1
             self._lock.notify_all()
 
@@ -338,7 +339,7 @@ class Watched:
             raise RuntimeError("the watch has not been answered yet")
         value, error = told
         if error is not None:
-            raise RuntimeError(error)
+            raise_remote(error)
         return value
 
 

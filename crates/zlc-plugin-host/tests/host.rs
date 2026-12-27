@@ -524,6 +524,35 @@ fn a_run_asks_for_fits_on_lent_arrays_and_its_stop_ends_them() {
     host.shutdown();
 }
 
+/// What a run waits for to go on with ends as its Stop once it was told to stop, whatever the application says was in
+/// the way: it stops with no error. One not told fails with what the application said.
+#[test]
+fn a_stopped_run_is_refused_nothing_it_waited_for() {
+    let Some((host, _runtime, _safe, events)) = host() else { return };
+    host.open("echo", "test.echo", json!({}), json!({})).unwrap();
+    host.open("counter", "counter", json!({}), json!({})).unwrap();
+    for stopped in [true, false] {
+        let run = host.start_run("counter", RunRequest { prepared: None, device_labels: Default::default(), device_units: Default::default(),
+            values: json!({"count": 1, "size": 128}), devices: [("echo".to_owned(), "echo".to_owned())].into(), shared: Default::default(), reads: Default::default(), origin: Origin::Operator,
+            resources: json!({}), source_signal: None, run_directory: None, outputs: Default::default(), record_devices: true }).unwrap();
+        let (outcome, error) = loop {
+            match events.recv_timeout(Duration::from_secs(60)).expect("run events") {
+                HostEvent::Request { run: id, ticket, op, .. } if id == run => {
+                    assert_eq!(op, "run.snapshot");
+                    if stopped { host.stop_run("counter", &run).unwrap(); }
+                    host.grant(ticket, Err("the acquisition context has ended".into()));
+                }
+                HostEvent::RunFinished { run: id, outcome, error, .. } if id == run => break (outcome, error),
+                HostEvent::Failed { reason, .. } => panic!("plugin failed: {reason}"),
+                _ => {}
+            }
+        };
+        if stopped { assert_eq!((outcome.as_str(), error), ("stopped", None)); }
+        else { assert_eq!((outcome.as_str(), &error.unwrap()["message"]), ("failed", &json!("the acquisition context has ended"))); }
+    }
+    host.shutdown();
+}
+
 /// A Stop the node's code never looks at still ends its run, stopped, within the plugin host's grace
 /// (`zlc_plugin.host.STOP_GRACE_SECONDS`, 2 s) and the C call under way: its `finally` still asks
 /// the core its cleanup, and the run's end says where the host stopped it. Before the host enforced
