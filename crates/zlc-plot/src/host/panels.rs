@@ -238,6 +238,9 @@ impl Panels {
         Ok(())
     }
 
+    /// The signal whose data a panel goes on to show; none of one that holds a read still.
+    pub fn follows(&self, panel: &str) -> Option<&str> { self.bindings.get(panel).filter(|binding| binding.frozen.is_none()).map(|binding| &*binding.signal) }
+
     /// (panel, signal, window, kind as added) of every board panel (not the Edits).
     pub fn describe(&self) -> Vec<(String, String, usize, String)> {
         self.bindings.iter().filter(|(_, binding)| binding.frozen.is_none()).map(|(panel, binding)| (panel.clone(), binding.signal.to_string(), binding.window, binding.initial_kind.clone())).collect()

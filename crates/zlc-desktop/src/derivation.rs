@@ -203,7 +203,12 @@ impl RoiWorker {
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
             // and with them its source's same-shot group (v2 withdraws a consumer that ends early).
-            if let Err(error)=&result {report(format!("{owner}: {error}"));return roi_output(&runtime,&panel,&follower);}
+            if let Err(error)=&result {
+                let said=format!("{owner}: {error}");
+                if let Some(drawing)=&drawing {drawing.failed(said.clone());}
+                report(said);
+                return roi_output(&runtime,&panel,&follower);
+            }
             output.seal();output
         }).map_err(|error|error.to_string())?;
         Ok(Self {cancel,follower:wake,worker:Some(worker)})
@@ -395,12 +400,7 @@ mod tests {
         let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
         let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
         let first=begin();shot(&first,1);
-        // The drawing it is made in is done once it has answered that shot.
-        let drawing:Drawing=Arc::new(());let held=Arc::downgrade(&drawing);
-        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),Some(drawing)).unwrap();
-        let deadline=Instant::now()+Duration::from_secs(10);
-        while held.strong_count()>0 {assert!(Instant::now()<deadline);std::thread::yield_now();}
-        assert!(runtime.signals().iter().any(|info|&*info.signal==MEAN && info.published));
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),None).unwrap();
         let answer=mean(&runtime,|shot,_|shot==1);
         assert!(!answer.sealed,"its source goes on");
         shot(&first,2);runtime.seal(&first,json!({})).unwrap();
@@ -415,6 +415,58 @@ mod tests {
         assert_ne!(next.generation.id(),again.generation.id());
         runtime.seal(&second,json!({})).unwrap();
         mean(&runtime,|shot,sealed|shot==1 && sealed);
+    }
+
+    /// A job is done once its region has answered the picture it was drawn on, or could not: whoever asked for it hears why.
+    #[test]
+    fn a_job_is_done_once_its_region_has_answered_or_failed() {
+        let runtime=Runtime::new();
+        let picture=|owner:&str,signal:&str,schema:Arc<DatasetSchema>| {
+            let run=runtime.begin(owner,latest(signal,&schema),json!({})).unwrap();
+            runtime.commit(&run,&event(&schema,signal,1,Vec::new())).unwrap();
+            run
+        };
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|_|{}),Arc::new(||{}));
+        let mut made=|effect:Effect| {
+            let (tell,told)=std::sync::mpsc::channel();
+            let job=crate::science::Making::new(move|failed|{let _=tell.send(failed);});
+            regions.apply(effect,Some(Arc::new(Mutex::new(true))),Some(job)).unwrap();
+            told.recv_timeout(Duration::from_secs(10)).expect("it is done")
+        };
+        let camera=picture("camera","frames",image_schema());
+        assert_eq!(made(region(&runtime,&camera)),None);
+        assert!(runtime.signals().iter().any(|info|&*info.signal==MEAN && info.published));
+        // It is cut from a picture of another layout than it was planned for.
+        let other=picture("other","sites",zlc_plot::host::fixtures::status_schema());
+        let Effect::Roi {panel,plan,metadata,..}=region(&runtime,&camera) else {unreachable!()};
+        let source=HostRead::new(runtime.read_views(&[(other,"sites".into(),None)]).remove(0).unwrap()).unwrap();
+        let failed=made(Effect::Roi {panel,source,plan,metadata}).expect("it could not");
+        assert!(failed.starts_with("panel-1/roi: "),"{failed}");
+    }
+
+    /// A region changed just as its source starts anew is of nothing yet: what the one before it made stays on the
+    /// board, and whoever asks for the region's is told that it is still to be made, until the new run has a shot.
+    #[test]
+    fn a_region_changed_as_its_source_starts_anew_is_still_to_be_made() {
+        let runtime=Runtime::new();let schema=image_schema();
+        let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
+        let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
+        let (first,allowed)=(begin(),||Some(Arc::new(Mutex::new(true))));
+        shot(&first,1);
+        regions.apply(region(&runtime,&first),allowed(),None).unwrap();
+        let before=mean(&runtime,|shot,_|shot==1);
+        let Effect::Roi {panel,source,plan,..}=region(&runtime,&first) else {unreachable!()};
+        runtime.seal(&first,json!({})).unwrap();
+        let second=begin();
+        let (tell,told)=std::sync::mpsc::channel();
+        let job=crate::science::Making::new(move|failed|{let _=tell.send(failed);});
+        regions.apply(Effect::Roi {panel,source,plan,metadata:json!({"operation":"another"})},allowed(),Some(job)).unwrap();
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)).expect("it is done"),None);
+        assert_eq!((mean(&runtime,|_,_|true).generation.id(),runtime.standing(MEAN)),(before.generation.id(),Standing::Owed));
+        shot(&second,7);
+        mean(&runtime,|shot,sealed|shot==7 && !sealed);
+        assert_eq!(runtime.standing(MEAN),Standing::Open);
     }
 
     /// A region whose source starts again in another layout derives nothing of that, and the picture waits for it no more.

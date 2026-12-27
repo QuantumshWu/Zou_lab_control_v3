@@ -72,6 +72,8 @@ pub struct Execution<R> {
     pub presented: BTreeMap<String, R>,
     /// The reads this command's new scenes were prepared from.
     pub admitted: BTreeMap<String, R>,
+    /// The read each panel was to show by this command, whether it could or not; one kept at its update interval was given none.
+    pub given: BTreeMap<String, R>,
 }
 
 pub type SessionHandle = Arc<Mutex<PlotSession>>;
@@ -540,7 +542,7 @@ impl<R: DocumentRead> FigureDocument<R> {
             .map(|(key, staged)| (key.clone(), staged.read.clone())).collect();
         self.offered_fronts = fronts.keys().cloned().collect();
         let presented = self.inputs.iter().map(|(key, read)| (key.clone(), read.clone())).collect();
-        Ok(Execution { state, fronts, effects, presented, admitted })
+        Ok(Execution { state, fronts, effects, presented, admitted, given: reads })
     }
 
     /// `_live_command`: one panel's authoring command.

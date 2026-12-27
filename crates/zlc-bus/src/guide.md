@@ -205,7 +205,13 @@ such as a frame pair. Per-site scan curves: `facet_grid` with `cell_kind: "curve
 Selectors (ROI, range, threshold, crosshair): `configure {panel, selectors: [{kind: "area", value: {x: [x0,
 x1], y: [y0, y1]}, facet_index: null}]}`; an image's area publishes `@logic/<panel>/roi_frame`.
 `set_panel_overlay` draws Occupancy's site rings on an image. `rename_panel`, `set_panel_interval`,
-`order_panels`, `close_panel`. `get_panel_image {panel}` is the picture; `get_window_image` the whole window.
+`order_panels`, `close_panel`. `get_panel_image {panel}` is the picture; `get_window_image` the whole window as it is on
+screen.
+
+A panel is read (`get_panel_image`, `get_fit`, `save`) with all the data there is when you ask, and a command that
+changes one is answered once its picture, its fit and what its area publishes are there. Between a run's end or a
+`configure` and a read there is nothing to wait for. When the panel cannot show those data the read says why: a paused
+board draws nothing (`set_board {paused: false}`).
 
 ## fit
 
@@ -223,7 +229,7 @@ so another panel can plot e.g. `@logic/<panel>/decay_time` per site; `publish_pa
 
 A cloud's size and place: draw an area around it on its image panel (see plot); `add_panel {signal:
 "@logic/<panel>/roi_frame", kind: "curve"}` is the area's profile along x, averaged over its other axes; then
-`configure` that panel's `fit: {model: "gaussian_offset"}`, `wait {panel}` and `get_fit {panel}`.
+`configure` that panel's `fit: {model: "gaussian_offset"}` and `get_fit {panel}`.
 
 The last shots side by side: `add_panel {signal, kind: "facet_grid"}` and `configure {panel, binding: {window: 6}}`
 show each of the last 6 in a cell of its own; `configure {panel, semantic: {cell_kind: "curve"}}` makes the cells
@@ -237,7 +243,7 @@ datasets and sections (`dataset`, `plot` with the recipe and fit, `source`, `lin
 Relative paths in other commands are from the workspace root too, except resource fields (a pulse), which name a file
 in their folder (`pulses/`).
 
-`save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its
+`save {panel, path: "data/.../result.png"}` writes the panel's picture (a PNG, or a PDF/SVG by the suffix) and its
 Figure archive (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is
 refused, naming it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`)
 writes its held snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document,
@@ -298,8 +304,8 @@ A wait ends in one of three ways: `reached`; `reached: false` at once, when what
 `timed_out`, which ends the watching, never the run. `wait {node, until, run?}` is for its run to have completed
 (`until: "ready"`: to be ready; `"request"`: to ask the operator) and answers with the run's row: one that failed,
 was stopped or asks something has not completed. `wait {signal}` is for data newer than the signal has when it is
-asked, also of a run still to start; with the node that publishes it at rest none comes. `batch` stops at an
-error, an unmet `expect`, or a wait that has not reached what it is for; what ran stays done.
+asked, also of a run still to start; none comes by itself once what publishes it, or what that is made of, is at rest.
+`batch` stops at an error, an unmet `expect`, or a wait that has not reached what it is for; what ran stays done.
 
 `list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and
 `seconds_since_answer` since it last answered one.

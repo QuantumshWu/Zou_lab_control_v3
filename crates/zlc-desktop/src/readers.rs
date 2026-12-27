@@ -7,13 +7,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::ReadSignal;
+use zlc_bus::catalog::{ReadSignal, Timeout};
 use zlc_bus::door::ToolOutput;
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::restrict::Source;
-use zlc_core::runtime::{Read, ReadKind, Runtime, Storage};
+use zlc_core::runtime::{Read, ReadKind, Runtime, Standing, Storage};
 use zlc_core::schema::{Axis, Coordinate, DatasetSchema, DomainRole, ValidityContract};
 use zlc_core::AnyBuffer;
 
@@ -238,9 +239,14 @@ fn valid_at(block: &DataBlock, rp: usize, cell: usize) -> bool {
 
 /// What a read of a signal names, and whether its run has ended: the latest publication of the live run, else of
 /// the newest that published (`generation`: of that run alone), or, with `dataset`, all the core holds of it. Where a
-/// dataset is what is published (an opened Figure's), the latest publication is that.
+/// dataset is what is published (an opened Figure's), the latest publication is that. What a panel has still to make --
+/// the last of a run that has ended, or its region or fit as it now is -- is waited for.
 fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String> {
     let name = asked.signal.as_str();
+    let made = || runtime.standing(name) != Standing::Owed;
+    if asked.generation.is_none() && !made() && !runtime.watch_changes().and_then(|changes| changes.wait_until(Instant::now() + Timeout::default().0, made)).map_err(|error| error.to_string())? {
+        return Err(format!("{name} is still to be made: its panel has not drawn the last data (a paused board draws nothing: set_board {{paused: false}}), or has had none since its region or fit was changed"));
+    }
     let candidates: Vec<_> = runtime.signals().into_iter().filter(|signal| signal.signal.as_ref() == name && signal.published).collect();
     let chosen = match asked.generation.as_deref() {
         Some(generation) => candidates.into_iter().find(|signal| signal.generation.id().as_uuid().to_string() == generation)

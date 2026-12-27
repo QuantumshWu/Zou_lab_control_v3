@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use zlc_bus::catalog::{GetState, ListSignals, RunMilestone, StateSection, Wait};
+use zlc_bus::catalog::{GetState, ListSignals, RunMilestone, StateSection, Timeout, Wait};
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows::{self, line};
-use zlc_core::runtime::{PublicationKey, Runtime, SignalDescription};
+use zlc_core::runtime::{PublicationKey, Runtime, SignalDescription, Standing};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 
 /// First request id given to remote commands; the window counts up from 1.
@@ -26,6 +26,42 @@ pub type Reply = mpsc::Sender<Result<ToolOutput, String>>;
 
 /// One tool call travelling into the event loop.
 pub struct RemoteCall { pub origin: Origin, pub name: String, pub params: Value, pub reply: Reply }
+
+/// A client's call the program is still to take up: it does once what the call is of is there. `then`: the newest there
+/// was of what its panel shows when it was asked; `until`: when it is told what is missing instead.
+pub struct Early { pub call: RemoteCall, pub then: Option<PublicationKey>, pub until: Instant }
+
+impl Early {
+    pub fn new(call: RemoteCall, then: Option<PublicationKey>) -> Self { Self { call, then, until: Instant::now() + Timeout::default().0 } }
+    /// Whether its answer is what a panel shows.
+    pub fn reads_a_panel(&self) -> bool { matches!(self.call.name.as_str(), "get_panel_image" | "get_fit" | "save") }
+}
+
+/// Whether a call is taken up now, later, or never; and why not now.
+#[derive(Debug, PartialEq)]
+pub enum Turn { Now, Later(String), Never(String) }
+
+/// A panel that goes on to show `signal`, and what it has come to: the publication its picture is of, the one it was last
+/// given to show, which it may not have been able to, and what it says of itself (`error`, `says`).
+pub struct Shown<'a> { pub panel: &'a str, pub signal: &'a str, pub shows: Option<&'a PublicationKey>, pub given: Option<&'a PublicationKey>,
+                       pub error: Option<&'a str>, pub says: Option<&'a str> }
+
+impl Shown<'_> {
+    /// Whether it is read now: once it shows all there was of its signal when `then` was the newest. `still`: why it
+    /// draws nothing more, if it does not.
+    pub fn read(&self, runtime: &Runtime, then: Option<&PublicationKey>, still: Option<String>) -> Turn {
+        let own = |key: Option<&'_ PublicationKey>| key.filter(|key| *key.signal == *self.signal).cloned();
+        let (shows, given) = (own(self.shows), own(self.given));
+        let (panel, signal, why) = (self.panel, self.signal, |said: Option<&str>| said.map(|said| format!(": {said}")).unwrap_or_default());
+        if !runtime.behind(signal, shows.as_ref(), then) {
+            if shows.is_none() && self.shows.is_some() { return Turn::Never(format!("{panel} shows nothing of {signal} yet{}", why(self.error.or(self.says)))); }
+            return Turn::Now;
+        }
+        if self.error.is_some() && !runtime.behind(signal, given.as_ref(), then) { return Turn::Never(format!("{panel} cannot show the newest of {signal}{}", why(self.error))); }
+        still.map_or_else(|| Turn::Later(format!("{panel} does not show yet what there was of {signal} when it was asked")),
+            |still| Turn::Never(format!("{panel} does not show the newest of {signal}: {still}")))
+    }
+}
 
 /// What the application answers the call `name`, however long that takes: whoever asked decides how long to wait.
 pub fn answered(name: &str, answer: &mpsc::Receiver<Result<ToolOutput, String>>) -> Result<ToolOutput, String> {
@@ -132,8 +168,9 @@ pub fn parameters(command: &Value) -> Value {
 
 /// A pending remote command. `panel`: the one its reply tells of, which it names or makes (`makes`); a Figure opened
 /// (`opens`) is told with all of its own. `workbench`: the reply is the workbench's own result, not a panel summary.
-/// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of.
-struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32> }
+/// `save`: a `save`, whose files already there are a refusal. `viewer`: the Figure Viewer it is of. `jobs`: its jobs for
+/// the scientific worker that are not done yet, with all they make; `answer`: what it is told once they are.
+struct Pending { reply: Reply, panel: Option<String>, opens: bool, workbench: bool, save: bool, viewer: Option<u32>, jobs: u32, answer: Option<Result<ToolOutput, String>> }
 
 /// What clients have asked and are still to be answered, by request; and which of it was refused, for the end of the turn.
 #[derive(Default)]
@@ -142,6 +179,21 @@ pub struct Asked { waiting: BTreeMap<u64, Pending>, pub refused: BTreeSet<u64> }
 impl Asked {
     pub fn ask(&mut self, request: u64, call: &RemoteCall) { self.waiting.insert(request, pending(call)); }
     fn of(&mut self, command: &Value) -> Option<&mut Pending> { command["id"].as_u64().and_then(|request| self.waiting.get_mut(&request)) }
+
+    /// A job of the command is done, with all it makes; `failed`: why something of that is not made.
+    pub fn made(&mut self, request: u64, failed: Option<String>) {
+        let Some(entry) = self.waiting.get_mut(&request) else { return };
+        entry.jobs = entry.jobs.saturating_sub(1);
+        if let Some(why) = failed { entry.answer = Some(Err(format!("The panel is as asked, but not all it makes is there: {why}"))); }
+        self.give(request);
+    }
+
+    /// Its answer goes to who asked once nothing more is made of the command; that it was refused, at once.
+    fn give(&mut self, request: u64) {
+        if self.waiting.get(&request).and_then(|entry| Some(entry.answer.as_ref()?.is_err() || entry.jobs == 0)) != Some(true) { return; }
+        let Some(Pending { reply, answer: Some(answer), .. }) = self.waiting.remove(&request) else { return };
+        let _ = reply.send(answer);
+    }
 }
 
 /// The request, when it is a client's.
@@ -150,6 +202,11 @@ pub fn of_client(request: &Value) -> Option<u64> { request.as_u64().filter(|requ
 /// The command, if it is a client's, makes `panel`: that one its reply tells of.
 pub fn makes(asked: &mut Asked, command: &Value, panel: &str) {
     if let Some(pending) = asked.of(command) { pending.panel = Some(panel.to_owned()); }
+}
+
+/// A job of the command goes to the scientific worker: if it is a client's, it is answered once all that makes is made.
+pub fn works(asked: &mut Asked, command: &Value) {
+    if let Some(pending) = asked.of(command) { pending.jobs += 1; }
 }
 
 /// The command, if it is a client's, is of the Figure Viewer `number`.
@@ -264,46 +321,46 @@ fn pending(call: &RemoteCall) -> Pending {
     Pending { reply: call.reply.clone(), panel: call.params["panel"].as_str().map(str::to_owned), opens: call.name == "open",
         // get_fit answers with the fit table itself (v2 lab_results), as workbench commands answer with their result.
         workbench: zlc_workbench::Workbench::handles(&call.name) || call.name.starts_with("pulse_") || call.name == "get_fit",
-        save: call.name == "save", viewer: None }
+        save: call.name == "save", viewer: None, jobs: 0, answer: None }
 }
 
-/// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries.
+/// Answer the remote command a state message answers: its reply (reply.rs) and the state it carries. Its first answer
+/// is its own; only a failure takes the place of that.
 pub fn settle(accepted: &Value, asked: &mut Asked) {
     let Some(request) = accepted["request"].as_u64() else { return };
-    let Some(entry) = asked.waiting.remove(&request) else { return };
-    if let Some(error) = accepted["error"].as_str() {
-        asked.refused.insert(request);
-        let _ = entry.reply.send(Err(error.to_owned()));
-        return;
-    }
+    let Some(entry) = asked.waiting.get_mut(&request) else { return };
+    let answer = answer(entry, accepted);
+    if answer.is_err() { asked.refused.insert(request); }
+    if answer.is_err() || entry.answer.is_none() { entry.answer = Some(answer); }
+    asked.give(request);
+}
+
+/// What a state message says to who asked the command it answers.
+fn answer(entry: &Pending, accepted: &Value) -> Result<ToolOutput, String> {
+    if let Some(error) = accepted["error"].as_str() { return Err(error.to_owned()); }
     // A save onto files already there wrote nothing (the window asks Overwrite or Cancel): refused, naming them.
     if let Some(existing) = accepted["saved"]["exists"].as_array().filter(|_| entry.save) {
         let files: Vec<&str> = existing.iter().filter_map(Value::as_str).collect();
         let one = files.len() == 1;
-        asked.refused.insert(request);
-        let _ = entry.reply.send(Err(format!("Nothing was saved: {} already exist{}. Pass overwrite: true to write over {}.",
-                                             files.join(" and "), if one { "s" } else { "" }, if one { "it" } else { "them" })));
-        return;
+        return Err(format!("Nothing was saved: {} already exist{}. Pass overwrite: true to write over {}.",
+                           files.join(" and "), if one { "s" } else { "" }, if one { "it" } else { "them" }));
     }
     // A command about a panel answers with the panel's row, any other with its result.
-    if entry.workbench || !(entry.opens || entry.save || entry.panel.is_some()) {
-        let _ = entry.reply.send(Ok(ToolOutput { json: accepted["result"].clone(), png: None }));
-        return;
-    }
+    if entry.workbench || !(entry.opens || entry.save || entry.panel.is_some()) { return Ok(ToolOutput { json: accepted["result"].clone(), png: None }); }
     // A Figure Viewer's document is told as its own section (viewer_message).
     let of = |row: &&Value| entry.opens || entry.panel.as_deref().is_some_and(|panel| row["id"] == panel);
     let mut reply = json!({"panels": panels(accepted.get("viewer").unwrap_or(accepted)).iter().filter(of).map(rows::facts).collect::<Value>()});
     if !accepted["result"].is_null() { reply["result"] = accepted["result"].clone(); }
     // A save answers with the files it wrote (the document's `saved`).
     if entry.save { reply["saved"] = accepted["saved"].clone(); }
-    let _ = entry.reply.send(Ok(ToolOutput { json: reply, png: None }));
+    Ok(ToolOutput { json: reply, png: None })
 }
 
-/// A client's wait: until a signal has newer data, a panel a newer frame or a node's run a milestone, or `until`.
-/// `signal`: with its newest publication when the wait began; `run`: only that run of the node; `past`: the node's
-/// ended run when the wait began while a new one was still to start; `viewer`: the window of the Figure Viewer whose
-/// board holds the panel and the node, None for the live board.
-pub struct Waiter { viewer: Option<String>, signal: Option<(String, Option<PublicationKey>)>, panel: Option<(String, u64)>, node: Option<(String, RunMilestone)>,
+/// A client's wait: until a signal has newer data or a node's run a milestone, or `until`. `signal`: with its newest
+/// publication when the wait began; `run`: only that run of the node; `past`: the node's ended run when the wait began
+/// while a new one was still to start; `viewer`: the window of the Figure Viewer whose board holds the node, None for
+/// the live board.
+pub struct Waiter { viewer: Option<String>, signal: Option<(String, Option<PublicationKey>)>, node: Option<(String, RunMilestone)>,
                     run: Option<String>, past: Option<Value>, pub until: Instant, reply: Reply }
 
 impl Waiter {
@@ -313,11 +370,9 @@ impl Waiter {
         viewers.iter().find(|(open, _)| open == window).map(|(_, state)| *state)
     }
 
-    /// What it names that is not there (`board`: its board's state; `held`: as `waiter` has it), said as whoever names
-    /// it is told.
-    fn missing(&self, board: &Value, held: &impl Fn(Option<&str>, &str) -> bool, known: impl Fn(&str) -> bool) -> Option<String> {
-        self.panel.as_ref().filter(|(panel, _)| !held(self.viewer.as_deref(), panel)).map(|(panel, _)| no_panel(panel))
-            .or_else(|| self.node.as_ref().filter(|(node, _)| node_row(board, node).is_none()).map(|(node, _)| no_node(node)))
+    /// What it names that is not there (`board`: its board's state), said as whoever names it is told.
+    fn missing(&self, board: &Value, known: impl Fn(&str) -> bool) -> Option<String> {
+        self.node.as_ref().filter(|(node, _)| node_row(board, node).is_none()).map(|(node, _)| no_node(node))
             .or_else(|| self.signal.as_ref().filter(|(signal, _)| !known(signal)).map(|(signal, _)| no_signal(signal)))
     }
 }
@@ -325,10 +380,6 @@ impl Waiter {
 /// Whether there is such a signal; one still to begin is known by what will publish it.
 fn known(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> bool {
     publisher(signal, live, viewers).is_some() || runtime.signals().iter().any(|held| &*held.signal == signal)
-}
-
-fn frame_sequence(accepted: &Value, panel: &str) -> Option<u64> {
-    accepted["panels"].as_array()?.iter().find(|row| row["id"] == panel)?["frame"]["sequence"].as_u64()
 }
 
 fn node_row<'a>(accepted: &'a Value, node: &str) -> Option<&'a Value> { accepted["logic"].as_array()?.iter().find(|row| row["node_id"] == node) }
@@ -356,25 +407,13 @@ fn reached(run: &Value, until: RunMilestone) -> bool {
 /// releases the wait so it can be answered).
 fn settled(run: &Value, until: RunMilestone) -> bool { reached(run, until) || terminal(run) || run["request"].is_object() }
 
-/// The wait a call asks for, on the board that holds what it names: the live one, or one of the open Figure Viewers'.
-/// `held`: whether that board (a Viewer's by its window) holds a panel, drawn yet or not.
-pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], held: impl Fn(Option<&str>, &str) -> bool, runtime: &Runtime) -> Result<Waiter, String> {
+/// The wait a call asks for, on the board that holds the node it names: the live one, or one of the open Figure Viewers'.
+pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> Result<Waiter, String> {
     let asked: Wait = serde_json::from_value(call.params.clone()).map_err(|error| error.to_string())?;
-    let (panel, node) = (asked.panel.as_deref(), asked.node.as_deref());
-    let holds = |window: Option<&str>, state: &Value| panel.is_none_or(|panel| held(window, panel)) && node.is_none_or(|node| node_row(state, node).is_some());
-    let (viewer, accepted) = if holds(None, live) { (None, live) } else {
-        viewers.iter().find(|(window, state)| holds(Some(window), state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| match (panel, node) {
-            (Some(panel), Some(node)) => format!("No board has both the panel {panel:?} and the logic node {node:?}"),
-            (Some(panel), None) => no_panel(panel),
-            (None, node) => no_node(node.unwrap_or_default()),
-        })?
-    };
-    let panel = match panel {
-        Some(panel) => {
-            let after = asked.after_sequence.or_else(|| frame_sequence(accepted, panel)).unwrap_or(0);
-            Some((panel.to_owned(), after))
-        }
-        None => None,
+    let node = asked.node.as_deref();
+    let holds = |state: &Value| node.is_none_or(|node| node_row(state, node).is_some());
+    let (viewer, accepted) = if holds(live) { (None, live) } else {
+        viewers.iter().find(|(_, state)| holds(state)).map(|(window, state)| (Some(window.clone()), *state)).ok_or_else(|| no_node(node.unwrap_or_default()))?
     };
     let signal = asked.signal.as_deref().map(|signal| known(signal, live, viewers, runtime)
         .then(|| (signal.to_owned(), runtime.newest(signal))).ok_or_else(|| no_signal(signal))).transpose()?;
@@ -394,29 +433,57 @@ pub fn waiter(call: &RemoteCall, live: &Value, viewers: &[(String, &Value)], hel
             past = Some(row["run"]["run"].clone());
         }
     } else if run.is_some() { return Err("run names one run of node; give node too".into()); }
-    if panel.is_none() && signal.is_none() && node.is_none() { return Err("wait needs node, signal and/or panel".into()); }
-    Ok(Waiter { viewer, signal, panel, node, run, past, until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
+    if signal.is_none() && node.is_none() { return Err("wait needs node and/or signal".into()); }
+    Ok(Waiter { viewer, signal, node, run, past, until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
 }
 
 /// Which publication of a signal it is, as read_signal names it.
-fn publication(key: &PublicationKey) -> Value { json!({"generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal}) }
+pub fn publication(key: &PublicationKey) -> Value { json!({"generation": key.generation.as_uuid().to_string(), "revision": key.revision, "ordinal": key.ordinal}) }
 
-/// The row of what publishes `signal`, on whichever board it is: a node, or a panel whose region or fit it is of.
-fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<&'a Value> {
+/// Who publishes a signal: a node, by its row; or a panel whose region or fit it is of, by the signal that shows.
+enum Publisher<'a> { Node(&'a Value), Panel(&'a str) }
+
+/// Who publishes `signal`, on whichever board it is.
+fn publisher<'a>(signal: &str, live: &'a Value, viewers: &[(String, &'a Value)]) -> Option<Publisher<'a>> {
     let named = |outputs: &Value| outputs.as_array().into_iter().flatten().any(|output| output["signal"] == signal && output["published"] != false);
-    std::iter::once(live).chain(viewers.iter().map(|(_, state)| *state)).flat_map(|state| [&state["logic"], &state["board"]["panels"]])
-        .flat_map(|rows| rows.as_array().into_iter().flatten()).find(|row| named(&row["outputs"]) || named(&row[rows::FORM]["outputs"]))
+    std::iter::once(live).chain(viewers.iter().map(|(_, state)| *state)).find_map(|state| {
+        let find = |rows: &'a Value, is: &dyn Fn(&Value) -> bool| rows.as_array().and_then(|rows| rows.iter().find(|row| is(row)));
+        find(&state["logic"], &|row| named(&row["outputs"])).map(Publisher::Node).or_else(|| {
+            let panel = &find(&state["board"]["panels"], &|row| named(&row[rows::FORM]["outputs"]))?["panel"];
+            Some(Publisher::Panel(find(&state["panels"], &|row| row["id"] == *panel).and_then(|row| row["binding"]["signal"].as_str()).unwrap_or_default()))
+        })
+    })
 }
 
-/// Answer the waits that have what they wait for, that can have it no more, or whose time is up (`held`: as `waiter`
-/// has it).
-pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], held: impl Fn(Option<&str>, &str) -> bool, runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
+/// Whether no more of a signal comes until somebody starts something: what stands of it is its last, and who publishes
+/// it is at rest, or makes it of a signal of which no more comes. Nor does it of a signal nobody publishes (an opened
+/// Figure's).
+fn ended(signal: &str, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> bool {
+    let (mut signal, mut passed) = (signal, BTreeSet::new());
+    while passed.insert(signal) {
+        if runtime.standing(signal) != Standing::Settled { return false; }
+        signal = match publisher(signal, live, viewers) {
+            None => return true,
+            Some(Publisher::Panel(shows)) => shows,
+            Some(Publisher::Node(row)) => match row["phase"].as_str() {
+                Some("idle") => return true,
+                // Its row says what it follows; an edited one, what it is to follow.
+                Some("following") if row["edited"] != true => row["source_signal"].as_str().unwrap_or_default(),
+                _ => return false,
+            },
+        };
+    }
+    true
+}
+
+/// Answer the waits that have what they wait for, that can have it no more, or whose time is up.
+pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
     waiters.retain(|waiter| {
         let Some(accepted) = waiter.board(live, viewers) else {
             let _ = waiter.reply.send(Err(closed(waiter.viewer.as_deref().unwrap_or_default())));
             return false;
         };
-        if let Some(missing) = waiter.missing(accepted, &held, |signal| known(signal, live, viewers, runtime)) {
+        if let Some(missing) = waiter.missing(accepted, |signal| known(signal, live, viewers, runtime)) {
             let _ = waiter.reply.send(Err(missing));
             return false;
         }
@@ -425,22 +492,16 @@ pub fn check_waiters(live: &Value, viewers: &[(String, &Value)], held: impl Fn(O
         let current = waiter.run.as_ref().is_none_or(|named| run.is_some_and(|run| run["run"] == named.as_str()));
         let newest = waiter.signal.as_ref().and_then(|(signal, _)| runtime.newest(signal));
         let published = waiter.signal.as_ref().is_none_or(|(_, before)| newest.is_some() && newest != *before);
-        let sequence = waiter.panel.as_ref().and_then(|(panel, _)| frame_sequence(accepted, panel));
-        let drawn = waiter.panel.as_ref().is_none_or(|(_, after)| sequence.is_some_and(|now| now > *after));
-        let met = published && drawn && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, *until)));
-        // A signal whose node is at rest, or that nobody publishes (a saved Figure's), gets nothing more.
-        let of = waiter.signal.as_ref().filter(|_| !published).and_then(|(signal, _)| publisher(signal, live, viewers));
-        let rest = !published && match of {
-            Some(row) => row["phase"] == "idle",
-            None => waiter.signal.as_ref().is_some_and(|(signal, _)| runtime.signals().iter().filter(|held| &*held.signal == signal.as_str()).all(|held| held.sealed)),
-        };
+        let met = published && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| settled(run, *until)));
+        let rest = !published && waiter.signal.as_ref().is_some_and(|(signal, _)| ended(signal, live, viewers, runtime));
+        // Whose run it was that gives no more of it, where that is a node's.
+        let last = waiter.signal.as_ref().filter(|_| rest).and_then(|(signal, _)| match publisher(signal, live, viewers)? { Publisher::Node(row) => Some(&row["run"]), Publisher::Panel(_) => None });
         if !met && current && !rest && now < waiter.until { return true; }
         let mut report = json!({"timed_out": !met && current && !rest,
             "reached": met && current && waiter.node.as_ref().is_none_or(|(_, until)| run.is_some_and(|run| reached(run, *until)))});
         if waiter.signal.is_some() { report["newest"] = json!(newest.as_ref().map(publication)); }
-        if waiter.panel.is_some() { report["frame_sequence"] = json!(sequence); }
         if waiter.node.is_some() { report["still_current"] = json!(current); }
-        if let Some(run) = run.or(of.filter(|_| rest).map(|row| &row["run"])) { report["run"] = run.clone(); }
+        if let Some(run) = run.or(last.filter(|run| run.is_object())) { report["run"] = run.clone(); }
         let _ = waiter.reply.send(Ok(ToolOutput { json: report, png: None }));
         false
     });
@@ -475,7 +536,6 @@ pub fn list_signals(runtime: &Runtime, params: &Value) -> Result<Value, String> 
 }
 
 fn no_signal(named: &str) -> String { format!("No signal {named:?} (list_signals names the signals)") }
-fn no_panel(named: &str) -> String { format!("No panel {named:?}") }
 fn no_node(named: &str) -> String { format!("No logic node {named:?}") }
 
 pub use zlc_plot::host::png;
@@ -492,10 +552,13 @@ mod tests {
 
     fn answer(save: bool, accepted: &Value) -> Result<Value, String> {
         let (reply, answers) = mpsc::channel();
-        let mut asked = Asked { waiting: BTreeMap::from([(7, Pending { reply, panel: None, opens: false, workbench: false, save, viewer: None })]), ..Asked::default() };
+        let mut asked = Asked::default();
+        asked.ask(7, &call(if save { "save" } else { "describe" }, json!({}), reply));
         settle(accepted, &mut asked);
         answers.recv().unwrap().map(|output| output.json)
     }
+
+    fn call(name: &str, params: Value, reply: Reply) -> RemoteCall { RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params, reply } }
 
     /// A state of a node, a device and a board, with a Figure open beside it, each row with its form.
     fn held() -> (Value, Value) {
@@ -571,39 +634,32 @@ mod tests {
         }
     }
 
-    /// As the program knows it by its bindings: here by the rows of the board.
-    fn holds(live: &Value, viewers: &[(String, &Value)], window: Option<&str>, panel: &str) -> bool {
-        panels(window.map_or(live, |window| viewers.iter().find(|(open, _)| open == window).unwrap().1)).iter().any(|row| row["id"] == panel)
-    }
-
     fn ask(params: Value, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
         let (reply, answers) = mpsc::channel();
-        (waiter(&RemoteCall { origin: Origin::Remote("ai".into()), name: "wait".into(), params, reply }, live, viewers, |window, panel| holds(live, viewers, window, panel), runtime), answers)
+        (waiter(&call("wait", params, reply), live, viewers, runtime), answers)
     }
+    use check_waiters as check;
 
-    fn check(live: &Value, viewers: &[(String, &Value)], runtime: &Runtime, waiters: &mut Vec<Waiter>, now: Instant) {
-        check_waiters(live, viewers, |window, panel| holds(live, viewers, window, panel), runtime, waiters, now);
-    }
-
-    /// A wait is on the board that holds what it names, and no other's state answers it: a live node's run is not
-    /// over, nor another's, because a Figure stands open that has no such node; a Figure's panel is waited on in its Viewer.
+    /// A wait is on the board that holds the node it names, and no other's state answers it: a live node's run is not
+    /// over, nor another's, because a Figure stands open that has no such node; a Figure's is waited on in its Viewer.
     #[test]
     fn a_wait_is_answered_by_the_board_it_is_on_alone() {
         let (runtime, now) = (Runtime::new(), Instant::now());
         let (mut live, mut figure) = held();
+        let row = |state: &str| json!([{"node_id": "figure-1-derive", "run": {"run": "figure-1-derive#1", "state": state}}]);
         live["logic"][0]["run"] = json!({"run": "camera#1", "state": "running"});
-        figure["panels"][0]["frame"] = json!({"sequence": 3});
+        figure["logic"] = row("running");
         let window = "figure-viewer-1".to_owned();
         let (run, ran) = ask(json!({"node": "camera", "run": "camera#1"}), &live, &[(window.clone(), &figure)], &runtime);
-        let (frame, drawn) = ask(json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)], &runtime);
-        let (gone, closed) = ask(json!({"panel": "figure-1-1"}), &live, &[(window.clone(), &figure)], &runtime);
-        let (mut waiters, mut second) = (vec![run.unwrap(), frame.unwrap()], vec![gone.unwrap()]);
+        let (of_figure, derived) = ask(json!({"node": "figure-1-derive"}), &live, &[(window.clone(), &figure)], &runtime);
+        let (gone, closed) = ask(json!({"node": "figure-1-derive"}), &live, &[(window.clone(), &figure)], &runtime);
+        let (mut waiters, mut second) = (vec![run.unwrap(), of_figure.unwrap()], vec![gone.unwrap()]);
         check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
-        assert_eq!(waiters.len(), 2, "neither the run nor the picture has moved on");
-        figure["panels"][0]["frame"] = json!({"sequence": 4});
+        assert_eq!(waiters.len(), 2, "neither run is over");
+        figure["logic"] = row("completed");
         check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
-        let answer = drawn.try_recv().unwrap().unwrap().json;
-        assert_eq!(answer, json!({"timed_out": false, "reached": true, "frame_sequence": 4}), "it says what was waited for");
+        let answer = derived.try_recv().unwrap().unwrap().json;
+        assert_eq!(answer, json!({"timed_out": false, "reached": true, "still_current": true, "run": figure["logic"][0]["run"]}), "it says what was waited for");
         assert!(ran.try_recv().is_err());
         live["logic"][0]["run"] = json!({"run": "camera#1", "state": "completed"});
         check(&live, &[(window.clone(), &figure)], &runtime, &mut waiters, now);
@@ -613,9 +669,8 @@ mod tests {
         // A Viewer that closes answers the waits on it.
         check(&live, &[], &runtime, &mut second, now);
         assert_eq!(closed.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
-        // What no board has is refused, as get_state refuses it.
-        for (params, refused) in [(json!({"panel": "panel-9"}), "No panel \"panel-9\""), (json!({"node": "gone"}), "No logic node \"gone\""),
-            (json!({"panel": "figure-1-1", "node": "camera"}), "No board has both the panel \"figure-1-1\" and the logic node \"camera\"")] {
+        // What no board has is refused, as get_state refuses it; nor is there a wait for nothing.
+        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({}), "wait needs node and/or signal")] {
             assert_eq!(ask(params, &live, &[(window.clone(), &figure)], &runtime).0.err().unwrap(), refused);
         }
         // Nor is a run waited for that nobody asked for; one that is stopping is ready no more, and ends the wait when it has ended.
@@ -646,7 +701,7 @@ mod tests {
         let mut asked = Asked::default();
         let mut ask = |request: u64, name: &str, viewer: Option<u32>| {
             let (reply, answers) = mpsc::channel();
-            asked.ask(request, &RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params: json!({}), reply });
+            asked.ask(request, &call(name, json!({}), reply));
             if let Some(number) = viewer { in_viewer(&mut asked, &json!({"id": request}), number); }
             answers
         };
@@ -659,21 +714,86 @@ mod tests {
         assert!(other.try_recv().is_err() && board.try_recv().is_err() && asked.waiting.len() == 2);
     }
 
-    /// What a layout or a recipe loads is on the board before it is drawn: the list of panels has it, and a wait on it
-    /// ends with its first picture.
+    /// What a layout or a recipe loads is on the board before it is drawn: the list of panels has it.
     #[test]
     fn a_panel_just_loaded_is_there_before_it_is_drawn() {
         let (mut live, _) = held();
         live["board"]["panels"].as_array_mut().unwrap().push(json!({"panel": "panel-3", "name": "Loaded", "interval_ms": 100, "form": {"signal_tree": []}}));
         assert_eq!(get_state(&json!({}), &live, &[], |_| None).unwrap()["panels"][2], json!({"id": "panel-3", "name": "Loaded"}));
-        let (runtime, now) = (Runtime::new(), Instant::now());
-        let (wait, drawn) = ask(json!({"panel": "panel-3"}), &live, &[], &runtime);
-        let mut waiters = vec![wait.unwrap()];
-        check(&live, &[], &runtime, &mut waiters, now);
-        assert!(drawn.try_recv().is_err());
-        live["panels"].as_array_mut().unwrap().push(json!({"id": "panel-3", "frame": {"sequence": 1}}));
-        check(&live, &[], &runtime, &mut waiters, now);
-        assert_eq!(drawn.try_recv().unwrap().unwrap().json["reached"], true);
+    }
+
+    /// A panel is read once it shows all there was when it was asked: no later shot, and of a run that has ended its last.
+    /// What it cannot show, or will not while nothing is drawn, is refused saying why; and never is what it showed of
+    /// another signal given for its own.
+    #[test]
+    fn a_panel_is_read_with_all_the_data_there_was_when_it_was_asked() {
+        use Turn::{Later, Never, Now};
+        const FRAMES: &str = "@logic/camera/frames";
+        let (runtime, schema) = (Runtime::new(), scalar());
+        let begin = |signal: &str| runtime.begin(signal, vec![Declaration { signal: signal.into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        let run = begin(FRAMES);
+        let shot = |ordinal: u64| { commit(&runtime, &run, FRAMES, &schema, ordinal); runtime.newest(FRAMES).unwrap() };
+        let turn = |shows: Option<&PublicationKey>, given: Option<&PublicationKey>, error: Option<&str>, then: Option<&PublicationKey>, still: Option<&str>|
+            Shown { panel: "panel-1", signal: FRAMES, shows, given, error, says: Some("Waiting for data") }.read(&runtime, then, still.map(str::to_owned));
+        assert_eq!(turn(None, None, None, None, None), Now, "there is nothing to show yet");
+        let (first, second) = (shot(0), shot(1));
+        assert_eq!(turn(Some(&first), Some(&first), None, Some(&first), None), Now, "the second came after it was asked");
+        assert!(matches!(turn(Some(&first), Some(&first), None, Some(&second), None), Later(why) if why == "panel-1 does not show yet what there was of @logic/camera/frames when it was asked"));
+        assert_eq!(turn(Some(&second), Some(&second), Some("Overlay: gone"), Some(&second), Some("the board is paused")), Now, "it shows it, whatever else is wrong");
+        assert_eq!(turn(Some(&first), Some(&second), Some("Too many points"), Some(&second), None), Never("panel-1 cannot show the newest of @logic/camera/frames: Too many points".into()));
+        assert!(matches!(turn(Some(&first), Some(&first), Some("Too many points"), Some(&second), None), Later(_)), "that was of the first: the second may do");
+        assert_eq!(turn(Some(&first), Some(&first), None, Some(&second), Some("the board is paused")), Never("panel-1 does not show the newest of @logic/camera/frames: the board is paused".into()));
+        // Its run over, its last is asked for, whichever was there then.
+        runtime.seal(&run, json!({})).unwrap();
+        assert!(matches!(turn(Some(&first), Some(&first), None, Some(&first), None), Later(_)));
+        assert_eq!(turn(Some(&second), Some(&second), None, Some(&first), None), Now);
+        // Given another signal: the picture it still shows is not of that.
+        let other = begin("@logic/other/frames");
+        commit(&runtime, &other, "@logic/other/frames", &schema, 0);
+        let shown = |signal: &str, shows: &PublicationKey, then: Option<&PublicationKey>|
+            Shown { panel: "panel-1", signal, shows: Some(shows), given: Some(shows), error: None, says: Some("Waiting for data") }.read(&runtime, then, None);
+        assert!(matches!(shown("@logic/other/frames", &second, runtime.newest("@logic/other/frames").as_ref()), Later(_)));
+        begin("@logic/third/frames");
+        assert_eq!(shown("@logic/third/frames", &second, None), Never("panel-1 shows nothing of @logic/third/frames yet: Waiting for data".into()));
+    }
+
+    /// A command is answered once all that its jobs make is made -- a Figure opened takes two -- by its first answer; that
+    /// it was refused, at once; and what of it could not be made, instead.
+    #[test]
+    fn a_command_is_answered_once_all_it_makes_is_made() {
+        let mut asked = Asked::default();
+        let ask = |asked: &mut Asked, request: u64, name: &str, jobs: u32| {
+            let (reply, answers) = mpsc::channel();
+            asked.ask(request, &call(name, json!({"panel": "panel-1"}), reply));
+            for _ in 0..jobs { works(asked, &json!({"id": request})); }
+            answers
+        };
+        let row = json!({"panels": [{"id": "panel-1"}]});
+        let done = |request: u64, result: Value| json!({"request": request, "panels": row["panels"], "result": result});
+        let (moved, opened, published, refused, half) = (ask(&mut asked, 1, "configure", 1), ask(&mut asked, 2, "open", 1), ask(&mut asked, 3, "publish_panel_outputs", 1),
+            ask(&mut asked, 4, "configure", 1), ask(&mut asked, 5, "configure", 1));
+        settle(&done(1, Value::Null), &mut asked);
+        assert!(moved.try_recv().is_err(), "its region's values are still to come");
+        asked.made(1, None);
+        assert_eq!(moved.try_recv().unwrap().unwrap().json, row);
+        // Read, then drawn: what the second makes is waited for too.
+        works(&mut asked, &json!({"id": 2}));
+        asked.made(2, None);
+        settle(&done(2, Value::Null), &mut asked);
+        assert!(opened.try_recv().is_err());
+        asked.made(2, None);
+        assert!(opened.try_recv().unwrap().is_ok());
+        // The workbench's own result, not what the worker then says of its job.
+        settle(&done(3, json!({"published_outputs": {}})), &mut asked);
+        settle(&done(3, Value::Null), &mut asked);
+        asked.made(3, None);
+        assert_eq!(published.try_recv().unwrap().unwrap().json, json!({"published_outputs": {}}));
+        settle(&json!({"request": 4, "error": "No such field"}), &mut asked);
+        assert_eq!(refused.try_recv().unwrap().unwrap_err(), "No such field");
+        settle(&done(5, Value::Null), &mut asked);
+        asked.made(5, Some("panel-1/roi: ValueError: no pixels".into()));
+        assert_eq!(half.try_recv().unwrap().unwrap_err(), "The panel is as asked, but not all it makes is there: panel-1/roi: ValueError: no pixels");
+        assert_eq!((asked.waiting.len(), asked.refused.iter().copied().collect::<Vec<_>>()), (0, vec![4]), "the last changed its panel");
     }
 
     /// A wait for data is for what comes after it was asked: neither what the signal has, nor that a run is still to
@@ -736,21 +856,22 @@ mod tests {
     fn a_wait_ends_with_what_it_is_on() {
         const REGION: &str = "@logic/panel-1/roi_frame";
         let (runtime, now) = (Runtime::new(), Instant::now());
-        let mut live = json!({"panels": [{"id": "panel-1"}], "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": REGION, "published": true}]}}]},
-            "logic": [{"node_id": "camera", "phase": "running", "run": {"run": "camera#1", "state": "running"}, "outputs": []}]});
+        let mut live = json!({"panels": [{"id": "panel-1", "binding": {"signal": "@logic/camera/frames"}}],
+            "board": {"panels": [{"panel": "panel-1", "form": {"outputs": [{"signal": REGION, "published": true}]}}]},
+            "logic": [{"node_id": "camera", "phase": "running", "run": {"run": "camera#1", "state": "running"}, "outputs": [{"signal": "@logic/camera/frames"}]}]});
         let mut waits = Vec::new();
-        let answers = [json!({"panel": "panel-1"}), json!({"node": "camera"}), json!({"signal": REGION})].map(|params| {
+        let answers = [json!({"node": "camera"}), json!({"signal": REGION})].map(|params| {
             let (wait, answer) = ask(params, &live, &[], &runtime);
             waits.push(wait.unwrap());
             answer
         });
         check(&live, &[], &runtime, &mut waits, now);
-        assert_eq!(waits.len(), 3);
+        assert_eq!(waits.len(), 2);
         for section in ["panels", "logic"] { live[section] = json!([]); }
         live["board"]["panels"] = json!([]);
         check(&live, &[], &runtime, &mut waits, now);
         assert_eq!(answers.map(|answer| answer.try_recv().unwrap().unwrap_err()),
-                   [r#"No panel "panel-1""#, r#"No logic node "camera""#, r#"No signal "@logic/panel-1/roi_frame" (list_signals names the signals)"#]);
+                   [r#"No logic node "camera""#, r#"No signal "@logic/panel-1/roi_frame" (list_signals names the signals)"#]);
         let schema = scalar();
         let figure = runtime.begin("figure", vec![Declaration { signal: "@figure/1/data".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
         commit(&runtime, &figure, "@figure/1/data", &schema, 0);
@@ -782,7 +903,7 @@ mod tests {
         let answer = |name: &str, params: Value, new: Option<&str>, accepted: &Value| {
             let (reply, answers) = mpsc::channel();
             let mut asked = Asked::default();
-            asked.ask(7, &RemoteCall { origin: Origin::Remote("ai".into()), name: name.into(), params, reply });
+            asked.ask(7, &call(name, params, reply));
             if let Some(panel) = new { makes(&mut asked, &json!({"id": 7}), panel); }
             settle(accepted, &mut asked);
             answers.recv().unwrap().unwrap().json

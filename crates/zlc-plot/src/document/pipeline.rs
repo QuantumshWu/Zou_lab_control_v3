@@ -170,8 +170,9 @@ impl<R: DocumentRead> FigureDocument<R> {
         let mut jobs: Vec<Job<R>> = schedule.jobs.into_iter().map(|job| job.into_inner().expect("panel job")).collect();
         for index in order {
             let job = &mut jobs[index];
-            if let Some(read) = job.read.clone() { reads.insert(job.panel.key.clone(), read); }
-            if let Some(target) = job.target.clone() { targets.insert(job.panel.key.clone(), target); }
+            let key = job.panel.key.clone();
+            if job.held { reads.remove(&key); } else if let Some(read) = job.read.clone() { reads.insert(key.clone(), read); }
+            if let Some(target) = job.target.clone() { targets.insert(key, target); }
             self.store_prepared(&mut job.panel);
         }
         let mut results = Vec::with_capacity(jobs.len());

@@ -436,11 +436,8 @@ pub struct GetFit {
 #[serde(deny_unknown_fields)]
 pub struct Wait {
     /// Wait until this signal has data newer than it has now, also of a run still to start; answered at once with
-    /// reached false when the node that publishes it is at rest.
+    /// reached false when no more of it comes by itself: what publishes it, or what that is made of, is at rest.
     pub signal: Option<String>,
-    /// Wait until this panel shows a frame newer than `after_sequence` (default: its current one).
-    pub panel: Option<String>,
-    pub after_sequence: Option<u64>,
     /// Wait until this logic node's run is as `until` says. One that has ended otherwise, or asks the operator
     /// something, answers at once with reached false. Refused when it has no run and none was asked for.
     pub node: Option<String>,
@@ -1209,7 +1206,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         Name sections for all their rows say: what each device field reads, each node's and panel's settings. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
     command!("get_panel_image", PanelRef, read, true,
-        "The panel's current picture as a PNG, exactly the pixels the window shows. `pulse-preview` is the pulse open in the Pulse Editor, drawn as its Preview page draws it (no page need be shown)."),
+        "The panel's picture as a PNG, exactly the pixels the window shows, drawn with all the data there is when you ask, and which publication of its signal it shows. \
+        `pulse-preview` is the pulse open in the Pulse Editor, drawn as its Preview page draws it (no page need be shown)."),
     command!("get_window_image", WindowRef, read, false,
         "One window as it is on screen (its view, open dialog and every plot) as a PNG, without saving a file."),
     command!("save_image", SaveImage, control, false,
@@ -1236,9 +1234,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("list_signals", ListSignals, read, true,
         "The signals there are to plot, read or wait for: each one's name, shape (repeat × point × cell), unit, whether it has data (published) and whether its run is over (sealed). Name one for its axes and its newest publication."),
     command!("get_fit", GetFit, read, false,
-        "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
+        "The panel's fit, of all the data there is when you ask, as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
     command!("wait", Wait, read, true,
-        "Wait until a node's run has completed (or is ready, or asks the operator), a signal has newer data, or a panel shows a newer frame: reached; or false at once when that can come no more; or timed_out."),
+        "Wait until a node's run has completed (or is ready, or asks the operator), or a signal has newer data: reached; or false at once when that can come no more; or timed_out."),
     command!("stop_all", Empty, control, false,
         "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Never refused."),
     command!("add_panel", AddPanel, control, false,
@@ -1254,7 +1252,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Open a board panel's Edit: the panel held still on the data it shows now (edit-<panel>), its settings shared with the panel; close it with close_panel."),
     command!("refresh_panel_edit", PanelRef, control, false, "Refresh snapshot: the panel's Edit takes the panel's newest data."),
     command!("open", Open, control, false, "Open a saved Figure archive (.npz) in a new Figure Viewer window, or in the one `window` names."),
-    command!("save", Save, control, false, "Save a panel as shown as a PNG, PDF or SVG (by the path's suffix) plus its Figure archive (.npz); the reply lists the files written. \
+    command!("save", Save, control, false, "Save a panel, with all the data there is when you ask, as a PNG, PDF or SVG (by the path's suffix) plus its Figure archive (.npz); the reply lists the files written. \
         Either file already there: nothing is written and the save is refused, naming it, unless overwrite is true."),
     // Workbench: plugins, apparatus and devices.
     command!("list_plugins", ListPlugins, read, true,

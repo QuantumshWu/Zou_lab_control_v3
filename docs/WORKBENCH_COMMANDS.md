@@ -498,10 +498,16 @@ without `overwrite: true` is refused naming every file there.
 `wait {node, until: "completed" | "ready" | "request", timeout_seconds}` answers when
 that node's run reaches it (immediately if it already has) with its `RunRow`, and with
 `reached` false once it has ended otherwise or asks the operator. `wait {signal}` answers when the signal has data newer
-than when it was asked, of a run still to start too; once the node that publishes it is at
-rest it answers with `reached` false and that node's run. `wait {panel}` answers with a newer
-frame. A wait is on the board that has the panel and node it names, the live one or a Figure
-Viewer's, and is refused when none has them.
+than when it was asked, of a run still to start too; once none comes by itself -- the node that publishes it, or
+what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. A wait is on
+the board that has the node it names, the live one or a Figure Viewer's, and is refused when none has it.
+
+A panel is not waited for. What a client reads of one (`get_panel_image`, `get_fit`, `save`) is of all the data there
+was of its signal when it asked, and of a run that has ended its last: it is answered once the panel has drawn them,
+or told why it does not (its error, a paused board, or after 30 s what is missing). So is `read_signal` of what a
+panel makes, a fit's parameter or a region's output, while the last of it, or the region or fit as it now is, is still
+to be made (`Runtime::standing`). A client's panel command is answered once all it makes is there: the picture, the
+fit, and the first answer of its region.
 
 ## 5. Who may change things (v2's model)
 
