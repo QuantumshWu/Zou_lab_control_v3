@@ -470,14 +470,18 @@ struct State {
     requests: HashMap<u64, Asked>,
     next_ticket: u64,
     closed: bool,
-    /// The processors that follow their source, each by the number of the order it was last given
-    /// ([`PluginHost::follow`]): that order's own thread carries it out (`rounds`) for as long as it stands here.
-    orders: HashMap<String, u64>,
+    /// The processors that follow their source, each by the order it was last given ([`PluginHost::follow`]): that
+    /// order's own thread carries it out (`rounds`) for as long as it stands here.
+    orders: HashMap<String, Order>,
     /// The run an instance was last in whose end the application has not been told yet (`Inner::told`).
     untold: HashMap<String, String>,
     /// What the operator calls each node, until it is closed.
     names: HashMap<String, String>,
 }
+
+/// A processor's order to follow its source: its number, and what hands it that one's runs, which ends with it.
+struct Order { number: u64, runs: Arc<Follower> }
+impl Drop for Order { fn drop(&mut self) { self.runs.end(); } }
 
 /// A plugin request the application has yet to answer: the process and request id the answer
 /// goes to, and the instance that asked (a run's, or a draft query's).
@@ -499,7 +503,7 @@ impl State {
     }
 
     /// Whether `instance` still follows its source by `order`.
-    fn follows(&self, instance: &str, order: u64) -> bool { self.orders.get(instance) == Some(&order) }
+    fn follows(&self, instance: &str, order: u64) -> bool { self.orders.get(instance).is_some_and(|held| held.number == order) }
 
     /// Take the run `instance` has built already for `order`, if it is still there.
     fn take_prepared(&mut self, instance: &str, order: u64) -> Option<String> { self.instances.get_mut(instance)?.prepared.remove(&order) }
@@ -509,7 +513,7 @@ impl State {
 struct InputSpec { name: String, bundle: bool }
 
 /// A dataset input's source signal, run after run, each from its first event (§5).
-struct Following { runs: Follower, standing: Option<Source>, input: Arc<InputSpec> }
+struct Following { runs: Arc<Follower>, standing: Option<Source>, input: Arc<InputSpec> }
 
 impl Following {
     /// Its source's next run, the one that stood first, as soon as it has begun; None at the timeout.
@@ -1041,35 +1045,36 @@ impl PluginHost {
         let following = inner.follow_source(descriptor.active_input(&request.values), request.source_signal.as_deref(), Start::Replay)?;
         following.runs.makes(request.signals());
         let order = inner.state.lock().unwrap().ticket();
-        self.redirect(instance, Some((order, request.prepared.take())))?;
+        self.redirect(instance, Some((Order { number: order, runs: following.runs.clone() }, request.prepared.take())))?;
         let (weak, name) = (Arc::downgrade(inner), instance.to_owned());
         let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following, starting));
         if let Err(error) = spawned { self.unfollow(instance); return Err(CallError::from(error.to_string())); }
         Ok(order)
     }
 
-    /// It no longer follows: the run it is in is asked to stop, and none begins after it.
+    /// It no longer follows: the run it is in is asked to stop, none begins after it, and none is owed.
     pub fn unfollow(&self, instance: &str) { let _ = self.redirect(instance, None); }
 
     /// Give `instance` this order in place of the one it had, with the run it has built already for it, and ask
     /// the run it is in to stop, in one step: no run of the old order begins after it. Told without waiting for
     /// the plugin's channel.
-    fn redirect(&self, instance: &str, order: Option<(u64, Option<String>)>) -> Result<(), CallError> {
-        let stopping = {
+    fn redirect(&self, instance: &str, order: Option<(Order, Option<String>)>) -> Result<(), CallError> {
+        let (gone, stopping) = {
             let mut state = self.inner.state.lock().unwrap();
-            match order {
+            let gone = match order {
                 Some(_) if state.closed => return Err(CallError::lost("the plugin host is closed")),
                 Some((order, prepared)) => {
-                    if let (Some(run), Some(entry)) = (prepared, state.instances.get_mut(instance)) { entry.prepared.insert(order, run); }
-                    state.orders.insert(instance.to_owned(), order);
+                    if let (Some(run), Some(entry)) = (prepared, state.instances.get_mut(instance)) { entry.prepared.insert(order.number, run); }
+                    state.orders.insert(instance.to_owned(), order)
                 }
-                None => { state.orders.remove(instance); }
-            }
-            state.instances.get_mut(instance).and_then(|entry| {
+                None => state.orders.remove(instance),
+            };
+            (gone, state.instances.get_mut(instance).and_then(|entry| {
                 let (process, run) = (entry.serving.process()?.clone(), entry.run.as_mut()?);
                 run.ask_stop().then(|| (process, run.id.clone()))
-            })
+            }))
         };
+        drop(gone);
         self.inner.settled.notify_all();
         if let Some((process, run)) = stopping { process.post(&stop_event(instance, &run), |_| {}); }
         Ok(())
@@ -2092,7 +2097,7 @@ impl Inner {
         let failed = |error: RuntimeError| CallError::from(format!("{signal}: {error}"));
         let bundle = input["select_bundle"] == true;
         let (policy, start) = if input["delivery"] == "latest" { (DeliveryPolicy::Latest, Start::Current) } else { (DeliveryPolicy::Follow, start) };
-        let runs = self.runtime.follow(signal, bundle, ReadMode::Event, policy, start).map_err(failed)?;
+        let runs = Arc::new(self.runtime.follow(signal, bundle, ReadMode::Event, policy, start).map_err(failed)?);
         let input = Arc::new(InputSpec { name: input["name"].as_str().unwrap_or("source").to_owned(), bundle });
         let mut following = Following { runs, standing: None, input };
         following.standing = following.next(Duration::ZERO).map_err(failed)?;

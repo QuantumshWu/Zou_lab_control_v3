@@ -2115,7 +2115,9 @@ fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
 }
 /// A standing order goes, with the runs it had yet to take: what was to answer them, nobody is now (`joins_its_source`).
 fn dismiss(state: &mut State, follower: u64, garbage: &mut Garbage) {
-    for ticket in state.followers.remove(&follower).into_iter().flat_map(|following| following.waiting) { detach(state, ticket, garbage); }
+    let Some(following) = state.followers.remove(&follower) else { return };
+    following.changed.notify_all();
+    for ticket in following.waiting { detach(state, ticket, garbage); }
     notify_changes(state);
 }
 fn take_ticket(state: &mut State) -> Result<u64> {
@@ -2288,15 +2290,17 @@ impl Follower {
         following.changed.notify_all();
         Ok(())
     }
-}
-impl Drop for Follower {
-    fn drop(&mut self) {
+
+    /// It hands over no more, and who waits for a run is told so (`Closed`): nothing is owed of it from here on. The run
+    /// it handed over last can be read on.
+    pub fn end(&self) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut garbage = Garbage::default();
         dismiss(&mut inner.state.lock().unwrap(), self.ticket, &mut garbage);
         drop(garbage);
     }
 }
+impl Drop for Follower { fn drop(&mut self) { self.end(); } }
 
 /// A run that was started and has not begun ([`Runtime::starting`]).
 #[must_use]
@@ -3167,6 +3171,36 @@ mod tests {
         assert!(matches!(follow.next(long),Err(RuntimeError::Closed)));
         assert!(matches!(run.next(long),Err(RuntimeError::Closed)));
         assert!(matches!(follow.wake(),Err(RuntimeError::Closed)));
+    }
+
+    /// From its end on nothing is owed of a follower: the runs that waited for their turn are let go, who waits for one is
+    /// told at once, and the one it handed over is read on.
+    #[test]
+    fn a_follower_that_has_ended_owes_nothing() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follow=|| {
+            let follow=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Next).unwrap();
+            follow.makes(["level".into()]);
+            follow
+        };
+        let follower=follow();
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let held=taken(&follower);
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!(plane.standing("level"),Standing::Owed);
+        follower.end();
+        assert_eq!((plane.standing("level"),plane.inner.state.lock().unwrap().subscribers.len()),(Standing::Settled,1));
+        assert_eq!(rest(&held),(vec![0],Some(RuntimeError::Sealed)));
+        // The run that stands is handed over first.
+        let (follower,since)=(follow(),Instant::now());
+        assert_eq!(rest(&taken(&follower)),(vec![],Some(RuntimeError::Sealed)));
+        let waited=std::thread::scope(|scope| {
+            let waits=scope.spawn(||follower.next(Duration::from_secs(60)));
+            std::thread::sleep(Duration::from_millis(20));
+            follower.end();
+            waits.join().unwrap()
+        });
+        assert!(matches!(waited,Err(RuntimeError::Closed)) && since.elapsed()<Duration::from_secs(30));
     }
 
     /// A scan that asks for a new acquisition is not handed what a processor makes only then of an old one,
