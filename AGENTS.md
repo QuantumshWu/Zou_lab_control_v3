@@ -32,9 +32,12 @@ and the Figure Viewer froze on them.
 
 ## Errors are given on as they are
 
-- **An error reaches whoever reads it in its own words**, an AI client or the person at the window:
-  the system's, the driver's, the instrument's or ours. Code adds where it happened; it does not
-  sort it, translate it or replace it with a guess at the cause.
+- **An error has one text, and what failed writes it**: the system, the driver, the instrument or
+  ours. Whoever reads it, the person at the window or an AI client, is given that text. Code adds
+  where it happened; it does not sort it, translate it or replace it with a guess at the cause. A
+  window short of room cuts it where it shows it.
+- **It is what went wrong, not a log.** A trace, or all that a program printed, stays where it is
+  kept (the device's log, the run's record, a file the error names) for whoever wants more.
 - **No code decides by what a sentence says**, our own sentences included: no match on a message's
   text, its beginning or its end.
   - First ask whether the decision is needed at all. Most are not: drop it.
