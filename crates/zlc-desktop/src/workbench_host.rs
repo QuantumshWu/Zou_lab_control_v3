@@ -376,12 +376,12 @@ impl Builtin {
             for asked in runs.starting.values_mut() { *asked = true; }
             runs.mapped.iter().map(|(hosted, (instance, _))| (hosted.clone(), instance.clone())).collect()
         };
-        for (hosted, instance) in runs { self.stop_hosted(hosted, instance); }
+        for (hosted, instance) in runs { self.stop_hosted(&hosted, &instance); }
     }
 
-    fn stop_hosted(&self, hosted: String, instance: String) {
-        let _ = self.spawn("stop", move |host| Event::Log { line: match host.stop_run(&instance, &hosted) {
-            Ok(()) => format!("stop requested for {hosted}"), Err(error) => format!("stop of {hosted}: {error}") }, instance });
+    /// At once: what the run is answered from now on finds it told. (One that is not that instance's run any more has ended.)
+    fn stop_hosted(&self, hosted: &str, instance: &str) {
+        if let Some(host) = &self.0.borrow().host { let _ = host.stop_run(instance, hosted); }
     }
 
     /// A plugin host fact, as workbench events. A run's fact that arrives
@@ -778,9 +778,10 @@ impl Plugins for Builtin {
             });
             match hosted {
                 Ok(hosted) => {
-                    // Mapped, and a Stop asked while it was starting goes now: no Stop is lost.
-                    let stop = { let mut runs = runs.lock().unwrap(); runs.mapped.insert(hosted.clone(), (node.clone(), ours.clone())); runs.starting.remove(&ours).unwrap_or(false) };
-                    if stop { let _ = host.stop_run(&node, &hosted); }
+                    // Mapped, with a Stop asked while it was starting: none is lost, and nothing of the run is met before it.
+                    let mut runs = runs.lock().unwrap();
+                    if runs.starting.remove(&ours).unwrap_or(false) { let _ = host.stop_run(&node, &hosted); }
+                    runs.mapped.insert(hosted, (node, ours.clone()));
                     Event::RunStarted { run: ours }
                 }
                 Err(error) => {
@@ -818,7 +819,7 @@ impl Plugins for Builtin {
             if hosted.is_none() { if let Some(asked) = runs.starting.get_mut(run) { *asked = true; } }
             hosted
         };
-        if let Some((hosted, instance)) = hosted { self.stop_hosted(hosted, instance); }
+        if let Some((hosted, instance)) = hosted { self.stop_hosted(&hosted, &instance); }
     }
     fn answer(&mut self, _run: &str, request: &str, response: Option<&Value>) {
         let ticket = self.0.borrow_mut().requests.remove(request);
@@ -826,7 +827,9 @@ impl Plugins for Builtin {
         let result = response.cloned().ok_or_else(|| zlc_plugin_host::CallError::new(zlc_plugin_host::ErrorKind::Cancelled, "operator input was cancelled"));
         if let (Some(ticket), Some(host)) = (ticket, &self.0.borrow().host) { host.respond(ticket, result); }
     }
-    fn acquired(&mut self, _run: &str, ticket: u64, result: Result<Value, String>) { self.respond(ticket, result); }
+    fn acquired(&mut self, _run: &str, ticket: u64, result: Result<Value, String>) {
+        if let Some(host) = &self.0.borrow().host { host.grant(ticket, result); }
+    }
     fn recorded(&mut self, run: &str, ticket: u64, result: Result<Value, String>) {
         let result = result.and_then(|record| {
             let stand = self.0.borrow();
@@ -835,7 +838,7 @@ impl Plugins for Builtin {
                 .map_err(|error| error.to_string())?;
             Ok(record)
         });
-        self.respond(ticket, result);
+        self.acquired(run, ticket, result);
     }
     fn discover(&mut self, ticket: u64, type_id: &str, excluded: &[String]) {
         let (type_id, excluded) = (type_id.to_owned(), excluded.to_vec());

@@ -176,7 +176,7 @@ class WatchedSchedule(unittest.TestCase):
         self.told(answer(9, "playing"), run="ended-run")
         self.assertIs(board.latest, playing, "another run's telling is not this watch's")
         self.assertIs(board.latest, playing, "the same answer until something new is told")
-        self.told(error="lane ch99 is not a digital lane of this board")
+        self.told(error={"kind": "refused", "message": "lane ch99 is not a digital lane of this board"})
         with self.assertRaises(RuntimeError) as refusal:
             board.latest
         self.assertIn("ch99", str(refusal.exception))

@@ -1722,7 +1722,8 @@ impl Workbench {
     }
 
     /// Stop the node's run for `reason`, asked for by the run `by` (a parent's acquisition) or
-    /// none. The runs reading its outputs lose their source run with it, and are told why.
+    /// none, and the acquisitions it started: each is told first, then what any of them waits for here ends.
+    /// The runs reading its outputs lose their source run with it, and are told why.
     fn stop_run_of(&mut self, id: &str, reason: &str, by: Option<&str>, host: &dyn Host) {
         let Some(node) = self.node(id) else { return };
         let name = node.name.clone();
@@ -1735,14 +1736,14 @@ impl Workbench {
         // The operator's request it waits on is cancelled with it (v2: Stop wakes the wait).
         let request = run.request.take().and_then(|request| request["request"].as_str().map(str::to_owned));
         let (node, id) = (id, run.id.clone());
-        self.follow_run_line(&id, (format!("{name} is stopping"), "task"), false);
-        self.sources_lost(node, &SourceLost { cause, by: by.map(str::to_owned) }, host);
-        self.cancel_bench(&id);
         // Every Stop is sent (v2 cancelled the host each time): one asked again is never a no-op.
         self.plugins.stop(&id);
+        self.follow_run_line(&id, (format!("{name} is stopping"), "task"), false);
+        self.sources_lost(node, &SourceLost { cause, by: by.map(str::to_owned) }, host);
+        self.stop_acquisitions(&id, reason, host);
+        self.cancel_bench(&id);
         if let Some((parent, ticket, _)) = acquisition { self.plugins.acquired(&parent, ticket, Err("the acquisition was stopped".into())); }
         if let Some(request) = request { self.plugins.answer(&id, &request, None); }
-        self.stop_acquisitions(&id, reason, host);
     }
 
     /// The running consumers of what comes from `producer` lose their source run: each keeps the
@@ -1994,7 +1995,6 @@ impl Workbench {
     }
 
     pub(crate) fn run_finished(&mut self, id: &str, outcome: &str, error: Option<Value>, generation: Option<String>, host: &mut dyn Host) {
-        self.cancel_bench(id);
         let Some(run) = self.run_mut(id) else { return };
         if run.terminal() { return; }
         run.state = match outcome { "completed" | "stopped" | "failed" => outcome.to_owned(), _ => "failed".to_owned() };
@@ -2031,13 +2031,14 @@ impl Workbench {
             self.plugins.acquired(&parent, ticket, reply);
         }
         self.stop_acquisitions(id, "its parent run ended", host);
+        self.cancel_bench(id);
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
         if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
         // How it ended, in its line's place (a removed node's "removed" then follows).
         // A stopped run says how it ended only when it did not end as asked: the plugin host had to
-        // stop it (zlc_plugin.host._Stopper), or its exit writer failed.
+        // stop it (zlc_plugin.host._Stopper), or something went wrong as it left.
         let ended = match &said {
             Some(said) if failed => (format!("{name} failed: {said}"), "error"),
             Some(said) if outcome == "stopped" => (format!("{name} stopped: {said}"), "warning"),

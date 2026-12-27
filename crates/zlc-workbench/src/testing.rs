@@ -2850,6 +2850,19 @@ mod tests {
         event(&mut wb,Event::Answered{ticket,result:Ok(json!([]))},&mut host);
         assert!(!calls.borrow().1.iter().any(|run|run.node_id=="camera_measurement"));
     }
+    /// Every run a Stop ends is told so before anything one of them waits for is taken from it: from a node's own
+    /// Stop as from the Stop of everything, whichever node stands first.
+    #[test]
+    fn a_run_is_told_its_stop_before_it_is_refused_anything() {
+        for everything in [false, true] {
+            let (mut wb,calls,mut host)=acquisition_pair(false);
+            if everything { wb.stop_all(&mut host); } else { apply(&mut wb,&mut host,"stop_node",json!({"node":"seamless_scan"})).unwrap(); }
+            let calls=calls.borrow();
+            let first=|call:&str|calls.0.iter().position(|made|made==call).unwrap_or_else(||panic!("{call}: {:?}",calls.0));
+            let refused=first("acquired seamless_scan#1 55 false");
+            assert!(first("stop seamless_scan#1")<refused&&first("stop camera_measurement#1")<refused,"{:?}",calls.0);
+        }
+    }
     #[test]
     fn child_stop_during_checking() {
         let (mut wb,calls,mut host)=acquisition_pair(true);

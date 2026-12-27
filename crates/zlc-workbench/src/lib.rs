@@ -833,6 +833,8 @@ impl Workbench {
     }
 
     pub(crate) fn stop_all(&mut self, host: &mut dyn Host) {
+        // Every run is told before any is taken from another that waits for it.
+        for run in self.runs.iter().filter(|run| !run.terminal()) { self.plugins.stop(&run.id); }
         let nodes: Vec<String> = self.nodes.iter().map(|node| node.id.clone()).collect();
         for node in nodes { let _ = self.stop_node(&node, host); }
     }

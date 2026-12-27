@@ -84,7 +84,7 @@ class Capture(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "^the pulse failed: the scan bank underran$"):
             reading(failed, ["a frame that came before it"])
         with self.assertRaisesRegex(RuntimeError, "^FIRE 7 can no longer report: the board was made safe"):
-            reading({"error": "FIRE 7 can no longer report: the board was made safe before it finished"})
+            reading({"error": {"kind": "refused", "message": "FIRE 7 can no longer report: the board was made safe before it finished"}})
         unread = {"value": {"done": True, "status": "unread", "fault": "pulse observer failed: TimeoutError: no answer"}}
         self.assertEqual(reading(unread, ["frame"]), ("frame",), "it may still play")
         with self.assertRaisesRegex(RuntimeError, "returned 0 frame.*; the board that triggers it could not be read: pulse observer failed"):

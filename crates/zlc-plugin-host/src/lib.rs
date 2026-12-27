@@ -1146,6 +1146,17 @@ impl PluginHost {
         if let Some(asked) = waiting { self.inner.answer(&asked.process, &asked.id, result.map(|value| (value, Vec::new()))); }
     }
 
+    /// Answer what a run asked for to go on with (its acquisition, its devices' state, a play): that, or why it gets none
+    /// ([`RunState::refusal`]).
+    pub fn grant(&self, ticket: u64, result: Result<Value, String>) {
+        let result = result.map_err(|error| {
+            let state = self.inner.state.lock().unwrap();
+            let run = state.requests.get(&ticket).and_then(|asked| state.instances.get(&asked.instance)?.run.as_ref());
+            match run { Some(run) => run.refusal(error), None => CallError::new(ErrorKind::Refused, error) }
+        });
+        self.respond(ticket, result);
+    }
+
     /// Freeze the application's configured device state before this run publishes.
     pub fn record_devices(&self, instance: &str, run: &str, apparatus: Value) -> Result<(), CallError> {
         let mut state = self.inner.state.lock().unwrap();
@@ -1155,7 +1166,7 @@ impl PluginHost {
         Ok(())
     }
 
-    /// Ask a run to stop; it ends with `RunFinished`.
+    /// Ask a run to stop; it ends with `RunFinished`. Told without waiting for the plugin's channel.
     pub fn stop_run(&self, instance: &str, run: &str) -> Result<(), CallError> {
         let process = {
             let mut state = self.inner.state.lock().unwrap();
@@ -1167,7 +1178,8 @@ impl PluginHost {
             if !current.ask_stop() { return Ok(()); }
             process
         };
-        process.send(&stop_event(instance, run))
+        process.post(&stop_event(instance, run), |_| {});
+        Ok(())
     }
 
     /// What work done for this run watches: set once it is asked to stop or is gone
@@ -1182,16 +1194,18 @@ impl PluginHost {
     pub fn running(&self, instance: &str, run: &str) -> bool { self.inner.current_run(instance, run) }
 
     /// Tell a run what a core read it watches now says (`ctx.watch`): `watch` names the watch,
-    /// `answer` is the read's new answer or its refusal. Refused (StaleRun) once the run has ended, so the teller stops.
+    /// `answer` is the read's new answer, or why there is none ([`RunState::refusal`]). Refused (StaleRun) once the run
+    /// has ended, so the teller stops.
     pub fn tell_watch(&self, run: &str, watch: &str, answer: Result<Value, String>) -> Result<(), CallError> {
-        let (instance, process) = {
+        let (instance, process, told) = {
             let state = self.inner.state.lock().unwrap();
-            let (instance, entry) = state.instances.iter().find(|(_, entry)| entry.run.as_ref().is_some_and(|current| current.id == run))
+            let (instance, entry, current) = state.instances.iter()
+                .find_map(|(name, entry)| Some((name, entry, entry.run.as_ref().filter(|current| current.id == run)?)))
                 .ok_or_else(|| CallError::new(ErrorKind::StaleRun, format!("{run} has ended")))?;
             let process = entry.serving.process().cloned().ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not a node of this core")))?;
-            (instance.clone(), process)
+            let told = match answer { Ok(value) => json!({"value": value}), Err(error) => json!({"error": current.refusal(error).wire()}) };
+            (instance.clone(), process, told)
         };
-        let told = match answer { Ok(value) => json!({"value": value}), Err(error) => json!({"error": error}) };
         process.event("run.watched", json!({"instance": instance, "run": run, "watch": watch, "told": told}))
     }
 
@@ -2201,6 +2215,12 @@ impl RunState {
         let asked = self.lifecycle.request_stop();
         if asked { self.stop.0.store(true, Ordering::Relaxed); }
         asked
+    }
+
+    /// Why the run gets none of what it waits for to go on with: its Stop once it was told, for it then goes on with
+    /// nothing, whatever `error` was in the way.
+    fn refusal(&self, error: String) -> CallError {
+        native_input::check_stop(&self.stop.0).err().unwrap_or_else(|| CallError::new(ErrorKind::Refused, error))
     }
 }
 

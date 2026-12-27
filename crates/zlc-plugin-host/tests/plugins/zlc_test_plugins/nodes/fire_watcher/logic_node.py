@@ -1,5 +1,5 @@
 """A node for the host's own tests: plays one pulse and watches its report (PulseBoard.watch_done),
-told by the core when the board has it -- or, stopped first, when its FIRE can no longer report."""
+told by the core when the board has it -- or, stopped first, that it was (its FIRE can no longer report)."""
 
 from zlc_atom.authoring import AuthoringField, AuthoringSchema
 from zlc_atom.nodes._framework.pulse import PulseBoard
@@ -23,7 +23,7 @@ class FireWatcher:
             report = board.wait_report(done, context.cancel_requested)
         except RuntimeError as error:
             board.stop()
-            return {"command_id": receipt["command_id"], "first_done": bool(first.get("done")), "error": str(error)}
+            return {"command_id": receipt["command_id"], "first_done": bool(first.get("done")), "error": getattr(error, "kind", str(error))}
         return {"command_id": receipt["command_id"], "first_done": bool(first.get("done")), "status": report["status"]}
 
 
