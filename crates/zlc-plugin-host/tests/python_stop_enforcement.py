@@ -182,6 +182,12 @@ class StopEnforcement(unittest.TestCase):
         self.assertGreater(took, 3.0, "its three sealed seconds ran whole")
         self.assertEqual(core.finish[3], {"counted": True})
 
+    def test_what_goes_wrong_as_a_stopped_run_leaves_is_said(self):
+        took, outcome, error, core = self.run_until_stopped("failing")
+        self.assertEqual(outcome, "stopped")
+        self.assertLess(took, GRACE, "it left by itself")
+        self.assertEqual((error["kind"], error["message"]), ("failed", "the shutter did not close"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -192,30 +192,28 @@ without an instance: `discover` (its hardware scan; an SDK `discover` that takes
 `resolve(parameters, excluded)`): a row of such a type with a resource still blank is
 resolved before it opens, one row at a time in the operator's order while the other
 rows open, and what it finds is pinned into the apparatus (WORKBENCH_COMMANDS §4.2).
-A resolve answers what it **found** apart from what the row opens with **this time
-only**: only found values are written into the row, so a search that finds nothing
-never erases the row's last-known values (the board on Auto without a UART opens over
-JTAG with `this_open: {uart_port: ""}` while its row keeps `COM10`). One search probes
-its free ports at once, each opened at most once and all released before it answers
-(`zlc_atom.devices.search_serial_ports`, Rust `zlc_pulse::serial::search_ports`): it
-takes about one port's timeout, says its attempts in the listing's order and takes the
-first listed port that answers.
+Only found values are written into the row, so a search that finds nothing never erases
+it; a row that left the value blank then opens with it blank (the board on Auto without
+a UART, over JTAG). One search probes its free ports at once, each opened at most once
+and all released before it answers (`zlc_atom.devices.search_serial_ports`, Rust
+`zlc_pulse::serial::search_ports`): it takes about one port's timeout, says what each
+port came to in the listing's order, in the words it failed with, and takes the first
+listed port that answers.
 
 **A filled-in serial port is a record of an earlier resolve.** Every serial open says
 its failure one way (SDK `zlc_atom.devices.open_serial_port`, Rust
-`zlc_pulse::serial::OpenFailure`): `COM10 could not be opened: driver refused (os error
-1: Incorrect function) -- serial ports on this PC: COM3 (USB-SERIAL CH340)` -- the OS
-error's class (`not present`, `in use by another program`, `driver refused`, else
-`refused`) with its code and text, then the ports this PC has. It is raised as
-`SerialPortUnusable` when the port cannot be used at all and `SerialPortBusy` when
-another program holds it. An open of a row whose type resolves that fails with
-`SerialPortUnusable` is not the row's failure yet: the core runs the type's resolve once
-more with the row's serial ports blank, pins what it finds (the Init line says the port
-that failed and what was found) and opens that; nothing found fails the row with both
-reasons, or opens it as the resolve says for this open only, the row's port kept. A
-held port is not looked past, and an open of what a resolve found is not looked for
-again. Every device's open failure, resolve outcome and close failure is
-also written into that device's own log (`[HH:MM:SS] open failed: ...`).
+`zlc_pulse::serial::OpenFailure`): `COM10 could not be opened: Incorrect function. (os
+error 1) -- serial ports on this PC: COM3 (USB-SERIAL CH340)` -- the port, the words the
+open failed with as they came, then the ports this PC has. The words are for whoever
+reads them (the operator, an AI client); no code tells one failure from another by them.
+An open of a row whose type resolves that failed having met its own serial port would
+not open (`serial_faults`, section 7), for whatever reason, is not the row's failure yet:
+the core runs the type's resolve once more with the row's serial ports blank, pins what
+it finds (the Init line says the port that failed and what was found) and opens that.
+Nothing found fails the row with both reasons, its port kept: it is never opened another
+way than its row says. An open of what a resolve found is not looked for again. Every
+device's open failure, resolve outcome and close failure is also written into that
+device's own log (`[HH:MM:SS] open failed: ...`).
 
 Packages may export `configuration.APPARATUS_SCHEMAS`: a mapping from apparatus
 namespace to an authoring schema. Discovery serializes these under
@@ -250,7 +248,7 @@ spawned -> ready -> open -> (idle <-> running) -> closing -> closed
 | health | `ping` | answered by the reader thread (proves the interpreter and GIL are alive) | `{}` |
 | catalogue (process) | `describe {packages}` | imports every leaf module on a thread of its own | the descriptor document (section 2) |
 | hardware scan (process) | `discover {type_id, module, excluded}` (no instance; in the process its instances open in, so a vendor runtime that is a process singleton -- DCAM -- is the one its devices use; `excluded`: the bound resources, section 2) | the type's `discover(excluded=...)` (or `discover()`) on a thread of its own | `{found: [{instance_id, role, parameters, note?}], notes}` (`note`: one line for the operator on the hardware found, shown with the find, never part of the row it adds); the core stops waiting at its deadline (20 s, v2) and drops a late answer |
-| resolve (process) | `resolve {type_id, module, parameters, excluded}` (no instance; Init, before the row opens; `excluded`: the bound resources but the row's own) | the type's `resolve(projected parameters, excluded)` on a thread of its own | `{found: {name: value}, this_open?: {name: value}, note}`: `found`, the values found (none: open as authored), pinned into the row; `this_open`, values this open uses over the row's without writing them (what a search that found nothing opens with); an error fails the row and says what it tried and passed over. Deadline 20 s |
+| resolve (process) | `resolve {type_id, module, parameters, excluded}` (no instance; Init, before the row opens; `excluded`: the bound resources but the row's own) | the type's `resolve(projected parameters, excluded)` on a thread of its own | `{found: {name: value}, note}`: `found`, the values found (none: open as authored), pinned into the row; an error fails the row and says what it tried and passed over. Deadline 20 s |
 | close | `close {instance}` | device: its closer (stop capture, release SDK); node: stop run | `{state}`; a process left with nothing to serve ends |
 | abandon | event `abandon {instance}` | stop accepting work for the instance; keep its name reserved until the overrunning call returns and cleanup succeeds, then tell the core event `released {instance}` | none; the core ends the process if `released` has not come 10 s after `abandon` (section 7) |
 | exit (process) | `exit` | closes what is left | `{}`, then exits 0 |
@@ -352,7 +350,9 @@ the grace is refused at once with `RunStopped`. While the run is handling an exc
 by the first. The exception lands between bytecodes: a C call under way (a numpy SVD)
 finishes first. The run's error then says `Stop was not answered within 2 s; the host
 stopped the run at <node module:line (function)>`, the innermost line of the node's
-package; the console ends the run with `<node> stopped: <that>` (a warning), once.
+package; the console ends the run with `<node> stopped: <that>` (a warning), once. An
+error other than its Stop (section 7) that a stopped run leaves with, by itself or
+stopped by the host, went wrong on its way out: the run's error says it as well.
 
 ### 4.1 Conformance
 
@@ -378,7 +378,8 @@ device type against these rules. No type is exempt: a type that breaks a rule fa
   may declare several, each named for the place its frames take in its protocol (a
   photograph before a move and one after it, each with its own overlay).
 - (c) Every task node, run against simulated devices, answers a Stop in its acquisition
-  and in its analysis within the grace above, by itself: it leaves by an error, or returns
+  and in its analysis within the grace above, by itself: it leaves by its Stop (kind
+  `cancelled`, section 7) and no other error, or returns
   from a `seal_terminal(accept_stop=True)` that keeps its work as a stopped run. The runs
   (`tests/simulated_runs.py`) open the simulated world, board, site camera and SLM through
   their own factories; the core's pulse commands play each FIRE into the world. A run this
@@ -521,8 +522,8 @@ Plugin -> core events: `release {blocks, leases, retired}`, `run.ready`, `run.pr
 `device.log {instance, line}` (one line of
 an open device's own log, v2's: each INFO record of the loggers under `zlc_pulse.remote`,
 `zlc_atom.devices` and the type's `log_channels`, as `[HH:MM:SS] message`, for the devices
-it is about -- a logger under the type's `log_channels`, or a line ending in
-`device=<identity>`, the adapter's `identity`). A device's `open` answer says
+it is about -- a logger under the type's `log_channels`, or a record logged with
+`extra={"device": <the adapter's identity>}`, which the line then ends in). A device's `open` answer says
 `narrates` (it has `log_channels` or an `identity`). And `device.notice {instance, name, value}`:
 an open device tells the core a fact of its own outside any request, its arrays lent
 (`HostEvent::Notice`; an SLM Editor's draft, sent whenever it changes -- a solve ends
@@ -560,7 +561,7 @@ Plugin -> core (only during a run, bound to its run id):
 | `run.snapshot {wait}` | Record configured acquisition state (`wait: false`) or join an existing observation before publication (`wait: true`). A ready parent/child context shares one observation; without an explicit capture, publication adds no empty or retrospective record. |
 | `core {command, params}` | Run one catalogue command (e.g. a Pulse operation) under the run's origin; the run's claims apply (a `pulse_*` command needs the sequencer claimed), and once it was told to stop its `pulse_run` is refused. From a draft query (`zlc_plugin.core`, `run: null`) only a `read` command is answered: an estimate's `pulse_estimate`. With `params._watch` (`ctx.watch`, a read the device that owns it can tell: `pulse_schedule`, and `pulse_wait_done`, whose report is told once) the answer is the first, and each change after it is told as event `run.watched` the moment the device makes it, off the window's turn, until the run ends; the run reads the newest (`Watched.latest`, or sleeps on `Watched.wait`) and never asks again. The board's own commands (`pulse_run`, `pulse_wait_done`, `pulse_stop`, `pulse_estimate`, `pulse_describe`, `pulse_schedule`) are answered where they arrive, never on the window's turn: held to the run's claims as the window last stated them (a run that asks before its start is stated waits for the next statement). |
 | `device {argument, method, args, kwargs}` | Call a claimed device's SPI (section 7 checks apply). `tunable_fields` answers the same rows as the `fields` op, as data. |
-| `runtime.read {signal, mode, width}` | Read a Runtime signal: `event | dataset | window` (the event of a dataset publication, e.g. a Fit over a finite run, is its dataset). Returns `{lease, key, schema, window, segments: [{origin, extent, data}], metadata, run_record, placement, lineage}`, `lineage` its ancestry nearest first, each publication once: `[{key, run_record, event_record}]`; the lease is released (event `release {leases}`) when the SDK's `Read` is garbage. |
+| `runtime.read {signal, mode, width}` | Read a Runtime signal: `event | dataset | window` (the event of a dataset publication, e.g. a Fit over a finite run, is its dataset). Returns null while the signal holds nothing, else `{lease, key, schema, window, segments: [{origin, extent, data}], metadata, run_record, placement, lineage}`, `lineage` its ancestry nearest first, each publication once: `[{key, run_record, event_record}]`; the lease is released (event `release {leases}`) when the SDK's `Read` is garbage. |
 
 Operator input, artifacts, figure/animation saves, fits, acquisition, snapshots and
 `core` requests are answered by the application. The host passes those on (`HostEvent::Request {ticket, op, params, origin, lent}`, `lent`
@@ -961,8 +962,11 @@ flight; overflow ends that subscription with an error, never a silent drop.
 
 ## 7. Errors, cancellation, timeouts, Stop all
 
-Every error is `{kind, type, message, traceback}`. `kind` keeps v2's command
-outcome distinctions:
+Every error is `{kind, type, message, traceback}`. `message` is its one text, given alike to
+a window and to an AI client: its own words, its notes, the errors it is a group of and the
+one it was raised from, a line each. A window short of room cuts it where it shows it;
+the `traceback` is in the run's record, a device open's in the session journal. `kind`
+keeps v2's command outcome distinctions:
 
 | kind | Meaning | Device state |
 |---|---|---|
@@ -971,7 +975,7 @@ outcome distinctions:
 | `failed` | The operation raised after it may have acted | unknown |
 | `timeout` | No reply by `deadline_ms` | unknown |
 | `lost` | The process exited or stopped answering | unknown |
-| `cancelled` | Stopped by `run.stop` | as reported |
+| `cancelled` | Stopped by `run.stop`, or left because it was: an `InterruptedError`, a `PluginError("cancelled", ...)` | as reported |
 | `stale_run`, `unknown_op`, `not_claimed` | Protocol/authority refusals | known old |
 
 A `query`'s reply carries `refused`, `timeout`, `lost` or `cancelled` only of its host:
@@ -992,14 +996,13 @@ time and whether it is this application's, in the error's message, as
 `device_open` line and in the device's log.
 
 An `open`, `reconnect` or `resolve` carries each serial port that would not open on its way,
-beside its answer or in its error, as `serial_faults: [{port, fault, code}]`
-(`fault` the shared class: `not present`, `in use by another program`,
-`driver refused`, `refused`). Every serial open goes through
+beside its answer or in its error, as `serial_faults: [{port, error}]`
+(`error`: the words the open failed with). Every serial open goes through
 `zlc_atom.devices.open_serial_port`, which tells each failure to the calls
 watching (`zlc_plugin.faults.watching_serial_faults`, on any thread, a search's
 probes too); the native board's twin is `zlc_pulse::serial::FaultWatch`, and its
-server's ready or error line carries the same list. A port refused by its driver
-offers its USB device's restart (WORKBENCH_COMMANDS §4.2 `restart_serial_port`).
+server's ready or error line carries the same list. The row says them, and any can
+have its USB device restarted (WORKBENCH_COMMANDS §4.2 `restart_serial_port`).
 
 Python exceptions round-trip: a plugin calling another plugin through `device`
 receives the original type when it is a builtin (`TimeoutError`, `ValueError`,

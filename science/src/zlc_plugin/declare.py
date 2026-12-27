@@ -205,7 +205,7 @@ class DeviceType:
     #: (v2 control_factory): ``"slm-editor"`` for an SLM; empty for the form.
     control_window: str = ""
     #: Logger-name prefixes this type's code narrates under (v2 log_channels): their
-    #: INFO lines are its device log, beside the lines ending in ``device=<identity>``.
+    #: INFO lines are its device log, beside those logged with its ``identity`` as their ``device``.
     log_channels: tuple[str, ...] = ()
     #: A device with a server of its own (v2 announce: a local SLM head, a local pulse
     #: board): ``(client type, endpoint(values))`` -- the type another machine opens and
@@ -225,10 +225,8 @@ class DeviceType:
     resources: tuple[str, ...] = ()
     #: What a row leaves blank, found before it opens (Init, one row at a time):
     #: ``resolve(parameters, excluded)`` answers ``{"found": {name: value}, "note": "..."}``,
-    #: the values the core pins into the apparatus and opens the row with (none: as authored),
-    #: and, when what it opens with this time is not something it found, ``"this_open": {name:
-    #: value}``, used for that open only and never written (a search that finds nothing never erases
-    #: the row's values); or raises with what it tried and what it passed over.
+    #: the values the core pins into the apparatus and opens the row with (none: it opens as
+    #: authored, its blank value blank); or raises with what it tried and what it passed over.
     resolve: Callable[[Mapping[str, Any], frozenset[str]], Mapping[str, Any]] | None = None
     #: The file names of the vendor transport library a process that can hold this device
     #: has loaded (``("Pylon*", "GCBase*Basler*")``; ``*`` any run, ``?`` one character, case

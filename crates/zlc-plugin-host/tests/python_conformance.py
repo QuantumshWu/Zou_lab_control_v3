@@ -12,7 +12,7 @@ rule fails it. The leaf modules import the native helper, so ``ZLC_NATIVE_EXECUT
                         the camera framework's contract ``camera.frames``: its frames dataset.
     (c) stop         -- every task node, run against simulated devices, answers a Stop during its
                         acquisition and during its analysis within the host's grace, so the host
-                        never has to stop it.
+                        never has to stop it, and leaves by nothing that reads as a failure.
     (c2) board fault -- every task node that plays pulses and waits for their frames says the board's
                         own fault when the board fails, at once: not, a timeout later, the camera's.
     (d) devices      -- every device type names known capabilities, offers each contract's methods,
@@ -38,7 +38,7 @@ TESTS = pathlib.Path(__file__).resolve().parent
 ROOT = TESTS.parents[2]
 sys.path.insert(0, str(ROOT / "science" / "src"))
 sys.path.insert(0, str(TESTS))
-from zlc_plugin import capabilities, host  # noqa: E402
+from zlc_plugin import capabilities, host, is_stop  # noqa: E402
 from zlc_plugin.declare import DeviceType, NodeKind, NodeType  # noqa: E402
 from zlc_plugin.describe import leaf_modules, types_of  # noqa: E402
 
@@ -280,14 +280,14 @@ def _waveguide(stage):
         directory.cleanup()
     if not pressed:
         raise AssertionError(f"the waveguide run never reached its {stage}") from raised
-    return left - pressed[0], (Left.RAISED if raised is not None else Left.RETURNED), ()
+    return left - pressed[0], (Left.RETURNED if raised is None else raised), ()
 
 
 class Left:
-    """How a run left after its Stop: by an error, or by returning from a seal that accepted the
+    """How a run left after its Stop when not by an error: by returning from a seal that accepted the
     Stop (the core records both as stopped), or by returning as if nothing happened."""
 
-    RAISED, ACCEPTED, RETURNED = "raising", "returning from a seal that accepted the Stop", "returning"
+    ACCEPTED, RETURNED = "returning from a seal that accepted the Stop", "returning"
 
 
 #: The world a simulated rearrangement needs: every trap of the startup grid loads (the default
@@ -384,7 +384,7 @@ def _simulated(build, *, trigger, delay, world=(), stand_ins=()):
             timer.cancel()
     if not pressed:
         raise AssertionError(f"the run never reached {trigger!r}") from raised
-    how = Left.RAISED if raised is not None else Left.ACCEPTED if context.stop_accepted else Left.RETURNED
+    how = raised if raised is not None else Left.ACCEPTED if context.stop_accepted else Left.RETURNED
     return left - pressed[0], how, tuple(context.not_frames)
 
 
@@ -500,7 +500,7 @@ class Stop(Conformance):
     The node's own cancel check must end it: the bound is ``host.STOP_GRACE_SECONDS``, after which
     the host would stop the run for it. Leaving by an error after the Stop, or returning from a
     terminal seal that accepted it, is a stopped run (the core's outcome); returning otherwise is a
-    run that ignored it. Every ``camera.frames`` output the runs commit must be the frames dataset
+    run that ignored it. That error is only its Stop (``is_stop``): the host says any other. Every ``camera.frames`` output the runs commit must be the frames dataset
     (rule (b)). A scenario this computer cannot run (``Unrunnable``) is named with its reason."""
 
     def test_every_task_node_stops_promptly_in_acquisition_and_analysis(self):
@@ -524,12 +524,14 @@ class Stop(Conformance):
                     except Unrunnable as why:
                         print(f"  rule (c) {node.api_name}, Stop in its {stage}: not run here, {why}", file=sys.stderr)
                         continue
-                    print(f"  rule (c) {node.api_name}, Stop in its {stage}: left {seconds:.2f} s later by {how}",
+                    print(f"  rule (c) {node.api_name}, Stop in its {stage}: left {seconds:.2f} s later by {how!r}",
                           file=sys.stderr)
                     if not_frames:
                         failures[node.api_name] = f"published camera.frames that is not the frames dataset: {not_frames}"
                     elif how == Left.RETURNED:
                         failures[node.api_name] = f"finished normally after a Stop in its {stage}"
+                    elif isinstance(how, BaseException) and not is_stop(how):
+                        failures[node.api_name] = f"left a Stop in its {stage} as a failure: {how!r}"
                     elif seconds > bound:
                         failures[node.api_name] = f"took {seconds:.2f} s to answer a Stop in its {stage} (bound {bound:g} s)"
         finally:

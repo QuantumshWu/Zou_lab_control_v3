@@ -36,6 +36,10 @@ class Scientific(unittest.TestCase):
         self.assertEqual(picked.physical_shape, (5, 2, 2))
         self.assertEqual(picked.value_schema.dtype, np.dtype("<i2"))
         np.testing.assert_array_equal(picked.cell_domain.axes[0].coordinates, [10, 30])
+        # A pick of labels no row is stored at is answered so: it is no fault of the pick.
+        held = DatasetSchema(schema.repeat_domain, DomainSpec((1,), (point,), (range(1),)), schema.cell_domain, schema.value_schema)
+        self.assertIsNone(call("scientific.pick_plan", schema=dataset_schema_to_tree(held), domain=1,
+                               axes=["p"], indexes=np.array([1], np.int64), scalar=False, domain_pick=False))
         with self.assertRaisesRegex(ValueError, "another coordinate"):
             call("scientific.reduce_plan", schema=dataset_schema_to_tree(schema), statistic="mean", names=["time"], by="", every=0)
 

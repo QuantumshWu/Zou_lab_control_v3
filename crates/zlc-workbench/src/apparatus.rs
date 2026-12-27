@@ -105,14 +105,13 @@ pub enum Settling { Init, Apply, Close(String), Shutdown, Restart { device: Stri
 pub struct Scan { request: u64, asked: Vec<String>, pending: Vec<String>, queued: Vec<String>, found: Vec<Find>, reasons: Vec<(String, Vec<String>)>,
                   excluded: Vec<String>, passed: Vec<String> }
 
-/// What a row's resolve answer comes to (`pin`): the row it opens as (with what was found), the
-/// values it opens with over that row for this open only, whether anything was found, and its line.
-struct Pinned { row: Entry, this_open: Map<String, Value>, found: bool, line: Option<String> }
+/// What a row's resolve answer comes to (`pin`): the row it opens as (with what was found), whether
+/// anything was found, and its line.
+struct Pinned { row: Entry, found: bool, line: Option<String> }
 
 /// One live instance: what it was opened with and what it reports.
 pub struct Live {
-    /// The row it opened as (an open after a resolve that found nothing may have used other values
-    /// for that open only: `resources` and `identity` are what it opened with).
+    /// The row it opened as.
     pub entry: Entry,
     pub state: LiveState,
     pub error: Option<String>,
@@ -145,8 +144,8 @@ pub struct Live {
     pub resolving: bool,
     /// This open is what a resolve found: it is not looked for again if it fails.
     pub resolved: bool,
-    /// The open failure that sent it to be found again (the serial port it named could not be used
-    /// at all), said with what the resolve then found.
+    /// The open failure that sent it to be looked for again (the serial port it names would not
+    /// open), said with what the resolve then came to.
     pub stale: Option<String>,
     /// When its open or close now under way was asked: how long it took is said when it settles.
     pub asked: Option<std::time::Instant>,
@@ -161,14 +160,6 @@ pub(crate) fn say_device(event: &str, entry: &Entry, facts: Value) {
     if let (Some(line), Value::Object(facts)) = (line.as_object_mut(), facts) { line.extend(facts); }
     zlc_core::journal::lifecycle("workbench", event, line);
 }
-
-/// The error type an open fails with when the serial port its row names cannot be used at all (not
-/// present, or its driver refused): `zlc_pulse::serial::PortFault::error_type`, and
-/// `zlc_atom.devices.SerialPortUnusable` for plugins. The port was a record of an earlier find.
-pub(crate) const STALE_PORT: &str = "SerialPortUnusable: ";
-
-/// A failed serial open's failure without the ports listed after it (the shared wording's ` -- `).
-fn port_failure(error: &str) -> &str { error.strip_prefix(STALE_PORT).unwrap_or(error).split(" -- ").next().unwrap_or(error) }
 
 /// Milliseconds since `asked`, if it was.
 fn ms_since(asked: Option<std::time::Instant>) -> Option<f64> { asked.map(|asked| asked.elapsed().as_secs_f64() * 1e3) }
@@ -769,13 +760,13 @@ impl Workbench {
         entry
     }
 
-    /// A row whose open failed because the serial port it names cannot be used at all (`STALE_PORT`):
-    /// that port is a record of an earlier find, not where the device is now, so Init looks for the
-    /// device again with its type's own resolve, over the ports there are -- once: an open of what a
-    /// resolve found is not looked for again. A port another program holds is not looked past.
+    /// A row whose open failed having met the serial port it names would not open (`serial_faults`),
+    /// for whatever reason: that port is a record of an earlier find, so Init looks for the device
+    /// again with its type's own resolve, over the ports there are -- once: an open of what a resolve
+    /// found is not looked for again.
     fn look_again(&mut self, id: &str, error: &str) -> bool {
-        let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Opening && !live.resolved && !live.resolving) else { return false };
-        if !error.starts_with(STALE_PORT) || self.serial_fields(&live.entry).is_empty() { return false; }
+        let Some(live) = self.devices.get(id).filter(|live| live.state == LiveState::Opening && !live.resolved && !live.resolving && !live.serial_faults.is_empty()) else { return false };
+        if self.serial_fields(&live.entry).is_empty() { return false; }
         let live = self.devices.get_mut(id).expect("opening");
         say_device("device_failed", &live.entry, json!({"phase": "open", "ms": ms_since(live.asked.take()), "error": error, "looking_again": true}));
         (live.resolving, live.stale, live.asked) = (true, Some(error.to_owned()), Some(std::time::Instant::now()));
@@ -802,15 +793,11 @@ impl Workbench {
             .map(|(role, _)| format!("RuntimeError: {resource} is already bound (to {role})")))
     }
 
-    pub(crate) fn open_entry(&mut self, entry: Entry) { self.open_with(entry, None) }
+    /// Open a row, one with a resource still blank once that is found (Init's resolve phase).
+    pub(crate) fn open_entry(&mut self, entry: Entry) { self.open_as(entry, false) }
 
-    /// Open a row. `this_open`: none, a row with a resource still blank is found first (Init's
-    /// resolve phase); else it was, and opens now with these values over its own for this open only
-    /// (what a resolve that found nothing opens with): the live device stays the row as it stands.
-    fn open_with(&mut self, row: Entry, this_open: Option<Map<String, Value>>) {
-        let resolve = this_open.is_none();
-        let mut entry = row.clone();
-        entry.parameters.extend(this_open.unwrap_or_default());
+    /// Open a row as it stands (`resolved`: what it leaves blank was looked for), or once what it leaves blank is found.
+    fn open_as(&mut self, entry: Entry, resolved: bool) {
         let context = if self.simulated(&entry.type_id) { json!({"simulation": self.apparatus.simulation}) } else { json!({}) };
         let complete = self.catalog.get(&entry.type_id).map(|item| fields::project_values(&item.parameters, &entry.parameters, true));
         // What it is opened with: its settings as its type completes them (defaults filled in), else as written.
@@ -828,7 +815,7 @@ impl Workbench {
         };
         // Found before it opens, one row at a time in the operator's order (two resolvers never probe
         // at once); every other row opens now, beside it: no resolver touches a bound resource.
-        let resolving = failure.is_none() && resolve && self.needs_resolving(&entry);
+        let resolving = failure.is_none() && !resolved && self.needs_resolving(&entry);
         // A row being found names no instrument yet (its identity may be over the blank) and is checked once found.
         let (identity, resources) = ((!resolving).then(|| self.identity_of(&entry)).flatten(), self.resources_of(&entry));
         let failure = failure.or_else(|| (!resolving).then(|| self.bound(&id, identity.as_deref(), &resources)).flatten());
@@ -847,9 +834,9 @@ impl Workbench {
         }
         if failure.is_none() && !resolving { self.plugins.open(&id, &entry.type_id, &Value::Object(entry.parameters.clone()), &context); }
         if let Some(error) = &failure { self.log_device(&id, &format!("not opened: {error}")); }
-        let units = row.units.clone();
-        self.devices.insert(id, Live { entry: row, state, error: failure, lost: false, reconnecting: false, working_point: Value::Null, fields: None, fields_ticket: None, close_pending: false, close_failed: false, reopen: None,
-            risk: None, units, descriptor: None, published: false, identity, resources, resolving, resolved: !resolve, stale: None, asked: Some(std::time::Instant::now()),
+        let units = entry.units.clone();
+        self.devices.insert(id, Live { entry, state, error: failure, lost: false, reconnecting: false, working_point: Value::Null, fields: None, fields_ticket: None, close_pending: false, close_failed: false, reopen: None,
+            risk: None, units, descriptor: None, published: false, identity, resources, resolving, resolved, stale: None, asked: Some(std::time::Instant::now()),
             serial_faults: Vec::new() });
         if resolving { self.next_resolution(); }
     }
@@ -868,11 +855,11 @@ impl Workbench {
         self.plugins.resolve(ticket, &id, &entry.type_id, &Value::Object(entry.parameters), &excluded);
     }
 
-    /// A row's resolve answered `{found, this_open, note}`: what it found is pinned into the
-    /// apparatus (which then reads unsaved) and the row opens with it, through the checks any row
-    /// meets, and with `this_open` over it for this open only (a search that found nothing never
-    /// erases what the row had); an error fails the row with its words -- after the open failure
-    /// that sent it to be looked for again, if one did. The row's log says which: `found: ...` or
+    /// A row's resolve answered `{found, note}`: what it found is pinned into the apparatus (which
+    /// then reads unsaved) and the row opens with it, through the checks any row meets; a row that
+    /// left it blank and had nothing found opens as it stands (the board on Auto, over JTAG). An error
+    /// fails the row, and so does finding nothing for one whose named port would not open: with that
+    /// open's own words, then what the search came to. The row's log says which: `found: ...` or
     /// `not found: ...`. A row that stopped waiting meanwhile (shut down, closed, taken out by
     /// Apply) is answered by nobody. Then the next is asked.
     pub(crate) fn resolved(&mut self, ticket: u64, id: &str, result: Result<Value, String>) {
@@ -880,24 +867,23 @@ impl Workbench {
         let row = self.resolution.take().and_then(|(_, row)| row);
         if row.as_deref() == Some(id) && self.devices.get(id).is_some_and(|live| live.resolving) {
             let mut live = self.devices.remove(id).expect("waiting");
-            match result.and_then(|answer| self.pin(&live.entry, &answer)) {
-                Ok(Pinned { row, this_open, found, line }) => {
-                    let line = match (&live.stale, line) {
-                        (Some(stale), line) => Some(format!("{}; looked again: {}", port_failure(stale),
-                                                            line.as_deref().unwrap_or(if found { "found" } else { "nothing found" }))),
-                        (None, line) => line,
-                    };
+            let said = |came: String| match &live.stale { Some(stale) => format!("{stale}; looked again: {came}"), None => came };
+            let pinned = result.and_then(|answer| self.pin(&live.entry, &answer)).and_then(|pinned|
+                if pinned.found || live.stale.is_none() { Ok(pinned) } else { Err(pinned.line.unwrap_or_else(|| "nothing found".into())) });
+            match pinned {
+                Ok(Pinned { row, found, line }) => {
+                    let line = line.or_else(|| live.stale.as_ref().map(|_| "found".to_owned())).map(said);
                     say_device("device_resolved", &row, json!({"ms": ms_since(live.asked), "found": found, "note": line}));
                     if let Some(line) = line {
                         self.log_device(id, &format!("{}: {line}", if found { "found" } else { "not found" }));
                         self.found.push(format!("{}: {line}", row.role));
                     }
-                    self.open_with(row, Some(this_open));
-                    // What its search met is this open's too (a refused UART it then opened without).
-                    if let Some(opened) = self.devices.get_mut(id) { opened.serial_faults = live.serial_faults; }
+                    self.open_as(row, true);
+                    // It opens without what it looked for: the ports its search could not open are still the row's to say.
+                    if let Some(opened) = self.devices.get_mut(id).filter(|_| !found) { opened.serial_faults = live.serial_faults; }
                 }
                 Err(error) => {
-                    let error = match &live.stale { Some(stale) => format!("{stale}; looked again: {error}"), None => error };
+                    let error = said(error);
                     say_device("device_failed", &live.entry, json!({"phase": "resolve", "ms": ms_since(live.asked), "error": error}));
                     self.log_device(id, &format!("not found: {error}"));
                     (live.state, live.error, live.resolving) = (LiveState::Failed, Some(error), false);
@@ -912,18 +898,10 @@ impl Workbench {
     /// What a resolve's answer comes to for `entry`, the row it was asked about. The values it
     /// `found` are the row's from now on: written into the draft row while that is still what was
     /// resolved (an edit the operator made meanwhile is theirs and stays); values the row already has
-    /// change nothing. Its `this_open` values are what this open uses over the row's and nothing
-    /// more: a search that found nothing leaves the row's values as they were, and says the ones
-    /// this open passes by.
+    /// change nothing, and a search that found nothing leaves the row as it was.
     fn pin(&mut self, entry: &Entry, answer: &Value) -> Result<Pinned, String> {
         let found = answer["found"].as_object().cloned().unwrap_or_default();
-        let this_open = answer["this_open"].as_object().cloned().unwrap_or_default();
         let note = answer["note"].as_str().map(str::trim).filter(|note| !note.is_empty()).map(str::to_owned);
-        let passed_by: Vec<String> = this_open.iter().filter_map(|(name, value)| {
-            let had = found.get(name).or_else(|| entry.parameters.get(name)).filter(|had| *had != value)?;
-            let had = had.as_str().map_or_else(|| had.to_string(), |text| text.trim().to_owned());
-            (!had.is_empty()).then(|| format!("{} {had}", self.field_words(&entry.type_id, name)))
-        }).collect();
         let mut merged = entry.parameters.clone();
         merged.extend(found.clone());
         let (row, written) = if merged == entry.parameters { (entry.clone(), None) } else {
@@ -933,12 +911,8 @@ impl Workbench {
                           else { "not written into the apparatus (its row was edited meanwhile)" };
             (pinned, Some(written.to_owned()))
         };
-        let mut line = [note, written].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        if !passed_by.is_empty() {
-            if !line.is_empty() { line.push_str("; "); }
-            line.push_str(&format!("the apparatus keeps {}", passed_by.join(", ")));
-        }
-        Ok(Pinned { row, this_open, found: !found.is_empty(), line: Some(line).filter(|line| !line.is_empty()) })
+        let line = [note, written].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        Ok(Pinned { row, found: !found.is_empty(), line: Some(line).filter(|line| !line.is_empty()) })
     }
 
     /// What a row waiting to be found leaves blank, in words: the field its first blank resource names.
@@ -1262,7 +1236,7 @@ impl Workbench {
     }
 
     /// Its open failed or it was lost: said in the journal and in its own log. A row whose named
-    /// serial port cannot be used at all is looked for again first (`look_again`), and is still opening.
+    /// serial port would not open is looked for again first (`look_again`), and is still opening.
     pub(crate) fn device_failed(&mut self, id: &str, error: String) -> bool {
         if self.look_again(id, &error) { return false; }
         let Some(live) = self.devices.get_mut(id) else { return false };
@@ -1414,18 +1388,16 @@ impl Workbench {
         let row = live.fields.as_ref().and_then(|fields| fields.as_array())
             .and_then(|fields| fields.iter().find(|item| item["field"]["name"] == field));
         if row.is_some_and(|item| item["field"]["derived"] == true) { return Err(format!("{field}: {READ_FROM_DEVICE}")); }
-        let live_write = row.is_some_and(|item| item["live_write"] == true);
-        let policy = self.tune_policy(id, field, live_write, live.risk.as_deref());
+        let live_write = row.map(|item| item["live_write"] == true);
         // Whether a held device's field is live-safe, and what it is coupled to, the device says with its fields: asked
         // for them where nobody has read them, and the tune is judged by the answer (`fields_to_tune`).
-        if row.is_none() && policy.as_ref().is_err_and(|reason| reason == NOT_LIVE) {
+        if !self.tune_policy(id, field, live_write, live.risk.as_deref()).map_err(|reason| format!("{field}: {reason}"))? {
             if live.fields.is_some() { return Err(format!("{id} has no field {field:?}")); }
             let call = json!({"units": live.units, "reread": false});
             let ticket = self.ticket(Ticket::FieldsToTune { device: id.to_owned(), tune: params.clone(), request });
             self.plugins.call(id, ticket, "fields", &call);
             return Ok(());
         }
-        policy.map_err(|reason| format!("{field}: {reason}"))?;
         let unit = params["unit"].as_str().filter(|unit| !unit.is_empty());
         let ticket = self.ticket(Ticket::Tune { device: id.to_owned(), field: field.to_owned(), unit: unit.map(str::to_owned), request });
         let mut call = json!({"field": field, "value": params["value"]});
@@ -1443,8 +1415,9 @@ impl Workbench {
         if let Err(error) = judged { self.replies.push((request, Err(error))); }
     }
 
-    /// v2's Device Control field policy: may `field` of `id` be tuned now (else why not).
-    fn tune_policy(&self, id: &str, field: &str, live_write: bool, risk: Option<&str>) -> Result<(), String> {
+    /// v2's Device Control field policy: `field` of `id` may be tuned now, else why not. False: a run holds the device,
+    /// and nobody has read whether the field is live-safe (`live_write`).
+    fn tune_policy(&self, id: &str, field: &str, live_write: Option<bool>, risk: Option<&str>) -> Result<bool, String> {
         if self.devices.get(id).is_some_and(|live| live.published) { return Err(PUBLISHED.into()); }
         if self.device_lost(id).is_some() { return Err("The device is disconnected".into()); }
         let using = self.device_use(id);
@@ -1456,10 +1429,11 @@ impl Workbench {
         let protected: Vec<&str> = claims.iter().filter(|claim| claim.protected.as_ref().is_none_or(|fields| fields.iter().any(|name| coupled.contains(name))))
             .map(|claim| claim.node_name.as_str()).collect();
         if !protected.is_empty() { return Err(format!("Protected by {}", protected.join(", "))); }
-        if claims.is_empty() { return Ok(()); }
+        if claims.is_empty() { return Ok(true); }
+        let Some(live_write) = live_write else { return Ok(false) };
         if !live_write { return Err(NOT_LIVE.into()); }
         if !risk_covers(claims.iter().map(|claim| claim.run.as_str()), risk) { return Err("Accept risk to edit this unclaimed live-safe field".into()); }
-        Ok(())
+        Ok(true)
     }
 
     /// `field` and every field its device couples it to, through dependency groups that share a field.
@@ -1488,7 +1462,7 @@ impl Workbench {
         owners.dedup();
         Value::Array(read.as_array().into_iter().flatten().filter_map(|item| {
             let field: fields::Field = serde_json::from_value(item["field"].clone()).ok()?;
-            let live_write = item["live_write"] == true;
+            let live_write = Some(item["live_write"] == true);
             let current = &item["current"];
             let values: Map<String, Value> = [(field.name.clone(), current.clone())].into_iter().collect();
             let mut form = fields::controls(std::slice::from_ref(&field), &values, "tunable", &[]).pop()?;
@@ -1679,8 +1653,8 @@ impl Workbench {
                 "close_failed": live.is_some_and(|live| live.close_failed),
                 // The operator's Reconnect of a disconnected one is under way.
                 "reconnecting": live.is_some_and(|live| live.reconnecting),
-                // Serial ports its open or search found refused by their driver: each offers its USB device's restart.
-                "refused_ports": self.refused_ports(id),
+                // Serial ports its open or search could not open, each with the system's words: any can have its USB device restarted.
+                "unopened_ports": self.unopened_ports(id),
                 // What the open device says of itself: its maker, model, serial number, firmware.
                 "device_info": live.map(|live| live.working_point["device_info"].clone()).unwrap_or(Value::Null),
                 "claimed_by": claims,
@@ -1733,6 +1707,8 @@ impl Workbench {
     pub(crate) fn device_published(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.published) }
 
     pub(crate) fn device_open(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.state == LiveState::Open && !live.close_pending) }
+    /// Opening, or closed by an Apply that opens it again with its new settings.
+    pub(crate) fn device_coming(&self, id: &str) -> bool { self.devices.get(id).is_some_and(|live| live.state == LiveState::Opening || live.reopen.is_some()) }
     pub(crate) fn device_role<'a>(&'a self, id: &'a str) -> &'a str {
         self.devices.get(id).map(|live| live.entry.role.as_str())
             .or_else(|| self.apparatus.draft.iter().find(|entry| entry.instance_id == id).map(|entry| entry.role.as_str())).unwrap_or(id)

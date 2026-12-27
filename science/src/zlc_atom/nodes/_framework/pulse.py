@@ -73,6 +73,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from zlc_plugin import PluginError
+
 #: The contract family of a pulse document chosen as a workspace resource.
 PULSE_RESOURCE_PREFIX = "zlc.pulse/"
 #: What a FIRE's report says; ``unread``: the board could not be read to its end. That one said nothing
@@ -237,7 +239,7 @@ class PulseBoard:
             if report is not None:
                 return report
             if should_stop():
-                raise RuntimeError(CANCELLED)
+                raise PluginError("cancelled", CANCELLED)
             done.wait(seen, _REPORT_SLICE_SECONDS)
 
     def stop(self) -> Mapping[str, Any]:
@@ -256,7 +258,7 @@ def check_cancelled(context: object) -> None:
     """Leave now if the operator has pressed Stop."""
 
     if context.cancel_requested():
-        raise RuntimeError(CANCELLED)
+        raise PluginError("cancelled", CANCELLED)
 
 
 __all__ = [

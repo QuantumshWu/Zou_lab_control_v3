@@ -55,7 +55,8 @@ pub struct PickPlan { pub schema:Arc<DatasetSchema>, pub steps:Vec<SelectionStep
 pub struct ReductionRequest { pub operation:String, pub names:Vec<String>, pub by:String, pub every:usize }
 pub struct ReductionPlan { pub schema:Arc<DatasetSchema>, pub steps:Vec<reduce::Step> }
 
-pub fn pick_plan(source:&Arc<DatasetSchema>,request:PickRequest)->Result<PickPlan,String>{
+/// The plan of a pick, or None when the domain stores no row of what is picked.
+pub fn pick_plan(source:&Arc<DatasetSchema>,request:PickRequest)->Result<Option<PickPlan>,String>{
     let PickRequest{domain:d,axis_ids:ids,indexes:indices,scalar:drop,domain_pick}=request;
     if d>2{return Err("unknown scientific domain".into());}
     let domain=source.domain(ROLES[d]);
@@ -71,7 +72,7 @@ pub fn pick_plan(source:&Arc<DatasetSchema>,request:PickRequest)->Result<PickPla
             let mapping=domain.mapping(a.id()).unwrap();let mut rows=(0..domain.size()).filter(|row|ranks[mapping.code(*row).unwrap()].is_some()).collect::<Vec<_>>();
             rows.sort_by_key(|row|ranks[mapping.code(*row).unwrap()].unwrap());(rows,Some(ranks))
         };
-        if rows.is_empty(){return Err("EmptySelection: no stored rows".into());}
+        if rows.is_empty(){return Ok(None);}
         let cut=subset_mapped_domain(domain,&indexes(rows.clone())).map_err(|e|e.to_string())?;
         let mut axes=Vec::new();let mut maps=Vec::new();
         for a in cut.axes(){
@@ -101,7 +102,7 @@ pub fn pick_plan(source:&Arc<DatasetSchema>,request:PickRequest)->Result<PickPla
         expand=axes.is_empty();domains[d]=if expand{scalar()?}else{Domain::dense(axes.iter().map(|a|a.len()).collect(),axes)?};
     }
     let output=schema(domains,source.dtype(),unit(source),source.value().name())?;
-    Ok(PickPlan{schema:output,steps:take,expand})
+    Ok(Some(PickPlan{schema:output,steps:take,expand}))
 }
 
 fn grouped(domain:&Domain,axis:&Axis,every:usize)->Result<HashMap<String,Arc<Axis>>,String>{

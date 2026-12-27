@@ -463,14 +463,14 @@ export class DeriveVariablesEditor {
                 const name = element("span", "derive-input-name", input.name);
                 const kind = element("span", "note", input.kind);
                 const axes = element("span", "derive-input-axes");
-                input.axes.forEach((axis, index) => {
+                input.axes?.forEach((axis, index) => {
                     if (index)
                         axes.append(" × ");
                     const word = element("span", "", axis.text);
                     word.style.color = DOMAIN_INK[axis.domain] ?? "";
                     axes.append(word);
                 });
-                if (!input.axes.length && !input.kind.startsWith("waiting"))
+                if (input.axes?.length === 0)
                     axes.append("one value");
                 for (const node of [name, kind, axes])
                     node.title = input.tip;

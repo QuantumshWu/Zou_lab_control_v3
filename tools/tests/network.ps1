@@ -5,15 +5,16 @@ function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Me
 $none = @{ HTTPS_PROXY = ''; HTTP_PROXY = ''; ALL_PROXY = ''; NO_PROXY = '' }
 $system = { param($url) 'http://fake-system:7890' }
 $envProxy = @{ HTTPS_PROXY = 'http://fake-env:8000'; ALL_PROXY = 'socks5://fake-all:9000'; NO_PROXY = '' }
-$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $true '' $envProxy $system
+$noGit = @{ Configured = $false; Address = ''; Source = '' }
+$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' @{ Configured = $true; Address = ''; Source = 'git remote proxy' } $envProxy $system
 Assert ($policy.Address -eq '' -and -not $policy.InjectGit) 'Explicit empty git proxy must remain direct'
-$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $true 'http://fake-git:8888' $envProxy $system
-Assert ($policy.Address -eq 'http://fake-git:8888') 'URL-matched git proxy wins over env/system'
-$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $false '' $envProxy $system
+$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' @{ Configured = $true; Address = 'http://fake-git:8888'; Source = 'git URL proxy' } $envProxy $system
+Assert ($policy.Address -eq 'http://fake-git:8888' -and $policy.Source -eq 'git URL proxy') 'URL-matched git proxy wins over env/system'
+$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $noGit $envProxy $system
 Assert ($policy.Address -eq 'http://fake-env:8000' -and -not $policy.InjectGit) 'Explicit env policy must be preserved'
-$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $false '' $none $system
+$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $noGit $none $system
 Assert ($policy.Address -eq 'http://fake-system:7890' -and $policy.InjectGit) 'System proxy fills missing git policy'
-$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $false '' $none { param($url) '' }
+$policy = Resolve-ZlcProxyPolicy 'https://example.invalid/file' $noGit $none { param($url) '' }
 Assert ($policy.Address -eq '') 'System direct stays direct'
 $script:proxyFixture = 'remote-empty'
 function Invoke-Git([string]$Git, [string[]]$Arguments, [int]$Seconds) {

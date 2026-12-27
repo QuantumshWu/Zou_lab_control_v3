@@ -120,13 +120,8 @@ class PxieLibrary:
             # An absolute path: Windows looks for its dependencies (WDAPI1020.dll) beside it, then in System32.
             self._dll = ctypes.CDLL(str(dll))
         except OSError as error:
-            code = getattr(error, "winerror", None)
-            if code == 193:
-                raise DriverMissing(f"{dll} is not a 64-bit DLL: use the 64-bit pxie.dll of the addressing build") from error
-            if code == 126:
-                raise DriverMissing(f"{dll} could not load what it needs (WDAPI1020.dll, the Jungo WinDriver API the vendor's "
-                                    "driver setup copies into System32): install the PCIe driver") from error
-            raise DriverMissing(f"{dll} could not be loaded: {error}") from error
+            raise DriverMissing(f"{dll} could not be loaded: {error} (it is the addressing build's 64-bit DLL, and needs WDAPI1020.dll, "
+                                "the Jungo WinDriver API the vendor's driver setup copies into System32)") from error
         missing = [name for name in ADDRESSING_EXPORTS if not hasattr(self._dll, name)]
         if missing:
             raise DriverMissing(f"{dll} is not the addressing build: it has no {', '.join(missing)} (the rearrangement "

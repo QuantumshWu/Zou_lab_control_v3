@@ -9,7 +9,7 @@
 //! [`holders`] answers, when a device's open failed because the device is held, which
 //! processes on this computer have the device vendor's transport library loaded.
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
@@ -26,6 +26,19 @@ use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJob
 use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+/// Each line a process says on `stream`, without its end, until the stream ends. What is no UTF-8 in one (a console
+/// program's own code page) is marked in its place: neither that line nor the ones after it are lost.
+pub fn lines(stream: impl Read) -> impl Iterator<Item = String> {
+    let mut stream = BufReader::new(stream);
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        if stream.read_until(b'\n', &mut line).ok()? == 0 { return None; }
+        let line = String::from_utf8_lossy(&line);
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        Some(line.strip_suffix('\r').unwrap_or(line).to_owned())
+    })
+}
 
 /// A job object whose processes end when it closes (with the application, at the
 /// latest), optionally held together to a memory limit.
@@ -298,6 +311,13 @@ mod tests {
         assert!(!matches("GCBase*Basler*", "GCBase_MD_VC141_v3_1.dll"));
         assert!(matches("dcamapi?.dll", "dcamapi4.dll") && !matches("dcamapi?.dll", "dcamapi.dll"));
         assert!(matches("*", "") && !matches("a", ""));
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf_8_loses_nothing_said_after_it() {
+        let said: Vec<String> = lines(&b"one\r\n\xCF\xB5\xCD\xB3 two\n\nlast"[..]).collect();
+        assert_eq!((said.len(), said[0].as_str(), said[2].as_str(), said[3].as_str()), (4, "one", "", "last"), "{said:?}");
+        assert!(said[1].ends_with(" two"), "{said:?}");
     }
 
     #[test]

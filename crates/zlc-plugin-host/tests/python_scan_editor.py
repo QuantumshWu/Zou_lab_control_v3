@@ -24,7 +24,7 @@ REPEATS = {'path': 'repeats.json', 'name': 'repeats', 'scan_fields': [], 'unscan
 
 
 class Reads:
-    role = 'dds'
+    role = 'Trap · DDS'
 
     def tunable_fields(self):
         field = AuthoringField('frequency', 'float', 'Frequency', None, minimum=1.0, maximum=2.0, unit='Hz')
@@ -69,6 +69,7 @@ class ScanEditorFacts(unittest.TestCase):
         answer = facts({'tunable:rigol': Fails(), 'tunable:dds': Reads()})
         self.assertEqual(answer['editor'], 'scan_plan')
         self.assertEqual([port['port'] for port in answer['ports']], ['device:dds:frequency'])
+        self.assertEqual([(port['label'], port['group']) for port in answer['ports']], [('Trap · DDS · Frequency', 'Trap · DDS')])
         self.assertEqual(answer['unoffered']['device:rigol:frequency']['leaf'], 'frequency')
         self.assertEqual(answer['unread'], f'rigol could not be read: {VISA}')
 

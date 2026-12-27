@@ -1,6 +1,5 @@
 //! One plugin host process: its stdio channel, pending requests and log.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -353,8 +352,7 @@ impl PluginProcess {
                 echo(us, &line);
                 process.log.lock().unwrap().keep(line);
             };
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
+            for line in zlc_core::process::lines(stderr) {
                 let said = process.log.lock().unwrap().fold.line(line, now_us());
                 tell(said);
             }
@@ -415,6 +413,8 @@ impl Fold {
 
 #[cfg(test)]
 mod snapshot_tests {
+    use std::io::{BufRead, BufReader};
+
     use super::*;
     use crate::{HostConfig, PluginHost};
     use zlc_core::{control::SafeActions, runtime::Runtime};

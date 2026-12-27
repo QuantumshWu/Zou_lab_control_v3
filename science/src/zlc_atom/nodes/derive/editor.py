@@ -19,11 +19,12 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from zlc_plugin import fit_models
 from zlc_atom.nodes._framework.frames import FIRST, LAST
 
 from .expression import (
     CATEGORIES, DOMAINS, NO_PUBLISHED, OPERATORS, STATISTICS, STATISTICS_FOR, TERM_DEFAULTS, VARIABLE_COLUMNS,
-    _answering, axis_groups, bundle_axes, describe_schema, fit_models, fit_target, frames_kept, pick_values,
+    _answering, axis_groups, bundle_axes, describe_schema, fit_target, frames_kept, pick_values,
     term_text, typed_variables, variable_outputs, where_notes,
 )
 
@@ -47,12 +48,6 @@ _LABEL_LIMIT = 2048
 _ADD = (("arithmetic", "+ Arithmetic"), ("comparison", "+ Comparison"), ("logic", "+ Logic"),
         ("where", "+ Where"), ("statistic", "+ Statistic"))
 _VARIABLE_DEFAULTS = {column.name: [] if column.default is None else column.default for column in VARIABLE_COLUMNS}
-
-
-def _sentence(text: str) -> str:
-    """A problem under its line reads as one sentence (v2 show_problem)."""
-    text = str(text).rstrip()
-    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
 
 
 def _boolean(schema) -> bool:
@@ -153,14 +148,14 @@ def _domain_counted(word: str, axes: Sequence) -> list[dict] | None:
 
 
 def _inputs(bundle: Sequence[Mapping], inputs: Mapping, changing: Mapping) -> list:
-    """The Inputs row: each member, what it is, and its axes by domain."""
+    """The Inputs row: each member, what it is, and its axes by domain (none known before it publishes)."""
 
     rows = []
     for member in bundle:
         name = str(member["name"])
         schema = inputs[name]
         if schema is None:
-            rows.append({"name": name, "kind": "waiting for its first publication", "axes": [], "tip": ""})
+            rows.append({"name": name, "kind": "waiting for its first publication", "axes": None, "tip": ""})
             continue
         value = schema.value_schema
         axes, lines = [], []
@@ -413,11 +408,11 @@ def _card(row, answer, context) -> dict:
         # The line a problem at ``stage`` stands under.
         if stage == "statistic" and (row["statistic"] or row["over"]):
             said = statistic
-        elif stage.startswith("term ") and int(stage.split()[1]) - 1 < len(lines):
-            said = lines[int(stage.split()[1]) - 1]
+        elif isinstance(stage, int) and stage <= len(lines):
+            said = lines[stage - 1]
         else:
             said = lines[0]
-        said["error"], said["muted"] = _sentence(detail), muted
+        said["error"], said["muted"] = str(detail), muted
         blocks = "" if muted else str(error)
         # A parked helper's problem blocks nothing; its result says why.
         preview = "→ internal · read by nothing, so not evaluated" if muted else ""

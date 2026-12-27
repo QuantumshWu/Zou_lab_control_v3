@@ -557,6 +557,12 @@ class Fit(unittest.TestCase):
         self.assertTrue(any(item['value'] == 'rabi_slope' for item in cards[2]['lines'][0]['operands']))
         self.assertIn('fit', [choice[0] for choice in statistic['choices']])
         self.assertEqual(facts['defaults']['variable']['every'], 0)
+        # A term's problem stands under that term's line, and the draft's issue names it.
+        wrong = {'name': 'a', 'terms': [{'of': 'counts'}, {'of': 'counts'}]}
+        rows = _ROWS.draft_values({'variables': [wrong]})['variables']
+        card, = derive_editor_facts(rows, '', bundle, None)['cards']
+        self.assertEqual([line['error'] for line in card['lines']], ['', 'choose an operator'])
+        self.assertEqual(card['problem'], 'a · term 2: choose an operator')
 
 
 def finite(schema):

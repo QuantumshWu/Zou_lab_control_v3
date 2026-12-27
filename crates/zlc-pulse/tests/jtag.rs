@@ -136,8 +136,11 @@ fn a_wedged_vivado_times_out_ends_the_session_and_restarts_on_start() {
     assert_eq!(fake.conduct().launches, 2);
     assert_eq!(transport.read_word(ctrl::LAYOUT_ID, None, None).unwrap(), board.word(ctrl::LAYOUT_ID));
     // An interpreter that exits mid-session is the same: the next action is refused until start.
-    fake.conduct().exit_next = true;
-    assert!(transport.read_word(ctrl::STATUS, None, None).unwrap_err().message.contains("exited unexpectedly"));
+    fake.conduct().exit_next = Some("ERROR: [Common 17-345] no licence".into());
+    let error = transport.read_word(ctrl::STATUS, None, None).unwrap_err().message;
+    let printed = state_dir("wedged").join("failure.log");
+    assert_eq!(error, format!("persistent Vivado process exited unexpectedly (all it printed: {})", printed.display()));
+    assert_eq!(std::fs::read_to_string(printed).unwrap(), "ERROR: [Common 17-345] no licence");
     assert!(transport.read_word(ctrl::STATUS, None, None).is_err());
     transport.close().unwrap();
 }
@@ -149,7 +152,10 @@ fn a_hardware_fault_fails_its_action_and_two_targets_fail_the_start() {
     transport.start().unwrap();
     fake.conduct().fail_run = Some("Xicom AXI transaction failed".into());
     let error = transport.write_words(&[(ctrl::CLK_ENABLE, 1)], None, None).unwrap_err();
-    assert_eq!(error.message, "persistent Vivado axi_write failed: ERROR: [Labtools 27-3176] Xicom AXI transaction failed");
+    // Its own error, and where the ones it had printed before it are.
+    let printed = state_dir("fault").join("failure.log");
+    assert_eq!(error.message, format!("persistent Vivado axi_write failed: ERROR: [Common 17-39] 'run_hw_axi' failed due to earlier errors. (all it printed: {})", printed.display()));
+    assert!(std::fs::read_to_string(printed).unwrap().contains("ERROR: [Labtools 27-3176] Xicom AXI transaction failed"));
     transport.write_words(&[(ctrl::CLK_ENABLE, 1)], None, None).expect("the session survives a failed transaction");
     assert_eq!(board.word(ctrl::CLK_ENABLE), 1);
     transport.close().unwrap();
@@ -157,7 +163,7 @@ fn a_hardware_fault_fails_its_action_and_two_targets_fail_the_start() {
     fake.conduct().targets = 2;
     let streamer = PulseStreamer::new(transport, geometry(), 50e6, target()).unwrap();
     let error = streamer.open().unwrap_err();
-    assert!(error.message.contains("Expected exactly one Vivado hardware target"), "{error}");
+    assert!(error.message.contains("persistent Vivado transport_start failed: Expected exactly one Vivado hardware target"), "{error}");
 }
 
 #[test]

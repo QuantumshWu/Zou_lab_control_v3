@@ -25,7 +25,7 @@ _EXPORTS = {
     **{name: "fit" for name in ("FitAnswer", "fit_models")},
     **{name: "statistics" for name in ("proportion_interval", "proportion_uncertainty")},
     **{name: "host" for name in ("allocate", "core", "notifier", "share", "simulation_parameters")},
-    **{name: "wire" for name in ("DeviceHeld", "PluginError", "Refused")},
+    **{name: "wire" for name in ("DeviceHeld", "PluginError", "Refused", "is_stop")},
 }
 __all__ = list(_EXPORTS)
 

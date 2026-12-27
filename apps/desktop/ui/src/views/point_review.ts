@@ -39,6 +39,7 @@ class PointReview {
   private surface = element("div", "point-review-surface");
   private band = element("div", "point-review-band");
   private strip = new StatusStrip();
+  private refused = "";
   private exclude: HTMLButtonElement;
   private restore: HTMLButtonElement;
   private confirm: HTMLButtonElement;
@@ -176,13 +177,17 @@ class PointReview {
     this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
   }
 
+  /** Why its last command was refused, in the counts' place until another is taken; "": none was. */
+  refuse(why: string): void { if (why !== this.refused) { this.refused = why; this.show(); } }
+
   private show(): void {
     for (const [id, box] of this.boxes) setChecked(box, !this.excluded.has(id));
     const detected = this.points.length, width = String(detected).length;
     // Each count in the detected count's width, in figure spaces (v2 figure_padded): the words after it stay put.
     const pad = (count: number): string => String(count).padStart(width, "\u2007");
     const suffix = this.selected.size ? ` · Selected ${pad(this.selected.size)}` : "";
-    this.strip.show(`Detected ${detected} · Excluded ${pad(this.excluded.size)} · Final ${pad(detected - this.excluded.size)}${suffix}`,
+    if (this.refused) this.strip.show(this.refused, "error");
+    else this.strip.show(`Detected ${detected} · Excluded ${pad(this.excluded.size)} · Final ${pad(detected - this.excluded.size)}${suffix}`,
       this.selected.size ? "task" : "idle");
     this.exclude.disabled = this.restore.disabled = !this.selected.size;
     this.confirm.disabled = this.excluded.size >= detected;
@@ -217,8 +222,8 @@ class ReviewWindow implements View {
     this.review.view.update();
   }
 
-  /** The window's words are its counts; the command queue has none of its own here. */
-  status(): void {}
+  /** The window's words are its counts, or why its command was refused. */
+  status(): void { this.review?.view.refuse(this.ctx.transport.lastError); }
 
   private answer(row: LogicRow, request: Request, excluded: string[] | null): void {
     this.ctx.transport.send({ action: "answer_request", node: row.node_id, request: request.request,

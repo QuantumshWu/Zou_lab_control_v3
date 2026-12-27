@@ -717,7 +717,7 @@ class AddressingEditorWindow implements View {
     const device = (this.ctx.latest.devices as DeviceRow[] | undefined)?.find(item => item.instance_id === this.device);
     const title = `${device?.role ?? this.device} Addressing Editor`;
     if (title !== this.named) { this.named = title; document.title = title; }
-    if (state.error && state.request && !(this.state?.error && state.error.endsWith(this.state.error))) this.refusal = state.error;
+    if (state.error && state.request) this.refusal = state.error;
     const message = state.addressing_editor as Notice | undefined;
     if (message && message.device === this.device && message.notice) {
       if (message.notice.catalog) this.catalog = message.notice.catalog;

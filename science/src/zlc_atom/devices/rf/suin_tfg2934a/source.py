@@ -80,7 +80,7 @@ class SuinTfg2934aRfSource(ScpiGeneratorRfSource):
         try:
             identity = self._link.query("*IDN?").strip()
         except Exception as error:  # noqa: BLE001 -- an unanswered question, not a failed open
-            _LOG.info("it does not answer *IDN?: %s -- device=%s", error, self.config.resource)
+            _LOG.info("it does not answer *IDN?: %s", error, extra={"device": self.config.resource})
             identity = ""
         return identity or self.config.resource
 

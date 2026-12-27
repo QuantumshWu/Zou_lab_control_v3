@@ -446,10 +446,9 @@ export class DataEditorView {
     field(field, value) { this.emit("set_dataset_field", { field, value }); }
     local(text) { this.showMessage(text, "error"); }
     showMessage(text, severity) {
-        const words = text && !/[.?!…]$/.test(text) ? `${text}.` : text;
-        setText(this.message, words);
+        setText(this.message, text);
         this.message.dataset.state = severity;
-        this.message.hidden = !words;
+        this.message.hidden = !text;
     }
     showPage(page) {
         this.page = page;

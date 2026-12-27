@@ -191,6 +191,39 @@ fn panel_header_tracks_the_accepted_finite_repeat_counts() {
 }
 
 
+/// A history panel's header counts the shots its window holds: it fills as they arrive.
+#[test]
+fn a_history_panels_header_counts_the_shots_it_holds() {
+    use zlc_plot::{configuration::resolve::Defaults, fit::FitEngine, interaction::gesture::InteractionDefaults,
+        render::panel::NativeRendererFactory, session::{EngineFitLayer, SessionServices}};
+    let services = SessionServices { renderers: Arc::new(NativeRendererFactory), fit: Arc::new(EngineFitLayer::new(Arc::new(FitEngine::default()))),
+        defaults: Arc::new(Defaults::default()), registry: None, interaction: InteractionDefaults::default() };
+    let mut document = FigureDocument::<HostRead>::new(services, None);
+    document.execute(r#"{"action":"ready","dpr":1.0,"id":1,"targets":{},"target_requests":{}}"#, BTreeMap::new(), None, None).unwrap();
+    document.finish_presentation(&BTreeSet::new(), &BTreeSet::new());
+    let (runtime, schema, shown) = (Runtime::new(), camera_schema([2, 3], zlc_core::DType::U8), BTreeSet::from(["p".to_owned()]));
+    let generation = begin(&runtime, schema.clone());
+    let _lease = runtime.retain_history(&generation, "frames", 3).unwrap();
+    let mut target = json!(null);
+    for ordinal in 0..5u64 {
+        let data = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![ordinal as u8; 6]).into(), Validity::Uniform(true), None).unwrap();
+        runtime.commit(&generation, &Bundle { inputs: vec![Input::Event { signal: "frames".into(), ordinal, data, origin: None, shot_time: None }],
+            metadata: json!({}), parents: vec![] }).unwrap();
+        let read = runtime.read_views(&[(generation.clone(), Arc::from("frames"), Some(3))]).pop().unwrap().unwrap();
+        let read = HostRead { source: Arc::new(Source::from_read(&read).unwrap()) };
+        let command = json!({"action": "sync_panels", "id": 2, "panel": "p", "kind": "facet_grid", "signal": "frames", "reset_document": ordinal == 0,
+            "inputs": [{"panel": "p", "signal": "frames", "kind": "facet_grid", "window": 3, "epoch": 1, "waiting": false, "reason": null}],
+            "target_requests": {"p": 2}, "targets": if target.is_null() { json!({}) } else { json!({"p": target}) }});
+        let result = document.execute(&command.to_string(), [("p".to_owned(), read)].into(), None, None).unwrap();
+        document.finish_presentation(&shown, &shown);
+        let panel = &result.state["panels"][0];
+        assert_eq!(panel["structure"], json!([[["repeat", 1]], [["source index", (ordinal + 1).min(3)], ["readout-event", 1]], [["spatial-y", 2], ["spatial-x", 3]]]),
+                   "after {ordinal}: {panel}");
+        target = panel["target"].clone();
+    }
+}
+
+
 #[test]
 fn a_loaded_empty_panel_reserves_its_authored_size_before_start() {
     use zlc_plot::{configuration::resolve::Defaults, fit::FitEngine, interaction::gesture::InteractionDefaults,

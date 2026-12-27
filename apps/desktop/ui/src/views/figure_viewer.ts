@@ -324,14 +324,14 @@ export class FigureViewerView implements View {
     this.ctx.transport.send({ action: "remove_node", node: id }, "Removing…");
   }
 
-  private async openRecorded(key: string, discard = false): Promise<void> {
+  /** The pulse a run played, in the Pulse Editor; edits it holds unsaved are asked about first, as its own Open does. */
+  private async openRecorded(key: string): Promise<void> {
     try {
-      await this.ctx.transport.request({ action: "open_recorded_pulse", key, discard_changes: discard }, "Opening the recorded pulse…");
+      const { dirty } = await this.ctx.transport.request({ action: "pulse_state" }) as { dirty: boolean };
+      if (dirty && !await confirmPulseDiscard()) return;
+      await this.ctx.transport.request({ action: "open_recorded_pulse", key, discard_changes: dirty }, "Opening the recorded pulse…");
       this.ctx.show("pulse-editor");
-    } catch (error) {
-      if (discard || !String(error).includes("unsaved changes")) return;
-      if (await confirmPulseDiscard()) await this.openRecorded(key, true);
-    }
+    } catch { /* The status line says why. */ }
   }
 
   /** v2 add_selected_panel: a blank panel of the chosen kind; its signal is chosen in its Setting. */

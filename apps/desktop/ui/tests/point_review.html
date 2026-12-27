@@ -31,6 +31,11 @@ try {
     press('Continue calibration');
     equal(sent,[{action:'answer_request',node:'calibration',request:'calibration#1:7',response:{excluded_point_ids:['site_0']}}],'the answer');
   });
+  check('why an answer was refused is said in the counts\' place, until a command is taken',()=>{
+    const said=()=>view.root.querySelector('.strip-text').textContent, counts=said();
+    ctx.transport.lastError='the run has ended';view.status();equal(said(),'the run has ended','the refusal');
+    ctx.transport.lastError='';view.status();equal(said(),counts,'the counts again');
+  });
   check('answered, it asks for nothing more: the host closes it',()=>{
     tell(null);
     equal(sent.length,1,'no command to close it');

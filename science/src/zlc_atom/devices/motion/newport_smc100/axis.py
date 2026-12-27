@@ -39,6 +39,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from zlc_atom.authoring import AuthoringField, TunableField, TuneRefused
+from zlc_plugin import PluginError
 from zlc_plugin.link import not_after_stop
 from zlc_atom.devices.motion.contract import (
     AXIS_UNITS,
@@ -153,10 +154,10 @@ class Smc100Axis:
             self._read_settings()
             self._read_motion()
             _LOG.info(
-                "SMC100 OPEN %s address %d: %s, stage %s, %s, travel %s %s device=%s",
+                "SMC100 OPEN %s address %d: %s, stage %s, %s, travel %s %s",
                 config.port, config.address, self.version, self.stage or "unnamed", self._state_text(),
                 "unknown" if self._limits is None else f"{self._limits[0]:g}..{self._limits[1]:g}",
-                config.unit, self.identity,
+                config.unit, extra={"device": self.identity},
             )
         except BaseException:
             self._link.close()
@@ -224,10 +225,10 @@ class Smc100Axis:
         status = self._link.status()
         if status.faults:
             if status.faults != self._fault:
-                _LOG.info("SMC100 FAULT %s (%s) device=%s", ", ".join(status.faults), status.words, self.identity)
+                _LOG.info("SMC100 FAULT %s (%s)", ", ".join(status.faults), status.words, extra={"device": self.identity})
             self._fault = status.faults
         if self._status is None or status.code != self._status.code:
-            _LOG.info("SMC100 STATE %s device=%s", status.words, self.identity)
+            _LOG.info("SMC100 STATE %s", status.words, extra={"device": self.identity})
         self._status = status
         return status
 
@@ -347,11 +348,11 @@ class Smc100Axis:
                 )
         except Exception as error:
             _LOG.info(
-                "TUNE REFUSED field=%s value=%r error=%s: %s -- device=%s",
-                selected, value, type(error).__name__, str(error).replace(chr(10), " "), self.identity,
+                "TUNE REFUSED field=%s value=%r error=%s: %s",
+                selected, value, type(error).__name__, str(error).replace(chr(10), " "), extra={"device": self.identity},
             )
             raise
-        _LOG.info("TUNE field=%s value=%r effective=%r device=%s", selected, value, effective, self.identity)
+        _LOG.info("TUNE field=%s value=%r effective=%r", selected, value, effective, extra={"device": self.identity})
         return effective
 
     def _set_velocity(self, value: Any) -> float:
@@ -418,7 +419,7 @@ class Smc100Axis:
             except Smc100CommandError as error:
                 # The controller did not execute it: the stage is where it was.
                 raise TuneRefused(f"the controller refused the move to {target:g} {unit}: {error}") from None
-            _LOG.info("SMC100 MOVE to %s %s (PT %.3f s) device=%s", number_text(target), unit, profile, self.identity)
+            _LOG.info("SMC100 MOVE to %s %s (PT %.3f s)", number_text(target), unit, profile, extra={"device": self.identity})
             final, overdue = self._wait(MOVING, allowance, stop_when_overdue=True)
             position = self._read_position()
             self._settings_epoch += 1
@@ -430,7 +431,7 @@ class Smc100Axis:
                     f"{final.words} at {where}"
                 )
             if self._stop_requested.is_set():
-                raise RuntimeError(f"Stop ended the move to {target:g} {unit} at {where} ({final.words})")
+                raise PluginError("cancelled", f"Stop ended the move to {target:g} {unit} at {where} ({final.words})")
             if final.kind != READY:
                 raise RuntimeError(
                     f"the move to {target:g} {unit} ended {final.words}"
@@ -473,7 +474,7 @@ class Smc100Axis:
             if status.kind != NOT_REFERENCED:
                 raise RuntimeError(self._refusal(status, "Home"))
             self._start("OR")
-            _LOG.info("SMC100 HOME device=%s", self.identity)
+            _LOG.info("SMC100 HOME", extra={"device": self.identity})
             allowance = min(
                 CALL_BUDGET_SECONDS,
                 (self._home_timeout + SETTLE_SECONDS) if self._home_timeout is not None else CALL_BUDGET_SECONDS,
@@ -510,9 +511,9 @@ class Smc100Axis:
             status = self._read_status()
             if status.kind in (MOVING, HOMING):
                 raise RuntimeError(f"the controller refused Stop while {status.words}: {error}") from None
-            _LOG.info("SMC100 STOP nothing moving (%s) device=%s", status.words, self.identity)
+            _LOG.info("SMC100 STOP nothing moving (%s)", status.words, extra={"device": self.identity})
             return f"nothing was moving: {status.words}"
-        _LOG.info("SMC100 STOP device=%s", self.identity)
+        _LOG.info("SMC100 STOP", extra={"device": self.identity})
         status = self._read_status()
         return f"stop sent: {status.words}"
 
@@ -550,7 +551,7 @@ class Smc100Axis:
             self._driving()
             # A rebooting controller answers no TE: what it did is read from TS once it answers.
             self._link.send("RS")
-            _LOG.info("SMC100 RESET device=%s", self.identity)
+            _LOG.info("SMC100 RESET", extra={"device": self.identity})
             started = self._clock()
             while True:
                 time.sleep(POLL_SECONDS)
@@ -595,8 +596,8 @@ class Smc100Axis:
 def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial) -> list[tuple[int, str, str]]:
     """``(address, version, stage)`` of each controller that answers VE on ``device``.
 
-    TE, VE and ID? only read; nothing is set. A port that cannot be opened (another
-    program holds it, or it is gone) raises (``SerialPortError`` with its class).
+    TE, VE and ID? only read; nothing is set. A port that cannot be opened raises
+    (``SerialPortError``), and so does one that fails while it is asked.
     """
 
     port = opener(device)
@@ -615,8 +616,6 @@ def probe_port(device: str, addresses: tuple[int, ...], *, opener=open_serial) -
             except Smc100Error:
                 stage = ""
             found.append((address, version, stage))
-    except Exception:  # noqa: BLE001 -- a port that fails mid-probe has no controller we can use
-        return found
     finally:
         try:
             port.close()
@@ -632,18 +631,18 @@ def discover_smc100(
     ports: tuple[str, ...] | None = None,
     first: bool = False,
     opener=open_serial,
-    unopened: list[str] | None = None,
+    failures: list[str] | None = None,
 ) -> tuple[tuple[str, int, str, str], ...]:
     """``(port, address, version, stage)`` for each controller answering on a free serial port, every
     port asked at once (``zlc_atom.devices.search_serial_ports``); ``first``: only the first
-    controller of the first listed port that answers; ``unopened``: told each port that could not be
-    opened, with its class."""
+    controller of the first listed port that answers; ``failures``: told each port that would not
+    open or failed while it was asked, with its words."""
 
     from zlc_atom.devices import free_serial_ports, search_serial_ports
 
     listed = free_serial_ports(excluded)[0] if ports is None else ports
     found = tuple((device, *hit) for device, hits in search_serial_ports(
-        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, unopened=unopened) for hit in hits)
+        listed, lambda device: probe_port(device, addresses, opener=opener), first=first, failures=failures) for hit in hits)
     return found[:1] if first else found
 
 __all__ = [

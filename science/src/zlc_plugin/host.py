@@ -12,6 +12,7 @@ run on threads of their own.
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import itertools
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 import numpy as np
 
@@ -33,7 +34,7 @@ from .blocks import Arena, Attachments
 from .declare import ADMIT, NODE_INSTANCE, QUERY_OPTIONAL, QUERY_PARAMETERS, DeviceType, NodeKind, NodeType, Opened, field_json
 from .describe import describe, find
 from .faults import watching_serial_faults
-from .wire import (PROTOCOL, Channel, Decoder, Encoder, PluginError, error_payload, plain, raise_remote)
+from .wire import (PROTOCOL, Channel, Decoder, Encoder, PluginError, error_payload, plain, raise_remote, words)
 
 
 #: Where the bench's device code narrates (v2 _ServerLogBuffer.SOURCES).
@@ -75,10 +76,10 @@ def _decode_frame(process, message, key="p"):
 
 class _DeviceLog(logging.Handler):
     """v2's device log: every INFO line of device code, as ``[HH:MM:SS] message``, sent
-    to the core for each open device it is about -- under the device type's
-    ``log_channels``, or ending in the device's ``device=<identity>``.  One that is being
-    opened has not said yet what that is: a line that names a device, from the thread that
-    opens it, is about it."""
+    to the core for each open device it is about: of a logger under the device type's
+    ``log_channels``, or of that ``device``, the identity its record carries, which the line
+    then ends in.  One that is being opened has not said yet what that is: a line of a
+    device, from the thread that opens it, is about it."""
 
     def __init__(self, process: "Process") -> None:
         super().__init__(level=logging.INFO)
@@ -98,15 +99,15 @@ class _DeviceLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            device = getattr(record, "device", None)
             line = f"[{time.strftime('%H:%M:%S', time.localtime(record.created))}] {record.getMessage()}"
+            if device:
+                line += f" device={device}"
             for name, instance in list(self.process.instances.items()):
                 declared = instance.declared
                 if not isinstance(declared, DeviceType):
                     continue
-                if getattr(_OPENING, "instance", None) is instance:
-                    named = " device=" in line
-                else:
-                    named = instance.log_token and line.endswith(instance.log_token)
+                named = device and (device == instance.identity or getattr(_OPENING, "instance", None) is instance)
                 if named or record.name.startswith(declared.log_channels):
                     self.process.event("device.log", {"instance": name, "line": line})
         except Exception:  # noqa: BLE001 -- a log line never breaks the code that wrote it
@@ -315,9 +316,7 @@ class Process:
                 except BaseException as error:
                     _carry_serial_faults(error, met)
                     raise
-            # What it found (written into the row) apart from what this open alone uses (never written).
-            found: dict[str, Any] = {key: {str(name): value for name, value in dict(answer.get(key) or {}).items()} for key in ("found", "this_open")}
-            found["note"] = str(answer.get("note") or "")
+            found: dict[str, Any] = {"found": {str(name): value for name, value in dict(answer.get("found") or {}).items()}, "note": str(answer.get("note") or "")}
             if met:
                 found["serial_faults"] = met
             self.reply(identity, found, plain=True)
@@ -608,8 +607,8 @@ class Instance:
         self.stopped = 0
         #: What the open device says of its knobs, known once per change (``_Description``).
         self.description = _Description()
-        #: ``device=<identity>``: how this device's own log lines end (v2 identity_token).
-        self.log_token: str | None = None
+        #: What the open device says it is: whose log lines are its own.
+        self.identity: str | None = None
         #: The module its type was declared in (``open``'s ``module``): a stopped run names where in its own code it was.
         self.module = ""
         self.runs: dict[str, Run] = {}
@@ -888,8 +887,7 @@ class Instance:
             self.adapter, self.closer, self.admit_peers = opened.adapter, opened.close, opened.admit_peers
         else:
             self.adapter, self.closer = opened, getattr(opened, "close", None)
-        identity = getattr(self.adapter, "identity", None)
-        self.log_token = f"device={identity}" if identity else None
+        self.identity = getattr(self.adapter, "identity", None)
         return met
 
     def reconnect(self) -> None:
@@ -919,7 +917,7 @@ class Instance:
         nothing holds the instrument's port when it is plugged in again, and the core is told."""
 
         self._let_go()
-        self.lost = _Lost(f"{type(error).__name__}: {error}", before)
+        self.lost = _Lost(words(error, named=True), before)
         self._tell_link("lost", call=call, error=self.lost.error)
 
     def _let_go(self) -> None:
@@ -934,7 +932,7 @@ class Instance:
             except Exception as error:  # noqa: BLE001 -- the link is dead, and so may its close be
                 refused = error
         print(f"{self.name}: its dead session did not close: {type(refused).__name__}: {refused}", file=sys.stderr)
-        self.adapter, self.closer, self.admit_peers, self.log_token = None, None, None, None
+        self.adapter, self.closer, self.admit_peers, self.identity = None, None, None, None
 
     def _away(self) -> str:
         assert self.lost is not None
@@ -1018,7 +1016,7 @@ class Instance:
             if callable(self.closer):
                 self.closer()
             self.closer, self.adapter = None, None
-            self.admit_peers, self.log_token = None, None
+            self.admit_peers, self.identity = None, None
         finally:
             with self._calls:
                 self._closing_device = False
@@ -1091,7 +1089,7 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
         opened = {"state": "open", "tunable": _tunable(instance.adapter), "reads": list(capabilities.reads(instance.adapter)),
-                  "narrates": bool(declared.log_channels or instance.log_token), "snapshot": tunable.reports_settings(instance.adapter)}
+                  "narrates": bool(declared.log_channels or instance.identity), "snapshot": tunable.reports_settings(instance.adapter)}
         instance.facts = device_info(instance.adapter)
         if instance.facts is not None:
             opened["device_info"] = instance.facts
@@ -1121,7 +1119,7 @@ def device_info(adapter: object) -> dict[str, str] | None:
     try:
         facts = dict(read() or {})
     except Exception as error:  # noqa: BLE001 - what it says of itself never fails its open
-        return {"error": f"{type(error).__name__}: {error}"}
+        return {"error": words(error, named=True)}
     return {str(name): str(value).strip() for name, value in facts.items() if value is not None and str(value).strip()}
 
 
@@ -1365,28 +1363,36 @@ def _query(instance: Instance, params: dict[str, Any]) -> Any:
         return _prepare_run(instance, params)
     declared = instance.declared
     if isinstance(declared, NodeType):
-        if name == "selection_patch":
-            return declared_selection_patch(declared, params)
-        if name == ADMIT:
-            return _admit(declared, params)
         function = getattr(declared, name, None) if name in QUERY_PARAMETERS else None
-        if function is not None:
-            # The core names the facts; the v2 callable takes them positionally.
-            facts = dict(params)
-            facts["devices"] = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
-            facts["node"] = instance.name.removeprefix(NODE_INSTANCE)
-            _QUERYING.instance = instance
-            try:
+        with _asking(instance):
+            if name == "selection_patch":
+                return declared_selection_patch(declared, params)
+            if name == ADMIT:
+                return _admit(declared, params)
+            if function is not None:
+                # The core names the facts; the v2 callable takes them positionally.
+                facts = dict(params)
+                facts["devices"] = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
+                facts["node"] = instance.name.removeprefix(NODE_INSTANCE)
                 named = {parameter: facts.get(parameter) for parameter in QUERY_OPTIONAL.get(name, ())
                          if capabilities.takes(function, parameter)}
                 return function(*(facts.get(parameter) for parameter in QUERY_PARAMETERS[name]), **named)
-            finally:
-                _QUERYING.instance = None
     raise PluginError("unknown_op", f"{instance.name} answers no query {name!r}")
 
 
-#: The node instance whose draft query runs on this thread (its lane).
+#: The node instance whose own code runs on this thread before its run does (:func:`_asking`).
 _QUERYING = threading.local()
+
+
+@contextlib.contextmanager
+def _asking(instance: Instance) -> Iterator[None]:
+    """While a node's draft is asked about, projected or built, its code may read the core (:func:`core`)."""
+
+    _QUERYING.instance = instance
+    try:
+        yield
+    finally:
+        _QUERYING.instance = None
 
 
 def _admit(declared: NodeType, params: dict[str, Any]) -> list[str]:
@@ -1453,13 +1459,13 @@ def _artifact_issues(declared: NodeType, artifacts: dict[str, Any]) -> list[str]
 
 
 def core(command: str, **params: Any) -> Any:
-    """One read-only catalogue command asked from a draft query (an estimate's
+    """One read-only catalogue command asked for a node's draft or build (an estimate's
     ``pulse_estimate``); the core refuses anything that is not a read. A run
     asks through ``ctx.core``, under its own origin."""
 
     instance = getattr(_QUERYING, "instance", None)
     if instance is None:
-        raise RuntimeError("zlc_plugin.core is for draft queries; a run calls ctx.core")
+        raise RuntimeError("zlc_plugin.core is for a node's draft and build; a run calls ctx.core")
     return instance.process.request("core", {"instance": instance.name, "run": None, "command": command, "params": params})
 
 
@@ -1486,20 +1492,23 @@ def _prepare_run(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     import uuid
     declared = instance.node()
     devices = Run.proxies(instance, dict(params.get("devices") or {}), run=None)
-    arguments = dict(_projected(declared.project, params.get("values")))
-    arguments.update(devices)
-    arguments.update({f"{key}_key": info.get("instance") for key, info in (params.get("devices") or {}).items()})
-    arguments.update(params.get("resources") or {})
-    if params.get("source_signal") is not None:
-        arguments["source_signal"] = params["source_signal"]
-    _QUERYING.instance = instance
-    try:
-        node = declared if declared.build is None else declared.build(**arguments)
-    finally:
-        _QUERYING.instance = None
+    node = _built(instance, declared, params, devices)
     token = uuid.uuid4().hex
     instance.prepared[token] = (node, devices)
     return {"prepared": token}
+
+
+def _built(instance: Instance, declared: NodeType, params: dict[str, Any], devices: dict[str, Any]) -> Any:
+    """The node of a run: its declared build given the draft's values, its devices (and their keys) and resources."""
+
+    with _asking(instance):
+        arguments: dict[str, Any] = dict(_projected(declared.project, params.get("values")))
+        arguments.update(devices)
+        arguments.update({f"{argument}_key": info.get("instance") for argument, info in (params.get("devices") or {}).items()})
+        arguments.update(params.get("resources") or {})
+        if params.get("source_signal") is not None:
+            arguments["source_signal"] = params["source_signal"]
+        return declared if declared.build is None else declared.build(**arguments)
 
 
 def _discard_run(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
@@ -1628,6 +1637,8 @@ class RunStopped(BaseException):
     must not take it for that fit's failure and go on to the next one.  ``finally`` blocks run
     as for any exception, so a device is left as its run's cleanup leaves it.
     """
+
+    kind = "cancelled"
 
     def __init__(self, *args: object) -> None:
         super().__init__(*(args or (f"the run did not leave within {STOP_GRACE_SECONDS:g} s of its Stop; the host stopped it",)))
@@ -1825,18 +1836,18 @@ class _Stopper:
                     self._pending = True
                     self.interrupts += 1
 
-    def ending(self, failure: BaseException | None) -> dict[str, Any] | None:
-        """How a stopped run says it was stopped by the host (``run.finish``'s error of a
-        ``stopped`` run): where its own code was, with the traceback the interrupt left; None
-        when the run left by itself."""
+    def ending(self, error: dict[str, Any] | None) -> dict[str, Any] | None:
+        """What a stopped run's end says besides that it was stopped (``run.finish``'s error of a
+        ``stopped`` run): where its own code was when the host had to stop it, and what went wrong as
+        it left -- which ``error``, how it left, is unless it is its Stop itself.  None when neither."""
 
+        wrong = error if error is not None and error["kind"] != "cancelled" else None
         if self.landed is None:
-            return None
+            return wrong
         own, innermost = self.landed
         inside = "" if innermost == own else f", inside {innermost}"
-        payload = error_payload(failure if isinstance(failure, RunStopped) else RunStopped(), kind="cancelled")
-        payload["message"] = f"Stop was not answered within {STOP_GRACE_SECONDS:g} s; the host stopped the run at {own}{inside}"
-        return payload
+        enforced = f"Stop was not answered within {STOP_GRACE_SECONDS:g} s; the host stopped the run at {own}{inside}"
+        return {**(error or error_payload(RunStopped())), "message": enforced if wrong is None else f"{enforced}\n{wrong['message']}"}
 
 
 class Run:
@@ -2002,20 +2013,8 @@ class Run:
             self.stopper.open()
             node = self.prepared_node
             if node is None:
-                values = _projected(self.declared.project, self.params.get("values"))
-                devices = self.params.get("devices", {})
-                arguments: dict[str, Any] = dict(values)
-                arguments.update(self.proxies(self.instance, devices, run=self.run_id))
-                arguments.update({f"{argument}_key": info.get("instance") for argument, info in devices.items()})
-                arguments.update(self.params.get("resources", {}))
-                if self.params.get("source_signal") is not None:
-                    arguments["source_signal"] = self.params["source_signal"]
-                # A build asks the core what a draft query may.
-                _QUERYING.instance = self.instance
-                try:
-                    node = self.declared if self.declared.build is None else self.declared.build(**arguments)
-                finally:
-                    _QUERYING.instance = None
+                devices = self.proxies(self.instance, self.params.get("devices", {}), run=self.run_id)
+                node = _built(self.instance, self.declared, self.params, devices)
             from . import services as native
             with native.scope(self.context):
                 result = self._process(node) if self.declared.kind is NodeKind.PROCESSOR else node.execute(self.context)
@@ -2039,18 +2038,15 @@ class Run:
             outcome = str(decision["outcome"])
             if decision["run_exit_writer"]:
                 self._exit_writer(outcome, failure or PluginError("cancelled", "the run was stopped"))
-            error = None
-            if failure is not None and outcome != "stopped":
-                error = error_payload(failure, kind="invalid") if intent == "invalid" else error_payload(failure)
-            elif outcome == "stopped":
-                # Only a Stop the host had to enforce says how it ended (the operator's line, the journal's run end).
-                error = self.stopper.ending(failure)
+            error = None if failure is None else error_payload(failure, kind="invalid" if intent == "invalid" else None)
+            if outcome == "stopped":
+                error = self.stopper.ending(error)
             if self.exit_failure is not None:
                 unsaved = error_payload(self.exit_failure)
                 if error is None:
                     error = unsaved
                 else:
-                    error["message"] += f"; what the run had measured could not be saved: {unsaved['message']}"
+                    error["message"] += f"\nWhat the run had measured could not be saved: {unsaved['message']}"
                     error["traceback"] += unsaved["traceback"]
             # Finish is the core's restart barrier. Retire the local runner and
             # settle unread deliveries before the core can announce completion.
@@ -2062,7 +2058,8 @@ class Run:
             # local outcome fallback: the disconnected host owns run retirement.
             if intent != "invalid":
                 self._exit_writer("failed", failure or ending_error)
-            print(f"{self.instance.name}: terminal handshake failed: {ending_error}", file=sys.stderr)
+            unsaid = "" if failure is None else f"; the run had ended with: {words(failure, named=True)}"
+            print(f"{self.instance.name}: terminal handshake failed: {words(ending_error, named=True)}{unsaid}", file=sys.stderr)
         finally:
             self.instance.runs.pop(self.run_id, None)
             self._end_deliveries()

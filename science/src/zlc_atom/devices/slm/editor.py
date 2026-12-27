@@ -264,7 +264,7 @@ class SlmEditor:
             "solving": not self.solver_idle, "command_pending": self._command_active,
             "pending": not self.solver_idle or self._command_active, "solved": self._solved(),
             "send_enabled": self._send_enabled(), "adopt_enabled": not self._command_active and applied is not None,
-            "status": status, "status_word": word, "error": self._last_error,
+            "status": status, "status_word": word, "error": self._last_error or self._device_error,
             "device_status": self._device_text, "device_status_word": self._device_word,
             "device_diverged": self._device_diverged, "command_revision": command, "mapping_revision": mapping,
             "command_known": applied is not None and receipt.get("outcome") != "unknown", "command_receipt": deepcopy(receipt),
@@ -356,8 +356,6 @@ class SlmEditor:
         if observed[0] < self._device_state[0] or observed[1] < self._device_state[1]:
             return
         self._device_state = observed
-        if self._last_error and self._last_error.startswith("Device state unavailable:"):
-            self._last_error = None
         self._device_error = None
         self._render_device_state()
 
@@ -379,7 +377,7 @@ class SlmEditor:
                 observed = self._read_device_state()
             except Exception as error:  # noqa: BLE001 -- a transport hiccup is a status line, never the end of the editor
                 with self._lock:
-                    self._last_error = self._device_error = f"Device state unavailable: {error}"
+                    self._device_error = f"Device state unavailable: {error}"
                     self._render_device_state()
                     self._tell()
                 continue
@@ -710,10 +708,8 @@ class SlmEditor:
             try:
                 if delivered is not None:
                     self._device_state = delivered
-                    self._draft_mapping_revision = delivered[1]
-                    if label.startswith("Phase"):
-                        self._draft_command_revision = delivered[0]
-                        self._context_command_receipt = delivered[3]
+                    self._draft_command_revision, self._draft_mapping_revision = delivered[:2]
+                    self._context_command_receipt = delivered[3]
                 if completion is not None:
                     completion(result)
                 else:
@@ -919,9 +915,8 @@ def _commanded(adapter: Any, action: Callable[[SlmEditor], None]) -> dict[str, A
         action(editor)
     except Exception as error:
         with editor._lock:
-            if editor._last_error != str(error):
-                editor._report_error(error)
-                editor._tell()
+            editor._report_error(error)
+            editor._tell()
         raise
     with editor._lock:
         return editor.state()

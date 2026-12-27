@@ -165,7 +165,7 @@ export class DeviceControlView {
                 this.cancelLive(row);
             if (completed?.row === row) {
                 if (!failed)
-                    this.note = `applied ${spec.name}`;
+                    this.note = [`applied ${spec.name}`, "idle"];
                 if (row.revision === completed.revision && (spec.unit ?? "") === completed.unit && row.unitRequest === null) {
                     row.applied = failed ? "" : "Applied";
                     row.error = failed ? this.ctx.transport.lastError : "";
@@ -260,9 +260,13 @@ export class DeviceControlView {
             return command(label, () => {
                 this.ctx.transport.request({ action: "device_command", device: this.device?.instance_id, command: name }, `${label}…`).then(answer => {
                     this.read(true);
-                    this.note = typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`;
+                    this.note = [typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`, "idle"];
                     this.status();
-                }, () => this.read(true));
+                }, (error) => {
+                    this.read(true);
+                    this.note = [`${label}: ${error.message}`, "error"];
+                    this.status();
+                });
             }).root;
         }));
     }
@@ -277,7 +281,7 @@ export class DeviceControlView {
         // v2's words: ready (or that it has nothing to tune) once read, what the last Apply did.
         const fields = this.device?.fields;
         const [text, word] = queueStatus(this.ctx.transport, this.device?.state === "disconnected" ? [`Disconnected: ${this.device.error ?? ""}`, "warning"]
-            : [!fields ? "refreshing device settings" : this.note ?? (fields.length ? "ready" : "No runtime controls"), "idle"]);
+            : (fields && this.note) ?? [!fields ? "refreshing device settings" : fields.length ? "ready" : "No runtime controls", "idle"]);
         this.strip.show(text, word);
     }
     desiredSpec(row) {
@@ -471,6 +475,8 @@ export class DeviceLogView {
     text = readoutText("No interactions recorded yet.");
     timer = 0;
     shown = "";
+    /** The log as last read. */
+    log = "";
     /** The read in flight, and whether one has been answered (read, or refused): the log the window shows is there. */
     asking = -1;
     answered = false;
@@ -486,15 +492,14 @@ export class DeviceLogView {
     /** Whether the log it shows has been read once. */
     read() { return this.answered; }
     poll() { this.asking = this.ctx.transport.send({ action: "get_device_log", device: this.id, lines: 2000 }); }
-    /** A state the window was sent: the answer to its newest read is shown (a refused one leaves the text as it is). */
+    /** A state the window was sent: the answer to its newest read is shown; why one was refused, under the log as last read. */
     accept(request, failed, result) {
         if (request === undefined || request !== this.asking)
             return;
         this.answered = true;
-        if (failed)
-            return;
-        const lines = Array.isArray(result) ? result : Array.isArray(result?.lines) ? result.lines : typeof result === "string" ? result.split("\n") : [];
-        const words = lines.length ? lines.map(String).join("\n") : "No interactions recorded yet.";
+        if (!failed)
+            this.log = this.linesOf(result);
+        const words = failed ? `${this.log}\n${this.ctx.transport.lastError}`.trim() : this.log;
         if (words === this.shown)
             return;
         this.shown = words;
@@ -502,6 +507,10 @@ export class DeviceLogView {
         const position = this.text.scrollTop;
         this.text.textContent = words;
         this.text.scrollTop = follow ? this.text.scrollHeight : position;
+    }
+    linesOf(result) {
+        const lines = Array.isArray(result) ? result : Array.isArray(result?.lines) ? result.lines : typeof result === "string" ? result.split("\n") : [];
+        return lines.length ? lines.map(String).join("\n") : "No interactions recorded yet.";
     }
     stop() { window.clearInterval(this.timer); }
 }

@@ -8,6 +8,7 @@ import time
 from typing import Callable
 
 import numpy as np
+from zlc_plugin import PluginError
 
 from ...slm.device import same_phase_codes, phase_from_codes, phase_sequence_codes
 
@@ -132,7 +133,7 @@ class VirtualSLM:
                 return
             except Full:
                 pass
-        raise RuntimeError("SLM phase sequence cancelled before accepting its frame")
+        raise PluginError("cancelled", "SLM phase sequence cancelled before accepting its frame")
 
     def cancel_phase_sequence(self) -> None:
         self._sequence_cancel.set()

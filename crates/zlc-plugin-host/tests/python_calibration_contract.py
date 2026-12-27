@@ -9,7 +9,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'science' / 'src'))
-from zlc_plugin import PluginError, host
+from zlc_plugin import host
 from zlc_atom.devices.camera.contract import counting_readout
 from zlc_atom.nodes.calibration.calibration import (
     FrameContract, acquisition_cautions, refuse_other_count_scale, trained_light_window_seconds)
@@ -51,7 +51,7 @@ class Context:
     def read(self, signal, *, mode):
         self.reads.append((signal, mode))
         if self.generation is None:
-            raise PluginError('failed', f'{signal} has no published data')
+            return None
         return types.SimpleNamespace(key={'signal': signal, 'generation': self.generation}, lineage=self.lineage)
 
     def report_progress(self, message, *, current=None, total=None):

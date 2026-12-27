@@ -38,7 +38,7 @@ export class PulseEditorView implements View {
 
   constructor(private ctx: ViewContext, board: PanelBoard) {
     this.send = (command, feedback) => ctx.transport.send(command, feedback);
-    const say = (text: string): void => { void message("Pulse", text.endsWith(".") ? text : `${text}.`); };
+    const say = (text: string): void => { void message("Pulse", text); };
     this.edit = new EditPage(this.send, say, () => { if (this.tabs.currentKey !== "Edit") { this.tabs.setCurrent("Edit"); this.send({ action: "pulse_page", page: "Edit" }); } });
     this.preview = new PreviewPage(this.send);
     this.scan = new ScanPage(this.send);

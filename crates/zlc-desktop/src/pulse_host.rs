@@ -707,7 +707,7 @@ impl PulseDesk {
         let line = format!("ZLC PULSE KEPT for {run}: {file} changed during this run; the run keeps playing the pulse it began with, \
                             and the change applies at the next Start");
         let instance = lock(&self.0.held).device.as_ref().map(|device| device.instance.clone());
-        if let Some((instance, line)) = instance.zip(narration(&line)) { (self.0.post)(PulseEvent::Log { instance, line }); }
+        if let Some(instance) = instance { (self.0.post)(PulseEvent::Log { instance, line: stamped(&line) }); }
     }
 
     /// `pulse_wait_done`: FIRE `command_id`'s report, as the board keeps it for whoever asks. A run that watches
@@ -804,7 +804,7 @@ impl PulseDesk {
                 Ok(_) => format!("ZLC SAFE after {run}: when it ended, {fire} was not known to be over"),
                 Err(error) => format!("ZLC SAFE FAILED after {run}: when it ended, {fire} was not known to be over: {}", error.message),
             };
-            if let Some((instance, line)) = instance.zip(narration(&outcome)) { (desk.0.post)(PulseEvent::Log { instance, line }); }
+            if let Some(instance) = instance { (desk.0.post)(PulseEvent::Log { instance, line: stamped(&outcome) }); }
         });
     }
 }
@@ -1432,16 +1432,14 @@ impl PulseHost {
         // Remote off takes the board back (the rejoin below): it is this application's again from here, whoever held it.
         if !published && given.holder != Holder::Here {
             given.holder = Holder::Here;
-            if let Some(line) = narration(&format!("{} (Remote withdrawn)", Holder::Here.line(false))) { (self.post)(PulseEvent::Log { instance: instance.to_owned(), line }); }
+            (self.post)(PulseEvent::Log { instance: instance.to_owned(), line: stamped(&format!("{} (Remote withdrawn)", Holder::Here.line(false))) });
             self.dirty = true;
         }
         if !published {
             if let Some(board) = self.editor.board().cloned() {
                 let (desk, post, instance) = (self.desk.clone(), self.post.clone(), instance.to_owned());
                 self.desk.device_lane().run(move || {
-                    if let Err(error) = board.rejoin() {
-                        if let Some(line) = narration(&format!("ZLC REJOIN FAILED: {}", error.message)) { post(PulseEvent::Log { instance, line }); }
-                    }
+                    if let Err(error) = board.rejoin() { post(PulseEvent::Log { instance, line: stamped(&format!("ZLC REJOIN FAILED: {}", error.message)) }); }
                     desk.notice();
                 });
             }
@@ -1467,7 +1465,7 @@ impl PulseHost {
         };
         if holder == given.holder { return; }
         board.hold_elsewhere(holder.refusal(given.published));
-        if let Some(line) = narration(&holder.line(given.published)) { (self.post)(PulseEvent::Log { instance: instance.to_owned(), line }); }
+        (self.post)(PulseEvent::Log { instance: instance.to_owned(), line: stamped(&holder.line(given.published)) });
         given.holder = holder;
         self.dirty = true;
         self.desk.notice();
@@ -1541,6 +1539,15 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
     let mut child = job.spawn(std::process::Command::new(python).env_remove("PYTHONHOME").envs(zlc_plugin_host::plugin_environment(python)).args(["-c", SCAN_RUNNER])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()),
         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW).map_err(|error| error.to_string())?;
+    // Read as it is said: a program that says more than a pipe holds would wait for its reader.
+    fn whole(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(mut stream) = stream { let _ = stream.read_to_end(&mut said); }
+            String::from_utf8_lossy(&said).into_owned()
+        })
+    }
+    let (out, err) = (whole(child.stdout.take()), whole(child.stderr.take()));
     if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(source.as_bytes()); }
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     let status = loop {
@@ -1549,9 +1556,7 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(job);
-    let (mut out, mut err) = (String::new(), String::new());
-    if let Some(mut stdout) = child.stdout.take() { let _ = stdout.read_to_string(&mut out); }
-    if let Some(mut stderr) = child.stderr.take() { let _ = stderr.read_to_string(&mut err); }
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if !status.success() {
         let last = err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("the interpreter failed").trim().to_owned();
         return Err(last);
@@ -1570,11 +1575,9 @@ fn run_scan_program(python: Option<&Path>, source: &str) -> Result<Option<ScanTa
 /// this machine (the server owns the hardware, as v2's local service did);
 /// the board is its loopback client. Other computers are admitted only while
 /// the operator has Remote on for it (v2 `admit_peers`), told on its stdin.
-/// `heard` takes what the server says after how it came up ([`Said`]): its lifecycle lines as
-/// v2's device log wrote them (its `zlc_pulse.remote` logger: `[HH:MM:SS] ZLC <event> ...`), and
-/// each change of its board's owner.
+/// `heard` takes what the server says besides how it came up ([`Said`]): each change of its board's
+/// owner, and every other line as v2's device log wrote it (`[HH:MM:SS] ZLC <event> ...`).
 fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<(Arc<Board>, Served), String> {
-    use std::io::BufRead;
     let server = std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("zlc-pulse-server.exe");
     if !server.is_file() { return Err(format!("{} is not built", server.display())); }
     let (backend, arguments) = server_arguments(parameters)?;
@@ -1587,19 +1590,14 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
     let stdout = child.stdout.take().ok_or("no server output")?;
     let (found, said) = mpsc::channel::<Result<Value, String>>();
     std::thread::spawn(move || {
-        let mut lines = std::io::BufReader::new(stdout).lines();
-        for line in lines.by_ref().map_while(Result::ok) {
+        for line in zlc_core::process::lines(stdout) {
+            let record: Value = serde_json::from_str(&line).unwrap_or_default();
+            if record["type"] != "pulse-server" { heard(server_said(&line, &record)); continue; }
             // Its one line on how it came up (zlc-pulse-server): ready, with the transport it took, or why it could not.
-            if line.starts_with("{\"type\":\"pulse-server\"") {
-                let ready: Value = serde_json::from_str(&line).unwrap_or_default();
-                // The ports it could not open are this open's, as if met here.
-                for fault in zlc_workbench::SerialFault::listed(ready.get("serial_faults")) { zlc_pulse::serial::told(&fault.port, fault.code.unwrap_or_default()); }
-                let _ = found.send(ready["error"].as_str().map_or(Ok(ready.clone()), |error| Err(error.to_owned())));
-                break;
-            }
-            if let Some(said) = server_said(&line) { heard(said); }
+            // The ports it could not open are this open's, as if met here.
+            for fault in zlc_workbench::SerialFault::listed(record.get("serial_faults")) { zlc_pulse::serial::told(&fault.port, &fault.error); }
+            let _ = found.send(record["error"].as_str().map_or(Ok(record.clone()), |error| Err(error.to_owned())));
         }
-        for line in lines.map_while(Result::ok) { if let Some(said) = server_said(&line) { heard(said); } }
     });
     // A JTAG board waits for Vivado to come up and open its target first.
     let startup = if matches!(backend, "uart" | "memory") { Duration::ZERO } else { zlc_pulse::axi::STARTUP_TIMEOUT };
@@ -1609,7 +1607,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
             Some(port) => (ready, port),
             None => return ended(child, format!("the local pulse server said it was ready without a port: {ready}")),
         },
-        // Its own words, typed as it raised them: a UART port that cannot be opened is `SerialPortUnusable`.
+        // Its own words, typed as it raised them.
         Ok(Err(error)) => return ended(child, error),
         Err(_) => return ended(child, "the local pulse server did not start (see its log)".into()),
     };
@@ -1622,8 +1620,7 @@ fn serve_locally(parameters: &Value, heard: Box<dyn Fn(Said) + Send>) -> Result<
 
 /// Each serial port that would not open while `watch` was held, as the workbench is told them.
 pub fn serial_faults(watch: &zlc_pulse::serial::FaultWatch) -> Vec<zlc_workbench::SerialFault> {
-    watch.met().iter().map(|failure| zlc_workbench::SerialFault { port: zlc_pulse::serial::com_name(&failure.port), fault: failure.fault.words().to_owned(),
-                                                                  code: Some(failure.code) }).collect()
+    watch.met().into_iter().map(|failure| zlc_workbench::SerialFault { port: zlc_pulse::serial::com_name(&failure.port), error: failure.error }).collect()
 }
 
 /// The local server's backend and command line for a row. It never probes a port: Init found
@@ -1648,8 +1645,8 @@ pub const RESOLVE_WAIT: Duration = Duration::from_secs(60);
 /// `resolve` of the local board (`sequencer.local`) before it opens: its UART port, looked for on
 /// the free ports only (a bound one -- an IMU's COM3 -- is never opened) with the server's own
 /// handshake, against the deployed config its server loads. A JTAG or memory board has nothing to
-/// find; `auto` with no UART answering finds nothing and opens this once without a port, over JTAG
-/// (`this_open`: the row keeps the port it had), and `uart` fails with what it tried.
+/// find; `auto` with no UART answering finds nothing (a row without a port then opens over JTAG),
+/// and `uart` fails with what it tried.
 pub fn resolve(type_id: &str, parameters: &Value, excluded: &[String], wait: Duration) -> Result<Value, String> {
     if type_id != "sequencer.local" { return Err(format!("{type_id} finds nothing before it opens")); }
     let backend = parameters["backend"].as_str().unwrap_or("auto").to_owned();
@@ -1677,28 +1674,20 @@ pub fn resolve(type_id: &str, parameters: &Value, excluded: &[String], wait: Dur
     match port {
         Some(port) => Ok(json!({"found": {"uart_port": port}, "note": format!("board UART found on {port}{context}")})),
         None if backend == "uart" => Err(format!("no board UART on the free ports{}", if context.is_empty() { " (no COM port is free)".to_owned() } else { context })),
-        None => Ok(json!({"found": {}, "this_open": {"uart_port": ""}, "note": format!("no board UART on the free ports{context}; it opens over JTAG-to-AXI this time")})),
+        None => Ok(json!({"found": {}, "note": format!("no board UART on the free ports{context}")})),
     }
 }
 
 /// What the local pulse server says on its stdout besides how it came up.
 enum Said { Narration(String), Owner(Option<String>) }
 
-/// A server stdout line: a change of its board's owner (`{"type":"pulse-owner","owner":...}`),
-/// or its narration as a device log line; anything else neither.
-fn server_said(line: &str) -> Option<Said> {
-    if line.starts_with("{\"type\":\"pulse-owner\"") {
-        let owner: Value = serde_json::from_str(line).ok()?;
-        return Some(Said::Owner(owner["owner"].as_str().map(str::to_owned)));
-    }
-    narration(line).map(Said::Narration)
-}
-
-/// A server stdout line as a device log line: its `ZLC ...` narration, at this
-/// computer's local time; anything else is not narration.
-fn narration(line: &str) -> Option<String> {
-    let message = line.split_once("] ").map_or(line, |(_, rest)| rest);
-    message.starts_with("ZLC ").then(|| stamped(message))
+/// A server stdout line and the `record` it is (null when it is none): a change of its board's owner
+/// (`{"type":"pulse-owner","owner":...}`), or narration, whatever it says, as a device log line at this computer's
+/// local time in place of the server's own stamp.
+fn server_said(line: &str, record: &Value) -> Said {
+    if record["type"] == "pulse-owner" { return Said::Owner(record["owner"].as_str().map(str::to_owned)); }
+    let stamp = line.strip_prefix('[').and_then(|line| line.split_once("] ")).filter(|(stamp, _)| stamp.parse::<f64>().is_ok());
+    Said::Narration(stamped(stamp.map_or(line, |(_, said)| said)))
 }
 
 /// `message` as a device log line: stamped with the local time.
@@ -1927,7 +1916,7 @@ mod tests {
             let view = host.view().unwrap();
             let why = view["preview"]["status"].as_str().unwrap().to_owned();
             assert!(why.starts_with("Cannot save the preview: ") && view["preview"]["status_word"] == "error", "{why}");
-            if operator { assert_eq!(view["message"]["text"], format!("{why}.")); }
+            if operator { assert_eq!(view["message"]["text"], why); }
             else { assert_eq!((replies(&mut host, &events, 1), &view["message"]), (vec![(5, Err(why))], &Value::Null)); }
         }
         // One that has none as it stands says why, until it is drawn again.
@@ -2307,14 +2296,22 @@ mod tests {
     fn the_transport_taken_is_said_and_jtag_under_auto_is_noted() {
         let uart = json!({"type": "pulse-server", "port": 1, "transport": "uart", "uart_port": "COM5", "attempts": ["COM5: word63 fingerprint matched"]});
         assert_eq!((transport_taken(&uart), transport_note("auto", &uart)), ("UART COM5".to_owned(), None));
-        let probed = json!({"transport": "jtag-axi", "attempts": ["COM10: opened, no board answered (timeout)"]});
-        assert_eq!((transport_taken(&probed), probe_attempts(&probed)), ("JTAG-to-AXI (Vivado)".to_owned(), vec!["COM10: opened, no board answered (timeout)"]));
+        let probed = json!({"transport": "jtag-axi", "attempts": ["COM10: opened, no matching board: UART reply timed out"]});
+        assert_eq!((transport_taken(&probed), probe_attempts(&probed)), ("JTAG-to-AXI (Vivado)".to_owned(), vec!["COM10: opened, no matching board: UART reply timed out"]));
         assert_eq!(transport_note("auto", &probed).unwrap(),
-                   "opened over JTAG-to-AXI under Auto, not its UART: no board UART answered (COM10: opened, no board answered (timeout))");
+                   "opened over JTAG-to-AXI under Auto, not its UART: no board UART answered (COM10: opened, no matching board: UART reply timed out)");
         // Init found no UART first (its resolve said what it tried): the server was sent to JTAG and probed nothing.
         let sent = json!({"transport": "jtag-axi", "attempts": [], "reason": "explicit jtag-axi backend"});
         assert_eq!(transport_note("auto", &sent).unwrap(), "opened over JTAG-to-AXI under Auto, not its UART");
         assert_eq!(transport_note("jtag-axi", &sent), None, "chosen, not fallen back to");
+    }
+
+    /// Whatever the local pulse server says besides its records is a line of the device's log, in its words.
+    #[test]
+    fn every_other_line_of_a_server_is_in_its_devices_log() {
+        let logged = |line: &str| match server_said(line, &Value::Null) { Said::Narration(line) => line[11..].to_owned(), Said::Owner(_) => panic!("{line}") };
+        assert_eq!(logged("[1766812345.250] ZLC ACCEPTED client=127.0.0.1:50000 owner"), "ZLC ACCEPTED client=127.0.0.1:50000 owner");
+        assert_eq!(logged("[Vivado 12-1] a line of another program"), "[Vivado 12-1] a line of another program");
     }
 
     /// The local pulse server says who owns its board; while another client holds it this
@@ -2349,7 +2346,7 @@ mod tests {
         // Each owner line as the stdout reader hears it, applied on the window's turn.
         let hear = |host: &mut PulseHost| {
             let line = owners.recv_timeout(Duration::from_secs(10)).expect("an owner line");
-            let Some(Said::Owner(owner)) = server_said(&line) else { panic!("{line} is an owner line") };
+            let Said::Owner(owner) = server_said(&line, &serde_json::from_str(&line).unwrap()) else { panic!("{line} is an owner line") };
             host.owner_changed("sequencer", owner.clone());
             owner
         };

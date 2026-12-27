@@ -41,11 +41,6 @@ _HINT = ("Click a cell to give that frame to a file. First and Last follow the c
 _EMPTY = "Add a calibration file; the first one reads every frame."
 
 
-def _sentence(text: str) -> str:
-    text = str(text).rstrip()
-    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
-
-
 def frame_names(frames, claimed) -> dict[FrameToken, str]:
     """The frames a claim can name, as the columns call them: First and Last
     (with the source's label once its ``frames`` are known), each middle frame
@@ -180,8 +175,8 @@ def calibrations_facts(values: Mapping[str, object], artifacts: Mapping | None, 
         # The first file reads every frame; a later one is kept reading none until given frames.
         "new_frames": [] if any(REST in entry["frames"] for entry in entries) else [REST],
         "file_filter": codec.file_filter,
-        "problems": [_sentence(problem) for problem in problems],
-        "notes": [_sentence(note) for note in notes],
+        "problems": list(problems),
+        "notes": list(notes),
         "hint": _HINT if entries else _EMPTY,
     }
 
@@ -237,8 +232,8 @@ def post_selection_facts(values: Mapping[str, object], source: Sequence | None) 
         "strips": strips,
         "frames": {field.name: dict(zip(("choices", "current"), _offer(frames, str(values[field.name]))), label=field.label)
                    for field in (FRAME_A, FRAME_B)},
-        "problem": _sentence(problem),
-        "note": "" if kept is None or frames is None else _sentence(source_problem(kept, len(frames))),
+        "problem": problem,
+        "note": "" if kept is None or frames is None else source_problem(kept, len(frames)),
     }
 
 

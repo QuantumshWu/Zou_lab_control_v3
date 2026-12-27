@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Host, Workbench, apparatus::{LiveState, MAINTENANCE_WAIT}, logic::{Node, being_checked}};
+use crate::{Host, Workbench, apparatus::{LiveState, MAINTENANCE_WAIT}, logic::Node};
 
 /// What a client's command sets going, with what stood before it.
 pub(crate) enum Going {
@@ -132,8 +132,8 @@ impl Workbench {
 
     /// Why a draft cannot start, once it has been checked.
     fn checked_issues(&self, node: &Node, host: &dyn Host) -> Option<Vec<String>> {
-        let issues = self.issues_from(node, &host.signals(), Some(0), host);
-        (!issues.iter().any(|issue| being_checked(issue))).then_some(issues)
+        let admission = self.admission(node, Some(0), host);
+        admission.checking.is_empty().then_some(admission.issues)
     }
 
     /// How a node's Start came out, `begun` of them having come to anything before: the run that began, that it follows its
@@ -141,7 +141,7 @@ impl Workbench {
     fn started(&self, id: &str, begun: u64) -> Option<Result<Value, String>> {
         let Some(node) = self.node(id) else { return Some(Err(format!("{id} was removed before it began"))) };
         if node.starting() { return None; }
-        Some(if node.begun == begun { Err(node.error.clone().unwrap_or_else(|| format!("{} was stopped before it began", node.name))) }
+        Some(if node.begun == begun { Err(node.unbegun()) }
             else if node.follow.is_some() { Ok(json!({"node": id, "phase": "following"})) }
             else { Ok(json!({"node": id, "run": node.run})) })
     }

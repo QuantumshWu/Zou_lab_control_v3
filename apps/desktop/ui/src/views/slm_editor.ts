@@ -134,6 +134,7 @@ class SlmEditorWindow implements View {
   // ------------------------------------------------------------- building
   private build(catalog: Catalog): void {
     this.built = true;
+    this.root.replaceChildren(this.tabs.root);
     const pattern = element("div", "slm-page");
     // Paint · Intensity · Selectors · Size · Preset… · Clear
     const edit = frame(true, "slm-row");
@@ -323,9 +324,8 @@ class SlmEditorWindow implements View {
     const device = (this.ctx.latest.devices as DeviceRow[] | undefined)?.find(item => item.instance_id === this.device);
     const title = `${device?.role ?? this.device} SLM Editor`;
     if (title !== this.named) { this.named = title; document.title = title; }
-    // A refusal of this window's own command is the newest word (v2 _report_error), until the editor speaks again;
-    // one the editor reported itself is already its status line, in v2's words (str(error), no type name).
-    if (state.error && state.request && !(this.state?.error && state.error.endsWith(this.state.error))) this.refusal = state.error;
+    // A refusal of this window's own command is the newest word (v2 _report_error), until the editor speaks again.
+    if (state.error && state.request) this.refusal = state.error;
     const slm = state.slm as { device: string; state: EditorState; catalog: Catalog | null } | undefined;
     if (slm && slm.device === this.device) {
       if (slm.catalog) this.catalog = slm.catalog;
@@ -363,6 +363,8 @@ class SlmEditorWindow implements View {
 
   private show(): void {
     const state = this.state;
+    // Refused before it opened: why, where its pages would be.
+    if (!this.built && this.refusal) this.root.replaceChildren(element("p", "note wrap", this.refusal));
     if (!state || !this.built) return;
     const [text, word] = this.refusal ? [this.refusal, "error" as StatusWord] : [state.status, state.status_word];
     if (this.statusLine.textContent !== text) this.statusLine.textContent = text;

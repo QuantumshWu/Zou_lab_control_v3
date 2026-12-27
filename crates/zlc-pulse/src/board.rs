@@ -465,9 +465,13 @@ impl Board {
         made
     }
 
-    /// What did not come about may have begun all the same: the board is made safe, and `error` says so where it was not.
+    /// What did not come about may have begun all the same: the board is made safe, and `error` says so where it was not,
+    /// and why, unless both failed on the board's connection, whose end `error` is.
     pub(crate) fn cleared(&self, mut error: Error) -> Error {
-        if let Err(safe) = self.safe() { if safe.message != error.message { error.message += &format!("; SAFE also failed: {}", safe.message); } }
+        if let Err(safe) = self.safe() {
+            error.message += "; SAFE also failed";
+            if (error.kind, safe.kind) != (Kind::Connection, Kind::Connection) { error.message += &format!(": {}", safe.message); }
+        }
         error
     }
 

@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use caseless::Caseless;
 
 use zlc_core::control::{NODE_INSTANCE, node_instance};
+use zlc_core::runtime::Seen;
 
 use crate::apparatus::Reread;
 use crate::{Host, RunSpec, SignalInfo, Ticket, TypeDescriptor, Workbench, fields, text, workspace};
@@ -129,6 +130,9 @@ impl Node {
     /// Its Start was accepted and has not taken effect: it waits for the draft's check, its plugin's, or others' runs.
     pub(crate) fn starting(&self) -> bool { self.start_after_check.is_some() || self.preparing.is_some() || self.pending.is_some() }
 
+    /// Why nothing began of what was asked of it.
+    pub(crate) fn unbegun(&self) -> String { self.error.clone().unwrap_or_else(|| format!("{} was stopped before it began", self.name)) }
+
     /// The draft revision and check its questions are asked for now.
     fn stamp(&self) -> Stamp { (self.revision, self.check) }
 
@@ -168,7 +172,7 @@ impl SourceBundle {
 }
 
 /// Why a run's source run ended while it ran, when an upstream node's end explains it: the
-/// words (`occupancy was restarted`), and the run that asked for that end (a run's own
+/// words (`occupancy was stopped because it was restarted`), and the run that asked for that end (a run's own
 /// acquisition restarts are no cause of its failure).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLost { pub cause: String, pub by: Option<String> }
@@ -176,6 +180,10 @@ pub struct SourceLost { pub cause: String, pub by: Option<String> }
 pub struct Run {
     pub id: String,
     pub node: String,
+    /// Which of its node's Starts it is of (`Node::begun`), and, of a processor that follows its source, the run of that it
+    /// goes through.
+    pub start: u64,
+    pub of: Option<Seen>,
     /// starting, running, stopping, completed, stopped, failed.
     pub state: String,
     pub ready: bool,
@@ -189,7 +197,8 @@ pub struct Run {
     pub stop_reason: Option<String>,
     /// Its source run ended under it because of an upstream node (a failure says so).
     pub source_lost: Option<SourceLost>,
-    pub error: Option<Value>,
+    /// Why it failed, or how it had to be stopped: the one text of it, which its node's line, its node and its row say.
+    pub error: Option<String>,
     pub claims: Vec<Claim>,
     pub frozen: Frozen,
     pub start_record: Option<Value>,
@@ -301,20 +310,21 @@ const FRAMES_QUERY: &str = "describe_output_frames";
 const RESTARTED: &str = "it was restarted";
 /// A run asking the operator to set a physical axis by hand (v2 manual_axis_setting).
 const MANUAL_AXIS: &str = "manual-axis";
-/// Admission issues that only mean "not yet": a Start waits them out.
-pub(crate) const CHECKING: &str = "Checking the draft…";
-const STARTING_PLUGIN: &str = " is starting its plugin";
-/// A device the draft needs is still opening or reopening (Init/Apply in flight): a Start waits for it.
-pub(crate) const DEVICE_OPENING: &str = " is still opening";
-/// The files the draft names are being read (off the owner turn): a Start waits for them.
-pub(crate) const READING: &str = "Reading the files the draft names…";
+/// Whether a draft can start: what a Start of it waits for, and what is wrong with it.
+#[derive(Default)]
+pub(crate) struct Admission {
+    /// It is not checked yet: its plugin is starting, the files it names are being read, or its plugin has not answered for it.
+    pub checking: Vec<String>,
+    /// The devices it needs that are opening or reopening (Init/Apply in flight).
+    pub opening: Vec<String>,
+    /// What keeps it from starting, in v2's order.
+    pub issues: Vec<String>,
+}
 
-/// Whether an admission issue only says that the draft is still being checked.
-pub(crate) fn being_checked(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) }
-
-/// Whether an admission issue only means "not yet": Start waits it out (v2's start_camera
-/// opened the camera, then started).
-pub(crate) fn waiting(issue: &str) -> bool { being_checked(issue) || issue.ends_with(DEVICE_OPENING) }
+impl Admission {
+    /// Not everything it needs is in yet: a Start waits (v2's start_camera opened the camera, then started).
+    pub(crate) fn waits(&self) -> bool { !self.checking.is_empty() || !self.opening.is_empty() }
+}
 
 /// The paths an artifact input names, as written (a path, or claims of `{path, frames}`; a
 /// claim's empty path is one not chosen yet).
@@ -380,7 +390,7 @@ impl Workbench {
     }
 
     /// The field by which a node of this type names the one that takes its shots, and the one `draft` names (none: "").
-    fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
+    pub(crate) fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
         let descriptor = self.catalog.get(&node.type_id)?;
         let named = descriptor.node().acquisition_input.as_ref()?;
         let field = descriptor.parameters.iter().find(|field| field.name == *named).filter(|field| fields::enabled(field, &fields::effective(&descriptor.parameters, &draft.values)))?;
@@ -895,8 +905,7 @@ impl Workbench {
     fn start_checked(&mut self, id: &str, host: &mut dyn Host) {
         let Some(node) = self.node(id) else { return };
         let Some((origin, acquisition, from)) = node.start_after_check.clone() else { return };
-        let signals = host.signals();
-        if self.issues_from(node, &signals, Some(from), host).iter().any(|issue| waiting(issue)) { return; }
+        if self.admission(node, Some(from), host).waits() { return; }
         if let Ok(node) = self.node_mut(id) { node.start_after_check = None; node.error = None; }
         let parent = acquisition.clone();
         if let Err(error) = self.start_from(id, None, &origin, acquisition, (from, true), host) {
@@ -1115,9 +1124,7 @@ impl Workbench {
         node.rechecked = node.check;
         node.error = None;
         self.send_queries(id);
-        let signals = host.signals();
-        let node = self.node(id).unwrap();
-        Ok(json!({"node": id, "issues": self.issues(node, &signals, host)}))
+        Ok(json!({"node": id, "issues": self.admission(self.node(id).unwrap(), None, host).issues}))
     }
 
     pub(crate) fn revert_node(&mut self, id: &str, _host: &mut dyn Host) -> Result<Value, String> {
@@ -1138,28 +1145,51 @@ impl Workbench {
         Ok(json!({"node": id, "draft_revision": self.node(id).map(|node| node.revision), "draft_revision_before": before}))
     }
 
-    /// Admission: every reason the draft cannot start now, in v2's order (`signals`: the host's).
-    pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Vec<String> { self.issues_from(node, signals, None, host) }
-
     /// Why the node's plugin answers nothing yet, or never will.
     fn unopened(node: &Node) -> Option<String> {
         match &node.instance {
             Instance::Failed(error) => Some(format!("{} could not start its plugin: {error}", node.name)),
-            Instance::Opening => Some(format!("{}{STARTING_PLUGIN}", node.name)),
+            Instance::Opening => Some(format!("{} is starting its plugin", node.name)),
             Instance::Open => None,
         }
     }
 
-    /// The issues of the draft as the page reads them (the newest answers, checked at this check),
+    /// Whether the draft can start, as the page reads it (the newest answers, checked at this check),
     /// or as a Start does (`start`: its click's check; the answers `standing` since).
-    pub(crate) fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
-        let Some(descriptor) = self.catalog.get(&node.type_id) else { return vec![format!("{} is not installed", node.type_id)] };
+    pub(crate) fn admission(&self, node: &Node, start: Option<u64>, host: &dyn Host) -> Admission {
+        let Some(descriptor) = self.catalog.get(&node.type_id) else {
+            return Admission { issues: vec![format!("{} is not installed", node.type_id)], ..Admission::default() };
+        };
         let spec = descriptor.node();
-        let mut issues: Vec<String> = Self::unopened(node).into_iter().collect();
-        if node.reading.is_some() || node.start_reading.is_some() { issues.push(READING.into()); }
+        let Admission { mut checking, mut opening, mut issues } = Admission::default();
+        // The devices it needs, each opening, or what is wrong with it; and the ones it names itself.
+        let mut unmet = Vec::new();
+        for requirement in Self::active_requirements(descriptor, &node.draft.values) {
+            let options = self.device_options(&requirement.capability);
+            let key = node.draft.device_keys.get(&requirement.argument).map(String::as_str).unwrap_or("");
+            let coming = self.devices.iter().find(|(id, live)| (key.is_empty() || key == id.as_str()) && self.device_coming(id)
+                && self.catalog.get(&live.entry.type_id).is_some_and(|item| item.capabilities.contains(&requirement.capability)));
+            if let Some((id, _)) = coming.filter(|_| !options.iter().any(|(open, _)| open == key)) {
+                opening.push(format!("{} is still opening", self.device_role(id)));
+            } else if options.is_empty() {
+                unmet.push(format!("{} needs a {} and this apparatus has none open", descriptor.label(), requirement.capability));
+            } else if !options.iter().any(|(id, _)| id == key) {
+                let roles: Vec<&str> = options.iter().map(|(_, role)| role.as_str()).collect();
+                unmet.push(if key.is_empty() { format!("{} must be chosen: one of {}", requirement.argument, roles.join(", ")) }
+                    else { format!("{} is not an open {}; choose one of {}", self.device_role(key), requirement.capability, roles.join(", ")) });
+            }
+        }
+        let (coming, closed): (Vec<Claim>, Vec<Claim>) = Self::named_claims(node).into_iter().filter(|claim| !self.device_open(&claim.device))
+            .partition(|claim| self.device_coming(&claim.device));
+        opening.extend(coming.iter().map(|claim| format!("{} is still opening", self.device_role(&claim.device))));
+        if node.instance == Instance::Opening { checking.extend(Self::unopened(node)); } else { issues.extend(Self::unopened(node)); }
+        if node.reading.is_some() || node.start_reading.is_some() { checking.push("Reading the files the draft names…".into()); }
         issues.extend(node.resource_issues.iter().cloned());
-        issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node)));
-        let answer = |name: &str| match start { None => node.answers.get(name).map(|(_, answer)| answer), Some(from) => self.standing(node, name, from) };
+        // Its plugin answers for the devices as they are, and is asked again once they are open: until then nothing it
+        // answered, could not answer or has yet to fill in is held against the draft.
+        let open = opening.is_empty();
+        if open { issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node))); }
+        let answer = |name: &str| match start { _ if !open => None, None => node.answers.get(name).map(|(_, answer)| answer), Some(from) => self.standing(node, name, from) };
         let outstanding = spec.queries.iter().filter(|name| DRAFT_QUERIES.contains(&name.as_str()))
             .filter(|name| name.as_str() != ADMIT_SOURCE || self.bundle_complete(&node.id))
             .any(|name| match start { None => !node.checked(name, node.check), Some(_) => answer(name).is_none() });
@@ -1170,7 +1200,7 @@ impl Workbench {
         if let Some(Ok(Value::Array(found))) = answer(ADMIT) { issues.extend(found.iter().filter_map(Value::as_str).map(str::to_owned)); }
         // A draft query its plugin could not answer is the draft's issue (v2 raised it where it finalized the draft).
         for name in DRAFT_QUERIES { if let Some(Err(error)) = answer(name) { issues.push(format!("{name}: {error}")); } }
-        if outstanding && node.instance == Instance::Open { issues.push(CHECKING.into()); }
+        if outstanding && node.instance == Instance::Open { checking.push("Checking the draft…".into()); }
         // v2: an acquisition the draft names (its field enabled) must be a measurement that
         // reports what the node waits for; none named is the node running without one.
         let effective = fields::effective(&descriptor.parameters, &node.draft.values);
@@ -1186,22 +1216,7 @@ impl Workbench {
                 issues.push(format!("{label} must name a measurement node that {}", if wanted == "terminal" { "finishes" } else { "reports ready" }));
             }
         }
-        for requirement in Self::active_requirements(descriptor, &node.draft.values) {
-            let options = self.device_options(&requirement.capability);
-            let key = node.draft.device_keys.get(&requirement.argument).map(String::as_str).unwrap_or("");
-            // Opening, or closed by an Apply that reopens it with new settings.
-            let opening = self.devices.iter().find(|(id, live)| (live.state == crate::apparatus::LiveState::Opening || live.reopen.is_some())
-                && (key.is_empty() || key == id.as_str()) && self.catalog.get(&live.entry.type_id).is_some_and(|item| item.capabilities.contains(&requirement.capability)));
-            if let Some((id, _)) = opening.filter(|_| !options.iter().any(|(open, _)| open == key)) {
-                issues.push(format!("{}{DEVICE_OPENING}", self.device_role(id)));
-            } else if options.is_empty() {
-                issues.push(format!("{} needs a {} and this apparatus has none open", descriptor.label(), requirement.capability));
-            } else if !options.iter().any(|(id, _)| id == key) {
-                let roles: Vec<&str> = options.iter().map(|(_, role)| role.as_str()).collect();
-                issues.push(if key.is_empty() { format!("{} must be chosen: one of {}", requirement.argument, roles.join(", ")) }
-                    else { format!("{} is not an open {}; choose one of {}", self.device_role(key), requirement.capability, roles.join(", ")) });
-            }
-        }
+        issues.append(&mut unmet);
         // v2: what the device cannot do refuses a value only when the draft asks for it; an
         // unavailable switch is simply off (draft_values), not an issue.
         if let Some(Ok(Value::Object(unavailable))) = answer("resolve_field_availability") {
@@ -1213,9 +1228,7 @@ impl Workbench {
                 }
             }
         }
-        for claim in Self::named_claims(node).iter().filter(|claim| !self.device_open(&claim.device)) {
-            issues.push(format!("{} is not an open device", self.device_role(&claim.device)));
-        }
+        issues.extend(closed.iter().map(|claim| format!("{} is not an open device", self.device_role(&claim.device))));
         // v2: a published device is handed over; no Logic here uses it until Remote is off.
         let used: Vec<String> = Self::active_requirements(descriptor, &node.draft.values).iter()
             .filter_map(|requirement| node.draft.device_keys.get(&requirement.argument).cloned())
@@ -1244,8 +1257,7 @@ impl Workbench {
             }
         }
         issues.extend(self.artifact_issues(node, &node.missing_artifacts));
-        let _ = signals;
-        issues
+        Admission { checking, opening, issues }
     }
 
     /// What the draft's artifact inputs lack: one not chosen, or a file `missing` (as read) names.
@@ -1330,12 +1342,11 @@ impl Workbench {
         // Why the last Start was refused says nothing of this one.
         self.node_mut(id)?.error = None;
         let node = self.node(id).unwrap();
-        let signals = host.signals();
         let running = acquisition.as_ref().and(self.configured(node)).cloned();
         if running.is_none() || reopened {
-            let issues = self.issues_from(node, &signals, Some(from), host);
-            // The plugin has not answered for this draft yet: Start once it has.
-            if !issues.is_empty() && issues.iter().all(|issue| waiting(issue)) {
+            let admission = self.admission(node, Some(from), host);
+            // Nothing is wrong with it so far, and not everything is in yet: it starts once it is.
+            if admission.issues.is_empty() && admission.waits() {
                 self.cancel_start(id, "superseded by another Start");
                 self.node_mut(id)?.start_after_check = Some((origin.to_owned(), acquisition, from));
                 // A Start is a boundary, as a Check is: what waits to be asked goes.
@@ -1343,7 +1354,7 @@ impl Workbench {
                 self.readmit(id);
                 return Ok(json!({"node": id, "phase": "checking"}));
             }
-            if let Some(first) = issues.first() {
+            if let Some(first) = admission.issues.first() {
                 let error = format!("Draft: {first}");
                 self.node_mut(id)?.error = Some(first.clone());
                 return Err(error);
@@ -1431,7 +1442,7 @@ impl Workbench {
         node.pending = Some(PendingStart { frozen, origin, acquisition, prepared: Some(token) });
     }
 
-    fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
+    pub(crate) fn is_processor(&self, node: &Node) -> bool { self.catalog.get(&node.type_id).is_some_and(|item| item.node().node_kind == "processor") }
 
     /// The node follows its source from now on: the plugin host runs it on each run of that, and says so (`run_followed`).
     fn follow_source(&mut self, id: &str, pending: PendingStart) -> Result<(), String> {
@@ -1441,12 +1452,14 @@ impl Workbench {
         Ok(())
     }
 
-    /// The node a node reads: by the Start under way, else as it runs or is drafted.
-    fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> {
+    /// The signal a node reads: by the Start under way, else as it runs or is drafted.
+    pub(crate) fn source<'a>(&'a self, node: &'a Node) -> &'a str {
         let starting = node.preparing.and_then(|ticket| self.tickets.get(&ticket)).and_then(|ticket| match ticket { Ticket::Prepare { frozen, .. } => Some(&frozen.draft), _ => None });
-        let draft = starting.or_else(|| self.configured(node).filter(|_| node.start_after_check.is_none()).map(|frozen| &frozen.draft)).unwrap_or(&node.draft);
-        self.producer(&draft.source_signal, host)
+        &starting.or_else(|| self.configured(node).filter(|_| node.start_after_check.is_none()).map(|frozen| &frozen.draft)).unwrap_or(&node.draft).source_signal
     }
+
+    /// The node that comes from.
+    fn reads(&self, node: &Node, host: &dyn Host) -> Option<&Node> { self.producer(self.source(node), host) }
 
     /// This node, the one it reads if it is a processor, and so on up to the first that is none.
     fn chain<'a>(&'a self, from: Option<&'a Node>, host: &dyn Host) -> impl Iterator<Item = &'a Node> {
@@ -1644,14 +1657,14 @@ impl Workbench {
         }).collect();
         spec.folder = folder;
         spec.prepared = pending.prepared;
-        self.run_begins(&mut spec, frozen, claims, preview_baseline, pending.acquisition, started_at)?;
+        self.run_begins(&mut spec, frozen, claims, preview_baseline, pending.acquisition, started_at, None)?;
         self.plugins.start(&spec);
         Ok(())
     }
 
     /// The plugin host began a run of a node that follows its source: it is the node's as one started here is. One
     /// of an order that stands no more was asked to stop, and is no run of this board.
-    pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str) {
+    pub(crate) fn run_followed(&mut self, instance: &str, order: u64, hosted: &str, of: Seen) {
         let Some(node) = instance.strip_prefix(NODE_INSTANCE).and_then(|id| self.node(id)) else { return };
         let Some(Following { mut spec, frozen, .. }) = node.follow.clone().filter(|following| following.order == order) else { return };
         let claims = self.frozen_claims(&node.type_id, &frozen);
@@ -1659,16 +1672,18 @@ impl Workbench {
         let before = self.runs.iter().rev().filter(|run| run.node == node.id).find_map(|run| run.generation.clone());
         let baseline = frozen.previews.iter().map(|preview| (self.preview_signal(node, preview), before.clone())).collect();
         let id = node.id.clone();
-        let begun = self.run_begins(&mut spec, frozen, claims, baseline, None, workspace::utc_now());
+        let begun = self.run_begins(&mut spec, frozen, claims, baseline, None, workspace::utc_now(), Some(of));
         if begun.is_ok() { self.plugins.adopt(&spec.run, instance, hosted); self.run_started(&spec.run); }
         self.node_mut(&id).unwrap().error = begun.err();
     }
 
     /// A run of the node begins, `spec.run` its new id: its row, its line on the strip and its journal entry.
-    /// `baseline`: the generation each preview's signal had before it.
+    /// `baseline`: the generation each preview's signal had before it. `of`: the run of its source it goes through, where
+    /// its node follows that since its last Start; without, it is what a Start comes to.
     fn run_begins(&mut self, spec: &mut RunSpec, frozen: Frozen, claims: Vec<Claim>, baseline: BTreeMap<String, Option<String>>,
-                  acquisition: Option<(String, u64, String)>, started_at: String) -> Result<(), String> {
+                  acquisition: Option<(String, u64, String)>, started_at: String, of: Option<Seen>) -> Result<(), String> {
         let id = spec.node_id.clone();
+        let start = self.node(&id).map_or(0, |node| node.begun) + u64::from(of.is_none());
         let sequence = self.run_sequences.get(&id).copied().unwrap_or(0).checked_add(1).ok_or("run sequence exhausted")?;
         spec.run = format!("{id}#{sequence}");
         let snapshot_owner = acquisition.as_ref().filter(|(_, _, completion)| completion == "ready")
@@ -1676,7 +1691,7 @@ impl Workbench {
         if let Some((parent, _, _)) = &acquisition { if let Some(parent) = self.run_mut(parent) { parent.children.push(spec.run.clone()); } }
         let parent = acquisition.as_ref().map(|(parent, _, completion)| json!([parent, completion]));
         self.run_sequences.insert(id.clone(), sequence);
-        self.runs.push(Run { id: spec.run.clone(), node: id.clone(), state: "starting".into(), ready: false,
+        self.runs.push(Run { id: spec.run.clone(), node: id.clone(), start, of, state: "starting".into(), ready: false,
             started_at, ended_at: None, progress: None, request: None, directory: None, artifacts: Vec::new(), generation: None, stop_reason: None,
             source_lost: None, error: None, claims, frozen, start_record: spec.folder.as_ref().map(|folder| folder.record.clone()),
             previewed: BTreeSet::new(), preview_baseline: baseline, preview_panels: Vec::new(),
@@ -1715,7 +1730,7 @@ impl Workbench {
         let run = self.run_mut(&run).unwrap();
         run.state = "stopping".into();
         let stopped = run.stop_reason.get_or_insert_with(|| reason.to_owned()).clone();
-        let cause = if stopped == RESTARTED { format!("{name} was restarted") } else { format!("{name} was stopped because {stopped}") };
+        let cause = format!("{name} was stopped because {stopped}");
         let acquisition = run.acquisition.take();
         // The operator's request it waits on is cancelled with it (v2: Stop wakes the wait).
         let request = run.request.take().and_then(|request| request["request"].as_str().map(str::to_owned));
@@ -1853,9 +1868,10 @@ impl Workbench {
     /// An instance is lost, or did not open. A run it was in ends as any run does (`run_finished`), told after this.
     pub(crate) fn instance_failed(&mut self, instance: &str, error: String, host: &mut dyn Host) {
         let Some(id) = instance.strip_prefix(NODE_INSTANCE) else {
+            let reason = format!("{} failed", self.device_role(instance));
             if self.device_failed(instance, error) {
-                self.cancel_device_starts(instance, "a required device failed");
-                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, "its device failed", None, host); }
+                self.cancel_device_starts(instance, &reason);
+                for node in self.claiming_nodes(instance) { self.stop_run_of(&node, &reason, None, host); }
                 self.close_released();
                 // A Start that waited for this device now says why it cannot.
                 self.bench_changed(host);
@@ -1993,11 +2009,13 @@ impl Workbench {
             (Some(Value::Object(mut error)), Some(cause)) => { error.insert("cause".into(), json!(cause)); Some(Value::Object(error)) }
             (error, _) => error,
         };
-        run.error = error.clone();
+        let said = error.as_ref().map(|error| error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned)).or_else(|| failed.then(|| "the run failed".to_owned()))
+            .map(|message| match cause { Some(cause) => format!("{message} ({cause})"), None => message });
+        run.error = said.clone();
         let (node_id, acquisition, preview_panels) = (run.node.clone(), run.acquisition.take(), std::mem::take(&mut run.preview_panels));
         let record = run.start_record.as_ref().map(|start| json!({"schema": "zlc.task-run", "run_id": start["run_id"], "task": start["task"],
             "input": start["input"], "status": {"state": run.state, "started_at": run.started_at, "ended_at": run.ended_at,
-            "progress": run.progress, "stop_reason": run.stop_reason}, "artifacts": run.artifacts, "error": run.error}));
+            "progress": run.progress, "stop_reason": run.stop_reason}, "artifacts": run.artifacts, "error": error}));
         let directory = run.directory.clone();
         let row = run.row();
         if let (Some(record), Some(directory)) = (record, directory) {
@@ -2006,31 +2024,29 @@ impl Workbench {
             self.plugins.work(ticket, crate::Lane::Files, Box::new(move || workspace::write_readable(&path, &record).map(|_| Value::Null)));
         }
         if let Some((parent, ticket, completion)) = acquisition {
-            let reply = if outcome == "completed" && completion == "terminal" { Ok(row) } else { Err(format!("the acquisition ended {outcome} before the requested {completion}")) };
+            let reply = if outcome == "completed" && completion == "terminal" { Ok(row) } else {
+                let why = said.as_ref().map_or_else(String::new, |said| format!(": {said}"));
+                Err(format!("the acquisition ended {outcome} before the requested {completion}{why}"))
+            };
             self.plugins.acquired(&parent, ticket, reply);
         }
         self.stop_acquisitions(id, "its parent run ended", host);
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
-        let message = error.as_ref().map(|error| error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string()));
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
         if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
-        let failure = failed.then(|| {
-            let message = message.clone().unwrap_or_else(|| "the run failed".into());
-            match cause { Some(cause) => format!("{message} ({cause})"), None => message }
-        });
         // How it ended, in its line's place (a removed node's "removed" then follows).
         // A stopped run says how it ended only when it did not end as asked: the plugin host had to
         // stop it (zlc_plugin.host._Stopper), or its exit writer failed.
-        let ended = match (&failure, &message) {
-            (Some(failure), _) => (format!("{name} failed: {failure}"), "error"),
-            (None, Some(message)) if outcome == "stopped" => (format!("{name} stopped: {message}"), "warning"),
+        let ended = match &said {
+            Some(said) if failed => (format!("{name} failed: {said}"), "error"),
+            Some(said) if outcome == "stopped" => (format!("{name} stopped: {said}"), "warning"),
             _ => (format!("{name} {outcome}"), "task"),
         };
         self.follow_run_line(id, ended, false);
         if let Ok(node) = self.node_mut(&node_id) {
-            if let Some(message) = failure {
-                node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {message}") } else { message });
+            if let Some(said) = said.filter(|_| failed) {
+                node.error = Some(if node.follow.is_some() { format!("failed; restarts with the source's next run: {said}") } else { said });
             }
             if node.removing { self.retire_node(&node_id); }
         }
@@ -2133,11 +2149,10 @@ impl Workbench {
     pub(crate) fn node_row(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Value {
         let descriptor = self.catalog.get(&node.type_id);
         // A draft its plugin is still starting for, checking, or reading the files of, shows what the
-        // newest answers it has say (its type's for a new node), Start offered; a Start waits for its
-        // own (v2 answered at once).
+        // newest answers it has say (its type's for a new node); a Start waits for its own (v2 answered at once).
         let known = descriptor.is_some_and(|item| item.node().queries.iter()
             .filter(|name| DRAFT_QUERIES.contains(&name.as_str()) && ![ADMIT_SOURCE, ADMIT].contains(&name.as_str())).all(|name| node.answers.contains_key(name)));
-        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && being_checked(issue))).collect();
+        let Admission { checking, opening, issues } = self.admission(node, None, host);
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
         let running = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
@@ -2180,7 +2195,7 @@ impl Workbench {
              node.error.clone().unwrap_or_else(|| format!("following {} ({})", self.signal_label(source), if sealed { "source stopped" } else { "waiting for the signal" })))
         } else if let Some(error) = &node.error {
             ("idle", "error", error.clone())
-        } else if let Some(first) = issues.first() {
+        } else if let Some(first) = issues.iter().chain(&opening).chain(checking.iter().filter(|_| !known)).next() {
             ("idle", "draft", format!("Draft: {first}"))
         } else {
             ("idle", "idle", run.map(|run| run.state.clone()).unwrap_or_else(|| "not started".to_owned()))

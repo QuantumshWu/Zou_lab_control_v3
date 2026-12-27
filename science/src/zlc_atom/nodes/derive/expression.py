@@ -43,6 +43,7 @@ from zlc_data import DatasetSchema, DomainSpec, SCALAR_DOMAIN, ValidityContract,
 from zlc_data.axis import SCALAR, AxisId, AxisSpec
 from zlc_data.selection import EmptySelection, take_indices
 from zlc_data.units import DEFAULT_UNITS, UnitError
+from zlc_plugin import fit_models
 
 from . import native_ops
 
@@ -52,10 +53,10 @@ from zlc_atom.nodes._framework.frames import FIRST, LAST
 
 class DeriveError(ValueError):
     """One variable that cannot be read, typed or evaluated, at one stage:
-    ``name``, ``term k`` (1-based) or ``statistic``."""
+    ``"name"``, ``"statistic"`` or the number of a term, from 1."""
 
-    def __init__(self, variable: str, stage: str, detail: str):
-        super().__init__(f"{variable} · {stage}: {detail}")
+    def __init__(self, variable: str, stage: str | int, detail: str):
+        super().__init__(f"{variable} · {f'term {stage}' if isinstance(stage, int) else stage}: {detail}")
         self.variable, self.stage, self.detail = variable, stage, detail
 
 
@@ -143,8 +144,7 @@ _BOOLEANS_MIX = ("booleans do not mix with numbers; compare booleans with boolea
 _DOMAINS = ("repeat_domain", "point_domain", "cell_domain")
 #: The three domains as a pick names them, in domain order.
 DOMAINS = ("Repeat", "Point", "Cell")
-#: What a variable's name may be; the same text is what a failure's
-#: ``<variable> · <stage>:`` is read back by.
+#: What a variable's name may be.
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 
 
@@ -161,19 +161,6 @@ def compact_variable(row: Mapping[str, object]) -> dict[str, object]:
 
 
 # -- fit models --------------------------------------------------------------
-
-def fit_models() -> Mapping[str, Mapping]:
-    """The core's series fit models by id, ``{id, label, parameters: [{name,
-    unit_relation}]}``: this module holds no model table.  None while the core
-    cannot be asked (only a draft query or a build can ask)."""
-
-    from zlc_plugin import PluginError, fit_models as catalogue
-
-    try:
-        return catalogue()
-    except (RuntimeError, PluginError):
-        return {}
-
 
 def _model_parameters(model: str) -> tuple[Mapping, ...] | None:
     found = fit_models().get(model)
@@ -745,8 +732,7 @@ def _fit(item, row, fit):
     """``item`` fitted, by the row's model, in every remaining cell: by parameter name."""
     target = row_fit_target(_schema_of(item), row)
     if _model_parameters(row["model"]) is None:
-        known = ", ".join(fit_models()) or "none yet"
-        raise ValueError(f"no fit model {row['model']!r}; models: {known}")
+        raise ValueError(f"no fit model {row['model']!r}; models: {', '.join(fit_models())}")
     schemas = fit_schemas(_schema_of(item), target, row)
     if not isinstance(item, Operand):
         return schemas
@@ -902,7 +888,7 @@ def _formula_problem(row, closing=None) -> DeriveError | None:
     an input's, which only the source can say."""
     name, terms = row["name"], row["terms"]
     if not terms:
-        return DeriveError(name, "term 1", "choose what it reads")
+        return DeriveError(name, 1, "choose what it reads")
     for k, term in enumerate(terms):
         given = [column for column in ("of", "number", "boolean") if term[column] not in ("", None)]
         if not given:
@@ -927,14 +913,14 @@ def _formula_problem(row, closing=None) -> DeriveError | None:
             problem = closing[k]
         else:
             continue
-        return DeriveError(name, f"term {k + 1}", problem)
+        return DeriveError(name, k + 1, problem)
     if not any(term["of"] for term in terms):
-        return DeriveError(name, "term 1",
+        return DeriveError(name, 1,
                            "a formula needs an input or a variable; numbers and true/false alone have no axes")
     chained = [k for k, op, left, _right in _nodes(_tree(terms)) if OPERATORS[op][0] == "comparison"
                and isinstance(left, tuple) and OPERATORS[left[1]][0] == "comparison"]
     if chained:
-        return DeriveError(name, f"term {min(chained) + 1}",
+        return DeriveError(name, min(chained) + 1,
                            "compare once between and, or and where; join two comparisons with and")
     if row["statistic"] and not row["over"]:
         return DeriveError(name, "statistic", "choose the axes it reduces over")
@@ -974,7 +960,7 @@ def formula(row, read, evaluating, trace=None, changing=None):
     tree = _tree(terms)
 
     def stage_error(k, error):
-        return DeriveError(name, f"term {k + 1}", str(error))
+        return DeriveError(name, k + 1, str(error))
 
     def fold(node, grouped=False):
         if isinstance(node, int):
@@ -1473,7 +1459,7 @@ def input_members(rows: Sequence[Mapping[str, object]], available: Sequence[str]
             if not name or name in variables:
                 continue
             if name not in available:
-                raise DeriveError(rows[position]["name"], f"term {k + 1}", _unknown(name, available, rows))
+                raise DeriveError(rows[position]["name"], k + 1, _unknown(name, available, rows))
             requested.add(name)
     return tuple(name for name in available if name in requested)
 
@@ -1533,19 +1519,10 @@ def evaluate(rows: Sequence[Mapping[str, object]], members: Mapping[str, Operand
     return results
 
 
-_ERROR_TEXT = re.compile(rf"(?:^|: )({_NAME}) · (name|term [1-9][0-9]*|statistic): (.*)\Z", re.S)
-
-
-def error_stage(text: str) -> tuple[str, str, str] | None:
-    """(variable, stage, detail) of a DeriveError's text inside a status line."""
-    match = _ERROR_TEXT.search(str(text or ""))
-    return None if match is None else match.groups()
-
-
 __all__ = [
     "CATEGORIES", "DOMAINS", "DeriveError", "NO_PUBLISHED", "OPERATORS", "Operand", "RunAxes", "STATISTICS",
     "STATISTICS_FOR", "TERM_COLUMNS", "TERM_DEFAULTS", "VARIABLE_COLUMNS", "axes_text", "axis_groups",
-    "bundle_axes", "changing_axes", "checked_variables", "compact_variable", "describe_schema", "error_stage", "evaluate",
-    "fit_models", "frames_kept", "input_members", "pick_values", "published", "term_text", "typed_variables",
+    "bundle_axes", "changing_axes", "checked_variables", "compact_variable", "describe_schema", "evaluate",
+    "frames_kept", "input_members", "pick_values", "published", "term_text", "typed_variables",
     "variable_outputs", "where_notes",
 ]

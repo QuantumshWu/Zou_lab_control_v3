@@ -40,6 +40,7 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from zlc_plugin import PluginError
 from zlc_plugin.link import not_after_stop
 
 from .backend import AddressingCardError, PxieBackend, card_bus, card_id_text, checked
@@ -200,8 +201,8 @@ class AddressingCard:
             except BaseException:
                 self.close()
                 raise
-            _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz device=%s", self.card_text, self.bus,
-                      self.clock_mode, self.clock_mhz, self.identity)
+            _LOG.info("OPENED card=%s bus=%d clock=%s/%d MHz", self.card_text, self.bus,
+                      self.clock_mode, self.clock_mhz, extra={"device": self.identity})
 
     def _restore(self) -> None:
         """The saved configuration written to the card again; when there is none, or it cannot be, all off."""
@@ -213,13 +214,13 @@ class AddressingCard:
         if saved is not None:
             try:
                 self.write(saved, keep=False)
-                _LOG.info("RESTORED card=%s digest=%s device=%s", self.card_text, saved.digest(), self.identity)
+                _LOG.info("RESTORED card=%s digest=%s", self.card_text, saved.digest(), extra={"device": self.identity})
                 return
             except ValueError as error:
                 # Not this card's any more (another tone mode): it stays saved, the card stays off.
                 self.saved, self.restore_note = saved, f"the saved configuration was not written back: {error}"
         if self.restore_note:
-            _LOG.warning("NOT RESTORED card=%s: %s device=%s", self.card_text, self.restore_note, self.identity)
+            _LOG.warning("NOT RESTORED card=%s: %s", self.card_text, self.restore_note, extra={"device": self.identity})
         self.all_off()
 
     def close(self) -> None:
@@ -234,7 +235,7 @@ class AddressingCard:
                 if self.opened:
                     self.opened = False
                     self.backend.Card_Close(self.card_id)
-                    _LOG.info("CLOSED card=%s device=%s", self.card_text, self.identity)
+                    _LOG.info("CLOSED card=%s", self.card_text, extra={"device": self.identity})
 
     def _require_open(self) -> None:
         if not self.opened:
@@ -289,8 +290,8 @@ class AddressingCard:
                                        "writes back the configuration saved before") from error
             self.saved, self._saved_card = config, self.on_card
             self.restore_note = ""
-            _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments device=%s", self.card_text,
-                      config.digest(), compiled[0].segment_count, compiled[1].segment_count, self.identity)
+            _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments", self.card_text,
+                      config.digest(), compiled[0].segment_count, compiled[1].segment_count, extra={"device": self.identity})
 
     def _program(self, awg: CompiledAwg) -> None:
         number = awg.awg
@@ -339,8 +340,11 @@ class AddressingCard:
             self.safe = False
             try:
                 self._silence_output(number)
-            except Exception:
-                self.end_tone_scan(scan.handle)
+            except Exception as error:
+                try:
+                    self.end_tone_scan(scan.handle)
+                except Exception as cleanup:
+                    error.add_note(f"The tone scan was not ended either: {cleanup}")
                 raise
             self._told()
             return scan.handle
@@ -353,7 +357,7 @@ class AddressingCard:
         with self._lock:
             scan = self._scan
             if scan is None or scan.handle != session:
-                raise RuntimeError("this tone scan has ended or was stopped")
+                raise PluginError("cancelled", "this tone scan has ended or was stopped")
             if level is not None:
                 self._scan = scan = replace(scan, amplitude=level)
             self._call("ssb_param_set", scan.awg, scan.tone, frequency, scan.amplitude, 0)
@@ -374,9 +378,12 @@ class AddressingCard:
                     self._program(scan.restore)
                     self.armed[scan.awg] = bool(scan.restore.sequences)
                 self.on_card = scan.on_card
-            except Exception:
+            except Exception as error:
                 # Restoration failed; make a best effort to switch the scan tone off.
-                self._silence_output(scan.awg)
+                try:
+                    self._silence_output(scan.awg)
+                except Exception as cleanup:
+                    error.add_note(f"The scan tone was not switched off either: {cleanup}")
                 raise
             finally:
                 self._told()
@@ -412,7 +419,7 @@ class AddressingCard:
                 raise RuntimeError(f"{AWGS[awg]['label']} has no sequence loaded: Write to card first")
             self._call("ra_run", awg)
             self.started[awg] = True
-            _LOG.info("STARTED awg=%d card=%s device=%s", awg, self.card_text, self.identity)
+            _LOG.info("STARTED awg=%d card=%s", awg, self.card_text, extra={"device": self.identity})
 
     def trigger_both(self) -> None:
         """Both outputs started at once (``ra_runDouble``, the vendor program's 两维同时重排 -- what the DIO6 input does),
@@ -426,7 +433,7 @@ class AddressingCard:
                 raise RuntimeError("no output has a sequence loaded: Write to card first")
             self._call("ra_runDouble")
             self.started = [self.started[number] or self.armed[number] for number in (0, 1)]
-            _LOG.info("STARTED both card=%s device=%s", self.card_text, self.identity)
+            _LOG.info("STARTED both card=%s", self.card_text, extra={"device": self.identity})
 
     def all_off(self) -> None:
         """Both outputs silent: sequences stopped and cleared, every tone's amplitude 0.
@@ -445,11 +452,11 @@ class AddressingCard:
             for number in (0, 1):
                 self._silence_output(number, failed)
             if failed:
-                _LOG.warning("ALL OFF FAILED card=%s steps=%d device=%s", self.card_text, len(failed), self.identity)
+                _LOG.warning("ALL OFF FAILED card=%s steps=%d", self.card_text, len(failed), extra={"device": self.identity})
                 raise RuntimeError(f"All off did not complete on card {self.card_text}: {len(failed)} steps failed "
                                    f"(the others were done): " + "; ".join(failed))
             self.safe = True
-            _LOG.info("ALL OFF card=%s device=%s", self.card_text, self.identity)
+            _LOG.info("ALL OFF card=%s", self.card_text, extra={"device": self.identity})
 
     def make_safe(self, output: str) -> None:
         """Stop all: both outputs all off; the window is told either way (it shows the card off until Write to card)."""

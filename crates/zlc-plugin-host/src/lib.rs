@@ -39,7 +39,7 @@ use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
 use zlc_core::dataset::DataBlock;
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
-    ReadMode, RunRecord, Runtime, RuntimeError, Start, Starting, Storage, Subscription};
+    ReadMode, RunRecord, Runtime, RuntimeError, Seen, Start, Starting, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 use zlc_core::store::Snapshot;
 
@@ -213,7 +213,8 @@ pub enum HostEvent {
     Displaced { instance: String, reason: String },
     /// A processor that follows its source by `order` (what [`PluginHost::follow`] answered) goes into `run`,
     /// for a run its source began: told after the end of the one before it, and before anything else of this one.
-    Followed { instance: String, order: u64, run: String },
+    /// `of`: what it goes through, the whole of that run of its source.
+    Followed { instance: String, order: u64, run: String, of: Seen },
     RunReady { instance: String, run: String },
     RunProgress { instance: String, run: String, message: String, current: Option<u64>, total: Option<u64> },
     /// A run is over, by its own end or lost with its instance: told once for every run that started, by what
@@ -1935,8 +1936,8 @@ impl Inner {
                 .and_then(|run| run.outputs.get(output).map(|declared| declared.signal.to_string())))
         };
         let signal = own.as_deref().unwrap_or(asked);
-        let description = self.runtime.signals().into_iter().rev().find(|item| item.signal.as_ref() == signal)
-            .ok_or_else(|| invalid(format!("{signal} is not a Runtime signal")))?;
+        // Nobody has published it yet, or its run is gone: it holds nothing, which is an answer.
+        let Some(description) = self.runtime.signals().into_iter().rev().find(|item| item.signal.as_ref() == signal) else { return Ok((Value::Null, Vec::new())) };
         let generation = description.generation.clone();
         let read = match params["mode"].as_str().unwrap_or("event") {
             "event" => self.runtime.read_latest(&generation, signal).map(Read::from_event),
@@ -1951,8 +1952,11 @@ impl Inner {
                 self.runtime.read_window(&generation, signal, width).map(Read::from_window)
             }
             other => return Err(invalid(format!("unknown read mode {other:?}"))),
-        }.map_err(|error| CallError::from(error.to_string()))?;
-        Ok((self.encode_read(process.pid(), read, None)?, Vec::new()))
+        };
+        match read {
+            Err(RuntimeError::NoData) => Ok((Value::Null, Vec::new())),
+            read => Ok((self.encode_read(process.pid(), read.map_err(|error| CallError::from(error.to_string()))?, None)?, Vec::new())),
+        }
     }
 
     /// One read for plugin `holder`, leased until the plugin releases it (§6).
@@ -2231,7 +2235,8 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
             let starting = first.take().unwrap_or_else(|| inner.runtime.starting(request.signals()));
             Inner::enter(&mut state, instance, &run, &request, starting, source.fed(request.source_signal.as_deref()), false)
         };
-        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone() });
+        let of = inner.runtime.whole(request.source_signal.as_deref().unwrap_or_default(), source.generation);
+        (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone(), of });
         if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }
         inner.settled.notify_all();
         let source = next.take().expect("the run it begins on");

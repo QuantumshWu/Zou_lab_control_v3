@@ -41,6 +41,31 @@ class Owner:
             instance.shutdown()
 
 class Lifecycle(unittest.TestCase):
+    def test_an_error_goes_over_with_all_it_says(self):
+        from zlc_plugin import PluginError
+        from zlc_plugin.wire import raise_remote
+        try:
+            try:
+                raise OSError("[Errno 13] access is denied")
+            except OSError as error:
+                raise RuntimeError("the profile cannot be read") from error
+        except RuntimeError as error:
+            error.add_note("It was not put back either: KeyError")
+            payload = error_payload(error)
+        self.assertEqual((payload["kind"], payload["message"]), ("failed", "\n".join((
+            "the profile cannot be read", "It was not put back either: KeyError", "OSError: [Errno 13] access is denied"))))
+        both = ExceptionGroup("two of the lines failed", [ValueError("line A"), KeyError("b")])
+        self.assertEqual(error_payload(both)["message"], "two of the lines failed (2 sub-exceptions)\nValueError: line A\nKeyError: 'b'")
+        # An error with no words, or a key's alone, is named.
+        self.assertEqual([error_payload(error)["message"] for error in (TimeoutError(), KeyError("b"))], ["TimeoutError", "KeyError: 'b'"])
+        self.assertEqual([error_payload(error)["kind"] for error in (InterruptedError("x"), PluginError("cancelled", "x"), PluginError("timeout", "x"))],
+                         ["cancelled", "cancelled", "timeout"])
+        # One that crossed says its words alone: the far traceback is for a printed one.
+        try:
+            raise_remote(payload)
+        except Exception as error:
+            self.assertEqual(error_payload(error)["message"], payload["message"])
+
     def test_predecode_refusal_releases_each_unread_block_lend_once(self):
         import queue
         owner = Owner(); owner._releases = queue.SimpleQueue()
@@ -213,7 +238,7 @@ class Lifecycle(unittest.TestCase):
                 run._main()
                 self.assertEqual([op for op, _ in calls], ["run.begin_terminal", *(["cleanup"] if writer else []), "run.finish"])
                 # What ended the run is said first, and what could not be saved with it.
-                unsaved = ("work failed; what the run had measured could not be saved: the disk is full" if raises else "the disk is full")
+                unsaved = ("work failed\nWhat the run had measured could not be saved: the disk is full" if raises else "the disk is full")
                 said = unsaved if full else "work failed" if raises else None
                 self.assertEqual((calls[-1][1]["error"] or {}).get("message"), said)
                 self.assertNotIn(run.run_id, instance.runs)

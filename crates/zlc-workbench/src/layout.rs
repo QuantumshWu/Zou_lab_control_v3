@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use zlc_core::control::node_instance;
 
-use crate::logic::{Draft, Node, name_problem, name_text, signal_key, split_signal};
+use crate::logic::{Admission, Draft, Node, name_problem, name_text, signal_key, split_signal};
 use crate::{Host, Workbench, fields, workspace};
 
 pub const FORMAT: &str = "zlc.console-board";
@@ -655,10 +655,9 @@ impl Workbench {
         let nodes: Vec<&Node> = order.iter().filter_map(|id| self.node(id)).collect();
         if nodes[..asked].iter().any(|node| node.starting()) { return; }
         if asked == 0 {
-            let signals = host.signals();
-            let issues: Vec<(&str, Vec<String>)> = nodes.iter().map(|node| (node.name.as_str(), self.issues(node, &signals, host))).collect();
-            if issues.iter().flat_map(|(_, issues)| issues).any(|issue| crate::logic::waiting(issue)) { return; }
-            let invalid: Vec<String> = issues.iter().filter_map(|(name, issues)| issues.first().map(|issue| format!("{name}: {issue}"))).collect();
+            let admissions: Vec<(&str, Admission)> = nodes.iter().map(|node| (node.name.as_str(), self.admission(node, None, host))).collect();
+            if admissions.iter().any(|(_, admission)| admission.waits()) { return; }
+            let invalid: Vec<String> = admissions.iter().filter_map(|(name, admission)| admission.issues.first().map(|issue| format!("{name}: {issue}"))).collect();
             if !invalid.is_empty() { return self.end_recipe(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; "))); }
         }
         if let Some(recipe) = &mut self.board.recipe { recipe.asked += 1; }

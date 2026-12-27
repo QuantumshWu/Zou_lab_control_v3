@@ -4123,9 +4123,12 @@ def _close_resident_rearrangement():
 def acquire_rearrangement(source_yx, target_yx, **kwargs):
     """Exclusively borrow the one resident optical workspace for a whole run.
 
-    Unlike explicit prepare_rearrangement, leaving this context keeps a healthy
-    workspace warm. The caller must finish its workers and diagnostics before
-    leaving; returned movies remain independently owned by that caller.
+    Unlike explicit prepare_rearrangement, leaving this context keeps the
+    workspace warm, whatever the run ended on. Its heater works on the GPU
+    between runs, so a GPU that stopped working is known by the heater's own
+    error, and the next borrow prepares a new workspace. The caller must finish
+    its workers and diagnostics before leaving; returned movies remain
+    independently owned by that caller.
     """
     from copy import deepcopy  # noqa: PLC0415
     from inspect import signature  # noqa: PLC0415
@@ -4133,7 +4136,6 @@ def acquire_rearrangement(source_yx, target_yx, **kwargs):
     global _REARRANGEMENT_RESIDENT
     if not _REARRANGEMENT_RESIDENT_LOCK.acquire(blocking=False):
         raise RuntimeError("The resident SLM rearrangement workspace is already in use")
-    prepared = None
     try:
         bound = signature(prepare_rearrangement).bind(source_yx, target_yx, **kwargs)
         bound.apply_defaults()
@@ -4146,14 +4148,11 @@ def acquire_rearrangement(source_yx, target_yx, **kwargs):
         if _REARRANGEMENT_RESIDENT is not None:
             previous_inputs, prepared, device = _REARRANGEMENT_RESIDENT
             gpu = prepared["gpu"]
-            if gpu["keeper"]["error"] is not None:
-                raise RuntimeError("SLM GPU warming failed") from gpu["keeper"]["error"]
-            reused = (device == gpu["cp"].cuda.Device().id
+            reused = (gpu["keeper"]["error"] is None and device == gpu["cp"].cuda.Device().id
                       and _rearrangement_inputs_equal(previous_inputs, inputs))
             if not reused:
                 _REARRANGEMENT_RESIDENT = None
                 prepared["close"]()
-                prepared = None
         if not reused:
             # Keep only independent optical inputs, never a run/plan/callback.
             saved_inputs = deepcopy(inputs)
@@ -4167,18 +4166,6 @@ def acquire_rearrangement(source_yx, target_yx, **kwargs):
         yield prepared, reused
         if prepared["gpu"]["keeper"]["error"] is not None:
             raise RuntimeError("SLM GPU warming failed") from prepared["gpu"]["keeper"]["error"]
-    except BaseException as error:
-        # SDK, classification, quality and Stop failures do not poison optics.
-        # These are the existing CUDA-library errors and our own checked calls.
-        gpu_fault = (type(error).__module__.startswith(("cupy_backends.cuda.", "cupy.cuda.", "cuda.bindings."))
-                     or str(error).startswith("SLM cuBLAS "))
-        if prepared is not None and (gpu_fault or prepared["gpu"].get("keeper", {}).get("error") is not None):
-            _REARRANGEMENT_RESIDENT = None
-            try:
-                prepared["close"]()
-            except BaseException as cleanup:
-                error.add_note(f"Resident SLM GPU cleanup failed: {cleanup}")
-        raise
     finally:
         _REARRANGEMENT_RESIDENT_LOCK.release()
 

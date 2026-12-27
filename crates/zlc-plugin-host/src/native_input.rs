@@ -132,7 +132,7 @@ mod tests {
     }
     fn input(runtime: &Runtime) -> ExactInput {
         let runs = runtime.follow(SIGNAL, false, ReadMode::Event, DeliveryPolicy::Follow, Start::Current).unwrap();
-        ExactInput::new(Following { runs, standing: None, input: Arc::new(InputSpec { name: "source".into(), bundle: false }) })
+        ExactInput::new(Following { runs: Arc::new(runs), standing: None, input: Arc::new(InputSpec { name: "source".into(), bundle: false }) })
     }
     fn value(read: &Read) -> f64 {
         let AnyBuffer::F64(values) = read.anchor().data().unwrap().values() else { panic!("dtype") };

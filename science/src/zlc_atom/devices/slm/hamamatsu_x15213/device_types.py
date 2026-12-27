@@ -21,7 +21,7 @@ from zlc_durable import strict_json_loads
 
 from zlc_atom.authoring import AuthoringChoice, AuthoringField, AuthoringSchema
 from zlc_atom.devices.vendor import resolve_vendor_file
-from zlc_plugin import DeviceType, Opened
+from zlc_plugin import DeviceType, Opened, PluginError
 
 from ..editor import CONTROL_WINDOW, EDITOR_COMMANDS
 from ..device import (
@@ -1312,7 +1312,7 @@ class X15213Adapter:
                 return
             except Full:
                 pass
-        raise RuntimeError("SLM phase sequence cancelled before accepting its frame")
+        raise PluginError("cancelled", "SLM phase sequence cancelled before accepting its frame")
 
     def cancel_phase_sequence(self) -> None:
         """Interrupt local pacing; the last acknowledged frame stays displayed."""
@@ -1596,7 +1596,7 @@ def _local_factory(key: str, values: Mapping[str, object]) -> Opened:
         server.server_close()
         thread.join(timeout=5.0)
         adapter.close()
-        _LOG.info("SLM SERVER CLOSED device=%s", adapter.identity)
+        _LOG.info("SLM SERVER CLOSED", extra={"device": adapter.identity})
 
     try:
         client = opened_slm(_RemoteSlmAdapter("127.0.0.1", port, _REMOTE_TIMEOUT_SECONDS))

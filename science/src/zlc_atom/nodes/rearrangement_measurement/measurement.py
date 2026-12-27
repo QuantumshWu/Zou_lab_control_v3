@@ -4,6 +4,7 @@ from threading import Event
 from time import perf_counter, time_ns
 
 import numpy as np
+from zlc_plugin import is_stop
 
 from zlc_atom.devices.slm.solver import (
     acquire_rearrangement, plan_rearrangement, sample_rearrangement, rearrangement_is_noop,
@@ -224,7 +225,7 @@ class RearrangementMeasurement(CameraMeasurementNode):
                     except BaseException as cleanup:
                         if error is not None:
                             if cleanup is not error: error.add_note(f"Rearrangement cleanup: {cleanup}")
-                        elif not context.cancel_requested():
+                        elif not (context.cancel_requested() and is_stop(cleanup)):
                             raise
                     finally:
                         try:

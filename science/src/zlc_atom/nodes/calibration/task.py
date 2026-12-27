@@ -38,8 +38,8 @@ from zlc_atom.nodes.camera.measurement import (
     frames_figure,
     frames_snapshot,
 )
-from zlc_atom.nodes._framework.pulse import PulseBoard, pulse_description
-from zlc_plugin import LiveDatasetOutput
+from zlc_atom.nodes._framework.pulse import CANCELLED, PulseBoard, check_cancelled, pulse_description
+from zlc_plugin import LiveDatasetOutput, PluginError
 
 from .calibration import (
     CalibrationResult,
@@ -1253,11 +1253,10 @@ class CalibrationTask:
             # The cycles are never waited on the board's report, which may come after the last frame.
             self._board.triggers(capture, receipt["command_id"])
             for _ in range(self.request.repeats):
-                if context is not None and context.cancel_requested():
-                    raise RuntimeError("calibration was cancelled")
+                check_cancelled(context)
                 cycle_records = capture.next_cycle()
                 if cycle_records is None:
-                    raise RuntimeError("calibration was cancelled")
+                    raise PluginError("cancelled", CANCELLED)
                 # next_cycle hands back exactly three contiguous frames or
                 # raises, with the camera's exposure and trigger interval.
                 cycle = tuple(cycle_records)
@@ -1391,8 +1390,7 @@ class CalibrationTask:
             taken_at = SimpleNamespace(roi_origin_yx=(0, 0) if roi is None else (int(roi[1]), int(roi[0])),
                                        binning_yx=contract.binning_yx)
             for index, cycle in enumerate(cycles):
-                if context.cancel_requested():
-                    raise RuntimeError("calibration was cancelled")
+                check_cancelled(context)
                 context.commit_live({CAMERA_FRAMES_OUTPUT.name: LiveDatasetOutput(
                     CAMERA_FRAMES_OUTPUT,
                     frames_snapshot((tuple(cycle),), producer=context.instance_id, generation=context.generation,

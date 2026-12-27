@@ -26,6 +26,7 @@ class PointReview {
     surface = element("div", "point-review-surface");
     band = element("div", "point-review-band");
     strip = new StatusStrip();
+    refused = "";
     exclude;
     restore;
     confirm;
@@ -170,6 +171,11 @@ class PointReview {
         this.show();
         this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
     }
+    /** Why its last command was refused, in the counts' place until another is taken; "": none was. */
+    refuse(why) { if (why !== this.refused) {
+        this.refused = why;
+        this.show();
+    } }
     show() {
         for (const [id, box] of this.boxes)
             setChecked(box, !this.excluded.has(id));
@@ -177,7 +183,10 @@ class PointReview {
         // Each count in the detected count's width, in figure spaces (v2 figure_padded): the words after it stay put.
         const pad = (count) => String(count).padStart(width, "\u2007");
         const suffix = this.selected.size ? ` · Selected ${pad(this.selected.size)}` : "";
-        this.strip.show(`Detected ${detected} · Excluded ${pad(this.excluded.size)} · Final ${pad(detected - this.excluded.size)}${suffix}`, this.selected.size ? "task" : "idle");
+        if (this.refused)
+            this.strip.show(this.refused, "error");
+        else
+            this.strip.show(`Detected ${detected} · Excluded ${pad(this.excluded.size)} · Final ${pad(detected - this.excluded.size)}${suffix}`, this.selected.size ? "task" : "idle");
         this.exclude.disabled = this.restore.disabled = !this.selected.size;
         this.confirm.disabled = this.excluded.size >= detected;
     }
@@ -215,8 +224,8 @@ class ReviewWindow {
         }
         this.review.view.update();
     }
-    /** The window's words are its counts; the command queue has none of its own here. */
-    status() { }
+    /** The window's words are its counts, or why its command was refused. */
+    status() { this.review?.view.refuse(this.ctx.transport.lastError); }
     answer(row, request, excluded) {
         this.ctx.transport.send({ action: "answer_request", node: row.node_id, request: request.request,
             response: excluded ? { excluded_point_ids: excluded } : null }, excluded ? "Continuing the run…" : "Stopping the run…");

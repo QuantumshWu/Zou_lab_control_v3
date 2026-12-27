@@ -85,8 +85,8 @@ export type DeviceRow = {
   close_failed?: boolean;
   /** The operator's Reconnect of a disconnected one is under way (reconnect_device). */
   reconnecting?: boolean;
-  /** Serial ports its open or search found refused by their driver: each offers its USB device's restart (restart_serial_port). */
-  refused_ports?: string[];
+  /** Serial ports its open or search could not open, each with the system's words: any can have its USB device restarted (restart_serial_port). */
+  unopened_ports?: { port: string; error: string }[];
   pending: "add" | "change" | "remove" | null;
   error: string | null;
   claimed_by: { node_id: string; run: string; protected_fields: string[] }[];
@@ -130,7 +130,7 @@ export type RunRow = {
   request: { request: string; kind: string; title: string; message: string; payload: Record<string, unknown> } | null;
   directory: string | null;
   artifacts: { name: string; path: string; role: string; contract_id: string; size_bytes: number }[];
-  generation: string | null; stop_reason: string | null; error: { type: string; message: string } | null;
+  generation: string | null; stop_reason: string | null; error: string | null;
 };
 
 export type LogicRow = {

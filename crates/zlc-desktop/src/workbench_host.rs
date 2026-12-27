@@ -413,7 +413,7 @@ impl Builtin {
         match event {
             HostEvent::Failed { instance, reason } => vec![Event::Failed { instance, error: reason }],
             HostEvent::Displaced { instance, reason } => vec![Event::Displaced { instance, error: reason }],
-            HostEvent::Followed { instance, order, run } => vec![Event::Followed { instance, order, hosted: run }],
+            HostEvent::Followed { instance, order, run, of } => vec![Event::Followed { instance, order, hosted: run, of }],
             HostEvent::RunReady { .. } => vec![Event::RunReady { run: ours }],
             HostEvent::RunProgress { message, current, total, .. } => vec![Event::RunProgress { run: ours, message, current, total }],
             HostEvent::RunFinished { run, outcome, error, generation, .. } => {

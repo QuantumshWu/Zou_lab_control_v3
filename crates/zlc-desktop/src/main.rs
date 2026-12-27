@@ -510,6 +510,13 @@ fn viewer_states(viewers: &BTreeMap<u32, Viewer>) -> Vec<(String, &Value)> {
     viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect()
 }
 
+/// The live board and that of each Figure Viewer the operator has, with their nodes.
+fn boards<'a>(accepted: &'a Value, own: &'a zlc_workbench::Workbench, viewers: &'a BTreeMap<u32, Viewer>) -> Vec<remote::Board<'a>> {
+    std::iter::once(remote::Board { window: None, nodes: Some(own), state: accepted })
+        .chain(viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| remote::Board { window: Some(windows::Kind::FigureViewer(*number).key()),
+            nodes: viewer.logic.as_ref().map(viewer_logic::Logic::workbench), state: &viewer.state })).collect()
+}
+
 /// get_state windows: the windows the operator has, in the order they were made.
 fn listed_windows(windows: &windows::Windows, viewers: &BTreeMap<u32, Viewer>) -> Value {
     let mut rows = windows.describe();
@@ -2047,9 +2054,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         "wait" => {
-                            // As the state now stands: a node just started is not one at rest.
+                            // What the panels publish, as they are now.
                             build_live(&presentation.take_stale(), &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
-                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), &runtime) {
+                            match remote::waiter(&call, &boards(&accepted, &workbench, &viewers), &runtime) {
                                 Ok(waiter) => waiters.push(waiter),
                                 Err(error) => answer(Err(error)),
                             }
@@ -2520,7 +2527,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Later(why) | Never(why) => { let _ = asked.call.reply.send(Err(why)); }
             }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now(), &rests); }
+        if !waiters.is_empty() {
+            let boards = boards(&accepted, &workbench, &viewers);
+            remote::check_waiters(&boards, &remote::known(&boards, &rests), &runtime, &mut waiters, std::time::Instant::now());
+        }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {

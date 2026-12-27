@@ -816,6 +816,8 @@ struct Run {
 }
 impl Run {
     fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() }
+    /// It is of what was owed as somebody asked: begun after the last start there was, and of no acquisition before the newest.
+    fn follows(&self, then: &Moment) -> bool { self.record.begun > then.started && self.record.acquired >= then.acquired }
     /// It is over, and has published nothing of a signal it declared.
     fn came_to_nothing(&self, signal: &str) -> bool { self.sealed && self.signals[signal].latest.is_none() }
     /// What stands of a signal it declared, by itself.
@@ -852,6 +854,26 @@ pub enum Stale {
     /// maker was given since. What was made before, of whatever it was, stands.
     Sourceless { signal: Arc<str>, source: Arc<str> },
 }
+/// What whoever asks of what is to come knows of it, and the Runtime does not.
+#[derive(Clone, Copy, Default)]
+pub struct Outlook<'a> {
+    /// What runs that were asked for, and wait to be started (`Runtime::starting`), are to publish.
+    pub asked: &'a [Arc<str>],
+    /// What panels make as they draw, each with the signal its panel shows: it is that of which one never made comes.
+    pub made: &'a [(Arc<str>, Arc<str>)],
+    /// Signals nothing more comes of though it is to be made: who makes it is held up. Each with why.
+    pub held: &'a [(Arc<str>, String)],
+}
+/// How far who has seen a signal up to something is with what there was of it as it asked ([`Runtime::reach`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reach {
+    /// It has seen all that stood, or was owed, or something later.
+    All,
+    /// It has not, and there is more, or more comes.
+    Behind,
+    /// What was owed came to nothing: what stands, if anything does, is of before.
+    Nothing,
+}
 /// What somebody has seen of a signal: which publication, and when that was acquired (`RunRecord::acquired`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Seen { pub key: PublicationKey, acquired: u64 }
@@ -884,9 +906,13 @@ fn along<'a>(signal: &'a str, of: impl Fn(&'a str) -> Option<&'a Arc<str>>) -> i
     let mut passed = HashSet::new();
     std::iter::successors(Some(signal), move |signal| Some(&**of(signal)?)).take_while(move |signal| passed.insert(*signal))
 }
-/// A signal, and by who makes them anew, what it is made of.
-fn made_of<'a>(state: &'a State, signal: &'a str) -> impl Iterator<Item=&'a str> {
-    along(signal, |signal| Some(Maker::of(state, signal)?.source()))
+/// A signal, and by who makes them anew, what it is made of; of one never made its panel says it (`Outlook::made`).
+fn made_of<'a>(state: &'a State, signal: &'a str, made: &'a [(Arc<str>, Arc<str>)]) -> impl Iterator<Item=&'a str> {
+    along(signal, move |signal| Maker::of(state, signal).map(|maker| maker.source()).or_else(|| unmade(state, signal, made)))
+}
+/// What the panel shows that is yet to make `signal` for the first time.
+fn unmade<'a>(state: &State, signal: &str, made: &'a [(Arc<str>, Arc<str>)]) -> Option<&'a Arc<str>> {
+    made.iter().find(|(of, _)| **of == *signal).filter(|_| holds(state, signal).is_none()).map(|(_, shows)| shows)
 }
 /// What a signal is of, and, where nobody makes it anew, the one run of that it stays of (a processor at rest).
 fn is_of<'a>(state: &'a State, signal: &str) -> Option<(&'a Arc<str>, Option<GenerationId>)> {
@@ -895,16 +921,20 @@ fn is_of<'a>(state: &'a State, signal: &str) -> Option<(&'a Arc<str>, Option<Gen
     Some((&of.signal, Some(of.generation?)))
 }
 /// [`Runtime::standing`], from the signal that is made of none on. A run that ended with nothing published replaces
-/// nothing that was derived of the one before. `still`: those of which nothing more comes.
-fn standing(state: &State, signal: &str, still: &[Arc<str>]) -> Standing {
-    let chain: Vec<&str> = made_of(state, signal).collect();
-    chain.into_iter().rev().fold(Standing::Settled, |source, signal| if still.iter().any(|of| **of == *signal) { Standing::Settled } else { stands(state, signal, source) })
+/// nothing that was derived of the one before.
+fn standing(state: &State, signal: &str, outlook: Outlook) -> Standing {
+    let chain: Vec<&str> = made_of(state, signal, outlook.made).collect();
+    chain.into_iter().rev().fold(Standing::Settled, |source, signal| {
+        if outlook.held.iter().any(|(of, _)| **of == *signal) { Standing::Settled }
+            else if outlook.asked.iter().any(|of| **of == *signal) { Standing::Owed }
+            else { stands(state, signal, source) }
+    })
 }
 /// What stands of `signal`, `source` being how the one it is made of stands.
 fn stands(state: &State, signal: &str, source: Standing) -> Standing {
     if state.starting.values().any(|signals| signals.iter().any(|name| **name == *signal)) { return Standing::Owed; }
     let own = || holds(state, signal).map_or(Standing::Settled, |run| run.standing(signal));
-    let Some(maker) = Maker::of(state, signal) else { return own() };
+    let Some(maker) = Maker::of(state, signal) else { return if source == Standing::Settled { own() } else { Standing::Owed } };
     if source == Standing::Owed { return Standing::Owed; }
     match maker {
         Maker::Derived(run, of) => {
@@ -1721,24 +1751,28 @@ impl Runtime {
     /// Whether there is more to come of what stands of a signal, from the start of a run of it on (`starting`). What is
     /// made of another one, run for run, is made again of every run of that: it stands as that does until it is of the last
     /// of it.
-    pub fn standing(&self, signal: &str) -> Standing { self.standing_while(signal, &[]) }
+    pub fn standing(&self, signal: &str) -> Standing { self.standing_while(signal, Outlook::default()) }
 
-    /// `standing`, while of `still`, that it may be made of, nothing more comes: what stands of those is their last.
-    pub fn standing_while(&self, signal: &str, still: &[Arc<str>]) -> Standing { standing(&self.inner.state.lock().unwrap(), signal, still) }
+    /// `standing`, with what the asker knows of what is to come.
+    pub fn standing_while(&self, signal: &str, outlook: Outlook) -> Standing { standing(&self.inner.state.lock().unwrap(), signal, outlook) }
 
-    /// What `signal` is made of, itself first, that is made anew only as its panel draws: of the picture (a fit), or what
-    /// nobody takes the runs of its source for any more (a region, from when they are laid out otherwise until it is drawn).
-    pub fn drawn(&self, signal: &str) -> Vec<Arc<str>> {
+    /// What `signal` is made of, itself first, that is made anew only as its panel draws: of the picture (a fit), what
+    /// nobody takes the runs of its source for any more (a region, from when they are laid out otherwise until it is drawn),
+    /// or what was never made (`Outlook::made`).
+    pub fn drawn(&self, signal: &str, made: &[(Arc<str>, Arc<str>)]) -> Vec<Arc<str>> {
         let state = self.inner.state.lock().unwrap();
-        made_of(&state, signal).filter(|signal| matches!(Maker::of(&state, signal), Some(Maker::Derived(_, of)) if of.following(&state).is_none()))
-            .map(Into::into).collect()
+        made_of(&state, signal, made).filter(|signal| match Maker::of(&state, signal) {
+            Some(Maker::Derived(_, of)) => of.following(&state).is_none(),
+            Some(Maker::Follower(..)) => false,
+            None => unmade(&state, signal, made).is_some(),
+        }).map(Into::into).collect()
     }
 
     /// Which signal it is that `signal` is owed for (`Standing::Owed`), itself or one it is made of, and what that one is
     /// made of; a run of its own is made of none.
     pub fn awaited(&self, signal: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
         let state = self.inner.state.lock().unwrap();
-        let of = made_of(&state, signal).take_while(|signal| standing(&state, signal, &[]) == Standing::Owed).last()?;
+        let of = made_of(&state, signal, &[]).take_while(|signal| standing(&state, signal, Outlook::default()) == Standing::Owed).last()?;
         Some((of.into(), Maker::of(&state, of).map(|maker| maker.source().clone())))
     }
 
@@ -1750,41 +1784,59 @@ impl Runtime {
         along(signal, |signal| Some(is_of(&state, signal)?.0)).map_while(stands).find_map(|(signal, run)| {
             if run.passed_over || run.came_to_nothing(signal) { return Some(Stale::Unpublished(signal.into())); }
             let (source, of) = is_of(&state, signal)?;
-            let (now, owed) = (holds(&state, source), standing(&state, source, &[]) == Standing::Owed);
+            let (now, owed) = (holds(&state, source), standing(&state, source, Outlook::default()) == Standing::Owed);
             if now.is_none() && !owed { return Some(Stale::Sourceless { signal: signal.into(), source: source.clone() }); }
             let other = owed || now.is_some_and(|now| Some(now.token.id) != of && !now.came_to_nothing(source));
             (of.is_some() && other).then(|| Stale::Left { signal: signal.into(), source: source.clone() })
         })
     }
 
-    /// What there is of a signal, for who asks for it now (`behind`).
-    pub fn moment(&self, signal: &str) -> Moment {
-        let state = self.inner.state.lock().unwrap();
-        let of: Vec<&str> = made_of(&state, signal).collect();
+    /// What there is of a signal, for who asks for it now (`reach`).
+    pub fn moment(&self, signal: &str) -> Moment { self.moment_while(signal, Outlook::default()) }
+
+    /// `moment`, with what the asker knows of what is to come. What is held up is owed all the same.
+    pub fn moment_while(&self, signal: &str, outlook: Outlook) -> Moment {
+        let (state, outlook) = (self.inner.state.lock().unwrap(), Outlook { held: &[], ..outlook });
+        let of: Vec<&str> = made_of(&state, signal, outlook.made).collect();
         let runs: Vec<(usize, &RunRecord)> = of.iter().enumerate().filter_map(|(step, signal)| Some((step, &*holds(&state, signal)?.record))).collect();
-        let starting = state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| of.contains(&&**name))).map(|(ticket, _)| *ticket);
+        let starting = state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| of.contains(&&**name))).map(|(ticket, _)| *ticket)
+            // One yet to be started begins after every number given so far.
+            .chain(outlook.asked.iter().any(|name| of.contains(&&**name)).then(|| state.next_ticket - 1));
         Moment {
-            stood: newest(&state, signal).filter(|_| standing(&state, signal, &[]) != Standing::Owed).cloned(),
+            stood: newest(&state, signal).filter(|_| standing(&state, signal, outlook) != Standing::Owed).cloned(),
             acquired: runs.iter().map(|(_, run)| run.acquired).max().unwrap_or(0),
             started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(starting).max().unwrap_or(0),
         }
     }
 
-    /// Whether who has seen a signal up to `seen` lacks something of what there was as it asked (`then`): of what stood of
-    /// it, or of what was owed. What has been started since it need not wait for.
-    pub fn behind(&self, signal: &str, seen: Option<&Seen>, then: &Moment) -> bool {
+    /// Whether who has seen a signal up to `seen` lacks something of what there was as it asked, and that is there or
+    /// comes (`Reach::Behind`).
+    pub fn behind(&self, signal: &str, seen: Option<&Seen>, then: &Moment) -> bool { self.reach(signal, seen, then, Outlook::default()) == Reach::Behind }
+
+    /// How far who has seen a signal up to `seen` is with what there was of it as it asked (`then`): what stood of it, and
+    /// what was owed. What has been started since it need not wait for.
+    pub fn reach(&self, signal: &str, seen: Option<&Seen>, then: &Moment, outlook: Outlook) -> Reach {
         let has = |key: &PublicationKey| seen.is_some_and(|seen| seen.key.generation == key.generation && seen.key.revision >= key.revision);
-        if seen.is_some_and(|seen| seen.acquired > then.acquired) || then.stood.as_ref().is_some_and(has) { return false; }
+        if seen.is_some_and(|seen| seen.acquired > then.acquired) || then.stood.as_ref().is_some_and(has) { return Reach::All; }
         let state = self.inner.state.lock().unwrap();
-        let standing = standing(&state, signal, &[]);
-        let Some((run, last)) = holds(&state, signal).and_then(|run| Some((run, &run.signals.get(signal)?.latest.as_ref()?.key))) else { return standing == Standing::Owed };
-        match standing {
+        let standing = standing(&state, signal, outlook);
+        let Some((run, last)) = holds(&state, signal).and_then(|run| Some((run, &run.signals.get(signal)?.latest.as_ref()?.key))) else {
+            return if standing == Standing::Owed { Reach::Behind } else { Reach::Nothing };
+        };
+        let more = match standing {
             // It may be owed for what was started since: its run was of all there was, and is over.
-            Standing::Owed => !(run.sealed && !run.outdated && run.record.acquired == then.acquired && run.record.begun > then.started && has(last)),
+            Standing::Owed => !(run.sealed && !run.outdated && run.follows(then) && has(last)),
             // Of a run that goes on, anything; of the one that stood, what stood.
             Standing::Open => seen.is_none_or(|seen| seen.key.generation != last.generation) || then.stood.as_ref().is_some_and(|stood| stood.generation == last.generation),
             Standing::Settled => !has(last),
-        }
+        };
+        if more { Reach::Behind } else if run.follows(then) { Reach::All } else { Reach::Nothing }
+    }
+
+    /// What who goes through the whole of `run`, a run of `signal`, has seen of it.
+    pub fn whole(&self, signal: impl Into<Arc<str>>, run: GenerationId) -> Seen {
+        let state = self.inner.state.lock().unwrap();
+        Seen { key: PublicationKey { generation: run, signal: signal.into(), revision: u64::MAX, ordinal: None }, acquired: acquired_with(&state, run) }
     }
 
     /// Acquire a group under one lock, so panels of one signal cannot mix shots
@@ -3557,6 +3609,47 @@ mod tests {
         assert_eq!(asked.map(|then|behind(&now().0,then)),[false;2],"nobody is given what the run before had");
     }
 
+    /// Of who goes through a signal's runs one after the other, the numbers of the one it is at say whether that is of all
+    /// there was as somebody asked, whether one that is comes, or whether what was owed came to nothing: whenever that is
+    /// looked at, and also where the run that was asked for has yet to be started.
+    #[test]
+    fn the_run_somebody_is_at_says_whether_it_is_of_all_there_was() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let image:Arc<str>="image".into();
+        let (names,why)=([image.clone()],[(image.clone(),"it is not drawn".to_owned())]);
+        let known=Outlook::default();
+        let (asked,held)=(Outlook {asked:&names,..known},Outlook {asked:&names,held:&why,..known});
+        let expose=|shots:u64,end:bool|run_of(&plane,&schema,"camera",&["image"],0..shots,end);
+        let reach=|at:Option<&Generation>,then:&Moment,outlook:Outlook|
+            plane.reach("image",at.map(|run|plane.whole("image",run.id())).as_ref(),then,outlook);
+        let never=plane.moment("image");
+        assert_eq!([known,asked].map(|outlook|reach(None,&never,outlook)),[Reach::Nothing,Reach::Behind]);
+        // At rest, what stands is what there is; who has yet to go through it does.
+        let first=expose(2,true);
+        let rest=plane.moment("image");
+        assert_eq!([None,Some(&first)].map(|at|reach(at,&rest,known)),[Reach::Behind,Reach::All]);
+        // Its start was accepted: the run before is not of that, whether it has begun, is refused, or is held up.
+        let then=plane.moment_while("image",asked);
+        assert_eq!([asked,held,known].map(|outlook|reach(Some(&first),&then,outlook)),[Reach::Behind,Reach::Nothing,Reach::Nothing]);
+        let starting=plane.starting([image.clone()]);
+        assert_eq!(reach(Some(&first),&then,known),Reach::Behind);
+        let next=expose(0,false);
+        drop(starting);
+        assert_eq!(reach(Some(&first),&then,known),Reach::Behind);
+        plane.commit(&next,&bundle(&schema,&["image"],0)).unwrap();
+        assert_eq!([&first,&next].map(|at|reach(Some(at),&then,known)),[Reach::Behind,Reach::All]);
+        // Who asked before that start is served by the run it had, and by any since.
+        assert_eq!([&first,&next].map(|at|reach(Some(at),&rest,known)),[Reach::All,Reach::All]);
+        plane.seal(&next,json!({})).unwrap();
+        assert_eq!([&first,&next].map(|at|reach(Some(at),&then,known)),[Reach::Behind,Reach::All]);
+        // One that begins and ends with nothing makes nobody a run: also for who asks once it is over.
+        let then=plane.moment_while("image",asked);
+        expose(0,true);
+        assert_eq!([&then,&plane.moment("image")].map(|then|reach(Some(&next),then,known)),[Reach::Nothing;2]);
+        let last=expose(1,true);
+        assert_eq!([&next,&last].map(|at|reach(Some(at),&then,known)),[Reach::Behind,Reach::All]);
+    }
+
     /// Of what is made of a signal that is acquired again and again, who asks waits for what is made of the runs there were,
     /// to its end, however far behind that is; for none that was started since. Nor is it given what was made before that
     /// was asked for anew.
@@ -3648,16 +3741,37 @@ mod tests {
         let made=plane.begin_consuming("keep",vec![Declaration {signal:"kept".into(),schema:schema.clone(),storage:Storage::Latest}],
             json!({}),"fit".into(),Some(fit.id()),Some(processor.ticket())).unwrap();
         plane.commit(&made,&bundle(&schema,&["kept"],0)).unwrap();
-        let drawn=||["image","roi","fit","kept"].map(|signal|plane.drawn(signal).iter().map(|of|of.to_string()).collect::<Vec<_>>());
+        let drawn=||["image","roi","fit","kept"].map(|signal|plane.drawn(signal,&[]).iter().map(|of|of.to_string()).collect::<Vec<_>>());
         assert_eq!(drawn(),[vec![],vec![],vec!["fit".to_owned()],vec!["fit".to_owned()]]);
         run_of(&plane,&schema,"camera",&["image"],0..1,true);
-        let still=plane.drawn("kept");
-        assert_eq!((plane.standing("kept"),plane.standing_while("kept",&still)),(Standing::Owed,Standing::Open),"it is still at what stands");
+        let held:Vec<_>=plane.drawn("kept",&[]).into_iter().map(|of|(of,"nothing is drawn".to_owned())).collect();
+        let still=Outlook {held:&held,..Outlook::default()};
+        assert_eq!((plane.standing("kept"),plane.standing_while("kept",still)),(Standing::Owed,Standing::Open),"it is still at what stands");
         plane.seal(&made,json!({})).unwrap();
         drop(taken);
-        assert_eq!((plane.standing("kept"),plane.standing_while("kept",&still)),(Standing::Owed,Standing::Settled));
+        assert_eq!((plane.standing("kept"),plane.standing_while("kept",still)),(Standing::Owed,Standing::Settled));
         drop(region);
         assert_eq!(drawn()[1],["roi"],"nobody takes the runs of its source for it any more");
+    }
+
+    /// What a panel has never made comes of what that shows, and so does what is made of it: while there is more of that to
+    /// come, and it is drawn. Once it was made, it is known who makes it, and of what.
+    #[test]
+    fn what_a_panel_has_yet_to_make_comes_with_what_it_shows() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let (made,held)=([("roi".into(),"image".into())],[("roi".into(),"the board is paused".to_owned())]);
+        let [told,paused]=[&[][..],&held[..]].map(|held|Outlook {made:&made,held,asked:&[]});
+        let processor=follow_newest(&plane,"roi");
+        processor.makes(["kept".into()]);
+        let stands=|outlook|["roi","kept"].map(|signal|plane.standing_while(signal,outlook));
+        let drawn=|made|["image","roi","kept"].map(|signal|plane.drawn(signal,made).iter().map(|of|of.to_string()).collect::<Vec<_>>());
+        assert_eq!((stands(told),drawn(&made),drawn(&[])),([Standing::Settled;2],[vec![],vec!["roi".to_owned()],vec!["roi".to_owned()]],[vec![],vec![],vec![]]));
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        assert_eq!([told,paused,Outlook::default()].map(stands),[[Standing::Owed;2],[Standing::Settled;2],[Standing::Settled;2]]);
+        let shown=plane.read_latest(&camera,"image").unwrap();
+        let roi=plane.begin_derived("panel/roi",vec![Declaration {signal:"roi".into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),shown.key(),None).unwrap();
+        plane.commit(&roi,&Bundle {parents:vec![shown],..bundle(&schema,&["roi"],0)}).unwrap();
+        assert_eq!((stands(told),stands(Outlook::default())),([Standing::Open,Standing::Owed],[Standing::Open,Standing::Owed]));
     }
 
     /// What a processor makes is not its last while the follower that hands it the runs of its source has another for it.

@@ -438,12 +438,13 @@ pub struct Wait {
     /// Wait until this signal has data newer than it has now, also of a run still to start; answered at once with
     /// reached false when no more of it comes by itself: what publishes it, or what that is made of, is at rest.
     pub signal: Option<String>,
-    /// Wait until this logic node's run is as `until` says. One that has ended otherwise, or asks the operator
-    /// something, answers at once with reached false. Refused when it has no run and none was asked for.
+    /// Wait until this logic node's run is as `until` says: the run it is to have, by a Start or by the source it
+    /// follows, else its last. One that has ended otherwise, or asks the operator something, answers at once with
+    /// reached false. Refused when it has no run and none was asked for.
     pub node: Option<String>,
     /// completed (default), ready, or request: it asks the operator.
     pub until: Option<RunMilestone>,
-    /// Only this run of the node (e.g. "calibration#2"); refused once another run is the node's.
+    /// This run of the node (e.g. "calibration#2"), whichever it has had since.
     pub run: Option<String>,
     pub timeout_seconds: Option<Timeout>,
 }
@@ -638,13 +639,13 @@ pub struct DeviceCommand {
 #[serde(deny_unknown_fields)]
 pub struct DeviceRisk { pub device: String, pub accepted: bool }
 
-/// A serial port a device's open or search found refused by its driver (get_state devices[].refused_ports).
+/// A serial port a device's open or search could not open (get_state devices[].unopened_ports).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DevicePort {
     /// Device instance id from get_state devices.
     pub device: String,
-    /// One of that device's refused_ports (COM10).
+    /// The port of one of that device's unopened_ports (COM10).
     pub port: String,
 }
 
@@ -1279,7 +1280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Connect a disconnected device to its instrument again, once its cable or power is back. apparatus.report says which settings the instrument has not kept; none is set for you."),
     command!("shut_down_devices", Empty, control, false, "Stop every run and close every device. Never refused."),
     command!("restart_serial_port", DevicePort, control, false,
-        "Restart the USB device behind a serial port this computer's device found refused by its driver (refused_ports; Windows asks to allow it), then open that device again."),
+        "Restart the USB device behind a serial port a device on this computer could not open (its unopened_ports, each with the system's words; Windows asks the operator to allow it), then open that device again. It clears a USB-serial adapter that is stuck; a program that has the port open loses it."),
     command!("read_device", ReadDevice, read, false,
         "Read an open device's fields from its instrument: what each reads, in which unit, whether it can be tuned now and why not; units reads fields in another spelling (MHz, mW). Not needed before or after tune_device."),
     command!("tune_device", TuneDevice, control, false,

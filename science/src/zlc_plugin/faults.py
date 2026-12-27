@@ -18,11 +18,11 @@ _WATCHES: list[list[dict[str, Any]]] = []
 _LOCK = threading.Lock()
 
 
-def serial_fault(port: str, fault: str, code: int | None) -> None:
-    """A serial open failed in this process: told as ``{port, fault, code}`` to every call
-    watching now, whatever thread met it."""
+def serial_fault(port: str, error: str) -> None:
+    """A serial open failed in this process: told as ``{port, error}``, ``error`` its own words, to
+    every call watching now, whatever thread met it."""
 
-    fact = {"port": str(port), "fault": str(fault), "code": code}
+    fact = {"port": str(port), "error": str(error)}
     with _LOCK:
         for met in _WATCHES:
             met.append(dict(fact))

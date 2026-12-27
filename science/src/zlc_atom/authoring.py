@@ -8,6 +8,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from zlc_data.units import resolve_unit
+from zlc_plugin import Refused
 
 
 def _typed_equal(left: object, right: object) -> bool:
@@ -213,7 +214,7 @@ class AuthoringField:
         object.__setattr__(self, "choices", choices)
 
 
-class TuneRefused(ValueError):
+class TuneRefused(Refused):
     """The instrument would not take this value, and nothing was written.
 
     A grid step it does not land on, a number that is not finite, a name

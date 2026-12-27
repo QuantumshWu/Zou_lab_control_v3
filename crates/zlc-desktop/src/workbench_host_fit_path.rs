@@ -134,7 +134,7 @@ fn a_run_the_host_begins_is_the_windows_to_its_end() {
     };
     let mut window = stage.builtin.clone();
     let mut followed = |order: u64, ours: Option<&str>| loop {
-        if let Some(Event::Followed { instance, order: given, hosted }) = next().1.pop() {
+        if let Some(Event::Followed { instance, order: given, hosted, .. }) = next().1.pop() {
             assert_eq!((instance.as_str(), given), (node.as_str(), order));
             if let Some(ours) = ours { window.adopt(ours, &instance, &hosted); }
             return hosted;
