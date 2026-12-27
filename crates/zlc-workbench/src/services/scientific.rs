@@ -135,8 +135,8 @@ fn geometry_request(operation:&str,args:&Value,read:&Reader<'_>,write:&Writer<'_
         "axis"=>{let(d,a)=geometry::find_axis(&source,args["name"].as_str().unwrap_or(""),args["what"].as_str().unwrap_or("the value"),args["verb"].as_str().unwrap_or("reduce"))?;Ok(json!({"domain":d,"axis":a.id()}))},
         "pick_target"=>{let(d,axes)=geometry::pick_target(&source,args["name"].as_str().unwrap_or(""),args["what"].as_str().unwrap_or("the value"))?;Ok(json!({"domain":d,"axes":axes.iter().map(|a|a.id()).collect::<Vec<_>>()}))},
         "pick_plan"=>{
-            let plan=geometry::pick_plan(&source,geometry::PickRequest{domain:integer(args,"domain")?,axis_ids:serde_json::from_value(args["axes"].clone()).map_err(|e|e.to_string())?,
-                indexes:integers(&args["indexes"],read)?,scalar:args["scalar"].as_bool().unwrap_or(false),domain_pick:args["domain_pick"].as_bool().unwrap_or(false)})?;
+            let Some(plan)=geometry::pick_plan(&source,geometry::PickRequest{domain:integer(args,"domain")?,axis_ids:serde_json::from_value(args["axes"].clone()).map_err(|e|e.to_string())?,
+                indexes:integers(&args["indexes"],read)?,scalar:args["scalar"].as_bool().unwrap_or(false),domain_pick:args["domain_pick"].as_bool().unwrap_or(false)})? else {return Ok(Value::Null)};
             let steps=plan.steps.into_iter().map(|s|Ok(json!({"axis":s.axis,"indexes":index_array(s.indexes,write)?,"drop":s.drop}))).collect::<Result<Vec<_>>>()?;
             Ok(json!({"schema":schema_tree(&plan.schema),"take":{"steps":steps,"expand":plan.expand}}))
         }

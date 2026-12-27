@@ -57,14 +57,11 @@ def pick_target(schema, name, what):
 
 def pick_plan(schema, domain, axes, indexes, scalar, domain_pick):
     from zlc_data.selection import EmptySelection
-    try:
-        answer = call("scientific.pick_plan", schema=dataset_schema_to_tree(schema), domain=domain,
-                      axes=[axis.axis_id.value for axis in axes], indexes=np.asarray(indexes, dtype="<i8"),
-                      scalar=scalar, domain_pick=domain_pick)
-    except ValueError as error:
-        if str(error).startswith("EmptySelection:"):
-            raise EmptySelection(str(error)) from None
-        raise
+    answer = call("scientific.pick_plan", schema=dataset_schema_to_tree(schema), domain=domain,
+                  axes=[axis.axis_id.value for axis in axes], indexes=np.asarray(indexes, dtype="<i8"),
+                  scalar=scalar, domain_pick=domain_pick)
+    if answer is None:
+        raise EmptySelection("the domain stores no row of what is picked")
     take = answer["take"]
     return dataset_schema_from_tree(answer["schema"]), (
         tuple((step["axis"], step["indexes"], step["drop"]) for step in take["steps"]), take["expand"])
