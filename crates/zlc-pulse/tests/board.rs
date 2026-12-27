@@ -311,13 +311,14 @@ fn a_pulse_whose_fire_is_not_answered_plays_until_the_board_is_known_to_be_safe(
     let failed = fire().unwrap_err().message;
     assert!(failed.contains("FIRE was not answered") && failed.contains("SAFE also failed"), "{failed}");
     assert_eq!((board.playing(), line.board.status(), schedule()), (Some(true), STATUS_RUNNING, ("playing".to_owned(), None)));
+    assert!(server.streamer().is_firing(), "and so says whoever sent it to the board");
     line.fire_lost.store(false, Ordering::SeqCst);
     line.safe_lost.store(false, Ordering::SeqCst);
     let refused = fire().unwrap_err().message;
     assert!(refused.starts_with("a FIRE the board has not answered could not be followed to its end and may still play: ") && refused.contains("the board did not go safe: "), "{refused}");
     assert_eq!(line.board.status(), STATUS_RUNNING, "what is refused reaches nothing");
     board.safe().unwrap();
-    assert_eq!((board.playing(), line.board.status()), (Some(false), 0));
+    assert_eq!((board.playing(), line.board.status(), server.streamer().is_firing()), (Some(false), 0, false));
     let next = command_id(&fire().unwrap());
     assert_eq!((board.last_fire(), schedule()), (Some((next, Fate::Playing)), ("playing".to_owned(), Some(next.into()))));
     board.close().unwrap();

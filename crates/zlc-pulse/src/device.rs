@@ -489,7 +489,11 @@ impl PulseStreamer {
         inner.fire_started = Instant::now();
         inner.fire_acknowledged = inner.fire_started;
         inner.fire_finished = inner.fire_started;
-        let (status, _cursor) = self.command(inner, CMD_FIRE, run_repeats as u32, scan_repeats as u32, Some(&self.0.stop))?;
+        let sent = self.command(inner, CMD_FIRE, run_repeats as u32, scan_repeats as u32, Some(&self.0.stop));
+        // It plays from when it is sent until the board says that it does not: one whose answer is lost, too.
+        inner.firing = !sent.as_ref().is_ok_and(|(status, _)| status & STATUS_RUNNING == 0);
+        if inner.firing { (inner.fire_command_id, inner.terminal_status) = (inner.command_id.unwrap_or(0), STATUS_RUNNING); }
+        let (status, _cursor) = sent?;
         inner.fire_acknowledged = Instant::now();
         if status & STATUS_RUNNING == 0 || status & STATUS_ERROR != 0 {
             // What this host believes the board holds is no longer evidence.
@@ -501,9 +505,6 @@ impl PulseStreamer {
         }
         let applied = inner.applied.as_ref().expect("loaded").with_repeats(run_repeats, scan_repeats)?;
         inner.applied = Some(applied.clone());
-        inner.fire_command_id = inner.command_id.unwrap_or(0);
-        inner.firing = true;
-        inner.terminal_status = STATUS_RUNNING;
         let shared = self.clone();
         let handle = std::thread::Builder::new().name("zlc-pulse-observer".into()).spawn(move || shared.observe())
             .map_err(|error| Error::new(Kind::Runtime, format!("cannot start the pulse observer: {error}")))?;
