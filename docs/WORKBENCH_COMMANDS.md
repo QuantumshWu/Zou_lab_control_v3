@@ -21,11 +21,29 @@ A command is checked against its catalogue schema, applied, and answered with th
 settled `state`. Nothing
 blocks the turn: plugin work is a request whose completion is an event.
 
+What a command sets going (a draft's check, a Start, devices opening) goes on after it. The window's is
+answered at once, that it was taken, or why not: its state shows the rest. A client sees no more of it
+than the reply, so a client's is answered by how it came out (`outcome.rs`):
+
+| A client's command | Answered when | Its reply, or an error that says why it did not come about |
+|---|---|---|
+| `add_node`, `edit_node`, `revert_node`, `check_node` | the draft has been checked | the window's, and `issues`: what keeps it from starting |
+| `start_node` | the run has begun | `{node, run}`; of a processor, `{node, phase: "following"}` |
+| `stop_node` | the run has ended | `{node, run, state}` |
+| `stop_all` | every run has ended and every output has reported safe | `{outputs: "safe", runs: {run: state}}`; an error at once when an output did not |
+| `remove_node` | the node is gone | `{node, removed}` |
+| `apply_devices`, `close_device`, `shut_down_devices` | none is opening or closing | `{report, devices: {instance_id: state}}`: the Device Manager's line, which is the error when one failed |
+| `load_layout`, `clear_board` | the board is there and its drafts are checked | `{notes, issues: {node_id: [...]}}` |
+| `run_recipe` | its entry node's run has begun (`start: false`: as `load_layout`) | `{recipe, nodes, notes, result_panels, node, run}` |
+
+After 30 s, what still goes on is answered with the window's reply and `timed_out: true`. How the pulse
+commands are answered: `docs/PULSE_V3.md`, the MCP tools.
+
 ## 2. Identities and names
 
 - **Device instance** `instance_id`: stable identity and claim key, unique, v2's rule
   only: non-empty text with no surrounding space and no `/` (`n100_COM3`, as v2's scan
-  names it). Its commands' MCP tool names are spelled from it (PLUGIN_PROTOCOL §8).
+  names it).
   Minted from the family: `camera`, `camera2`, ... **Role**: display label, unique,
   editable (v2 `role`).
 - **Logic node** `node_id`: minted once from the type, never changed: `occupancy`,
@@ -54,37 +72,44 @@ and keeps what only its window needs to draw it under one key, `form`: controls 
 their choices, units and limits, a picker's tree, an editor's model
 (`zlc_core::rows::FORM`). Each fact stands in one of the two. Pages are sent both.
 
-`get_state` tells the rows without their forms. A row named in the request (`node`,
-`device`, `panel`) is told whole, alone or beside the `sections` named with it; a panel a
-layout or a recipe has just loaded is its `board` entry alone until it is first drawn. Its
-sections (`zlc_bus::catalog::StateSection`; another name is refused with their list):
+`get_state` tells the more, the nearer it is asked, so that no reply is longer than a client
+shows its model:
 
-- what the instrument is and does, told when none is named: `workspace`, `apparatus`,
-  `devices`, `logic`, `board`, `panels`, `signals`, `acquisition`, `pulse` (the board and
-  what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers`,
-  `windows`, `share`, `stop_all`, `diagnostics`;
-- what could be added to it, told only when named: `device_types`, `node_types`,
-  `plot_kinds` (`list_plugins` and `plot_catalog` say more of them).
+- nothing named: every section, and in it a line for each device, logic node and panel, what
+  it is and how it stands (`remote.rs` `Things::line`; a value that says nothing -- none, no,
+  an empty list -- is left out);
+- `sections` named: those, with all their rows say but their forms;
+- a row named (`node`, `device`, `panel`): that row whole, alone or beside the sections.
+
+To a client a panel is one row, what the board says of it and what its drawing says, in the
+board's order, and `board` is what is not one panel's. Until it is first drawn (a layout, a
+recipe or a run has just added it) the list has what the board says of it, and a call that names
+it is answered once it has been drawn. The sections (`zlc_bus::catalog::StateSection`; another name is refused with their
+list): `workspace`, `apparatus`, `devices`, `logic`, `board`, `panels`, `pulse` (the board and
+what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers` (`[{window,
+document, panels, logic}]`), `windows`, `share`, `stop_all`, `diagnostics`. Signals are
+`list_signals`', a line each or the one named whole. What could be added to the instrument
+(`device_types`, `node_types` and `plot_kinds`, which the pages' choosers list) is no state of it:
+`list_plugins` and `plot_catalog` tell it.
 
 Runs are no section: a node's row has its latest, `list_runs` and `get_run` the rest (§3.6).
 
 Documents, as v2 had windows: `document`/`panels`/`signals` are the live board's
 (panel ids `panel-<n>`; signals of the apparatus only), and each opened Figure is a
 document of its own in its own Figure Viewer window (v2 opened one per Figure):
-`viewers: [{window, document {path, title, record}, panels, board, signals, logic, data}]`,
+`viewer: {document {path, title, record}, panels, board, signals, logic, data}`,
 window `figure-viewer-<n>`, panel ids `figure-<n>-<k>`, and as `signals` the opened
 archive's datasets (`@figure/<k>/<dataset name>`) and its panels' outputs (the record is the
 page's: a client reads the file's with `read_file`, and `open_recorded_pulse` reads what it needs
 itself, its `key` wanted only where the runs played several pulses). `open {path}`
 opens the Figure in a new window; `open {path, window}` replaces that window's Figure
-(as its File field does); the live board, its camera and its runs go on. A command
-naming a `figure-<n>-<k>` panel, or `add_panel` of a viewer's signal, acts on that
-viewer; a panel cannot be bound to another document's signal. A viewer also runs
-processors on its data: `add_node {type_id, source_signal}`, `edit_node`, `start_node`,
-`stop_node`, `remove_node` from its window (or naming a node `figure-<n>-<type>`) act on
-that viewer's own workbench, whose rows are its `logic` and whose offered types are the
-processors whose declaration needs no device, file or workspace resource (its window's Add
-list; `add_node` from a remote client is the live board's). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
+(as its File field does); the live board, its camera and its runs go on. What a command
+names says whose it is: one naming a viewer's panel (`figure-<n>-<k>`) or node
+(`figure-<n>-<type>`) is that viewer's, whichever command, and so is an `add_panel` or
+`add_node` of its signal; a panel cannot be bound to another document's signal. A viewer's
+nodes are processors on its data, in a workbench of its own, whose rows are its `logic` and
+whose offered types are the processors whose declaration needs no device, file or workspace
+resource (its window's Add list). Their outputs (`@logic/figure-<n>-<type>/<output>`) are that viewer's
 `signals`; closing the window, or opening another Figure in it, removes the nodes and
 their signals. A run there is of the data that stands: started while a processor its source
 comes through is at work, it waits for that one, and then for what a panel makes of its
@@ -112,9 +137,13 @@ closes the experiment. Each page is sent only the sections its view reads (TaskC
 the live board and the workbench; Devices: the workbench; a FigureViewer: its `viewer`;
 PulseGUI: `pulse`; a device's windows: `devices`) and its own plot fronts; each numbers
 its commands from its own base (`?base=`, a multiple of 1e12 per window made).
+While a point review is open it alone takes input and stays in front (v2's application modal dialog); a window
+takes none while its own file dialog is up.
 `show_window {window}` brings one forward and answers once it is on screen (a window just made:
 once its page has drawn its first whole state; an error if it closes or is hidden first); `close_window {window}` closes one as its ×
-does (a Figure Viewer drops its Figure; a control or PulseGUI hides; a log ends); `save_image {path?, window?}` captures the
+does (a Figure Viewer drops its Figure; a control or PulseGUI hides; a log ends; a device's editor ends with its draft;
+a point review is rejected, which stops its run), Devices and TaskConsole excepted: they close with the program, which a client
+asks by `close_experiment`; `save_image {path?, window?}` captures the
 named window (the asking window, a remote client's default TaskConsole).
 
 ### 3.1 `workspace`
@@ -158,7 +187,7 @@ What could be added stands in sections of its own, for the choosers that offer i
  "error": null | "text",
  "claimed_by": [{"node_id": "camera_measurement", "run": "camera_measurement#2", "protected_fields": ["exposure"]}],
  "physical_outputs": [{"name": "mot_coils", "class": "coil"}],
- "commands": ["mot_camera__snap"],                 // its catalogue entries (PLUGIN_PROTOCOL §8)
+ "commands": ["editor_open", "editor_send"],       // its own, while it is open: device_command runs one, device_query says what each does and takes
  "device_info": {...} | null,                      // what the open device says of itself: maker, model, serial number, firmware
  "fields": [TunableField...] | null,               // live Device Control, once read (§3.7)
  "form": {"controls": [Control...],                // its settings page: `parameters` as fields
@@ -316,9 +345,9 @@ run: …`, `waiting for A, B`, `restart queued: …`, suffix ` · edited`.
 {"panels": [{"panel": "panel-1", "title": null, "name": "Camera measurement/frames", "interval_ms": 100,
              "overlay_signal": "@logic/occupancy/occupied",
              "published_outputs": {"amplitude": true, "center": false},
-             "outputs": [{"name": "amplitude", "label": "amplitude", "signal": "@logic/panel-1/amplitude", "shape": "(1) × (1) × (1)", "published": true},
-                         {"name": "center", "label": "center", "signal": "@logic/panel-1/center", "shape": null, "published": false}],
-             "form": {"signal_tree": [...], "overlay_tree": [...]}}],   // Setting's Signal and Overlay pickers
+             "form": {"signal_tree": [...], "overlay_tree": [...],   // Setting's Signal and Overlay pickers
+                      "outputs": [{"name": "amplitude", "label": "A", "signal": "@logic/panel-1/amplitude", "shape": "(1) × (1) × (1)", "live": true, "published": true},
+                                  {"name": "center", "label": "x0", "signal": "@logic/panel-1/center", "shape": null, "live": false, "published": false}]}}],
  "paused": false, "selectors": false,
  "active_task": "seamless_scan" | null,
  "frozen": {"panel-3": "Seamless scan is running: this panel's source and fates are fixed until it stops"}}
@@ -350,7 +379,8 @@ semantic/source/overlay edits; display parameters stay editable (v2 §4.5).
 
 ### 3.6 Runs
 A node's row carries its current or last run (`RunRow`). `list_runs` answers this session's,
-newest first; a diagnostics archive's `state.json` has the newest 50 (`runs`).
+of the experiment's nodes and of every Figure Viewer's, newest first; a diagnostics archive's
+`state.json` has the experiment's (`runs`).
 
 ### 3.7 Controls
 Device parameters, node fields, simulation settings and request fields use the panel
@@ -364,8 +394,10 @@ is off: kept, not validated); `"problem"` (this field's own admission note);
 
 ## 4. Commands (catalogue additions)
 
-Every command is a `zlc_bus::catalog` entry: same schema for the window and MCP.
-`Access` is `read` (offered to a read-only MCP client too, §5) or `control`. The result is the settled state's
+Every command is a `zlc_bus::catalog` entry: same schema for the window and an AI client.
+A client's that names a `panel`, a `node` or a `device` nobody has is refused before it is
+queued, in one way whatever the command (`remote::named`).
+`Access` is `read` (all that a client that may only look can call, §5) or `control`. The result is the settled state's
 affected rows plus the named fields; `accepted` means the command was applied, a later
 plugin event changes `state` again (use `wait`). A result is an object (a device command's:
 PLUGIN_PROTOCOL §8).
@@ -373,12 +405,13 @@ PLUGIN_PROTOCOL §8).
 ### 4.1 Queries (`read`, answered without the work queue)
 | Command | Parameters | Result |
 |---|---|---|
-| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, what the instrument is and does |
-| `list_plugins` | `type_id?` | full type descriptors (PLUGIN_PROTOCOL §2) |
+| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, a line for each thing |
+| `list_signals` | `signal?` | `{signals}`: each one's name, shape, unit, whether it has data and whether its run is over; the one named, whole (its axes, its newest publication, how many are kept) |
+| `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
-| `list_runs` | `node?`, `limit?` | `{runs: RunRow[]}` |
-| `get_run` | `run` | `RunRow` + `start` (start.json) + `record` (run.json) |
+| `list_runs` | `node?`, `limit?` | `{runs}`, those going on and the last 50 that ended (of the experiment, and of each Figure Viewer): of each, `run`, `state`, when it started and ended, and its error's message |
+| `get_run` | `run` | `RunRow` + `record`: the run.json in its folder, until it has ended its start.json |
 | `read_layout` | `path` | what `load_layout` would produce (nodes, panels, notes), changing nothing |
 | `list_recipes` | `name?` | `{recipes: [...]}`, each v2 `zlc.experiment-recipe`'s name, title, description and requirements, or the one named with its defaults: the workbench's bundled recipes (`crates/zlc-workbench/recipes`, v2's trap_lifetime), a workspace `recipes/` one of the same name replacing it |
 
@@ -403,7 +436,8 @@ PLUGIN_PROTOCOL §8).
 | `tune_device` | `device`, `field`, `value`, `unit?` | control | Device Control Apply of one field (`value` in `unit`, else the field's own); the reply holds the readback in that unit, and the field's row, where it is read in that unit, shows it with the reply. What else the tune moved (a limit, a coupled field) follows once the device has said it. Refused when protected by a claim, or claimed and not `live_write`, or claimed without the operator's risk acceptance; a claimed device whose fields nobody has read is asked for them first, as only it says which are live-safe and coupled. So nothing has to be read before a tune, nor again after it. |
 | `accept_device_risk` | `device`, `accepted` | control | Device Control's Accept risk: allow tuning unprotected live-safe fields of a device a run claims (bound to that claim). |
 | `publish_device` | `device`, `published` | control | Remote on (v2's switch): hand an open device to the other bench computers, or take it back. Refused for a device a run holds and for a `remote.device` row (a relay loop). Shut down withdraws first. |
-| `<instance>__<command>` | the command's fields | the declared `read_only`, else control | Device commands (PLUGIN_PROTOCOL §8); entries appear while the instance is open. |
+| `device_query` | `device`, `command?`, `arguments?` | read | Without `command`: the open device's own commands (PLUGIN_PROTOCOL §8), `{device, commands: [{command, summary, reads?, arguments?}]}`, answered at once. With one that is declared `read_only`: what the device answers. |
+| `device_command` | `device`, `command`, `arguments?` | control | Run one of an open device's own commands (a stage's `home`, an SLM's `editor_send`): Device Control's buttons and the editors' windows send these too. A file it names is the workspace's when relative. Refused when the device has no such command (naming those it has), for an argument it does not take, for a published device, and while anyone uses the device when it is declared `drives`. |
 
 ### 4.3 Logic (v2 Task Console rows and editors)
 | Command | Parameters | Access | v2 action → effect |
@@ -413,10 +447,10 @@ PLUGIN_PROTOCOL §8).
 | `edit_node` | `node`, `values?` (partial), `source_signal?`, `device_keys?` (partial), `artifact_inputs?` (partial), `auto_preview?`, `expected_draft_revision?` | control | Edit fields / connect a source / pick devices / choose files / auto-preview. Each value is checked against its field first (unknown field or invalid value: refused); completeness and cross-field admission become `issues`. Allowed while running: the run keeps its configuration, the row shows `edited`. |
 | `check_node` | `node` | control | Validate / Refresh files: re-reads the chosen files and re-runs admission. |
 | `revert_node` | `node` | control | Revert: the draft becomes the running configuration again. |
-| `start_node` | `node`, `expected_draft_revision?` | control | Start, or Restart when running: admission (`issues` empty, devices open and unclaimed by other kinds of lease); claims; a Task gets its run directory and `start.json`; `run.start` to the instance, a measurement's or task's carrying the bench at Start (`apparatus`). A processor follows its source until Stop: it runs on every run of that source from its first event, the one that stands first, and the source need not have published yet. With `auto_preview`, declared previews get panels when their signals first publish. |
+| `start_node` | `node`, `expected_draft_revision?` | control | Start, or Restart when running: admission (`issues` empty, devices open and unclaimed by other kinds of lease, and, of a node that plays for its shots, everything its source comes through running or the acquisition it starts itself); claims; a Task gets its run directory and `start.json`; `run.start` to the instance, a measurement's or task's carrying the bench at Start (`apparatus`). A processor follows its source until Stop: it runs on every run of that source from its first event, the one that stands first, and the source need not have published yet. With `auto_preview`, declared previews get panels when their signals first publish. |
 | `stop_node` | `node` | control | Stop: cancels a following processor, a waiting start and an operator request; the run drains, seals, writes `run.json`; claims release at terminal. Never refused. |
 | `remove_node` | `node` | control | Remove: a running node is stopped and removed at its terminal (`phase: removing`). |
-| `answer_request` | `node`, `request`, `response` (object, or null to cancel = Stop) | control | Operator input (`point-selection`, `manual-axis`, any kind a type declares): refused unless `request` is current; a `manual-axis` (a hand moves the knob) is answered only at the window, a client may only cancel it (v2). A request made after Stop is answered as the Stop and never shown. A `point-selection` payload names `output_name` (the image), `points` (`[id, label, x, y]`, x/y on the image's axes) and `confirm_label`; its answer is `{excluded_point_ids}`. The window reviews it in its own window (`review:<node>`, titled with the request, the other windows waiting) on `review-<node>`, an Image panel held on the image's read with the candidates drawn as the review marks them (window commands `open_point_review {node, request}`, `point_review_state {panel, excluded, selected}`, `close_point_review {node}`; closing the window answers null). |
+| `answer_request` | `node`, `request`, `response` (object, or null to cancel = Stop) | control | Operator input (`point-selection`, `manual-axis`, any kind a type declares): refused unless `request` is current; a `manual-axis` (a hand moves the knob) is answered only at the window, a client may only cancel it (v2). A request made after Stop is answered as the Stop and never shown. A `point-selection` payload names `output_name` (the image), `points` (`[id, label, x, y]`, x/y on the image's axes) and `confirm_label`; its answer is `{excluded_point_ids}`. The window reviews it in its own window (`review:<node>`, titled with the request, the other windows waiting) on `review-<node>`, an Image panel held on the image's read with the candidates drawn as the review marks them (window command `point_review_state {panel, excluded, selected}`; closing the window answers null). The host opens both with the request and closes them once it is answered or the run is over; without windows there is the panel alone. |
 
 ### 4.4 Board and layout (v2 Task Console board)
 | Command | Parameters | Access | v2 action → effect |
@@ -425,19 +459,17 @@ PLUGIN_PROTOCOL §8).
 | `rename_panel` | `panel`, `title` (null = automatic) | control | Panel name. |
 | `set_panel_interval` | `panel`, `interval_ms` | control | Update interval (100/200/400/800). |
 | `set_panel_overlay` | `panel`, `signal` (one of its entry's `form.overlay_tree`; null/"" = none) | control | v2 Overlay; refused for a Task-frozen panel. |
-| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes; refused for a frozen panel. |
+| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes, of those it makes (its `form.outputs`); refused for a frozen panel, and for a Figure Viewer's, which publishes all it makes, to that window alone. |
 | `set_board` | `paused?`, `selectors?` | control | Pause live display; selectors (plot gestures) on/off. |
 | `save_layout` | `path?` | control | Save layout (`zlc.console-board`, §7.1). Only stopped drafts are written. |
-| `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (`replaced: false`, `waiting_for`; v2 _replace_board). |
+| `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (the window is told `replaced: false`, `waiting_for`; v2 _replace_board). |
 | `clear_board` | `stop_running?` | control | Clear: same rule, empty board. |
-| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, each once the one before it has started (one that does not start ends the recipe, with a note), their runs acting for the client that ran it; the reply names the new panel ids. |
+| `run_recipe` | `name`, `parameters?`, `start?` (default true) | control | v2 `lab_run_recipe`: loads the recipe's layout with its parameters (refused while anything runs), starts followers then the entry node, each once the one before it has started (one that does not start ends the recipe, with a note), their runs acting for the client that ran it. |
 
 `path?` may be omitted only by the window (file dialog). Existing panel commands keep
 their schema except that `add_panel`'s `signal` is optional (v2 adds a blank panel whose
 signal is chosen in its Setting); `configure` is refused for the semantic part of a
-`board.frozen` panel. `start_camera`/`stop_camera` are aliases: they put the Virtual MOT
-camera in the apparatus (device `mot_camera`), apply it, and start/stop a
-`camera_measurement` node; the node commands do the same directly.
+`board.frozen` panel.
 
 Panel Edit (v2 PanelEditorView: an exact revision held still to edit, fit and save):
 `edit_panel {panel}` opens the board panel's Edit, `edit-<panel>`, a panel of the live
@@ -467,31 +499,45 @@ asks as the Edit page does, Overwrite sending `save_as {path, overwrite: true}`.
 without `overwrite: true` is refused naming every file there.
 
 ### 4.5 `wait` (extended)
-`wait {node, until: "ready" | "terminal" | "request", timeout_seconds}` answers when
-that node's run reaches it (immediately if it already has) with its `RunRow`; a run
-that ends before `ready` answers too. `produced`/`panel` waits are unchanged. A wait is on
-the board that has the panel and node it names, the live one or a Figure Viewer's, and is
-refused when none has them.
+`wait {node, until: "completed" | "ready" | "request", timeout_seconds}` answers when
+that node's run reaches it (immediately if it already has) with its `RunRow`, and with
+`reached` false once it has ended otherwise or asks the operator. `wait {signal}` answers when the signal has data newer
+than when it was asked, of a run still to start too; once none comes by itself -- the node that publishes it, or
+what that or a panel makes it of, is at rest -- it answers with `reached` false and that node's run. So it does when
+a panel is to make it as it draws and draws nothing (a paused board); the reply's `note` says which. A wait is on
+the board that has the node it names, the live one or a Figure Viewer's, and is refused when none has it.
+
+A read is not waited for: `read_signal`, and what a client reads of a panel (`get_panel_image`, `get_fit`, `save`), is
+answered once it can be of all there was of its signal as it was asked (`Runtime::moment`, `Runtime::behind`): the panel
+has drawn that. It is what stood of the signal then; or, where something was owed (`Runtime::standing`), that: the first
+of a run that had been started, by its own Start or by that of what it is made of; and what a processor or a panel had
+still to make of what there was, a fit's parameter or a region's output, to its end. What is started after a read was
+asked holds it up no more, and what is of that is given as soon as there is any. After 30 s a read is told what is
+missing and how what stands is read, and at once when a panel does not draw it (its error, a paused board). Where what
+is given is not of the last run, or may not be, the reply's `note` says why (`Runtime::stale`): the last is over with nothing
+of the signal published; or the signal, or one it is made of, is what a processor at rest made of a run of its source
+before the last; or there is nothing now to make it anew of (an area cleared, an output renamed, a node removed, a
+source given that has yet to publish). A client's panel command is answered once all it makes is there: the picture, the
+fit, and the first answer of its region.
 
 ## 5. Who may change things (v2's model)
 
 - The operator at the window: everything, with no arming step (Init/Apply, tune,
   On Pulse, pulse play work as in v2).
-- MCP/AI clients: the loopback endpoint with its token and Origin check, plus v2's one
-  switch `allow_control`: on by default, off when the instrument starts with
-  `--mcp-read-only` (recorded as `control_enabled` in `mcp.json`). With it off a client
-  is offered, and may call, only the `read` commands and the device commands declared
-  `read_only`; with it on it drives the instrument as the operator does.
+- AI clients of this Windows user on this computer (the program's door, `zlc_bus::door`):
+  what the operator may do, or only the `read` commands, as the operator has it now (the Devices
+  window's `let_clients_operate {operate}`, no client's command; `--mcp-read-only` starts it off).
 - What protects a running experiment is the run's claims: owners and protected fields
   (`tune_device`, Device Control's Accept risk), and the claims check on a run's
   `pulse_*` commands.
 - A plugin crash is that device's error state (v2): the runs that claim it stop with the
   error, and `apply_devices` reopens it.
 - `stop_all` stops every run and drives every registered output safe: the pulse board's
-  SAFE and each open device's `physical_outputs` (PLUGIN_PROTOCOL §7). Never refused.
+  SAFE and each open device's `physical_outputs` (PLUGIN_PROTOCOL §7). Never refused to whoever may
+  operate.
   Every output is asked at once, off the window's turn; the state's `stop_all.state` is
   `making_safe` until each has answered, then `safe` or `not_safe` (with `failures`),
-  and the command is answered then.
+  and the command is answered then (a client's: once the runs have ended too, §1).
 
 ## 6. Plugin host interface (B ↔ A)
 
@@ -656,8 +702,7 @@ written off the turn too, and `get_run` answers the record it wrote.
 
 `crates/zlc-workbench`: the model, admission, layout/apparatus/run-directory codecs,
 the `Plugins` trait; pure Rust, tested without a window. `crates/zlc-bus`: the
-catalogue entries above, and the MCP endpoint, which also lists each open device's
-`<instance>__<command>` tools and announces changes on its `GET /mcp` event stream.
+catalogue entries above, the program's door and `zlc-mcp`, which AI clients start.
 `crates/zlc-desktop`: routes these commands to the workbench on its event loop
 (`main.rs`), drives the plugin host and forwards its facts (`workbench_host.rs`),
 and adds the state sections to every `state` message.

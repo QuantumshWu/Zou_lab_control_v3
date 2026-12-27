@@ -20,7 +20,7 @@ __pycache__/
 /crates/*/tests/gen/
 /crates/*/tests/golden/
 /crates/zlc-python/
-# What a running program writes (WebView2 profile, MCP records, Vivado state, plugin caches).
+# What a running program writes (WebView2 profile, Vivado state, plugin caches).
 /.local/
 # The engine and zlc-mcp are not in git: bin/release.json names the release, tools/fetch_engine.ps1
 # downloads it (beside the live one until it is swapped in).
@@ -28,8 +28,8 @@ __pycache__/
 /bin/ai/
 /bin/engine.next/
 /bin/engine.next.partial/
-/bin/engine.old/
-/bin/ai.old/
+/bin/engine.old*/
+/bin/ai.old*/
 # Atom Workbench is a standalone release artifact; its sources live in apps/.
 /atom_workbench.exe
 # Its figures and exports, beside it (apps/atom-workbench/desktop-native/src/files.rs `home`).

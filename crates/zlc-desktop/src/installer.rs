@@ -19,7 +19,7 @@ use tao::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
 use wry::WebContext;
 
 use crate::windows::{Kind, Setup, Windows};
-use crate::{AppEvent, frame};
+use crate::AppEvent;
 use zlc_core::process::Job;
 
 /// What the background work tells the window's turn.
@@ -772,7 +772,7 @@ pub fn run(event_loop: EventLoop<AppEvent>, context: WebContext, setup: Setup, l
                             windows.page_up(&kind)?;
                             installer.sent = 0;
                             windows.send_to(&kind, &installer.state())?;
-                            if let Some(caption) = windows.get(&kind).and_then(|shown| frame::caption(&shown.window)) { windows.send_to(&kind, &caption)?; }
+                            if let Some(caption) = windows.caption(&kind) { windows.send_to(&kind, &caption)?; }
                             installer.flush(&windows)?;
                         }
                         "window_ready" => windows.page_ready(&kind),
@@ -796,7 +796,7 @@ pub fn run(event_loop: EventLoop<AppEvent>, context: WebContext, setup: Setup, l
                     }
                 }
                 Event::UserEvent(AppEvent::InvalidMessage(error)) => return Err(format!("Invalid UI command: {error}")),
-                Event::UserEvent(AppEvent::Title { window, title }) => if let Some(shown) = windows.get(&window) { shown.window.set_title(&title); },
+                Event::UserEvent(AppEvent::Title { window, title }) => windows.set_title(&window, &title),
                 Event::UserEvent(AppEvent::Caption { window, message }) => windows.send_to(&window, &message)?,
                 Event::UserEvent(AppEvent::Activate(window)) => windows.activate(&window),
                 Event::UserEvent(AppEvent::PageLoaded(window)) => windows.loaded(&window),

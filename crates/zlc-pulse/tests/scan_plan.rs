@@ -32,7 +32,7 @@ fn a_native_segment_preserves_inner_order_host_linked_slots_and_quantized_units(
     for (actual, expected) in table.rows.iter().flatten().zip([0.000400003,0.0003,0.000500007,0.0003]) {
         assert!((actual-expected).abs()<1e-15);
     }
-    let receipt=load_sequence(&board,&sequence,&[("duration:short".into(),(200.0,"us".into()))],Some(&table)).unwrap();
+    let receipt=load_sequence(&board,&board.leave(),&sequence,&[("duration:short".into(),(200.0,"us".into()))],Some(&table)).unwrap();
     let played=receipt.get("scan").unwrap();
     let played=ScanRows {fields:played.get("fields").unwrap().as_array().unwrap().iter().map(|v|v.as_str().unwrap().into()).collect(),
         rows:played.get("rows").unwrap().as_array().unwrap().iter().map(|r|r.as_array().unwrap().iter().map(|v|v.as_f64().unwrap()).collect()).collect()};

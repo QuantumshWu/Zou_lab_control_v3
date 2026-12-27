@@ -63,7 +63,13 @@ impl Output {
             let outputs=schemas.iter().map(|(name,schema)|Declaration {signal:format!("{}{}",self.prefix,name).into(),
                 schema:schema.clone(),storage:if records {Storage::Snapshot}else{Storage::Latest}}).collect();
             self.generation=Some(match self.runtime.begin_derived(self.owner.clone(),outputs,metadata.clone(),source.key(),self.follower) {
-                Ok(token)=>token,Err(RuntimeError::SourceSuperseded)=>return Ok(false),Err(error)=>return Err(error.to_string()),
+                Ok(token)=>token,
+                Err(RuntimeError::SourceSuperseded)=>{
+                    // Another region, or another model: what stands is of the one before.
+                    if let Some(token)=self.generation.as_ref().filter(|_|self.definition!=metadata) {let _=self.runtime.outdated(token);}
+                    return Ok(false);
+                }
+                Err(error)=>return Err(error.to_string()),
             });
             self.schemas=schemas;self.records=records;self.definition=metadata.clone();
         }
@@ -197,7 +203,12 @@ impl RoiWorker {
             })();
             // A region that failed answers its source no more: its run leaves with its signals,
             // and with them its source's same-shot group (v2 withdraws a consumer that ends early).
-            if let Err(error)=&result {report(format!("{owner}: {error}"));return roi_output(&runtime,&panel,&follower);}
+            if let Err(error)=&result {
+                let said=format!("{owner}: {error}");
+                if let Some(drawing)=&drawing {drawing.failed(said.clone());}
+                report(said);
+                return roi_output(&runtime,&panel,&follower);
+            }
             output.seal();output
         }).map_err(|error|error.to_string())?;
         Ok(Self {cancel,follower:wake,worker:Some(worker)})
@@ -307,7 +318,7 @@ impl Derivations {
     }
     /// A panel's ROI reads `source`; refuse a chain of panels that reaches itself.
     fn dependency(&mut self,panel:&str,source:&str)->Result<(),String> {
-        let producer=|signal:&str|signal.strip_prefix("@logic/").and_then(|rest|rest.rsplit_once('/')).map(|(producer,_)|producer.to_owned());
+        let producer=|signal:&str|zlc_workbench::split_signal(signal).map(|(producer,_)|producer.to_owned());
         let mut next=producer(source);
         while let Some(current)=next {
             if current==panel {return Err("A derived signal cannot depend on itself".into());}
@@ -346,8 +357,7 @@ impl Derivations {
 mod tests {
     use super::*;
     use zlc_core::dataset::DataBlock;
-    use zlc_core::runtime::SignalDescription;
-    use zlc_core::schema::DomainRole;
+    use zlc_core::runtime::{SignalDescription,Standing};
     use zlc_plot::configuration::{NumericRange,RectangleRange,SelectorState,SelectorValue};
     use zlc_plot::host::fixtures::{event,image_schema,latest};
     use zlc_plot::kinds::{AxisDomain,AxisRef,PlotKind};
@@ -389,12 +399,7 @@ mod tests {
         let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
         let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
         let first=begin();shot(&first,1);
-        // The drawing it is made in is done once it has answered that shot.
-        let drawing:Drawing=Arc::new(());let held=Arc::downgrade(&drawing);
-        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),Some(drawing)).unwrap();
-        let deadline=Instant::now()+Duration::from_secs(10);
-        while held.strong_count()>0 {assert!(Instant::now()<deadline);std::thread::yield_now();}
-        assert!(runtime.signals().iter().any(|info|&*info.signal==MEAN && info.published));
+        regions.apply(region(&runtime,&first),Some(Arc::new(Mutex::new(true))),None).unwrap();
         let answer=mean(&runtime,|shot,_|shot==1);
         assert!(!answer.sealed,"its source goes on");
         shot(&first,2);runtime.seal(&first,json!({})).unwrap();
@@ -409,6 +414,58 @@ mod tests {
         assert_ne!(next.generation.id(),again.generation.id());
         runtime.seal(&second,json!({})).unwrap();
         mean(&runtime,|shot,sealed|shot==1 && sealed);
+    }
+
+    /// A job is done once its region has answered the picture it was drawn on, or could not: whoever asked for it hears why.
+    #[test]
+    fn a_job_is_done_once_its_region_has_answered_or_failed() {
+        let runtime=Runtime::new();
+        let picture=|owner:&str,signal:&str,schema:Arc<DatasetSchema>| {
+            let run=runtime.begin(owner,latest(signal,&schema),json!({})).unwrap();
+            runtime.commit(&run,&event(&schema,signal,1,Vec::new())).unwrap();
+            run
+        };
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|_|{}),Arc::new(||{}));
+        let mut made=|effect:Effect| {
+            let (tell,told)=std::sync::mpsc::channel();
+            let job=crate::science::Making::new(move|failed|{let _=tell.send(failed);});
+            regions.apply(effect,Some(Arc::new(Mutex::new(true))),Some(job)).unwrap();
+            told.recv_timeout(Duration::from_secs(10)).expect("it is done")
+        };
+        let camera=picture("camera","frames",image_schema());
+        assert_eq!(made(region(&runtime,&camera)),None);
+        assert!(runtime.signals().iter().any(|info|&*info.signal==MEAN && info.published));
+        // It is cut from a picture of another layout than it was planned for.
+        let other=picture("other","sites",zlc_plot::host::fixtures::status_schema());
+        let Effect::Roi {panel,plan,metadata,..}=region(&runtime,&camera) else {unreachable!()};
+        let source=HostRead::new(runtime.read_views(&[(other,"sites".into(),None)]).remove(0).unwrap()).unwrap();
+        let failed=made(Effect::Roi {panel,source,plan,metadata}).expect("it could not");
+        assert!(failed.starts_with("panel-1/roi: "),"{failed}");
+    }
+
+    /// A region changed just as its source starts anew is of nothing yet: what the one before it made stays on the
+    /// board, and whoever asks for the region's is told that it is still to be made, until the new run has a shot.
+    #[test]
+    fn a_region_changed_as_its_source_starts_anew_is_still_to_be_made() {
+        let runtime=Runtime::new();let schema=image_schema();
+        let begin=||runtime.begin("camera",latest("frames",&schema),json!({})).unwrap();
+        let shot=|run:&Generation,ordinal|{runtime.commit(run,&event(&schema,"frames",ordinal,Vec::new())).unwrap();};
+        let mut regions=Derivations::new(runtime.clone(),Arc::new(|said|panic!("{said}")),Arc::new(||{}));
+        let (first,allowed)=(begin(),||Some(Arc::new(Mutex::new(true))));
+        shot(&first,1);
+        regions.apply(region(&runtime,&first),allowed(),None).unwrap();
+        let before=mean(&runtime,|shot,_|shot==1);
+        let Effect::Roi {panel,source,plan,..}=region(&runtime,&first) else {unreachable!()};
+        runtime.seal(&first,json!({})).unwrap();
+        let second=begin();
+        let (tell,told)=std::sync::mpsc::channel();
+        let job=crate::science::Making::new(move|failed|{let _=tell.send(failed);});
+        regions.apply(Effect::Roi {panel,source,plan,metadata:json!({"operation":"another"})},allowed(),Some(job)).unwrap();
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)).expect("it is done"),None);
+        assert_eq!((mean(&runtime,|_,_|true).generation.id(),runtime.standing(MEAN)),(before.generation.id(),Standing::Owed));
+        shot(&second,7);
+        mean(&runtime,|shot,sealed|shot==7 && !sealed);
+        assert_eq!(runtime.standing(MEAN),Standing::Open);
     }
 
     /// A region whose source starts again in another layout derives nothing of that, and the picture waits for it no more.
@@ -483,35 +540,36 @@ mod tests {
     /// finds it. A run its panel cannot show leaves none.
     #[test]
     fn a_fit_stands_until_its_panel_has_the_next() {
+        use Standing::{Open,Owed,Settled};
         let panel=Fitted::new();
         // What stands, and whether it is the last until something begins anew.
-        let stands=||(panel.stands(),panel.runtime.settled("@logic/panel-1/center"));
+        let stands=||(panel.stands(),panel.runtime.standing("@logic/panel-1/center"));
         let first=panel.begin();
         panel.fit(&panel.shot(&first,1));
-        assert_eq!(stands(),(both(1,false),false),"its source goes on");
+        assert_eq!(stands(),(both(1,false),Open),"its source goes on");
         panel.cannot_show(&panel.shot(&first,2));
-        assert_eq!(stands(),(both(1,false),false),"one shot its panel could not show");
+        assert_eq!(stands(),(both(1,false),Open),"one shot its panel could not show");
         let (third,last)=(panel.shot(&first,3),panel.shot(&first,4));
         panel.runtime.seal(&first,json!({})).unwrap();
         panel.fit(&third);
-        assert_eq!(stands(),(both(3,false),false),"its source has ended, with a shot not answered yet");
+        assert_eq!(stands(),(both(3,false),Owed),"its source has ended, with a shot not answered yet");
         panel.fit(&last);
-        assert_eq!(stands(),(both(4,true),true));
+        assert_eq!(stands(),(both(4,true),Settled));
         // The next run, which ends after its last shot is answered: no other picture need come.
         let second=panel.begin();
-        assert_eq!(stands(),(both(4,true),false),"the one before stands until the next is made");
+        assert_eq!(stands(),(both(4,true),Owed),"the one before stands until the next is made");
         panel.fit(&panel.shot(&second,1));
         panel.runtime.seal(&second,json!({})).unwrap();
-        assert_eq!(stands(),(both(1,true),true));
+        assert_eq!(stands(),(both(1,true),Settled));
         // One whose last shot its panel cannot show ends all the same.
         let third=panel.begin();
         panel.fit(&panel.shot(&third,1));
         let last=panel.shot(&third,2);
         panel.runtime.seal(&third,json!({})).unwrap();
         panel.cannot_show(&last);
-        assert_eq!(stands(),(both(1,true),true));
+        assert_eq!(stands(),(both(1,true),Settled));
         panel.cannot_show(&panel.shot(&panel.begin(),1));
-        assert_eq!(stands(),(Vec::new(),true),"none can be made");
+        assert_eq!(stands(),(Vec::new(),Settled),"none can be made");
     }
 
     /// The board's choice of a fit's outputs holds at once, for the fit that stands: nothing has to be drawn for it. What
@@ -555,8 +613,7 @@ mod tests {
         // One that did not converge: a NaN is the same answer too.
         let none=DataBlock::new(made["roi_mean"].schema().clone(),zlc_core::OwnedBuffer::from_vec(vec![f64::NAN;made["roi_mean"].schema().value_len()]).into(),
             zlc_core::dataset::Validity::Uniform(false),None).unwrap();
-        let extent=[none.schema().domain(DomainRole::Repeat).size(),none.schema().domain(DomainRole::Point).size()];
-        let none=zlc_core::store::DatasetStore::new(none.schema().clone()).commit(vec![zlc_core::store::Placement::new([0,0],extent,none).unwrap()]).unwrap();
+        let none=Snapshot::whole(none).unwrap();
         made.insert("roi_sum".into(),none.clone());
         let shot=(read,made);
         panel.fit(&shot);

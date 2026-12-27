@@ -30,12 +30,11 @@ class PointReview {
     restore;
     confirm;
     press = null;
-    drawn;
     /** `answered`: the confirm's excluded ids, or null for Stop. */
     constructor(host, row, request, answered) {
         this.host = host;
         const payload = request.payload;
-        this.points = payload.points ?? (payload.point_ids ?? []).map(id => [id, id, NaN, NaN]);
+        this.points = payload.points ?? [];
         this.initial = new Set(payload.excluded_point_ids ?? []);
         this.excluded = new Set(this.initial);
         this.panel = `review-${row.node_id}`;
@@ -46,7 +45,7 @@ class PointReview {
         const list = element("div", "point-list");
         let widest = 0;
         for (const [id, label, x, y] of this.points) {
-            const text = Number.isFinite(x) ? `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})` : label;
+            const text = `${label}  ·  (${x.toFixed(2)}, ${y.toFixed(2)})`;
             widest = Math.max(widest, wordsWidth(text));
             const box = checkBox(text, kept => this.commit(kept ? [...this.excluded].filter(item => item !== id) : [...this.excluded, id], [...this.selected]));
             box.title = id;
@@ -89,9 +88,6 @@ class PointReview {
         this.surface.addEventListener("pointermove", event => this.move(event), { capture: true });
         this.surface.addEventListener("pointerup", event => this.up(event), { capture: true });
         this.surface.addEventListener("lostpointercapture", () => { this.press = null; this.band.hidden = true; });
-        // A request that names no points (an older plugin) is reviewed by its list alone.
-        this.drawn = Boolean(payload.points);
-        this.root.classList.toggle("listed", !this.drawn);
         this.show();
     }
     /** Each accepted state: the surface takes the review's picture once the host has drawn it. */
@@ -172,8 +168,7 @@ class PointReview {
         this.excluded = new Set(excluded);
         this.selected = new Set(selected);
         this.show();
-        if (this.drawn)
-            this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
+        this.host.send({ action: "point_review_state", panel: this.panel, excluded: [...this.excluded], selected: [...this.selected] });
     }
     show() {
         for (const [id, box] of this.boxes)
@@ -188,8 +183,8 @@ class PointReview {
     }
 }
 /** The review's window (`?window=review&node=<node>`): the run's current
- * point-selection request, reviewed until it is answered or gone; then the
- * window asks to be closed. */
+ * point-selection request. The host opens it with the request and closes it
+ * once that is answered or gone. */
 class ReviewWindow {
     ctx;
     board;
@@ -199,7 +194,6 @@ class ReviewWindow {
     windowTitle = "Point review";
     root = element("div", "window review-window");
     review = null;
-    closing = false;
     waiting = element("p", "note", "Waiting for the run's review…");
     constructor(ctx, board, node) {
         this.ctx = ctx;
@@ -210,12 +204,8 @@ class ReviewWindow {
     update(_state) {
         const row = this.ctx.latest.logic?.find(item => item.node_id === this.node);
         const request = row?.run?.request ?? null;
-        if (!row || request?.kind !== "point-selection") {
-            // Answered here, over MCP, or the run is over: the window goes.
-            if (this.review && !this.closing)
-                this.close();
+        if (!row || request?.kind !== "point-selection")
             return;
-        }
         if (this.review?.request !== request.request) {
             const view = new PointReview({ board: this.board, latest: () => this.ctx.latest, send: (command, feedback) => this.ctx.transport.send(command, feedback) }, row, request, excluded => this.answer(row, request, excluded));
             this.review = { request: request.request, view };
@@ -230,11 +220,6 @@ class ReviewWindow {
     answer(row, request, excluded) {
         this.ctx.transport.send({ action: "answer_request", node: row.node_id, request: request.request,
             response: excluded ? { excluded_point_ids: excluded } : null }, excluded ? "Continuing the run…" : "Stopping the run…");
-        this.close();
-    }
-    close() {
-        this.closing = true;
-        this.ctx.transport.send({ action: "close_point_review", node: this.node });
     }
 }
 export const reviewWindow = (board, node) => (ctx) => new ReviewWindow(ctx, board, node);

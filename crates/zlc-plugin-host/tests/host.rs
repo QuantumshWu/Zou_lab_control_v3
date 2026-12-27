@@ -65,18 +65,17 @@ fn devices_lend_frames_nodes_publish_through_claims_and_share_one_process() {
     drop(again);
     assert_eq!(host.spi("echo", "get:opened_with", json!([]), json!({}), Duration::from_secs(5)).unwrap().value, json!({"gain": 2.0}));
 
-    // Plugin commands are catalogue entries: validated, answered by the lane.
-    let commands = host.commands();
-    assert_eq!(commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(), ["echo__frame_total", "echo__tell", "echo__keep", "echo__take"]);
+    // A device's own commands: checked by their declared fields, answered by the lane.
+    let command = |name: &str, params: serde_json::Value| host.call("echo", "command", json!({"name": name, "params": params}), Duration::from_secs(10)).map(|reply| reply.value);
     // A command's file is this computer's: the host writes what the device gave, and hands it what it reads.
     let file = std::env::temp_dir().join(format!("zlc-host-files-{}", std::process::id())).join("kept.txt");
-    assert_eq!(host.command("echo__keep", &json!({"path": file, "text": "kept here"})).unwrap().value, json!(9));
+    assert_eq!(command("keep", json!({"path": file, "text": "kept here"})).unwrap(), json!(9));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept here");
-    assert_eq!(host.command("echo__take", &json!({"path": file})).unwrap().value, json!("kept here"));
+    assert_eq!(command("take", json!({"path": file})).unwrap(), json!("kept here"));
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    assert_eq!(host.command("echo__frame_total", &json!({"size": 4})).unwrap().value, json!(32));
-    assert_eq!(host.command("echo__frame_total", &json!({"size": 0})).err().unwrap().kind, ErrorKind::Invalid);
-    assert_eq!(host.command("echo__frame_total", &json!({"size": 4, "colour": 1})).err().unwrap().kind, ErrorKind::Invalid);
+    assert_eq!(command("frame_total", json!({"size": 4})).unwrap(), json!(32));
+    for wrong in [json!({"size": 0}), json!({"size": 4, "colour": 1})] { assert_eq!(command("frame_total", wrong).unwrap_err().kind, ErrorKind::Invalid); }
+    assert_eq!(command("fire", json!({})).unwrap_err().kind, ErrorKind::UnknownOp);
 
     // A draft query reads the device its draft names -- a read it lists -- and changes nothing.
     host.open("counter", "counter", json!({}), json!({})).unwrap();

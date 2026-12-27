@@ -12,7 +12,7 @@ use crate::deflate::zlib_compressed_len;
 use crate::error::{ArchiveError, ErrorKind, Result};
 use crate::json::{dumps, object_path_span, parse_metadata, py_repr_names, py_repr_str, Json, Style};
 use crate::manifest::{exact_keys, manifest_array_keys, materialize, members_of, snapshot_from_manifest, snapshot_manifest, ArchiveDataset, ReadDataset};
-use crate::npy::{bytes_scalar, read_array, NpyArray, NpySource, MAGIC};
+use crate::npy::{bytes_scalar, read_array, NpyArray, MAGIC};
 use crate::tree::stripped;
 use crate::zip::{ZipReader, ZipWriter};
 use zlc_core::acquisition;
@@ -331,10 +331,17 @@ pub fn write_figure_archive<W: Write + Seek>(stream: W, name: &str, arrays: &[(S
 /// `atomic_write_file(path, lambda stream: write_figure_archive(stream, ...))`:
 /// the archive at its resolved path, durably published.
 pub fn write_figure_file(path: &Path, name: &str, arrays: &[(String, Entry)], sections: &Json) -> Result<std::path::PathBuf> {
-    crate::durable::atomic_write_file(path, |file| {
-        write_figure_archive(std::io::BufWriter::with_capacity(1 << 20, file), name, arrays, sections)?
-            .into_inner().map_err(|error| ArchiveError::os(error.error(), None))
-    })
+    crate::durable::atomic_write_file(path, archive_into(name, arrays, sections))
+}
+
+/// [`write_figure_file`], but a file already there stays as it is, and is the error.
+pub fn write_new_figure_file(path: &Path, name: &str, arrays: &[(String, Entry)], sections: &Json) -> Result<std::path::PathBuf> {
+    crate::durable::write_new_file(path, archive_into(name, arrays, sections))
+}
+
+fn archive_into<'a>(name: &'a str, arrays: &'a [(String, Entry)], sections: &'a Json) -> impl FnOnce(std::fs::File) -> Result<std::fs::File> + 'a {
+    move |file| write_figure_archive(std::io::BufWriter::with_capacity(1 << 20, file), name, arrays, sections)?
+        .into_inner().map_err(|error| ArchiveError::os(error.error(), None))
 }
 
 // ------------------------------------------------------------- reading
@@ -437,18 +444,6 @@ fn tuple_repr(sizes: &[String]) -> String {
     match sizes.len() { 1 => format!("({},)", sizes[0]), _ => format!("({})", sizes.join(", ")) }
 }
 
-/// A plain `.npy` file `np.load` reads through `numpy.fromfile`.
-struct FileReader { file: std::fs::File }
-
-impl NpySource for FileReader {
-    fn read(&mut self, n: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        (&mut self.file).take(n as u64).read_to_end(&mut out).map_err(|error| ArchiveError::os(&error, None))?;
-        Ok(out)
-    }
-    fn is_file(&self) -> bool { true }
-}
-
 /// `read_archive(path)`: read once, returning metadata, members and the typed datasets.
 pub fn read_archive(path: &Path) -> Result<FigureArchive> {
     let mut archive = read_figure(path, true)?;
@@ -469,14 +464,10 @@ fn read_figure(path: &Path, whole: bool) -> Result<FigureArchive> {
     let mut file = std::fs::File::open(path).map_err(|error| ArchiveError::io(&error, &display))?;
     let mut magic = Vec::with_capacity(6);
     (&mut file).take(6).read_to_end(&mut magic).map_err(|error| ArchiveError::os(&error, None))?;
-    if magic.is_empty() { return Err(ArchiveError::new(ErrorKind::Eof, "No data left in file")); }
+    if magic.is_empty() { return Err(ArchiveError::new(ErrorKind::Eof, format!("{display} is empty"))); }
     file.seek(std::io::SeekFrom::Start(0)).map_err(|error| ArchiveError::os(&error, None))?;
     if !(magic.starts_with(b"PK\x03\x04") || magic.starts_with(b"PK\x05\x06")) {
-        if magic == MAGIC {
-            read_array(&mut FileReader { file })?;
-            return Err(ArchiveError::type_error("'numpy.ndarray' object does not support the context manager protocol"));
-        }
-        return Err(ArchiveError::value("This file contains pickled (object) data. If you trust the file you can load it unsafely using the `allow_pickle=` keyword argument or `pickle.load()`."));
+        return Err(ArchiveError::value(format!("{display} is not a ZLC Figure archive (.npz)")));
     }
     let mut zip = ZipReader::from_file(file)?;
     let mut zip_names: Vec<String> = zip.names().into_iter().map(str::to_owned).collect();

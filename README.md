@@ -70,10 +70,11 @@ generated EXE is not tracked in Git. See [its source and build guide](apps/atom-
   `apps\desktop\ui\dist` with the sources. HTML/CSS need no build. Root programs
   read this interface from the checkout; pull and restart to update it without
   rebuilding or downloading an exe.
-- **AI clients.** Every window action is a command on one bus, also served to MCP
-  clients on loopback with a token. `--mcp-read-only` limits them to reading. The
-  `bin\ai\zlc-mcp.exe` entry point lists the experiments running on this machine and connects
-  to one. See [the MCP tools](docs/MCP_V2_PARITY.md) and
+- **AI clients.** Every window action is a command on one bus, and an AI client on this
+  computer sends the same ones. It starts `bin\ai\zlc-mcp.exe` (`--client-config claude` or
+  `codex` prints its registration), which finds the experiment that runs by itself: no port,
+  no token. Whether AI clients may operate or only look is a switch in the Devices window. See
+  [AI clients](apps/desktop/README.md#ai-clients), [the tools](docs/MCP_V2_PARITY.md) and
   [the workbench commands](docs/WORKBENCH_COMMANDS.md).
 - **Other computers.** With Remote on, a device can be published to another
   computer's experiment, and the window can be shared read-only to browsers on the
@@ -88,9 +89,10 @@ Node/TypeScript). `tools\desktop.ps1` and `bin\scripts\experiment.bat`,
 available and build `target\` when Rust sources or build dependencies changed.
 The four root programs run the engine release in `bin\engine`, with the interface
 in `apps\desktop\ui`. Python and interface edits need no engine release.
-`bin\scripts\build_release.bat` builds the release into `bin\engine` and `bin\ai`
-and its archive, and commits `bin\release.json` (which names it) with the four
-programs; `build_release.bat --publish`, once that commit is pushed, makes the
+`bin\scripts\build_release.bat` builds the release's archive, puts it in place on
+this computer as on any lab PC (`bin\engine` and `bin\ai`; while a program runs, when
+the programs next start), and commits `bin\release.json`, which names it;
+`build_release.bat --publish`, once that commit is pushed, makes the
 GitHub release lab PCs download. The engine itself is never in git.
 
 | Folder | Contents |

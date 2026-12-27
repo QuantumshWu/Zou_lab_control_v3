@@ -113,6 +113,9 @@ export type DeviceRow = {
   };
 };
 
+/** AI clients (the `clients` section): whether they may operate or only look, and what one last changed. */
+export type Clients = { operate: boolean; last: { client: string; command: string; of: string | null; at: string } | null };
+
 /** Browser sharing (the `share` section): where browsers watch, and who asks or watches. */
 export type Share = {
   active: boolean; urls: string[]; port: number | null; error: string | null;
@@ -192,10 +195,10 @@ export type Board = {
     /** The judgement whose site rings the image is drawn with ("": none). */
     overlay_signal: string;
     /** Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open, the Overlay's the
-     * judgements of the panel's measurement (a Figure's panel has none). */
-    form: { signal_tree: TreeGroup[]; overlay_tree?: TreeGroup[] };
-    /** What the panel can publish (v2 publisher fields); `live`: its signal exists now. */
-    outputs: { name: string; label: string; signal: string; shape: string | null; live: boolean; published: boolean }[] }[];
+     * judgements of the panel's measurement (a Figure's panel has none). `outputs`: what the panel can
+     * publish (v2 publisher fields); `live`: its signal exists now. */
+    form: { signal_tree: TreeGroup[]; overlay_tree?: TreeGroup[];
+      outputs: { name: string; label: string; signal: string; shape: string | null; live: boolean; published: boolean }[] } }[];
   paused: boolean;
   selectors: boolean;
   /** The Task Console's last line (v2 ConsolePresenter._report). */

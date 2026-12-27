@@ -37,6 +37,9 @@ from zlc_data.selection import EmptySelection
 def restricted(schema: DatasetSchema, origin: Sequence[int], extent: Sequence[int]) -> DatasetSchema:
     """``schema`` over these Repeat and Point rows: the axes of the whole, cut."""
 
+    if tuple(extent) == (schema.repeat_domain.size, schema.point_domain.size):
+        return schema
+
     def cut(domain, start, size):
         if domain.axis_codes is None:
             domain = DomainSpec(domain.shape, domain.axes, tuple(range(axis.size) for axis in domain.axes))
@@ -191,8 +194,10 @@ class Accumulation:
         schemas = {name: inputs[name].canonical_schema or inputs[name].snapshot.block.schema for name in names}
         # A finite run's publications carry parts of its whole; a sealed one
         # (its whole in one publication) and a monitor's carry none here.
-        changing = bundle_axes((inputs[name].canonical_schema, inputs[name].snapshot.block.schema) for name in names
-                               if inputs[name].canonical_schema not in (None, inputs[name].snapshot.block.schema))
+        parts = [name for name in names if inputs[name].canonical_schema not in (None, inputs[name].snapshot.block.schema)]
+        #: Each publication is all of a dataset, and holds what the one before held.
+        self.whole = self.finite and not parts
+        changing = bundle_axes((inputs[name].canonical_schema, inputs[name].snapshot.block.schema) for name in parts)
         answers = typed_variables(self.rows, {name: schemas.get(name) for name in names}, changing)
         for position, answer in enumerate(answers):
             if answer["error"] is not None and answer["live"]:
@@ -225,13 +230,14 @@ class Accumulation:
         return found
 
     def _accumulator(self, step: Step) -> Accumulator:
-        """A monitor's event holds its Point rows whole, and its Repeat rows whole
+        """A finite run's groups span its publications, unless each holds all of it.  A
+        monitor's event holds its Point rows whole, and its Repeat rows whole
         unless there is one to a coordinate: only then do its groups span events."""
 
         reducible, domain = step.answer["reducible"], step.answer["group"]
         spanning = (not self.finite and domain == 0 and bool(step.row["by"])
                     and _axis(reducible, step.row["by"], "the value", "reduce")[1].size == 1)
-        if self.finite or spanning:
+        if spanning or self.finite and not self.whole:
             found = self.accumulators.get(step.position)
             if found is None:
                 found = self.accumulators[step.position] = Accumulator(step.row, reducible, domain, spanning=spanning)

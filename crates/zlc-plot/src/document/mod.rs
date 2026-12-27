@@ -72,6 +72,8 @@ pub struct Execution<R> {
     pub presented: BTreeMap<String, R>,
     /// The reads this command's new scenes were prepared from.
     pub admitted: BTreeMap<String, R>,
+    /// The read each panel was to show by this command, whether it could or not; one kept at its update interval was given none.
+    pub given: BTreeMap<String, R>,
 }
 
 pub type SessionHandle = Arc<Mutex<PlotSession>>;
@@ -98,12 +100,20 @@ pub(crate) struct PanelStatus {
     pub message: Option<String>,
     pub derivation_error: Option<String>,
     /// Queued edits the arriving data refused (and a command's own edit
-    /// refused after them).
+    /// refused after them): said until the panel is changed again ([`edit::altered`]).
     pub edit_error: Option<String>,
     /// The edits made while the panel had no read.
     pub queue: Option<Queue>,
     /// The signal, the window and the layout of the read it was last given to show, whether it could or not.
     pub given: Option<(String, i64, Arc<zlc_core::schema::DatasetSchema>)>,
+}
+
+impl PanelStatus {
+    /// It cannot show what it was given: nothing of it is still being made.
+    pub(crate) fn failed(&mut self, why: String) {
+        self.error = Some(why);
+        self.message = None;
+    }
 }
 
 /// What a panel's front shows (`panel_sources[key]`).
@@ -480,9 +490,7 @@ impl<R: DocumentRead> FigureDocument<R> {
                             .ok_or_else(|| PlotError::value(format!("invalid literal for int() with base 10: {value}"))),
                     }
                 };
-                let (offset, limit) = (integer("offset", 0)?, integer("limit", 256)?);
-                let (offset, limit) = (if offset == 0 { 0 } else { offset }, if limit == 0 { 256 } else { limit });
-                saved = lock(&handle).fit_summary(offset, limit)?;
+                saved = lock(&handle).fit_summary(integer("offset", 0)?, integer("limit", 100)?)?;
             }
             "close_panel" => {
                 let key = command.get("panel").and_then(Json::as_str).ok_or_else(|| json_key_error("panel"))?.to_owned();
@@ -534,7 +542,7 @@ impl<R: DocumentRead> FigureDocument<R> {
             .map(|(key, staged)| (key.clone(), staged.read.clone())).collect();
         self.offered_fronts = fronts.keys().cloned().collect();
         let presented = self.inputs.iter().map(|(key, read)| (key.clone(), read.clone())).collect();
-        Ok(Execution { state, fronts, effects, presented, admitted })
+        Ok(Execution { state, fronts, effects, presented, admitted, given: reads })
     }
 
     /// `_live_command`: one panel's authoring command.
@@ -566,9 +574,8 @@ impl<R: DocumentRead> FigureDocument<R> {
         let Some(read) = read else {
             let previous = self.configurations.get(&key).cloned();
             let pointer = if action == "pointer" { vec![(command.clone(), at)] } else { Vec::new() };
-            let edit = Edit::of(&key, &binding, command, None, pointer)?;
-            let configured = self.configurations.contains_key(&key);
-            edit::defer(&key, self.status_mut(&key), configured, &binding, targets.get(&key), Some(edit.clone()))?;
+            let edit = Edit::of(&key, &binding, command, interaction_updates.clone(), pointer)?;
+            edit::defer(&key, self.status_mut(&key), previous.as_ref(), &binding, targets.get(&key), Some(edit.clone()))?;
             // The pending target shows the queued intent; it is never resolved.
             let mut target: ValueMap = match targets.get(&key).filter(|target| truthy_json(target)) {
                 Some(target) => Value::from_json(target).as_map().cloned().unwrap_or_default(),

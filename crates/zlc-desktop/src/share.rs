@@ -7,7 +7,7 @@
 //! page with the same messages: the state as a server-sent event stream (each
 //! message carries only the sections that changed), every new plot picture as
 //! a PNG of exactly its pixels. A shared viewer changes nothing -- the
-//! instrument is driven at the instrument, or by MCP clients with their token
+//! instrument is driven at the instrument, or by AI clients on its computer
 //! -- so no command is taken from a browser at all.
 //!
 //! Off by default (Start sharing in the Device Manager). Every browser waits
@@ -67,11 +67,6 @@ fn local_addresses() -> BTreeSet<IpAddr> {
     }
     found.retain(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()));
     found
-}
-
-impl crate::pixels::Watcher for Share {
-    fn publish_front(&self, panel: &str, sequence: u64, front: &Front) { Share::publish_front(self, panel, sequence, front) }
-    fn retain(&self, panels: &[String]) { Share::retain(self, panels) }
 }
 
 impl Share {

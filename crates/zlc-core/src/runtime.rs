@@ -21,8 +21,8 @@ pub struct PublicationKey {
     pub generation: GenerationId,
     pub signal: Arc<str>,
     pub revision: u64,
-    /// A sample index exists only for an actual acquisition event. Publishing
-    /// a finite prefix (including the empty prefix) does not invent a shot.
+    /// A sample index exists only for an actual acquisition event: a dataset
+    /// published whole may be of none.
     pub ordinal: Option<u64>,
 }
 
@@ -48,6 +48,9 @@ impl Generation {
 pub struct RunRecord { pub generation: GenerationId, pub owner: Arc<str>, pub metadata: Value,
     /// Its place among the runs of this Runtime, in the order they began.
     begun: u64,
+    /// When what it publishes was acquired, by the place of that acquisition's run: its own, or, of a run made of one
+    /// run of its source, that one's.
+    acquired: u64,
     /// The signal it was declared to be made of (`begin_derived`, `begin_consuming`).
     source: Option<Arc<DerivedSource>>,
     /// Set on a run that stands for a saved Figure (`begin_imported`).
@@ -101,12 +104,18 @@ pub struct Publication {
 struct PayloadLineage { publications: HashMap<PublicationKey, Arc<Publication>> }
 impl Publication {
     pub fn key(&self) -> &PublicationKey { &self.key }
+    /// What who has it has seen of its signal.
+    pub fn seen(&self) -> Seen { Seen { key: self.key.clone(), acquired: self.run.acquired } }
     pub fn data(&self) -> Option<&Arc<DataBlock>> { self.data.as_ref() }
     pub fn run(&self) -> &Arc<RunRecord> { &self.run }
     pub fn event(&self) -> &Arc<EventRecord> { &self.event }
-    /// Finite display reads use the complete authored layout at this exact
-    /// publication. Scientific event consumers still use data().
+    /// The dataset at this exact publication: a finite run's so far, of which data() is
+    /// the part it added, or one published whole, which is all it says.
     pub fn canonical(&self) -> Option<&Snapshot> { self.canonical.as_ref() }
+    /// What it says: its data, or its whole dataset.
+    fn payload_bytes(&self) -> usize {
+        self.data.as_ref().map_or_else(|| self.canonical.as_ref().map_or(0, Snapshot::payload_bytes), |data| data.payload_bytes())
+    }
     pub fn storage(&self) -> Storage { self.storage }
     pub fn shot_time(&self) -> Option<f64> { self.shot_time }
 }
@@ -121,16 +130,13 @@ pub enum Input {
         /// these as its shot-time coordinate of the source index.
         shot_time: Option<f64>,
     },
-    /// Publish the store as it stands, without writing data or sampling an
-    /// ordinal. Dataset readers observe it; raw event readers do not.
-    FiniteSnapshot { signal: Arc<str> },
     /// A complete immutable dataset replaces a Snapshot output while keeping
     /// its real acquired placements. It is not an acquisition delta.
     Dataset { signal:Arc<str>, ordinal:Option<u64>, snapshot:Snapshot },
 }
 impl Input {
-    fn signal(&self) -> &Arc<str> {match self {Self::Event{signal,..}|Self::FiniteSnapshot{signal}|Self::Dataset{signal,..}=>signal}}
-    fn ordinal(&self) -> Option<u64> {match self {Self::Event{ordinal,..}=>Some(*ordinal),Self::FiniteSnapshot{..}=>None,Self::Dataset{ordinal,..}=>*ordinal}}
+    fn signal(&self) -> &Arc<str> {match self {Self::Event{signal,..}|Self::Dataset{signal,..}=>signal}}
+    fn ordinal(&self) -> Option<u64> {match self {Self::Event{ordinal,..}=>Some(*ordinal),Self::Dataset{ordinal,..}=>*ordinal}}
 }
 pub struct Bundle {
     pub inputs: Vec<Input>,
@@ -159,8 +165,32 @@ pub enum RuntimeError {
     SourceSuperseded,
     SubscriptionOverflow { events: usize, referenced_bytes: usize }, InvalidLayout(String), Closed,
 }
+/// As whoever reads the refusal is told it: an operator at a panel, an AI client, a plugin's log.
 impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDeclaration(why) | Self::InvalidLayout(why) => f.write_str(why),
+            Self::OwnerRunning => f.write_str("its publisher's run before this one has not ended"),
+            Self::SignalOwned(signal) => write!(f, "{signal} is published by another run"),
+            Self::UnknownGeneration => f.write_str("the data of that run is no longer held"),
+            Self::Sealed => f.write_str("the run has ended"),
+            Self::UnknownSignal(signal) => write!(f, "the run publishes no signal {signal}"),
+            Self::NoData => f.write_str("nothing has been published yet"),
+            Self::SchemaChanged(signal) => write!(f, "the axes, units or data type of {signal} are not those its run declared"),
+            Self::OutOfOrder(signal) => write!(f, "{signal} was published out of order"),
+            Self::EmptyBundle => f.write_str("no signal is named"),
+            Self::DuplicateSignal(signal) => write!(f, "{signal} is named twice"),
+            Self::InvalidMetadata => f.write_str("the metadata is not an object"),
+            Self::CounterExhausted => f.write_str("the count of publications is at its end"),
+            Self::HistoryNotRetained => f.write_str("no history of that length is kept of the signal"),
+            Self::PublicationExpired => f.write_str("that publication is no longer held"),
+            Self::InvalidWindow => f.write_str("the length asked for is out of range"),
+            Self::SourceSuperseded => f.write_str("the run it was derived from has been replaced by a newer one"),
+            Self::SubscriptionOverflow { events, referenced_bytes } =>
+                write!(f, "the reader fell behind: {events} publications ({} MiB) waited for it", referenced_bytes >> 20),
+            Self::Closed => f.write_str("the program is closing"),
+        }
+    }
 }
 impl std::error::Error for RuntimeError {}
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -240,9 +270,9 @@ impl Read {
             ReadKind::Window(window)=>window.entries.last().expect("window has an anchor")};
         Self {_lineage:anchor.lineage.upgrade(),kind}
     }
-    pub fn from_event(event:Arc<Publication>) -> Result<Self> {
-        if event.data.is_none() {return Err(RuntimeError::NoData);}
-        Ok(Self::new(ReadKind::Event(event)))
+    /// What one publication says: its data, or the whole dataset it puts in place of the one before.
+    pub fn from_event(event:Arc<Publication>) -> Self {
+        Self::new(if event.data.is_some() {ReadKind::Event(event)} else {ReadKind::Canonical(event)})
     }
     pub fn from_canonical(event:Arc<Publication>) -> Self {Self::new(ReadKind::Canonical(event))}
     pub fn from_window(window:Arc<WindowRead>) -> Self {Self::new(ReadKind::Window(window))}
@@ -398,6 +428,9 @@ struct Signal {
     events: Vec<Arc<FiniteEvent>>,
 }
 impl Signal {
+    fn storage(&self) -> Storage {
+        if self.store.is_some() { Storage::Finite } else if self.history_capable { Storage::Latest } else { Storage::Snapshot }
+    }
     fn capacity(&self) -> usize { self.demands.values().copied().max().unwrap_or(0) }
     /// The finite run's committed events from its store, each with its own block and
     /// record (v2 replayed its commit chunks); the canonical layout is the run's now.
@@ -412,8 +445,8 @@ impl Signal {
         let Some(recent) = &mut self.recent else { return };
         recent.push_back(publication.clone());
         let mut bytes = 0;
-        let kept = recent.iter().rev().take(GROUP_SHOTS).take_while(|p| {
-            bytes += p.data.as_ref().map_or(0, |data| data.payload_bytes());
+        let kept = recent.iter().rev().take(GROUP_SHOTS).take_while(|publication| {
+            bytes += publication.payload_bytes();
             bytes <= GROUP_BYTES
         }).count();
         while recent.len() > kept.max(1) { garbage.push(recent.pop_front().unwrap()); }
@@ -584,7 +617,7 @@ fn window_read_at(signal:&mut Signal,width:usize,anchor:&Arc<Publication>) -> Re
 }
 
 fn dataset_read(event:Arc<Publication>) -> Read {
-    if event.canonical.is_some() {Read::from_canonical(event)} else {Read::from_event(event).expect("noncanonical publication has data")}
+    if event.canonical.is_some() {Read::from_canonical(event)} else {Read::from_event(event)}
 }
 
 pub type EventIdentity=(GenerationId,u64);
@@ -773,30 +806,122 @@ struct Run {
     token: Generation, record: Arc<RunRecord>, sealed: bool, revision: u64,
     signals: HashMap<Arc<str>, Signal>, outcome: Option<Arc<Value>>,
     subscribers: Arc<[u64]>,
-    /// When what it publishes was acquired, by the ticket of that acquisition's begin: its own, or, of a run made of
-    /// one run of its source, that one's.
-    acquired: u64,
     /// Of a derived run (`begin_derived`), the publication of its source it answered last: with what it committed, or
     /// with nothing (`Runtime::answered`).
     answered: Option<PublicationKey>,
+    /// Its owner makes something else of its source now (`Runtime::outdated`).
+    outdated: bool,
+    /// A run of what it publishes was started after it and is over, with nothing published (`Runtime::starting`).
+    passed_over: bool,
 }
-impl Run { fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() } }
+impl Run {
+    fn source(&self) -> Option<&DerivedSource> { self.token.source.as_deref() }
+    /// It is over, and has published nothing of a signal it declared.
+    fn came_to_nothing(&self, signal: &str) -> bool { self.sealed && self.signals[signal].latest.is_none() }
+    /// What stands of a signal it declared, by itself.
+    fn standing(&self, signal: &str) -> Standing {
+        if self.sealed { Standing::Settled } else if self.signals[signal].latest.is_none() { Standing::Owed } else { Standing::Open }
+    }
+}
 /// When a run made of this run of its source was acquired. That one may have been replaced since: whoever still reads
 /// it knows. One nobody reads is older than any that stands.
 fn acquired_with(state: &State, source: GenerationId) -> u64 {
-    state.runs.get(&source).map(|run| run.acquired)
+    state.runs.get(&source).map(|run| run.record.acquired)
         .or_else(|| state.subscribers.values().find(|subscriber| subscriber.generation == source).map(|subscriber| subscriber.acquired))
         .unwrap_or(0)
 }
-/// [`Runtime::settled`]. A run of its source that ended with nothing published replaces nothing derived of the one before.
-fn settled(state: &State, signal: &str) -> bool {
-    let standing = |signal: &str| state.signals.get(signal).and_then(|id| state.runs.get(id));
-    let Some(run) = standing(signal) else { return true };
-    run.sealed && run.source().filter(|source| source.guarded).is_none_or(|source| match standing(&source.signal) {
-        Some(now) if Some(now.token.id) == source.generation => settled(state, &source.signal),
-        Some(now) => now.sealed && now.signals[&source.signal].latest.is_none(),
-        None => true,
-    })
+/// Whether there is more to come of what stands of a signal ([`Runtime::standing`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Standing {
+    /// It is of the newest run of it, which goes on, or which who makes it is still at.
+    Open,
+    /// What stands is not of the newest run of it, or not its last: that was started and has published nothing yet; or
+    /// it is made of another signal, which has come further than what is made of it, or whose maker makes it otherwise now.
+    Owed,
+    /// It is the last of it until something is started.
+    Settled,
+}
+/// Why what stands of a signal is not of the last run, or may not be ([`Runtime::stale`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Stale {
+    /// The last run of this signal, itself or one it is of, is over with nothing of it published.
+    Unpublished(Arc<str>),
+    /// `signal`, itself or one it is of, was made of a run of `source` before the last, and nobody makes it anew.
+    Left { signal: Arc<str>, source: Arc<str> },
+    /// There is nothing of `source` to make `signal`, itself or one it is of, anew of: no longer, or not yet of one that its
+    /// maker was given since. What was made before, of whatever it was, stands.
+    Sourceless { signal: Arc<str>, source: Arc<str> },
+}
+/// What somebody has seen of a signal: which publication, and when that was acquired (`RunRecord::acquired`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Seen { pub key: PublicationKey, acquired: u64 }
+/// What there was of a signal as somebody asked for it ([`Runtime::moment`]); by default there was nothing.
+#[derive(Clone, Debug, Default)]
+pub struct Moment {
+    /// What stood of it, where nothing was owed: who has seen that has seen all there was.
+    stood: Option<PublicationKey>,
+    /// The newest acquisition that it, or what it is made of, was of.
+    acquired: u64,
+    /// The last start it had yet to follow: of a run that is to publish it or what it is made of, or that did the latter.
+    started: u64,
+}
+/// The run that holds a signal's name.
+fn holds<'a>(state: &'a State, signal: &str) -> Option<&'a Run> { state.signals.get(signal).and_then(|id| state.runs.get(id)) }
+/// Who makes a signal of another, run for run, for as long as that goes on: a panel's derivation of it (`begin_derived`),
+/// or whoever a follower of that one hands its runs to (`Follower::makes`), by the order given last.
+enum Maker<'a> { Derived(&'a Run, &'a DerivedSource), Follower(u64, &'a Following) }
+impl<'a> Maker<'a> {
+    fn of(state: &'a State, signal: &str) -> Option<Self> {
+        if let Some((run, source)) = holds(state, signal).and_then(|run| Some((run, run.source().filter(|source| source.guarded)?))) { return Some(Self::Derived(run, source)); }
+        state.followers.iter().filter(|(_, following)| following.makes.iter().any(|name| **name == *signal)).max_by_key(|(ticket, _)| **ticket)
+            .map(|(ticket, following)| Self::Follower(*ticket, following))
+    }
+    fn source(&self) -> &'a Arc<str> { match self { Self::Derived(_, source) => &source.signal, Self::Follower(_, following) => &following.signal } }
+}
+/// A signal, the one `of` says it is of, and so on to one that is of none. Of signals that came to be made of each other,
+/// by a panel between them given another, each once.
+fn along<'a>(signal: &'a str, of: impl Fn(&'a str) -> Option<&'a Arc<str>>) -> impl Iterator<Item=&'a str> {
+    let mut passed = HashSet::new();
+    std::iter::successors(Some(signal), move |signal| Some(&**of(signal)?)).take_while(move |signal| passed.insert(*signal))
+}
+/// A signal, and by who makes them anew, what it is made of.
+fn made_of<'a>(state: &'a State, signal: &'a str) -> impl Iterator<Item=&'a str> {
+    along(signal, |signal| Some(Maker::of(state, signal)?.source()))
+}
+/// What a signal is of, and, where nobody makes it anew, the one run of that it stays of (a processor at rest).
+fn is_of<'a>(state: &'a State, signal: &str) -> Option<(&'a Arc<str>, Option<GenerationId>)> {
+    if let Some(maker) = Maker::of(state, signal) { return Some((maker.source(), None)); }
+    let of = holds(state, signal)?.source()?;
+    Some((&of.signal, Some(of.generation?)))
+}
+/// [`Runtime::standing`], from the signal that is made of none on. A run that ended with nothing published replaces
+/// nothing that was derived of the one before. `still`: those of which nothing more comes.
+fn standing(state: &State, signal: &str, still: &[Arc<str>]) -> Standing {
+    let chain: Vec<&str> = made_of(state, signal).collect();
+    chain.into_iter().rev().fold(Standing::Settled, |source, signal| if still.iter().any(|of| **of == *signal) { Standing::Settled } else { stands(state, signal, source) })
+}
+/// What stands of `signal`, `source` being how the one it is made of stands.
+fn stands(state: &State, signal: &str, source: Standing) -> Standing {
+    if state.starting.values().any(|signals| signals.iter().any(|name| **name == *signal)) { return Standing::Owed; }
+    let own = || holds(state, signal).map_or(Standing::Settled, |run| run.standing(signal));
+    let Some(maker) = Maker::of(state, signal) else { return own() };
+    if source == Standing::Owed { return Standing::Owed; }
+    match maker {
+        Maker::Derived(run, of) => {
+            let of_it = holds(state, &of.signal).is_none_or(|now| Some(now.token.id) == of.generation || now.signals[&of.signal].latest.is_none());
+            if run.outdated || run.signals[signal].latest.is_none() || !of_it || source == Standing::Settled && !run.sealed { Standing::Owed } else { source }
+        }
+        // The newest run of the source it has yet to go through, and what has begun to be made of that.
+        Maker::Follower(ticket, following) => {
+            let Some(newest) = following.runs().last().and_then(|ticket| state.subscribers.get(ticket)).map(|run| run.generation) else { return own() };
+            let made = state.runs.values().find(|run| run.source().is_some_and(|of| of.follower == Some(ticket) && of.generation == Some(newest)));
+            match made.map(|run| run.signals.get(signal)) {
+                None => Standing::Owed,
+                Some(None) => own(),
+                Some(Some(made)) => if made.latest.is_some() { Standing::Open } else { Standing::Owed },
+            }
+        }
+    }
 }
 /// The signal a run's commits derive from (v2 `source_name`): one run of it
 /// (`generation`), or the signal across its runs. A guarded route is a derived
@@ -812,16 +937,16 @@ impl DerivedSource {
     fn grouped(&self) -> bool {!self.guarded || self.follower.is_some()}
     fn following<'a>(&self,state:&'a State) -> Option<&'a Following> {state.followers.get(&self.follower?)}
     /// How much it has yet to finish, and by which policy it takes it: of the one run of its
-    /// source it is of, or of all its follower has -- its source starting again changes nothing
-    /// of what its group is. None when nobody says so (any more).
+    /// source it is of, which it may still read when its follower takes no other, or of all its
+    /// follower has -- its source starting again changes nothing of what its group is. None when
+    /// nobody says so (any more).
     fn owed(&self,state:&State) -> Option<(DeliveryPolicy,usize)> {
-        let following=self.following(state)?;
-        let mut runs=following.runs().filter_map(|ticket|state.subscribers.get(ticket));
-        let owed=match self.generation {
-            Some(of)=>runs.find(|run|run.generation==of)?.owed(),
-            None=>runs.map(Subscriber::owed).sum(),
+        let follower=self.follower?;
+        let Some(of)=self.generation else {
+            let following=self.following(state)?;
+            return Some((following.policy,following.runs().filter_map(|ticket|state.subscribers.get(ticket)).map(Subscriber::owed).sum()));
         };
-        Some((following.policy,owed))
+        state.subscribers.values().find(|run|run.follower==Some(follower) && run.generation==of).map(|run|(run.policy,run.owed()))
     }
 }
 
@@ -845,8 +970,8 @@ fn joins_its_source(state:&State,run:&Run,source:&DerivedSource) -> bool {
 /// the source -- or it owes no shot (it answered the last with nothing, as a group of
 /// repeats does until it closes). With more it is catching up. Then its source goes on
 /// showing its newest, and the consumer what it has answered. A consumer that takes only
-/// the newest is never behind. One whose follower is not told, or has gone, keeps its group
-/// until it ends.
+/// the newest is never behind. One that does not say what it reads, or reads no more, keeps
+/// its group until it ends.
 fn owes_its_group(state:&State,run:&Run,source:&DerivedSource) -> bool {
     match source.owed(state) {
         None => true,
@@ -873,19 +998,23 @@ struct Following {
     /// Shared with those subscriptions, as `interrupted` is: one consumer waits for the next
     /// run or on the run it took.
     changed: Arc<Condvar>, interrupted: bool,
-    /// The first acquisition whose runs it takes (`Run::acquired`): a processor may still be at one before it.
+    /// The first acquisition whose runs it takes (`RunRecord::acquired`): a processor may still be at one before it.
     since: u64,
+    /// What is made of each run it hands over (`Follower::makes`).
+    makes: Vec<Arc<str>>,
 }
 impl Following {
     /// The subscriptions of the runs it has yet to go through, the one in hand first.
     fn runs(&self) -> impl Iterator<Item=&u64> {self.taken.iter().chain(&self.waiting)}
 }
 struct Subscriber {
-    /// The run it reads, and when that was acquired (`Run::acquired`).
+    /// The run it reads, and when that was acquired (`RunRecord::acquired`).
     generation: GenerationId, acquired: u64,
     /// Whose standing order it serves, when it was not asked for this one run alone.
     follower: Option<u64>,
     requests: Vec<ReadRequest>, policy: DeliveryPolicy,
+    /// What it reads are whole datasets, each in place of the one before (`Storage::Snapshot`).
+    whole: bool,
     queue: VecDeque<Arc<Delivery>>, bytes: u128, terminal: Option<RuntimeError>,
     blocks: HashMap<usize, (Arc<DataBlock>, usize)>,
     /// A Follow queue's first event's payload, which sizes its byte bound.
@@ -898,9 +1027,13 @@ struct Subscriber {
 }
 impl Subscriber {
     fn new(run: &Run, follower: Option<u64>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, changed: Arc<Condvar>) -> Self {
-        Self { generation: run.token.id, acquired: run.acquired, follower, requests, policy, queue: VecDeque::new(), bytes: 0, terminal: None,
+        let whole = requests.iter().all(|request| run.signals.get(&request.signal).is_some_and(|signal| signal.storage() == Storage::Snapshot));
+        Self { generation: run.token.id, acquired: run.record.acquired, follower, requests, policy, whole, queue: VecDeque::new(), bytes: 0, terminal: None,
             blocks: HashMap::new(), first: None, replay: VecDeque::new(), changed, in_hand: false }
     }
+
+    /// Of what waits the newest is all it is to take: it asked for no more, or there is no more.
+    fn takes_newest(&self) -> bool { self.whole || matches!(self.policy, DeliveryPolicy::Latest) }
 
     /// The events it has not finished: the one in hand and those behind it.
     fn owed(&self) -> usize { usize::from(self.in_hand) + self.replay.len() + self.queue.len() }
@@ -949,7 +1082,7 @@ impl Subscriber {
     }
 
     fn account(&mut self, delivery: &Delivery, add: bool) {
-        if matches!(self.policy, DeliveryPolicy::Latest) { return; }
+        if self.takes_newest() { return; }
         for read in delivery.reads.iter() {
             match read.kind() {
                 ReadKind::Event(event) | ReadKind::Canonical(event) => self.account_publication(event, add),
@@ -966,15 +1099,29 @@ impl Subscriber {
         self.blocks.clear(); self.bytes = 0;
     }
 
+    /// Let go of what waits and is said again by what came after it, signal by signal: a run may commit
+    /// its signals apart.
+    fn keep_newest(&mut self, garbage: &mut Vec<Arc<Delivery>>) {
+        let mut said = HashSet::new();
+        for waiting in [&mut self.queue, &mut self.replay] {
+            let mut kept = VecDeque::new();
+            while let Some(delivery) = waiting.pop_back() {
+                let anew = delivery.publications.iter().fold(false, |anew, publication| said.insert(publication.key.signal.clone()) || anew);
+                if anew { kept.push_front(delivery); } else { garbage.push(delivery); }
+            }
+            *waiting = kept;
+        }
+    }
+
     /// `ahead`: the events and bytes its follower's earlier runs hold, waiting for their turn
     /// too (`ahead_of`): what waits shares one bound.
     fn enqueue(&mut self, delivery: Arc<Delivery>, ahead: (usize, u128), garbage: &mut Vec<Arc<Delivery>>) -> Result<()> {
-        if matches!(self.policy, DeliveryPolicy::Latest) { self.clear_queue(garbage); }
         let before = self.bytes;
         self.account(&delivery, true);
         self.first.get_or_insert(self.bytes - before);
         self.queue.push_back(delivery);
         let bound = match self.policy {
+            _ if self.takes_newest() => { self.keep_newest(garbage); None }
             DeliveryPolicy::Latest => None,
             DeliveryPolicy::Exact { max_events, max_referenced_bytes } => Some((max_events, max_referenced_bytes as u128)),
             DeliveryPolicy::Follow => Some((FOLLOW_EVENTS, FOLLOW_BYTES.max(FOLLOW_FIRST_EVENTS * self.first.unwrap_or(0)))),
@@ -1009,7 +1156,7 @@ impl Subscriber {
             if matches!(start,Start::Replay) && request.mode == ReadMode::Event && signal.store.is_some() {
                 for event in signal.replay(run.token.id,&request.signal,&run.record) { replayed.entry(event.key.revision).or_default().push(event); }
             } else if !matches!(start,Start::Next) {
-                current.extend(signal.latest.iter().filter(|event|!matches!(request.mode,ReadMode::Event) || event.data.is_some()).cloned());
+                current.extend(signal.latest.iter().cloned());
             }
         }
         let result = (|| {
@@ -1054,11 +1201,11 @@ fn admit(state: &mut State, follower: u64, ticket: u64, run: &mut Run, start: St
     let mut subscriber = Subscriber::new(run, Some(follower), requests, following.policy, following.changed.clone());
     let attached = subscriber.attach(run, ticket, start, garbage);
     if let Err(error) = &attached { subscriber.terminal = Some(error.clone()); }
-    // One that takes only the newest is owed, of the runs that went by, the last one's last event.
-    if matches!(following.policy, DeliveryPolicy::Latest) {
-        let owed = |id: &u64| state.subscribers.get(id).is_some_and(|earlier| earlier.owed() > 0);
-        let last = following.waiting.iter().rev().copied().find(owed);
-        let passed: Vec<u64> = following.waiting.iter().copied().filter(|id| Some(*id) != last).collect();
+    // Where only the newest is taken, what is owed of the runs that went by is the last one's last event.
+    if subscriber.takes_newest() {
+        let last = following.waiting.iter().rev().copied().find(|id| state.subscribers.get(id).is_some_and(|earlier| earlier.owed() > 0));
+        let passed: Vec<u64> = following.waiting.iter().copied()
+            .filter(|id| Some(*id) != last && state.subscribers.get(id).is_some_and(Subscriber::takes_newest)).collect();
         for id in passed { detach(state, id, garbage); }
     }
     state.subscribers.insert(ticket, subscriber);
@@ -1089,7 +1236,7 @@ fn capture_reads(run: &mut Run, requests: &[ReadRequest], publications: &[Arc<Pu
     publications.iter().map(|event| {
         let request = requests.iter().find(|request| request.signal == event.key.signal).unwrap();
         match request.mode {
-            ReadMode::Event => Read::from_event(event.clone()),
+            ReadMode::Event => Ok(Read::from_event(event.clone())),
             ReadMode::Dataset => Ok(dataset_read(event.clone())),
             ReadMode::Window(width) => window_read(run.signals.get_mut(&request.signal).unwrap(),width).map(Read::from_window),
         }
@@ -1240,12 +1387,8 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
                 }
                 _ => return Err(RuntimeError::InvalidLayout("Only finite outputs require a Repeat/Point placement".into())),
             }},
-            Input::FiniteSnapshot {..} => {
-                if signal.store.is_none() {return Err(RuntimeError::InvalidLayout("A prefix publication requires a finite dataset store".into()));}
-                (None,None,None)
-            }
             Input::Dataset {snapshot,..} => {
-                if signal.store.is_some() || signal.history_capable {
+                if signal.storage() != Storage::Snapshot {
                     return Err(RuntimeError::InvalidLayout("Complete datasets require a Snapshot declaration".into()));
                 }
                 (None,None,Some(snapshot.with_schema(signal.schema.clone()).ok()
@@ -1263,11 +1406,9 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         let signal = run.signals.get_mut(input.signal()).unwrap();
         // The same lock still protects the prevalidated stores. No
         // fallible sibling installation remains after preflight.
-        let canonical = snapshot.or_else(||signal.store.as_mut().map(|store|match placement {
-            Some(placement)=>store.commit(vec![placement]).expect("finite store preflight under Runtime lock"),
-            None=>store.snapshot(),
-        }));
-        if signal.store.is_some() && data.is_some() {
+        let canonical = snapshot.or_else(||signal.store.as_mut().zip(placement)
+            .map(|(store,placement)|store.commit(vec![placement]).expect("finite store preflight under Runtime lock")));
+        if signal.store.is_some() {
             signal.events.push(Arc::new(FiniteEvent {previous:signal.events.last().cloned(),
                 revision,ordinal:input.ordinal(),event:event.clone()}));
         }
@@ -1277,8 +1418,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
             key: PublicationKey { generation: generation.id, signal: input.signal().clone(), revision, ordinal: input.ordinal() },
             data, run: run.record.clone(), event: event.clone(), canonical, shot_time,
             events: signal.events.last().cloned(),
-            storage: if signal.store.is_some() { Storage::Finite }
-                else if signal.history_capable { Storage::Latest } else { Storage::Snapshot },
+            storage: signal.storage(),
             lineage:Weak::new(),
         });
     }
@@ -1325,19 +1465,16 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
     let derived = run.source().is_some_and(|source| source.guarded);
     if derived { run.answered = bundle.parents.first().map(|parent| parent.key.clone()); }
     let subscriber_ids = run.subscribers.clone();
-    let reads = publications.iter().cloned().map(|event|if event.data.is_some() {
-        Read::from_event(event).expect("actual event")
-    } else {Read::from_canonical(event)}).collect();
+    let reads = publications.iter().cloned().map(Read::from_event).collect();
     let committed = Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads });
     let State { runs, subscribers, followers, .. } = &mut *state;
     let run = runs.get_mut(&generation.id).unwrap();
     for ticket in subscriber_ids.iter() {
         let ahead = ahead_of(followers, subscribers, *ticket);
         let Some(subscriber) = subscribers.get_mut(ticket).filter(|s| s.terminal.is_none()) else { continue; };
-        if !newest && matches!(subscriber.policy, DeliveryPolicy::Latest) { continue; }
+        if !newest && subscriber.takes_newest() { continue; }
         let publications: Arc<[_]> = committed.publications.iter().filter(|p|
-            subscriber.requests.iter().any(|request| request.signal == p.key.signal
-                && (!matches!(request.mode,ReadMode::Event) || p.data.is_some()))).cloned().collect();
+            subscriber.requests.iter().any(|request| request.signal == p.key.signal)).cloned().collect();
         if publications.is_empty() { continue; }
         let result = capture_reads(run,&subscriber.requests,&publications).and_then(|reads|
             subscriber.enqueue(Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads }), ahead, &mut garbage.deliveries));
@@ -1357,6 +1494,8 @@ struct State {
     recent: Option<Recent>,
     runs: HashMap<GenerationId, Run>, owners: HashMap<Arc<str>, GenerationId>,
     signals: HashMap<Arc<str>, GenerationId>, subscribers: HashMap<u64, Subscriber>, followers: HashMap<u64, Following>, next_ticket: u64, closed: bool,
+    /// What the runs that were started and have not begun are to publish, by the ticket of each start (`Runtime::starting`).
+    starting: HashMap<u64, Vec<Arc<str>>>,
     watches: HashMap<u64, (SyncSender<()>, Arc<AtomicBool>)>,
 }
 struct Inner { state: Mutex<State> }
@@ -1369,7 +1508,7 @@ impl Runtime {
         Self { inner: Arc::new(Inner { state: Mutex::new(State {
             recent: None,
             runs: HashMap::new(), owners: HashMap::new(), signals: HashMap::new(),
-            subscribers: HashMap::new(), followers: HashMap::new(), next_ticket: 1, closed: false, watches: HashMap::new(),
+            subscribers: HashMap::new(), followers: HashMap::new(), next_ticket: 1, closed: false, starting: HashMap::new(), watches: HashMap::new(),
         }) }) }
     }
 
@@ -1381,6 +1520,16 @@ impl Runtime {
         let pending = Arc::new(AtomicBool::new(false));
         state.watches.insert(ticket, (sender, pending.clone()));
         Ok(ChangeWatch { inner: Arc::downgrade(&self.inner), ticket, receiver, pending })
+    }
+
+    /// A run that is to publish `signals` has been started. It begins when it knows what of (`begin`, `begin_consuming`),
+    /// and until then what stands of them is of the run before: owed (`standing`). Let go of once it has begun, or is over
+    /// without.
+    pub fn starting(&self, signals: impl IntoIterator<Item = Arc<str>>) -> Starting {
+        let mut state = self.inner.state.lock().unwrap();
+        let ticket = take_ticket(&mut state).unwrap_or(u64::MAX);
+        state.starting.insert(ticket, signals.into_iter().collect());
+        Starting { inner: Arc::downgrade(&self.inner), ticket }
     }
 
     pub fn begin(&self, owner: impl Into<Arc<str>>, outputs: Vec<Declaration>, metadata: Value) -> Result<Generation> {
@@ -1470,8 +1619,8 @@ impl Runtime {
             }).collect();
             state.owners.insert(owner.clone(), token.id);
             let mut run = Run { token: token.clone(), sealed: false, revision: 0, signals,
-                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, source: token.source.clone(), imported }),
-                outcome: None, subscribers: Arc::from([]),acquired,answered:None };
+                record: Arc::new(RunRecord { generation: token.id, owner:owner.clone(), metadata, begun, acquired, source: token.source.clone(), imported }),
+                outcome: None, subscribers: Arc::from([]),answered:None,outdated:false,passed_over:false };
             // Whoever follows a signal of it has its subscription, and what that retains,
             // before the producer can commit the first event: nobody races the run's start.
             for (follower,ticket) in followers { let _=admit(&mut state,follower,ticket,&mut run,Start::Next,&mut garbage); }
@@ -1530,6 +1679,9 @@ impl Runtime {
         signal_ref(&state, generation.id, signal)?.latest.clone().ok_or(RuntimeError::NoData)
     }
 
+    /// The newest publication of `signal`, of the run that holds the name now.
+    pub fn newest(&self, signal: &str) -> Option<PublicationKey> { newest(&self.inner.state.lock().unwrap(), signal).cloned() }
+
     pub fn schema(&self, generation: &Generation, signal: &str) -> Result<Arc<DatasetSchema>> {
         let state = self.inner.state.lock().unwrap();
         Ok(signal_ref(&state,generation.id,signal)?.schema.clone())
@@ -1559,9 +1711,81 @@ impl Runtime {
         Ok(())
     }
 
-    /// Whether what stands of a signal is the last of it until something begins anew: its run has ended, and
-    /// what is derived (`begin_derived`), and so made again of every run of its source, is of the one that stands.
-    pub fn settled(&self, signal: &str) -> bool { settled(&self.inner.state.lock().unwrap(), signal) }
+    /// The owner of a derived run makes something else of its source now, and could not yet: what it made before stands
+    /// until it has the next, and is what nobody asks for.
+    pub fn outdated(&self, generation: &Generation) -> Result<()> {
+        self.inner.state.lock().unwrap().runs.get_mut(&generation.id).ok_or(RuntimeError::UnknownGeneration)?.outdated = true;
+        Ok(())
+    }
+
+    /// Whether there is more to come of what stands of a signal, from the start of a run of it on (`starting`). What is
+    /// made of another one, run for run, is made again of every run of that: it stands as that does until it is of the last
+    /// of it.
+    pub fn standing(&self, signal: &str) -> Standing { self.standing_while(signal, &[]) }
+
+    /// `standing`, while of `still`, that it may be made of, nothing more comes: what stands of those is their last.
+    pub fn standing_while(&self, signal: &str, still: &[Arc<str>]) -> Standing { standing(&self.inner.state.lock().unwrap(), signal, still) }
+
+    /// What `signal` is made of, itself first, that is made anew only as its panel draws: of the picture (a fit), or what
+    /// nobody takes the runs of its source for any more (a region, from when they are laid out otherwise until it is drawn).
+    pub fn drawn(&self, signal: &str) -> Vec<Arc<str>> {
+        let state = self.inner.state.lock().unwrap();
+        made_of(&state, signal).filter(|signal| matches!(Maker::of(&state, signal), Some(Maker::Derived(_, of)) if of.following(&state).is_none()))
+            .map(Into::into).collect()
+    }
+
+    /// Which signal it is that `signal` is owed for (`Standing::Owed`), itself or one it is made of, and what that one is
+    /// made of; a run of its own is made of none.
+    pub fn awaited(&self, signal: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
+        let state = self.inner.state.lock().unwrap();
+        let of = made_of(&state, signal).take_while(|signal| standing(&state, signal, &[]) == Standing::Owed).last()?;
+        Some((of.into(), Maker::of(&state, of).map(|maker| maker.source().clone())))
+    }
+
+    /// Why what stands of `signal` is not of the last run, or may not be, by the nearest of those it is of. None: it is, or
+    /// who makes it is to have it so (`standing`).
+    pub fn stale(&self, signal: &str) -> Option<Stale> {
+        let state = self.inner.state.lock().unwrap();
+        let stands = |signal| Some((signal, holds(&state, signal)?));
+        along(signal, |signal| Some(is_of(&state, signal)?.0)).map_while(stands).find_map(|(signal, run)| {
+            if run.passed_over || run.came_to_nothing(signal) { return Some(Stale::Unpublished(signal.into())); }
+            let (source, of) = is_of(&state, signal)?;
+            let (now, owed) = (holds(&state, source), standing(&state, source, &[]) == Standing::Owed);
+            if now.is_none() && !owed { return Some(Stale::Sourceless { signal: signal.into(), source: source.clone() }); }
+            let other = owed || now.is_some_and(|now| Some(now.token.id) != of && !now.came_to_nothing(source));
+            (of.is_some() && other).then(|| Stale::Left { signal: signal.into(), source: source.clone() })
+        })
+    }
+
+    /// What there is of a signal, for who asks for it now (`behind`).
+    pub fn moment(&self, signal: &str) -> Moment {
+        let state = self.inner.state.lock().unwrap();
+        let of: Vec<&str> = made_of(&state, signal).collect();
+        let runs: Vec<(usize, &RunRecord)> = of.iter().enumerate().filter_map(|(step, signal)| Some((step, &*holds(&state, signal)?.record))).collect();
+        let starting = state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| of.contains(&&**name))).map(|(ticket, _)| *ticket);
+        Moment {
+            stood: newest(&state, signal).filter(|_| standing(&state, signal, &[]) != Standing::Owed).cloned(),
+            acquired: runs.iter().map(|(_, run)| run.acquired).max().unwrap_or(0),
+            started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(starting).max().unwrap_or(0),
+        }
+    }
+
+    /// Whether who has seen a signal up to `seen` lacks something of what there was as it asked (`then`): of what stood of
+    /// it, or of what was owed. What has been started since it need not wait for.
+    pub fn behind(&self, signal: &str, seen: Option<&Seen>, then: &Moment) -> bool {
+        let has = |key: &PublicationKey| seen.is_some_and(|seen| seen.key.generation == key.generation && seen.key.revision >= key.revision);
+        if seen.is_some_and(|seen| seen.acquired > then.acquired) || then.stood.as_ref().is_some_and(has) { return false; }
+        let state = self.inner.state.lock().unwrap();
+        let standing = standing(&state, signal, &[]);
+        let Some((run, last)) = holds(&state, signal).and_then(|run| Some((run, &run.signals.get(signal)?.latest.as_ref()?.key))) else { return standing == Standing::Owed };
+        match standing {
+            // It may be owed for what was started since: its run was of all there was, and is over.
+            Standing::Owed => !(run.sealed && !run.outdated && run.record.acquired == then.acquired && run.record.begun > then.started && has(last)),
+            // Of a run that goes on, anything; of the one that stood, what stood.
+            Standing::Open => seen.is_none_or(|seen| seen.key.generation != last.generation) || then.stood.as_ref().is_some_and(|stood| stood.generation == last.generation),
+            Standing::Settled => !has(last),
+        }
+    }
 
     /// Acquire a group under one lock, so panels of one signal cannot mix shots
     /// just because another publication arrived halfway through their reads.
@@ -1689,9 +1913,10 @@ impl Runtime {
             let mut subscriber = Subscriber::new(run,None,unique,policy,Arc::new(Condvar::new()));
             subscriber.attach(run,ticket,start,&mut garbage)?;
             let has_demand = subscriber.requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_)));
+            let whole = subscriber.whole;
             state.subscribers.insert(ticket,subscriber);
             if has_demand { notify_changes(&state); }
-            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket, generation: generation.id })
+            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket, generation: generation.id, whole })
         })();
         drop(garbage);
         result
@@ -1712,7 +1937,7 @@ impl Runtime {
             let (follower,ticket) = (take_ticket(&mut state)?,take_ticket(&mut state)?);
             let standing = state.signals.get(&signal).copied();
             state.followers.insert(follower,Following { signal, bundle, mode, policy, waiting: VecDeque::new(), taken: None,
-                changed: Arc::new(Condvar::new()), interrupted: false, since: 0 });
+                changed: Arc::new(Condvar::new()), interrupted: false, since: 0, makes: Vec::new() });
             if let Some(mut run) = standing.and_then(|id|state.runs.remove(&id)) {
                 let admitted = admit(&mut state,follower,ticket,&mut run,start,&mut garbage);
                 state.runs.insert(run.token.id,run);
@@ -1837,6 +2062,7 @@ impl Drop for ChangeWatch {
     }
 }
 
+fn newest<'a>(state: &'a State, signal: &str) -> Option<&'a PublicationKey> { Some(&holds(state, signal)?.signals.get(signal)?.latest.as_ref()?.key) }
 fn signal_ref<'a>(state: &'a State, generation: GenerationId, signal: &str) -> Result<&'a Signal> {
     state.runs.get(&generation).ok_or(RuntimeError::UnknownGeneration)?.signals.get(signal)
         .ok_or_else(|| RuntimeError::UnknownSignal(signal.into()))
@@ -1889,7 +2115,9 @@ fn leave_with_source(state: &mut State, gone: &mut Vec<Run>) {
 }
 /// A standing order goes, with the runs it had yet to take: what was to answer them, nobody is now (`joins_its_source`).
 fn dismiss(state: &mut State, follower: u64, garbage: &mut Garbage) {
-    for ticket in state.followers.remove(&follower).into_iter().flat_map(|following| following.waiting) { detach(state, ticket, garbage); }
+    let Some(following) = state.followers.remove(&follower) else { return };
+    following.changed.notify_all();
+    for ticket in following.waiting { detach(state, ticket, garbage); }
     notify_changes(state);
 }
 fn take_ticket(state: &mut State) -> Result<u64> {
@@ -1959,10 +2187,14 @@ fn wait_changed<'a>(state: MutexGuard<'a, State>, changed: &Condvar, deadline: I
 
 /// What one run commits, in order, until it ends: `Sealed` (or `UnknownGeneration`, a run that
 /// left unsealed) once all of it is taken.
-pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId }
+pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId, whole: bool }
 impl Subscription {
     /// The run it is of.
     pub fn generation(&self) -> GenerationId { self.generation }
+
+    /// Whether each thing it hands over is a whole dataset, in place of the one before (`Storage::Snapshot`): of
+    /// those that wait only the newest is left, whatever policy was asked for.
+    pub fn whole(&self) -> bool { self.whole }
 
     /// The next delivery; None at the timeout, or at a wake of the follower that handed it over.
     pub fn next(&self, timeout: Duration) -> Result<Option<Arc<Delivery>>> { self.wait(timeout, Subscriber::take) }
@@ -1996,13 +2228,21 @@ impl Subscription {
 /// A signal's runs, one after another (`Runtime::follow`), each as the [`Subscription`] it was
 /// given when it began. The runs that begin while another is being read wait for their turn:
 /// nothing of them is missed, and nobody has to notice them in time. A follower that takes only
-/// the newest is kept, of the runs that went by, the last that had anything.
+/// the newest is kept, of the runs that went by, the last that had anything; and so is any, of
+/// those that publish whole datasets (`Subscription::whole`).
 pub struct Follower { inner: Weak<Inner>, ticket: u64 }
 /// Which [`Follower`]'s runs something is made of (`Runtime::begin_consuming`, `Runtime::begin_derived`).
 #[derive(Clone, Copy, Debug)]
 pub struct FollowerTicket(u64);
 impl Follower {
     pub fn ticket(&self) -> FollowerTicket { FollowerTicket(self.ticket) }
+
+    /// Of each run it hands over, a run is made that publishes `signals`: they are owed as soon as one of its own is
+    /// (`Runtime::standing`).
+    pub fn makes(&self, signals: impl IntoIterator<Item = Arc<str>>) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        if let Some(following) = inner.state.lock().unwrap().followers.get_mut(&self.ticket) { following.makes = signals.into_iter().collect(); }
+    }
 
     /// The next run, as soon as it has begun; None at the timeout or a wake.
     pub fn next(&self, timeout: Duration) -> Result<Option<Subscription>> {
@@ -2016,7 +2256,8 @@ impl Follower {
             if std::mem::take(&mut following.interrupted) { return Ok(None); }
             if let Some(ticket) = following.waiting.pop_front() {
                 following.taken = Some(ticket);
-                return Ok(Some(Subscription { inner: self.inner.clone(), ticket, generation: subscribers[&ticket].generation }));
+                let run = &subscribers[&ticket];
+                return Ok(Some(Subscription { inner: self.inner.clone(), ticket, generation: run.generation, whole: run.whole }));
             }
             let changed = following.changed.clone();
             match wait_changed(state, &changed, deadline) { Some(woken) => state = woken, None => return Ok(None) }
@@ -2049,13 +2290,31 @@ impl Follower {
         following.changed.notify_all();
         Ok(())
     }
-}
-impl Drop for Follower {
-    fn drop(&mut self) {
+
+    /// It hands over no more, and who waits for a run is told so (`Closed`): nothing is owed of it from here on. The run
+    /// it handed over last can be read on.
+    pub fn end(&self) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut garbage = Garbage::default();
         dismiss(&mut inner.state.lock().unwrap(), self.ticket, &mut garbage);
         drop(garbage);
+    }
+}
+impl Drop for Follower { fn drop(&mut self) { self.end(); } }
+
+/// A run that was started and has not begun ([`Runtime::starting`]).
+#[must_use]
+pub struct Starting { inner: Weak<Inner>, ticket: u64 }
+impl Drop for Starting {
+    /// It has begun, or it never will: then what stands of its signals is of a run before it.
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        let mut state = inner.state.lock().unwrap();
+        let State { starting, signals, runs, .. } = &mut *state;
+        for signal in starting.remove(&self.ticket).into_iter().flatten().filter(|signal| !starting.values().any(|others| others.contains(signal))).collect::<Vec<_>>() {
+            if let Some(run) = signals.get(&signal).and_then(|id| runs.get_mut(id)) { run.passed_over |= run.record.begun < self.ticket; }
+        }
+        notify_changes(&state);
     }
 }
 
@@ -2122,7 +2381,7 @@ mod tests {
         let publication = plane.commit(&figure,&bundle(&sample,&["data"],0)).unwrap().publications[0].clone();
         assert!(publication.run().metadata.get(IMPORTED_LINEAGE).is_none());
         assert_eq!(saved.0.load(Ordering::Relaxed),0,"nothing asked for it while publishing");
-        let provenance = Read::from_event(publication).unwrap().provenance();
+        let provenance = Read::from_event(publication).provenance();
         assert_eq!(provenance["run"][IMPORTED_LINEAGE]["lineage"]["root"],Value::Null);
         assert_eq!(provenance["run"]["operation"],"figure-import");
         assert_eq!(saved.0.load(Ordering::Relaxed),1);
@@ -2163,7 +2422,7 @@ mod tests {
                 metadata:json!({"records":{"scan":{"actual_devices":{"rf":{"values":{"frequency":point},"units":{"frequency":"Hz"}}}}}}),
                 parents}).unwrap();
             if point == 2 { later_facts = Some((Arc::downgrade(delivery.publications[0].event()),Arc::downgrade(parent.event()))); }
-            assert!(Read::from_event(delivery.publications[0].clone()).unwrap().provenance().get("acquisition").is_none());
+            assert!(Read::from_event(delivery.publications[0].clone()).provenance().get("acquisition").is_none());
             if point == 0 {
                 let read = Read::from_canonical(delivery.publications[0].clone());
                 let provenance = read.provenance();
@@ -2183,7 +2442,6 @@ mod tests {
         }
         assert!(matches!(plane.commit(&scan,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:3,
             data:block(&sample,9),origin:Some([0,0]),shot_time:None}],metadata:json!({"bad":true}),parents:vec![]}),Err(RuntimeError::InvalidLayout(_))));
-        plane.commit(&scan,&Bundle {inputs:vec![Input::FiniteSnapshot {signal:"scan".into()}],metadata:json!({}),parents:vec![]}).unwrap();
         let complete = plane.read_views(&[(scan.clone(),"scan".into(),None)]).pop().unwrap().unwrap();
         assert_eq!(complete.provenance()["acquisition"],before["acquisition"]);
         plane.retire(&scan).unwrap(); plane.retire(&camera).unwrap();
@@ -2566,48 +2824,24 @@ mod tests {
         assert!(matches!(first.next(Duration::ZERO),Err(RuntimeError::Sealed)));
         assert!(matches!(second.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:2,referenced_bytes:36})));
 
-        // Declared, zero-sample finite data is a real canonical prefix, not
-        // a dense invalid shot. Raw event consumers must not receive it.
+        // An invalid sample is an acquired one, and a read of its dataset outlives its run.
         let plane=Runtime::new();
-        let declared=plane.begin("empty",vec![Declaration {signal:"scan".into(),schema:full,storage:Storage::Finite}],json!({})).unwrap();
+        let declared=plane.begin("scan",vec![Declaration {signal:"scan".into(),schema:full,storage:Storage::Finite}],json!({})).unwrap();
         let declared_schema=plane.schema(&declared,"scan").unwrap();
-        let datasets=plane.subscribe_reads(&declared,vec![ReadRequest {signal:"scan".into(),mode:ReadMode::Dataset}],
-            DeliveryPolicy::Exact {max_events:8,max_referenced_bytes:128},Start::Next).unwrap();
-        let events=plane.subscribe(&declared,vec!["scan".into()],DeliveryPolicy::Exact {max_events:8,max_referenced_bytes:128},Start::Next).unwrap();
-        let prefix_bundle=Bundle {inputs:vec![Input::FiniteSnapshot {signal:"scan".into()}],metadata:json!({}),parents:vec![]};
-        let empty=plane.commit(&declared,&prefix_bundle).unwrap();
-        assert!(empty.publications[0].data().is_none());
-        assert_eq!(empty.publications[0].key.ordinal,None);
-        let prefix=empty.publications[0].canonical().unwrap();
-        assert_eq!((prefix.segment_count(),prefix.written_cells(),prefix.holes()),(0,0,3));
-        assert!(matches!(Read::from_event(empty.publications[0].clone()),Err(RuntimeError::NoData)));
-        assert!(events.next(Duration::ZERO).unwrap().is_none());
-        let late_raw=plane.subscribe(&declared,vec!["scan".into()],DeliveryPolicy::Latest,Start::Current).unwrap();
-        assert!(late_raw.next(Duration::ZERO).unwrap().is_none());
-        let frozen_empty=datasets.next(Duration::ZERO).unwrap().unwrap();
-        assert!(matches!(frozen_empty.reads[0].kind(),ReadKind::Canonical(_)));
         let invalid=DataBlock::new(schema.clone(),OwnedBuffer::from_vec(vec![1u16;6]).into(),Validity::Uniform(false),None).unwrap();
-        let actual=plane.commit(&declared,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:0,
+        plane.commit(&declared,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:0,
             data:invalid,origin:Some([0,0]),shot_time:None}],metadata:json!({}),parents:vec![]}).unwrap();
-        assert_eq!(actual.publications[0].key.ordinal,Some(0));
-        assert_eq!(actual.publications[0].canonical().unwrap().written_cells(),1);
-        assert_eq!(events.next(Duration::ZERO).unwrap().unwrap().publications[0].key.ordinal,Some(0));
-        plane.commit(&declared,&prefix_bundle).unwrap();
-        assert!(events.next(Duration::ZERO).unwrap().is_none());
-        plane.seal(&declared,json!({})).unwrap();
         let held=plane.read_views(&[(declared.clone(),"scan".into(),None)]).pop().unwrap().unwrap();
-        assert_eq!(held.anchor().canonical().unwrap().written_cells(),1);
         plane.retire(&declared).unwrap();
         assert_eq!(held.anchor().canonical().unwrap().written_cells(),1);
-        assert_eq!(frozen_empty.reads[0].anchor().canonical().unwrap().written_cells(),0);
 
         // The same complete-Dataset input atomically carries a partial image
         // and its empty companion without pretending either is a new shot.
         let replacement=plane.begin("snapshot",["image","status"].into_iter().map(|signal|Declaration {
             signal:signal.into(),schema:declared_schema.clone(),storage:Storage::Snapshot}).collect(),json!({})).unwrap();
-        let event_reader=plane.subscribe(&replacement,vec!["image".into(),"status".into()],DeliveryPolicy::Latest,Start::Next).unwrap();
+        let events=plane.subscribe(&replacement,vec!["image".into(),"status".into()],DeliveryPolicy::Exact {max_events:1,max_referenced_bytes:12},Start::Next).unwrap();
         let data=held.anchor().canonical().unwrap().clone().with_window(Some((-3,0))).unwrap();
-        let zero=frozen_empty.reads[0].anchor().canonical().unwrap().clone();
+        let zero=DatasetStore::new(declared_schema.clone()).snapshot();
         let publish=|image:Snapshot,status:Snapshot|plane.commit(&replacement,&Bundle {inputs:vec![
             Input::Dataset {signal:"image".into(),ordinal:None,snapshot:image},
             Input::Dataset {signal:"status".into(),ordinal:None,snapshot:status}],metadata:json!({}),parents:vec![]});
@@ -2615,21 +2849,77 @@ mod tests {
         assert!(replaced.publications.iter().all(|value|value.data().is_none() && value.key.ordinal.is_none()));
         assert!(Arc::ptr_eq(replaced.publications[0].event(),replaced.publications[1].event()));
         assert_eq!(replaced.publications[0].canonical().unwrap().window(),Some((-3,0)));
-        assert!(event_reader.next(Duration::ZERO).unwrap().is_none());
+        let event=events.next(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(event.reads.iter().map(|read|(read.key(),read.is_complete_dataset())).collect::<Vec<_>>(),
+            replaced.publications.iter().map(|value|(value.key(),true)).collect::<Vec<_>>());
         assert_eq!(plane.read_latest(&replacement,"image").unwrap().canonical().unwrap().written_cells(),1);
         publish(zero.clone(),data).unwrap();
         assert_eq!(plane.read_latest(&replacement,"image").unwrap().canonical().unwrap().written_cells(),0);
         let invalid=DatasetStore::new(schema.clone()).snapshot();
         assert!(matches!(publish(zero.clone(),invalid),Err(RuntimeError::SchemaChanged(_))));
         assert_eq!(plane.read_latest(&replacement,"status").unwrap().canonical().unwrap().written_cells(),1);
-        let bounded=plane.subscribe_reads(&replacement,vec![ReadRequest {signal:"image".into(),mode:ReadMode::Dataset}],
-            DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:24},Start::Next).unwrap();
-        for value in 0..3 {
-            let mut store=DatasetStore::new(declared_schema.clone());
-            let data=store.commit(vec![Placement::new([0,0],[1,1],block(&schema,value)).unwrap()]).unwrap();
-            publish(data,zero.clone()).unwrap();
+    }
+
+    /// Of datasets published whole the newest is all there is to take, whatever was asked for: of those of one run, and
+    /// of the runs that wait for their turn. A run of events among them is kept as it was asked for.
+    #[test]
+    fn of_whole_datasets_only_the_newest_waits() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Next).unwrap();
+        for (storage,values) in [(Storage::Snapshot,1..3),(Storage::Latest,3..5),(Storage::Snapshot,5..7),(Storage::Snapshot,7..8),(Storage::Snapshot,8..11),(Storage::Snapshot,0..0)] {
+            let run=plane.begin("of",vec![Declaration {signal:"image".into(),schema:schema.clone(),storage}],json!({})).unwrap();
+            for value in values {
+                let mut said=bundle(&schema,&["image"],value);
+                if storage==Storage::Snapshot {
+                    let snapshot=Snapshot::whole(block(&schema,value as u16)).unwrap();
+                    said.inputs=vec![Input::Dataset {signal:"image".into(),ordinal:Some(value),snapshot}];
+                }
+                plane.commit(&run,&said).unwrap();
+            }
+            plane.seal(&run,json!({})).unwrap();
         }
-        assert!(matches!(bounded.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:3,referenced_bytes:36})));
+        let mut taken=vec![];
+        while let Some(run)=follower.next(Duration::ZERO).unwrap() {
+            let mut of_it=vec![];
+            while let Ok(Some(delivery))=run.next(Duration::ZERO) {of_it.push(delivery.reads[0].key().ordinal.unwrap());}
+            taken.push((run.whole(),of_it));
+        }
+        assert_eq!(taken,[(false,vec![3,4]),(true,vec![10]),(true,vec![])]);
+    }
+
+    /// The shots a derived signal keeps for its group are bounded by what they hold, whole datasets too.
+    #[test]
+    fn the_shots_kept_for_a_group_are_bounded_by_what_they_hold() {
+        let half=GROUP_BYTES/2;
+        let sample=schema();
+        let axis=Axis::new("x".into(),"x".into(),"coordinate".into(),Coordinates::Index {origin:0,len:half/2},None,None,None,None).unwrap();
+        let large=DatasetSchema::new(sample.domain(DomainRole::Repeat).clone(),sample.domain(DomainRole::Point).clone(),
+            Domain::dense(vec![half/2],vec![axis]).unwrap(),sample.value().clone()).unwrap();
+        for storage in [Storage::Latest,Storage::Snapshot] {
+            let plane=Runtime::new();
+            let source=plane.begin("source",vec![Declaration {signal:"image".into(),schema:sample.clone(),storage:Storage::Latest}],json!({})).unwrap();
+            let made=plane.begin_consuming("made",vec![Declaration {signal:"made".into(),schema:large.clone(),storage}],json!({}),"image".into(),Some(source.id()),None).unwrap();
+            let events:Vec<_>=(0..3).map(|ordinal| {
+                let parent=plane.commit(&source,&bundle(&sample,&["image"],ordinal)).unwrap().publications[0].clone();
+                let data=DataBlock::new(large.clone(),OwnedBuffer::from_vec(vec![0u16;half/2]).into(),Validity::Uniform(true),None).unwrap();
+                let input=if storage==Storage::Snapshot {Input::Dataset {signal:"made".into(),ordinal:Some(ordinal),snapshot:Snapshot::whole(data).unwrap()}}
+                    else {Input::Event {signal:"made".into(),ordinal,data,origin:None,shot_time:None}};
+                Arc::downgrade(&plane.commit(&made,&Bundle {inputs:vec![input],metadata:json!({}),parents:vec![parent]}).unwrap().publications[0])
+            }).collect();
+            assert_eq!(events.iter().map(|event|event.upgrade().is_some()).collect::<Vec<_>>(),[false,true,true],"{storage:?}");
+        }
+    }
+
+    /// Who takes only the newest has the newest of each signal, though its run commits them apart.
+    #[test]
+    fn the_newest_of_each_signal_waits_though_they_are_committed_apart() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let run=plane.begin("of",["a","b"].map(|signal|Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}).into(),json!({})).unwrap();
+        let latest=plane.subscribe(&run,vec!["a".into(),"b".into()],DeliveryPolicy::Latest,Start::Next).unwrap();
+        for (ordinal,signals) in [&["a","b"][..],&["a"],&["b"],&["a"],&["a"]].into_iter().enumerate() {plane.commit(&run,&bundle(&schema,signals,ordinal as u64)).unwrap();}
+        let waiting:Vec<_>=std::iter::from_fn(||latest.next(Duration::ZERO).unwrap()).map(|delivery|
+            delivery.publications.iter().map(|event|(event.key().signal.to_string(),event.key().ordinal.unwrap())).collect::<Vec<_>>()).collect();
+        assert_eq!(waiting,[[("b".to_owned(),2)],[("a".to_owned(),4)]]);
     }
 
     #[test]
@@ -2883,6 +3173,36 @@ mod tests {
         assert!(matches!(follow.wake(),Err(RuntimeError::Closed)));
     }
 
+    /// From its end on nothing is owed of a follower: the runs that waited for their turn are let go, who waits for one is
+    /// told at once, and the one it handed over is read on.
+    #[test]
+    fn a_follower_that_has_ended_owes_nothing() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follow=|| {
+            let follow=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Next).unwrap();
+            follow.makes(["level".into()]);
+            follow
+        };
+        let follower=follow();
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let held=taken(&follower);
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!(plane.standing("level"),Standing::Owed);
+        follower.end();
+        assert_eq!((plane.standing("level"),plane.inner.state.lock().unwrap().subscribers.len()),(Standing::Settled,1));
+        assert_eq!(rest(&held),(vec![0],Some(RuntimeError::Sealed)));
+        // The run that stands is handed over first.
+        let (follower,since)=(follow(),Instant::now());
+        assert_eq!(rest(&taken(&follower)),(vec![],Some(RuntimeError::Sealed)));
+        let waited=std::thread::scope(|scope| {
+            let waits=scope.spawn(||follower.next(Duration::from_secs(60)));
+            std::thread::sleep(Duration::from_millis(20));
+            follower.end();
+            waits.join().unwrap()
+        });
+        assert!(matches!(waited,Err(RuntimeError::Closed)) && since.elapsed()<Duration::from_secs(30));
+    }
+
     /// A scan that asks for a new acquisition is not handed what a processor makes only then of an old one,
     /// however many processors its source comes through.
     #[test]
@@ -2961,9 +3281,11 @@ mod tests {
         assert_eq!(ended([&roi,&nested,&fit]),[true,false,true],"what is of the region has its last answer to make");
     }
 
-    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended.
+    /// What is derived of a signal, by whatever steps, is its last once it is of the run that stands and that has ended;
+    /// between the end of that run and its own last it is owed.
     #[test]
     fn what_is_derived_is_settled_once_it_is_of_what_stands() {
+        use Standing::{Open,Owed,Settled};
         let (plane,schema)=(Runtime::new(),schema());
         let derive=|owner:&str,source:&str| {
             let run=plane.signals().into_iter().find(|item|&*item.signal==source).unwrap().generation;
@@ -2972,23 +3294,397 @@ mod tests {
             plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[owner],0)}).unwrap();
             made
         };
-        let settled=|| ["image","roi","nested"].map(|signal|plane.settled(signal));
-        assert_eq!(settled(),[true;3],"nothing of them is to come");
+        let standing=|| ["image","roi","nested"].map(|signal|plane.standing(signal));
+        assert_eq!(standing(),[Settled;3],"nothing of them is to come");
         run_of(&plane,&schema,"camera",&["image"],0..1,true);
         for (owner,source) in [("roi","image"),("nested","roi")] {derive(owner,source);}
-        assert_eq!(settled(),[true;3]);
-        // The next run: until it has published, and then until it has ended, what is derived is made anew.
+        assert_eq!(standing(),[Settled;3]);
+        // The next run owes its first, and what is derived is made anew of it.
         let open=run_of(&plane,&schema,"camera",&["image"],0..0,false);
-        assert_eq!(settled(),[false;3]);
+        assert_eq!(standing(),[Owed;3]);
         plane.seal(&open,json!({})).unwrap();
-        assert_eq!(settled(),[true;3],"it ended with nothing: what was derived before it stays");
+        assert_eq!(standing(),[Settled;3],"it ended with nothing: what was derived before it stays");
+        assert_eq!(plane.stale("nested"),Some(Stale::Unpublished("image".into())));
         let next=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        assert_eq!((standing(),plane.stale("nested")),([Open,Owed,Owed],None));
         derive("roi","image");
-        assert_eq!(settled(),[false;3],"its run goes on, and what is of it");
+        assert_eq!(standing(),[Open,Open,Owed],"its run goes on, and what is of it");
+        // Its last shot is one what is derived has yet to answer.
+        plane.commit(&next,&bundle(&schema,&["image"],1)).unwrap();
         plane.seal(&next,json!({})).unwrap();
-        assert_eq!(settled(),[true,true,false]);
+        assert_eq!(standing(),[Settled,Owed,Owed]);
+        assert!(plane.behind("roi",seen(&plane,"roi").as_ref(),&plane.moment("roi")),"its last is still to be made");
+        let roi=plane.signals().into_iter().find(|item|&*item.signal=="roi").unwrap().generation;
+        plane.commit(&roi,&Bundle {parents:vec![plane.read_latest(&next,"image").unwrap()],..bundle(&schema,&["roi"],1)}).unwrap();
+        assert_eq!(standing(),[Settled,Settled,Owed]);
         derive("nested","roi");
-        assert_eq!(settled(),[true;3]);
+        assert_eq!(standing(),[Settled;3]);
+        // Made otherwise from now on, it owes that whatever its source does, until it is there: not only begun.
+        run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        plane.outdated(&plane.signals().into_iter().find(|item|&*item.signal=="roi").unwrap().generation).unwrap();
+        assert_eq!(standing(),[Open,Owed,Owed]);
+        assert_eq!(plane.awaited("nested"),Some(("roi".into(),Some("image".into()))));
+        derive("roi","image");
+        assert_eq!(standing(),[Open,Open,Owed]);
+        plane.begin_derived("fit",vec![Declaration {signal:"fit".into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),&plane.newest("image").unwrap(),None).unwrap();
+        assert_eq!(plane.standing("fit"),Owed);
+    }
+
+    /// A run is known from its start on: until it has published, what stands is of the run before, and so is what is made of
+    /// that. One that ends without having published leaves that standing, and it is said of it.
+    #[test]
+    fn what_a_started_run_is_to_publish_is_owed() {
+        use Standing::{Open,Owed,Settled};
+        let (plane,schema)=(Runtime::new(),schema());
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        follower.makes(["occupied".into()]);
+        let start=||plane.starting(["image".into()]);
+        let standing=||["image","roi","occupied"].map(|signal|plane.standing(signal));
+        let over=||["image","roi","occupied"].map(|signal|plane.stale(signal).is_some());
+        let derive=|| {
+            let last=plane.newest("image").unwrap();
+            let made=plane.begin_derived("roi",vec![Declaration {signal:"roi".into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),&last,None).unwrap();
+            let read=plane.read_latest(&plane.signals().into_iter().find(|item|&*item.signal=="image").unwrap().generation,"image").unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&["roi"],0)}).unwrap();
+        };
+        let judge=|camera:&Generation| {
+            let taken=follower.next(Duration::ZERO).unwrap().unwrap();
+            let started=plane.starting(["occupied".into()]);
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
+            drop(started);
+            plane.commit(&run,&bundle(&schema,&["occupied"],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            drop(taken);
+        };
+        // The first ever: nothing stands, and it is owed all the same.
+        assert_eq!(standing(),[Settled;3]);
+        let started=start();
+        assert_eq!(standing(),[Owed,Settled,Owed],"of the region nobody has said that there is to be one");
+        assert!(plane.behind("image",None,&plane.moment("image")));
+        assert_eq!([plane.awaited("image"),plane.awaited("occupied"),plane.awaited("roi")],[Some(("image".into(),None)),Some(("image".into(),None)),None]);
+        drop(started);
+        assert_eq!((standing(),over()),([Settled;3],[false;3]),"it never came to anything, and nothing stands");
+        let started=start();
+        let first=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        drop(started);
+        derive();
+        judge(&first);
+        assert_eq!((standing(),over()),([Settled;3],[false;3]));
+        // The next: what stands is not of it.
+        let (last,before)=(seen(&plane,"image"),plane.moment("image"));
+        let started=start();
+        assert_eq!(standing(),[Owed;3]);
+        let after=plane.moment("image");
+        let behind=|seen:&Option<Seen>|[&before,&after].map(|then|plane.behind("image",seen.as_ref(),then));
+        assert_eq!(behind(&last),[false,true],"who had asked before has all there was");
+        let next=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        drop(started);
+        assert_eq!(standing(),[Owed;3],"it has begun, and still published nothing");
+        plane.commit(&next,&bundle(&schema,&["image"],0)).unwrap();
+        assert_eq!(standing(),[Open,Owed,Owed]);
+        assert_eq!(plane.awaited("occupied"),Some(("occupied".into(),Some("image".into()))));
+        assert_eq!(behind(&last),[false,true],"who asked after the start is given something of that run");
+        assert_eq!(behind(&seen(&plane,"image")),[false;2]);
+        derive();
+        plane.seal(&next,json!({})).unwrap();
+        judge(&next);
+        assert_eq!((standing(),over()),([Settled;3],[false;3]));
+        // One that ends with nothing, told by another that knew of it: the first to let go of it says nothing yet.
+        let (asked,started)=(start(),start());
+        drop(asked);
+        assert_eq!((standing(),over()),([Owed;3],[false;3]));
+        drop(started);
+        assert_eq!((standing(),over()),([Settled;3],[true;3]));
+        assert_eq!(plane.stale("roi"),Some(Stale::Unpublished("image".into())));
+        let started=start();
+        assert_eq!(standing(),[Owed;3]);
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        drop(started);
+        assert_eq!((standing(),over()),([Settled,Owed,Owed],[false;3]));
+        // Its processor comes to nothing on it.
+        drop(plane.starting(["occupied".into()]));
+        drop(follower.next(Duration::ZERO).unwrap());
+        assert_eq!((plane.standing("occupied"),plane.stale("occupied")),(Settled,Some(Stale::Unpublished("occupied".into()))));
+    }
+
+    /// What nobody makes anew stays of the run it was made of: from the start of another one of its source on that is said
+    /// of it, and of what is made of it. What follows its source is to have it anew, and what was made of no one run is of
+    /// none before.
+    #[test]
+    fn what_nobody_makes_anew_is_known_to_be_of_an_earlier_run() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let make=|name:&str,source:&str,of:Option<&Generation>,follower:Option<&Follower>| {
+            let run=plane.begin_consuming(name,vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),source.into(),of.map(Generation::id),follower.map(Follower::ticket)).unwrap();
+            plane.commit(&run,&bundle(&schema,&[name],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            run
+        };
+        let left=|signal:&str,source:&str|Some(Stale::Left {signal:signal.into(),source:source.into()});
+        let stale=||["occupied","counts","scanned"].map(|signal|plane.stale(signal));
+        let first=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        follower.makes(["occupied".into()]);
+        let hand=taken(&follower);
+        let judged=make("occupied","image",Some(&first),Some(&follower));
+        drop(hand);
+        make("counts","occupied",Some(&judged),None);
+        make("scanned","image",None,None);
+        assert_eq!(stale(),[None,None,None]);
+        // Its source is started again: who follows it is to judge that, who counted the judged is at rest.
+        let started=plane.starting(["image".into()]);
+        assert_eq!((stale(),plane.standing("occupied")),([None,left("counts","occupied"),None],Standing::Owed));
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        drop(started);
+        let hand=taken(&follower);
+        let judged=make("occupied","image",Some(&next),Some(&follower));
+        drop(hand);
+        assert_eq!(stale(),[None,left("counts","occupied"),None]);
+        make("counts","occupied",Some(&judged),None);
+        assert_eq!(stale(),[None,None,None]);
+        // Nobody follows it any more: one start of its source, and both are of the run before.
+        drop(follower);
+        assert_eq!(stale(),[None,None,None]);
+        let started=plane.starting(["image".into()]);
+        assert_eq!(stale(),[left("occupied","image"),left("occupied","image"),None]);
+        drop(started);
+        let unpublished=||Some(Stale::Unpublished("image".into()));
+        assert_eq!(stale(),[unpublished(),unpublished(),None],"that came to nothing");
+        let last=run_of(&plane,&schema,"camera",&["image"],0..1,false);
+        assert_eq!(stale(),[left("occupied","image"),left("occupied","image"),None]);
+        // A run of its source is over with nothing of it published: making it anew would not help.
+        plane.seal(&last,json!({})).unwrap();
+        run_of(&plane,&schema,"camera",&["image"],0..0,true);
+        assert_eq!(stale(),[unpublished(),unpublished(),None]);
+    }
+
+    /// What something was made of can go, and its maker can be given a source that has yet to publish: what stands was made
+    /// before, whether anybody follows that or not, until there is something of it.
+    #[test]
+    fn what_has_nothing_to_be_made_of_is_known_to_have_been_made_before() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let make=|name:&str,source:&str,of:&Generation| {
+            let run=plane.begin_consuming(name,vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),source.into(),Some(of.id()),None).unwrap();
+            plane.commit(&run,&bundle(&schema,&[name],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            run
+        };
+        let without=|signal:&str,source:&str|Some(Stale::Sourceless {signal:signal.into(),source:source.into()});
+        let stale=||["level","shown"].map(|signal|plane.stale(signal));
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let level=make("level","image",&camera);
+        make("shown","level",&level);
+        assert_eq!(stale(),[None,None]);
+        plane.withdraw("camera").unwrap();
+        assert_eq!(stale(),[without("level","image"),without("level","image")]);
+        // Who follows it has nothing to make it of either; of what is to be made anew nothing is said.
+        let follower=follow_newest(&plane,"image");
+        follower.makes(["level".into()]);
+        assert_eq!(stale(),[without("level","image"),without("level","image")]);
+        let started=plane.starting(["image".into()]);
+        assert_eq!((stale(),plane.standing("level")),([None,Some(Stale::Left {signal:"shown".into(),source:"level".into()})],Standing::Owed));
+        drop(started);
+        let camera=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let hand=taken(&follower);
+        let level=make("level","image",&camera);
+        drop(hand);
+        make("shown","level",&level);
+        assert_eq!(stale(),[None,None]);
+        // Its maker is given another source, which is not there yet.
+        drop(follower);
+        let other=follow_newest(&plane,"other");
+        other.makes(["level".into()]);
+        assert_eq!(stale(),[without("level","other"),without("level","other")]);
+        // Of what does not stand itself there is nothing to say.
+        plane.withdraw("shown").unwrap();
+        assert_eq!(plane.stale("shown"),None);
+    }
+
+    /// Signals can come to be made of each other, by a panel between them given another: what stands of them is told all the same.
+    #[test]
+    fn signals_made_of_each_other_stand_too() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let followers=[("b","a"),("a","b")].map(|(of,made)| {
+            let follower=plane.follow(of,false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+            follower.makes([made.into()]);
+            follower
+        });
+        assert_eq!(plane.standing("a"),Standing::Settled);
+        run_of(&plane,&schema,"a",&["a"],0..1,true);
+        assert_eq!((plane.standing("b"),plane.stale("b")),(Standing::Owed,None));
+        assert!(plane.awaited("b").is_some());
+        drop(followers);
+        assert_eq!(plane.standing("b"),Standing::Settled);
+    }
+
+    /// The newest of a signal, as somebody has seen it.
+    fn seen(plane:&Runtime,signal:&str) -> Option<Seen> {
+        let run=plane.signals().into_iter().find(|held|&*held.signal==signal && held.published)?.generation;
+        Some(plane.read_latest(&run,signal).unwrap().seen())
+    }
+
+    /// Who reads a signal lacks nothing once it has seen what stood of it when it asked, and something of a run that was to
+    /// publish it then.
+    #[test]
+    fn who_has_not_seen_what_there_was_is_behind() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let now=||(seen(&plane,"image"),plane.moment("image"));
+        let behind=|seen:&Option<Seen>,then:&Moment|plane.behind("image",seen.as_ref(),then);
+        let (none,never)=now();
+        assert!(!behind(&none,&never),"there is no such signal");
+        let run=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        let (_,begun)=now();
+        assert!(behind(&none,&begun),"what it is to publish is owed");
+        plane.commit(&run,&bundle(&schema,&["image"],0)).unwrap();
+        let (first,one)=now();
+        assert_eq!([behind(&none,&one),behind(&first,&one),behind(&first,&begun),behind(&first,&never)],[true,false,false,false]);
+        plane.commit(&run,&bundle(&schema,&["image"],1)).unwrap();
+        let (second,two)=now();
+        plane.commit(&run,&bundle(&schema,&["image"],2)).unwrap();
+        assert_eq!([behind(&first,&one),behind(&first,&two),behind(&second,&two)],[false,true,false]);
+        plane.seal(&run,json!({})).unwrap();
+        assert_eq!([behind(&first,&two),behind(&second,&two),behind(&now().0,&two)],[true,false,false]);
+        // The next run has begun: who asks now is owed its first; who had asked has what stood then, or that.
+        let last=seen(&plane,"image");
+        let next=run_of(&plane,&schema,"camera",&["image"],0..0,false);
+        let (_,again)=now();
+        let asked=[&two,&again];
+        assert_eq!(asked.map(|then|behind(&last,then)),[false,true]);
+        assert_eq!(asked.map(|then|behind(&first,then)),[true;2]);
+        plane.commit(&next,&bundle(&schema,&["image"],0)).unwrap();
+        assert_eq!(asked.map(|then|behind(&last,then)),[false,true]);
+        assert_eq!(asked.map(|then|behind(&now().0,then)),[false;2],"nobody is given what the run before had");
+    }
+
+    /// Of what is made of a signal that is acquired again and again, who asks waits for what is made of the runs there were,
+    /// to its end, however far behind that is; for none that was started since. Nor is it given what was made before that
+    /// was asked for anew.
+    #[test]
+    fn what_was_started_since_is_not_waited_for() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let process=|| {
+            let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+            follower.makes(["occupied".into()]);
+            follower
+        };
+        let expose=||run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let make=|follower:&Follower,of:&Generation| {
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(of.id()),Some(follower.ticket())).unwrap();
+            plane.commit(&run,&bundle(&schema,&["occupied"],0)).unwrap();
+            run
+        };
+        let behind=|then:&Moment|plane.behind("occupied",seen(&plane,"occupied").as_ref(),then);
+        let follower=process();
+        let runs:Vec<_>=(0..3).map(|_|expose()).collect();
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        let late=expose();
+        for (step,run) in runs.iter().enumerate() {
+            let taken=taken(&follower);
+            let made=make(&follower,run);
+            assert!(behind(&then),"the runs before that one, and that one until it is over");
+            plane.seal(&made,json!({})).unwrap();
+            assert_eq!((behind(&then),plane.standing("occupied")),(step<2,Standing::Owed));
+            drop(taken);
+        }
+        let hand=taken(&follower);
+        let made=make(&follower,&late);
+        assert_eq!((behind(&then),behind(&plane.moment("occupied")),plane.standing("occupied")),(false,false,Standing::Open),"what is of a run started since, from its first on");
+        plane.seal(&made,json!({})).unwrap();
+        drop(hand);
+        assert_eq!((behind(&plane.moment("occupied")),plane.standing("occupied")),(false,Standing::Settled));
+        // Its processor is started anew on the run that stands, and while it has that in hand the camera again.
+        drop(follower);
+        let started=plane.starting(["occupied".into()]);
+        let follower=process();
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        let hand=taken(&follower);
+        let next=expose();
+        let made=make(&follower,&late);
+        drop(started);
+        assert!(behind(&then));
+        plane.seal(&made,json!({})).unwrap();
+        drop(hand);
+        assert_eq!((behind(&then),plane.standing("occupied")),(false,Standing::Owed));
+        // A panel's region, given another shape as the camera goes on: the old one is what nobody asks for.
+        let derive=|of:&Generation| {
+            let read=plane.read_latest(of,"image").unwrap();
+            let made=plane.begin_derived("roi",vec![Declaration {signal:"roi".into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),None).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&["roi"],0)}).unwrap();
+            made
+        };
+        let old=derive(&next);
+        let (held,then)=(seen(&plane,"roi"),plane.moment("roi"));
+        plane.outdated(&old).unwrap();
+        let other=plane.moment("roi");
+        let last=expose();
+        assert_eq!([&then,&other].map(|then|plane.behind("roi",held.as_ref(),then)),[false,true]);
+        derive(&last);
+        assert!(!plane.behind("roi",seen(&plane,"roi").as_ref(),&other));
+    }
+
+    /// What is made only as its panel draws is told, by whatever steps something is made of it; while that draws nothing,
+    /// what is made of what stands of it is the last.
+    #[test]
+    fn what_a_panel_makes_as_it_draws_is_told() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let region=follow_newest(&plane,"image");
+        let derive=|name:&str,follower:Option<&Follower>| {
+            let run=plane.signals().into_iter().find(|held|&*held.signal=="image").unwrap().generation;
+            let read=plane.read_latest(&run,"image").unwrap();
+            let made=plane.begin_derived(name,vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}],json!({}),read.key(),follower.map(Follower::ticket)).unwrap();
+            plane.commit(&made,&Bundle {parents:vec![read],..bundle(&schema,&[name],0)}).unwrap();
+            made
+        };
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        derive("roi",Some(&region));
+        let fit=derive("fit",None);
+        let processor=plane.follow("fit",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        processor.makes(["kept".into()]);
+        let taken=taken(&processor);
+        let made=plane.begin_consuming("keep",vec![Declaration {signal:"kept".into(),schema:schema.clone(),storage:Storage::Latest}],
+            json!({}),"fit".into(),Some(fit.id()),Some(processor.ticket())).unwrap();
+        plane.commit(&made,&bundle(&schema,&["kept"],0)).unwrap();
+        let drawn=||["image","roi","fit","kept"].map(|signal|plane.drawn(signal).iter().map(|of|of.to_string()).collect::<Vec<_>>());
+        assert_eq!(drawn(),[vec![],vec![],vec!["fit".to_owned()],vec!["fit".to_owned()]]);
+        run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let still=plane.drawn("kept");
+        assert_eq!((plane.standing("kept"),plane.standing_while("kept",&still)),(Standing::Owed,Standing::Open),"it is still at what stands");
+        plane.seal(&made,json!({})).unwrap();
+        drop(taken);
+        assert_eq!((plane.standing("kept"),plane.standing_while("kept",&still)),(Standing::Owed,Standing::Settled));
+        drop(region);
+        assert_eq!(drawn()[1],["roi"],"nobody takes the runs of its source for it any more");
+    }
+
+    /// What a processor makes is not its last while the follower that hands it the runs of its source has another for it.
+    #[test]
+    fn a_processor_with_another_run_to_take_has_more_to_make() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        follower.makes(["occupied".into(),"counts".into()]);
+        let judge=|camera:&Generation| {
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
+            let taken=follower.next(Duration::ZERO).unwrap().unwrap();
+            assert_eq!(plane.standing("occupied"),Standing::Owed);
+            assert_eq!(plane.standing("counts"),Standing::Settled,"this run makes none");
+            plane.commit(&run,&bundle(&schema,&["occupied"],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            taken
+        };
+        let first=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let taken=judge(&first);
+        assert_eq!(plane.standing("occupied"),Standing::Open,"it is still at that run");
+        drop(taken);
+        assert_eq!(plane.standing("occupied"),Standing::Settled);
+        let next=run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        assert_eq!((plane.standing("image"),plane.standing("occupied")),(Standing::Settled,Standing::Owed));
+        drop(judge(&next));
+        assert_eq!(plane.standing("occupied"),Standing::Settled);
     }
 
     /// What a panel derives of a signal leaves with it, by whatever steps: the producer withdrawn, or started again

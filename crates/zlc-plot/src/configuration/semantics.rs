@@ -153,6 +153,8 @@ fn coordinate_field_name(schema: &PlotSchema, reference: &AxisRef) -> Result<Str
 
 fn axis_label(schema: &PlotSchema, reference: &AxisRef) -> Result<String> { Ok(resolve_axis(schema, reference)?.label().to_owned()) }
 
+fn unknown_setting(name: &str) -> PlotError { PlotError::key(format!("unknown semantic setting {}", super::value::repr_str(name))) }
+
 /// The semantic field names of a specification's kind, in order.
 pub fn field_names(spec: &PlotSpec) -> Vec<&'static str> {
     let names: Vec<&'static str> = if let PlotSpec::FacetGrid(grid) = spec {
@@ -572,7 +574,7 @@ pub fn composed_spec(schema: Option<&PlotSchema>, spec: &PlotSpec, values: &Valu
     for name in names {
         if !name.starts_with(FATE_PREFIX) { continue; }
         let value = choice_value(&rest.remove(&name).unwrap());
-        let axis = fate_rows.get(&name).cloned().ok_or_else(|| PlotError::key(super::value::repr_str(&name)))?;
+        let axis = fate_rows.get(&name).cloned().ok_or_else(|| unknown_setting(&name))?;
         fate_values.insert(axis.clone(), value);
         scope.remove(&axis);
     }
@@ -674,7 +676,7 @@ pub fn composed_spec(schema: Option<&PlotSchema>, spec: &PlotSpec, values: &Valu
     if rest.is_empty() { return settled(candidate, &scope); }
     let declared = field_names(&candidate);
     if let Some(unknown) = rest.keys().find(|name| !declared.contains(&name.as_str())) {
-        return Err(PlotError::key(super::value::repr_str(unknown)));
+        return Err(unknown_setting(unknown));
     }
     let assign = |target: &mut PlotSpec, name: &str, choice: &Choice| -> Result<()> {
         match name {

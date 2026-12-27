@@ -238,6 +238,9 @@ impl Panels {
         Ok(())
     }
 
+    /// The signal whose data a panel goes on to show; none of one that holds a read still.
+    pub fn follows(&self, panel: &str) -> Option<&str> { self.bindings.get(panel).filter(|binding| binding.frozen.is_none()).map(|binding| &*binding.signal) }
+
     /// (panel, signal, window, kind as added) of every board panel (not the Edits).
     pub fn describe(&self) -> Vec<(String, String, usize, String)> {
         self.bindings.iter().filter(|(_, binding)| binding.frozen.is_none()).map(|(panel, binding)| (panel.clone(), binding.signal.to_string(), binding.window, binding.initial_kind.clone())).collect()
@@ -476,7 +479,8 @@ pub fn authored<'a>(shown: &Value, prepared: impl Iterator<Item = (&'a String, &
 
 /// A panel's row as the state holds it, made of the document's description: what the figure is and shows,
 /// and apart, as its form (`zlc_core::rows`), what its Setting is drawn from -- its controls, the sizes and
-/// the fit models it can take. A row split before (kept while its panel's next answer is awaited) stands.
+/// the fit models it can take -- and where the axes of its picture stand, for the pointer. A row split before
+/// (kept while its panel's next answer is awaited) stands.
 /// v2 _NumberHandler: a plot's int-or-float control is a plain box that keeps the number's own spelling
 /// (55.0 stays 55.0), never a spin box.
 pub fn split_form(panel: &mut Value) {
@@ -496,6 +500,7 @@ pub fn split_form(panel: &mut Value) {
     form.insert("controls".into(), controls);
     form.insert("size_choices".into(), row.remove("size_choices").unwrap_or(Value::Null));
     form.insert("models".into(), row.get_mut("fit").and_then(Value::as_object_mut).and_then(|fit| fit.remove("models")).unwrap_or(Value::Null));
+    form.insert("axes".into(), row.remove("axes").unwrap_or(Value::Null));
     row.insert(zlc_core::rows::FORM.into(), Value::Object(form));
 }
 

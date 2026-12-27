@@ -15,8 +15,9 @@ pub const FORMAT: &str = "zlc.installation";
 const ENTRY_KEYS: [&str; 4] = ["instance_id", "role", "type_id", "parameters"];
 /// A device entry's optional key: the unit the operator reads each field in (field -> spelling).
 const UNITS: &str = "units";
-/// How long an Apply or Close waits for the runs it stopped (v2 device maintenance).
-const MAINTENANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an Apply or Close waits for the runs it stopped (v2 device maintenance), and a client's reply for what its
+/// command set going.
+pub(crate) const MAINTENANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One device of the apparatus. `units`: the spelling the operator picked in Device Control for each
 /// field they read in another (field -> unit), kept with the apparatus; a field not named is read,
@@ -258,11 +259,20 @@ fn entry_text<'a>(text: Option<&'a str>, key: &str) -> Result<&'a str, String> {
     }
 }
 
-/// v2's one rule for a device id: that text, without `/`. Nothing else is asked of
-/// it; the MCP tool names of its commands are spelled from it (`tool_name`).
+/// v2's one rule for a device id: that text, without `/`. Nothing else is asked of it.
 fn instance_id(id: Option<&str>) -> Result<&str, String> {
     let id = entry_text(id, "instance_id")?;
     if id.contains('/') { Err("device instance_id cannot contain '/'".into()) } else { Ok(id) }
+}
+
+/// A device's commands for who is to run them: what each does, what it takes (none: nothing), and whether it only reads.
+pub(crate) fn command_rows(commands: &[Value]) -> Value {
+    commands.iter().map(|declared| {
+        let mut row = json!({"command": declared["name"], "summary": declared["summary"]});
+        if declared["read_only"] == true { row["reads"] = json!(true); }
+        if declared["input_schema"]["properties"].as_object().is_some_and(|taken| !taken.is_empty()) { row["arguments"] = declared["input_schema"].clone(); }
+        row
+    }).collect()
 }
 
 /// The device family a plugin module belongs to: the folder under `devices/` (v2
@@ -1072,9 +1082,16 @@ impl Workbench {
         Ok(json!({"opening": opened, "closing": closing.iter().map(|(id, _)| id).collect::<Vec<_>>(), "stopping": stopped}))
     }
 
+    /// What ends when its time is up: a device change (whether one did), a client's reply.
+    pub fn poll(&mut self, now: std::time::Instant, host: &mut dyn Host) -> bool {
+        let given_up = self.maintenance_over(now);
+        self.tell_outcomes(now, host);
+        given_up
+    }
+
     /// v2's device maintenance waits 30 s for the runs it stopped: a device still held then
     /// is left as it is, the change not applied, and the line says who it waited for.
-    pub fn poll(&mut self, now: std::time::Instant) -> bool {
+    fn maintenance_over(&mut self, now: std::time::Instant) -> bool {
         let Some(since) = self.settling_since else { return false };
         if now.duration_since(since) < MAINTENANCE_WAIT || !matches!(self.settling, Some(Settling::Apply | Settling::Close(_) | Settling::Restart { .. })) { return false; }
         let held: Vec<String> = self.devices.iter().filter(|(id, live)| live.close_pending && !self.claiming_nodes(id).is_empty())
@@ -1370,9 +1387,11 @@ impl Workbench {
         Ok(())
     }
 
-    /// Stop all has driven every output safe: a device whose fields were read is read again, so that
-    /// Device Control shows what is off now.
-    pub fn made_safe(&mut self) {
+    /// Stop all, asked as `request`, has driven the outputs safe but for `failures`: a device whose fields were read is read
+    /// again, so that Device Control shows what is off now.
+    pub fn made_safe(&mut self, request: u64, failures: &[String], host: &dyn Host) {
+        self.replies.push((request, if failures.is_empty() { Ok(json!({"outputs": "safe"})) } else { Err(format!("Not every output reported safe: {}", failures.join("; "))) }));
+        self.tell_outcomes(std::time::Instant::now(), host);
         let shown: Vec<String> = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open && !live.lost && live.fields.is_some()
             && self.live_type(live).is_some_and(|item| !item.physical_outputs.is_empty())).map(|(id, _)| id.clone()).collect();
         for id in shown { let _ = self.read_device(&id, None, false, Reread::Unasked, None); }
@@ -1537,33 +1556,36 @@ impl Workbench {
         Ok(json!({"device": id, "accepted": live.risk.is_some()}))
     }
 
-    /// An open device's declared command for a name: its MCP tool name, or the windows'
-    /// `<instance>__<command>` of its id as written. A name two devices could mean is none's.
-    fn device_command(&self, name: &str) -> Option<(String, Value)> {
-        let mut found = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open).flat_map(|(id, live)| {
-            let commands = self.live_type(live).map(|item| item.commands.as_slice()).unwrap_or_default();
-            commands.iter().filter(move |command| {
-                let declared = command["name"].as_str().unwrap_or("");
-                name == zlc_core::control::tool_name(id, declared) || name.strip_prefix(id.as_str()).and_then(|rest| rest.strip_prefix("__")) == Some(declared)
-            }).map(move |command| (id.clone(), command.clone()))
-        });
-        let first = found.next()?;
-        found.next().is_none().then_some(first)
+    /// The commands an open device declares (PLUGIN_PROTOCOL §8).
+    fn commands_of(&self, id: &str) -> Result<&[Value], String> {
+        let live = self.devices.get(id).filter(|live| live.state == LiveState::Open).ok_or_else(|| format!("{id} is not open"))?;
+        Ok(self.live_type(live).map_or(&[], |item| &item.commands))
     }
 
-    pub fn handles_command(&self, name: &str) -> bool { self.device_command(name).is_some() }
+    /// Whether a device is open and declares the command.
+    pub fn device_has(&self, id: &str, command: &str) -> bool {
+        self.commands_of(id).is_ok_and(|commands| commands.iter().any(|declared| declared["name"] == command))
+    }
 
-    /// Run a device command in its instance; the reply follows its answer.
-    pub(crate) fn run_device_command(&mut self, name: &str, params: &Value, request: u64) -> Result<(), String> {
-        let (instance, declared) = self.device_command(name).ok_or_else(|| format!("{name} is not a command of an open device"))?;
-        self.refuse_published(&[instance.as_str()])?;
+    /// Run one of an open device's own commands in its instance; the reply follows its answer. `reads`: only one that
+    /// changes nothing, and with none named which there are.
+    pub(crate) fn device_command(&mut self, params: &Value, reads: bool, request: u64) -> Result<Option<Value>, String> {
+        let instance = text(params, "device")?;
+        let commands = self.commands_of(instance)?;
+        let Some(name) = params["command"].as_str() else { return Ok(Some(json!({"device": instance, "commands": command_rows(commands)}))) };
+        let declared = commands.iter().find(|declared| declared["name"] == name).cloned().ok_or_else(|| {
+            let has: Vec<&str> = commands.iter().filter_map(|declared| declared["name"].as_str()).collect();
+            if has.is_empty() { format!("{instance} has no commands of its own") } else { format!("{instance} has no command {name:?}; it has {}", has.join(", ")) }
+        })?;
+        if reads && declared["read_only"] != true { return Err(format!("{name} does not only read; device_command runs it")); }
+        self.refuse_published(&[instance])?;
         // A command that drives the device waits for no one: a run or an outside driver using it refuses it (v2 DeviceUseBusy).
         if declared["drives"] == true {
-            let users = self.device_use(&instance).users();
+            let users = self.device_use(instance).users();
             if !users.is_empty() { return Err(in_use(&users)); }
         }
         let fields: Vec<fields::Field> = serde_json::from_value(declared["params"].clone()).unwrap_or_default();
-        let supplied = params.as_object().cloned().unwrap_or_default();
+        let supplied = params["arguments"].as_object().cloned().unwrap_or_default();
         let (mut values, _) = fields::project_values(&fields, &supplied, true).map_err(|error| format!("{name}: {error}"))?;
         // The file a command names (its declared `file`) is the workspace's when relative (v2
         // lab_editor_action's workspace_path); the plugin host reads or writes it on this computer.
@@ -1574,19 +1596,8 @@ impl Workbench {
             }
         }
         let ticket = self.ticket(Ticket::Command { request });
-        self.plugins.call(&instance, ticket, "command", &json!({"name": declared["name"], "params": values}));
-        Ok(())
-    }
-
-    /// Every open device's commands as MCP tool rows.
-    pub fn plugin_tools(&self) -> Vec<Value> {
-        self.devices.iter().filter(|(_, live)| live.state == LiveState::Open).flat_map(|(id, live)| {
-            self.live_type(live).map(|item| item.commands.clone()).unwrap_or_default().into_iter().map(move |command| {
-                let schema = if command["input_schema"].is_object() { command["input_schema"].clone() } else { json!({"type": "object"}) };
-                json!({"name": zlc_core::control::tool_name(id, command["name"].as_str().unwrap_or("")), "description": command["summary"],
-                       "inputSchema": schema, "annotations": {"readOnlyHint": command["read_only"] == true}})
-            })
-        }).collect()
+        self.plugins.call(instance, ticket, "command", &json!({"name": name, "params": values}));
+        Ok(None)
     }
 
     pub(crate) fn apparatus_state(&self) -> Value {
@@ -1630,6 +1641,9 @@ impl Workbench {
     /// Device types for the Device Manager's Add and each row's Type.
     pub(crate) fn device_types(&self) -> Vec<Value> { self.catalog.devices().map(crate::TypeDescriptor::summary).collect() }
 
+    /// Whether there is such a device: one of the apparatus, or one taken out of it that is still open.
+    pub fn has_device(&self, id: &str) -> bool { self.devices.contains_key(id) || self.apparatus.draft.iter().any(|entry| entry.instance_id == id) }
+
     pub(crate) fn device_rows(&self) -> Vec<Value> {
         let mut ids: Vec<&str> = self.apparatus.draft.iter().map(|entry| entry.instance_id.as_str()).collect();
         ids.extend(self.devices.keys().map(String::as_str).filter(|id| !self.apparatus.draft.iter().any(|entry| entry.instance_id == *id)));
@@ -1671,8 +1685,8 @@ impl Workbench {
                 "device_info": live.map(|live| live.working_point["device_info"].clone()).unwrap_or(Value::Null),
                 "claimed_by": claims,
                 "physical_outputs": kind.map(|item| item.physical_outputs.iter().map(|output| json!({"name": output.name})).collect::<Vec<_>>()).unwrap_or_default(),
-                "commands": if matches!(state, "open" | "disconnected") { kind.map(|item| item.commands.iter().filter_map(|command| command["name"].as_str())
-                    .map(|name| zlc_core::control::tool_name(id, name)).collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() },
+                // What it can be told beside its fields; `device_query` says what each does and takes.
+                "commands": kind.filter(|_| matches!(state, "open" | "disconnected")).map(|item| item.commands.iter().map(|command| command["name"].clone()).collect::<Vec<_>>()).unwrap_or_default(),
                 "fields": live.and_then(|live| live.fields.as_ref().map(|read| self.tunable_rows(id, live, read))),
                 // Accepted for the run that holds the device now: a risk taken for a run that has ended covers nothing.
                 "risk_accepted": live.is_some_and(|live| risk_covers(self.claims_on(id).iter().map(|claim| claim.run.as_str()), live.risk.as_deref())),

@@ -2,7 +2,7 @@
 //! asking window, on a thread of its own), opened where the workspace's rule places them
 //! ([`dialog_start`]): a kind's own document, else its own folder.
 //!
-//! A command from the operator that needs a path and names none asks for it first ([`Dialogs::ask`]):
+//! A command from the operator that needs a path and names none asks for it first (windows.rs `Windows::ask`):
 //! the event loop and every other window go on while the dialog is up. Its answer comes back as an
 //! event; [`Dialogs::answered`] gives the command again with the chosen path in it, to run as if the
 //! operator had named it, or the reply a cancelled (or failed) dialog makes to its request.
@@ -27,6 +27,9 @@ impl Ask {
     pub fn marking(mut self, pointer: &'static str, value: Value) -> Self { self.marks.push((pointer, value)); self }
     /// A reply without a path also carries these sections.
     pub fn unanswered(mut self, sections: Value) -> Self { self.unanswered = sections; self }
+
+    /// The window that gave the command.
+    pub fn window(&self) -> Option<&Kind> { self.window.as_ref() }
 
     /// The command as if the operator had named `path`.
     fn answered(mut self, path: String) -> Value {
@@ -58,25 +61,26 @@ fn put(target: &mut Value, pointer: &str, value: Value) {
 /// What a dialog's answer leads to: its command run with the path, or a reply to its window.
 pub enum Answered { Run { window: Option<Kind>, command: Value }, Reply { window: Option<Kind>, reply: Value } }
 
-/// The dialogs open now, one per window at most; `post` takes each answer back to the event loop.
-pub struct Dialogs<P> { open: zlc_shell::dialog::Dialogs<Option<Kind>>, post: P }
+/// The dialogs open now, one per window at most.
+#[derive(Default)]
+pub struct Dialogs { open: zlc_shell::dialog::Dialogs<Option<Kind>> }
 
-impl<P: Fn(Ask, Answer) + Clone + Send + 'static> Dialogs<P> {
-    pub fn new(post: P) -> Self { Dialogs { open: Default::default(), post } }
-
-    /// Show `spec` for `ask`, owned by `parent` (the asking window), on a thread of its own; its
-    /// answer is posted. Only the operator at a window is asked (v2 present=False): a client
+impl Dialogs {
+    /// Show `spec` for `ask`, owned by `parent` (the asking window), on a thread of its own; `post` takes
+    /// its answer back to the event loop. Only the operator at a window is asked (v2 present=False): a client
     /// (`operator` false) or a run names its paths. A window whose dialog is open is refused another.
-    pub fn ask(&mut self, parent: isize, spec: Spec, ask: Ask, operator: bool) -> Result<(), String> {
+    pub fn ask(&mut self, parent: isize, spec: Spec, ask: Ask, operator: bool, post: impl FnOnce(Ask, Answer) + Send + 'static) -> Result<(), String> {
         if !operator || ask.command.get("_run").is_some() {
             return Err(format!("{} needs its path named: no dialog asks a client or a run", ask.command["action"].as_str().unwrap_or("this command")));
         }
-        let post = self.post.clone();
         self.open.show(ask.window.clone(), parent, spec, dialog_start, move |answer| post(ask, answer))
     }
 
     #[cfg(test)]
-    fn claim(&mut self, window: &Option<Kind>) -> Result<(), String> { self.open.claim(window.clone()) }
+    pub fn claim(&mut self, window: &Option<Kind>) -> Result<(), String> { self.open.claim(window.clone()) }
+
+    /// Whether `window` has a dialog open.
+    pub fn open(&self, window: &Kind) -> bool { self.open.is_open(&Some(window.clone())) }
 
     /// `ask`'s dialog answered: its window may ask again.
     pub fn answered(&mut self, ask: Ask, answer: Answer) -> Answered {
@@ -102,11 +106,9 @@ mod tests {
         assert!(!offered[2].1.contains("*.npz"));
     }
 
-    fn nowhere() -> Dialogs<impl Fn(Ask, Answer) + Clone + Send + 'static> { Dialogs::new(|_: Ask, _: Answer| {}) }
-
     #[test]
     fn a_chosen_path_runs_the_command_as_if_named() {
-        let mut dialogs = nowhere();
+        let mut dialogs = Dialogs::default();
         let ask = Ask::new(Some(Kind::Devices), json!({"id": 7, "action": "save_apparatus"})).marking("/replace_unread", json!(true));
         dialogs.claim(&ask.window).unwrap();
         let Answered::Run { window, command } = dialogs.answered(ask, Ok(Some("C:/a.json".into()))) else { panic!("a chosen path runs") };
@@ -122,22 +124,24 @@ mod tests {
 
     #[test]
     fn a_window_has_one_dialog_at_a_time_and_others_go_on() {
-        let mut dialogs = nowhere();
+        let mut dialogs = Dialogs::default();
         let pulse = Some(Kind::PulseEditor);
         dialogs.claim(&pulse).unwrap();
         assert!(dialogs.claim(&pulse).is_err(), "a second ask of the same window is refused");
+        assert_eq!((dialogs.open(&Kind::PulseEditor), dialogs.open(&Kind::TaskConsole)), (true, false));
         dialogs.claim(&Some(Kind::TaskConsole)).unwrap();
         dialogs.answered(Ask::new(pulse.clone(), json!({"id": 1, "action": "pulse_open"})), Ok(None));
+        assert_eq!((dialogs.open(&Kind::PulseEditor), dialogs.open(&Kind::TaskConsole)), (false, true));
         dialogs.claim(&pulse).unwrap();
     }
 
     #[test]
     fn no_dialog_asks_a_client_or_a_run() {
-        let mut dialogs = nowhere();
+        let mut dialogs = Dialogs::default();
         let spec = || Spec::file("Save apparatus", "Apparatus (*.json)", true, PathBuf::new(), PathBuf::new());
-        let refused = dialogs.ask(0, spec(), Ask::new(None, json!({"id": 3, "action": "save_apparatus"})), false).unwrap_err();
+        let refused = dialogs.ask(0, spec(), Ask::new(None, json!({"id": 3, "action": "save_apparatus"})), false, |_, _| {}).unwrap_err();
         assert!(refused.starts_with("save_apparatus needs its path named"), "{refused}");
-        assert!(dialogs.ask(0, spec(), Ask::new(Some(Kind::TaskConsole), json!({"id": 4, "action": "save_apparatus", "_run": "r1"})), true).is_err());
+        assert!(dialogs.ask(0, spec(), Ask::new(Some(Kind::TaskConsole), json!({"id": 4, "action": "save_apparatus", "_run": "r1"})), true, |_, _| {}).is_err());
         // Neither refusal holds the window.
         dialogs.claim(&None).unwrap();
         dialogs.claim(&Some(Kind::TaskConsole)).unwrap();
@@ -145,7 +149,7 @@ mod tests {
 
     #[test]
     fn a_cancel_replies_null_to_its_request() {
-        let mut dialogs = nowhere();
+        let mut dialogs = Dialogs::default();
         let ask = Ask::new(Some(Kind::TaskConsole), json!({"id": 9, "action": "choose_file", "title": "Pick"}));
         dialogs.claim(&ask.window).unwrap();
         let Answered::Reply { window, reply } = dialogs.answered(ask, Ok(None)) else { panic!("a cancel replies") };
@@ -166,9 +170,9 @@ mod tests {
         let folder = PathBuf::from(&fixture);
         assert!(folder.is_dir());
         let (sender, answers) = std::sync::mpsc::channel();
-        let mut dialogs = Dialogs::new(move |ask: Ask, answer: Answer| { let _ = sender.send((ask, answer)); });
+        let mut dialogs = Dialogs::default();
         let spec = Spec { choose: Choose::Figure(crate::figure_file::FILTER.into()), title: "Open figure".into(), start: folder.clone(), home: folder };
-        dialogs.ask(0, spec, Ask::new(None, json!({"id": 1, "action": "open"})), true).unwrap();
+        dialogs.ask(0, spec, Ask::new(None, json!({"id": 1, "action": "open"})), true, move |ask, answer| { let _ = sender.send((ask, answer)); }).unwrap();
         let (ask, answer) = answers.recv().unwrap();
         if let Answered::Run { command, .. } = dialogs.answered(ask, answer) {
             assert!(crate::figure_file::archive_path(Path::new(command["path"].as_str().unwrap())).unwrap().is_file());

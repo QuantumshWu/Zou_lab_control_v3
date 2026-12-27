@@ -235,7 +235,9 @@ fn collect(params: &Value, plan: &Plan, work: &mut Work, context: &dyn Context) 
             }
         }
         let Some(read) = next else { break; };
-        let ReadKind::Event(parent) = read.kind() else { return Err(invalid("scan collection requires source events, not canonical snapshots")); };
+        let ReadKind::Event(parent) = read.kind() else {
+            return Err(invalid(format!("a scan takes its source shot by shot, and {} publishes all of its dataset anew each time", read.key().signal)));
+        };
         let data = parent.data().ok_or_else(|| invalid("the source event has no data"))?.clone();
         let source_ordinal = read.key().ordinal.ok_or_else(|| invalid("the source event has no ordinal"))?;
         if segment.previous_ordinal.is_some_and(|previous| previous.checked_add(1) != Some(source_ordinal)) {

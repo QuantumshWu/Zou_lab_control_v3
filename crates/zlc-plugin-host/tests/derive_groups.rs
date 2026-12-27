@@ -7,10 +7,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zlc_core::AnyBuffer;
+use zlc_core::{AnyBuffer, DType, OwnedBuffer};
 use zlc_core::control::{Origin, SafeActions};
-use zlc_core::runtime::{Front, Publication, Runtime, SignalDescription};
-use zlc_core::schema::DomainRole;
+use zlc_core::dataset::{DataBlock, Validity};
+use zlc_core::runtime::{Bundle, Declaration, Front, Input, Publication, Runtime, SignalDescription, Storage};
+use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
+use zlc_core::store::{DatasetStore, Placement};
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
 
 type Host = (PluginHost, Runtime, mpsc::Receiver<HostEvent>);
@@ -37,13 +39,18 @@ fn request(values: Value, source: Option<&str>, outputs: &[(&str, &str)]) -> Run
         outputs: outputs.iter().map(|(name, signal)| ((*name).to_owned(), (*signal).to_owned())).collect(), record_devices: false }
 }
 
-fn published(runtime: &Runtime, signal: &str) -> SignalDescription {
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// What comes by itself, once it has.
+fn awaited<T>(what: &str, seconds: u64, come: impl Fn() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
-        if let Some(item) = runtime.signals().into_iter().rev().find(|item| &*item.signal == signal && item.published) { return item; }
-        assert!(Instant::now() < deadline, "{signal} was not published");
+        if let Some(come) = come() { return come; }
+        assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn published(runtime: &Runtime, signal: &str) -> SignalDescription {
+    awaited(&format!("{signal} was not published"), 30, || runtime.signals().into_iter().rev().find(|item| &*item.signal == signal && item.published))
 }
 
 fn await_end(events: &mpsc::Receiver<HostEvent>, wanted: &[&str]) {
@@ -260,6 +267,39 @@ fn a_repeat_group_beside_a_kept_repeat_axis_closes_by_its_own_axis() {
     host.shutdown();
 }
 
+/// What a panel makes of a run with a set number of shots is published whole each time, and holds what it held before:
+/// its groups are answered from each publication alone, and published whole too.
+#[test]
+fn groups_of_a_dataset_published_whole_again_are_answered_anew() {
+    let Some((host, runtime, _events)) = host() else { return };
+    let (source, made) = ("@logic/panel-1/roi_sites", "@logic/groups/a");
+    let axis = |name: &str, len: usize| Axis::new(name.into(), name.into(), name.into(), Coordinates::Index { origin: 0, len }, None, None, None, None).unwrap();
+    let schema = |repeats: usize| DatasetSchema::new(Domain::dense(vec![repeats], vec![axis("repeat", repeats)]).unwrap(), Domain::new(vec![1], vec![], vec![]).unwrap(),
+        Domain::dense(vec![2], vec![axis("site", 2)]).unwrap(), ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+    let region = runtime.begin("panel-1", vec![Declaration { signal: source.into(), schema: schema(4), storage: Storage::Snapshot }], json!({})).unwrap();
+    let publish = |repeats: usize| {
+        let values = (0..repeats).flat_map(|repeat| [0.0, 0.5].map(|site| repeat as f64 * 10.0 + site)).collect::<Vec<_>>();
+        let block = DataBlock::new(schema(repeats), OwnedBuffer::from_vec(values).into(), Validity::Uniform(true), None).unwrap();
+        let snapshot = DatasetStore::new(schema(4)).commit(vec![Placement::new([0, 0], [repeats, 1], block).unwrap()]).unwrap();
+        runtime.commit(&region, &Bundle { inputs: vec![Input::Dataset { signal: source.into(), ordinal: Some(repeats as u64), snapshot }], metadata: json!({}), parents: vec![] }).unwrap();
+    };
+    let variables = json!([{"name": "a", "terms": [{"of": "roi_sites"}], "statistic": "mean", "over": ["repeat"], "by": "repeat", "every": 2}]);
+    publish(1);
+    host.open("groups", "derive", json!({}), json!({})).unwrap();
+    host.start_run("groups", request(json!({"variables": variables}), Some(source), &[("a", made)])).unwrap();
+    for (repeats, want) in [(1, [Some(0.0), Some(0.5), None, None]), (3, [Some(5.0), Some(5.5), Some(20.0), Some(20.5)]), (4, [Some(5.0), Some(5.5), Some(25.0), Some(25.5)])] {
+        if repeats > 1 { publish(repeats); }
+        awaited(&format!("{repeats} repeats were not answered"), 30, || runtime.newest(made).filter(|key| key.ordinal == Some(repeats as u64)));
+        let run = runtime.signals().into_iter().find(|item| &*item.signal == made).unwrap().generation;
+        let latest = runtime.read_latest(&run, made).unwrap();
+        assert_eq!((latest.storage(), latest.canonical().unwrap().segment_count(), latest.canonical().unwrap().holes()), (Storage::Snapshot, 1, 0));
+        let block = latest.canonical().unwrap().segments().next().unwrap().data().clone();
+        let valid = match block.validity() { Validity::Uniform(valid) => vec![*valid; 4], Validity::Mask(mask) => mask.as_slice().to_vec() };
+        assert_eq!(floats(block.values()).into_iter().zip(valid).map(|(value, valid)| valid.then_some(value)).collect::<Vec<_>>(), want);
+    }
+    host.shutdown();
+}
+
 /// A slow clock on a running source: the signal is known from the first delivery, the source
 /// stays live on a board beside it, and each closed group shows.
 #[test]
@@ -273,12 +313,7 @@ fn a_group_on_a_running_source_holds_no_board_back() {
     host.open("groups", "derive", json!({}), json!({})).unwrap();
     let groups = host.start_run("groups", request(json!({"variables": variables}), Some(source), &[("a", "@logic/groups/a")])).unwrap();
     // Declared before its first group closes, six events on.
-    let until = Instant::now() + Duration::from_secs(5);
-    let signal = loop {
-        if let Some(found) = runtime.signals().into_iter().find(|item| &*item.signal == "@logic/groups/a") { break found; }
-        assert!(Instant::now() < until, "not declared");
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let signal = awaited("not declared", 5, || runtime.signals().into_iter().find(|item| &*item.signal == "@logic/groups/a"));
     let requests = [(scan.generation.clone(), std::sync::Arc::<str>::from(source), None), (signal.generation.clone(), std::sync::Arc::<str>::from("@logic/groups/a"), None)];
     let mut front = Front::default();
     let (mut behind, mut reads, mut groups_seen) = (0, 0, std::collections::BTreeSet::new());

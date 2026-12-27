@@ -41,10 +41,11 @@ use zlc_shell::{chrome, delta, frame, pixels, trace};
 
 use std::{collections::{BTreeMap,BTreeSet,VecDeque}, path::PathBuf, sync::{Arc,mpsc,atomic::Ordering}};
 use serde_json::{Map, Value, json};
-use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}, platform::windows::WindowExtWindows};
+use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}};
 use wry::WebContext;
 use zlc_bus::catalog::StateSection;
-use zlc_core::runtime::Runtime;
+use zlc_core::rows::FORM;
+use zlc_core::runtime::{Runtime, Seen};
 use reply::Reply;
 
 /// `window`: the page a command came from (None: a remote client or the host itself).
@@ -53,21 +54,25 @@ enum AppEvent { Command { window: Option<windows::Kind>, command: Value }, Compl
     /// A Figure Viewer's node's plugin call answered (viewer_logic.rs).
     ViewerWorkbench { viewer: u32, event: zlc_workbench::Event },
     CatalogReady, RuntimeChanged, RebaseNeeded, WorkerError(String), InvalidMessage(String), DerivationError(String),
-    Remote(remote::RemoteCall), WaitExpired(u64), Title { window: windows::Kind, title: String },
+    /// A client's call as it comes, and as it is taken up (`remote::Early`).
+    Remote(remote::RemoteCall), Answer(remote::RemoteCall), Title { window: windows::Kind, title: String },
     /// A Figure's record has been read on its own thread: its tabs can be shown.
     RecordRead { document: u32, saved: Arc<archive::SavedRecord> },
     /// The page-drawn title bar's buttons: hover, press, maximized (frame.rs).
     Caption { window: windows::Kind, message: Value }, Pulse(pulse_host::PulseEvent), Native(workbench_host::NativeRequest), PulsePoll,
     /// A held panel's update interval has passed, or a presentation beat is due (cadence::Waker, present.rs).
     Beat,
-    /// A job of this Figure Viewer is done, and what its panels make of it is made (Drawing).
-    Drawn(u32),
+    /// A job for this document is done, with all that its panels make of it (science::Making): the client's request it
+    /// was, and why something is not made.
+    Made { document: u32, request: Option<u64>, failed: Option<String> },
     /// A window's ×, or close_window {window}: what closing it means is its kind's (v2's rules).
     CloseWindow(windows::Kind),
+    /// The experiment closes: who asked it (the journal's `app ended` says it).
+    Close(String),
     /// Save image… finished: the window's request and where the picture went.
     ImageSaved { request: u64, result: Result<Value, String> },
     /// Stop all's outputs have each answered: the request, and those that did not report safe.
-    MadeSafe { request: Value, failures: Vec<String> },
+    MadeSafe { request: u64, failures: Vec<String> },
     /// A file dialog answered the command that asked it (dialog.rs).
     Answered { ask: dialog::Ask, answer: dialog::Answer },
     /// A browser asked to watch, or left (the Browser sharing card changes).
@@ -106,28 +111,30 @@ fn fresh_image_path(today: &std::path::Path) -> PathBuf {
 const SCIENCE_ACTIONS: &[&str] = &["ready", "sync_panels", "close", "describe", "get_fit", "close_panel", "save", "open", "drop_document",
     "present_archive", "pointer", "configure", "scope_step", "focus", "reset_view", "fit"];
 
-struct PendingArchive {data:Arc<archive::MountedArchive>,bindings:panels::Panels,request:u64,document:u32}
+/// A Figure as read, to be drawn once its viewer's page has given its device ratio: its panels take the place of those
+/// shown when all of them are drawn. `request`: the `open` this answers.
+struct Candidate { data: Arc<archive::MountedArchive>, bindings: panels::Panels, request: u64 }
 
-/// A Figure Viewer's job while it is being done (science::Job::drawing): its Viewer counts it until this goes.
-struct Drawing { document: u32, proxy: std::sync::Mutex<tao::event_loop::EventLoopProxy<AppEvent>> }
-impl Drop for Drawing {
-    fn drop(&mut self) { if let Ok(proxy) = self.proxy.lock() { let _ = proxy.send_event(AppEvent::Drawn(self.document)); } }
-}
+/// What a panel's drawing has come to: its picture, the publication that is of, and the one it was last given to show,
+/// which it may not have been able to.
+#[derive(Default)]
+struct Drawn { front: Option<science::Front>, shows: Option<Seen>, given: Option<Seen> }
 
 /// One Figure Viewer's document (v2: one window per opened Figure), numbered
 /// as its window is: its panels (`figure-<n>-<k>`), its accepted state and its archive.
 struct Viewer {
     bindings: panels::Panels, state: Value, pending: bool,
-    /// Its jobs that are not done yet (Drawing).
+    /// The client's `open` it was made for, no other Figure being opened in it since: when that fails it goes again (an
+    /// operator's stays, and says why).
+    made_for: Option<u64>,
+    /// Its jobs that are not done yet, with all they make (science::Making).
     drawing: u32,
     archive: Option<Arc<archive::MountedArchive>>,
     /// Its window is gone; its panels close, then the document is dropped.
     closing: bool,
     /// Its data working copies (Edit data / New data) and their published Applies.
     drafts: manual::Drafts,
-    /// An opened archive's presentation while its new window's page is not up yet: the file is read
-    /// meanwhile, its panels are drawn once the page has given its device ratio.
-    waiting: Option<Value>,
+    candidate: Option<Candidate>,
     /// A preview panel's first target (the archive recipe it starts from), until its document holds it.
     targets: BTreeMap<String, Value>,
     /// The generation each applied copy's signal publishes in.
@@ -149,6 +156,33 @@ struct ViewerPanel { panel: String, title: Option<String>, interval_ms: u64, ove
 fn viewer_offers(number: u32, archive: Option<&archive::MountedArchive>, manual: &[(String, String)], signal: &str) -> bool {
     signal.starts_with(&format!("@logic/{}-", panels::viewer_prefix(number))) || archive.is_some_and(|archive| archive.offers(signal, number))
         || manual.iter().any(|(applied, _)| applied == signal)
+}
+
+/// The open Viewer whose data `signal` is: a panel or a node of it is made there.
+fn viewer_of_signal(viewers: &BTreeMap<u32, Viewer>, signal: &str) -> Option<u32> {
+    viewers.iter().find(|(number, viewer)| !viewer.closing && viewer_offers(**number, viewer.archive.as_deref(), &viewer.drafts.offered(), signal)).map(|(number, _)| *number)
+}
+
+/// The open Figure Viewer a command is of: the one whose panel or node it names, whose window (`open`), or whose signal
+/// a new panel or node is to read. One that names none of them is of the page it comes from.
+fn viewer_for(viewers: &BTreeMap<u32, Viewer>, from: Option<&windows::Kind>, command: &Value) -> Result<Option<u32>, String> {
+    let named = |field: &str| command[field].as_str().filter(|named| !named.is_empty());
+    let page = match from { Some(windows::Kind::FigureViewer(number)) => Some(*number), _ => None };
+    let of = if let Some(id) = named("panel").or_else(|| command["order"][0].as_str()).or_else(|| named("node")).or_else(|| named("node_id")) { panels::viewer_of(id) }
+        else if let Some(window) = named("window") {
+            let windows::Kind::FigureViewer(number) = windows::Kind::named(&json!(window))? else { return Err(format!("The window {window} shows no Figure")) };
+            Some(number)
+        }
+        else { named("source_signal").or_else(|| named("signal")).and_then(|signal| viewer_of_signal(viewers, signal)).or(page) };
+    match of {
+        Some(number) if viewers.get(&number).is_none_or(|viewer| viewer.closing) => Err(format!("FigureViewer {number} is not open")),
+        of => Ok(of),
+    }
+}
+
+/// The experiment's workbench and each Figure Viewer's own: every logic node is of one of them.
+fn workbenches<'a>(own: &'a zlc_workbench::Workbench, viewers: &'a BTreeMap<u32, Viewer>) -> impl Iterator<Item = &'a zlc_workbench::Workbench> {
+    std::iter::once(own).chain(viewers.values().filter_map(|viewer| viewer.logic.as_ref()).map(viewer_logic::Logic::workbench))
 }
 
 /// Where a Figure Viewer's file dialogs start without a Figure: today's folder, made as v2's viewer makes it.
@@ -182,23 +216,28 @@ fn settle_board(board: &mut Vec<ViewerPanel>, state: &mut Value) {
         .map(|item| (text(&item["id"]), text(&item["owner"]), text(&item["shape"]))).collect();
     let shown: Vec<(String, String)> = rows.iter().map(|row| (text(&row["id"]), text(&row["binding"]["signal"]))).collect();
     let tree = |panel: &str| zlc_workbench::viewer_signal_tree(panel, shown.iter().find(|(id, _)| id == panel).map_or("", |(_, signal)| signal.as_str()), &signals, &shown);
+    let outputs = |panel: &str| zlc_workbench::panel_outputs(panel, &rows.iter().find(|row| row["id"] == panel).map(workbench_host::outputs).unwrap_or_default(),
+        &serde_json::Map::new(), |signal| signals.iter().find(|(id, ..)| id == signal).map(|(.., shape)| shape.clone()));
     let mut ordered = rows.clone();
     ordered.sort_by_key(|row| board.iter().position(|entry| row["id"] == entry.panel.as_str()).unwrap_or(usize::MAX));
     state["panels"] = Value::Array(ordered);
     state["board"] = json!({"panels": board.iter().map(|entry| json!({"panel": entry.panel, "title": entry.title,
             "name": entry.title.clone().or_else(|| panels::viewer_caption(&entry.panel)).unwrap_or_default(), "interval_ms": entry.interval_ms,
-            "overlay_signal": entry.overlay, "published_outputs": {}, "outputs": [], zlc_core::rows::FORM: {"signal_tree": tree(&entry.panel)}})).collect::<Vec<_>>(),
+            "overlay_signal": entry.overlay, "published_outputs": {}, FORM: {"signal_tree": tree(&entry.panel), "outputs": outputs(&entry.panel)}})).collect::<Vec<_>>(),
         "paused": false, "selectors": true, "active_task": null, "frozen": {}});
 }
 
 impl Viewer {
     fn new(number: u32) -> Self {
-        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, drawing: 0, archive: None, closing: false,
-            drafts: manual::Drafts::default(), waiting: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
+        Self { bindings: panels::Panels::with_prefix(panels::viewer_prefix(number)), pending: false, made_for: None, drawing: 0, archive: None, closing: false,
+            drafts: manual::Drafts::default(), candidate: None, targets: BTreeMap::new(), generations: BTreeMap::new(), derived: Vec::new(), board: Vec::new(), logic: None,
             state: json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[], "signals":[]}) }
     }
 
     fn settle_board(&mut self) { settle_board(&mut self.board, &mut self.state); }
+
+    /// The Figure read for it, when that is what `command` draws.
+    fn drawing_of(&self, command: &Value) -> Option<&Candidate> { self.candidate.as_ref().filter(|_| command["action"] == "present_archive") }
 
     /// It is drawn again when a signal of its own moved on: another run, its first publication, or its end, with the last
     /// of it to show.
@@ -216,11 +255,11 @@ impl Viewer {
     /// come to by now.
     fn drawn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>) -> bool {
         self.follow_derived(number, &runtime.signals());
-        self.drawing == 0 && !self.due() && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
+        self.drawing == 0 && self.candidate.is_none() && !self.due() && !queue.iter().any(|command| command["_document"] == number && !hovering(command))
     }
 
     /// Its logic with the signals this Viewer offers in reach: `work`, then whatever it makes known goes to the page.
-    fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
+    fn logic_turn(&mut self, number: u32, runtime: &Runtime, queue: &VecDeque<Value>, windows: &mut windows::Windows, remote_pending: &mut remote::Asked,
                   work: impl FnOnce(&mut viewer_logic::Logic, &mut viewer_logic::Scope)) -> Result<(), String> {
         let Some(mut logic) = self.logic.take() else { return Ok(()) };
         let drawn = self.drawn(number, runtime, queue);
@@ -253,7 +292,8 @@ impl Viewer {
         self.state["logic"] = json!([]);
     }
 
-    /// Setting's Panel rows and a carried title, on this viewer's board (v2 panel_only ConsolePresenter).
+    /// Setting's Panel rows and a carried title, on this viewer's board (v2 panel_only ConsolePresenter): what the
+    /// workbench does for the board's panels, kept with this document.
     fn board_command(&mut self, action: &str, command: &Value) -> Result<Value, String> {
         if action == "order_panels" {
             let wanted: Vec<String> = command["order"].as_array().ok_or("order is required")?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -279,13 +319,16 @@ impl Viewer {
                 entry.interval_ms = interval;
                 json!({"panel": panel, "interval_ms": interval})
             }
-            _ => {
+            "set_panel_overlay" => {
                 // A saved Figure's image keeps the rings it was saved with; no judgement of it runs here.
                 let signal = command["signal"].as_str().unwrap_or("");
                 if !signal.is_empty() { return Err(format!("{signal} judges no sites of this panel's image")); }
                 entry.overlay.clear();
                 json!({"panel": panel, "overlay_signal": ""})
             }
+            // Nobody else reads them: its board has no switches for them.
+            "publish_panel_outputs" => return Err("A Figure Viewer's panel publishes all it makes, to that window alone".into()),
+            _ => return Err(format!("{action} is not for a Figure Viewer's panel")),
         };
         self.settle_board();
         Ok(answer)
@@ -334,9 +377,9 @@ fn hovering(command: &Value) -> bool {
 /// The live document's views that may have changed made again (present.rs): the board's signal
 /// list while it has no panel, and the workbench's sections.
 fn build_live(due: &present::Due, state: &mut Value, workbench: &zlc_workbench::Workbench, runtime: &Runtime, bindings: &panels::Panels,
-              targets: &BTreeMap<String, Value>, tools: &remote::Tools) {
+              targets: &BTreeMap<String, Value>) {
     if due.signals { bindings.decorate(state, runtime, |signal| !archive::viewer_owned(signal)); }
-    if due.workbench { workbench_host::decorate(workbench, runtime, bindings, targets, tools, state); }
+    if due.workbench { workbench_host::decorate(workbench, runtime, bindings, targets, state); }
 }
 
 /// What is due told (present.rs). The live document goes to every page with each reply in turn
@@ -345,7 +388,7 @@ fn build_live(due: &present::Due, state: &mut Value, workbench: &zlc_workbench::
 /// may have changed are made again first (`build`); its board's new pictures follow the rows that
 /// frame them, and the windows let go of the panels it no longer has (`kept`: every document's).
 /// Then the pulse board's view.
-fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::Windows, remote_pending: &mut BTreeMap<u64, remote::Pending>,
+fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::Windows, remote_pending: &mut remote::Asked,
            pulse: &mut pulse_host::PulseHost, build: impl FnOnce(&present::Due, &mut Value), kept: impl FnOnce(&Value) -> Vec<String>) -> Result<(), String> {
     let _present = trace::span("ui.present", || json!({"workbench": due.workbench, "pulse": due.pulse, "replies": due.replies.len(), "fronts": due.fronts.len()}));
     if due.workbench || due.signals { build(&due, accepted); }
@@ -367,15 +410,41 @@ fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::W
     if let Some(view) = due.pulse.then(|| pulse.view()).flatten() {
         let mut state = json!({"type": "state", "pulse": view});
         let sent = windows.send(&state);
-        pulse.recycle(&mut state["pulse"]);
+        pulse.recycle(&mut state["pulse"], sent.is_ok() && windows.hears(&windows::Kind::PulseEditor));
         sent?;
     }
     told
 }
 
-/// The workbench's answers to the commands it took, each a reply of its own.
-fn workbench_replies(workbench: &mut zlc_workbench::Workbench) -> Vec<Reply> {
-    workbench.take_replies().into_iter().map(|(request, result)| Reply::to(&json!(request), result)).collect()
+/// The workbench's answers to the commands it took, each a reply of its own: whether there were any.
+fn tell_replies(workbench: &mut zlc_workbench::Workbench, presentation: &mut present::Presentation) -> bool {
+    let replies = workbench.take_replies();
+    let any = !replies.is_empty();
+    if any { presentation.mark(present::Owner::Workbench); }
+    for (request, result) in replies { presentation.reply(Reply::to(&json!(request), result)); }
+    any
+}
+
+/// The panels whose new pictures wait for the next turn (`cohorts`: which are of one shot): pictures of a shot are shown
+/// together, so one superseded as it was drawn holds those back. One that cannot be drawn says why itself, and holds none.
+fn held_back(cohorts: &[Vec<String>], superseded: impl Fn(&String) -> bool) -> BTreeSet<String> {
+    cohorts.iter().filter(|cohort| cohort.iter().any(&superseded)).flatten().cloned().collect()
+}
+
+/// Whether a client's call is for the open pulse's picture, to look at or as a file, and that is still being drawn.
+fn pulse_undrawn(call: &remote::RemoteCall, pulse: &mut pulse_host::PulseHost) -> bool {
+    let wants = match call.name.as_str() {
+        "get_panel_image" => call.params["panel"] == pulse_host::PREVIEW_PANEL,
+        "pulse_preview" => call.params["save"] == true,
+        _ => false,
+    };
+    wants && pulse.drawing()
+}
+
+/// The nodes whose runs ask for their points to be reviewed, and the request of each.
+fn point_reviews(accepted: &Value) -> BTreeMap<String, String> {
+    accepted["logic"].as_array().into_iter().flatten().filter(|row| row["run"]["request"]["kind"] == "point-selection")
+        .filter_map(|row| Some((row["node_id"].as_str()?.to_owned(), row["run"]["request"]["request"].as_str()?.to_owned()))).collect()
 }
 
 fn shows_panel(accepted: &Value, viewers: &BTreeMap<u32, Viewer>, panel: &Value) -> bool {
@@ -431,6 +500,11 @@ fn listed(kind: &windows::Kind, viewers: &BTreeMap<u32, Viewer>) -> bool {
     match kind { windows::Kind::FigureViewer(number) => viewers.get(number).is_some_and(|viewer| !viewer.closing), _ => true }
 }
 
+/// The signal a panel goes on to show, on whichever board it is.
+fn followed<'a>(bindings: &'a panels::Panels, viewers: &'a BTreeMap<u32, Viewer>, panel: &str) -> Option<&'a str> {
+    std::iter::once(bindings).chain(viewers.values().map(|viewer| &viewer.bindings)).find_map(|set| set.follows(panel))
+}
+
 /// The state of each Figure Viewer the operator has, by its window.
 fn viewer_states(viewers: &BTreeMap<u32, Viewer>) -> Vec<(String, &Value)> {
     viewers.iter().filter(|(_, viewer)| !viewer.closing).map(|(number, viewer)| (windows::Kind::FigureViewer(*number).key(), &viewer.state)).collect()
@@ -449,13 +523,24 @@ fn live_device(state: &Value, device: &str) -> bool {
         .any(|row| row["instance_id"] == device && matches!(row["state"].as_str(), Some("open" | "disconnected"))))
 }
 
-/// The Figure Viewer a new Figure opens in: a new one, its window made as it is shown (v2: one per Figure).
-fn take_viewer(viewers: &mut BTreeMap<u32, Viewer>, next: &mut u32) -> u32 {
+/// A new Figure Viewer, which a Figure opens in (v2: one per Figure), and its window; or neither.
+fn new_viewer(viewers: &mut BTreeMap<u32, Viewer>, next: &mut u32, windows: &mut windows::Windows, target: &tao::event_loop::EventLoopWindowTarget<AppEvent>) -> Result<u32, String> {
     let number = *next;
     *next += 1;
+    windows.show(&windows::Kind::FigureViewer(number), target)?;
     viewers.insert(number, Viewer::new(number));
-    number
+    Ok(number)
 }
+
+/// What clients asked that waits for the worker and will not reach it: the commands of the queue, the Figures read.
+fn given_up(queue: &mut VecDeque<Value>, viewers: &mut BTreeMap<u32, Viewer>) -> Vec<u64> {
+    queue.drain(..).map(|command| command["id"].clone()).chain(viewers.values_mut().filter_map(|viewer| viewer.candidate.take()).map(|candidate| json!(candidate.request)))
+        .filter_map(|request| remote::of_client(&request)).collect()
+}
+
+const CLOSING: &str = "The instrument is closing";
+/// What a command for the scientific worker is told once that is no more.
+fn worker_stopped(why: &str) -> String { format!("The scientific worker has stopped ({why}): restart the instrument") }
 
 /// v2 `_apply_data_draft`, the viewer's part: publish the copy under its own
 /// producer (descending from the dataset or Apply it edits) and show it in its
@@ -522,7 +607,7 @@ fn panel_ids(state: &Value) -> Vec<String> {
 
 /// What every window of a run is made with: the WebView2 profile in the checkout's .local, the
 /// page, the browser's arguments and, for automated runs, where the windows are parked.
-fn window_setup() -> Result<(WebContext, windows::Setup), Box<dyn std::error::Error>> {
+fn window_setup(headless: bool) -> Result<(WebContext, windows::Setup), Box<dyn std::error::Error>> {
     let profile = zlc_core::checkout::local("webview2");
     std::fs::create_dir_all(&profile)?;
     let context = WebContext::new(Some(profile));
@@ -554,7 +639,7 @@ fn window_setup() -> Result<(WebContext, windows::Setup), Box<dyn std::error::Er
     }
     // An instrument window, not a browser: F5/Ctrl+R/Ctrl+F/Ctrl+P/F12 would
     // reload or decorate the page (editing and clipboard keys still work).
-    Ok((context, windows::Setup { ui_root, browser_args, devtools: debug_port.is_some(), parked }))
+    Ok((context, windows::Setup { ui_root, browser_args, devtools: debug_port.is_some(), parked, headless }))
 }
 
 fn main() {
@@ -563,7 +648,7 @@ fn main() {
         return;
     }
     trace::point("startup.main", || json!({"created_ns": trace::process_created_ns()}));
-    let installer = std::env::args().any(|arg| arg == "--installer");
+    let (installer, headless) = (std::env::args().any(|arg| arg == "--installer"), std::env::args().any(|arg| arg == "--headless"));
     let routed = diagnostics::route(if installer { "installation" } else { "zlc-desktop" });
     // The application keeps its flight journal from its first moment; the installer has nothing to keep.
     if !installer {
@@ -587,7 +672,7 @@ fn main() {
         Err(panic) => panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string())).unwrap_or_default(),
     };
     journal_ended("failed", json!({"error": error}));
-    routed.fatal(&error);
+    routed.fatal(&error, headless);
     std::process::exit(1);
 }
 
@@ -616,12 +701,15 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // One bounded pool for every panel, fit, projection and raster band:
     // panels run side by side and none waits on another's interpreter.
     rayon::ThreadPoolBuilder::new().thread_name(|index| format!("zlc-pool-{index}")).build_global()?;
-    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--mcp-read-only]";
+    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer | --headless] [--workspace directory] [--mcp-read-only]";
     let (mut initial_path, mut workspace_root) = (None, std::env::var_os("ZLC_WORKSPACE").map(PathBuf::from));
-    // v2's MCP switch: AI clients may drive the instrument as the operator does,
-    // unless it starts with --mcp-read-only (then they only read).
-    let mut mcp_control = true;
+    // Whether AI clients may drive the instrument as its operator does, or only look: the operator's switch
+    // (the Devices window's AI clients), which --mcp-read-only starts off.
+    let clients_operate = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut mode = Mode::Experiment;
+    // Without windows: the experiment, driven by AI clients alone, which open what files they want themselves; nothing
+    // of it comes on screen.
+    let mut headless = false;
     let mut installing = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(flag) = args.next() {
@@ -631,14 +719,21 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--figure-viewer" => mode = Mode::FigureViewer(args.next_if(|arg| !arg.starts_with("--"))),
             "--pulse-editor" => mode = Mode::PulseEditor(args.next_if(|arg| !arg.starts_with("--"))),
             "--installer" => installing = true,
+            "--headless" => headless = true,
             "--workspace" => workspace_root = Some(PathBuf::from(args.next().ok_or(usage)?)),
-            "--mcp-read-only" => mcp_control = false,
+            "--mcp-read-only" => clients_operate.store(false, Ordering::Release),
             _ => return Err(usage.into()),
         }
     }
+    if headless && (installing || initial_path.is_some() || mode != Mode::Experiment) { return Err(usage.into()); }
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     // installation.exe: its window alone, no instrument behind it.
-    if installing { let (context, setup) = window_setup()?; return installer::run(event_loop, context, setup, log); }
+    if installing { let (context, setup) = window_setup(false)?; return installer::run(event_loop, context, setup, log); }
+    // Without windows there is no × to close it by: close_experiment does, and the end of whoever started it with a pipe.
+    if headless {
+        let starter = event_loop.create_proxy();
+        diagnostics::when_starter_ends(move || { let _ = starter.send_event(AppEvent::Close("the program that started it".into())); })?;
+    }
     // The plugins' interpreter (installation.exe's resolver answers) is asked while the first window is made.
     std::thread::spawn(|| { let _ = zlc_plugin_host::plugin_python(); });
     let proxy = event_loop.create_proxy();
@@ -678,8 +773,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let mut worker = Some(worker);
-    let (context, setup) = window_setup()?;
-    let debug_port = std::env::var("ZLC_V3_DEBUG_PORT").ok();
+    let (context, setup) = window_setup(headless)?;
     // Browser sharing serves the same page, read-only, to the lab network (off until Start sharing).
     let share_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let share = share::Share::new(setup.ui_root.clone(), move || { if let Ok(proxy) = share_proxy.lock() { let _ = proxy.send_event(AppEvent::ShareChanged); } });
@@ -698,8 +792,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?);
     // The live document as every page is told it; a reply rides only on the message that answers (reply.rs).
-    let mut accepted = json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[],
-        "acquisition":{"state":"idle","produced":0}});
+    let mut accepted = json!({"type":"state", "document":{"path":"", "title":"Figure Viewer"}, "panels":[]});
     // The live document's panel rows as its last accepted job answered them, before they were decorated.
     let mut answered_rows = Value::Null;
     // The sections of the live board's last answer (present::replace_answer).
@@ -709,12 +802,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut queue: VecDeque<Value> = VecDeque::new();
     // show_window requests answered once their windows are on screen (windows.rs `showing`).
     let mut shows: Vec<(windows::Kind, Value)> = Vec::new();
-    let mut active = false;
+    // The request of the job the worker is at.
+    let mut active: Option<Value> = None;
     let mut closing = false;
     // Closing, in order and each off the window's turn, which goes on answering meanwhile: the document's
     // close (the worker's last job) and the board's SAFE close (PulseHost::shutdown), then the plugins'.
     let (mut document_closed, mut plugins_closing) = (false, false);
-    let mut worker_failed = false;
+    // Why the worker is no more.
+    let mut worker_failed: Option<String> = None;
     // Who began the close (the journal's `app ended` says it): a window's ×, the operator's Close, a client's close_experiment.
     let mut closed_by: Option<String> = None;
     let mut sequence = 0u64;
@@ -744,11 +839,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     // The operator agreed to discard the Pulse Editor's drafts: its close goes ahead.
     let mut discard_pulse = false;
-    let mut reset_document = false;
-    let mut pending_archive:Option<PendingArchive>=None;
     // What Stop all drives safe: the pulse board and every open device's outputs.
     let safe_actions = zlc_core::control::SafeActions::new();
     accepted["share"] = share.state();
+    // What AI clients may do, and what one last changed: for the operator (Devices window).
+    accepted["clients"] = json!({"operate": clients_operate.load(Ordering::Acquire), "last": null});
     // Device plugins run in their own processes; the core holds no interpreter.
     // Their Python is the checkout's science environment (ZLC_PLUGIN_PYTHON overrides),
     // its environment set by the host: started from Explorer, nothing else is needed.
@@ -792,7 +887,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (reply_proxy, core_proxy) = (std::sync::Mutex::new(event_loop.create_proxy()), std::sync::Mutex::new(event_loop.create_proxy()));
     let core_calls: Arc<dyn Fn(remote::RemoteCall) -> Result<(), String> + Send + Sync> = Arc::new(move |call| core_proxy.lock().map_err(|_| "instrument closing".to_owned())?
         .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()));
-    let builtin = workbench_host::Builtin::new(runtime.clone(), plugins.as_ref().ok().cloned(), Arc::new(move |event| {
+    let builtin = workbench_host::Builtin::new(plugins.as_ref().ok().cloned(), Arc::new(move |event| {
         if let Ok(proxy) = reply_proxy.lock() { let _ = proxy.send_event(AppEvent::Workbench(event)); }
     }), core_calls.clone());
     // No science environment: the Device Manager says so for every plugin family.
@@ -832,31 +927,36 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Workbench command {missing} is not in the catalogue").into());
     }
     let mut pending_targets: std::collections::BTreeMap<String, Value> = Default::default();
-    let tools: remote::Tools = Default::default();
+    // Whether it is closing: a client that asks only what runs here is told so.
+    let ending: Arc<std::sync::atomic::AtomicBool> = Default::default();
     presentation.mark(present::Owner::Workbench);
     let remote_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let root = workbench.workspace().root.clone();
-    let (endpoint, endpoint_record, connection_record) = remote::start_endpoint(move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
-        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, tools.clone(), root.clone(), runtime.clone())?;
+    let kind = match mode { Mode::Experiment => zlc_bus::door::Kind::Experiment, Mode::FigureViewer(_) => zlc_bus::door::Kind::FigureViewer, Mode::PulseEditor(_) => zlc_bus::door::Kind::PulseEditor };
+    remote::open_door(kind, move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
+        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), clients_operate.clone(), ending.clone(), root.clone())?;
     let self_proxy = event_loop.create_proxy();
-    // The operator's file dialogs, each on its own thread; their answers come back as events.
-    let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
-    let mut remote_pending: std::collections::BTreeMap<u64, remote::Pending> = Default::default();
+    let mut remote_pending = remote::Asked::default();
+    // What clients have asked that is still to be taken up.
+    let mut early: Vec<remote::Early> = Vec::new();
+    // The plugin types are known, or never will be (no plugin host, a Pulse Editor alone).
+    let mut types_known = plugins.is_err() || matches!(mode, Mode::PulseEditor(_));
     let mut waiters: Vec<remote::Waiter> = Vec::new();
-    let mut latest_fronts: std::collections::BTreeMap<String, science::Front> = Default::default();
+    // The point reviews open, by node: the request each is of.
+    let mut reviews: BTreeMap<String, String> = Default::default();
+    let mut drawn: BTreeMap<String, Drawn> = Default::default();
     let mut next_remote = remote::FIRST_REMOTE_REQUEST;
-    let first = &windows.get(&match &mode { Mode::Experiment => windows::Kind::Devices, Mode::FigureViewer(_) => windows::Kind::FigureViewer(1), Mode::PulseEditor(_) => windows::Kind::PulseEditor })
-        .expect("the first window").window;
-    println!("{}", json!({"type":"native-window", "hwnd":first.hwnd(), "dpr":first.scale_factor(),
-        "inner_size":[first.inner_size().width,first.inner_size().height], "debug_port":debug_port,
-        "mcp":{"url":format!("http://{}/mcp", endpoint.address), "record":endpoint_record}}));
+    // Whoever started it and reads its output knows it is up.
+    println!("{}", json!({"type": "started", "pid": std::process::id()}));
     event_loop.run(move |event, target, flow| {
-        let _keep_alive = &endpoint;
         *flow = ControlFlow::Wait;
-        let error_request = match &event {
-            Event::UserEvent(AppEvent::Command { command, .. }) => command.get("id").cloned(),
-            _ => None,
+        // Whose command this turn is at: an error on the way is its answer. What else will not be done, and why.
+        let mut asked = match &event {
+            Event::UserEvent(AppEvent::Command { command, .. }) => command["id"].clone(),
+            Event::UserEvent(AppEvent::Completed(completion)) => json!(completion.request),
+            _ => Value::Null,
         };
+        let mut undone: Vec<(u64, String)> = Vec::new();
         // What this turn of the loop handles: the journal's count of the loop's use names its longest turn
         // by it (resources.rs), and so does the opt-in timing (ZLC_V3_TRACE), one span per turn.
         let handles: std::borrow::Cow<'static, str> = match &event {
@@ -889,6 +989,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(viewer) = viewers.get_mut(&number) {
                                 viewer.closing = true;
                                 viewer.close_logic(number, &runtime);
+                                remote::viewer_gone(&mut remote_pending, number, false);
                                 for panel in panel_ids(&viewer.state) { queue.push_back(json!({"id":0,"action":"close_panel","panel":panel,"_document":number})); }
                                 queue.push_back(json!({"id":0,"action":"drop_document","_document":number}));
                             }
@@ -917,32 +1018,31 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             windows.close(&kind);
                             if editor == windows::Editor::Slm { slm.forget(&device); }
                             editors.remove(&kind);
-                            if workbench.handles_command(&format!("{device}__editor_close")) {
-                                let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": format!("{device}__editor_close")}) });
+                            if workbench.device_has(&device, "editor_close") {
+                                let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "device_command", "device": device, "command": "editor_close"}) });
                             }
                             return Ok(());
                         }
-                        // Closing a review rejects it, as v2's dialog did: the run is told Stop, then it goes.
+                        // Closing a review rejects it, as v2's dialog did: the run is told Stop, and its review goes with its request.
                         Some(windows::Kind::Review(node)) => {
-                            let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node.as_str()))
-                                .map(|row| row["run"]["request"]["request"].clone()).unwrap_or(Value::Null);
-                            if !request.is_null() {
+                            if let Some(request) = reviews.get(&node) {
                                 let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "answer_request", "node": node, "request": request, "response": null}) });
                             }
-                            let _ = self_proxy.send_event(AppEvent::Command { window: None, command: json!({"id": 0, "action": "close_point_review", "node": node}) });
                             return Ok(());
                         }
                         // Devices and TaskConsole close the experiment (v2 close guards).
                         _ => {}
                     }
-                    closed_by.get_or_insert_with(|| format!("{window} window closed"));
-                    if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
+                    let _ = self_proxy.send_event(AppEvent::Close(format!("{window} window closed")));
+                }
+                Event::UserEvent(AppEvent::Close(by)) => {
+                    closed_by.get_or_insert(by);
+                    if worker_failed.is_some() { *flow = ControlFlow::Exit; return Ok(()); }
                     if !closing {
                         closing = true;
-                        tools.set_closing();
+                        ending.store(true, Ordering::Release);
                         builtin.stop_all();
-                        pulse.shutdown();
-                        queue.clear();
+                        undone.extend(given_up(&mut queue, &mut viewers).into_iter().chain(pulse.shutdown()).map(|request| (request, CLOSING.to_owned())));
                         queue.push_back(json!({"id":0,"action":"close"}));
                     }
                 }
@@ -964,10 +1064,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let read = zlc_bus::catalog::find(&action).is_some_and(|spec| spec.read_only);
                     if !read && !matches!(action.as_str(), "sync_panels"|"pointer"|"map_ready"|"frame_consumed"|"mappings_released"|"describe"|"ready") {
                         zlc_core::journal::note_with("app", "action", || json!({"action": action, "window": from.as_ref().map(|kind| format!("{kind:?}")), "command": command}));
+                        let of = ["node", "device", "panel", "document", "path"].iter().find_map(|key| command[*key].as_str());
+                        remote::changes(&mut remote_pending, &command, json!({"client": command["_origin"], "command": action, "of": of}));
                     }
                     if matches!(action.as_str(), "map_ready"|"frame_consumed"|"mappings_released") {
                         // A page's own mappings: they are its window's.
-                        return match from.as_ref().and_then(|kind| windows.get_mut(kind)) { Some(window) => window.pixels.acknowledge(&command), None => Ok(()) };
+                        return match &from { Some(kind) => windows.acknowledge(kind, &command), None => Ok(()) };
                     }
                     if action == "frontend_error" {
                         let error = format!("Frontend: {}", command["error"].as_str().unwrap_or("unknown presentation error"));
@@ -996,14 +1098,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let origin = remote::take_origin(&mut command);
                     if let Some(spec) = zlc_bus::catalog::find(&action) {
                         spec.validate(&remote::parameters(&command)).map_err(|error| format!("Invalid {action}: {error}"))?;
-                    } else if workbench.handles_command(&action) {
                     } else if !origin.is_operator() {
                         return Err(format!("{action} is not a command remote clients can send"));
                     }
                     // An SLM Editor's window speaks of its picture and its file dialogs;
-                    // the device hears its own editor_* command (what an MCP client sends).
+                    // the device hears its own editor_* command, as from anyone (device_command).
                     let (action, mut command) = match action.as_str() {
-                        "slm_paint" => { crate::trace::point("slm.paint", || json!({"id": command["id"]})); let paint = slm.paint(&command)?; (paint["action"].as_str().unwrap_or("").to_owned(), paint) }
+                        "slm_paint" => { crate::trace::point("slm.paint", || json!({"id": command["id"]})); ("device_command".to_owned(), slm.paint(&command)?) }
                         "slm_file" => {
                             let device = command["device"].as_str().ok_or("Name the SLM")?.to_owned();
                             let file = command["file"].as_str().ok_or("Name the file action")?.to_owned();
@@ -1013,17 +1114,20 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 let data = workbench.workspace().data();
                                 let spec = dialog::Spec::file(spec["title"].as_str().unwrap_or(""), spec["filter"].as_str().unwrap_or(""),
                                                               spec["save"] == true, data.join(spec["name"].as_str().unwrap_or("")), data);
-                                return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                                return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                             };
-                            let named = format!("{device}__editor_{file}");
-                            (named.clone(), json!({"id": command["id"], "action": named, "path": path}))
+                            ("device_command".to_owned(), json!({"id": command["id"], "action": "device_command", "device": device, "command": format!("editor_{file}"), "arguments": {"path": path}}))
                         }
                         _ => (action, command),
                     };
-                    if action == "close_window" && command.get("window").is_some_and(|window| !window.is_null()) {
+                    if action == "close_window" {
                         // One window, as its × closes it (MCP addresses it by name).
-                        let kind = command["window"].as_str().and_then(windows::Kind::parse).filter(|kind| windows.get(kind).is_some() && listed(kind, &viewers))
-                            .ok_or_else(|| format!("No open window {}", command["window"]))?;
+                        let kind = windows::Kind::named(&command["window"])?;
+                        if windows.get(&kind).is_none() || !listed(&kind, &viewers) { return Err(format!("The window {} is not open", kind.key())); }
+                        // One that is the program's own closes with it, by the command that asks about what is unsaved.
+                        if matches!(kind, windows::Kind::Devices | windows::Kind::TaskConsole) || standalone && kind == windows::Kind::PulseEditor {
+                            return Err(format!("The window {} closes with the program: close_experiment does", kind.key()));
+                        }
                         self_proxy.send_event(AppEvent::CloseWindow(kind)).map_err(|_| "event loop closed".to_owned())?;
                         let state = json!({"type":"state", "request": command["id"], "error": null, "result": {"closed": command["window"]}});
                         remote::settle(&state, &mut remote_pending);
@@ -1034,25 +1138,25 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         discard_pulse = true;
                         return self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::PulseEditor)).map_err(|_| "event loop closed".to_owned());
                     }
-                    if action == "close_window" {
-                        if !origin.is_operator() { return Err("Name the window to close".into()); }
-                        closed_by.get_or_insert_with(|| "close_window".into());
-                        closing = true;
-                        builtin.stop_all();
-                        pulse.shutdown();
-                        queue.clear(); command = json!({"id":0,"action":"close"});
-                    }
                     if action == "stop_all" {
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                             queue: &mut queue, targets: &mut pending_targets };
-                        workbench.stop_all(&mut host);
+                        let request = command["id"].as_u64().unwrap_or(0);
+                        workbench.stop_everything(&origin, request, &mut host);
                         workbench_host::deliver(&mut workbench, &builtin, &mut host);
-                        accepted["acquisition"] = builtin.acquisition();
                         // Every output is asked at once, off this turn; the command is answered when each has answered.
                         accepted["stop_all"] = json!({"state": "making_safe"});
                         presentation.mark(present::Owner::Workbench);
-                        let (proxy, request) = (self_proxy.clone(), command["id"].clone());
+                        let proxy = self_proxy.clone();
                         safe_actions.make_safe_then(move |failures| { let _ = proxy.send_event(AppEvent::MadeSafe { request, failures }); });
+                        return Ok(());
+                    }
+                    if action == "let_clients_operate" {
+                        // The operator's alone: no client is offered it (the catalogue has none).
+                        let operate = command["operate"] == true;
+                        clients_operate.store(operate, Ordering::Release);
+                        accepted["clients"]["operate"] = json!(operate);
+                        presentation.reply(Reply::to(&command["id"], Ok(Value::Null)));
                         return Ok(());
                     }
                     if matches!(action.as_str(), "share_start" | "share_stop" | "share_decide") {
@@ -1061,9 +1165,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             "share_start" => {
                                 let mut state = accepted.clone();
                                 state["pulse"] = pulse.state();
-                                let fronts = latest_fronts.iter().filter_map(|(panel, front)| accepted["panels"].as_array()
+                                let fronts = drawn.iter().filter_map(|(panel, drawn)| accepted["panels"].as_array()
                                     .and_then(|rows| rows.iter().find(|row| row["id"] == panel.as_str()))
-                                    .and_then(|row| row["frame"]["sequence"].as_u64()).map(|sequence| (panel.clone(), sequence, front.clone()))).collect();
+                                    .and_then(|row| Some((panel.clone(), row["frame"]["sequence"].as_u64()?, drawn.front.clone()?)))).collect();
                                 share.start(&state, fronts)
                             }
                             "share_stop" => { share.stop(); Ok(()) }
@@ -1074,8 +1178,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     if action == "show_window" {
-                        let kind = command["window"].as_str().and_then(windows::Kind::parse)
-                            .ok_or("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device>, log:<device>, slm-editor:<device>, addressing-editor:<device> or review:<node>")?;
+                        if windows.headless() { return Err(windows::NO_WINDOWS.into()); }
+                        let kind = windows::Kind::named(&command["window"])?;
                         match &kind {
                             // A review window is its run's request's: it opens with it, never on its own.
                             windows::Kind::Review(node) if windows.get(&kind).is_none() => return Err(format!("{node} has no open point review")),
@@ -1118,7 +1222,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             // `save`: a file to write (a device editor's Export…), the Save dialog asking before it overwrites one.
                             let filter = command["filter"].as_str().unwrap_or("").to_owned();
                             let choose = if !file { dialog::Choose::Folder } else if command["save"] == true { dialog::Choose::Save(filter) } else { dialog::Choose::Open(filter) };
-                            return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
+                            return windows.ask(dialog::Spec { choose, title, start, home }, dialog::Ask::new(from, command), origin.is_operator());
                         };
                         let chosen = folder.as_ref().and_then(|folder| std::path::Path::new(path).strip_prefix(folder).ok())
                             .filter(|inside| !inside.as_os_str().is_empty()).map_or_else(|| path.to_owned(), |inside| inside.display().to_string());
@@ -1137,11 +1241,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             None => {
                                 let spec = dialog::Spec::file("Save screenshot", "PNG images (*.png)", true,
                                                               workbench.workspace().today().join("screenshot.png"), workbench.workspace().data());
-                                return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                                return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                             }
                         };
                         let saved = self_proxy.clone();
-                        return windows.get(&shown).ok_or_else(|| format!("The {} window is not open", shown.title()))?.pixels.capture(move |png| {
+                        return windows.capture(&shown, move |png| {
                             let result = png.and_then(|png| write_image(&path, &png));
                             let _ = saved.send_event(AppEvent::ImageSaved { request, result });
                         });
@@ -1163,8 +1267,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let figures: Vec<_> = asking.into_iter().chain(viewers.values()).filter_map(|viewer| Some(viewer.archive.as_ref()?.saved())).collect();
                         match archive::played(&figures, command["key"].as_str())? {
                             archive::Played::Pulse(played) => {
-                                let answer = pulse.open_recorded(&played.tree.to_string(), command["discard_changes"] == true);
-                                pulse_answer(&mut presentation, command["id"].as_u64().unwrap_or(0), pulse_host::Handled::Now(answer));
+                                let request = command["id"].as_u64().unwrap_or(0);
+                                let handled = pulse.open_recorded(played.tree.to_string(), command["discard_changes"] == true, origin.is_operator(), request);
+                                pulse_answer(&mut presentation, request, handled);
                             }
                             // The record is read off this turn, and the command given again then.
                             archive::Played::Unread(record) => {
@@ -1179,7 +1284,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // The window asks where a file goes when its command does not say (v2: Save Pulse always asks).
                         if origin.is_operator() {
                             if let Some((title, filter, save, start, home)) = remote::parameters(&command).as_object().and_then(|args| pulse.editor.file_dialog(&action, args)) {
-                                return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file(title, filter, save, start, home), dialog::Ask::new(from, command), true);
+                                return windows.ask(dialog::Spec::file(title, filter, save, start, home), dialog::Ask::new(from, command), true);
                             }
                         }
                         let request = command["id"].as_u64().unwrap_or(0);
@@ -1188,61 +1293,43 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         pulse_answer(&mut presentation, request, handled);
                         return Ok(());
                     }
-                    if worker_failed { return Err("Scientific worker stopped; restart after the displayed error".into()); }
-                    // A Figure Viewer's board is its own (v2 panel_only): its order, panel names,
-                    // intervals and Overlay are kept with its document, not the live board's.
-                    if matches!(action.as_str(), "order_panels" | "rename_panel" | "set_panel_interval" | "set_panel_overlay") {
-                        let viewer_number = match &from {
-                            Some(windows::Kind::FigureViewer(number)) => Some(*number),
-                            _ => command["panel"].as_str().or_else(|| command["order"][0].as_str()).and_then(panels::viewer_of),
-                        };
-                        if let Some(number) = viewer_number {
-                            let viewer = viewers.get_mut(&number).filter(|viewer| !viewer.closing).ok_or_else(|| format!("FigureViewer {number} is not open"))?;
+                    if let Some(why) = &worker_failed { return Err(worker_stopped(why)); }
+                    // Who is named answers: a Figure Viewer's board and nodes are its own (v2 panel_only), kept with its document.
+                    let of_viewer = viewer_for(&viewers, from.as_ref(), &command)?;
+                    if let Some(number) = of_viewer.filter(|_| zlc_workbench::Workbench::handles(&action)) {
+                        let viewer = viewers.get_mut(&number).expect("it is open");
+                        if ["panel", "order"].iter().any(|named| !command[*named].is_null()) {
                             let result = viewer.board_command(&action, &command)?;
                             return viewer_message(&mut viewer.state, Reply::to(&command["id"], Ok(result)), |message| {
                                 remote::settle(message, &mut remote_pending);
                                 windows.send_to(&windows::Kind::FigureViewer(number), message)
                             });
                         }
-                    }
-                    // A node of a Figure Viewer is its Viewer's: from its window, or named (MCP).
-                    if viewer_logic::COMMANDS.contains(&action.as_str()) {
-                        let viewer_number = match &from {
-                            Some(windows::Kind::FigureViewer(number)) => Some(*number),
-                            _ => command["node"].as_str().and_then(panels::viewer_of),
-                        };
-                        if let Some(number) = viewer_number {
-                            let viewer = viewers.get_mut(&number).filter(|viewer| !viewer.closing).ok_or_else(|| format!("FigureViewer {number} is not open"))?;
+                        if action == "add_node" || !command["node"].is_null() {
                             if viewer.logic.is_none() {
                                 if zlc_workbench::Plugins::discovering(&builtin) { return Err("The plugin types are still being discovered".into()); }
                                 let proxy = std::sync::Mutex::new(self_proxy.clone());
-                                viewer.logic = Some(viewer_logic::Logic::new(runtime.clone(), plugins.as_ref().map_err(Clone::clone)?.clone(), &root, Arc::new(move |event| {
+                                viewer.logic = Some(viewer_logic::Logic::new(plugins.as_ref().map_err(Clone::clone)?.clone(), &root, Arc::new(move |event| {
                                     if let Ok(proxy) = proxy.lock() { let _ = proxy.send_event(AppEvent::ViewerWorkbench { viewer: number, event }); }
                                 }), core_calls.clone())?);
                             }
+                            remote::in_viewer(&mut remote_pending, &command, number);
                             let (params, request) = (remote::parameters(&command), command["id"].as_u64().unwrap_or(0));
                             return viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending,
                                 |logic, scope| logic.command(number, &action, &params, &origin, request, scope));
                         }
                     }
-                    if matches!(action.as_str(), "start_camera" | "stop_camera") || zlc_workbench::Workbench::handles(&action)
-                        || workbench.handles_command(&action) {
+                    if zlc_workbench::Workbench::handles(&action) {
                         if let Some((title, filter, save, start, home)) = workbench.file_dialog(&action).filter(|_| command["path"].is_null()) {
                             let ask = dialog::Ask::new(from.clone(), command);
                             // The save dialog asked before replacing a file: it may replace one not read in full.
                             let ask = if action == "save_apparatus" { ask.marking("/replace_unread", json!(true)) } else { ask };
-                            return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file(title, filter, save, start, home), ask, origin.is_operator());
+                            return windows.ask(dialog::Spec::file(title, filter, save, start, home), ask, origin.is_operator());
                         }
                         let request = command["id"].as_u64().unwrap_or(0);
-                        if action == "start_camera" && builtin.active() { return Err("Camera acquisition is already active".into()); }
-                        if action == "start_camera" { reset_document = bindings.is_empty(); }
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                             queue: &mut queue, targets: &mut pending_targets };
-                        let alias = match action.as_str() {
-                            "start_camera" => Some(workbench_host::start_camera(&mut workbench, &builtin, &command, &origin, &mut host)),
-                            "stop_camera" => Some(workbench_host::stop_camera(&mut workbench, &builtin, &origin, &mut host)),
-                            _ => { workbench_host::run(&mut workbench, &builtin, &action, &remote::parameters(&command), &origin, request, &mut host); None }
-                        };
+                        workbench_host::run(&mut workbench, &builtin, &action, &remote::parameters(&command), &origin, request, &mut host);
                         if workbench.on_runtime(&mut host) { workbench_host::deliver(&mut workbench, &builtin, &mut host); }
                         tell_editor_claims(&mut pulse, &workbench);
                         presentation.mark(present::Owner::Pulse);
@@ -1252,36 +1339,20 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // A changed Overlay redraws the picture it is of, data or not.
                         if action == "set_panel_overlay" { pending.store(true, Ordering::Release); }
                         // What the panels publish, the worker is told with every job: with this one, whatever is drawn or not.
-                        if action == "publish_panel_outputs" { queue.push_back(json!({"id":0,"action":"describe"})); }
-                        accepted["acquisition"] = builtin.acquisition();
-                        let mut replies = Vec::new();
-                        if let Some(result) = alias { result?; replies.push(Reply::done(&command["id"])); }
-                        let answered = workbench_replies(&mut workbench);
+                        if action == "publish_panel_outputs" {
+                            let told = json!({"id": remote::of_client(&command["id"]).unwrap_or(0), "action": "describe"});
+                            remote::works(&mut remote_pending, &told);
+                            queue.push_back(told);
+                        }
                         // A device command handed to its device changes nothing here until the device
                         // answers (an SLM Editor's paint stroke is one): no state goes out for it now.
-                        if answered.is_empty() && workbench.handles_command(&action) { return Ok(()); }
-                        replies.extend(answered);
-                        presentation.mark(present::Owner::Workbench);
-                        for reply in replies { presentation.reply(reply); }
+                        if !tell_replies(&mut workbench, &mut presentation) && action != "device_command" { presentation.mark(present::Owner::Workbench); }
                         return Ok(());
                     }
-                    // A command of an opened Figure goes to its Figure Viewer's document: one
-                    // from that window, of one of its panels, of its data, or `open {window}`.
-                    // A Figure opened anywhere else opens in a Figure Viewer of its own (v2).
-                    let document: u32 = match &from {
-                        Some(windows::Kind::FigureViewer(number)) => *number,
-                        _ => command["panel"].as_str().and_then(panels::viewer_of)
-                            .or_else(|| command["signal"].as_str().filter(|_| action == "add_panel").and_then(|signal| viewers.iter()
-                                .find(|(number, viewer)| viewer.archive.as_ref().is_some_and(|archive| archive.offers(signal, **number))).map(|(number, _)| *number)))
-                            .or_else(|| command["window"].as_str().filter(|_| action == "open").and_then(windows::Kind::parse)
-                                .and_then(|kind| if let windows::Kind::FigureViewer(number) = kind { Some(number) } else { None }))
-                            .unwrap_or(0),
-                    };
-                    if document != 0 && !viewers.get(&document).is_some_and(|viewer| !viewer.closing) {
-                        return Err(format!("FigureViewer {document} is not open"));
-                    }
+                    // The document a command of a Figure Viewer goes to. A Figure opened anywhere else opens in one of its own (v2).
+                    let document = of_viewer.unwrap_or(0);
                     if action == "open" { if let Some(object) = command.as_object_mut() { object.remove("window"); } }
-                    let in_viewer = document != 0;
+                    let in_viewer = of_viewer.is_some();
                     if in_viewer { command["_document"] = json!(document); }
                     if matches!(action.as_str(), "new_data" | "edit_data" | "data_editor" | "close_data_editor") {
                         // v2 FigureViewer's Edit data / New data: working copies of a Figure's
@@ -1338,7 +1409,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                                 else { home.join(&suggested) };
                                     // A cancelled Save as saved nothing, whatever an earlier save did.
                                     let ask = dialog::Ask::new(from.clone(), command).at("/intent/path").marking("/intent/asked", json!(true)).unanswered(json!({"saved": null}));
-                                    return dialogs.ask(windows.hwnd(from.as_ref()), dialog::Spec::file("Save edited figure", "Saved figure archives (*.npz)", true, start, home), ask, origin.is_operator());
+                                    return windows.ask(dialog::Spec::file("Save edited figure", "Saved figure archives (*.npz)", true, start, home), ask, origin.is_operator());
                                 };
                                 let applies = viewer.drafts.get_mut(&editor).map_or(0, |draft| draft.applies);
                                 queue.push_back(manual::save_command(&command["id"], &panel, document, &path, asked, overwrite));
@@ -1377,6 +1448,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if start.is_object() {
                             match viewers.get_mut(&document).filter(|_| in_viewer) { Some(viewer) => { viewer.targets.insert(panel.clone(), start); } None => { pending_targets.insert(panel.clone(), start); } }
                         }
+                        remote::makes(&mut remote_pending, &command, &panel);
                         command["panel"] = json!(panel);
                         command["action"] = json!("sync_panels");
                     }
@@ -1387,6 +1459,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let subject = panel.strip_prefix(panels::EDIT_PREFIX).unwrap_or(&panel);
                             let signal = bindings.describe().into_iter().find(|(id, ..)| id == subject).map(|(_, signal, ..)| signal).unwrap_or_default();
                             if let Some(reason) = workbench.panel_frozen(&panel, &signal) { return Err(reason); }
+                        }
+                        // Its kind says what is read of the signal: one there is none of is refused with nothing changed.
+                        if let Some(kind) = command["semantic"].get("kind").filter(|kind| !kind.as_str().and_then(workbench_host::plot_kind).is_some_and(|facts| facts.board)) {
+                            return Err(format!("{kind} is no kind of panel (its form lists them)"));
                         }
                         let (set, shown) = match viewers.get_mut(&document) { Some(viewer) => (&mut viewer.bindings, &viewer.state), None => (&mut bindings, &accepted) };
                         if let Some(patch) = command.get("binding") {
@@ -1431,6 +1507,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // v2 Panel Edit: the panel held still on one read; Refresh snapshot takes its newest.
                         let named = command["panel"].as_str().ok_or("Name the panel")?;
                         let panel = named.strip_prefix(panels::EDIT_PREFIX).unwrap_or(named).to_owned();
+                        remote::makes(&mut remote_pending, &command, &panels::edit_of(&panel));
                         if in_viewer {
                             // v2 FigureViewer: a saved Figure's panel has the board's Edit page too (its own tab there).
                             let viewer = viewers.get_mut(&document).expect("open");
@@ -1465,30 +1542,29 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // v2 PointReviewView's plot: the image a run's point-selection request
                         // names, held on its read, every candidate drawn (review-<node>, the window's).
                         let node = command["node"].as_str().ok_or("Name the node")?;
-                        let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
+                        // Answered or over since it asked: there is nothing to open.
+                        let Some(request) = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
                             .map(|row| row["run"]["request"].clone()).filter(|request| request["kind"] == "point-selection" && request["request"] == command["request"])
-                            .ok_or_else(|| format!("{node} asks no such point review"))?;
-                        // A request naming its image and its points is drawn; one without is reviewed by its list.
-                        if let (Some(output), Some(points)) = (request["payload"]["output_name"].as_str().filter(|name| !name.is_empty()), request["payload"]["points"].as_array()) {
-                            let points = points.iter().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
-                                .collect::<Option<Vec<_>>>().ok_or("A review point is [id, label, x, y]")?;
-                            let panel = bindings.review(&runtime, node, &format!("@logic/{node}/{output}"), points)?;
-                            // v2's review plot: an Image panel at the 4x4 preset.
-                            pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
-                        }
-                        // v2's review window: a screen fit titled with the request's words; the others wait for it.
+                            else { return Ok(()) };
+                        // Its picture not drawn, it is reviewed by its list.
+                        let (image, points) = (request["payload"]["output_name"].as_str().unwrap_or_default(), request["payload"]["points"].as_array());
+                        let drawn = points.into_iter().flatten().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
+                            .collect::<Option<Vec<_>>>().ok_or_else(|| "A review point is [id, label, x, y]".to_owned())
+                            .and_then(|points| bindings.review(&runtime, node, &format!("@logic/{node}/{image}"), points)).map(|panel| {
+                                // v2's review plot: an Image panel at the 4x4 preset.
+                                pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
+                            });
+                        // v2's review window: a screen fit titled with the request's words.
                         let kind = windows::Kind::Review(node.to_owned());
                         windows.show(&kind, target)?;
-                        if let Some(window) = windows.get(&kind) { window.window.set_title(request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review")); }
-                        windows.set_modal(&kind, true);
+                        windows.set_title(&kind, request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review"));
+                        drawn?;
                         command = json!({"id": command["id"], "action": "sync_panels"});
                     }
                     if action == "close_point_review" {
                         // The review answered, or its request gone: its window and its panel go.
                         let node = command["node"].as_str().ok_or("Name the node")?.to_owned();
-                        let kind = windows::Kind::Review(node.clone());
-                        windows.set_modal(&kind, false);
-                        windows.close(&kind);
+                        windows.close(&windows::Kind::Review(node.clone()));
                         let panel = panels::review_of(&node);
                         if !bindings.remove(&panel) { return Ok(()); }
                         pending_targets.remove(&panel);
@@ -1508,7 +1584,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         let home = viewer_folder(workbench.workspace());
                         let start = shown.filter(|path| !path.is_empty()).map_or_else(|| home.clone(), PathBuf::from);
                         let spec = dialog::Spec { choose: dialog::Choose::Figure(crate::figure_file::FILTER.into()), title: "Open figure — choose data or its image preview".into(), start, home };
-                        return dialogs.ask(windows.hwnd(from.as_ref()), spec, dialog::Ask::new(from, command), origin.is_operator());
+                        return windows.ask(spec, dialog::Ask::new(from, command), origin.is_operator());
                     }
                     // Coalesce only unsent pointer movement from the same panel.
                     // Press/release/configure/file operations keep exact order.
@@ -1545,7 +1621,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             windows::Kind::TaskConsole => { share.set_dpr(ratio.unwrap_or(1.0)); queue.push_back(json!({"id":0,"action":"ready","dpr":ratio})); }
                             windows::Kind::FigureViewer(number) => {
                                 queue.push_back(json!({"id":0,"action":"ready","dpr":ratio,"_document":number}));
-                                if let Some(present) = viewers.get_mut(number).and_then(|viewer| viewer.waiting.take()) { queue.push_back(present); }
                             }
                             windows::Kind::PulseEditor => { pulse.dpr = ratio.unwrap_or(1.0); pulse.dispatch(); }
                             // A review draws the live document's panel at the Task Console's ratio.
@@ -1558,7 +1633,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // The live document at the end of this turn: the page holds nothing, and is told every section it reads.
                         presentation.now();
                         // Its title bar: the window's width and whether it is maximized.
-                        if let Some(caption) = windows.get(&kind).and_then(|shown| frame::caption(&shown.window)) { windows.send_to(&kind, &caption)?; }
+                        if let Some(caption) = windows.caption(&kind) { windows.send_to(&kind, &caption)?; }
                         if let Some(message) = editors.get(&kind) { windows.send_to(&kind, message)?; }
                         if let windows::Kind::Editor(windows::Editor::Slm, device) = &kind {
                             windows.send_to(&kind, &slm.message(device))?;
@@ -1569,11 +1644,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let mut state = json!({"type": "state"});
                             state["pulse"] = pulse.state();
                             windows.send_to(&kind, &state)?;
-                            pulse.recycle(&mut state["pulse"]);
+                            pulse.recycle(&mut state["pulse"], true);
                         }
                         // Its panels' last pictures, so a window shown again is whole at once: a Figure's after its
                         // document (sent above), the live board's after the live document (present.rs).
-                        for (panel, front) in &latest_fronts {
+                        for (panel, front) in drawn.iter().filter_map(|(panel, drawn)| Some((panel, drawn.front.as_ref()?))) {
                             if windows::owner(panel) != kind { continue; }
                             let viewer = match &kind { windows::Kind::FigureViewer(number) => viewers.get(number), _ => None };
                             let shown = viewer.map_or(&accepted, |viewer| &viewer.state);
@@ -1594,20 +1669,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         if kind == windows::Kind::Devices && !opened {
                             opened = true;
                             if let Some(path) = initial_path.take() {
-                                let number = take_viewer(&mut viewers, &mut next_viewer);
-                                windows.show(&windows::Kind::FigureViewer(number), target)?;
+                                let number = new_viewer(&mut viewers, &mut next_viewer, &mut windows, target)?;
                                 queue.push_back(json!({"id":0,"action":"open","path":path,"_document":number}));
                             }
                         }
                         return Ok(());
-                    }
-                    // An opened Figure is read in its own window: its viewer's, or a new one.
-                    if action == "open" {
-                        let number = if in_viewer { document } else { take_viewer(&mut viewers, &mut next_viewer) };
-                        command["_document"] = json!(number);
-                        let kind = windows::Kind::FigureViewer(number);
-                        // A new window's file is read while its page loads (its drawing waits for the page).
-                        windows.show(&kind, target)?;
                     }
                     // The scientific worker answers its own actions only: any other is refused here, by name,
                     // instead of failing inside the worker (a missing panel read as a KeyError).
@@ -1615,40 +1681,47 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if !SCIENCE_ACTIONS.contains(&queued) { return Err(format!("Unknown command {queued:?}")); }
                     if queue.back_mut().is_some_and(|last| pointer_queue::merge_scroll(last, &command)) { return Ok(()); }
                     if queue.len() >= 64 { return Err("Scientific command queue is full; no command was silently dropped".into()); }
+                    // An opened Figure is read in its own window: its viewer's, or a new one, whose page loads meanwhile.
+                    if action == "open" {
+                        let number = if in_viewer { windows.show(&windows::Kind::FigureViewer(document), target)?; document }
+                            else { new_viewer(&mut viewers, &mut next_viewer, &mut windows, target)? };
+                        if let Some(viewer) = viewers.get_mut(&number) { viewer.made_for = remote::of_client(&command["id"]).filter(|_| !in_viewer); }
+                        command["_document"] = json!(number);
+                    }
+                    if let Some(number) = command["_document"].as_u64() { remote::in_viewer(&mut remote_pending, &command, number as u32); }
                     let request = command["id"].clone();
                     // An operator's edit of one panel goes before the hovers waiting for the worker.
                     let edit = matches!(command["action"].as_str(), Some("configure"|"scope_step"|"focus"|"reset_view"|"fit"));
                     let at = queue.len() - if edit { queue.iter().rev().take_while(|queued| hovering(queued)).count() } else { 0 };
+                    remote::works(&mut remote_pending, &command);
                     queue.insert(at, command);
                     if action != "pointer" { windows.send(&json!({"type":"busy", "request":request}))?; }
                 }
+                // A client's, given as the closing began.
+                Event::UserEvent(AppEvent::Command { command, .. }) if remote::of_client(&command["id"]).is_some() => return Err(CLOSING.into()),
                 Event::UserEvent(AppEvent::Completed(mut completion)) => {
-                    active = false;
+                    active = None;
                     let document = completion.document;
                     let in_viewer = document != 0;
                     if completion.action == "drop_document" {
                         // A closed Figure Viewer's last job: its document and its archive go.
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                         viewers.remove(&document);
-                        // A Figure still waiting for its page goes with the window.
-                        if pending_archive.as_ref().is_some_and(|candidate| candidate.document == document) { pending_archive = None; }
                     } else if let (Some(decoded), Some(viewer)) = (completion.imported.take(), viewers.get_mut(&document)) {
                         // Parsing has not touched the viewer's document. Only
                         // a fully rendered candidate can replace its panels.
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                         let ids=viewer.bindings.reserve_ids(decoded.items.len())?;
                         let data=Arc::new(archive::MountedArchive::mount(runtime.clone(),decoded,ids)?);
-                        let candidate=panels::Panels::from_inputs(&runtime,&data.inputs(),&panels::viewer_prefix(document))?;
-                        pending_archive=Some(PendingArchive{data,bindings:candidate,request:completion.request,document});
-                        // A new window draws its Figure at its page's device ratio: the drawing waits for the page.
-                        let present = json!({"id":completion.request,"action":"present_archive","_document":document});
-                        if windows.get(&windows::Kind::FigureViewer(document)).is_some_and(|window| window.ready) { queue.push_front(present); }
-                        else { viewer.waiting = Some(present); }
+                        let bindings=panels::Panels::from_inputs(&runtime,&data.inputs(),&panels::viewer_prefix(document))?;
+                        let before=viewer.candidate.replace(Candidate{data,bindings,request:completion.request});
+                        remote::works(&mut remote_pending,&json!({"id":completion.request}));
+                        if let Some(request)=before.and_then(|before| remote::of_client(&json!(before.request))) { undone.push((request, remote::another_figure(document))); }
                     } else if in_viewer && !viewers.contains_key(&document) {
                         if let Some(feedback)=completion.decision.take() {let _=feedback.send(science::PresentationDecision::default());}
                     } else {
                     if completion.action=="present_archive" {
-                        let candidate=pending_archive.take().ok_or("Figure candidate is no longer available")?;
+                        let candidate=viewers.get_mut(&document).and_then(|viewer| viewer.candidate.take()).ok_or("Figure candidate is no longer available")?;
                         let failure=match &completion.result {
                             Err(error)=>Some(error.clone()),
                             Ok((state,fronts))=>candidate.data.items().iter().find_map(|item|{
@@ -1663,6 +1736,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(viewer) = viewers.get_mut(&document) {
                                 // Its processors read the Figure it replaces, and go with it.
                                 viewer.close_logic(document, &runtime);
+                                remote::viewer_gone(&mut remote_pending, document, true);
                                 let mut next=candidate.bindings;next.continue_ids_from(&viewer.bindings);
                                 viewer.bindings=next;
                                 drop(viewer.archive.replace(candidate.data));
@@ -1687,7 +1761,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let current_authorities = bindings.authorities();
                     let mut stale: BTreeSet<_> = completion.authorities.iter().filter_map(|(panel,authority)|
                         (!*authority.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
-                            && !completion.publications.iter().any(|(id,key)|id==panel && bindings.accepts_source(panel,key)))
+                            && !completion.shown.iter().any(|(id,seen)|id==panel && bindings.accepts_source(panel,&seen.key)))
                             .then(||panel.clone())).collect();
                     let stale_targets:BTreeSet<_>=completion.intents.iter().filter_map(|(panel,authority)|
                         (!*authority.lock().unwrap_or_else(|poisoned|poisoned.into_inner())).then(||panel.clone())).collect();
@@ -1713,26 +1787,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Ok((mut state, mut fronts)) => {
                             if !in_viewer { answered_rows = state["panels"].clone(); }
-                            // Same-shot presentation is all-or-nothing. A failed
-                            // or superseded member cannot leave its siblings a
-                            // shot ahead; unrelated components remain independent.
-                            for cohort in &completion.cohorts {
-                                if cohort.iter().any(|id|stale.contains(id) || stale_targets.contains(id) || !fronts.contains_key(id)) {
-                                    stale.extend(cohort.iter().cloned());
-                                }
-                            }
+                            stale.extend(held_back(&completion.cohorts, |id| stale.contains(id) || stale_targets.contains(id)));
                             if superseded && completion.request != 0 { state["error"] = json!(superseded_error); }
-                            if !in_viewer {
-                                state["acquisition"] = accepted["acquisition"].clone();
-                                state["share"] = share.state();
-                                for (_,read) in &completion.publications {
-                                    if builtin.generation()==Some(read.generation) {
-                                        if let Some(ordinal)=read.ordinal {
-                                            state["acquisition"]["produced"] = json!((ordinal+1).max(state["acquisition"]["produced"].as_u64().unwrap_or(0)));
-                                        }
-                                    }
-                                }
-                            }
+                            if !in_viewer { state["share"] = share.state(); }
                             // Each document offers its own data: the opened Figure's, or the apparatus's.
                             bindings.decorate(&mut state,&runtime,|signal| if in_viewer { viewer_offers(document, archive.as_deref(), &manual_data, signal) }
                                 else { !archive::viewer_owned(signal) });
@@ -1755,11 +1812,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                         let old=previous.iter().find(|old|old["id"]==id);
                                         // Keep authored controls, but every visible
                                         // fact continues to describe the old front.
-                                        for field in ["axes","structure","source_signal","focus","frame","data_binding_epoch","kind"] {
+                                        for field in ["structure","source_signal","focus","frame","data_binding_epoch","kind"] {
                                             if let Some(old)=old {panel[field]=old[field].clone();}
-                                            else if field=="axes" {panel[field]=json!([]);}
                                             else if field!="kind" {panel[field]=Value::Null;}
                                         }
+                                        panel["axes"]=old.map(|row|row[FORM]["axes"].clone()).unwrap_or_else(||json!([]));
                                         panel["fit"]["computed"]=old.map(|row|row["fit"]["computed"].clone()).unwrap_or_else(||json!({}));
                                     }
                                     retained.push(panel);
@@ -1860,8 +1917,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // The worker's answer is this message's (reply.rs), not the document's.
                             let reply = Reply::take(&mut state);
-                            latest_fronts.retain(|id, _| ids.contains(id) || other.contains(id));
-                            for (id, front) in &fronts { latest_fronts.insert(id.clone(), front.clone()); }
+                            drawn.retain(|id, _| ids.contains(id) || other.contains(id));
+                            for (id, front) in &fronts { drawn.entry(id.clone()).or_default().front = Some(front.clone()); }
+                            let taken = |id: &String| ids.contains(id) && !stale.contains(id) && !stale_targets.contains(id) && completion.authorities.contains_key(id);
+                            for (id, seen) in completion.shown.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().shows = Some(seen); }
+                            for (id, seen) in completion.given.into_iter().filter(|(id, _)| taken(id)) { drawn.entry(id).or_default().given = Some(seen); }
                             if in_viewer {
                                 *accepted = state;
                                 viewer_message(accepted, reply, |message| { remote::settle(message, &mut remote_pending); windows.send_to(&windows::Kind::FigureViewer(document), message) })?;
@@ -1902,48 +1962,53 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::PluginsClosed) => *flow = ControlFlow::Exit,
                 Event::UserEvent(AppEvent::WorkerError(error)) => {
-                    worker_failed = true; active = false; queue.clear();
+                    worker_failed = Some(error.clone());
                     if closing { *flow = ControlFlow::Exit; }
                     return Err(error);
                 }
                 Event::UserEvent(AppEvent::InvalidMessage(error)) => return Err(format!("Invalid UI command: {error}")),
                 Event::UserEvent(AppEvent::DerivationError(error)) => return Err(format!("Scientific derivation: {error}")),
                 Event::UserEvent(AppEvent::Remote(call)) => {
-                    let answer = |result: Result<zlc_bus::mcp::ToolOutput, String>| { let _ = call.reply.send(result); };
-                    if closing { answer(Err("The instrument is closing".into())); return Ok(()); }
+                    // The signal it reads, or that the panel it names shows.
+                    let of = call.params["panel"].as_str().map_or_else(|| call.params["signal"].as_str(), |panel| followed(&bindings, &viewers, panel));
+                    let then = of.map(|signal| runtime.moment(signal)).unwrap_or_default();
+                    early.push(remote::Early::new(call, then));
+                }
+                Event::UserEvent(AppEvent::Answer(call)) => {
+                    let answer = |result: Result<zlc_bus::door::ToolOutput, String>| { let _ = call.reply.send(result); };
+                    if closing { answer(Err(CLOSING.into())); return Ok(()); }
+                    let note = call.params["panel"].as_str().filter(|_| remote::reads_a_panel(&call.name)).and_then(|panel| followed(&bindings, &viewers, panel))
+                        .and_then(|signal| remote::stale(&runtime, signal));
                     match call.name.as_str() {
                         "get_state" => {
                             // The live document as it is held, its stale views made (present.rs; it is still told at the beat).
                             let stale = presentation.take_stale();
-                            build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets, &tools);
+                            build_live(&stale, &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
                             answer(remote::get_state(&call.params, &accepted, &viewer_states(&viewers), |section| match section {
                                 StateSection::Pulse => Some(pulse.facts()),
                                 StateSection::Share => Some(share.state()),
                                 StateSection::Windows => Some(listed_windows(&windows, &viewers)),
                                 _ => None,
-                            }).map(|json| zlc_bus::mcp::ToolOutput { json, png: None }));
+                            }).map(|json| zlc_bus::door::ToolOutput { json, png: None }));
                         }
-                        "list_signals" => answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"signals": remote::signals(&runtime)}), png: None })),
-                        "fit_models" => answer(Ok(zlc_bus::mcp::ToolOutput { json: run_fit::fit_models(), png: None })),
+                        "list_signals" => answer(remote::list_signals(&runtime, &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
+                        "list_runs" => answer(remote::list_runs(workbenches(&workbench, &viewers), &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
+                        "get_run" => answer(remote::get_run(workbenches(&workbench, &viewers), &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
+                        "fit_models" => answer(Ok(zlc_bus::door::ToolOutput { json: run_fit::fit_models(), png: None })),
                         "save_image" | "get_window_image" => {
                             // The same picture the window's Save image… writes; the reply carries it too
                             // (get_window_image: only the reply, v2 lab_screenshot).
                             // The file named, else the next free name in today's folder (looked for with the writing, off this thread).
                             let path = (call.name == "save_image").then(|| (call.params["path"].as_str().map(|path| root.join(path)), workbench.workspace().today()));
                             // The named window's picture (MCP addresses windows by name); the Task Console's by default.
-                            let Some(shown) = call.params["window"].as_str().map_or(Some(windows::Kind::TaskConsole), windows::Kind::parse) else {
-                                answer(Err("Name a window: devices, task-console, pulse-editor, figure-viewer-<n>, control:<device> or log:<device>".into())); return Ok(());
-                            };
+                            let shown = call.params.get("window").filter(|window| !window.is_null()).map_or(Ok(windows::Kind::TaskConsole), windows::Kind::named);
                             let reply = call.reply.clone();
-                            let captured = match windows.get(&shown) {
-                                Some(window) => window.pixels.capture(move |png| {
-                                    let _ = reply.send(png.and_then(|png| Ok(zlc_bus::mcp::ToolOutput { json: match path {
-                                        Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
-                                        None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
-                                    }, png: Some(png) })));
-                                }),
-                                None => Err(format!("The {} window is not open", shown.title())),
-                            };
+                            let captured = shown.and_then(|shown| windows.capture(&shown, move |png| {
+                                let _ = reply.send(png.and_then(|png| Ok(zlc_bus::door::ToolOutput { json: match path {
+                                    Some((named, today)) => write_image(&named.unwrap_or_else(|| fresh_image_path(&today)), &png)?,
+                                    None => { let (width, height) = pixels::png_size(&png).unwrap_or_default(); json!({"width": width, "height": height}) }
+                                }, png: Some(png) })));
+                            }));
                             if let Err(error) = captured { answer(Err(error)); }
                         }
                         "close_experiment" => {
@@ -1956,50 +2021,48 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                                    unsaved.join(", "))));
                                 return Ok(());
                             }
-                            answer(Ok(zlc_bus::mcp::ToolOutput { json: json!({"closing": true}), png: None }));
-                            closed_by.get_or_insert_with(|| "close_experiment".into());
-                            if worker_failed { *flow = ControlFlow::Exit; return Ok(()); }
-                            closing = true;
-                            tools.set_closing();
-                            builtin.stop_all();
-                            pulse.shutdown();
-                            queue.clear();
-                            queue.push_back(json!({"id":0,"action":"close"}));
+                            answer(Ok(zlc_bus::door::ToolOutput { json: json!({"closing": true}), png: None }));
+                            let _ = self_proxy.send_event(AppEvent::Close("close_experiment".into()));
                         }
                         "get_panel_image" => {
                             let panel = call.params["panel"].as_str().unwrap_or("");
-                            match latest_fronts.get(panel) {
-                                Some(front) => {
-                                    let facts = json!({"panel": panel, "width": front.width, "height": front.height,
-                                        "sequence": (std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)).find_map(|state| state["panels"].as_array()
-                                            .and_then(|rows| rows.iter().find(|row| row["id"] == panel)).map(|row| row["frame"]["sequence"].clone())))});
+                            let row = remote::row(std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)), panel);
+                            let shows = drawn.get(panel);
+                            let picture = if panel == pulse_host::PREVIEW_PANEL { pulse.picture().map(|(_, front)| front) } else {
+                                shows.and_then(|shows| shows.front.as_ref()).ok_or_else(|| row.map_or_else(|| remote::no_panel(panel), |row|
+                                    format!("{panel} has no picture: {}", row["error"].as_str().or(row["message"].as_str()).unwrap_or("it is not drawn yet"))))
+                            };
+                            match picture {
+                                Ok(front) => {
+                                    // Which data it is of (the open pulse's is of none), and what of it could not be drawn.
+                                    let mut facts = shows.and_then(|shows| shows.shows.as_ref()).map_or_else(|| json!({}), |seen| { let mut of = remote::publication(&seen.key); of["signal"] = json!(&*seen.key.signal); of });
+                                    for (key, value) in [("panel", json!(panel)), ("width", json!(front.width)), ("height", json!(front.height))] { facts[key] = value; }
+                                    if let Some(error) = row.and_then(|row| row["error"].as_str()) { facts["error"] = json!(error); }
+                                    if let Some(note) = note { facts["note"] = json!(note); }
                                     // Encoded off this thread (pixels::off_thread).
                                     let (front, reply) = (front.clone(), call.reply.clone());
-                                    pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::mcp::ToolOutput { png: Some(png), json: facts })); });
+                                    pixels::off_thread(move || { let _ = reply.send(remote::png(&front).map(|png| zlc_bus::door::ToolOutput { png: Some(png), json: facts })); });
                                 }
-                                None => answer(Err(format!("{panel} has no accepted picture yet"))),
+                                Err(why) => answer(Err(why)),
                             }
                         }
                         "wait" => {
-                            next_remote += 1;
-                            match remote::waiter(next_remote, &call, &accepted, &viewer_states(&viewers)) {
-                                Ok(waiter) => {
-                                    let (id, seconds) = (waiter.id, call.params["timeout_seconds"].as_f64().unwrap_or(30.0).clamp(0.0, remote::WAIT_SECONDS));
-                                    waiters.push(waiter);
-                                    let timer = self_proxy.clone();
-                                    std::thread::Builder::new().name("zlc-mcp-wait".into()).spawn(move || {
-                                        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
-                                        let _ = timer.send_event(AppEvent::WaitExpired(id));
-                                    }).map_err(|error| error.to_string())?;
-                                }
+                            // As the state now stands: a node just started is not one at rest.
+                            build_live(&presentation.take_stale(), &mut accepted, &workbench, &runtime, &bindings, &pending_targets);
+                            match remote::waiter(&call, &accepted, &viewer_states(&viewers), &runtime) {
+                                Ok(waiter) => waiters.push(waiter),
                                 Err(error) => answer(Err(error)),
                             }
                         }
                         _ => {
+                            let there = remote::named(&call.params,
+                                &|panel| std::iter::once(&bindings).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| &viewer.bindings)).any(|set| set.has(panel)),
+                                &|node| workbenches(&workbench, &viewers).any(|held| held.has_node(node)), &|device| workbench.has_device(device));
                             next_remote += 1;
-                            match remote::command_for(&call, next_remote, &accepted, &root) {
+                            let row = call.params["panel"].as_str().and_then(|panel| remote::row(std::iter::once(&accepted).chain(viewers.values().map(|viewer| &viewer.state)), panel));
+                            match there.and_then(|()| remote::command_for(&call, next_remote, row, &root)) {
                                 Ok(command) => {
-                                    remote_pending.insert(next_remote, remote::pending(&call, &accepted));
+                                    remote_pending.ask(next_remote, &call, note);
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
                                 }
                                 Err(error) => answer(Err(error)),
@@ -2007,7 +2070,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Event::UserEvent(AppEvent::WaitExpired(id)) => remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, Some(id)),
                 Event::UserEvent(AppEvent::RecordRead { document, saved }) => {
                     // Unless another Figure has replaced it meanwhile.
                     if let Some(viewer) = viewers.get_mut(&document) {
@@ -2019,17 +2081,18 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::MadeSafe { request, failures }) => {
                     accepted["stop_all"] = if failures.is_empty() { json!({"state": "safe"}) } else { json!({"state": "not_safe", "failures": failures}) };
-                    workbench.made_safe();
-                    presentation.reply(Reply::to(&request, if failures.is_empty() { Ok(Value::Null) } else { Err(format!("Not every output reported safe: {}", failures.join("; "))) }));
+                    let host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted, queue: &mut queue, targets: &mut pending_targets };
+                    workbench.made_safe(request, &failures, &host);
+                    tell_replies(&mut workbench, &mut presentation);
                 }
                 Event::UserEvent(AppEvent::ImageSaved { request, result }) => { if !closing { presentation.reply(Reply::to(&json!(request), result)); } }
                 // A dialog answered: its command runs with the chosen path, else its window is told nothing was chosen.
-                Event::UserEvent(AppEvent::Answered { ask, answer }) => match dialogs.answered(ask, answer) {
+                Event::UserEvent(AppEvent::Answered { ask, answer }) => match windows.answered(ask, answer) {
                     dialog::Answered::Run { window, command } => self_proxy.send_event(AppEvent::Command { window, command }).map_err(|_| "event loop closed".to_owned())?,
                     dialog::Answered::Reply { window: Some(window), reply } => windows.send_to(&window, &reply)?,
                     dialog::Answered::Reply { window: None, reply } => windows.send(&reply)?,
                 },
-                Event::UserEvent(AppEvent::Title { window, title }) => if let Some(shown) = windows.get(&window) { shown.window.set_title(&title); },
+                Event::UserEvent(AppEvent::Title { window, title }) => windows.set_title(&window, &title),
                 Event::UserEvent(AppEvent::Caption { window, message }) => { windows.send_to(&window, &message)?; }
                 Event::UserEvent(AppEvent::Activate(window)) => windows.activate(&window),
                 Event::UserEvent(AppEvent::PageLoaded(window)) => windows.loaded(&window),
@@ -2058,12 +2121,16 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         workbench_host::deliver(&mut workbench, &builtin, &mut host);
                         presentation.mark(present::Owner::Workbench);
                     }
+                    tell_replies(&mut workbench, &mut presentation);
                 }
-                // What its nodes wait for may be there now, or be made of another panel's region and drawn next.
-                Event::UserEvent(AppEvent::Drawn(number)) => if let Some(viewer) = viewers.get_mut(&number) {
-                    viewer.drawing -= 1;
-                    if !closing { viewer.logic_turn(number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?; }
-                },
+                Event::UserEvent(AppEvent::Made { document, request, failed }) => {
+                    if let Some(request) = request { remote_pending.made(request, failed); }
+                    if let Some(viewer) = viewers.get_mut(&document) {
+                        viewer.drawing -= 1;
+                        // What its nodes wait for may be there now, or be made of another panel's region and drawn next.
+                        if !closing { viewer.logic_turn(document, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.runtime_changed(scope))?; }
+                    }
+                }
                 // A device editor's draft, told by its device: its window's state (an SLM Editor's, and its pictures).
                 Event::UserEvent(AppEvent::Plugin(zlc_plugin_host::HostEvent::Notice { instance, name, value, lent })) => {
                     let Some(editor) = windows::Editor::of_notice(&name) else { return Ok(()) };
@@ -2116,6 +2183,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             trace::point("startup.catalog", || json!({}));
                             builtin.catalog_ready();
                             workbench.refresh_catalog();
+                            types_known = true;
                             // What the open Viewers can add is known now.
                             for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| !viewer.closing) {
                                 viewer.state["processor_types"] = workbench.pure_processors();
@@ -2129,11 +2197,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     for event in events { workbench.on_event(event, &mut host); }
                     workbench_host::deliver(&mut workbench, &builtin, &mut host);
                     workbench.on_runtime(&mut host);
-                    accepted["acquisition"] = builtin.acquisition();
                     presentation.mark(present::Owner::Workbench);
-                    let replies = workbench_replies(&mut workbench);
-                    if !closing { for reply in replies { presentation.reply(reply); } }
-                    else { for reply in replies { reply.send(&mut accepted, |message| remote::settle(message, &mut remote_pending)); } }
+                    tell_replies(&mut workbench, &mut presentation);
                     tell_editor_claims(&mut pulse, &workbench);
                     presentation.mark(present::Owner::Pulse);
                     // What the sequencer states of itself (its trigger lanes, how often each rises in what it holds)
@@ -2147,16 +2212,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::RebaseNeeded) => {pending.store(true,Ordering::Release); for viewer in viewers.values_mut() { viewer.pending = true; }}
                 Event::UserEvent(AppEvent::Pulse(event)) => {
-                    let mut answered = None;
                     match event {
                         pulse_host::PulseEvent::Outcome(outcome) => pulse.deliver(outcome),
-                        pulse_host::PulseEvent::Reply { request, result } => answered = Some((request, pulse_host::Handled::Now(result))),
+                        pulse_host::PulseEvent::Reply { request, result } => presentation.reply(Reply::to(&json!(request), result)),
                         pulse_host::PulseEvent::Touched => pulse.touched(),
-                        pulse_host::PulseEvent::Read(ahead) => answered = Some(pulse.read(*ahead)),
-                        pulse_host::PulseEvent::Written(written) => {
-                            let (request, result) = pulse.written(*written);
-                            answered = Some((request, pulse_host::Handled::Now(result)));
-                        }
+                        pulse_host::PulseEvent::Filed(filed) => pulse.filed(*filed),
                         pulse_host::PulseEvent::FilesChanged => pulse.files_changed(),
                         pulse_host::PulseEvent::Opened { instance, result, took, faults } => {
                             let event = match pulse.device_opened(&instance, &workbench.device_label(&instance), result) {
@@ -2179,7 +2239,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 windows.submit(pulse_host::PREVIEW_PANEL.to_owned(), sequence, front)?;
                             }
                         }
-                        pulse_host::PulseEvent::PreviewSaved(result) => pulse.preview_saved(result),
+                        pulse_host::PulseEvent::PreviewSaved { request, result } => pulse.preview_saved(request, result),
                         pulse_host::PulseEvent::Log { instance, line } => {
                             let _ = self_proxy.send_event(AppEvent::Workbench(zlc_workbench::Event::Log { instance, line }));
                         }
@@ -2193,10 +2253,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // An answer is told at the end of this turn; a change answering nothing at the beat (present.rs).
                     // The view is made only when something it shows changed (PulseHost::view).
-                    match answered {
-                        Some((request, handled)) => pulse_answer(&mut presentation, request, handled),
-                        None => presentation.mark(present::Owner::Pulse),
-                    }
+                    presentation.mark(present::Owner::Pulse);
                 }
                 Event::UserEvent(AppEvent::Native(request)) => match request {
                     workbench_host::NativeRequest::Open { instance, type_id, parameters, context } => pulse.open_device(&instance, &type_id, &parameters, &context),
@@ -2248,8 +2305,15 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 Event::UserEvent(AppEvent::PulsePoll) => {
                     if !closing {
-                        // An Apply or Close that waited 30 s for the runs it stopped gives up and says so.
-                        if workbench.poll(std::time::Instant::now()) { presentation.mark(present::Owner::Workbench); }
+                        // An Apply or Close that waited 30 s for the runs it stopped gives up and says so; a client that waited
+                        // as long for how its command comes out is told that it goes on.
+                        let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
+                            queue: &mut queue, targets: &mut pending_targets };
+                        if workbench.poll(std::time::Instant::now(), &mut host) { presentation.mark(present::Owner::Workbench); }
+                        tell_replies(&mut workbench, &mut presentation);
+                        for (number, viewer) in viewers.iter_mut().filter(|(_, viewer)| viewer.logic.as_ref().is_some_and(viewer_logic::Logic::owes)) {
+                            viewer.logic_turn(*number, &runtime, &queue, &mut windows, &mut remote_pending, |logic, scope| logic.poll(scope))?;
+                        }
                         tell_editor_claims(&mut pulse, &workbench);
                         // What the sequencer states of itself (its trigger lanes, how often each rises in what it holds)
                         // reaches the workbench when it changes, as any device's facts do.
@@ -2262,13 +2326,19 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             // A panel held inside its update interval may now take its new data.
             if cadence.owed(std::time::Instant::now()) { pending.store(true, Ordering::Release); }
-            if !active && !worker_failed {
+            if active.is_none() && worker_failed.is_none() {
                 let mut inputs = Vec::new();
+                // A Figure that has been read goes first, once its page's device ratio is the worker's.
+                let read = viewers.iter().filter(|_| !closing).find_map(|(number, viewer)| {
+                    let up = windows.get(&windows::Kind::FigureViewer(*number)).is_some_and(|window| window.ready)
+                        && !queue.iter().any(|command| command["action"] == "ready" && command["_document"] == *number);
+                    viewer.candidate.as_ref().filter(|_| up).map(|candidate| json!({"id":candidate.request,"action":"present_archive","_document":number}))
+                });
                 // v2 Pause freezes only the picture: the live board's new data waits (pending stays set) until Resume.
                 let live = !closing && !workbench.paused() && pending.load(Ordering::Acquire);
                 // A Viewer whose panels read what has moved on (a node's result, a region's).
                 let viewer_due = viewers.iter().filter(|_| !closing).find(|(_, viewer)| viewer.due()).map(|(number, _)| *number);
-                let board = if !live || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
+                let board = if !live || read.is_some() || !board_turn(queue.front(), viewer_due.is_some(), board_last) { None } else if bindings.is_empty() {
                     pending.store(false, Ordering::Release);
                     presentation.mark(present::Owner::Signals);
                     None
@@ -2279,24 +2349,24 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         .map(|held| json!({"id":0,"action":"sync_panels","held":held}))
                 };
                 let synced = board.is_some();
-                let command = board.or_else(|| queue.pop_front()).or_else(|| viewer_due.map(|number| {
+                let command = read.or(board).or_else(|| queue.pop_front()).or_else(|| viewer_due.map(|number| {
                     viewers.get_mut(&number).expect("found above").pending = false;
                     json!({"id":0,"action":"sync_panels","_document":number})
                 }));
                 if let Some(mut command) = command {
+                    asked = command["id"].clone();
                     board_last = synced;
                     let document = command.as_object_mut().and_then(|object| object.remove("_document")).and_then(|document| document.as_u64()).unwrap_or(0) as u32;
                     let in_viewer = document != 0;
-                    // A pointer resting on it changes nothing of what its panels make.
-                    let drawing = viewers.get_mut(&document).filter(|_| !hovering(&command)).map(|viewer| {
-                        viewer.drawing += 1;
-                        Arc::new(Drawing { document, proxy: std::sync::Mutex::new(self_proxy.clone()) }) as science::Drawing
+                    // A client is answered, and a Viewer's nodes go on, once all it makes is made. A pointer resting on it
+                    // changes nothing of what its panels make.
+                    let request = remote::of_client(&asked);
+                    let counted = viewers.get_mut(&document).filter(|_| !hovering(&command)).map(|viewer| viewer.drawing += 1);
+                    let drawing = (counted.is_some() || request.is_some()).then(|| {
+                        let proxy = std::sync::Mutex::new(self_proxy.clone());
+                        science::Making::new(move |failed| if let Ok(proxy) = proxy.lock() { let _ = proxy.send_event(AppEvent::Made { document, request, failed }); })
                     });
                     let (shown, set) = match viewers.get(&document) { Some(viewer) => (&viewer.state, &viewer.bindings), None => (&accepted, &bindings) };
-                    let importing=if command["action"]=="present_archive" {
-                        Some(pending_archive.as_ref().filter(|candidate|candidate.request==command["id"].as_u64().unwrap_or(0))
-                            .ok_or("Figure candidate belongs to another request")?)
-                    }else{None};
                     // Authoring belongs to the native accepted panel, not to a
                     // solver cache. A missing fit RESULT cannot erase its request.
                     // A panel the workbench added (a layout, a preview) is prepared with its target;
@@ -2304,12 +2374,12 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let prepared = pending_targets.iter().filter(|_| !in_viewer)
                         .chain(viewers.get(&document).into_iter().flat_map(|viewer| viewer.targets.iter()));
                     let (targets, target_requests) = panels::authored(shown, prepared, &command);
-                    command["targets"] = Value::Object(targets);
-                    if let Some(candidate)=importing {command["targets"]=Value::Object(candidate.data.targets());}
+                    let figure = viewers.get(&document).and_then(|viewer| viewer.drawing_of(&command)).map(|candidate| candidate.data.clone());
+                    command["targets"] = Value::Object(figure.as_ref().map_or(targets, |figure| figure.targets()));
                     command["target_requests"]=Value::Object(target_requests);
                     command["published_outputs"]=Value::Object(workbench.published_outputs());
-                    if let Some(candidate)=importing {
-                        inputs=candidate.data.inputs();
+                    if let Some(figure) = &figure {
+                        inputs = figure.inputs();
                     } else if command["action"] == "sync_panels" && in_viewer {
                         if let Some(viewer) = viewers.get_mut(&document) {
                             viewer.bindings.sync_generations(&runtime);
@@ -2323,7 +2393,6 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         pending.store(false, Ordering::Release);
                         bindings.follow_runs(&runtime, &accepted, &workbench.panel_overlays());
                         inputs = bindings.capture(&runtime,&command["targets"],&accepted,&workbench.panel_overlays());
-                        command["reset_document"] = json!(std::mem::take(&mut reset_document));
                     } else if !matches!(command["action"].as_str(),Some("describe"|"save"|"open"|"close"|"close_panel"|"ready"|"get_fit")) {
                         if let Some(panel)=command["panel"].as_str() {
                             let overlays = if in_viewer { Default::default() } else { workbench.panel_overlays() };
@@ -2335,24 +2404,29 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         "inputs":inputs.iter().map(|input|json!({"panel":input.panel,"window":input.window,"epoch":input.epoch,
                             "source":input.read.as_ref().map(|read|trace::key(read.key())),
                             "overlay":input.overlay.as_ref().map(|read|trace::key(read.key()))})).collect::<Vec<_>>()}));
-                    if !in_viewer && importing.is_none() { panels::journal_drawn(&inputs); cadence.dispatch(std::time::Instant::now()); }
-                    let selected=importing.map(|candidate|&candidate.bindings).unwrap_or(viewers.get(&document).map_or(&bindings, |viewer| &viewer.bindings));
-                    let archive=importing.map(|candidate|candidate.data.clone());
+                    if !in_viewer { panels::journal_drawn(&inputs); cadence.dispatch(std::time::Instant::now()); }
+                    let selected = viewers.get(&document).map_or(&bindings, |viewer| viewer.drawing_of(&command).map_or(&viewer.bindings, |candidate| &candidate.bindings));
                     if let Err(error) = sender.send(science::Job{ticket,command,inputs,authorities:selected.authorities(),
-                        intents:selected.intent_authorities(),archive,document:importing.map_or(document, |candidate| candidate.document),drawing}) {
-                        worker_failed = true;
+                        intents:selected.intent_authorities(),archive:figure,document,drawing}) {
+                        worker_failed = Some(error.to_string());
                         if closing { *flow = ControlFlow::Exit; }
-                        return Err(error.to_string());
+                        return Err(worker_stopped(&error.to_string()));
                     }
-                    active = true;
+                    active = Some(asked.clone());
                 }
             }
             Ok(())
         })();
         if let Err(error) = result {
             eprintln!("{}", json!({"type":"desktop-error","error":error}));
-            presentation.reply(Reply::to(&error_request.unwrap_or(Value::Null), Err(error)));
+            presentation.reply(Reply::to(&asked, Err(error)));
         }
+        if let Some(why) = &worker_failed {
+            // Nor what it was at and what waits for it.
+            let at = active.take().and_then(|request| remote::of_client(&request));
+            undone.extend(at.into_iter().chain(given_up(&mut queue, &mut viewers)).map(|request| (request, worker_stopped(why))));
+        }
+        for (request, why) in undone { presentation.reply(Reply::to(&json!(request), Err(why))); }
         // show_window's answers waiting for their windows: shown, or gone or hidden again before they were.
         shows.retain(|(kind, request)| {
             let answer = match windows.showing(kind) {
@@ -2368,10 +2442,21 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         let now = std::time::Instant::now();
         if presentation.due(now, beat_turn && !closing) {
             let presented = present(presentation.take(now), &mut accepted, &mut windows, &mut remote_pending, &mut pulse,
-                |due, state| build_live(due, state, &workbench, &runtime, &bindings, &pending_targets, &tools),
+                |due, state| build_live(due, state, &workbench, &runtime, &bindings, &pending_targets),
                 |state| panel_ids(state).into_iter().chain(viewers.values().flat_map(|viewer| panel_ids(&viewer.state)))
                     .chain([pulse_host::PREVIEW_PANEL.to_owned()]).chain(slm.panels()).collect());
             if let Err(error) = presented { eprintln!("{}", json!({"type":"desktop-error","error":format!("Cannot present: {error}")})); }
+        }
+        // A Figure Viewer made for a client's `open` that was refused goes again.
+        let refused = std::mem::take(&mut remote_pending.refused);
+        for (number, _) in viewers.iter().filter(|(_, viewer)| !viewer.closing && viewer.made_for.is_some_and(|request| refused.contains(&request))) {
+            let _ = self_proxy.send_event(AppEvent::CloseWindow(windows::Kind::FigureViewer(*number)));
+        }
+        // What a client last changed (the Device Manager), once it is done.
+        if let Some(mut change) = remote_pending.changed.take() {
+            change["at"] = json!(zlc_core::process::local_time(zlc_core::journal::now_us()));
+            accepted["clients"]["last"] = change;
+            presentation.mark(present::Owner::Live);
         }
         // v2's opening rules: Init opens TaskConsole in front of Devices; Shut down puts Devices back.
         let now = matches!(accepted["apparatus"]["action"].as_str(), Some("apply" | "shut_down"));
@@ -2380,12 +2465,62 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             let shown = if now { windows.show(&windows::Kind::TaskConsole, target) } else { windows.hide(&windows::Kind::TaskConsole); windows.show(&windows::Kind::Devices, target) };
             if let Err(error) = shown { eprintln!("{}", json!({"type":"desktop-error","error":error})); }
         }
+        // A run's point review is open from when it asks until it is answered or over, whether or not there are windows.
+        let asked = point_reviews(&accepted);
+        if asked != reviews && !closing {
+            let gone = reviews.keys().filter(|node| !asked.contains_key(*node)).map(|node| json!({"id": 0, "action": "close_point_review", "node": node}));
+            let new = asked.iter().filter(|(node, request)| reviews.get(*node) != Some(request)).map(|(node, request)| json!({"id": 0, "action": "open_point_review", "node": node, "request": request}));
+            for command in gone.chain(new) { let _ = self_proxy.send_event(AppEvent::Command { window: None, command }); }
+            reviews = asked;
+        }
         for kind in windows.kinds().cloned().collect::<Vec<_>>() {
             if let windows::Kind::Control(device) | windows::Kind::Log(device) | windows::Kind::Editor(_, device) = &kind {
                 if !live_device(&accepted, device) { windows.close(&kind); slm.forget(device); editors.remove(&kind); }
             }
         }
-        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &mut waiters, None); }
+        // Why a panel draws nothing more by itself, if it does not.
+        let rests = |panel: &str| worker_failed.as_deref().map(worker_stopped)
+            .or_else(|| (workbench.paused() && bindings.has(panel)).then(|| "the board is paused (set_board {paused: false})".to_owned()));
+        // A client's call is taken up once what it is of is there: the plugin types read, the pulse or its panel drawn, and
+        // what is read of a signal, or of a panel, with all there was of it as it was asked.
+        for asked in std::mem::take(&mut early) {
+            use remote::Turn::{Later, Never, Now};
+            let (call, panel) = (&asked.call, asked.call.params["panel"].as_str().unwrap_or_default());
+            let board = std::iter::once((&bindings, &accepted)).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| (&viewer.bindings, &viewer.state)))
+                .find(|(set, _)| set.has(panel));
+            let turn = if closing { Now }
+                else if call.name == "read_signal" {
+                    match remote::taken(&runtime, &call.params, &asked.then, &rests) {
+                        // Its numbers are told of what is held, off this thread and no picture's (pixels::off_thread): there may be many.
+                        Ok(taken) => {
+                            let (root, reply) = (root.clone(), call.reply.clone());
+                            let _ = std::thread::Builder::new().name("zlc-read".into()).spawn(move || { let _ = reply.send(taken.told(&root)); });
+                            continue;
+                        }
+                        Err(turn) => turn,
+                    }
+                }
+                else if !types_known && zlc_workbench::Workbench::handles(&call.name) { Later("The plugin types are still being read".into()) }
+                else if pulse_undrawn(call, &mut pulse) { Later("The pulse is still being drawn".into()) }
+                else if let Some((set, state)) = board {
+                    match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| remote::reads_a_panel(&call.name)), rests(panel)) {
+                        (None, _, None) => Later(format!("{panel} is still to be drawn the first time")),
+                        (None, Some(_), Some(still)) => Never(format!("{panel} is not drawn: {still}")),
+                        (Some(row), Some(signal), _) => {
+                            let of = drawn.get(panel);
+                            remote::Shown { panel, signal, shows: of.and_then(|of| of.shows.as_ref()), given: of.and_then(|of| of.given.as_ref()),
+                                            error: row["error"].as_str(), says: row["message"].as_str() }.read(&runtime, &asked.then, &rests)
+                        }
+                        _ => Now,
+                    }
+                } else { Now };
+            match turn {
+                Now => { let _ = self_proxy.send_event(AppEvent::Answer(asked.call)); }
+                Later(_) if std::time::Instant::now() < asked.until => early.push(asked),
+                Later(why) | Never(why) => { let _ = asked.call.reply.send(Err(why)); }
+            }
+        }
+        if !waiters.is_empty() { remote::check_waiters(&accepted, &viewer_states(&viewers), &runtime, &mut waiters, std::time::Instant::now(), &rests); }
         // Closing: once the document and the board have closed, the plugins close on a thread of their own;
         // the turn keeps answering what a stopping run asks until they have, then the application ends.
         if closing && document_closed && pulse.shut_down() && !plugins_closing && *flow != ControlFlow::Exit {
@@ -2400,18 +2535,17 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => *flow = ControlFlow::Exit,
             }
         }
-        // The turn at which a held panel may take its new data, or the windows are next told what is pending.
-        beat.arm([cadence.wake_at(), presentation.wake_at().filter(|_| !closing)].into_iter().flatten().min());
+        // The turn at which a held panel may take its new data, the windows are next told what is pending, or a client's time is up.
+        beat.arm([cadence.wake_at(), presentation.wake_at().filter(|_| !closing)].into_iter().flatten().chain(waiters.iter().map(|waiter| waiter.until))
+            .chain(early.iter().map(|asked| asked.until)).min());
         if *flow == ControlFlow::Exit {
-            // No client can reach this instrument any more.
-            let _ = std::fs::remove_file(&connection_record);
             share.stop();
             // Whichever way it ends, a board close begun is waited for (the board SAFE before the process
             // goes) and every plugin closes: at once when the close sequence has already closed them.
             pulse.await_shutdown();
             if let Ok(host) = &plugins { host.shutdown(); }
             runtime.close();
-            drop(pending_archive.take());viewers.clear();
+            viewers.clear();
             if let Some(listener) = watch_listener.take() {
                 if listener.join().is_err() { eprintln!("Runtime change listener panicked"); }
             }
@@ -2419,7 +2553,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             // What was written to the run log so far is in its file before the process ends.
             diagnostics::drain();
             // The last act: what every part said while closing (a plugin's close, its process's end) is on disk.
-            journal_ended(if worker_failed { "scientific worker failed" } else { "closed" }, json!({"closed_by": closed_by}));
+            journal_ended(if worker_failed.is_some() { "scientific worker failed" } else { "closed" }, json!({"closed_by": closed_by}));
         }
     });
 }
@@ -2471,6 +2605,14 @@ mod tests {
         viewer.bindings.remove(&panel);
         runtime.retire(&region).unwrap();
         assert!(viewer.drawn(1, &runtime, &queue));
+    }
+
+    /// A panel that cannot be drawn is no part of what its shot's others wait for.
+    #[test]
+    fn only_a_superseded_picture_holds_its_shots_others_back() {
+        let shots = [vec!["image".to_owned(), "sites".into(), "grid".into()], vec!["other".into()]];
+        assert!(held_back(&shots, |_| false).is_empty());
+        assert_eq!(held_back(&shots, |id| id == "sites").into_iter().collect::<Vec<_>>(), ["grid", "image", "sites"]);
     }
 
     /// Beside a board whose data is always due, a waiting pointer and a Viewer's drawing each go every other time; any other
@@ -2545,6 +2687,17 @@ mod tests {
         let (fourth, text) = message(&mut viewer, 4);
         assert!(fourth["changes"].as_array().unwrap().iter().any(|change| change[0] == json!(["record", "info"]) && change.as_array().unwrap().len() == 1), "{text}");
         assert!(viewer["document"].get("info").is_none(), "no part appears in a document without it: {viewer}");
+    }
+
+    /// A Figure Viewer's board says what its panels publish, as the live board does.
+    #[test]
+    fn a_viewers_board_says_what_its_panels_publish() {
+        let mut state = json!({"signals": [{"id": "@logic/figure-1-1/roi_frame", "owner": "figure-1-1/roi", "shape": "(1) × (1) × (9 × 7)"}],
+            "panels": [{"id": "figure-1-1", "kind": "image", "binding": {"signal": "@figure/1/data"}, "selection_outputs": [["roi_frame", "ROI frame"], ["roi_sum", "Sum"]], "fit": {"selected": ""}}]});
+        settle_board(&mut Vec::new(), &mut state);
+        assert_eq!(state["board"]["panels"][0]["form"]["outputs"], json!([
+            {"name": "roi_frame", "label": "ROI frame", "live": true, "shape": "(1) × (1) × (9 × 7)", "signal": "@logic/figure-1-1/roi_frame", "published": true},
+            {"name": "roi_sum", "label": "Sum", "live": false, "shape": null, "signal": "@logic/figure-1-1/roi_sum", "published": true}]));
     }
 
     /// A page made again (a reload) holds nothing: its first state has the record whole.

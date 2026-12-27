@@ -10,13 +10,12 @@ fn command(editor: &mut Editor, action: &str, value: Value) -> Value {
     written(editor, answer).unwrap_or_else(|error| panic!("{action}: {error}"))
 }
 
-/// As the host does: the files a command wrote put on the disk, then its answer settled.
+/// As the host does: the file a command writes put on the disk, then its answer.
 fn written(editor: &mut Editor, answer: zlc_pulse_editor::editor::Answer) -> zlc_pulse_editor::editor::Answer {
-    let Some(writes) = editor.take_writes() else { return answer };
-    let result = writes.files.iter().try_for_each(|(path, bytes)| zlc_pulse::codec::write_file(path, bytes).map_err(|error| error.message));
-    editor.written(writes, result, answer)
+    let Some(write) = editor.take_write() else { return answer };
+    let result = zlc_pulse::codec::write_file(&write.path, &write.bytes).map_err(|error| error.message);
+    editor.written(write, result)
 }
-
 
 fn refused(editor: &mut Editor, action: &str, value: Value) -> String {
     editor.command(action, &args(value), true).expect_err("refused")
@@ -34,7 +33,7 @@ fn temp(name: &str) -> std::path::PathBuf {
 fn pulse(name: &str) -> (std::path::PathBuf, Editor) {
     let folder = temp(name);
     let mut editor = Editor::new(Some(Deployed::load().unwrap()), folder.clone());
-    assert!(editor.start_new_pulse());
+    editor.start_new_pulse().unwrap();
     edit(&mut editor, json!({"edit": "period_add", "before_item": null}));
     edit(&mut editor, json!({"edit": "period_add", "before_item": null}));
     let ids: Vec<String> = editor.state()["schedule"]["periods"].as_array().unwrap().iter().map(|p| p["period_id"].as_str().unwrap().to_owned()).collect();

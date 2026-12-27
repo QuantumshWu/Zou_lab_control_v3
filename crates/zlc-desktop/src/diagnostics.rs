@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
-use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 
 /// The runs whose logs are kept; older ones are removed when a run starts.
 const KEPT: usize = 20;
@@ -40,10 +40,20 @@ pub struct Routed {
     errors_read: bool,
 }
 
-/// Whether `stream` was handed to this process as a file or a pipe.
-fn redirected(stream: STD_HANDLE) -> bool {
+/// What `stream` is (a FILE_TYPE_*), when this process was handed one.
+fn handed(stream: STD_HANDLE) -> Option<u32> {
     let handle: HANDLE = unsafe { GetStdHandle(stream) };
-    !handle.is_null() && handle != INVALID_HANDLE_VALUE && matches!(unsafe { GetFileType(handle) }, FILE_TYPE_DISK | FILE_TYPE_PIPE)
+    (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then(|| unsafe { GetFileType(handle) })
+}
+
+/// Whether `stream` was handed to this process as a file or a pipe.
+fn redirected(stream: STD_HANDLE) -> bool { matches!(handed(stream), Some(FILE_TYPE_DISK | FILE_TYPE_PIPE)) }
+
+/// Whoever started this program holds a pipe to it as its standard input: `ended` runs once that has closed (the
+/// starter closed it, or has ended itself). Started with none, nothing is waited for.
+pub fn when_starter_ends(ended: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    if handed(STD_INPUT_HANDLE) != Some(FILE_TYPE_PIPE) { return Ok(()); }
+    std::thread::Builder::new().name("zlc-starter".into()).spawn(move || { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); ended(); }).map(|_| ())
 }
 
 /// Send the streams nobody redirected to this run's log, `<name>-…` (Rust's stdout
@@ -182,11 +192,11 @@ impl Budgeted {
 
 impl Routed {
     /// A failure that ends the program, said where the operator sees it: a message
-    /// box when no caller reads stderr and the windows are on screen.
-    pub fn fatal(&self, error: &str) {
+    /// box when no caller reads stderr and the windows are on screen (`headless`: there are none).
+    pub fn fatal(&self, error: &str, headless: bool) {
         eprintln!("{}", serde_json::json!({"type": "desktop-error", "error": error}));
         drain();
-        if self.errors_read || std::env::var_os("ZLC_V3_WINDOW_AT").is_some() { return; }
+        if self.errors_read || headless || std::env::var_os("ZLC_V3_WINDOW_AT").is_some() { return; }
         let log = self.log.as_ref().map(|path| format!("\n\nLog: {}", path.display())).unwrap_or_default();
         let text: Vec<u16> = format!("Zou lab control stopped: {error}{log}").encode_utf16().chain([0]).collect();
         let title: Vec<u16> = "Zou lab control".encode_utf16().chain([0]).collect();

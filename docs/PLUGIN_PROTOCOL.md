@@ -558,7 +558,7 @@ Plugin -> core (only during a run, bound to its run id):
 | `run.fit {model, x, y, sigma, sigma_dof, trials, warm}` | One independent fit per row of `y` `(cells, n)` over `x` `(n)` by the core's fit engine with its default options (`RunContext.fit`, `zlc_plugin.fit`); `sigma` as `y` or null, `sigma_dof` (each sigma's degrees of freedom, as a panel's fit weighs them) as `y` or null, `trials` as `y` or null (each `y` the proportion `k / n` of `n` Bernoulli trials, fitted by the binomial likelihood; refused beside a sigma, docs/UNCERTAINTY.md), `warm` `(cells, parameters)` or null, a row with a non-finite value being none. `model` is an id of the read-only catalogue command `fit_models` (`{models: [{id, label, parameters: [{name, unit_relation}]}]}`, series models only; `zlc_plugin.fit_models`, also from a draft query). Answers `{parameters, values, errors, success, reduced_chi_square, messages}`, a row per cell, null for NaN. A cell that cannot be fitted (too few finite points, a solver failure) is `success: false` with its reason, not a failed call; non-finite points are dropped by the engine. Solved on a standing worker, off the window's turn and the channel's thread; the run's Stop ends the batch with `cancelled`. `run.fit {model, images, origin, warm}` fits image patches instead (`RunContext.fit_images`, `zlc_plugin.fit.fit_images`; a spot's centre and widths: `fit_gaussian_spots`): `images` `(cells, height, width)`, a patch's pixel `(row, column)` at `origin[cell] + (column, row)` (`origin` `(cells, 2)`, x then y, or null), a non-finite pixel outside its patch (a patch cut at a frame's edge is padded with NaN); `model` an image model of the engine (`anisotropic_gaussian_center`, `radial_gaussian_center`), not in `fit_models`; `warm` and the answer's positions (`center_x`, `center_y`) in the frame's coordinates. The engine's regular-image path solves the batch, the same answer row per patch. `run.fit {images, origin, centers, amplitudes, radius, center_lower, center_upper, radius_bounds, amplitude_bounds}` fits each patch as a group of Gaussian spots with a shared offset and shared 1/e radii (`RunContext.fit_spots`, `zlc_plugin.fit.fit_spots`; in standard deviations: `fit_spot_groups`) -- the image models' kernel, each pixel the spots averaged over its area: `centers` `(cells, spots, 2)` start each spot in the frame's coordinates (a row of NaN pads a cell with fewer spots; cells with as many spots solve as one batch), `amplitudes` `(cells, spots)` their heights (default: the start pixel above the patch's median, which starts the offset), `radius` `(2)` the radii (default: the patch's moments), `center_lower`/`center_upper` `(cells, spots, 2)`, `radius_bounds` `(2, 2)` and `amplitude_bounds` `(2)` bounds (NaN: the engine's own). Answers `{values, errors, at_bound, success, reduced_chi_square, messages}`, `values`/`errors`/`at_bound` by name: `offset`, `radius_x`, `radius_y` a value per cell, `amplitude`, `center_x`, `center_y` a row of spots per cell; `at_bound` says the solve left a parameter on one of its bounds (SciPy's `active_mask`). Outside a run the offline helper (`--plugin-services`, operation `run.fit`) answers the same request by the same engine, with no Stop. |
 | `run.acquire {node, completion}` | Start the acquisition node this run drives (v2's `restart_logic`); answered at `ready` or `terminal`. |
 | `run.snapshot {wait}` | Record configured acquisition state (`wait: false`) or join an existing observation before publication (`wait: true`). A ready parent/child context shares one observation; without an explicit capture, publication adds no empty or retrospective record. |
-| `core {command, params}` | Run one catalogue command (e.g. a Pulse operation) under the run's origin; the run's claims apply (a `pulse_*` command needs the sequencer claimed). From a draft query (`zlc_plugin.core`, `run: null`) only a `read` command is answered: an estimate's `pulse_estimate`. With `params._watch` (`ctx.watch`, a read the device that owns it can tell: `pulse_schedule`, and `pulse_wait_done`, whose report is told once) the answer is the first, and each change after it is told as event `run.watched` the moment the device makes it, off the window's turn, until the run ends; the run reads the newest (`Watched.latest`, or sleeps on `Watched.wait`) and never asks again. The board's own commands (`pulse_run`, `pulse_wait_done`, `pulse_stop`, `pulse_estimate`, `pulse_describe`, `pulse_schedule`) are answered where they arrive, never on the window's turn: held to the run's claims as the window last stated them (a run that asks before its start is stated waits for the next statement). |
+| `core {command, params}` | Run one catalogue command (e.g. a Pulse operation) under the run's origin; the run's claims apply (a `pulse_*` command needs the sequencer claimed), and once it was told to stop its `pulse_run` is refused. From a draft query (`zlc_plugin.core`, `run: null`) only a `read` command is answered: an estimate's `pulse_estimate`. With `params._watch` (`ctx.watch`, a read the device that owns it can tell: `pulse_schedule`, and `pulse_wait_done`, whose report is told once) the answer is the first, and each change after it is told as event `run.watched` the moment the device makes it, off the window's turn, until the run ends; the run reads the newest (`Watched.latest`, or sleeps on `Watched.wait`) and never asks again. The board's own commands (`pulse_run`, `pulse_wait_done`, `pulse_stop`, `pulse_estimate`, `pulse_describe`, `pulse_schedule`) are answered where they arrive, never on the window's turn: held to the run's claims as the window last stated them (a run that asks before its start is stated waits for the next statement). |
 | `device {argument, method, args, kwargs}` | Call a claimed device's SPI (section 7 checks apply). `tunable_fields` answers the same rows as the `fields` op, as data. |
 | `runtime.read {signal, mode, width}` | Read a Runtime signal: `event | dataset | window` (the event of a dataset publication, e.g. a Fit over a finite run, is its dataset). Returns `{lease, key, schema, window, segments: [{origin, extent, data}], metadata, run_record, placement, lineage}`, `lineage` its ancestry nearest first, each publication once: `[{key, run_record, event_record}]`; the lease is released (event `release {leases}`) when the SDK's `Read` is garbage. |
 
@@ -588,6 +588,15 @@ latest as declared.
   costs an event. A run that fails ends alone. A node lost with its process goes
   on, once the application has opened it again, with the runs its source began
   after the one it was lost in.
+- A run is known to the core from its start, not from its `run.begin`, which comes with
+  its first data (`PluginHost::starting`, which the application calls as it hands a
+  Start on; `Runtime::starting`): what stands of the signals it is to publish is of the
+  run before, and is told apart (`Standing::Owed`). So is what a processor is to make
+  while its source is still to have it (`Follower::makes`). A run that is over with
+  nothing published leaves the one before standing, and known as that
+  (`Runtime::stale`) until the next. What a processor at rest has made is known as
+  that once its source is started again; what any has made is known to have been made
+  before while there is nothing of its source.
 
 Each delivery is the request `run.deliver {run, kind: "data", inputs:
 {member: read}, anchor, schemas?, run_records?, refs_reset?}`. A delivery's read is a `runtime.read` answer
@@ -607,11 +616,17 @@ with the anchor as parent and its ordinal, and only then answers, so the next
 delivery waits (v2's follow processor). After the last event of its source's run,
 `kind: "sealed"` completes the run (it fails if nothing was delivered) and
 `"retired"` stops it (that run was taken away: replaced by another, or withdrawn);
-`"failed"` fails it with the core's reason. A finite source that has sealed, or a
-sealed Snapshot (a saved Figure's dataset in a Figure Viewer), is
+`"failed"` fails it with the core's reason. A finite source that has sealed is
 delivered whole, once, then `sealed` (v2's frozen processor): each member is its
 run's complete dataset (`segments` as placed), its own `canonical_schema` with
 `cell_origin` (0, 0); a sealed live source delivers its current event.
+
+A source may publish its whole dataset anew each time (`Storage::Snapshot`): what a
+panel's area or fit makes of a finite run does, and a saved Figure's data, once. Each
+publication is one delivery, in that same form, and of those that wait their turn the
+newest alone is left. What a run makes of such a source is published so too, whatever
+`storage` its outputs declare: each of its events is all of the output, and an event
+with a part of it is refused.
 
 A node of another kind started with a source signal over an exact dataset input
 with `consumer: "plugin"` follows it the same way for as long as it runs, from the
@@ -933,7 +948,7 @@ exactly as `zlc_data.codec.dataset_schema_to_tree` writes it and
 `zlc_archive::tree::schema_from_tree` reads it (one grammar for archives and
 plugins). An output's schema is declared once at `run.begin`; a commit's block
 uses it unless it carries `"schema": tree`, which must then equal the declaration
-(Runtime refuses `SchemaChanged`). Validity, sigma, typed axes, units and
+(else the Runtime refuses it, naming the signal). Validity, sigma, typed axes, units and
 coordinate frames survive as they are; nothing is inferred from names.
 
 **Reads.** `runtime.read` returns `{lease, key: {generation, signal, revision,
@@ -1101,9 +1116,9 @@ not called by a plugin: a draft query is handed it as its facts alone
 (`{"instance", "role", "facts", "native": true}`, the SDK's `DeviceFacts`), and a build
 as its key.
 
-## 8. Commands in the catalogue
+## 8. A device's own commands
 
-A type's `commands` are operator/AI actions, declared with their schema:
+A type's `commands` are operator/AI actions beside its tunable fields, declared with their schema:
 
 ```json
 {"name": "set_exposure", "summary": "Set the exposure time; returns the actual working point.",
@@ -1123,21 +1138,17 @@ reads and writes the operator's files as a local one does: for a read it sends
 `{name}`, and the reply is `{file: <bytes>, value: <the command's answer>}`, whose bytes the
 core writes in place of the file. The SDK hands the handler the parameter as the path of a
 private copy with that name: the file to read, or the file to write.
-`read_only` (SDK `Command(..., read_only=True)`) marks a command that only reads: a
-read-only MCP client (`--mcp-read-only`) is offered only those. When an instance opens, each command becomes one catalogue entry named
-`<instance>__<command>` with the `input_schema` the SDK generated
-from its `params` (section 2's field grammar). The core validates parameters
-against that schema and sends
-`command {name, params}` to the instance's lane; the reply is the tool result, which is an
-object: a reply that is none (a number, a list, nothing) stands in one as `result`.
-The catalogue changes when instances open and close (MCP `tools/list_changed`).
-UI and MCP use the same entries; there is no second plugin registry.
-Ids are not restricted (an instance is named as its apparatus names it, `n100_COM3`);
-the MCP tool name spells each part as an MCP name allows (`zlc_core::control::tool_name`):
-a part of letters, digits and single `_` of at most 24 characters stands as it is, any
-other becomes its letters and digits, `-` and an 8-hex hash of its exact text
-(`pump_laser_2-1f0c93ab__set_power`). The windows may also send `<id>__<command>` with
-the id as written.
+`read_only` (SDK `Command(..., read_only=True)`) marks a command that only reads.
+
+They are run by two catalogue entries, the same for a window, a client and a run, whatever is open:
+`device_command {device, command, arguments}` runs any of them, and `device_query` with the same
+arguments one that is `read_only`, so a client that may only look has those, and `wait_for` can
+watch one. `device_query {device}` alone lists what an open device has: each command's name, its
+summary, `reads` when it is `read_only`, and in `arguments` the `input_schema` the SDK generated
+from its `params` (section 2's field grammar). The core checks the arguments by those `params` and
+sends `command {name, params}` to the instance's lane; the reply is the answer, which a client is
+given in an object: one that is none (a number, a list, nothing) stands in it as `result`.
+Ids are not restricted: a device is named as its apparatus names it (`n100_COM3`).
 
 Tunable devices (v2's quartet `tunable_fields`/`tune`/`tunable_values`/
 `settings_provenance`) need no per-device commands: the SDK serves them as the

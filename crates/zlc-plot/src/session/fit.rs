@@ -330,15 +330,16 @@ impl PlotSession {
         Some(if current { "current" } else { "lagging" })
     }
 
-    /// `fit_summary(offset=, limit=)`: a bounded table of the accepted fit.
+    /// `fit_summary(offset=, limit=)`: a bounded table of the accepted fit. A number in it is a result; what is none
+    /// (the cell's fit failed, the parameter was held, its error could not be had) is null. A row says besides only
+    /// what sets its cell apart: why its fit failed, or took the simpler model and what that held.
     pub fn fit_summary(&self, offset: i64, limit: i64) -> Result<Json> {
         if offset < 0 { return Err(PlotError::value("offset must be a non-negative integer")); }
-        if !(1..=4096).contains(&limit) { return Err(PlotError::value("limit must be an integer from 1 to 4096")); }
+        if !(1..=150).contains(&limit) { return Err(PlotError::value("limit must be an integer from 1 to 150")); }
         if self.closed { return Err(PlotError::runtime("plot session is closed")); }
         let (offset, limit) = (offset as usize, limit as usize);
         let generation = self.data_generation();
         let revision = self.data_revision();
-        let configuration = self.fit_configuration();
         let Some(accepted) = &self.scene.accepted_fit else {
             let request = &self.scene.live_fit_request;
             return Ok(json!({
@@ -357,7 +358,7 @@ impl PlotSession {
                      model.parameters.iter().map(|p| parameter_units.iter().find(|(name, _)| *name == p.name).map(|(_, unit)| unit.clone()).unwrap_or_default()).collect(),
                      *batch_revision, *source_revision),
             };
-        let fixed_authored: Vec<String> = configuration.get("fixed").and_then(Value::as_map).map(|map| map.keys().map(str::to_owned).collect()).unwrap_or_default();
+        let fixed: Vec<String> = self.fit_configuration().get("fixed").and_then(Value::as_map).map(|map| map.keys().map(str::to_owned).collect()).unwrap_or_default();
         let stop = outcomes.len().min(offset + limit);
         let sizes: Vec<usize> = axes.iter().map(|axis| axis.size()).collect();
         let mut rows = Vec::new();
@@ -367,33 +368,26 @@ impl PlotSession {
             let mut rest = index;
             let mut positions = vec![0; sizes.len()];
             for (slot, size) in sizes.iter().enumerate().rev() { positions[slot] = rest % size; rest /= size; }
-            for (axis, position) in axes.iter().zip(positions) { coordinates.push(scalar_value(&axis.coordinates[position]).to_json()); }
-            let (mut values, mut errors, mut validities, mut error_validities, mut fixed) = (vec![], vec![], vec![], vec![], vec![]);
-            for (parameter_index, parameter) in model.parameters.iter().enumerate() {
-                let valid = outcome.is_some_and(|outcome| outcome.success);
-                let value = outcome.map(|outcome| outcome.parameter_values[parameter_index]);
-                let is_fixed = match outcome { None => fixed_authored.contains(&parameter.name), Some(outcome) => outcome.fixed_parameter_names.contains(&parameter.name) };
-                let error_valid = valid && outcome.is_some_and(|outcome| outcome.covariance_valid && !outcome.fixed_parameter_names.contains(&parameter.name) && outcome.standard_errors[parameter_index].is_finite());
-                values.push(value.filter(|v| v.is_finite()).map_or(Json::Null, |v| json!(v)));
-                validities.push(valid && value.is_some_and(f64::is_finite));
-                errors.push(if error_valid { json!(outcome.unwrap().standard_errors[parameter_index]) } else { Json::Null });
-                error_validities.push(error_valid);
-                if is_fixed { fixed.push(parameter.name.clone()); }
+            for (axis, position) in axes.iter().zip(positions) {
+                coordinates.push(axis.labels.as_ref().map_or_else(|| scalar_value(&axis.coordinates[position]).to_json(), |labels| json!(&*labels[position])));
             }
-            let message = match outcome { None => failures[index].clone().map_or(Json::Null, Json::String), Some(outcome) => json!(outcome.message) };
-            rows.push(json!({
-                "index": index, "coordinates": coordinates, "success": outcome.is_some_and(|outcome| outcome.success), "message": message,
-                "values": values, "standard_errors": errors, "valid": validities, "error_valid": error_validities, "fixed_parameters": fixed,
-                "covariance_valid": outcome.is_some_and(|outcome| outcome.covariance_valid),
-                "reduced_chi_square": outcome.map_or(Json::Null, |outcome| finite_or_null(outcome.reduced_chi_square)),
-            }));
+            let mut row = json!({"index": index, "coordinates": coordinates, "values": null, "standard_errors": null, "reduced_chi_square": null});
+            if let Some(result) = outcome.filter(|result| result.success) {
+                row["values"] = result.parameter_values.iter().map(|value| finite_or_null(*value)).collect();
+                row["standard_errors"] = result.parameter_error_validity().iter().zip(&result.standard_errors).map(|((_, valid), error)| valid.then_some(*error)).collect();
+                row["reduced_chi_square"] = finite_or_null(result.reduced_chi_square);
+                if result.reduced { (row["message"], row["fixed_parameters"]) = (json!(result.message), json!(result.fixed_parameter_names)); }
+            } else {
+                row["message"] = json!(outcome.map(|result| &result.message).or(failures[index].as_ref()));
+            }
+            rows.push(row);
         }
         Ok(json!({
             "status": self.fit_status(), "model_id": model.model_id, "source_generation": &*accepted.source_generation,
             "source_revision": source_revision, "batch_revision": batch_revision,
             "data_generation": generation.as_deref(), "data_revision": revision,
             "parameter_names": model.parameters.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-            "parameter_units": units,
+            "parameter_units": units, "fixed_parameters": fixed,
             "sample_axes": axes.iter().map(|axis| json!({"domain": axis.domain.value(), "axis_id": &*axis.id, "name": &*axis.name,
                                                           "unit": axis.unit.as_deref()})).collect::<Vec<_>>(),
             "rows": rows, "total_rows": outcomes.len(), "offset": offset,

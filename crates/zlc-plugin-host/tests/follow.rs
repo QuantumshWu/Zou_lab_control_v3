@@ -6,13 +6,14 @@ mod support;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zlc_core::control::{Origin, SafeActions};
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Front, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage};
-use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Front, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage, Subscription};
+use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
+use zlc_core::store::{DatasetStore, Placement, Snapshot};
 use zlc_core::{AnyBuffer, DType, OwnedBuffer};
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
 
@@ -72,7 +73,7 @@ impl Bench {
     fn end(&self, run: Generation) -> Generation { self.runtime.seal(&run, json!({"status": "completed"})).unwrap(); run }
     fn output(&self) -> Follower { self.runtime.follow(DOUBLED, false, ReadMode::Event, DeliveryPolicy::Follow, Start::Next).unwrap() }
     fn next(&self, timeout: Duration) -> Option<HostEvent> {
-        loop { match self.events.recv_timeout(timeout) { Ok(HostEvent::CatalogChanged) => {} answer => return answer.ok() } }
+        self.events.recv_timeout(timeout).ok()
     }
     /// The order and the run of the next round.
     fn followed(&self) -> (u64, String) {
@@ -150,6 +151,55 @@ fn every_run_of_the_source_is_evaluated_from_its_first_event_however_busy_the_ap
     bench.quiet();
 }
 
+/// A dataset of three points, of which this many have been acquired.
+fn dataset(acquired: u16) -> Snapshot {
+    let point = schema();
+    let axis = Axis::new("point".into(), "point".into(), "coordinate".into(), Coordinates::Index { origin: 0, len: 3 }, None, None, None, None).unwrap();
+    let all = DatasetSchema::new(point.domain(DomainRole::Repeat).clone(), Domain::dense(vec![3], vec![axis]).unwrap(), point.domain(DomainRole::Cell).clone(), point.value().clone()).unwrap();
+    DatasetStore::new(all).commit((0..acquired).map(|at| {
+        let data = DataBlock::new(point.clone(), OwnedBuffer::from_vec(vec![at + 1]).into(), Validity::Uniform(true), None).unwrap();
+        Placement::new([0, at.into()], [1, 1], data).unwrap()
+    }).collect()).unwrap()
+}
+
+/// What a panel makes of a run with a set number of shots is published whole each time. A processor of that is given
+/// each as it comes, and what it makes of it is such a dataset too. Of those it finds waiting it takes the newest.
+#[test]
+fn what_is_published_whole_each_time_is_followed_as_it_is_published() {
+    let Some(bench) = bench(|_| {}) else { return };
+    let output = bench.output();
+    let region = || bench.runtime.begin("panel", vec![Declaration { signal: FRAMES.into(), schema: dataset(0).schema().clone(), storage: Storage::Snapshot }], json!({})).unwrap();
+    let publish = |run: &Generation, acquired: u16| bench.runtime.commit(run, &Bundle { metadata: json!({}), parents: vec![],
+        inputs: vec![Input::Dataset { signal: FRAMES.into(), ordinal: Some(acquired.into()), snapshot: dataset(acquired) }] }).unwrap();
+    let made = |made: &Subscription, run: &Generation, acquired: u16| {
+        let delivery = made.next(LONG).unwrap().expect("what was made of it");
+        let [event] = &delivery.publications[..] else { panic!("one output") };
+        assert_eq!((event.storage(), event.key().ordinal, event.event().parents[0].key.generation), (Storage::Snapshot, Some(acquired.into()), run.id()));
+        let doubled = event.canonical().unwrap();
+        let AnyBuffer::U32(values) = doubled.segments().next().unwrap().data().values() else { panic!("dtype") };
+        assert_eq!(values.as_slice(), (0..3).map(|at| if at < acquired { 2 * u32::from(at + 1) } else { 0 }).collect::<Vec<_>>());
+    };
+    let first = region();
+    publish(&first, 1);
+    bench.host.follow("doubler", doubling()).unwrap();
+    let (_, round) = bench.followed();
+    let of_it = output.next(LONG).unwrap().unwrap();
+    made(&of_it, &first, 1);
+    for acquired in [2, 3] {
+        publish(&first, acquired);
+        made(&of_it, &first, acquired);
+    }
+    bench.end(first);
+    assert_eq!(bench.finished(&round), ("completed".into(), json!({"evaluated": 3}), String::new()));
+    bench.host.unfollow("doubler");
+    let next = region();
+    for acquired in [1, 2] { publish(&next, acquired); }
+    let next = bench.end(next);
+    let round = bench.host.start_run("doubler", doubling()).unwrap();
+    made(&output.next(LONG).unwrap().unwrap(), &next, 2);
+    assert_eq!(bench.finished(&round), ("completed".into(), json!({"evaluated": 1}), String::new()));
+}
+
 /// Lost with its process, it goes on once it is open again, by the same order and under its
 /// name; what it could not hold of a source run that passed meanwhile fails that run alone.
 #[test]
@@ -224,6 +274,64 @@ fn a_run_that_fails_at_once_holds_no_picture_of_its_source_back() {
     bench.followed();
     assert_eq!([doubled(&output, 1), doubled(&output, 1)], [shots(&first, 1), shots(&next, 1)]);
     assert_eq!(shown(&next), [[next.id()], [next.id()]]);
+}
+
+/// What it is to make is owed from its order on, and from the start of each run of its source, until that is there. A
+/// source run it makes nothing of leaves what it made before standing, and that is known not to be of the last.
+#[test]
+fn what_it_is_to_make_is_owed_from_its_order_on() {
+    use zlc_core::runtime::{Stale, Standing::{Owed, Settled}};
+    let Some(bench) = bench(|_| {}) else { return };
+    let standing = || (bench.runtime.standing(DOUBLED), bench.runtime.stale(DOUBLED).is_some());
+    let settled = || {
+        let until = Instant::now() + LONG;
+        while standing().0 != Settled {
+            assert!(Instant::now() < until, "nothing was made of the last");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let made = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap().generation;
+        let last = bench.runtime.read_latest(&made, DOUBLED).unwrap();
+        (last.event().parents[0].key.generation, bench.runtime.stale(DOUBLED) == Some(Stale::Unpublished(DOUBLED.into())))
+    };
+    let first = bench.end(bench.camera(1));
+    assert_eq!(standing(), (Settled, false), "nobody has been asked for it");
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!(standing(), (Owed, false), "of the run that stands");
+    assert_eq!(settled(), (first.id(), false));
+    // Its source is started again: from that on, whatever comes of it.
+    let started = bench.runtime.starting([FRAMES.into()]);
+    assert_eq!(standing(), (Owed, false));
+    let broken = bench.recorded(2, json!({"broken": true}));
+    drop(started);
+    bench.end(broken);
+    assert_eq!(standing().0, Owed);
+    assert_eq!(settled(), (first.id(), true));
+    let next = bench.end(bench.camera(1));
+    assert_eq!(standing(), (Owed, true), "of a run after that one again; what stands is what it was");
+    assert_eq!(settled(), (next.id(), false));
+    // A run of it alone that its plugin does not take is one that came to nothing, too.
+    bench.host.unfollow("doubler");
+    let refused = bench.host.start_run("doubler", RunRequest { prepared: Some("gone".into()), ..doubling() }).unwrap_err();
+    assert!(refused.message.contains("discarded"), "{refused}");
+    assert_eq!(settled(), (next.id(), true));
+    // At rest it makes nothing of what its source publishes from then on, and what it made is known to be of before.
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!(settled(), (next.id(), false));
+    bench.host.unfollow("doubler");
+    bench.end(bench.camera(1));
+    let left = || Some(Stale::Left { signal: DOUBLED.into(), source: FRAMES.into() });
+    assert_eq!((standing(), bench.runtime.stale(DOUBLED)), ((Settled, true), left()));
+    // An order that finds nothing of its source starts no run of it, that could have come to nothing.
+    bench.runtime.withdraw("camera").unwrap();
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!((standing().0, bench.runtime.stale(DOUBLED)), (Settled, Some(Stale::Sourceless { signal: DOUBLED.into(), source: FRAMES.into() })));
+    bench.host.unfollow("doubler");
+    bench.end(bench.recorded(0, json!({})));
+    assert_eq!(bench.runtime.stale(DOUBLED), Some(Stale::Unpublished(FRAMES.into())));
+    bench.host.follow("doubler", doubling()).unwrap();
+    bench.host.unfollow("doubler");
+    bench.end(bench.camera(1));
+    assert_eq!(bench.runtime.stale(DOUBLED), left());
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes

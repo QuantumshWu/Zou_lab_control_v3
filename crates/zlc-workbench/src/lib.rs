@@ -13,6 +13,7 @@ mod choices;
 pub mod diagnostics;
 mod layout;
 mod logic;
+mod outcome;
 mod port_restart;
 
 pub mod scan;
@@ -30,7 +31,8 @@ use apparatus::Reread;
 
 pub use bench::SNAPSHOT_WAIT;
 pub use choices::viewer_signal_tree;
-pub use layout::INTERVALS;
+pub use layout::{INTERVALS, panel_outputs};
+pub use logic::split_signal;
 pub use port_restart::{PortRestart, REFUSED, SerialFault};
 pub use types::{TypeCatalog, TypeDescriptor};
 pub use workspace::Workspace;
@@ -259,7 +261,7 @@ pub trait Host {
     /// Show a panel under a reserved (or freshly minted, when `panel` is empty) id; returns the id.
     fn add_panel(&mut self, panel: &str, signal: &str, kind: &str, window: u64, target: Value) -> Result<String, String>;
     fn close_panel(&mut self, panel: &str);
-    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::settled`): asked by a
+    /// Whether what stands of a signal is the last of it until something begins anew (`Runtime::standing`): asked by a
     /// document's workbench (`Workbench::document`), whose runs are of what stands.
     fn settled(&self, _signal: &str) -> bool { true }
     /// A signal's dataset schema as `zlc_data.codec` trees: its run's, and its latest
@@ -370,6 +372,8 @@ pub struct Workbench {
     pub(crate) tickets: BTreeMap<u64, Ticket>,
     pub(crate) next_ticket: u64,
     pub(crate) replies: Vec<(u64, Result<Value, String>)>,
+    /// The replies owed to clients whose command's work goes on, each by its request.
+    pub(crate) owed: BTreeMap<u64, outcome::Owed>,
     pub(crate) logs: BTreeMap<String, VecDeque<String>>,
     /// How often each device instance has been opened in this process (or refused before it could
     /// be): every device seen this session, and whether an open is a retry.
@@ -412,10 +416,10 @@ pub type DeviceUsers = std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>
 
 /// Every command the workbench answers (the catalogue's workbench part).
 pub const COMMANDS: &[&str] = &[
-    "list_plugins", "get_device_log", "estimate_node", "list_runs", "get_run", "read_layout", "list_recipes",
+    "list_plugins", "get_device_log", "estimate_node", "read_layout", "list_recipes",
     "add_device", "remove_device", "edit_device", "edit_simulation", "use_template", "discover_devices", "add_discovered",
     "load_apparatus", "save_apparatus", "apply_devices", "close_device", "reconnect_device", "shut_down_devices", "restart_serial_port",
-    "read_device", "tune_device", "accept_device_risk", "publish_device",
+    "read_device", "tune_device", "device_query", "device_command", "accept_device_risk", "publish_device",
     "add_node", "rename_node", "edit_node", "check_node", "revert_node", "start_node", "stop_node", "remove_node", "answer_request",
     "order_panels", "rename_panel", "set_panel_interval", "set_panel_overlay", "publish_panel_outputs", "set_board",
     "save_layout", "load_layout", "clear_board", "run_recipe", "export_diagnostics", "set_diagnostics",
@@ -425,7 +429,7 @@ pub const COMMANDS: &[&str] = &[
 pub(crate) const LOG_LINES: usize = 2000;
 
 /// Commands that leave the result to a later plugin event.
-const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "reconnect_device", "discover_devices", "publish_device", "restart_serial_port",
+const DEFERRED: &[&str] = &["estimate_node", "read_device", "tune_device", "device_query", "device_command", "reconnect_device", "discover_devices", "publish_device", "restart_serial_port",
     "read_layout", "load_layout", "save_layout", "load_apparatus", "save_apparatus", "export_diagnostics", "list_recipes", "run_recipe"];
 
 pub(crate) fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -458,7 +462,7 @@ impl Workbench {
             report: (String::new(), "idle"), settling: None, settling_since: None,
             // v2 set_deriving(False) when the console is built.
             console_report: ("selectors disabled".into(), "task"), notes_said: Vec::new(), task_said: None, panel_said: None, run_said: None,
-            tickets: BTreeMap::new(), next_ticket: 1, replies: Vec::new(), logs: BTreeMap::new(), device_opens: BTreeMap::new(), applied_simulation: None, scan: None,
+            tickets: BTreeMap::new(), next_ticket: 1, replies: Vec::new(), owed: BTreeMap::new(), logs: BTreeMap::new(), device_opens: BTreeMap::new(), applied_simulation: None, scan: None,
             resolution: None, found: Vec::new(), restarting: None, bundles: BTreeMap::new(), bundles_stale: false,
             selection_restore: BTreeMap::new(), routed_selections: BTreeMap::new(), device_users: DeviceUsers::default(), follows_sources: false,
             diagnostic_documents: None })
@@ -510,15 +514,10 @@ impl Workbench {
     }
 
     /// Apply one validated command. Its reply is queued for
-    /// [`Workbench::take_replies`] under `request`, now or when the plugin answers.
+    /// [`Workbench::take_replies`] under `request`, now or when the plugin answers; a client's, when what the command
+    /// set going has come out (`outcome`).
     pub fn apply(&mut self, name: &str, params: &Value, origin: &Origin, request: u64, host: &mut dyn Host) {
-        if self.handles_command(name) {
-            if let Err(error) = self.run_device_command(name, params, request) {
-                zlc_core::journal::note("workbench", "refused", json!({"name": name, "request": request, "error": error}));
-                self.replies.push((request, Err(error)));
-            }
-            return self.refresh_stale_bundles(host);
-        }
+        if !origin.is_operator() { self.owe(name, params, request); }
         let result = self.dispatch(name, params, origin, request, host);
         if let Err(error) = &result { zlc_core::journal::note("workbench", "refused", json!({"name": name, "request": request, "error": error})); }
         match result {
@@ -536,6 +535,7 @@ impl Workbench {
         self.refresh_stale_bundles(host);
         self.launch_pending(host);
         self.poll_recipe(host);
+        self.tell_outcomes(std::time::Instant::now(), host);
         self.sync_console_report(host);
     }
 
@@ -583,15 +583,13 @@ impl Workbench {
     fn dispatch_command(&mut self, name: &str, params: &Value, origin: &Origin, request: u64, host: &mut dyn Host) -> Result<Option<Value>, String> {
         let origin_text = match origin { Origin::Operator => "operator".to_owned(), Origin::Remote(client) => client.clone() };
         match name {
-            "list_plugins" => Ok(Some(self.list_plugins(params["type_id"].as_str()))),
+            "list_plugins" => self.list_plugins(params["type_id"].as_str()).map(Some),
             "get_device_log" => {
                 let device = text(params, "device")?;
-                let lines = params["lines"].as_u64().unwrap_or(200).min(LOG_LINES as u64) as usize;
+                let lines = params["lines"].as_u64().unwrap_or(100).min(LOG_LINES as u64) as usize;
                 Ok(Some(json!({"device": device, "lines": self.device_log(device, lines)})))
             }
             "estimate_node" => self.estimate_node(text(params, "node")?, request).map(|()| None),
-            "list_runs" => Ok(Some(json!({"runs": self.list_runs(params["node"].as_str(), params["limit"].as_u64().unwrap_or(50).min(200) as usize)}))),
-            "get_run" => self.get_run(text(params, "run")?).map(Some),
             "read_layout" => { let path = self.workspace.resolve(text(params, "path")?); self.read_layout_file(&path, request, None); Ok(None) }
             "list_recipes" => { self.read_recipes(params["name"].as_str(), None, None, request); Ok(None) }
             "add_device" => self.add_device(params).map(Some),
@@ -616,6 +614,7 @@ impl Workbench {
                 self.read_device(text(params, "device")?, params["units"].as_object(), params["keep"] == true, reread, Some(request)).map(|()| None)
             }
             "tune_device" => self.tune_device(params, request).map(|()| None),
+            "device_query" | "device_command" => self.device_command(params, name == "device_query", request),
             "accept_device_risk" => self.accept_device_risk(text(params, "device")?, params["accepted"].as_bool().unwrap_or(false)).map(Some),
             "publish_device" => self.publish_device(text(params, "device")?, params["published"].as_bool().ok_or("published is required")?, request).map(|()| None),
             "add_node" => self.add_node(params, host).map(Some),
@@ -631,7 +630,7 @@ impl Workbench {
             "rename_panel" => self.rename_panel(text(params, "panel")?, params["title"].as_str()).map(Some),
             "set_panel_interval" => self.set_panel_interval(text(params, "panel")?, params["interval_ms"].as_u64().ok_or("interval_ms is required")?).map(Some),
             "set_panel_overlay" => self.set_panel_overlay(text(params, "panel")?, params["signal"].as_str().unwrap_or(""), host).map(Some),
-            "publish_panel_outputs" => self.publish_panel_outputs(text(params, "panel")?, &params["outputs"]).map(Some),
+            "publish_panel_outputs" => self.publish_panel_outputs(text(params, "panel")?, &params["outputs"], host).map(Some),
             "set_board" => {
                 if let Some(paused) = params["paused"].as_bool() { self.board.paused = paused; }
                 if let Some(selectors) = params["selectors"].as_bool() { self.board.selectors = selectors; }
@@ -808,13 +807,9 @@ impl Workbench {
         self.refresh_bundles(host);
         self.open_previews(host);
         self.launch_pending(host);
+        self.tell_outcomes(std::time::Instant::now(), host);
         self.sync_console_report(host);
         before != self.board.panels.len()
-    }
-
-    /// The first apparatus device of a type (draft order).
-    pub fn instance_of(&self, type_id: &str) -> Option<String> {
-        self.apparatus.draft.iter().find(|entry| entry.type_id == type_id).map(|entry| entry.instance_id.clone())
     }
 
     /// What a device is called (v2 session.device_labels): its role, else its instance id.
@@ -827,13 +822,13 @@ impl Workbench {
         self.devices.get(instance).map(|live| live.entry.units.clone()).unwrap_or_default()
     }
 
-    /// The first logic node of a type (board order).
-    pub fn node_of(&self, type_id: &str) -> Option<String> {
-        self.nodes.iter().find(|node| node.type_id == type_id).map(|node| node.id.clone())
+    /// The command `stop_all`: every run is stopped; the desktop drives the outputs safe, and it is answered once it has (`made_safe`).
+    pub fn stop_everything(&mut self, origin: &Origin, request: u64, host: &mut dyn Host) {
+        if !origin.is_operator() { self.owe("stop_all", &Value::Null, request); }
+        self.stop_all(host);
     }
 
-    /// `stop_all`: every run is stopped (the desktop then drives the outputs safe).
-    pub fn stop_all(&mut self, host: &mut dyn Host) {
+    pub(crate) fn stop_all(&mut self, host: &mut dyn Host) {
         let nodes: Vec<String> = self.nodes.iter().map(|node| node.id.clone()).collect();
         for node in nodes { let _ = self.stop_node(&node, host); }
     }
@@ -942,18 +937,6 @@ impl Workbench {
 
     /// The record an outside driver keeps of the devices it holds (see [`DeviceUsers`]).
     pub fn device_users(&self) -> DeviceUsers { self.device_users.clone() }
-
-    /// A node's run, when it has reached `until` (`ready`, `terminal`, `request`).
-    pub fn wait_reached(&self, node: &str, until: &str) -> Option<Value> {
-        let node = self.node(node)?;
-        let run = node.run.as_deref().and_then(|run| self.run(run))?;
-        let reached = match until {
-            "ready" => run.ready || run.terminal(),
-            "request" => run.request.is_some() || run.terminal(),
-            _ => run.terminal(),
-        };
-        reached.then(|| run.row())
-    }
 }
 
 #[cfg(test)]

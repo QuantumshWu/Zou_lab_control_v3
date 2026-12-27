@@ -60,7 +60,3 @@ pub fn unique_id<'a>(existing: impl IntoIterator<Item = &'a str>, stem: &str) ->
     format!("{stem}{ordinal}")
 }
 
-/// Python's `repr` of an item tuple: `('period', 'p1')`.
-pub fn item_repr(item: &Item) -> String {
-    format!("({}, {})", zlc_pulse::error::repr(&item.0), zlc_pulse::error::repr(&item.1))
-}

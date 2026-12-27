@@ -1,7 +1,7 @@
 @echo off
 rem Build the UI, zlc-desktop, zlc-pulse-server and zlc-mcp from the committed
-rem sources into bin\engine and bin\ai and their archive (target\engine-releases),
-rem and commit bin\release.json, which names it, with the four programs. On a
+rem sources into the release's archive (target\engine-releases), put it in place here
+rem as a lab PC does, and commit bin\release.json, which names it. On a
 rem development machine only (tools\dev_setup.ps1). --no-commit stops before the
 rem commit; --publish (once the commit is pushed) makes the GitHub release that
 rem lab PCs download, --publish --dry-run prints its command.

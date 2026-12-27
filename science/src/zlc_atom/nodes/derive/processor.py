@@ -73,7 +73,8 @@ class DeriveProcessor:
         primary = inputs.get(self.primary_output)
         if primary is None:
             raise TypeError("derive needs its bound input bundle")
-        if self._accumulating is None:
+        if self._accumulating is None or self._accumulation is not None and self._accumulation.whole:
+            # The first delivery, or a dataset published whole again: nothing of the one before goes into it.
             accumulation = Accumulation(self._variables, inputs, self._names(inputs))
             self._accumulating = bool(accumulation.steps) or any(
                 row["every"] or row["statistic"] == "fit" for row in self._variables)
@@ -144,7 +145,7 @@ class DeriveProcessor:
         in a commit of its own: Runtime takes one placement per signal in a bundle."""
 
         declared = {declaration.name: declaration for declaration in self.dataset_output_declarations}
-        finite = self._accumulation.finite
+        finite, anew = self._accumulation.finite, self._accumulation.whole
         whole = self._accumulation.outputs()
         commits: list[dict] = []
         if plain:
@@ -160,7 +161,7 @@ class DeriveProcessor:
                     placed = self._placed.get(name, 0)
                     self._placed[name] = placed + 1
                     commits[k][name] = self._output(
-                        declared[name], chunk.operand, primary, ordinal=placed,
+                        declared[name], chunk.operand, primary, ordinal=None if anew else placed,
                         canonical_schema=self._named(whole[name], name), cell_origin=chunk.origin)
                 else:
                     commits[k][name] = self._output(declared[name], chunk.operand, primary, ordinal=chunk.ordinal)

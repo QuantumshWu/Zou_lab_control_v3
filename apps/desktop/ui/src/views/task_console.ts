@@ -55,8 +55,6 @@ export class TaskConsoleView implements View {
   private editFocus: string | null = null;
   private addRequest: { id: number; before: Set<string> } | null = null;
   private requests = new Map<string, Dialog>();
-  /** The point reviews already asked of the host: one window each. */
-  private reviewsAsked = new Set<string>();
   private kindsSignature = "";
 
   constructor(private ctx: ViewContext, private board: PanelBoard) {
@@ -221,9 +219,9 @@ export class TaskConsoleView implements View {
   }
 
   /** Each board panel as its publisher row: the outputs it can publish. */
-  private publishers(board: Board | undefined): { projection: NodeProjection; outputs: Board["panels"][number]["outputs"]; locked: string }[] {
+  private publishers(board: Board | undefined): { projection: NodeProjection; outputs: Board["panels"][number]["form"]["outputs"]; locked: string }[] {
     return (board?.panels ?? []).map(entry => {
-      const outputs = entry.outputs;
+      const outputs = entry.form.outputs;
       const name = entry.title ?? entry.name;
       return {
         projection: { id: `panel:${entry.panel}`, name, details: [entry.panel], kind: "panel_publisher", state: "idle", status: "", canStart: false, canStop: false,
@@ -383,8 +381,8 @@ export class TaskConsoleView implements View {
     const request = (row.run as RunRow | null)?.request ?? null;
     for (const [key, dialog] of this.requests) if (key.startsWith(`${row.node_id}#`) && key !== request?.request) { dialog.close("gone"); this.requests.delete(key); }
     if (!request || this.requests.has(request.request)) return;
-    // A point review is a window of its own (v2 opened its review window), not a card here.
-    if (request.kind === "point-selection") { this.pointReview(row, request); return; }
+    // A point review is a window of its own (point_review.ts), which the host opens, not a card here.
+    if (request.kind === "point-selection") return;
     const dialog = new Dialog(request.title || "The run asks");
     this.requests.set(request.request, dialog);
     if (request.message) dialog.content.append(element("div", "readout-text dialog-text", request.message));
@@ -425,13 +423,6 @@ export class TaskConsoleView implements View {
       this.send({ action: "answer_request", node: row.node_id, request: request.request, response: proceed ? {} : null },
         proceed ? "Continuing the run…" : "Stopping the run…");
     });
-  }
-
-  /** v2 PointReviewView for a point-selection request: its own window (point_review.ts), asked of the host once. */
-  private pointReview(row: LogicRow, request: NonNullable<RunRow["request"]>): void {
-    if (this.reviewsAsked.has(request.request)) return;
-    this.reviewsAsked.add(request.request);
-    this.send({ action: "open_point_review", node: row.node_id, request: request.request }, "Opening the review…");
   }
 }
 

@@ -87,7 +87,7 @@ SEAMLESS_SCAN_SCHEMA = AuthoringSchema(
             "str",
             "Acquisition logic",
             "",
-            description="Optional acquisition Logic to restart once and wait until ready before the scan.",
+            description="The Logic that takes the shots: the scan restarts it and waits until it is ready. Blank: one you have started.",
         ),
         # The pulse's API slots, set once for this run.  Only what differs
         # from the pulse is written here, so a recalibration that lands in

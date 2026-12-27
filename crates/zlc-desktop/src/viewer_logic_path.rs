@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zlc_bus::mcp::ToolOutput;
+use zlc_bus::door::ToolOutput;
 use zlc_core::control::{Origin, SafeActions, node_instance};
 use zlc_core::runtime::Runtime;
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost};
@@ -157,7 +157,7 @@ fn stage(python: std::ffi::OsString, file: &Path, out: Option<PathBuf>) -> Stage
     });
     host.catalog().unwrap();
     let workspace = std::env::temp_dir().join(format!("zlc-viewer-logic-{}", std::process::id()));
-    let logic = Logic::new(runtime.clone(), host.clone(), &workspace, Arc::new(move |event: Event| { let _ = sender.lock().unwrap().send(event); }), core).unwrap();
+    let logic = Logic::new(host.clone(), &workspace, Arc::new(move |event: Event| { let _ = sender.lock().unwrap().send(event); }), core).unwrap();
     Stage { host, runtime, archive, logic: Some(logic), science, out, events, replies, next_request: 0, answers: BTreeMap::new(), longest: Duration::ZERO }
 }
 
@@ -319,10 +319,11 @@ fn a_viewers_processor_fits_the_saved_figure() {
     stage.answer(request, "the replacing Start").unwrap();
     stage.finished("the replacing run", 200);
     assert_eq!(parameter(&stage.runtime, FREQUENCY).1.len(), 5);
-    let request = stage.command("list_runs", json!({"node": NODE}));
-    let runs = stage.answer(request, "the runs").unwrap();
-    let states: Vec<&str> = runs["runs"].as_array().unwrap().iter().filter_map(|run| run["state"].as_str()).collect();
-    assert_eq!(states[..2], ["completed", "stopped"], "the replaced run stopped, newest first");
+    let own = || std::iter::once(stage.logic.as_ref().unwrap().workbench());
+    let runs = crate::remote::list_runs(own(), &json!({"node": NODE, "limit": 2})).unwrap();
+    assert_eq!((&runs["runs"][0]["state"], &runs["runs"][1]["state"], &runs["runs"][2]), (&json!("completed"), &json!("stopped"), &Value::Null), "the replaced run stopped, newest first");
+    assert_eq!(crate::remote::get_run(own(), &json!({"run": runs["runs"][1]["run"]})).unwrap()["state"], "stopped");
+    assert!(crate::remote::get_run(own(), &json!({"run": "nobody#1"})).is_err());
 
     // A failure is its own: the row says it, the opened data is as it was.
     let request = stage.command("edit_node", json!({"node": NODE, "values": {"variables": [{"name": "broken", "terms": [{"of": "nosuch"}]}]}}));

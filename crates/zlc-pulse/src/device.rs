@@ -2,13 +2,16 @@
 //! complete application), fire, the observer that alone reads STATUS/CURSOR and
 //! refills scan banks while a FIRE plays, completion reports and SAFE.
 //!
+//! A FIRE plays from when it is sent until the board itself says that it does not:
+//! the observer looks for as long as that is not known, past a line that fails and
+//! past a SAFE that does.
+//!
 //! A Stop is sticky: a FIRE still being prepared under the device lock (Config
 //! reread, recompile, reload) when another thread asks for SAFE is refused
 //! instead of being sent after it.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{JoinHandle, ThreadId};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::binding::{apply_config_values, resolve_subpulse_sources};
@@ -26,12 +29,15 @@ pub const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SAFE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OBSERVER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The words of STATUS that say how a FIRE ended.
+const ENDED: u32 = STATUS_DONE | STATUS_ERROR | STATUS_UNDERFLOW;
+
 fn repeat_count(value: u64, name: &str) -> Result<u64> {
     if value > MAXIMUM_REPEAT_COUNT { return value_error(format!("{name} must be in the hardware range [0, 2^32-1]")); }
     Ok(value)
 }
 
-/// One FIRE's completion as the observer saw it.
+/// One FIRE's completion as the observer saw it, or that it cannot see the board now ([`DoneReport::ended`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DoneReport {
     pub status: u32,
@@ -42,7 +48,7 @@ pub struct DoneReport {
     pub elapsed_seconds: f64,
     pub command_id: u32,
     pub observer_error: String,
-    /// Status polls that failed during this shot, and frames the line resent.
+    /// Looks at the board that failed during this shot, and frames the line resent.
     pub poll_failures: u64,
     pub resent_frames: u64,
     pub command_seconds: f64,
@@ -53,18 +59,50 @@ impl DoneReport {
     /// Why this shot was not a good shot, or "" if it was.
     pub fn fault(&self) -> String {
         let mut reasons = Vec::new();
-        if !self.observer_error.is_empty() {
-            reasons.push(format!("pulse observer failed: {}", self.observer_error));
-            if self.poll_failures > 0 || self.resent_frames > 0 {
-                reasons.push(format!("the line failed {} poll(s) and resent {} frame(s) during this shot", self.poll_failures, self.resent_frames));
-            }
-        }
+        if !self.observer_error.is_empty() { reasons.push(format!("pulse observer failed: {}", self.observer_error)); }
         if self.status & STATUS_ERROR != 0 { reasons.push("the board reported an error".into()); }
         if self.status & STATUS_UNDERFLOW != 0 || self.underflow { reasons.push("the scan bank underran".into()); }
+        if !reasons.is_empty() && (self.poll_failures > 0 || self.resent_frames > 0) {
+            reasons.push(format!("the line failed {} poll(s) and resent {} frame(s) during this shot", self.poll_failures, self.resent_frames));
+        }
         reasons.join("; ")
     }
 
     pub fn link_error(&self) -> bool { self.status & STATUS_LINK_ERROR != 0 }
+
+    /// How it ended, in a word: `done`, `underflow`, `error`; or `unread`: it could not be followed to its end. The board
+    /// said nothing of a failure then, and it may still play.
+    pub fn outcome(&self) -> &'static str {
+        if self.status & STATUS_UNDERFLOW != 0 || self.underflow { "underflow" } else if self.status & STATUS_ERROR != 0 { "error" }
+        else if self.status & STATUS_DONE != 0 { "done" } else { "unread" }
+    }
+
+    /// Whether the board itself said how it ended.
+    pub fn ended(&self) -> bool { self.outcome() != "unread" }
+
+    /// Whether it ended otherwise than it should. What it puts out then stands, a sequence cut short, until the board is made
+    /// safe: an engine that underruns stalls where it is.
+    pub fn failed(&self) -> bool { self.ended() && self.outcome() != "done" }
+
+    /// What there is to say of it, after its name, unless it played as it should.
+    pub fn failure(&self) -> Option<String> {
+        match self.outcome() {
+            "done" => None,
+            "unread" => Some(format!("could not be followed to its end and may still play: {}", self.fault())),
+            _ => Some(format!("failed: {}", self.fault())),
+        }
+    }
+
+    /// What is known of a FIRE that did not report, `waited` after it was sent: how its board says that it ended (`said`,
+    /// a snapshot), or else `why` it could not be followed there. `command_id` 0: the board has not answered it.
+    pub fn without(command_id: u32, waited: Duration, said: &Json, why: String) -> DoneReport {
+        let word = |key: &str| said.get(key).and_then(Json::as_int).map(|word| word as u32);
+        let mut report = DoneReport { status: word("status").unwrap_or(STATUS_RUNNING), cursor: word("cursor"),
+            underflow: said.get("underflow").and_then(Json::as_bool) == Some(true), elapsed_seconds: waited.as_secs_f64(), command_id,
+            observer_error: String::new(), poll_failures: 0, resent_frames: 0, command_seconds: 0.0, report_delay_seconds: 0.0 };
+        if !report.ended() { report.observer_error = why; }
+        report
+    }
 }
 
 /// A completed command or terminal run proving that pins are safe.
@@ -153,9 +191,8 @@ impl ConfigHolder {
         *self.guard() = (entries, path.display().to_string(), Some(path));
     }
 
-    /// What it holds now, for [`ConfigHolder::restore`].
+    /// What it holds now: the values, their label, the file they follow.
     pub fn held(&self) -> (ConfigValues, String, Option<PathBuf>) { self.guard().clone() }
-    pub fn restore(&self, held: (ConfigValues, String, Option<PathBuf>)) { *self.guard() = held; }
 
     fn refresh(&self) -> Result<()> {
         let mut state = self.guard();
@@ -200,6 +237,7 @@ struct Inner {
     applied: Option<AppliedState>,
     applied_digest: String,
     validated_execution: Option<(u64, u64)>,
+    /// A FIRE has been sent and is not known to be over, or how it ended has not been told yet ([`PulseStreamer::wait_done`]).
     firing: bool,
     run_repeats: u64,
     scan_repeats: u64,
@@ -211,17 +249,40 @@ struct Inner {
     scan_cursor_total: u64,
     cursor_value: Option<u32>,
     underflow: bool,
+    /// Why the board cannot be looked at, for as long as it cannot.
     observer_error: String,
     poll_failures: u64,
     resends_at_fire: u64,
+    /// Set while there is news of the FIRE: it is over, or the board cannot be looked at and nobody has been told yet.
     done: Arc<Event>,
-    terminal_status: u32,
+    /// The board's STATUS as it was read last since the FIRE was sent; 0: not yet.
+    status: u32,
+    /// Whether the observer is at work. It ends under this lock.
+    looking: bool,
     fire_started: Instant,
     fire_acknowledged: Instant,
     fire_finished: Instant,
     safe_readback: Option<SafeReadback>,
     command_id: Option<u32>,
     fire_command_id: u32,
+}
+
+impl Inner {
+    /// What the board says of the FIRE sent last, by its STATUS as read since then or by its answer to it: whether that
+    /// plays no more. How it ended is to be told then, if it was seen to play: else an end is that of the FIRE before it,
+    /// and a board that neither plays nor says how it ended was reset, or made safe by another hand.
+    fn over(&mut self, status: u32, cursor: u32) -> bool {
+        let begun = self.status != 0 || status & STATUS_RUNNING != 0;
+        let ended = status & ENDED != 0;
+        (self.status, self.cursor_value) = (status, Some(cursor));
+        if status & STATUS_RUNNING != 0 && !ended { return false; }
+        self.firing = begun && ended;
+        self.underflow = self.firing && status & STATUS_UNDERFLOW != 0;
+        self.observer_error.clear();
+        self.fire_finished = Instant::now();
+        self.done.set();
+        true
+    }
 }
 
 struct Shared {
@@ -231,10 +292,33 @@ struct Shared {
     target: Arc<Target>,
     observer_interval: Duration,
     inner: Mutex<Inner>,
+    /// Told when the observer has ended ([`Inner::looking`]).
+    looked: Condvar,
+    /// Set for as long as anybody is making the board safe ([`Stopping`]): what the link is at is cancelled.
     stop: Arc<Event>,
-    stopping: Mutex<HashSet<ThreadId>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    /// How many are.
+    stopping: Mutex<u32>,
     config: ConfigHolder,
+}
+
+/// Somebody is making the board safe, from its making until its drop: nothing is fired and nothing read.
+struct Stopping<'a>(&'a Shared);
+
+impl<'a> Stopping<'a> {
+    fn begin(shared: &'a Shared) -> Self {
+        let mut stopping = shared.stopping.lock().unwrap_or_else(|p| p.into_inner());
+        *stopping += 1;
+        shared.stop.set();
+        Stopping(shared)
+    }
+}
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        let mut stopping = self.0.stopping.lock().unwrap_or_else(|p| p.into_inner());
+        *stopping -= 1;
+        if *stopping == 0 { self.0.stop.clear(); }
+    }
 }
 
 /// Host control of the frozen streamer. Cheap to clone; clones share one board.
@@ -278,13 +362,13 @@ impl PulseStreamer {
         let now = Instant::now();
         let observer_interval = transport.observer_interval();
         Ok(PulseStreamer(Arc::new(Shared {
-            transport, geom, clock_hz, target, observer_interval, stop: Event::new(), stopping: Mutex::new(HashSet::new()),
-            worker: Mutex::new(None), config: ConfigHolder::default(),
+            transport, geom, clock_hz, target, observer_interval, looked: Condvar::new(), stop: Event::new(), stopping: Mutex::new(0),
+            config: ConfigHolder::default(),
             inner: Mutex::new(Inner {
                 opened: false, loaded: false, program: None, applied: None, applied_digest: String::new(), validated_execution: None,
                 firing: false, run_repeats: 1, scan_repeats: 1, scan_rows: Arc::new(Vec::new()), scan_next_chunk: 2, scan_armed: false,
                 scan_count: 0, scan_last_cursor: 0, scan_cursor_total: 0, cursor_value: None, underflow: false, observer_error: String::new(),
-                poll_failures: 0, resends_at_fire: 0, done: Event::new(), terminal_status: 0, fire_started: now, fire_acknowledged: now,
+                poll_failures: 0, resends_at_fire: 0, done: Event::new(), status: 0, looking: false, fire_started: now, fire_acknowledged: now,
                 fire_finished: now, safe_readback: None, command_id: None, fire_command_id: 0,
             }),
         })))
@@ -314,9 +398,7 @@ impl PulseStreamer {
 
     pub fn close(&self) -> Result<()> {
         if !self.inner().opened { return Ok(()); }
-        self.stop_worker()?;
-        let mut inner = self.inner();
-        self.safe_locked(&mut inner)?;
+        let (mut inner, _) = self.made_safe()?;
         self.0.transport.close()?;
         inner.opened = false;
         inner.loaded = false;
@@ -358,17 +440,14 @@ impl PulseStreamer {
         if program.slot_count() == 0 && !rows.is_empty() { return value_error("an unslotted program does not accept value rows"); }
         if !inner.opened { return runtime_error("PulseStreamer is not open"); }
         if inner.firing { return runtime_error("the streamer is already firing"); }
-        self.0.stop.clear();
         if inner.program.as_ref().is_some_and(|held| **held == *program) && *inner.scan_rows == *rows {
             self.safe_locked(inner)?;
-            self.0.stop.clear();
             if let Some(applied) = inner.applied.as_mut() { applied.source = source; applied.authored_source = authored; }
             return Ok(());
         }
         self.validate_application(&program, &rows)?;
         let words = pack_program(&program, &self.0.geom, &self.0.target)?;
         self.safe_locked(inner)?;
-        self.0.stop.clear();
         inner.loaded = false;
         inner.program = None;
         inner.applied = None;
@@ -402,31 +481,33 @@ impl PulseStreamer {
 
     /// FIRE the loaded application, rereading Config and reloading when the
     /// effective values changed; the confirmed application comes back.
-    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
+    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> { self.fire_announcing(run_repeats, scan_repeats, || Ok(())) }
+
+    /// [`Self::fire`], with `sending` called when nothing is left but to send the FIRE: an error of it keeps it back.
+    pub(crate) fn fire_announcing(&self, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<AppliedState> {
         let mut inner = self.inner();
         if let Some(applied) = inner.applied.clone() {
             let (program, source) = self.0.config.prepare(&applied.program, applied.authored_source.as_ref(), applied.source.as_ref(), &self.0.geom)?;
             let same = match (&source, &applied.source) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
             if !same { self.load_program(&mut inner, program, source, applied.authored_source.clone(), applied.rows.clone())?; }
         }
-        self.fire_program(&mut inner, run_repeats, scan_repeats)
+        self.fire_program(&mut inner, run_repeats, scan_repeats, sending)
     }
 
     /// FIRE the loaded application exactly as it is: its Config was resolved by
     /// whoever loaded it (a remote client, for a served board).
     pub fn fire_exact(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
         let mut inner = self.inner();
-        self.fire_program(&mut inner, run_repeats, scan_repeats)
+        self.fire_program(&mut inner, run_repeats, scan_repeats, || Ok(()))
     }
 
-    fn fire_program(&self, inner: &mut Inner, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
+    fn fire_program(&self, inner: &mut Inner, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<AppliedState> {
         let run_repeats = repeat_count(run_repeats, "run_repeats")?;
         let scan_repeats = repeat_count(scan_repeats, "scan_repeats")?;
         if !inner.opened { return runtime_error("PulseStreamer is not open"); }
         if !inner.loaded || inner.program.is_none() { return runtime_error("no compiled program is loaded"); }
         if inner.firing { return runtime_error("the streamer is already firing"); }
-        self.0.stop.clear();
-        if !self.0.stopping.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        if self.0.stop.is_set() {
             return runtime_error("a Stop arrived while this FIRE was being prepared; it was not sent");
         }
         let program = inner.program.clone().expect("loaded");
@@ -447,8 +528,10 @@ impl PulseStreamer {
             self.write(&batch, Some(&self.0.stop), None)?;
             inner.scan_armed = true;
         }
+        sending()?;
         inner.safe_readback = None;
         inner.done = Event::new();
+        inner.status = 0;
         inner.underflow = false;
         inner.cursor_value = Some(0);
         inner.scan_last_cursor = 0;
@@ -459,7 +542,12 @@ impl PulseStreamer {
         inner.fire_started = Instant::now();
         inner.fire_acknowledged = inner.fire_started;
         inner.fire_finished = inner.fire_started;
-        let (status, _cursor) = self.command(inner, CMD_FIRE, run_repeats as u32, scan_repeats as u32, Some(&self.0.stop))?;
+        let sent = self.command(inner, CMD_FIRE, run_repeats as u32, scan_repeats as u32, Some(&self.0.stop));
+        // It plays from when it is sent until the board says that it does not: one whose answer is lost, too.
+        (inner.firing, inner.fire_command_id) = (true, inner.command_id.unwrap_or(0));
+        if let Ok((status, _cursor)) = &sent { inner.over(*status, 0); }
+        let observed = self.observe(inner);
+        let (status, _cursor) = sent?;
         inner.fire_acknowledged = Instant::now();
         if status & STATUS_RUNNING == 0 || status & STATUS_ERROR != 0 {
             // What this host believes the board holds is no longer evidence.
@@ -471,58 +559,41 @@ impl PulseStreamer {
         }
         let applied = inner.applied.as_ref().expect("loaded").with_repeats(run_repeats, scan_repeats)?;
         inner.applied = Some(applied.clone());
-        inner.fire_command_id = inner.command_id.unwrap_or(0);
-        inner.firing = true;
-        inner.terminal_status = STATUS_RUNNING;
-        let shared = self.clone();
-        let handle = std::thread::Builder::new().name("zlc-pulse-observer".into()).spawn(move || shared.observe())
-            .map_err(|error| Error::new(Kind::Runtime, format!("cannot start the pulse observer: {error}")))?;
-        *self.0.worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        observed?;
         Ok(applied)
     }
 
-    /// Wait for the current FIRE (or the named one) to report; None on timeout
-    /// or when that FIRE was stopped or replaced.
+    /// Wait for news of the current FIRE (or the named one): the report of its end, or that the board cannot be looked at
+    /// now (a report that is not [`DoneReport::ended`]), after which it plays on for all that is known, and is looked after.
+    /// Each is told once. None: there is none within `timeout`, or that FIRE has nothing more to tell -- how it ended has
+    /// been told, or it was stopped.
     pub fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
-        let (done, command_id) = {
+        let until = timeout.map(|timeout| Instant::now() + timeout);
+        let done = {
             let inner = self.inner();
-            if !inner.opened { return runtime_error("PulseStreamer is not open"); }
             if !inner.firing || command_id.is_some_and(|id| id != inner.fire_command_id) { return Ok(None); }
-            (inner.done.clone(), inner.fire_command_id)
+            inner.done.clone()
         };
-        if !done.wait(timeout) { return Ok(None); }
-        self.join_worker(Duration::from_secs(1), "pulse observer did not exit after terminal readback")?;
-        let mut inner = self.inner();
-        if !inner.firing || self.0.stop.is_set() || command_id != inner.fire_command_id || !Arc::ptr_eq(&done, &inner.done) { return Ok(None); }
-        let report = DoneReport {
-            status: inner.terminal_status, cursor: inner.cursor_value, underflow: inner.underflow,
-            elapsed_seconds: inner.fire_finished.saturating_duration_since(inner.fire_started).as_secs_f64(),
-            command_id: inner.fire_command_id, observer_error: inner.observer_error.clone(), poll_failures: inner.poll_failures,
-            resent_frames: self.0.transport.resends().saturating_sub(inner.resends_at_fire),
-            command_seconds: inner.fire_acknowledged.saturating_duration_since(inner.fire_started).as_secs_f64(),
-            report_delay_seconds: inner.fire_finished.elapsed().as_secs_f64(),
-        };
-        inner.firing = false;
-        if report.status & STATUS_DONE != 0 && report.fault().is_empty() {
-            inner.safe_readback = Some(SafeReadback { status: report.status, command_id: report.command_id });
-        }
-        Ok(Some(report))
-    }
-
-    fn join_worker(&self, limit: Duration, message: &str) -> Result<()> {
-        let handle = self.0.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(handle) = handle else { return Ok(()) };
-        if handle.thread().id() == std::thread::current().id() { return Ok(()); }
-        let until = Instant::now() + limit;
-        while !handle.is_finished() {
-            if Instant::now() >= until {
-                *self.0.worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
-                return runtime_error(message.to_owned());
+        loop {
+            if !done.wait(until.map(|until| until.saturating_duration_since(Instant::now()))) { return Ok(None); }
+            let mut inner = self.inner();
+            if !inner.firing || !Arc::ptr_eq(&done, &inner.done) { return Ok(None); }
+            // Somebody else has been told by now, or the board can be looked at again.
+            if !done.is_set() { continue; }
+            let report = DoneReport {
+                status: inner.status, cursor: inner.cursor_value, underflow: inner.underflow,
+                elapsed_seconds: inner.fire_finished.saturating_duration_since(inner.fire_started).as_secs_f64(),
+                command_id: inner.fire_command_id, observer_error: inner.observer_error.clone(), poll_failures: inner.poll_failures,
+                resent_frames: self.0.transport.resends().saturating_sub(inner.resends_at_fire),
+                command_seconds: inner.fire_acknowledged.saturating_duration_since(inner.fire_started).as_secs_f64(),
+                report_delay_seconds: inner.fire_finished.elapsed().as_secs_f64(),
+            };
+            if report.ended() { inner.firing = false; } else { done.clear(); }
+            if report.status & STATUS_DONE != 0 && report.fault().is_empty() {
+                inner.safe_readback = Some(SafeReadback { status: report.status, command_id: report.command_id });
             }
-            std::thread::sleep(Duration::from_millis(1));
+            return Ok(Some(report));
         }
-        let _ = handle.join();
-        Ok(())
     }
 
     pub fn cursor(&self) -> Result<Option<u32>> {
@@ -532,104 +603,96 @@ impl PulseStreamer {
         Ok(Some(self.0.transport.read_word(ctrl::CURSOR, None, None)?))
     }
 
-    /// Stop now: the observer stopped, `CMD_SAFE`, the readback verified.
-    pub fn safe(&self) -> Result<SafeReadback> {
-        let caller = std::thread::current().id();
-        self.0.stopping.lock().unwrap_or_else(|p| p.into_inner()).insert(caller);
-        let result = (|| {
-            self.stop_worker()?;
-            let mut inner = self.inner();
-            self.0.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
-            self.safe_locked(&mut inner)
-        })();
-        self.0.stopping.lock().unwrap_or_else(|p| p.into_inner()).remove(&caller);
-        result
+    /// Stop now: the observer stopped, `CMD_SAFE`, the readback verified. Where that fails the board plays what it played,
+    /// and is looked at again.
+    pub fn safe(&self) -> Result<SafeReadback> { self.made_safe().map(|(_, readback)| readback) }
+
+    /// [`Self::safe`], with the lock it was made safe under. The observer has to have ended: it holds the link while it
+    /// reads, and where that does not heed a stop `CMD_SAFE` would wait for ever.
+    fn made_safe(&self) -> Result<(MutexGuard<'_, Inner>, SafeReadback)> {
+        let stopping = Stopping::begin(&self.0);
+        // A FIRE on its way has its observer there once it lets go of the lock.
+        let (mut inner, ending) = self.0.looked.wait_timeout_while(self.inner(), OBSERVER_STOP_TIMEOUT, |inner| inner.looking)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let made = if ending.timed_out() { runtime_error("pulse observer did not stop") } else { self.safe_locked(&mut inner) };
+        drop(stopping);
+        match made {
+            Ok(readback) => Ok((inner, readback)),
+            Err(error) => { let _ = self.observe(&mut inner); Err(error) }
+        }
     }
 
     fn safe_locked(&self, inner: &mut Inner) -> Result<SafeReadback> {
-        self.0.stop.set();
-        inner.done.set();
         if !inner.opened { return runtime_error("PulseStreamer is not open"); }
         if !inner.safe_readback.is_some_and(|readback| readback.stable()) {
             let (status, _cursor) = self.command(inner, CMD_SAFE, 1, 1, None)?;
             if status != 0 { return runtime_error(format!("SAFE did not complete (STATUS=0x{status:08X})")); }
             inner.safe_readback = Some(SafeReadback { status, command_id: inner.command_id.unwrap_or(0) });
         }
-        inner.firing = false;
         let readback = inner.safe_readback.expect("set");
-        inner.terminal_status = readback.status;
+        (inner.firing, inner.status) = (false, readback.status);
+        inner.done.set();
         Ok(readback)
-    }
-
-    /// Stop the observer, and refuse to go on if it will not stop: it holds the
-    /// I/O lock while it reads, so a transport that ignores the stop event would
-    /// make `CMD_SAFE` wait for ever.
-    fn stop_worker(&self) -> Result<()> {
-        self.0.stop.set();
-        self.inner().done.set();
-        self.join_worker(OBSERVER_STOP_TIMEOUT, "pulse observer did not stop")
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.inner();
         Snapshot { opened: inner.opened, loaded: inner.loaded, firing: inner.firing, run_repeats: inner.run_repeats, scan_repeats: inner.scan_repeats,
                    cursor: inner.cursor_value, scan_count: inner.scan_count, scan_next_chunk: inner.scan_next_chunk, underflow: inner.underflow,
-                   status: inner.terminal_status, applied_digest: inner.applied_digest.clone(), config_source: self.0.config.source() }
+                   status: inner.status, applied_digest: inner.applied_digest.clone(), config_source: self.0.config.source() }
     }
 
     pub fn applied(&self) -> Option<AppliedState> { self.inner().applied.clone() }
 
-    /// The FIRE command id of the current run (0 before any).
+    /// The command id of the FIRE sent last (0 before any).
     pub fn fire_command_id(&self) -> u32 { self.inner().fire_command_id }
-    pub fn is_firing(&self) -> bool { self.inner().firing }
-    pub fn stop_requested(&self) -> bool { self.0.stop.is_set() }
-    pub fn command_id(&self) -> Option<u32> { self.inner().command_id }
+
+    /// Whether FIRE `command_id` is the last and has more to tell ([`Self::wait_done`]).
+    pub fn plays(&self, command_id: u32) -> bool { let inner = self.inner(); inner.firing && inner.fire_command_id == command_id }
 
     // ------------------------------------------------------------ observer
-    fn observe(&self) {
+    /// Have the board looked at until the FIRE sent last is known to be over.
+    fn observe(&self, inner: &mut Inner) -> Result<()> {
+        if inner.looking || !inner.firing || inner.status & ENDED != 0 { return Ok(()); }
+        let observer = self.clone();
+        std::thread::Builder::new().name("zlc-pulse-observer".into()).spawn(move || observer.look())
+            .map_err(|error| Error::new(Kind::Runtime, format!("cannot start the pulse observer: {error}")))?;
+        inner.looking = true;
+        Ok(())
+    }
+
+    /// The observer: it looks at the board until that says that the FIRE is over, or until somebody makes it safe, who then
+    /// says what became of it. A look that fails is made again. A board that could not be looked at twice in a row is news,
+    /// once, until it can be: it may well play on.
+    fn look(&self) {
         let shared = &self.0;
-        let mut consecutive = 0;
-        loop {
-            if shared.stop.is_set() { return; }
+        let mut failed = 0;
+        let mut inner = loop {
             let words = shared.transport.read_words(ctrl::STATUS, ctrl::CURSOR - ctrl::STATUS + 1, Some(&shared.stop), None);
-            let (status, cursor) = match words {
-                Ok(words) => (words[0], *words.last().expect("words")),
-                Err(error) => {
-                    if shared.stop.is_set() { return; }
-                    consecutive += 1;
-                    let mut inner = self.inner();
-                    inner.poll_failures += 1;
-                    if consecutive >= 2 {
-                        inner.observer_error = format!("{}: {}", error.kind.python_name(), error.message);
-                        inner.fire_finished = Instant::now();
-                        inner.done.set();
-                        return;
-                    }
-                    continue;
-                }
-            };
-            consecutive = 0;
             let mut inner = self.inner();
-            inner.cursor_value = Some(cursor);
-            inner.underflow |= status & STATUS_UNDERFLOW != 0;
-            if status & (STATUS_UNDERFLOW | STATUS_DONE | STATUS_ERROR) != 0 {
-                inner.terminal_status = status;
-                inner.fire_finished = Instant::now();
-                inner.done.set();
-                return;
-            }
-            if !inner.scan_rows.is_empty() {
-                if let Err(error) = self.refill(&mut inner, cursor) {
-                    if !shared.stop.is_set() {
+            let over = words.and_then(|words| {
+                let (status, cursor) = (words[0], *words.last().expect("words"));
+                Ok(inner.over(status, cursor) || { self.refill(&mut inner, cursor)?; false })
+            });
+            match over {
+                _ if shared.stop.is_set() => break inner,
+                Ok(true) => break inner,
+                Ok(false) => {
+                    failed = 0;
+                    if !inner.observer_error.is_empty() { inner.observer_error.clear(); inner.done.clear(); }
+                }
+                Err(error) => {
+                    failed += 1;
+                    inner.poll_failures += 1;
+                    if failed > 1 && inner.observer_error.is_empty() {
                         inner.observer_error = format!("{}: {}", error.kind.python_name(), error.message);
                         inner.fire_finished = Instant::now();
                         inner.done.set();
                     }
-                    return;
                 }
             }
             drop(inner);
-            // Slept in slices of the default period, so a Stop joining this
+            // Slept in slices of the default period, so a Stop waiting for this
             // thread is not held behind a slow link's period.
             let resume = Instant::now() + shared.observer_interval;
             while !shared.stop.is_set() {
@@ -637,7 +700,10 @@ impl PulseStreamer {
                 if left.is_zero() { break; }
                 std::thread::sleep(left.min(DEFAULT_OBSERVER_INTERVAL));
             }
-        }
+        };
+        inner.looking = false;
+        drop(inner);
+        shared.looked.notify_all();
     }
 
     fn initial_ready(&self, count: u64) -> u32 { u32::from(count > 0) | if count > self.0.geom.bank_size { 2 } else { 0 } }
@@ -659,7 +725,8 @@ impl PulseStreamer {
     }
 
     /// Keep the far bank one chunk ahead of where the engine plays. CURSOR is a
-    /// cumulative row-visit ordinal, so the sweep needs no witnessed wrap.
+    /// cumulative row-visit ordinal, so the sweep needs no witnessed wrap. A chunk
+    /// that could not be written is written again at the next look.
     fn refill(&self, inner: &mut Inner, cursor: u32) -> Result<()> {
         let geom = &self.0.geom;
         if inner.scan_count <= 2 * geom.bank_size { return Ok(()); }

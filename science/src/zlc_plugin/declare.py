@@ -108,12 +108,12 @@ class FileParam:
 
 @dataclass(frozen=True)
 class Command:
-    """One operator/AI action of an open device; becomes catalogue entry ``<instance>__<name>``
-    (its MCP tool name is spelled from both, PLUGIN_PROTOCOL §8).
+    """One operator/AI action of an open device, run by its name on that device
+    (the catalogue's ``device_command``, PLUGIN_PROTOCOL §8).
 
     ``handler`` is the adapter method name to call with the parameters as
     keywords, or ``callable(adapter, **parameters)``. ``read_only``: it only
-    reads, so a read-only MCP client is offered it too. ``drives``: it
+    reads, so ``device_query`` answers it, for a client that may only read too. ``drives``: it
     commands the device itself (an SLM Editor's Send), so the core refuses
     it while a run claims the device (v2's device-command lease). ``file``:
     the parameter naming a file the core reads or writes (``FileParam``).

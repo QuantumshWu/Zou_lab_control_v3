@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 use zlc_pulse::binding::{prune_orphaned_bindings, refuse_new_label_clash};
-use zlc_pulse::components::extract_subpulse;
+use zlc_pulse::components::component;
 use zlc_pulse::error::repr;
 use zlc_pulse::model::{
-    ANALOG_MODE_CHOICES, AnalogStep, Binding, Bracket, FieldRef, OutputDelay, Period, PortKind, Sequence, SequenceParts,
+    ANALOG_MODE_CHOICES, AnalogStep, Binding, Bracket, FieldRef, OutputDelay, Period, PortKind, PortSpec, Sequence, SequenceParts, Target,
     align_to_grid, config_parameter_key,
 };
 use zlc_pulse::num::Num;
@@ -23,7 +23,13 @@ pub const HOLD_MODE: &str = "hold";
 /// `NEW_PULSE_PERIOD_NS`: each period of a brand-new pulse.
 pub const NEW_PULSE_PERIOD_NS: f64 = 1000.0;
 
-fn key_error(key: &str) -> Error { Error::new(Kind::Key, repr(key)) }
+// What an edit names is in the pulse, or the edit is refused: none is passed over as if it had been made.
+fn no_such(what: &str, key: &str) -> Error { Error::new(Kind::Key, format!("this pulse has no {what} {}", repr(key))) }
+fn the_period<'a>(sequence: &'a Sequence, key: &str) -> Result<&'a Period> { sequence.period(key).ok_or_else(|| no_such("period", key)) }
+fn the_bracket<'a>(sequence: &'a Sequence, key: &str) -> Result<&'a Bracket> {
+    sequence.brackets.iter().find(|bracket| bracket.bracket_id == key).ok_or_else(|| no_such("bracket", key))
+}
+pub fn the_port<'a>(target: &'a Target, key: &str) -> Result<&'a PortSpec> { target.port(key).ok_or_else(|| no_such("port", key)) }
 
 /// `replace(period, ...)`: the period rebuilt through its own checks.
 fn rebuilt(period: &Period, edit: impl FnOnce(&mut Period)) -> Result<Period> {
@@ -123,7 +129,7 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
         }
         "period_name" | "duration" | "digital" | "analog" => {
             let key = py_str(at(args, 0)?);
-            let period = sequence.period(&key).ok_or_else(|| key_error(&key))?;
+            let period = the_period(sequence, &key)?;
             let edited = match action {
                 "period_name" => { let name = py_str(at(args, 1)?); rebuilt(period, |p| p.name = name)? }
                 "duration" => {
@@ -136,12 +142,13 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
                 "digital" => {
                     let port_key = py_str(at(args, 1)?);
                     let high = py_truthy(at(args, 2)?);
-                    let port = sequence.target.port(&port_key).ok_or_else(|| key_error(&port_key))?;
+                    let port = the_port(&sequence.target, &port_key)?;
                     let lane = sequence.target.lane_index(&port.lanes[0]).expect("a target lane");
                     rebuilt(period, |p| p.states[lane] = u8::from(high))?
                 }
                 _ => {
                     let port_key = py_str(at(args, 1)?);
+                    the_port(&sequence.target, &port_key)?;
                     let mode = py_str(at(args, 2)?);
                     let value = at(args, 3).cloned().unwrap_or(Value::Null);
                     let mut steps: Vec<AnalogStep> = period.analog_steps.iter().filter(|s| s.port != port_key).cloned().collect();
@@ -200,6 +207,7 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
         }
         "delay" => {
             let port = py_str(at(args, 0)?);
+            the_port(&sequence.target, &port)?;
             let value = at(args, 1)?;
             let unit = py_str(at(args, 2)?);
             let value = if py_truthy(value) { py_float(value)? } else { 0.0 };
@@ -215,8 +223,7 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
             let mut order = sequence_item_order(sequence);
             let position = match &before {
                 None => order.len(),
-                Some(wanted) => order.iter().position(|item| item == wanted)
-                    .ok_or_else(|| Error::new(Kind::Value, format!("{} is not in list", crate::items::item_repr(wanted))))?,
+                Some(wanted) => order.iter().position(|item| item == wanted).ok_or_else(|| no_such(&wanted.0, &wanted.1))?,
             };
             let index = order[..position].iter().filter(|(kind, _)| kind == PERIOD).count();
             let spacer = action == "insert_spacer";
@@ -239,14 +246,17 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
         "remove_items" => {
             let selected = items(at(args, 0)?)?;
             if selected.is_empty() { return Err(Error::new(Kind::Value, "select the timeline items to remove")); }
-            let mut periods: BTreeSet<String> = selected.iter().filter(|(kind, _)| kind == PERIOD).map(|(_, key)| key.clone()).collect();
-            let mut brackets: BTreeSet<String> = selected.iter().filter(|(kind, _)| kind == BRACKET)
-                .map(|(_, key)| post_bracket(key).to_owned()).collect();
+            let (mut periods, mut brackets) = (BTreeSet::new(), BTreeSet::new());
             for (kind, key) in &selected {
-                if kind == COMPONENT {
-                    let fragment = extract_subpulse(sequence, key)?;
-                    periods.extend(fragment.to_sequence().periods.iter().map(|p| p.period_id.clone()));
-                    brackets.extend(fragment.to_sequence().brackets.iter().map(|b| b.bracket_id.clone()));
+                match kind.as_str() {
+                    PERIOD => { periods.insert(the_period(sequence, key)?.period_id.clone()); }
+                    BRACKET => { brackets.insert(the_bracket(sequence, post_bracket(key))?.bracket_id.clone()); }
+                    COMPONENT => {
+                        let group = component(sequence, key)?;
+                        periods.extend(group.period_ids.iter().cloned());
+                        brackets.extend(group.bracket_ids.iter().cloned());
+                    }
+                    other => return Err(no_such(other, key)),
                 }
             }
             let retained = sequence.with(|parts| {
@@ -261,7 +271,7 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
         "bracket" | "bracket_add" => {
             let (key, rest) = if action == "bracket_add" {
                 (unique_id(sequence.brackets.iter().map(|b| b.bracket_id.as_str()), "bracket"), args)
-            } else { (py_str(at(args, 0)?), &args[1.min(args.len())..]) };
+            } else { (the_bracket(sequence, &py_str(at(args, 0)?))?.bracket_id.clone(), &args[1.min(args.len())..]) };
             let start = py_optional_str(at(rest, 0)?);
             let end = py_optional_str(at(rest, 1)?);
             let count = py_count(at(rest, 2)?, "bracket count")?;
@@ -277,7 +287,7 @@ pub fn sequence_edited(sequence: &Sequence, action: &str, args: &[Value]) -> Res
             let key = py_str(at(args, 0)?);
             let name = py_str(at(args, 1)?).trim().to_owned();
             if name.is_empty() { return Err(Error::new(Kind::Value, "a bracket needs a name")); }
-            if !sequence.brackets.iter().any(|b| b.bracket_id == key) { return Err(key_error(&key)); }
+            the_bracket(sequence, &key)?;
             sequence.with(|parts| for b in &mut parts.brackets { if b.bracket_id == key { b.name = name.clone(); } })
         }
         other => Err(Error::new(Kind::Value, format!("unknown Pulse edit {}", repr(other)))),
@@ -294,7 +304,7 @@ pub fn edited(sequence: &Sequence, action: &str, args: &[Value]) -> Result<(Sequ
 /// `_control_edit_arguments`: the flat named arguments of a command as the
 /// editor's positional intent.
 pub fn control_edit_arguments(action: &str, values: &Map<String, Value>) -> Result<(String, Vec<Value>)> {
-    let get = |name: &str| values.get(name).cloned().ok_or_else(|| key_error(name));
+    let get = |name: &str| values.get(name).cloned().ok_or_else(|| Error::new(Kind::Key, format!("missing argument {name}")));
     let opt = |name: &str| values.get(name).cloned().unwrap_or(Value::Null);
     Ok(match action {
         "period_name" => (action.into(), vec![get("period_id")?, get("name")?]),
@@ -328,7 +338,7 @@ pub fn control_edit_arguments(action: &str, values: &Map<String, Value>) -> Resu
         "delay" => (action.into(), vec![get("port_key")?, get("value")?, get("unit")?]),
         "run_repeats" => (action.into(), vec![get("repeats")?]),
         "document_name" => (action.into(), vec![get("name")?]),
-        other => return Err(Error::new(Kind::Value, format!("unknown Pulse edit {}; inspect the pulse_edit command's description", repr(other)))),
+        other => return Err(Error::new(Kind::Value, format!("unknown Pulse edit {}", repr(other)))),
     })
 }
 
@@ -357,7 +367,7 @@ pub fn cleared(sequence: &Sequence) -> Result<Sequence> {
 /// `_set_port_everywhere`: one digital port high or low in every period, or
 /// one DAC's steps gone; the port's delay stays.
 pub fn port_everywhere(sequence: &Sequence, port_key: &str, high: bool) -> Result<Sequence> {
-    let port = sequence.target.port(port_key).ok_or_else(|| Error::new(Kind::Value, format!("{port_key} is not a port on this target")))?;
+    let port = the_port(&sequence.target, port_key)?;
     let mut periods = Vec::new();
     if port.kind == PortKind::Digital {
         let lane = sequence.target.lane_index(&port.lanes[0]).expect("a target lane");

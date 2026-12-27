@@ -7,16 +7,18 @@
 //! on a memory transport that does not finish by itself, and a playback thread
 //! that advances STATUS and CURSOR the way the RTL does, one run at a time,
 //! handing each run to the [`World`] (the simulation's `simulation.board`).
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use zlc_core::journal::{self, json, Value};
 
 use crate::codec::sequence_to_tree;
 use crate::compile::CompiledProgram;
-use crate::device::{AppliedState, BoardDescription, ConfigHolder, DoneReport, PulseStreamer, SafeReadback};
-use crate::error::{Error, Kind, Result};
+use crate::device::{AppliedState, BoardDescription, ConfigHolder, DoneReport, PulseStreamer, SafeReadback, Snapshot};
+use crate::error::{Error, Kind, Result, repr};
 use crate::json::Json;
 use crate::manifest::target_from_config;
 use crate::model::Sequence;
@@ -70,7 +72,9 @@ pub fn run_timeline(program: &CompiledProgram, point: Option<&[u64]>) -> Result<
 
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
 
-struct Playback { finished: Arc<Event>, error: Arc<Mutex<Option<String>>> }
+/// One FIRE as its world plays it, until its end or until `stop` is set; `finished` once its thread is through with it.
+#[derive(Clone)]
+struct Playback { stop: Arc<Event>, finished: Arc<Event>, error: Arc<Mutex<Option<String>>> }
 
 /// The device on its memory twin, played at wall time.
 pub struct VirtualBoard {
@@ -78,7 +82,6 @@ pub struct VirtualBoard {
     memory: Arc<MemoryRegisterTransport>,
     world: Mutex<Option<Arc<dyn World>>>,
     playback: Mutex<Option<Playback>>,
-    stop: Arc<Event>,
 }
 
 impl VirtualBoard {
@@ -94,57 +97,61 @@ impl VirtualBoard {
         let memory = Arc::new(MemoryRegisterTransport::new(&config.params, false, false)?);
         let streamer = PulseStreamer::new(memory.clone() as Arc<dyn RegisterTransport>, config.params, config.clock_hz, target)?;
         streamer.open()?;
-        Ok(VirtualBoard { streamer, memory, world: Mutex::new(None), playback: Mutex::new(None), stop: Event::new() })
+        Ok(VirtualBoard { streamer, memory, world: Mutex::new(None), playback: Mutex::new(None) })
     }
 
     pub fn set_world(&self, world: Option<Arc<dyn World>>) { *guard(&self.world) = world; }
 
-    fn playing(&self) -> bool { guard(&self.playback).as_ref().is_some_and(|playback| !playback.finished.is_set()) }
-
-    fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<AppliedState> {
-        if self.playing() { return Err(Error::new(Kind::Runtime, "the previous virtual pulse is still playing")); }
-        let applied = self.streamer.fire(run_repeats, scan_repeats)?;
-        self.stop.clear();
-        let playback = Playback { finished: Event::new(), error: Arc::new(Mutex::new(None)) };
-        let (finished, error, stop, memory) = (playback.finished.clone(), playback.error.clone(), self.stop.clone(), self.memory.clone());
-        let world = guard(&self.world).clone();
-        let program = applied.program.clone();
-        let rows = applied.rows.clone();
-        let spawned = std::thread::Builder::new().name("zlc-virtual-world".into()).spawn(move || {
-            let outcome = play(&program, &rows, run_repeats, scan_repeats, world.as_deref(), &stop, &memory);
-            if let Err((failure, cursor)) = outcome {
-                *guard(&error) = Some(failure.message);
-                let _ = memory.publish_execution_readback(STATUS_ERROR, cursor);
-            }
-            finished.set();
-        });
-        if let Err(failure) = spawned {
-            let _ = self.streamer.safe();
-            return Err(Error::new(Kind::Runtime, format!("cannot start the virtual world playback: {failure}")));
-        }
-        *guard(&self.playback) = Some(playback);
-        Ok(applied)
+    /// What the device says; it plays for as long as its world does, too.
+    fn snapshot(&self) -> Snapshot {
+        let said = self.streamer.snapshot();
+        Snapshot { firing: said.firing || guard(&self.playback).as_ref().is_some_and(|playback| !playback.finished.is_set()), ..said }
     }
 
-    fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
-        let started = Instant::now();
-        let playback = guard(&self.playback).as_ref().map(|p| (p.finished.clone(), p.error.clone()));
-        if let Some((finished, error)) = &playback {
-            if !finished.wait(timeout) { return Ok(None); }
-            if let Some(failure) = guard(error).take() {
-                let _ = self.streamer.wait_done(Some(Duration::from_secs(1)), command_id);
-                return Err(Error::new(Kind::Runtime, format!("virtual world playback failed: {failure}")));
-            }
-        }
-        let remaining = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
-        self.streamer.wait_done(remaining, command_id)
+    /// FIRE, and its command id. The world has it to play from when it is sent: a SAFE from then on ends it there.
+    fn fire(&self, run_repeats: u64, scan_repeats: u64, sending: impl FnOnce() -> Result<()>) -> Result<(AppliedState, u32)> {
+        let playback = Playback { stop: Event::new(), finished: Event::new(), error: Arc::default() };
+        let fired = self.streamer.fire_announcing(run_repeats, scan_repeats, || {
+            sending()?;
+            *guard(&self.playback) = Some(playback.clone());
+            Ok(())
+        });
+        let playing = fired.and_then(|applied| {
+            let (played, memory, world) = (playback.clone(), self.memory.clone(), guard(&self.world).clone());
+            let (program, rows) = (applied.program.clone(), applied.rows.clone());
+            std::thread::Builder::new().name("zlc-virtual-world".into()).spawn(move || {
+                let outcome = play(&program, &rows, run_repeats, scan_repeats, world.as_deref(), &played.stop, &memory);
+                if let Err((failure, cursor)) = outcome {
+                    *guard(&played.error) = Some(failure.message);
+                    let _ = memory.publish_execution_readback(STATUS_ERROR, cursor);
+                }
+                played.finished.set();
+            }).map_err(|failure| Error::new(Kind::Runtime, format!("cannot start the virtual world playback: {failure}")))?;
+            Ok((applied, self.streamer.fire_command_id()))
+        });
+        // No world plays what came to nothing.
+        if playing.is_err() { playback.finished.set(); }
+        playing
+    }
+
+    /// The report of FIRE `command_id` (None: the last) once it is over; None when it was stopped.
+    fn wait_done(&self, command_id: Option<u32>) -> Result<Option<DoneReport>> {
+        let playback = guard(&self.playback).clone();
+        let Some(report) = self.streamer.wait_done(None, command_id)? else { return Ok(None) };
+        let Some(Playback { finished, error, .. }) = playback.filter(|_| report.ended()) else { return Ok(Some(report)) };
+        // The next FIRE needs its thread gone, too.
+        finished.wait(None);
+        // Its status says only that the world failed it.
+        Ok(Some(match guard(&error).take() {
+            Some(failure) => DoneReport { observer_error: format!("virtual world playback failed: {failure}"), ..report },
+            None => report,
+        }))
     }
 
     fn safe(&self) -> Result<SafeReadback> {
         let readback = self.streamer.safe();
-        self.stop.set();
-        let finished = guard(&self.playback).as_ref().map(|p| p.finished.clone());
-        let stopped = finished.is_none_or(|finished| finished.wait(Some(Duration::from_secs(2))));
+        let playback = guard(&self.playback).clone();
+        let stopped = playback.is_none_or(|Playback { stop, finished, .. }| { stop.set(); finished.wait(Some(Duration::from_secs(2))) });
         if let Some(world) = guard(&self.world).clone() { world.safe(); }
         let readback = readback?;
         if !stopped { return Err(Error::new(Kind::Runtime, "virtual world playback did not stop")); }
@@ -200,24 +207,143 @@ fn play(program: &CompiledProgram, rows: &[Vec<u64>], run_repeats: u64, scan_rep
 
 enum Link { Virtual(VirtualBoard), Remote(RemotePulseStreamer) }
 
-/// What became of the board's last FIRE. Its report is taken exactly once,
-/// by whoever waits for it; until then the next FIRE is refused (the device's
-/// rule), and a FIRE that can no longer report is said so, never waited on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Link {
+    fn safe(&self) -> Result<SafeReadback> { match self { Link::Virtual(board) => board.safe(), Link::Remote(client) => client.safe() } }
+}
+
+/// What became of a FIRE. The board follows each it sends to its end and keeps its last one's: a FIRE is over when
+/// it has ended, whether or not anybody asked, and whoever asks is told, as often as it asks.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Fate {
-    /// Fired; its report has not been taken.
-    Pending,
-    /// Its report was taken.
-    Reported,
-    /// The board was made safe (or stopped playing it) before it reported.
+    /// The board plays it.
+    Playing,
+    /// Its report: one that failed has been made safe since. One that could not be followed to its end
+    /// ([`DoneReport::ended`]), or did not go safe, may still play, until more is known.
+    Reported(DoneReport),
+    /// The board was made safe, here or for another client of its server, before it ended: it reports nothing.
     Safed,
 }
 
-/// What the board is playing, as whoever aligns to its triggers needs it: which LOAD or FIRE
-/// (`revision` counts every change), and when that FIRE was sent and answered (this computer's
-/// clock, microseconds since the Unix epoch).
-#[derive(Clone, Copy, Debug)]
-struct Play { revision: u64, state: &'static str, command_id: Option<u32>, run_repeats: u64, scan_repeats: u64, sent_us: u64, answered_us: u64 }
+impl Fate {
+    /// Whether the FIRE is known to be over.
+    pub fn over(&self) -> bool { match self { Fate::Playing => false, Fate::Reported(report) => report.ended(), Fate::Safed => true } }
+}
+
+/// A FIRE of this application's, and what became of it: it plays from when it is sent until it is known to be over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fired {
+    /// Its own among all that this program sends, to whatever board, from when it is sent.
+    pub number: u64,
+    /// By which its board knows it, once that has answered.
+    pub command_id: Option<u32>,
+    pub fate: Fate,
+}
+
+impl Fired {
+    /// What a sentence calls it.
+    pub fn name(&self) -> String { self.command_id.map_or_else(|| "a FIRE the board has not answered".to_owned(), |command_id| format!("FIRE {command_id}")) }
+
+    /// That it may still play, and why nobody knows; None while it plays, and once it is over.
+    fn lost(&self) -> Option<String> {
+        let Fate::Reported(report) = &self.fate else { return None };
+        report.failure().filter(|_| !report.ended()).map(|failure| format!("{} {failure}", self.name()))
+    }
+}
+
+/// Counts [`Fired::number`].
+static FIRES: AtomicU64 = AtomicU64::new(1);
+
+/// Why what a Stop has ended came to nothing, and what was asked of a board that is let go.
+pub const STOPPED: &str = "a Stop came after this was asked for and ended it";
+pub const LET_GO: &str = "the board this was asked of has been let go";
+
+/// Leave to play on a board, taken when a play is asked for ([`Board::leave`]) and shown when it begins. It stands until it
+/// is taken back, and then says why. The board's next Stop takes back all that it has given ([`Board::stop`]): what was asked
+/// for before that, begun or not, plays no more. A board let go gives none that stands ([`Board::let_go`]).
+#[derive(Clone, Default)]
+pub struct Leave(Arc<OnceLock<&'static str>>);
+
+impl Leave {
+    fn stands(&self) -> Result<()> { self.0.get().map_or(Ok(()), |why| Err(Error::new(Kind::Interrupted, *why))) }
+
+    /// Why a LOAD or a FIRE came to nothing: what took its leave back and cut it off, rather than what that made of it on the way.
+    fn cut(&self, error: Error) -> Error { self.stands().err().unwrap_or(error) }
+}
+
+/// What the board holds and plays, as whoever aligns to its triggers needs it (`revision` counts every change), and
+/// when that was sent and answered (this computer's clock, microseconds since the Unix epoch).
+#[derive(Clone)]
+struct Play {
+    revision: u64,
+    /// What the board said it holds after its last LOAD or FIRE.
+    held: Option<AppliedState>,
+    /// Whether the last FIRE was of what it holds: not once something else has been loaded.
+    fired: bool,
+    run_repeats: u64,
+    scan_repeats: u64,
+    sent_us: u64,
+    answered_us: u64,
+    /// The last FIRE, kept through a LOAD.
+    last: Option<Fired>,
+}
+
+impl Play {
+    /// `pulse_schedule`'s word: what the board holds has not been fired (`loaded`), or what became of its FIRE, which
+    /// plays until it is known to be over -- and until then nothing else is loaded.
+    fn state(&self) -> &'static str {
+        match &self.last {
+            Some(last) if !last.fate.over() => "playing",
+            Some(Fired { fate: Fate::Safed, .. }) if self.fired => "stopped",
+            Some(_) if self.fired => "done",
+            _ if self.held.is_some() => "loaded",
+            _ => "none",
+        }
+    }
+
+    /// Nothing new is sent while the last FIRE is not known to be over.
+    fn free(&self) -> Result<()> {
+        let Some(last) = self.last.as_ref().filter(|last| !last.fate.over()) else { return Ok(()) };
+        Err(Error::new(Kind::Runtime, match last.lost() {
+            Some(lost) => format!("{lost}; nothing new is sent to the board until it has been made safe (pulse_stop) or connected again"),
+            None => format!("{} is still playing, so nothing new is sent to the board; pulse_wait_done answers once it has ended, pulse_stop ends it now", last.name()),
+        }))
+    }
+
+    /// What is known now of FIRE `number`, while that is the last: it moves only on, from playing to lost to over. Whether
+    /// it did.
+    fn told(&mut self, number: u64, now: Fate) -> bool {
+        let Some(last) = self.last.as_mut().filter(|last| last.number == number && !last.fate.over()) else { return false };
+        let news = now.over() || (last.fate == Fate::Playing && now != Fate::Playing);
+        if news { last.fate = now; }
+        news
+    }
+
+    /// What became of the last FIRE, which did not report: what its board says of it now (`said`, a snapshot that plays
+    /// nothing), or `why` nothing is known.
+    fn without_report(&self, said: Option<&Json>, why: String) -> Fate {
+        let command_id = self.last.as_ref().and_then(|last| last.command_id).unwrap_or(0);
+        let waited = Duration::from_micros(journal::now_us().saturating_sub(self.sent_us));
+        let report = DoneReport::without(command_id, waited, said.unwrap_or(&Json::Null), why);
+        // A board that neither plays nor says how it ended was made safe.
+        if !report.ended() && report.status & STATUS_RUNNING == 0 { Fate::Safed } else { Fate::Reported(report) }
+    }
+}
+
+/// What is played, and whoever is told each change of it ([`Board::on_change`]): under one lock, so that who finds a
+/// change finds it told. `stopping`: how many are making the board safe now ([`Safing`]). `leave`: what a play that is asked
+/// for now has to show when it begins.
+struct Kept { play: Play, watchers: Vec<Box<dyn Fn(u64) -> bool + Send>>, stopping: u32, leave: Leave }
+
+/// The board is being made safe, counted in [`Kept::stopping`] from when that is asked for until it is done or given up:
+/// nothing is fired meanwhile, and nobody else says what became of the last FIRE.
+struct Safing<B: Deref<Target = Board>>(B);
+
+impl<B: Deref<Target = Board>> Drop for Safing<B> {
+    fn drop(&mut self) {
+        guard(&self.0.kept).stopping -= 1;
+        self.0.changed.notify_all();
+    }
+}
 
 /// One scan point as a trigger lane plays it: when the lane rises after the point begins, and
 /// how long the point lasts (seconds, exact multiples of the board's tick).
@@ -245,31 +371,40 @@ pub fn trigger_points(program: &CompiledProgram, rows: &[Vec<u64>], lane: &str) 
 }
 
 /// One attached board, as the application holds it.
-pub struct Board { link: Link, description: BoardDescription, name: String, last: Mutex<Option<(u32, Fate)>>, play: Mutex<Play>,
-                   /// What the board confirmed it holds at its last LOAD or FIRE, and the schedules worked out from it
-                   /// (revision, lane, points): each is walked once, however many readers it has.
-                   held: Mutex<Option<AppliedState>>, schedules: Mutex<Vec<(u64, String, Json)>>,
-                   /// Whoever is told each change of the play ([`Board::on_change`]).
-                   watchers: Mutex<Vec<Box<dyn Fn(u64) -> bool + Send>>> }
+pub struct Board { link: Link, description: BoardDescription, name: String, kept: Mutex<Kept>,
+                   /// Told whenever what is kept changed.
+                   changed: Condvar,
+                   /// The schedules worked out from what the board holds (revision, lane, points): each is walked once,
+                   /// however many readers it has.
+                   schedules: Mutex<Vec<(u64, String, Json)>> }
 
-const NOTHING: Play = Play { revision: 0, state: "none", command_id: None, run_repeats: 0, scan_repeats: 0, sent_us: 0, answered_us: 0 };
+const NOTHING: Play = Play { revision: 0, held: None, fired: false, run_repeats: 0, scan_repeats: 0, sent_us: 0, answered_us: 0, last: None };
+
+/// Between two questions after a FIRE that is not known to be over.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// How long a remote server may take to answer a connect.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Board {
-    pub fn virtual_board(config_path: Option<&Path>) -> Result<Board> {
+    /// Shared from the start: by the application, and by whoever waits for the end of what it plays.
+    fn new(link: Link, description: BoardDescription, name: String) -> Arc<Board> {
+        let kept = Kept { play: NOTHING, watchers: Vec::new(), stopping: 0, leave: Leave::default() };
+        Arc::new(Board { link, description, name, kept: Mutex::new(kept), changed: Condvar::new(), schedules: Mutex::default() })
+    }
+
+    pub fn virtual_board(config_path: Option<&Path>) -> Result<Arc<Board>> {
         let board = VirtualBoard::open(config_path)?;
         let description = board.streamer.describe()?;
-        Ok(Board { link: Link::Virtual(board), description, name: "virtual".into(), last: Mutex::new(None), play: Mutex::new(NOTHING), held: Mutex::default(), schedules: Mutex::default(), watchers: Mutex::default() })
+        Ok(Self::new(Link::Virtual(board), description, "virtual".into()))
     }
 
     /// A pulse server at `host:port` (v2's `pulse_server` or `zlc-pulse-server`).
-    pub fn remote(host: &str, port: u16) -> Result<Board> {
+    pub fn remote(host: &str, port: u16) -> Result<Arc<Board>> {
         let client = RemotePulseStreamer::new(host, port, None, CONNECT_TIMEOUT)?;
         client.open()?;
         let description = match client.describe() { Ok(description) => description, Err(error) => { let _ = client.close(); return Err(error); } };
-        Ok(Board { link: Link::Remote(client), description, name: format!("remote {host}:{port}"), last: Mutex::new(None), play: Mutex::new(NOTHING), held: Mutex::default(), schedules: Mutex::default(), watchers: Mutex::default() })
+        Ok(Self::new(Link::Remote(client), description, format!("remote {host}:{port}")))
     }
 
     /// Take a remote board back after another client held it (the server SAFEs
@@ -278,29 +413,26 @@ impl Board {
     /// board holds what it now says it holds.
     pub fn rejoin(&self) -> Result<()> {
         let Link::Remote(client) = &self.link else { return Ok(()) };
-        client.refuse(None);
-        client.disconnect();
-        client.open()?;
-        self.stopped();
-        // As a LOAD's confirmation does: what it says it holds, or nothing known when it cannot say.
-        *guard(&self.held) = client.applied().ok().flatten();
+        self.ending(Fate::Safed, || {
+            client.refuse(None);
+            client.disconnect();
+            client.open()
+        })?;
+        self.holds(journal::now_us());
         Ok(())
     }
 
     /// Another client of the board's pulse server holds it (`reason`: who, and what takes it
     /// back), or it no longer does (None). Held elsewhere, this application's client sends the
     /// server nothing -- a request would take the board over -- and every call answers `reason`;
-    /// what this application last played was stopped by the takeover (the server SAFEs the owner
-    /// it drops), and what the board holds now is not this application's to tell. A virtual board
-    /// is always this application's.
+    /// what this application last played was stopped by the takeover (the server names another
+    /// owner once it has made the board safe), and what the board holds now is not this
+    /// application's to tell. A virtual board is always this application's.
     pub fn hold_elsewhere(&self, reason: Option<String>) {
         let Link::Remote(client) = &self.link else { return };
-        let taken = reason.is_some() && client.refusal().is_none();
-        client.refuse(reason);
-        if taken {
-            self.stopped();
-            *guard(&self.held) = None;
-        }
+        if reason.is_none() || client.refusal().is_some() { return client.refuse(reason); }
+        let _ = self.ending(Fate::Safed, || { client.refuse(reason); Ok(()) });
+        self.change(|Kept { play, .. }| { play.held = None; true });
     }
 
     /// Why this application's client sends the board nothing now ([`Board::hold_elsewhere`]).
@@ -314,13 +446,35 @@ impl Board {
         match &self.link { Link::Virtual(_) => None, Link::Remote(client) => client.local_address() }
     }
 
-    /// The board was made SAFE -- here, or by its server for another client: what this application
-    /// played has stopped (its watchers are told), and an unreported FIRE of its will not report.
-    fn stopped(&self) {
-        let play = *guard(&self.play);
-        if matches!(play.state, "playing" | "loaded") { self.playing("stopped", play.command_id, (play.run_repeats, play.scan_repeats), play.sent_us); }
-        let mut last = guard(&self.last);
-        if let Some((command_id, Fate::Pending)) = *last { *last = Some((command_id, Fate::Safed)); }
+    /// Do what makes the board safe. Then what this application played has stopped, and of a FIRE that was not over `then` is
+    /// what became; when it could not be done, that FIRE may still play. Until then nobody else says what
+    /// became of it, and nothing is fired: the last FIRE is the one that this has ended.
+    fn ending<T>(&self, then: Fate, make_safe: impl FnOnce() -> Result<T>) -> Result<T> {
+        guard(&self.kept).stopping += 1;
+        let _safing = Safing(self);
+        let made = make_safe();
+        self.change(|Kept { play, .. }| {
+            let Some(number) = play.last.as_ref().map(|last| last.number) else { return false };
+            let now = match (&made, then) {
+                (Ok(_), then) => then,
+                (Err(error), Fate::Reported(failed)) => play.without_report(None, format!("{}; the board did not go safe: {}", failed.fault(), error.message)),
+                (Err(error), _) => play.without_report(None, format!("the board did not go safe: {}", error.message)),
+            };
+            play.told(number, now)
+        });
+        made
+    }
+
+    /// What did not come about may have begun all the same: the board is made safe, and `error` says so where it was not.
+    pub(crate) fn cleared(&self, mut error: Error) -> Error {
+        if let Err(safe) = self.safe() { if safe.message != error.message { error.message += &format!("; SAFE also failed: {}", safe.message); } }
+        error
+    }
+
+    /// What the board holds from `sent_us` on is what it says it holds, and nobody here has fired that.
+    fn holds(&self, sent_us: u64) {
+        let held = self.applied().ok().flatten();
+        self.change(|Kept { play, .. }| { *play = Play { revision: play.revision, held, sent_us, last: play.last.take(), ..NOTHING }; true });
     }
 
     /// What was dialled: "virtual" or "remote host:port".
@@ -335,31 +489,53 @@ impl Board {
         match &self.link { Link::Virtual(board) => board.streamer.config(), Link::Remote(client) => client.config() }
     }
 
-    /// LOAD a program (and its table); refused while the last FIRE has not
-    /// reported, since nothing new reaches a board that is still playing.
-    pub fn load(&self, program: Arc<CompiledProgram>, source: Option<Arc<Sequence>>, rows: Vec<Vec<u64>>) -> Result<()> {
-        self.free()?;
-        let (began, row_count) = (Instant::now(), rows.len());
+    /// Leave for a play that is asked for now.
+    pub fn leave(&self) -> Leave { guard(&self.kept).leave.clone() }
+
+    /// What is kept, once nobody is making the board safe: whoever is says first what became of the last FIRE.
+    fn settled(&self) -> MutexGuard<'_, Kept> {
+        self.changed.wait_while(guard(&self.kept), |kept| kept.stopping > 0).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether what has this `leave` may begin: not once that has been taken back, nor while the last FIRE is not known to be
+    /// over. What is asked for after a Stop begins once that has made the board safe.
+    fn begins(&self, leave: &Leave) -> Result<()> {
+        leave.stands()?;
+        let kept = self.settled();
+        leave.stands()?;
+        kept.play.free()
+    }
+
+    /// LOAD a program (and its table), with the `leave` of the play it is for. Refused once a Stop has taken that back, and
+    /// while the last FIRE is not known to be over; one that fails leaves the board safe.
+    pub fn load(&self, leave: &Leave, program: Arc<CompiledProgram>, source: Option<Arc<Sequence>>, rows: Vec<Vec<u64>>) -> Result<()> {
+        self.begins(leave)?;
+        let (began, sent_us, row_count) = (Instant::now(), journal::now_us(), rows.len());
         let loaded = match &self.link { Link::Virtual(board) => board.streamer.load(program, source, rows), Link::Remote(client) => client.load(program, source, rows) };
         self.say("load", json!({"rows": row_count, "ms": began.elapsed().as_secs_f64() * 1e3, "error": loaded.as_ref().err().map(|error| error.message.clone())}));
-        // A LOAD makes the board safe first: whatever played has stopped, whether or not this one took.
-        *guard(&self.held) = if loaded.is_ok() { self.applied().ok().flatten() } else { None };
-        self.playing(if loaded.is_ok() { "loaded" } else { "stopped" }, None, (0, 0), journal::now_us());
+        let loaded = loaded.map_err(|error| self.cleared(leave.cut(error)));
+        self.holds(sent_us);
         loaded
     }
 
-    /// The board now holds or plays something else: a new revision, told to every watcher.
-    fn playing(&self, state: &'static str, command_id: Option<u32>, repeats: (u64, u64), sent_us: u64) {
-        let revision = {
-            let mut play = guard(&self.play);
-            *play = Play { revision: play.revision + 1, state, command_id, run_repeats: repeats.0, scan_repeats: repeats.1, sent_us, answered_us: journal::now_us() };
-            play.revision
-        };
-        guard(&self.watchers).retain(|watcher| watcher(revision));
+    /// What is kept is now as `to` leaves it. When what the board holds or plays has changed (`to` says, and so does
+    /// this), that is a new revision, told to every watcher in the order the changes were made.
+    fn change(&self, to: impl FnOnce(&mut Kept) -> bool) -> bool {
+        let mut kept = guard(&self.kept);
+        let changed = to(&mut kept);
+        if changed {
+            kept.play.revision += 1;
+            kept.play.answered_us = journal::now_us();
+            let revision = kept.play.revision;
+            kept.watchers.retain(|watcher| watcher(revision));
+        }
+        drop(kept);
+        self.changed.notify_all();
+        changed
     }
 
     /// Counts every LOAD, FIRE, stop and report: what a reader of the schedule compares.
-    pub fn revision(&self) -> u64 { guard(&self.play).revision }
+    pub fn revision(&self) -> u64 { guard(&self.kept).play.revision }
 
     /// Each later change of what the board holds or plays, as it happens: the new revision. Told
     /// by whoever changed it, never asked for; the channel ends when the board is dropped, and a
@@ -371,8 +547,8 @@ impl Board {
     }
 
     /// `told` hears each later change of what the board holds or plays (its new revision), from
-    /// whoever made it, until it answers false.
-    pub fn on_change(&self, told: impl Fn(u64) -> bool + Send + 'static) { guard(&self.watchers).push(Box::new(told)); }
+    /// whoever made it, until it answers false. It passes that on, and asks the board nothing.
+    pub fn on_change(&self, told: impl Fn(u64) -> bool + Send + 'static) { guard(&self.kept).watchers.push(Box::new(told)); }
 
     /// The digital lanes a camera can be triggered from: (raw lane, port key, label), in the target's order.
     pub fn trigger_lanes(&self) -> Vec<(String, String, String)> {
@@ -383,13 +559,13 @@ impl Board {
     /// How often each trigger lane rises in one shot of what the board holds (its table's first
     /// point); None while it holds nothing. With the revision that count is of.
     pub fn trigger_counts(&self) -> Result<(u64, Option<Vec<usize>>)> {
-        let play = *guard(&self.play);
-        let Some(applied) = guard(&self.held).clone() else { return Ok((play.revision, None)) };
+        let Play { revision, held, .. } = guard(&self.kept).play.clone();
+        let Some(applied) = held else { return Ok((revision, None)) };
         let lanes = self.trigger_lanes();
         let names: Vec<&str> = lanes.iter().map(|(lane, ..)| lane.as_str()).collect();
         let first: Vec<Vec<u64>> = applied.rows.first().cloned().into_iter().collect();
         let edges = trigger_edge_ticks(&applied.program, &names, (!first.is_empty()).then_some(first.as_slice()), 1, 1, None)?;
-        Ok((play.revision, Some(edges.into_iter().map(|(_, ticks)| ticks.len().div_ceil(2)).collect())))
+        Ok((revision, Some(edges.into_iter().map(|(_, ticks)| ticks.len().div_ceil(2)).collect())))
     }
 
     /// `pulse_schedule`: what the board holds or plays, for whoever is triggered by `lane`:
@@ -398,15 +574,19 @@ impl Board {
     /// point; each point is played `run_repeats` times before the next, the table `scan_repeats`
     /// times (0: without end). A reader that follows it watches [`Board::changes`].
     pub fn trigger_schedule(&self, lane: &str) -> Result<Json> {
-        let play = *guard(&self.play);
-        let mut facts = vec![("revision", int(play.revision)), ("state", Json::str(play.state)),
-            ("command_id", play.command_id.map_or(Json::Null, int)), ("run_repeats", int(play.run_repeats)), ("scan_repeats", int(play.scan_repeats)),
+        if !self.trigger_lanes().iter().any(|(raw, key, _)| raw == lane || key == lane) {
+            return Err(Error::new(Kind::Value, format!("the board has no trigger lane {}", repr(lane))));
+        }
+        let play = guard(&self.kept).play.clone();
+        let mut facts = vec![("revision", int(play.revision)), ("state", Json::str(play.state())),
+            ("command_id", play.last.as_ref().and_then(|last| last.command_id.filter(|_| play.fired)).map_or(Json::Null, int)),
+            ("run_repeats", int(play.run_repeats)), ("scan_repeats", int(play.scan_repeats)),
             ("sent_us", int(play.sent_us)), ("answered_us", int(play.answered_us)), ("lane", Json::str(lane))];
         let known = guard(&self.schedules).iter().find(|(revision, of, _)| *revision == play.revision && of == lane).map(|(.., points)| points.clone());
         let points = match known {
             Some(points) => points,
             None => {
-                let points = match guard(&self.held).clone() {
+                let points = match &play.held {
                     Some(applied) => trigger_points(&applied.program, &applied.rows, lane)?,
                     None => Vec::new(),
                 };
@@ -428,95 +608,163 @@ impl Board {
         journal::note("board", event, facts);
     }
 
-    /// FIRE what is loaded; the confirmed application and its command id.
-    /// Refused while the last FIRE's report has not been taken.
-    pub fn fire(&self, run_repeats: u64, scan_repeats: u64) -> Result<(AppliedState, u32)> {
-        self.free()?;
-        let began = Instant::now();
+    /// FIRE what is loaded, with the `leave` of the play it is; the confirmed application and its command id. Refused once
+    /// a Stop has taken that back, while the last FIRE is not known to be over, and while the board is being made safe; one
+    /// that fails leaves the board safe. It plays from when it is sent: where neither its answer nor that of the SAFE after
+    /// it comes, the board may play it still.
+    pub fn fire(self: &Arc<Self>, leave: &Leave, run_repeats: u64, scan_repeats: u64) -> Result<(AppliedState, u32)> {
+        self.begins(leave)?;
+        let number = FIRES.fetch_add(1, Ordering::Relaxed);
+        // Whoever follows it is there before it is sent, and begins once this is through with it: no FIRE is without one.
+        let (through, began) = mpsc::channel::<()>();
+        let board = Arc::downgrade(self);
+        std::thread::Builder::new().name("zlc-pulse-report".into()).spawn(move || { let _ = began.recv(); Board::follow(&board, number); })
+            .map_err(|error| Error::new(Kind::Runtime, format!("nothing was fired: its end could not be waited for ({error})")))?;
+        let mut sent = (Instant::now(), journal::now_us());
+        let sending = || {
+            let kept = &mut *guard(&self.kept);
+            leave.stands()?;
+            if kept.stopping > 0 { return Err(Error::new(Kind::Runtime, "the board was made safe while this FIRE was being prepared; it was not sent")); }
+            let play = &mut kept.play;
+            play.free()?;
+            sent = (Instant::now(), journal::now_us());
+            (play.sent_us, play.last) = (sent.1, Some(Fired { number, command_id: None, fate: Fate::Playing }));
+            Ok(())
+        };
         let fired = match &self.link {
-            Link::Virtual(board) => board.fire(run_repeats, scan_repeats).map(|applied| (applied, board.streamer.fire_command_id())),
-            Link::Remote(client) => client.fire(run_repeats, scan_repeats).map(|applied| (applied, client.fire_command_id().unwrap_or(0))),
+            Link::Virtual(board) => board.fire(run_repeats, scan_repeats, sending),
+            Link::Remote(client) => client.fire_announcing(run_repeats, scan_repeats, sending),
         };
         // Said once the board has answered: `ms` earlier is when the FIRE was sent.
-        self.say("fire", json!({"run_repeats": run_repeats, "scan_repeats": scan_repeats, "ms": began.elapsed().as_secs_f64() * 1e3,
+        self.say("fire", json!({"run_repeats": run_repeats, "scan_repeats": scan_repeats, "ms": sent.0.elapsed().as_secs_f64() * 1e3,
             "command_id": fired.as_ref().ok().map(|(_, id)| *id), "error": fired.as_ref().err().map(|error| error.message.clone())}));
-        let sent_us = journal::now_us().saturating_sub(began.elapsed().as_micros() as u64);
-        let (applied, command_id) = fired?;
-        *guard(&self.held) = Some(applied.clone());
-        self.playing("playing", Some(command_id), (run_repeats, scan_repeats), sent_us);
-        *guard(&self.last) = Some((command_id, Fate::Pending));
-        Ok((applied, command_id))
-    }
-
-    /// Nothing unreported holds the board: the last FIRE reported or was made
-    /// safe -- here, or elsewhere (a board that no longer holds it).
-    fn free(&self) -> Result<()> {
-        let Some((command_id, Fate::Pending)) = self.last_fire() else { return Ok(()) };
-        if self.holds(command_id)? {
-            return Err(Error::new(Kind::Runtime, format!("FIRE {command_id} has not reported yet, so nothing new is sent to the board; \
-                                                          waiting for it (pulse_wait_done) takes its report, Stop makes the board safe")));
+        let fired = fired.map_err(|error| { let error = self.cleared(leave.cut(error)); self.holds(sent.1); error });
+        if let Ok((applied, command_id)) = &fired {
+            // It has its command id now, and what became of it meanwhile stands.
+            self.change(|Kept { play, .. }| {
+                let Some(last) = play.last.take_if(|last| last.number == number) else { return false };
+                *play = Play { revision: play.revision, held: Some(applied.clone()), fired: true, run_repeats, scan_repeats, sent_us: sent.1, answered_us: 0,
+                               last: Some(Fired { command_id: Some(*command_id), ..last }) };
+                true
+            });
         }
-        let mut last = guard(&self.last);
-        if *last == Some((command_id, Fate::Pending)) { *last = Some((command_id, Fate::Safed)); }
-        Ok(())
+        drop(through);
+        fired
     }
 
-    /// The last FIRE and what became of it.
-    pub fn last_fire(&self) -> Option<(u32, Fate)> { *guard(&self.last) }
+    /// The last FIRE this application has sent to the board.
+    pub fn last_fire(&self) -> Option<Fired> { guard(&self.kept).play.last.clone() }
 
-    /// Wait for the current FIRE's report (`command_id`: that FIRE only);
-    /// `None` when it has not finished in time. Taking a report frees the board.
-    pub fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
-        let report = match &self.link { Link::Virtual(board) => board.wait_done(timeout, command_id), Link::Remote(client) => client.wait_done(timeout, command_id) }?;
-        if let Some(report) = &report {
-            // `elapsed_seconds` after its FIRE is when the board itself was done; this line is when that was read.
-            self.say("report", json!({"command_id": report.command_id, "status": report.status, "elapsed_seconds": report.elapsed_seconds,
-                "cursor": report.cursor, "underflow": report.underflow, "observer_error": report.observer_error}));
-            let mut last = guard(&self.last);
-            if last.is_some_and(|(id, _)| id == report.command_id) { *last = Some((report.command_id, Fate::Reported)); }
-            drop(last);
-            // The FIRE that reported has played all it had: nothing more comes of this schedule.
-            let play = *guard(&self.play);
-            if play.state == "playing" && play.command_id == Some(report.command_id) {
-                self.playing("done", play.command_id, (play.run_repeats, play.scan_repeats), play.sent_us);
-            }
-        }
-        Ok(report)
-    }
+    /// Whether the board plays what this application fired last: it does until that is known to be over. None: nothing
+    /// was fired here, and only the board can say.
+    pub fn playing(&self) -> Option<bool> { guard(&self.kept).play.last.as_ref().map(|last| !last.fate.over()) }
 
-    /// Is the board still playing (or holding the unreported end of) this FIRE?
-    fn holds(&self, command_id: u32) -> Result<bool> {
-        match &self.link {
-            Link::Virtual(board) => Ok(board.streamer.is_firing() && board.streamer.fire_command_id() == command_id),
-            Link::Remote(client) => Ok(client.snapshot()?.get("firing").and_then(Json::as_bool) == Some(true)
-                                       && client.fire_command_id() == Some(command_id)),
+    /// FIRE `number`, while it is the last and not known to be over.
+    fn unended(&self, number: u64) -> Option<Fired> { self.settled().play.last.clone().filter(|last| last.number == number && !last.fate.over()) }
+
+    /// What became of FIRE `fired`, whose wait gave no report: the board plays it no more, or (`lost`) could not be asked
+    /// or will not say.
+    fn unreported(&self, fired: &Fired, lost: Option<Error>) -> Fate {
+        let known = |said: Option<&Json>, why: String| guard(&self.kept).play.without_report(said, why);
+        match lost {
+            Some(error) if error.kind != Kind::Connection => known(None, error.message),
+            // One that was not answered was made safe or never begun: an end that the board speaks of is of the one before it.
+            lost if fired.command_id.is_none() => lost.map_or(Fate::Safed, |error| known(None, error.message)),
+            lost => match self.snapshot() {
+                Ok(said) if said.get("firing").and_then(Json::as_bool) == Some(true) => Fate::Playing,
+                // It plays no more: the board still knows how it ended, though its report was lost on the way here.
+                Ok(said) => known(Some(&said), lost.map_or_else(|| "it plays no more and gave no report".into(), |error| error.message)),
+                Err(unsaid) => known(None, lost.unwrap_or(unsaid).message),
+            },
         }
     }
 
-    /// `pulse_wait_done`: FIRE `command_id`'s report, taken once; `None` while
-    /// it plays. A FIRE that can no longer report -- its report already taken,
-    /// the board made safe, another FIRE sent since, or never fired here -- is
-    /// refused rather than waited on.
+    /// FIRE `number` has failed, as `report` says: the board is made safe, whoever fired it, and it is over then. Whether it
+    /// is. `tried`: how that went the last time, as the journal has it.
+    fn failed(&self, number: u64, report: DoneReport, tried: &mut Option<Option<Error>>) -> bool {
+        let _safing = {
+            let mut kept = self.settled();
+            // Made safe by another hand meanwhile: the board may play the next one.
+            if kept.play.last.as_ref().is_none_or(|last| last.number != number || last.fate.over()) { return true; }
+            kept.stopping += 1;
+            Safing(self)
+        };
+        if tried.is_none() { self.reported(&report); }
+        let began = Instant::now();
+        let left = self.ending(Fate::Reported(report), || self.link.safe()).err();
+        let over = left.is_none();
+        if tried.as_ref() != Some(&left) { self.made_safe(began, left.as_ref()); }
+        *tried = Some(left);
+        over
+    }
+
+    /// The journal's line of a report, when it is read: `elapsed_seconds` after its FIRE is when the board itself was done,
+    /// or was found to be.
+    fn reported(&self, report: &DoneReport) {
+        self.say("report", json!({"command_id": report.command_id, "status": report.status, "elapsed_seconds": report.elapsed_seconds,
+            "cursor": report.cursor, "underflow": report.underflow, "observer_error": report.observer_error}));
+    }
+
+    /// The journal's line of a SAFE.
+    fn made_safe(&self, began: Instant, error: Option<&Error>) {
+        self.say("safe", json!({"ms": began.elapsed().as_secs_f64() * 1e3, "error": error.map(|error| error.message.clone())}));
+    }
+
+    /// Follow FIRE `number` to its end, and keep what became of it; one that has failed is over once the board has been made
+    /// safe ([`Board::failed`]). The board gives a report once: here alone it is asked, and asked again for as long as the
+    /// FIRE is not known to be over, unless whoever serves it will not say. That ends with the next FIRE too.
+    fn follow(board: &Weak<Board>, number: u64) {
+        let mut tried = None;
+        while let Some(board) = board.upgrade() {
+            let Some(fired) = board.unended(number) else { return };
+            let waited = match &board.link { Link::Virtual(board) => board.wait_done(fired.command_id), Link::Remote(client) => client.wait_done(None, fired.command_id) };
+            let refused = waited.as_ref().is_err_and(|error| error.kind != Kind::Connection);
+            let now = match waited {
+                Ok(Some(report)) => Fate::Reported(report),
+                // The board is no longer this application's, and its server has made it safe.
+                Err(error) if error.kind == Kind::Interrupted => Fate::Safed,
+                unsaid => {
+                    if board.unended(number).is_none() { return; }
+                    board.unreported(&fired, unsaid.err())
+                }
+            };
+            let over = match now {
+                Fate::Reported(report) if report.failed() => board.failed(number, report, &mut tried),
+                now => {
+                    let news = board.change(|Kept { play, .. }| play.told(number, now.clone()));
+                    if let (true, Fate::Reported(report)) = (news, &now) { board.reported(report); }
+                    now.over()
+                }
+            };
+            if over || refused { return; }
+            drop(board);
+            std::thread::sleep(AGAIN);
+        }
+    }
+
+    /// `pulse_wait_done`: FIRE `command_id`'s report, waited for at most `timeout` (None: until it is over); `None`
+    /// while it plays. One that was stopped, or is not the board's last, is refused rather than waited on.
     pub fn wait_report(&self, command_id: u32, timeout: Option<Duration>) -> Result<Option<DoneReport>> {
-        let refuse = |why: String| Err(Error::new(Kind::Runtime, format!("FIRE {command_id} can no longer report: {why}")));
-        match self.last_fire() {
-            None => return refuse("this board has not fired it".into()),
-            Some((id, _)) if id != command_id => return refuse(format!("FIRE {id} was sent since")),
-            Some((_, Fate::Reported)) => return refuse("its report was already taken".into()),
-            Some((_, Fate::Safed)) => return refuse("the board was made safe before it finished".into()),
-            Some((_, Fate::Pending)) => {}
-        }
-        if let Some(report) = self.wait_done(timeout, Some(command_id))? { return Ok(Some(report)); }
-        match self.last_fire() {
-            Some((id, Fate::Pending)) if id == command_id => {
-                if self.holds(command_id)? { return Ok(None); }
-                let mut last = guard(&self.last);
-                if *last == Some((command_id, Fate::Pending)) { *last = Some((command_id, Fate::Safed)); }
-                refuse("the board is no longer playing it".into())
-            }
-            Some((id, _)) if id != command_id => refuse(format!("FIRE {id} was sent since")),
-            Some((_, Fate::Reported)) => refuse("its report was already taken".into()),
-            _ => refuse("the board was made safe before it finished".into()),
+        let until = timeout.map(|timeout| Instant::now() + timeout);
+        let mut kept = guard(&self.kept);
+        loop {
+            let why = match &kept.play.last {
+                None => "this board has not fired it".to_owned(),
+                Some(last) if last.command_id != Some(command_id) => format!("the board's last is {}", last.name()),
+                Some(Fired { fate: Fate::Reported(report), .. }) => return Ok(Some(report.clone())),
+                Some(Fired { fate: Fate::Safed, .. }) => "the board was made safe before it finished".to_owned(),
+                Some(Fired { fate: Fate::Playing, .. }) => {
+                    let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+                    if left == Some(Duration::ZERO) { return Ok(None); }
+                    // Without a limit it is told of the end; with one, looked at once more when that is reached.
+                    kept = match left {
+                        None => self.changed.wait(kept).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                        Some(left) => self.changed.wait_timeout(kept, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0,
+                    };
+                    continue;
+                }
+            };
+            return Err(Error::new(Kind::Runtime, format!("FIRE {command_id} can no longer report: {why}")));
         }
     }
 
@@ -524,33 +772,55 @@ impl Board {
         match &self.link { Link::Virtual(board) => board.streamer.cursor(), Link::Remote(client) => client.cursor() }
     }
 
-    /// SAFE now; an unreported FIRE will not report.
+    /// Stop: from now on nothing plays that was asked for before, begun or not, and what is asked for after it begins once
+    /// the board is safe. What this answers makes it so, and may wait for that: to be run off a window's turn.
+    #[must_use = "the board is made safe by what a Stop answers"]
+    pub fn stop(self: &Arc<Self>) -> impl FnOnce() -> Result<SafeReadback> + Send + 'static {
+        let safing = {
+            let mut kept = guard(&self.kept);
+            // A board let go gives no other.
+            if kept.leave.0.set(STOPPED).is_ok() { kept.leave = Leave::default(); }
+            kept.stopping += 1;
+            Safing(self.clone())
+        };
+        move || safing.0.safe()
+    }
+
+    /// The board is let go: from now on it gives no leave that stands, and none that it has given does. What plays there goes
+    /// on until the board is made safe, by its [`Board::close`] at the latest.
+    pub fn let_go(&self) { let _ = guard(&self.kept).leave.0.set(LET_GO); }
+
+    /// SAFE now; a FIRE that plays is stopped and will not report. One that would not stop may still play. What has leave
+    /// to play begins after it all the same: that is the board's Stop to take back.
     pub fn safe(&self) -> Result<SafeReadback> {
         let began = Instant::now();
-        let readback = match &self.link { Link::Virtual(board) => board.safe(), Link::Remote(client) => client.safe() };
-        self.say("safe", json!({"ms": began.elapsed().as_secs_f64() * 1e3, "error": readback.as_ref().err().map(|error| error.message.clone())}));
-        self.stopped();
+        let readback = self.ending(Fate::Safed, || self.link.safe());
+        self.made_safe(began, readback.as_ref().err());
         readback
     }
 
     /// What the board says it holds and does (`snapshot()`).
     pub fn snapshot(&self) -> Result<Json> {
-        match &self.link { Link::Virtual(board) => Ok(board.streamer.snapshot().to_json()), Link::Remote(client) => client.snapshot() }
+        match &self.link { Link::Virtual(board) => Ok(board.snapshot().to_json()), Link::Remote(client) => client.snapshot() }
     }
 
     pub fn applied(&self) -> Result<Option<AppliedState>> {
         match &self.link { Link::Virtual(board) => Ok(board.streamer.applied()), Link::Remote(client) => client.applied() }
     }
 
-    /// SAFE, then let the connection go.
+    /// SAFE, then let the connection go. Its error says what may still play there, where anything may: the board did not go
+    /// safe, or (a `ConnectionError`) the connection had gone before, so that nobody could be told to make it so.
     pub fn close(&self) -> Result<()> {
-        let closed = match &self.link {
+        self.let_go();
+        let closed = self.ending(Fate::Safed, || match &self.link {
             Link::Virtual(board) => { let _ = board.safe(); board.streamer.close() }
             Link::Remote(client) => client.close(),
-        };
-        let mut last = guard(&self.last);
-        if let Some((command_id, Fate::Pending)) = *last { *last = Some((command_id, Fate::Safed)); }
-        closed
+        });
+        closed.or_else(|error| match self.last_fire().and_then(|last| last.lost()) {
+            Some(lost) => Err(Error::new(error.kind, lost)),
+            None if error.kind == Kind::Connection => Ok(()),
+            None => Err(error),
+        })
     }
 }
 

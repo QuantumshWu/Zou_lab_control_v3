@@ -3,17 +3,18 @@
 The pulse stack is native (docs/PULSE_V3.md): a plugin never decodes or
 compiles a pulse. A pulse workspace resource resolves, in the core, to its
 description (``pulse_describe``), which is what a node's build and queries
-receive; a run plays a document through ``pulse_run``, watches its report
+receive; a run plays a document through ``pulse_run``, watches for its end
 through ``pulse_wait_done`` and makes the board safe through ``pulse_stop``. These
 are the same catalogue entries the UI and MCP use, so a run's claims apply
 to a node exactly as to any other client.
 
 A run's ``pulse_stop`` answers once the board is SAFE and raises when it would
-not go safe (v2 ``sequencer.safe()``). A run plays the pulse it began with: each
+not go safe (v2 ``sequencer.safe()``). A run told to stop plays no more: its
+``pulse_run`` raises. A run plays the pulse it began with: each
 document is read at the run's first play of it (its Subpulses resolved), and every
 later stage plays that pulse however the file changes meanwhile -- the change
 applies at the next Start, and the sequencer's log says so once -- so the run's
-record names one pulse.  A run that ends with a FIRE of its unreported has the board made SAFE by the core.
+record names one pulse.  A run that ends with a FIRE of its not over has the board made SAFE by the core.
 
 The description a pulse resource resolves to::
 
@@ -175,8 +176,7 @@ class PulseBoard:
     def watch_done(self, command_id: int) -> Any:
         """Watch that FIRE's report (``pulse_wait_done`` under ``context.watch``): answered at once --
         its report if it is in, else not done -- and told once when the board reports, or when the
-        FIRE can no longer report (the board was made safe, its report taken). The watch takes the
-        report, which frees the board for the next FIRE; nothing asks the board again."""
+        FIRE can no longer report (the board was made safe). Nothing asks the board again."""
 
         return self._watch("pulse_wait_done", command_id=int(command_id))
 

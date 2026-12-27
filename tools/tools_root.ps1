@@ -214,6 +214,8 @@ $ZlcPrograms = @('experiment', 'figure_viewer', 'pulse_editor', 'installation')
 $ZlcRepository = 'QuantumshWu/Zou_lab_control_v3'
 function Get-ZlcDevProducts { Join-Path (Get-ZlcCheckout) 'target\x86_64-pc-windows-msvc\release' }
 function Get-ZlcReleaseProducts { Join-Path (Get-ZlcCheckout) 'bin\engine' }
+# Where a release's archive lies until tools\fetch_engine.ps1 has put it in place.
+function Get-ZlcDownloads { Join-Path $(if ($env:ZLC_V3_LOCAL) { $env:ZLC_V3_LOCAL } else { Join-Path (Get-ZlcCheckout) '.local' }) 'downloads' }
 
 # The stamp a products folder was built from (its SOURCE file's first line).
 function Get-ZlcProductsStamp([string]$Folder) {

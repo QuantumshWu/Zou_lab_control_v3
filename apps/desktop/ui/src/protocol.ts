@@ -28,11 +28,10 @@ export type Panel = {
   /** What the card calls the panel when it is not its id (a viewer's own panel-<k>). */
   caption_id?: string;
   structure?: [string, number][][];
-  axes?: Axis[];
   fit?: { selected: string | null; expression: string; configuration: Record<string, unknown>; error?: string; unavailable?: string };
-  /** What only its card's Setting needs: its fields, the size presets it offers (zlc_plot PANEL_PRESETS)
-   * and the models it can be fitted with. */
-  form?: { controls?: Control[]; size_choices?: string[]; models?: { key: string; label: string; parameters?: [string, string][] }[] };
+  /** What only its card needs: its Setting's fields, the size presets it offers (zlc_plot PANEL_PRESETS) and
+   * the models it can be fitted with; and where its picture's axes stand, for the pointer. */
+  form?: { controls?: Control[]; size_choices?: string[]; models?: { key: string; label: string; parameters?: [string, string][] }[]; axes?: Axis[] };
   error?: string;
   message?: string;
   authoring_pending?: boolean;
@@ -53,7 +52,6 @@ export type State = {
   panels?: Panel[];
   signals?: Signal[];
   plot_kinds?: PlotKind[];
-  acquisition?: { state: "idle" | "starting" | "running" | "stopping" | "stopped" | "error"; produced?: number; error?: string };
   /** The Figure Viewer's own document: the opened archive, its panels and the Data it offers. */
   viewer?: { document: { path: string; title: string }; panels: Panel[]; signals: Signal[]; plot_kinds?: PlotKind[]; error?: string | null;
     /** Its processors' rows (the same as a Logic page's), and the types its chooser offers. */

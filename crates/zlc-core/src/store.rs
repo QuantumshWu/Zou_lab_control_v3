@@ -62,6 +62,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The dataset that `data` is all of.
+    pub fn whole(data: Arc<DataBlock>) -> Result<Self, String> {
+        let schema = data.schema().clone();
+        let extent = [schema.domain(DomainRole::Repeat).size(), schema.domain(DomainRole::Point).size()];
+        DatasetStore::new(schema).commit(vec![Placement::new([0, 0], extent, data)?])
+    }
     pub fn schema(&self) -> &Arc<DatasetSchema> { &self.schema }
     pub fn window(&self) -> Option<(i128,u64)> {self.window}
     pub fn with_window(mut self, window:Option<(i128,u64)>) -> Result<Self,String> {

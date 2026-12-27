@@ -1,28 +1,26 @@
 //! The editor's board: connecting, On Pulse, Hold/Step, Stop, Sync and the
 //! board's own answers (v2 `PulseEditorPresenter`'s hardware half). Nothing
 //! here blocks the window: device work leaves as a [`Job`] the host runs on
-//! its device lane (one at a time, in order), SAFE on a lane of its own, a
-//! finite run's completion wait on a third; each comes back as an
-//! [`Outcome`] for [`Editor::deliver`], applied only if no later command
-//! superseded it.
+//! its device lane (one at a time, in order), SAFE on a lane of its own; each
+//! comes back as an [`Outcome`] for [`Editor::deliver`]. A Stop ends the play or
+//! the Sync before it: that is answered at once, and what its lane still makes
+//! of it is not heard. How a pulse ended the board knows, and tells
+//! ([`Editor::board_touched`]).
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use zlc_pulse::binding::{apply_config_values, resolve_subpulse_sources};
-use zlc_pulse::board::Board;
+use zlc_pulse::board::{Board, Fate, Leave, STOPPED};
 use zlc_pulse::compile::{CompiledProgram, compile_sequence};
-use zlc_pulse::device::{AppliedState, BoardDescription, DoneReport};
+use zlc_pulse::device::{AppliedState, BoardDescription};
 use zlc_pulse::json::Json;
 use zlc_pulse::model::{Sequence, Target};
 use zlc_pulse::remote::DEFAULT_PORT;
 use zlc_pulse::scan::{ScanTable, prepare_scan_application, resolve_scan_point, scan_columns_for, scan_rows_from_wire, wire_rows};
-use zlc_pulse::transport::Event;
 use zlc_pulse::{Error, Kind};
 
-use crate::editor::{CONNECTION_GIVEN, CONNECTION_OFFLINE, CONNECTION_REMOTE, CONNECTION_VIRTUAL, Editor, EditorState};
+use crate::editor::{Answer, CONNECTION_GIVEN, CONNECTION_OFFLINE, CONNECTION_REMOTE, CONNECTION_VIRTUAL, Editor, EditorState};
 use crate::project::period_counts;
 use crate::text::{SEPARATOR, counted, number};
 
@@ -42,12 +40,16 @@ pub struct BoardState {
 }
 
 impl BoardState {
-    /// `_board_state_for(sequencer)`: one snapshot, one round trip.
+    /// `_board_state_for(sequencer)`: one snapshot, one round trip. Whether it plays: what was fired here says it, and
+    /// while nothing was, the board.
     pub fn of(board: &Board) -> BoardState {
-        match board.snapshot() {
-            Err(error) => BoardState { attached: true, answering: false, fault: error.message, ..Default::default() },
+        let said = board.snapshot();
+        let playing = board.playing();
+        match said {
+            Err(error) => BoardState { attached: true, answering: false, firing: playing == Some(true), fault: error.message, ..Default::default() },
             Ok(snapshot) => BoardState {
-                attached: true, answering: true, firing: snapshot.get("firing").and_then(Json::as_bool).unwrap_or(false),
+                attached: true, answering: true,
+                firing: playing.unwrap_or_else(|| snapshot.get("firing").and_then(Json::as_bool) == Some(true)),
                 loaded: snapshot.get("loaded").and_then(Json::as_bool).unwrap_or(false),
                 cursor: snapshot.get("cursor").and_then(Json::as_int).map(|cursor| cursor as u32),
                 applied_digest: snapshot.get("applied_digest").and_then(Json::as_str).unwrap_or("").to_owned(),
@@ -72,35 +74,54 @@ type Work = Box<dyn FnOnce() -> Outcome + Send>;
 
 /// Work for one of the host's lanes.
 pub enum Job {
-    /// The device lane: one at a time, in order; `done` is set when it ends.
-    Device { work: Work, done: Arc<Event> },
+    /// The device lane: one at a time, in order.
+    Device { work: Work },
     /// SAFE, beside whatever the device lane is doing.
     Safe { work: Work },
-    /// A finite run's completion wait.
-    Completion { work: Work },
-    /// The operator's scan program (Python), run by the host's interpreter.
-    Program { source: String, fields: Vec<(String, String)> },
+    /// The scan program (Python), run by the host's interpreter: `then` is given its table, or why there is none.
+    Program { source: String, then: Box<dyn FnOnce(Result<Option<ScanTable>, String>) -> Outcome + Send> },
 }
 
 impl Job {
-    pub(crate) fn program(source: String, fields: Vec<(String, String)>) -> Job { Job::Program { source, fields } }
+    pub(crate) fn program(client: bool, source: String, fields: Vec<(String, String)>) -> Job {
+        let run = source.clone();
+        Job::Program { source, then: Box::new(move |table| Outcome { client, came: Came::Program { source: run, fields, table } }) }
+    }
 }
+
+/// What a command set going on a lane, over with that lane's answer: a board command, by its number, or the scan program.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Going { Board(u64), Program }
+
+const UNCONNECTED: &str = "This editor is not connected to a sequencer";
+const UNSAVED: &str = "This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse";
 
 /// What a play gesture was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drive { Fire, Hold(usize) }
 
-/// One lane's answer.
-pub enum Outcome {
+/// What the editor's command on the device lane does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Doing { Connecting, Starting, Holding, Syncing }
+
+impl Doing {
+    pub(crate) fn words(self) -> &'static str {
+        match self { Doing::Connecting => "Connecting...", Doing::Starting => "Starting...", Doing::Holding => "Holding...", Doing::Syncing => "Syncing..." }
+    }
+}
+
+/// One lane's answer, and whether a client asked for it: who is told what came of it.
+pub struct Outcome { client: bool, came: Came }
+
+enum Came {
     Connected { operation: u64, mode: String, endpoint: String, released: Option<String>, result: Result<Option<(Arc<Board>, BoardState)>, String> },
-    /// `result`: the FIRE's command id, or None when a later command superseded the gesture before it fired.
-    Drove { operation: u64, drive: Drive, revision: u64, result: Result<Option<u32>, String>, state: BoardState,
+    /// `result`: the FIRE's command id.
+    Drove { operation: u64, drive: Drive, revision: u64, result: Result<u32, String>, state: BoardState,
             source: Arc<Sequence>, rows: Vec<Vec<u64>>, finite: bool },
     /// `board`: the board this Stop made safe (a Connect may have replaced it since).
-    Stopped { result: Result<(), String>, state: BoardState, board: Arc<Board> },
-    Synced { operation: u64, discard: bool, operator: bool, result: Result<(Option<AppliedState>, BoardState), String> },
+    Stopped { operation: u64, result: Result<(), String>, state: BoardState, board: Arc<Board> },
+    Synced { operation: u64, discard: bool, result: Result<(Option<AppliedState>, BoardState), String> },
     Polled { operation: u64, epoch: u64, state: BoardState },
-    Completed { run: u64, result: Result<Option<DoneReport>, String>, state: BoardState },
     Program { source: String, fields: Vec<(String, String)>, table: Result<Option<ScanTable>, String> },
 }
 
@@ -120,20 +141,16 @@ pub struct BoardLink {
     /// The apparatus device the board belongs to, when it is one: the
     /// connection is the session's, not this editor's.
     pub locked: Option<String>,
-    pub busy: Option<String>,
+    /// The command on the device lane, by its number, and what it does: until it is delivered, or a Stop ends it.
+    pub(crate) busy: Option<(u64, Doing)>,
+    /// A Stop has not been answered yet.
     pub stopping: bool,
-    /// The latest board command (a later one supersedes it); `current` is it, for the lanes.
-    pub operation: u64,
-    pub(crate) current: Arc<AtomicU64>,
-    /// The command that set `busy`: its delivery ends it, whatever superseded it (v2 `_run_device_command`).
-    pub(crate) busy_operation: u64,
-    /// A Stop's answer held until the command it superseded has delivered (v2 `_status_followups`).
-    pub(crate) deferred_stop: Option<Outcome>,
-    /// Bumped when someone else drove the board: a status answer asked before it is stale.
+    /// The number of the latest board command.
+    pub(crate) operation: u64,
+    /// Bumped when the board changed: a status answer asked before it is stale.
     pub(crate) poll_epoch: u64,
-    pub finite_run: Option<u64>,
-    /// This editor's own FIRE plays (v2 `_drive_lease`): from its drive until the board stops.
-    pub driving: bool,
+    /// The FIRE this editor sent last, by its command id, until its end is heard: what became of it the board says.
+    pub(crate) fired: Option<u32>,
     /// The run that claims the board, when one does.
     pub claimed_by: Option<String>,
     pub held_point: Option<usize>,
@@ -141,7 +158,6 @@ pub struct BoardLink {
     /// The table text of what was loaded: digest, column names, each row's words.
     pub applied_scan: Option<(String, Vec<String>, Vec<Vec<String>>)>,
     pub(crate) digest: RefCell<(u64, String)>,
-    pub(crate) device_done: Option<Arc<Event>>,
     pub(crate) poll_in_flight: bool,
     pub(crate) changed: bool,
 }
@@ -197,30 +213,21 @@ fn parse_endpoint(endpoint: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// `_drive_program`: stop what plays (when it plays, or always for Hold),
-/// load, fire; a board touched and not handed the whole program goes SAFE.
-/// `current` says whether the gesture is still the latest command: a
-/// superseded one (a Stop, another command) touches the board no further and
-/// leaves it SAFE. The FIRE's command id, or None when it was not fired.
-fn drive(board: &Board, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64, scan_repeats: u64,
-         halt_first: bool, current: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
-    let mut touched = false;
-    let result = (|| -> zlc_pulse::Result<Option<u32>> {
-        if current() && (halt_first || board.snapshot().ok().and_then(|s| s.get("firing").and_then(Json::as_bool)).unwrap_or(false)) {
-            touched = true;
-            board.safe()?;
-        }
-        if current() { touched = true; board.load(program, Some(source), rows)?; }
-        let fired = if current() { Some(board.fire(run_repeats, scan_repeats)?.1) } else { None };
-        if !current() && touched { board.safe()?; }
-        Ok(fired)
-    })();
-    result.map_err(|error| {
-        if touched {
-            if let Err(safe) = board.safe() { return format!("{}; SAFE also failed: {}", error.message, safe.message); }
-        }
-        error.message
-    })
+/// `_drive_program`: stop what plays (when it plays, or always for Hold), load, fire; the FIRE's command id. With the
+/// board's `leave` of when the gesture was made: a Stop since then ends it.
+fn drive(board: &Arc<Board>, leave: &Leave, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64,
+         scan_repeats: u64, halt_first: bool) -> zlc_pulse::Result<u32> {
+    if halt_first || BoardState::of(board).firing { board.safe()?; }
+    board.load(leave, program, Some(source), rows)?;
+    Ok(board.fire(leave, run_repeats, scan_repeats)?.1)
+}
+
+/// Let `board` go: what went wrong with that, and what may still play there.
+fn let_go(board: &Board) -> Option<String> {
+    let left = board.close().err()?.message;
+    let plays = if board.playing() == Some(true) { " Its pulse server makes it safe once a client disconnects, if it still runs and can; if not, THAT SEQUENCE IS \
+                                                    STILL PLAYING and the board must be stopped another way." } else { "" };
+    Some(format!("The previous board was let go, but {left}.{plays}"))
 }
 
 /// The table words of what a scan loaded: each axis in its own decimals,
@@ -256,30 +263,29 @@ impl Editor {
         Ok(())
     }
 
-    /// A new latest command: the one before it is superseded.
-    fn supersede(&mut self) {
+    /// The number of a board command begun now: it is answered by how that comes out.
+    fn begin_board(&mut self) -> u64 {
         self.link.operation += 1;
-        self.link.current.store(self.link.operation, Ordering::SeqCst);
+        self.begun = Some(Going::Board(self.link.operation));
+        self.link.operation
     }
 
-    /// Whether `operation` is still the latest command, asked on a lane.
-    fn current(&self, operation: u64) -> impl Fn() -> bool + Send + 'static {
-        let current = self.link.current.clone();
-        move || current.load(Ordering::SeqCst) == operation
-    }
-
-    fn submit_device(&mut self, summary: &str, work: Work) {
-        self.supersede();
-        self.link.busy_operation = self.link.operation;
-        self.link.busy = Some(summary.to_owned());
+    /// Put a command on the device lane: `work` makes its outcome, under its number.
+    fn submit_device(&mut self, doing: Doing, work: impl FnOnce(u64) -> Came + Send + 'static) {
+        let (operation, client) = (self.begin_board(), self.client);
+        self.link.busy = Some((operation, doing));
         self.summary_note = None;
-        let done = Arc::new(Event::default());
-        self.link.device_done = Some(done.clone());
-        self.jobs.push(Job::Device { work, done });
+        self.jobs.push(Job::Device { work: Box::new(move || Outcome { client, came: work(operation) }) });
     }
 
     /// The jobs the last commands produced, for the host's lanes.
     pub fn take_jobs(&mut self) -> Vec<Job> { std::mem::take(&mut self.jobs) }
+
+    /// What the last command set going, if it is not answered with that.
+    pub fn begun(&self) -> Option<Going> { self.begun }
+
+    /// How what was set going came out, since this was last asked.
+    pub fn take_settled(&mut self) -> Vec<(Going, Answer)> { std::mem::take(&mut self.settled) }
 
     /// Whether the attached board changed since the last call (the host
     /// moves Stop all's SAFE action with it), and the board now.
@@ -296,10 +302,12 @@ impl Editor {
     pub fn set_claimed_by(&mut self, run: Option<String>) -> bool { std::mem::replace(&mut self.link.claimed_by, run) != self.link.claimed_by }
 
     // ------------------------------------------------------------- the attached board
+    /// `board` is this editor's now: the open pulse is put on it, or a new one started for it.
     fn adopt(&mut self, board: Arc<Board>, state: BoardState, mode: &str, endpoint: &str) {
         let description = board.description().clone();
         let name = board.name().to_owned();
         self.link.board = Some(board);
+        self.link.fired = None;
         self.link.changed = true;
         self.link.facts = Some(Facts { description: description.clone(), name: name.clone() });
         self.link.mode = mode.to_owned();
@@ -308,6 +316,7 @@ impl Editor {
         if self.state.sequence.is_none() {
             self.link.board_target = Some(description.target.clone());
             self.link.board_step_ns = Some(description.time_step_ns());
+            if let Err(why) = self.start_new_pulse() { self.warn(why); }
         } else {
             self.align_sequence_to(&description);
         }
@@ -326,15 +335,12 @@ impl Editor {
         self.link.board_target = None;
         self.link.board_step_ns = None;
         self.link.state = BoardState::default();
-        self.link.finite_run = None;
-        self.link.driving = false;
         self.revision += 1;
     }
 
     /// The apparatus opened its sequencer device: the session's board.
     pub fn attach_given(&mut self, board: Arc<Board>, label: &str) {
-        let had_sequence = self.state.sequence.is_some();
-        if let Some(old) = self.link.board.take() { if self.link.locked.is_none() { let _ = old.close(); } }
+        if let Some(old) = self.link.board.take() && self.link.locked.is_none() && let Some(left) = let_go(&old) { self.warn(left); }
         self.link.locked = Some(label.to_owned());
         // v2 PE:1306: the session's board brings its own Config (the device row's file), which this editor shows as loaded.
         self.config_loaded_path = board.config().source();
@@ -346,7 +352,6 @@ impl Editor {
         }
         let state = BoardState::of(&board);
         self.adopt(board, state, CONNECTION_GIVEN, "");
-        if !had_sequence { self.start_new_pulse(); }
     }
 
     /// The apparatus closed it: the editor is offline again.
@@ -365,23 +370,18 @@ impl Editor {
         self.device_available()?;
         let target = if mode == CONNECTION_REMOTE { Some(parse_endpoint(endpoint)?) } else { None };
         let previous = self.link.board.clone();
-        let drove = self.link.state.firing || self.link.finite_run.is_some();
+        if let Some(previous) = &previous { previous.let_go(); }
         let (mode_owned, endpoint_owned) = (mode.to_owned(), endpoint.to_owned());
-        let operation = self.link.operation + 1;
-        self.submit_device("Connecting...", Box::new(move || {
-            let mut released = None;
-            if let Some(previous) = previous {
-                if drove { if let Err(error) = previous.safe() { if error.kind == Kind::Connection { released = Some(error.message); } } }
-                let _ = previous.close();
-            }
+        self.submit_device(Doing::Connecting, move |operation| {
+            let released = previous.and_then(|previous| let_go(&previous));
             let result = match (mode_owned.as_str(), target) {
                 (CONNECTION_OFFLINE, _) => Ok(None),
                 (CONNECTION_REMOTE, Some((host, port))) => Board::remote(&host, port).map(Some),
                 _ => Board::virtual_board(None).map(Some),
-            }.map(|board| board.map(|board| { let board = Arc::new(board); let state = BoardState::of(&board); (board, state) }))
+            }.map(|board| board.map(|board| { let state = BoardState::of(&board); (board, state) }))
              .map_err(|error| error.message);
-            Outcome::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
-        }));
+            Came::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
+        });
         Ok(json!({"accepted": true}))
     }
 
@@ -401,15 +401,17 @@ impl Editor {
 
     fn require_board(&self) -> Result<Arc<Board>, String> {
         if let Some(holder) = &self.link.claimed_by { return Err(format!("device is in use by {holder}")); }
-        self.link.board.clone().ok_or_else(|| "This editor is not connected to a sequencer".to_owned())
+        self.link.board.clone().ok_or_else(|| UNCONNECTED.to_owned())
     }
 
-    /// `request_fire`: On Pulse.
-    pub fn fire(&mut self) -> Result<Value, String> {
-        self.last_warning.clear();
+    /// The attached board's leave to play, of now ([`Board::leave`]).
+    pub fn leave(&self) -> Option<Leave> { self.link.board.as_ref().map(|board| board.leave()) }
+
+    /// `request_fire`: On Pulse, with the board's leave of when it was asked for.
+    pub(crate) fn fire(&mut self, leave: Option<Leave>) -> Result<Value, String> {
         self.device_available()?;
         if self.state.sequence.is_none() { return Err("No pulse is open".into()); }
-        let board = self.require_board()?;
+        let (board, leave) = (self.require_board()?, leave.ok_or(UNCONNECTED)?);
         // Infinite Run repeats holds the first point. A multi-point scan uses
         // Scan repeats for indefinite cycling; reflect the finite point dwell in the draft.
         if self.scan_armed() && self.state.section.scan_rows.len() > 1 && self.state.sequence.as_ref().is_some_and(|s| s.run_repeats == 0) {
@@ -420,24 +422,20 @@ impl Editor {
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
         let run_repeats = source.run_repeats;
         let finite = run_repeats > 0 && sweeps > 0;
-        let (operation, revision) = (self.link.operation + 1, self.revision);
-        let current = self.current(operation);
-        self.link.finite_run = None;
-        // v2 acquires its drive at the command, before the board is touched.
-        self.link.driving = true;
-        self.submit_device("Starting...", Box::new(move || {
-            let compiled = compile_sequence(&source, &geometry, clock).map(Arc::new).map_err(|error| error.message);
-            let result = compiled.and_then(|program| drive(&board, program, source.clone(), rows.clone(), run_repeats, sweeps, false, &current));
-            Outcome::Drove { operation, drive: Drive::Fire, revision, result, state: BoardState::of(&board), source, rows, finite }
-        }));
+        let revision = self.revision;
+        self.submit_device(Doing::Starting, move |operation| {
+            let result = compile_sequence(&source, &geometry, clock)
+                .and_then(|program| drive(&board, &leave, Arc::new(program), source.clone(), rows.clone(), run_repeats, sweeps, false)).map_err(|error| error.message);
+            Came::Drove { operation, drive: Drive::Fire, revision, result, state: BoardState::of(&board), source, rows, finite }
+        });
         Ok(json!({"accepted": true}))
     }
 
     /// `hold_scan_point` (None: the row the board is on) and `step_scan_point`.
-    pub fn hold(&mut self, delta: Option<i64>) -> Result<Value, String> {
+    pub(crate) fn hold(&mut self, delta: Option<i64>, leave: Option<Leave>) -> Result<Value, String> {
         self.device_available()?;
         if self.state.sequence.is_none() { return Err("No pulse is open".into()); }
-        let board = self.require_board()?;
+        let (board, leave) = (self.require_board()?, leave.ok_or(UNCONNECTED)?);
         if !self.scan_armed() { return Err(if delta.is_some() { "Nothing is held to step" } else { "There is no scan to hold a point of" }.into()); }
         let count = self.state.section.scan_rows.len();
         let point = delta.map(|delta| (self.link.held_point.unwrap_or(0) as i64 + delta).clamp(0, count as i64 - 1) as usize);
@@ -451,46 +449,35 @@ impl Editor {
             }
         };
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
-        let (operation, revision) = (self.link.operation + 1, self.revision);
-        let current = self.current(operation);
-        self.link.finite_run = None;
-        self.link.driving = true;
-        self.submit_device("Holding...", Box::new(move || {
+        let revision = self.revision;
+        self.submit_device(Doing::Holding, move |operation| {
             let held = point.unwrap_or_else(|| board.cursor().ok().flatten().map_or(0, |cursor| cursor as usize % count.max(1)));
             let resolved = resolve_scan_point(&source, Some(&effective[held])).map(Arc::new);
-            let result = resolved.and_then(|resolved| compile_sequence(&resolved, &geometry, clock).map(|program| (resolved, Arc::new(program))))
-                .map_err(|error| error.message);
+            let result = resolved.and_then(|resolved| compile_sequence(&resolved, &geometry, clock).map(|program| (resolved, Arc::new(program))));
             let (result, source) = match result {
-                Ok((resolved, program)) => (drive(&board, program, resolved.clone(), Vec::new(), 0, 1, true, &current), resolved),
+                Ok((resolved, program)) => (drive(&board, &leave, program, resolved.clone(), Vec::new(), 0, 1, true), resolved),
                 Err(error) => (Err(error), Arc::new(source)),
             };
-            Outcome::Drove { operation, drive: Drive::Hold(held), revision, result, state: BoardState::of(&board), source, rows: Vec::new(), finite: false }
-        }));
+            Came::Drove { operation, drive: Drive::Hold(held), revision, result: result.map_err(|error| error.message), state: BoardState::of(&board),
+                             source, rows: Vec::new(), finite: false }
+        });
         Ok(json!({"accepted": true}))
     }
 
-    /// `stop`: SAFE now, whatever the board is doing; never queued behind a
-    /// command. A run holding the board refuses it, as v2's device use did:
-    /// its node is stopped instead, and its own Stop makes the board safe.
+    /// `stop`: the board's Stop ([`Board::stop`]): SAFE now, whatever the board is doing, never queued behind a command. A
+    /// run holding the board refuses it, as v2's device use did: its node is stopped instead, and its own Stop makes the
+    /// board safe. The play or the Sync before it is over; a Connect goes on, as only that takes the old board away.
     pub fn stop(&mut self) -> Result<Value, String> {
-        self.last_warning.clear();
-        if self.link.stopping { return Ok(json!({"accepted": true})); }
-        if let Some(holder) = &self.link.claimed_by { return Err(format!("device is in use by {holder}")); }
-        let Some(board) = self.link.board.clone() else { return Ok(json!({"accepted": false})) };
-        self.supersede();
-        self.link.finite_run = None;
+        let board = self.require_board()?;
+        if let Some((ended, _)) = self.link.busy.take_if(|(_, doing)| *doing != Doing::Connecting) { self.settle(Going::Board(ended), Err(STOPPED.into())); }
+        let (operation, client) = (self.begin_board(), self.client);
+        // Its answer says what became of the pulse.
+        self.link.fired = None;
         self.link.stopping = true;
-        self.summary_note = Some("Stopping...".into());
-        let pending = self.link.device_done.clone().filter(|done| !done.is_set());
+        let safe = board.stop();
         self.jobs.push(Job::Safe { work: Box::new(move || {
-            let mut result = board.safe().map(|_| ()).map_err(|error| error.message);
-            if let Some(pending) = pending {
-                // A command already on the lane may still load and fire: wait
-                // for it, then SAFE again.
-                pending.wait(Some(Duration::from_secs(5)));
-                result = board.safe().map(|_| ()).map_err(|error| error.message);
-            }
-            Outcome::Stopped { result, state: BoardState::of(&board), board }
+            let result = safe().map(|_| ()).map_err(|error| error.message);
+            Outcome { client, came: Came::Stopped { operation, result, state: BoardState::of(&board), board } }
         }) });
         Ok(json!({"accepted": true}))
     }
@@ -499,12 +486,11 @@ impl Editor {
     /// `discard` lets it replace unsaved work (v2 asked first).
     pub fn sync(&mut self, discard: bool) -> Result<Value, String> {
         self.device_available()?;
-        let board = self.link.board.clone().ok_or("This editor is not connected to a sequencer")?;
-        let (operation, operator) = (self.link.operation + 1, self.operator);
-        self.submit_device("Syncing...", Box::new(move || {
+        let board = self.link.board.clone().ok_or(UNCONNECTED)?;
+        self.submit_device(Doing::Syncing, move |operation| {
             let result = board.applied().map(|applied| (applied, BoardState::of(&board))).map_err(|error| error.message);
-            Outcome::Synced { operation, discard, operator, result }
-        }));
+            Came::Synced { operation, discard, result }
+        });
         Ok(json!({"accepted": true}))
     }
 
@@ -514,13 +500,18 @@ impl Editor {
         let Some(board) = self.link.board.clone() else { return };
         self.link.poll_in_flight = true;
         let (operation, epoch) = (self.link.operation, self.link.poll_epoch);
-        self.jobs.push(Job::Device { work: Box::new(move || Outcome::Polled { operation, epoch, state: BoardState::of(&board) }), done: Arc::new(Event::default()) });
+        self.jobs.push(Job::Device { work: Box::new(move || Outcome { client: false, came: Came::Polled { operation, epoch, state: BoardState::of(&board) } }) });
     }
 
-    /// Something else (a node's run) drove the board: a status answer asked
-    /// before it is stale, so ask again. The editor's own command in flight
-    /// is not superseded by it.
-    pub fn board_touched(&mut self) { self.link.poll_epoch += 1; self.link.finite_run = None; self.poll(); }
+    /// What the board holds or plays changed, whoever changed it or by ending: whether it plays is known at once, and
+    /// a status answer asked before it is stale, so ask again. The editor's own command in flight brings its own state.
+    pub fn board_touched(&mut self) {
+        self.link.poll_epoch += 1;
+        if let (None, Some(firing)) = (&self.link.busy, self.link.board.as_ref().and_then(|board| board.playing())) {
+            self.adopt_board_state(BoardState { firing, ..self.link.state.clone() });
+        }
+        self.poll();
+    }
 
     /// The draft as Hold plays a row of it: the executable pulse with the
     /// armed table's fields, and the table quantized as the board plays it.
@@ -563,58 +554,63 @@ impl Editor {
         self.execution_sequence().is_ok_and(|source| state.run_repeats == source.run_repeats && state.scan_repeats == sweeps)
     }
 
-    fn adopt_board_state(&mut self, state: BoardState) {
-        if !state.firing { self.link.driving = false; }
-        self.link.state = state;
+    /// What became of the FIRE this editor sent last, while it is the board's last.
+    fn own(&self) -> Option<Fate> {
+        let last = self.link.board.as_ref()?.last_fire()?;
+        (last.command_id? == self.link.fired?).then_some(last.fate)
     }
 
-    /// v2 `_drive_lease`: the board plays this editor's own pulse, so no run may take it
-    /// ("device is in use by PulseGUI") until Stop or its finite run ends.
-    pub fn drives(&self) -> bool { self.link.driving && self.link.claimed_by.is_none() }
+    /// What the board does now; whether that changes what the window shows. That a pulse of this editor's failed, or could
+    /// not be followed to its end, is told once.
+    fn adopt_board_state(&mut self, state: BoardState) -> bool {
+        let changed = state != self.link.state;
+        self.link.state = state;
+        let Some(Fate::Reported(report)) = self.own() else { return changed };
+        self.link.fired = None;
+        let Some(failure) = report.failure() else { return changed };
+        let said = format!("The pulse {failure}");
+        self.summary_note = Some(said.clone());
+        self.unasked(|editor| editor.warn(said));
+        true
+    }
+
+    /// v2 `_drive_lease`: a command of this editor's goes on, or its own pulse plays, so no run may take the board
+    /// ("device is in use by PulseGUI"). One that is only not known to be over holds nobody off: the board itself
+    /// takes nothing new until it has been made safe, and may have to be reconnected for that.
+    pub fn drives(&self) -> bool {
+        self.link.claimed_by.is_none() && (self.link.busy.is_some() || self.link.stopping || self.own() == Some(Fate::Playing))
+    }
 
     /// One lane's answer, applied if still current; whether what the window shows may have
     /// changed. A status answer that finds the board as it was changes nothing: the window's view
     /// is not made again for it (the status poll asks twice a second).
-    pub fn deliver(&mut self, outcome: Outcome) -> bool {
-        match outcome {
-            Outcome::Polled { operation, epoch, state } => self.polled(operation, epoch, state),
-            outcome => { self.apply(outcome); true }
-        }
-    }
+    pub fn deliver(&mut self, outcome: Outcome) -> bool { self.carry_out(outcome.client, |editor| editor.take_in(outcome.came)) }
 
-    /// A status answer, adopted if still current; whether it found the board changed.
-    fn polled(&mut self, operation: u64, epoch: u64, state: BoardState) -> bool {
-        self.link.poll_in_flight = false;
-        if operation != self.link.operation || epoch != self.link.poll_epoch || self.link.busy.is_some() { return false; }
-        let changed = state != self.link.state;
-        self.adopt_board_state(state);
-        changed
-    }
-
-    fn apply(&mut self, outcome: Outcome) {
-        match outcome {
-            Outcome::Connected { operation, mode, endpoint, released, result } => {
-                // Delivered whatever superseded it (v2 always_deliver): the old board is
+    fn take_in(&mut self, came: Came) -> bool {
+        match came {
+            Came::Polled { operation, epoch, state } => {
+                self.link.poll_in_flight = false;
+                // The board has changed since it was asked.
+                if epoch != self.link.poll_epoch { self.poll(); return false; }
+                return operation == self.link.operation && self.link.busy.is_none() && self.adopt_board_state(state);
+            }
+            Came::Connected { operation, mode, endpoint, released, result } => {
+                // Delivered whatever came since (v2 always_deliver): the old board is
                 // hung up and the new one dialled, and only this takes the one and drops the other.
                 self.command_delivered(operation);
-                if let Some(error) = released {
-                    self.warn(format!("The pulse server connection ended before the previous board could be told to stop ({error}). If that server \
-                                       is still running it drives the board safe when a client disconnects; if it is not, THAT SEQUENCE IS STILL \
-                                       PLAYING and the board must be stopped another way."));
-                }
-                let had_sequence = self.state.sequence.is_some();
+                if let Some(left) = released { self.unasked(|editor| editor.warn(left)); }
                 self.forget();
-                match result {
+                let came = match result {
                     Ok(None) => {
                         self.link.mode = CONNECTION_OFFLINE.into();
                         self.link.endpoint = endpoint;
                         self.link.status = "edit only".into();
                         self.link.word = "idle";
-                        self.done("Disconnected; this editor is now edit only");
+                        self.report("Disconnected; this editor is now edit only".into())
                     }
                     Ok(Some((board, state))) => {
                         self.adopt(board, state, &mode, &endpoint);
-                        if !had_sequence { self.start_new_pulse(); }
+                        Ok(json!({"report": self.link.status}))
                     }
                     Err(error) => {
                         self.link.mode = CONNECTION_OFFLINE.into();
@@ -622,121 +618,92 @@ impl Editor {
                         self.link.status = format!("failed: {error}");
                         self.link.word = "error";
                         let name = if mode == CONNECTION_REMOTE { format!("remote {endpoint}") } else { mode };
-                        self.warn(format!("Cannot connect to {name}: {error}"));
+                        self.refuse(format!("Cannot connect to {name}: {error}"))
                     }
-                }
-                self.deliver_deferred_stop();
+                };
+                self.settle(Going::Board(operation), came);
             }
-            Outcome::Drove { operation, drive, revision, result, state, source, rows, finite } => {
-                self.command_delivered(operation);
-                // A superseded gesture left the board SAFE; what superseded it reports the board.
-                if operation != self.link.operation { self.deliver_deferred_stop(); return; }
+            Came::Drove { operation, drive, revision, result, state, source, rows, finite } => {
+                if !self.command_delivered(operation) { return false; }
+                if let Ok(command_id) = result {
+                    self.link.fired = Some(command_id);
+                    if drive == Drive::Fire { self.summary_note = Some("Started".into()); }
+                }
                 self.adopt_board_state(state.clone());
                 // v2: what the board reports holding IS what this revision plays -- its Config
                 // filled in -- not the digest of the editor's own compile.
                 let digest = state.applied_digest.clone();
-                match (result, drive) {
+                let came = match (result, drive) {
                     (Ok(fired), Drive::Fire) => {
                         self.link.held_point = None;
                         let geometry = self.compiler_target().map(|(g, _)| g).ok();
                         self.link.applied_scan = geometry.and_then(|geometry| applied_scan_text(&source, &rows, &digest, &geometry));
                         if revision == self.revision { *self.link.digest.borrow_mut() = (revision + 1, digest); }
-                        self.summary_note = Some("Started".into());
-                        if let (true, Some(command_id)) = (finite, fired) {
-                            self.link.finite_run = Some(operation);
-                            if let Some(board) = self.link.board.clone() {
-                                self.jobs.push(Job::Completion { work: Box::new(move || {
-                                    let result = board.wait_done(None, Some(command_id)).map_err(|error| error.message);
-                                    Outcome::Completed { run: operation, result, state: BoardState::of(&board) }
-                                }) });
-                            }
-                        }
+                        Ok(json!({"command_id": fired, "until_stop": !finite}))
                     }
                     (Ok(_), Drive::Hold(held)) => {
                         let count = self.state.section.scan_rows.len();
                         self.link.held_point = Some(held);
                         self.link.held_program = Some((revision, digest));
                         self.say_scan(format!("Held at scan point {} of {count}", crate::text::figure_padded(&(held + 1).to_string(), &count.to_string())), "task");
+                        Ok(json!({"held_point": held, "points": count}))
                     }
                     (Err(error), Drive::Fire) => {
                         let message = format!("Firing stopped: {error}");
                         self.summary_note = Some(message.clone());
-                        self.warn(message);
+                        self.failed(message)
                     }
                     (Err(error), Drive::Hold(held)) => {
                         self.link.held_point = Some(held);
                         self.say_scan(format!("Cannot hold that point: {error}"), "error");
-                        self.warn(format!("Cannot hold scan point {}: {error}", held + 1));
+                        self.failed(format!("Cannot hold scan point {}: {error}", held + 1))
                     }
-                }
+                };
+                self.settle(Going::Board(operation), came);
             }
-            Outcome::Stopped { result, state, board } => {
-                // Heard after the command it superseded, which may yet change the board (v2).
-                if self.link.busy.is_some() {
-                    self.link.deferred_stop = Some(Outcome::Stopped { result, state, board });
-                    return;
-                }
-                self.link.stopping = false;
-                // A Connect delivered meanwhile: the board this Stop made safe is no longer
-                // this editor's, and the Connect said what became of it.
-                if !self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board)) { return; }
+            Came::Stopped { operation, result, state, board } => {
+                // No command but another Stop is taken while a Stop goes on: the latest is the last one.
+                if operation == self.link.operation { self.link.stopping = false; }
+                // Where a Connect goes on, or has come meanwhile, the board this Stop made safe is
+                // no longer this editor's, and the Connect says what became of it.
+                let here = self.link.busy.is_none() && self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board));
                 let worked = result.is_ok() && state.answering && !state.firing;
-                self.adopt_board_state(state);
-                if worked { self.summary_note = Some("Stopped".into()); }
+                if here { self.adopt_board_state(state); }
+                let came = if worked { if here { self.summary_note = Some("Stopped".into()); } Ok(json!({"stopped": true})) }
                 else {
                     let message = match result { Err(error) => format!("Stop failed: {error}"), Ok(()) => "The board did not confirm SAFE".into() };
-                    self.summary_note = Some(message.clone());
-                    self.warn(message);
-                }
+                    if here { self.summary_note = Some(message.clone()); self.failed(message) } else { Err(message) }
+                };
+                self.settle(Going::Board(operation), came);
             }
-            Outcome::Synced { operation, discard, operator, result } => {
-                self.command_delivered(operation);
-                // v2: a superseded Sync is not delivered; what superseded it reports the board.
-                if operation != self.link.operation { self.deliver_deferred_stop(); return; }
-                match result {
-                    Err(error) => self.warn(format!("Cannot sync from the board: {error}")),
-                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator); }
-                }
+            Came::Synced { operation, discard, result } => {
+                if !self.command_delivered(operation) { return false; }
+                let came = match result {
+                    Err(error) => self.refuse(format!("Cannot sync from the board: {error}")),
+                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard) }
+                };
+                self.settle(Going::Board(operation), came);
             }
-            Outcome::Polled { operation, epoch, state } => { self.polled(operation, epoch, state); }
-            Outcome::Completed { run, result, state } => {
-                if self.link.finite_run != Some(run) { return; }
-                self.link.finite_run = None;
-                match result {
-                    Err(error) => self.warn(format!("Finite pulse completion failed: {error}")),
-                    Ok(Some(report)) if !report.fault().is_empty() => {
-                        self.warn(format!("Finite pulse stopped: {}", report.fault()));
-                        self.adopt_board_state(state);
-                        let _ = self.stop();
-                        return;
-                    }
-                    Ok(_) => {}
-                }
-                self.adopt_board_state(state);
-            }
-            Outcome::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
+            Came::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
         }
+        true
     }
 
-    /// A device command's delivery: the busy it set is over, whatever
-    /// superseded it (v2 `_run_device_command.finished`).
-    fn command_delivered(&mut self, operation: u64) {
-        if self.link.busy_operation == operation { self.link.busy = None; }
+    /// What was asked of the board did not come about: where that still plays, or may, the operator is told whoever asked.
+    fn failed(&mut self, why: String) -> Answer {
+        if self.link.state.firing { self.unasked(|editor| editor.refuse(why)) } else { self.refuse(why) }
     }
 
-    /// A Stop held back for the command it superseded, now that it delivered.
-    fn deliver_deferred_stop(&mut self) {
-        if self.link.busy.is_none() { if let Some(stop) = self.link.deferred_stop.take() { self.apply(stop); } }
-    }
+    /// A device command is through its lane; false when a Stop has ended it before, and answered for it.
+    fn command_delivered(&mut self, operation: u64) -> bool { self.link.busy.take_if(|(going, _)| *going == operation).is_some() }
 
     /// `_adopt_applied`: the board's pulse as the draft (asked first when it
     /// would replace unsaved work; a board playing this draft, or one row of
     /// its scan as Hold and Step resolved it, keeps the draft and its table).
-    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool, operator: bool) {
-        let Some(applied) = applied else { self.warn("The board has no pulse applied yet; there is nothing to sync"); return };
+    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool) -> Answer {
+        let Some(applied) = applied else { return self.refuse("The board has no pulse applied yet; there is nothing to sync".into()) };
         let Some(source) = applied.source.clone() else {
-            self.warn("The board is holding a compiled program it was given without its pulse, so there is nothing an editor can show");
-            return;
+            return self.refuse("The board is holding a compiled program it was given without its pulse, so there is nothing an editor can show".into());
         };
         let adopted = applied.authored_source.clone().unwrap_or_else(|| source.clone());
         // The board's wire carries no bracket names: the copy is read under this draft's.
@@ -745,23 +712,21 @@ impl Editor {
             **current == *adopted || self.execution_sequence().is_ok_and(|execution| execution == *adopted)
         });
         if playing_this {
-            self.done(format!("Synced from the board{SEPARATOR}{}", period_counts(&source.periods)));
-            return;
+            return self.report(format!("Synced from the board{SEPARATOR}{}", period_counts(&source.periods)));
         }
         if let Some(held) = self.link.held_point.filter(|_| self.scan_armed()) {
             let point = self.scan_points().ok().and_then(|(source, effective)| {
                 effective.get(held).and_then(|row| resolve_scan_point(&source, Some(row)).ok())
             });
             if point.is_some_and(|point| point == *adopted) {
-                self.done(format!("The board is holding scan point {} of this pulse; the draft and its scan table are kept", held + 1));
-                return;
+                return self.report(format!("The board is holding scan point {} of this pulse; the draft and its scan table are kept", held + 1));
             }
         }
         if self.dirty() && !discard {
+            if self.client { return self.refuse(UNSAVED.into()); }
             // v2 asked whether to discard (confirm_pulse_discard): the window asks, then syncs again.
-            if operator { self.ask_sync_discard(); }
-            else { self.warn("This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse"); }
-            return;
+            self.ask_sync_discard();
+            return Err(UNSAVED.into());
         }
         let geometry = self.compiler_target().map(|(g, _)| g).ok();
         let rows: Vec<Vec<f64>> = match (&geometry, applied.rows.is_empty()) {
@@ -783,7 +748,7 @@ impl Editor {
         candidate.section.scan_source_dirty = scan_dirty;
         candidate.section.scan_repeats = sweeps;
         self.accept_state(candidate);
-        self.done(format!("Synced from the board{SEPARATOR}{}{}", period_counts(&source.periods),
-                          if points > 0 { format!("{SEPARATOR}{}", counted(points, "scan point")) } else { String::new() }));
+        self.report(format!("Synced from the board{SEPARATOR}{}{}", period_counts(&source.periods),
+                            if points > 0 { format!("{SEPARATOR}{}", counted(points, "scan point")) } else { String::new() }))
     }
 }

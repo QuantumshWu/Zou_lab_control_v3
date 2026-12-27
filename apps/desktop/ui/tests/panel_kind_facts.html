@@ -14,7 +14,8 @@ import {boardKinds} from '../dist/protocol.js';
 const assert = (condition, message) => { if (!condition) throw Error(message); };
 const results = [];
 const check = async (name, test) => { await test(); results.push(name); };
-const transport = {send: () => 1, post: () => {}, report: error => { throw error; }};
+const sent = [];
+const transport = {send: command => sent.push(command), post: command => sent.push(command), report: error => { throw error; }};
 const host = document.getElementById('host');
 host.style.cssText = 'flex:none;display:flex;flex-direction:column;height:600px;width:1600px';
 const board = new PanelBoard(transport);
@@ -31,8 +32,9 @@ const KINDS = [
 ];
 const bound = {name: 'window', section: 'display', bound: true};
 const labels = {section: 'display', name: 'show_point_labels', label: 'Point labels', kind: 'boolean', value: true};
-const panel = (id, kind, controls) => ({id, kind, display_size: {width: 300, height: 200}, binding: {signal: 's', window: 7}, form: {controls}});
-const entry = id => ({panel: id, title: '', interval_ms: 100, overlay_signal: '', outputs: [], form: {signal_tree: [], overlay_tree: []}});
+const axes = [{role: 'image', bounds: [0, 0, 0.75, 1]}, {role: 'distribution', bounds: [0.75, 0, 1, 1]}];
+const panel = (id, kind, controls) => ({id, kind, display_size: {width: 300, height: 200}, binding: {signal: 's', window: 7}, form: {controls, axes}});
+const entry = id => ({panel: id, title: '', interval_ms: 100, overlay_signal: '', form: {signal_tree: [], overlay_tree: [], outputs: []}});
 const PANELS = [
   panel('grid-histogram', 'facet_grid', [bound]),
   panel('grid-image', 'facet_grid', [labels]),
@@ -60,6 +62,15 @@ try {
   });
   await check('a board offers the kinds the plotting owner places, in its order', () => {
     assert(boardKinds(KINDS).map(kind => kind.id).join() === 'image,curve,rolling,histogram,facet_grid,point_map', boardKinds(KINDS).map(kind => kind.id).join());
+  });
+  await check('a gesture on a card names the axes under it', () => {
+    const canvas = board.views.get('image').canvas, at = canvas.getBoundingClientRect();
+    const roles = [0.5, 0.9].map(x => {
+      sent.length = 0;
+      canvas.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, cancelable: true, clientX: at.left + x * at.width, clientY: at.top + at.height / 2}));
+      return sent.find(command => command.action === 'pointer')?.axes?.role;
+    });
+    assert(roles.join() === 'image,distribution', `named ${roles}`);
   });
   document.querySelector('#result').textContent = JSON.stringify({passed: true, count: results.length});
 } catch (error) {

@@ -193,7 +193,7 @@ impl Workbench {
     /// turn; `diagnostics_exported` says where.
     pub(crate) fn export_diagnostics(&mut self, with_data: bool, request: u64, host: &dyn Host) {
         let mut state = self.state(host);
-        state.insert("runs".into(), self.list_runs(None, 50));
+        state.insert("runs".into(), self.list_runs(None).collect());
         state.insert("working_points".into(), Value::Object(self.devices.iter().filter(|(_, live)| !live.working_point.is_null())
             .map(|(id, live)| (id.clone(), live.working_point.clone())).collect()));
         let board = Board { state: Value::Object(state), layout: self.layout_document(host), apparatus: self.apparatus.tree(),

@@ -1,6 +1,7 @@
 //! The device, its transports and the remote protocol against the in-memory
 //! board twin: the same twin v2 tests its device with. No hardware.
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use zlc_pulse::compile::compile_sequence;
@@ -10,7 +11,10 @@ use zlc_pulse::num::Num;
 use zlc_pulse::remote::{PulseRemoteServer, RemotePulseStreamer};
 use zlc_pulse::transport::{MemoryRegisterTransport, RegisterTransport};
 use zlc_pulse::uart::{LoopbackLink, UartRegisterTransport};
-use zlc_pulse::wire::{STATUS_DONE, STATUS_RUNNING, StreamerParams, ctrl, region_bases};
+use zlc_pulse::wire::{CMD_SAFE, STATUS_DONE, STATUS_RUNNING, StreamerParams, ctrl, region_bases};
+
+mod line;
+use line::Line;
 
 fn geometry() -> StreamerParams { StreamerParams { channel_count: 11, bus_count: 2, bus_width: 3, bank_size: 2, ..StreamerParams::default() } }
 
@@ -67,10 +71,57 @@ fn load_fire_wait_and_safe_on_the_memory_twin() {
     assert!(!board.is_started());
 }
 
+/// That the board cannot be looked at is said, once, and is no end: it is looked at until it says itself that it plays no
+/// more, a Stop that does not reach it or not. How it ended is said of what it was seen to play, and of nothing else.
+#[test]
+fn a_fire_is_followed_until_the_board_itself_says_that_it_is_over() {
+    let line = Arc::new(Line::new(MemoryRegisterTransport::new(&geometry(), false, false).unwrap()));
+    let streamer = PulseStreamer::new(line.clone(), geometry(), 50e6, target()).unwrap();
+    streamer.open().unwrap();
+    let sequence = Arc::new(sequence(false));
+    streamer.load(Arc::new(compile_sequence(&sequence, &geometry(), 50e6).unwrap()), Some(sequence), Vec::new()).unwrap();
+    let news = || streamer.wait_done(Some(Duration::from_secs(2)), None).unwrap();
+    let ends = || line.board.publish_execution_readback(STATUS_DONE, 0).unwrap();
+    streamer.fire(1, 1).unwrap();
+    line.deaf.store(true, Ordering::SeqCst);
+    let unread = news().expect("that it cannot be looked at");
+    assert_eq!((unread.ended(), unread.status, streamer.snapshot().firing), (false, STATUS_RUNNING, true));
+    assert!(unread.fault().starts_with("pulse observer failed: TimeoutError: a read was not answered; the line failed "), "{}", unread.fault());
+    line.safe_lost.store(true, Ordering::SeqCst);
+    let waiter = { let streamer = streamer.clone(); std::thread::spawn(move || streamer.wait_done(Some(Duration::from_millis(300)), None).unwrap()) };
+    assert_eq!(streamer.safe().unwrap_err().message, "SAFE was not answered");
+    assert_eq!((waiter.join().unwrap(), streamer.snapshot().firing), (None, true), "that is known, and a Stop that failed changes nothing");
+    line.deaf.store(false, Ordering::SeqCst);
+    ends();
+    let report = news().expect("how it ended");
+    assert_eq!((report.outcome(), report.failure(), report.poll_failures > 1, streamer.snapshot().firing), ("done", None, true, false));
+    // Another hand makes the board safe, or resets it.
+    streamer.fire(1, 1).unwrap();
+    line.board.command(CMD_SAFE, 900, 1, 1, None, None).unwrap();
+    assert_eq!((news(), streamer.snapshot().firing), (None, false));
+    // The board has not had it, and says how the one before it ended.
+    streamer.fire(1, 1).unwrap();
+    ends();
+    assert_eq!(news().expect("its report").status, STATUS_DONE);
+    line.fire_unsent.store(true, Ordering::SeqCst);
+    streamer.fire(1, 1).unwrap_err();
+    assert_eq!((news(), streamer.snapshot().firing, streamer.snapshot().status), (None, false, STATUS_DONE));
+    // The board has it, though its answer was lost.
+    line.fire_unsent.store(false, Ordering::SeqCst);
+    line.fire_lost.store(true, Ordering::SeqCst);
+    streamer.fire(1, 1).unwrap_err();
+    while streamer.snapshot().status != STATUS_RUNNING { assert!(streamer.snapshot().firing); std::thread::sleep(Duration::from_millis(1)); }
+    ends();
+    assert_eq!(news().map(|report| (report.outcome(), report.command_id)), Some(("done", streamer.fire_command_id())));
+    line.safe_lost.store(false, Ordering::SeqCst);
+    streamer.close().unwrap();
+}
+
 #[test]
 fn a_streamed_scan_refills_each_released_bank() {
-    let board = Arc::new(MemoryRegisterTransport::new(&geometry(), false, false).unwrap());
-    let streamer = PulseStreamer::new(board.clone(), geometry(), 50e6, target()).unwrap();
+    let line = Arc::new(Line::new(MemoryRegisterTransport::new(&geometry(), false, false).unwrap()));
+    let board = &line.board;
+    let streamer = PulseStreamer::new(line.clone(), geometry(), 50e6, target()).unwrap();
     streamer.open().unwrap();
     let sequence = Arc::new(sequence(true));
     let program = Arc::new(compile_sequence(&sequence, &geometry(), 50e6).unwrap());
@@ -82,9 +133,17 @@ fn a_streamed_scan_refills_each_released_bank() {
     // Chunks 0 and 1 are resident at FIRE.
     assert_eq!(board.word(scan_base), 1);
     assert_eq!(board.word(scan_base + bank_words), 3);
-    // The board plays on: entering chunk 1 releases bank 0 for chunk 2, and so on.
+    // The board plays on: entering chunk 1 releases bank 0 for chunk 2, and so on. What a line that fails has not
+    // written is written once it can be.
     for cursor in 1..7u32 {
+        line.mute.store(cursor == 2, Ordering::SeqCst);
         board.publish_execution_readback(STATUS_RUNNING, cursor).unwrap();
+        if cursor == 2 {
+            let unread = streamer.wait_done(Some(Duration::from_secs(2)), None).unwrap().expect("that the bank could not be filled");
+            assert!(!unread.ended() && unread.fault().contains("a write was not answered"), "{}", unread.fault());
+            assert_eq!(board.word(ctrl::BANK0_CHUNK), 0);
+            continue;
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(board.word(ctrl::BANK0_CHUNK), 2);
@@ -93,7 +152,7 @@ fn a_streamed_scan_refills_each_released_bank() {
     assert_eq!(board.word(scan_base + bank_words), 7, "bank 1 holds chunk 3");
     board.publish_execution_readback(STATUS_DONE, 6).unwrap();
     let report = streamer.wait_done(Some(Duration::from_secs(2)), None).unwrap().expect("a report");
-    assert_eq!(report.cursor, Some(6));
+    assert_eq!((report.cursor, report.failure()), (Some(6), None));
     streamer.close().unwrap();
 }
 
@@ -211,9 +270,13 @@ fn a_remote_client_owns_the_board_until_a_newcomer_takes_it_safe() {
     newcomer.open().unwrap();
     assert!(newcomer.safe().unwrap().stable());
     assert!(client.snapshot().is_err(), "the replaced client no longer owns the board");
+    // Whoever still waits for its pulse is told that it was stopped: an error, as every client takes it.
+    let stopped = client.wait_done(Some(Duration::ZERO), None).unwrap_err();
+    assert_eq!((stopped.kind, stopped.message.as_str()), (zlc_pulse::Kind::Interrupted, "InterruptedError: the board was made safe when this client's ownership ended"));
     newcomer.load(program.clone(), None, Vec::new()).unwrap();
     newcomer.fire(0, 1).unwrap();
     assert_eq!(board.status(), STATUS_RUNNING);
+    assert!(newcomer.wait_done(Some(Duration::from_millis(20)), None).unwrap().is_none(), "it plays on");
     newcomer.disconnect();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(board.status(), 0, "a lost owner leaves the board SAFE");

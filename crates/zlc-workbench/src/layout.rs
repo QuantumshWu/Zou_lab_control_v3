@@ -21,6 +21,16 @@ const KEPT: [&str; 2] = ["selector", "crosshair"];
 /// The contract of a per-point status signal paired with an image (zlc_data.point_overlay).
 const OVERLAY_CONTRACT: &str = "zlc_plot.image-point-overlay-status";
 
+/// A panel's row of what it can publish (`outputs`, name and label: its region's and its fit's), each with the board's
+/// switch (`published`; absent = on) and, while it is there, its signal's shape.
+pub fn panel_outputs(panel: &str, outputs: &[(String, String)], published: &Map<String, Value>, shape: impl Fn(&str) -> Option<String>) -> Vec<Value> {
+    outputs.iter().map(|(name, label)| {
+        let signal = signal_key(panel, name);
+        let shape = shape(&signal);
+        json!({"name": name, "label": label, "live": shape.is_some(), "shape": shape, "signal": signal, "published": published.get(name) != Some(&Value::Bool(false))})
+    }).collect()
+}
+
 pub struct BoardPanel {
     pub panel: String,
     /// The operator's name; `None` is automatic (the signal, spelled with node names).
@@ -40,15 +50,22 @@ pub struct Board {
     pub selectors: bool,
     pub path: Option<PathBuf>,
     pub dirty: bool,
-    /// A replacement waiting for the runs it stopped, and what it says when it is done.
-    pub pending: Option<(Loaded, &'static str)>,
-    /// A recipe's nodes in the order they start, how many of them have been asked to, and who ran it (their runs act
-    /// for that client).
-    pub recipe_start: Option<(Vec<String>, usize, String)>,
+    /// Which board this is: each that is to take the place of the one there is has a number of its own, the newest `asked`.
+    pub number: u64,
+    asked: u64,
+    /// A replacement waiting for the runs it stopped: its number, it, and what it says when it is done.
+    pub pending: Option<(u64, Loaded, &'static str)>,
+    /// The recipe this board was loaded for.
+    pub recipe: Option<Recipe>,
 }
 
+/// A recipe's nodes in the order they start, how many of them have been asked to, who ran it (their runs act for that
+/// client), and why it ended before the last had been.
+#[derive(Clone)]
+pub struct Recipe { pub order: Vec<String>, pub asked: usize, pub origin: String, pub ended: Option<String> }
+
 impl Default for Board {
-    fn default() -> Self { Self { panels: Vec::new(), paused: false, selectors: true, path: None, dirty: false, pending: None, recipe_start: None } }
+    fn default() -> Self { Self { panels: Vec::new(), paused: false, selectors: true, path: None, dirty: false, number: 0, asked: 0, pending: None, recipe: None } }
 }
 
 impl Board {
@@ -359,19 +376,22 @@ impl Workbench {
             self.stop_all(host);
         }
         let notes = loaded.notes.clone();
-        self.board.pending = Some((loaded, done));
-        if self.commit_board(host, false) { return Ok(json!({"replaced": true, "waiting_for": []})); }
+        self.board.asked += 1;
+        let board = self.board.asked;
+        self.board.pending = Some((board, loaded, done));
+        if self.commit_board(host, false) { return Ok(json!({"board": board, "replaced": true, "waiting_for": []})); }
         self.console_report = (format!("stopping {}; the board is replaced when they have stopped", running.join(", ")), "task");
         // v2 says what the layout could not keep at once; the replacement then says only `done`.
         if !notes.is_empty() { self.console_report = (notes.join("\n"), "warning"); }
-        Ok(json!({"replaced": false, "waiting_for": self.anything_runs()}))
+        Ok(json!({"board": board, "replaced": false, "waiting_for": self.anything_runs()}))
     }
 
     /// The board that waits replaces the current one once nothing runs (`waited`: it has been said to wait). Whether it did.
     pub(crate) fn commit_board(&mut self, host: &mut dyn Host, waited: bool) -> bool {
         if self.board.pending.is_none() || !self.anything_runs().is_empty() { return false; }
-        let (loaded, done) = self.board.pending.take().unwrap();
-        self.board.recipe_start = None;
+        let (number, loaded, done) = self.board.pending.take().unwrap();
+        self.board.number = number;
+        self.board.recipe = None;
         let said = loaded.notes.clone();
         for panel in std::mem::take(&mut self.board.panels) { host.close_panel(&panel.panel); }
         for node in std::mem::take(&mut self.nodes) { self.plugins.close(&node_instance(&node.id)); }
@@ -405,7 +425,7 @@ impl Workbench {
         // v2: an empty board is left as it is ("the board is already empty").
         if self.board.panels.is_empty() && self.nodes.is_empty() {
             self.console_report = ("the board is already empty".into(), "idle");
-            return Ok(json!({"replaced": false, "waiting_for": []}));
+            return Ok(json!({"board": self.board.number, "replaced": false, "waiting_for": []}));
         }
         self.replace_board(Loaded { nodes: Vec::new(), panels: Vec::new(), notes: Vec::new(), path: None, renamed: BTreeMap::new() }, "board cleared",
             stop_running, "Clearing the board needs stop_running=true while Logic is active", host)
@@ -529,9 +549,14 @@ impl Workbench {
         None
     }
 
-    pub(crate) fn publish_panel_outputs(&mut self, panel: &str, outputs: &Value) -> Result<Value, String> {
+    pub(crate) fn publish_panel_outputs(&mut self, panel: &str, outputs: &Value, host: &dyn Host) -> Result<Value, String> {
         let outputs = outputs.as_object().ok_or("outputs is an object of output name -> true/false")?;
         if outputs.values().any(|value| !value.is_boolean()) { return Err("outputs is an object of output name -> true/false".into()); }
+        let makes = host.panels().into_iter().find(|content| content.panel == panel).map(|content| content.outputs).unwrap_or_default();
+        if let Some(unknown) = outputs.keys().find(|name| !makes.iter().any(|(made, _)| made == *name)) {
+            let makes: Vec<&str> = makes.iter().map(|(made, _)| made.as_str()).collect();
+            return Err(format!("{panel} makes no output {unknown:?}: it makes {}", if makes.is_empty() { "none yet".to_owned() } else { makes.join(", ") }));
+        }
         if let Some(task) = self.active_task() {
             let protected = self.task_protected_signals(task);
             if protected.iter().any(|signal| split_signal(signal).is_some_and(|(producer, _)| producer == panel)) {
@@ -545,17 +570,6 @@ impl Workbench {
         Ok(json!({"panel": panel, "published_outputs": published}))
     }
 
-    /// A panel's ROI/fit outputs (v2 `_panel_publisher_fields`): what its surface and fit can
-    /// publish, each with the board's switch (absent = on) and, while it is published, its signal's shape.
-    fn panel_outputs(&self, entry: &BoardPanel, content: Option<&crate::PanelContent>, signals: &[crate::SignalInfo]) -> Vec<Value> {
-        content.map(|content| content.outputs.as_slice()).unwrap_or_default().iter().map(|(name, label)| {
-            let signal = signal_key(&entry.panel, name);
-            let live = signals.iter().find(|info| info.name == signal);
-            json!({"name": name, "label": label, "signal": signal, "shape": live.map(|info| info.shape.clone()), "live": live.is_some(),
-                "published": entry.published_outputs.get(name) != Some(&Value::Bool(false))})
-        }).collect()
-    }
-
     pub(crate) fn board_state(&self, contents: &[crate::PanelContent], signals: &[crate::SignalInfo]) -> Value {
         let frozen: Map<String, Value> = contents.iter()
             .filter_map(|content| self.panel_frozen(&content.panel, &content.signal).map(|reason| (content.panel.clone(), json!(reason)))).collect();
@@ -566,14 +580,15 @@ impl Workbench {
                 "name": entry.title.clone().or_else(|| content.map(|content| self.signal_label(&content.signal))),
                 "interval_ms": entry.interval_ms, "overlay_signal": entry.overlay_signal,
                 "published_outputs": entry.published_outputs,
-                "outputs": self.panel_outputs(entry, content, signals),
-                // Setting's Signal and Overlay pickers (v2 keyed_choice): the trees they open.
-                crate::FORM: {"signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
+                // Setting's Signal and Overlay pickers (v2 keyed_choice), the trees they open; its publisher's switches.
+                crate::FORM: {"outputs": panel_outputs(&entry.panel, content.map_or(&[], |content| &content.outputs), &entry.published_outputs,
+                        |signal| signals.iter().find(|info| info.name == signal).map(|info| info.shape.clone())),
+                    "signal_tree": self.signal_tree(&entry.panel, content.map_or("", |content| content.signal.as_str()), signals, contents),
                     "overlay_tree": self.overlay_tree(&overlays, &entry.overlay_signal, signals)}})}).collect::<Vec<_>>(),
             "paused": self.board.paused, "selectors": self.board.selectors,
             "report": {"text": self.console_report.0, "severity": self.console_report.1},
             "active_task": self.active_task().map(|task| task.id.clone()), "frozen": frozen,
-            "pending_load": self.board.pending.as_ref().map(|(loaded, _)| loaded.path.clone())})
+            "pending_load": self.board.pending.as_ref().map(|(_, loaded, _)| loaded.path.clone())})
     }
 
     /// Read recipes off the owner turn: `name`'s with `parameters` (None: as written), or each one.
@@ -620,9 +635,9 @@ impl Workbench {
         let notes = loaded.notes.clone();
         let reply = self.replace_board(loaded, "layout loaded", false, "stop running logic before loading a board", host)?;
         let order: Vec<String> = followers.iter().copied().chain([entry]).map(str::to_owned).collect();
-        if start { self.board.recipe_start = Some((order.clone(), 0, origin.to_owned())); }
+        if start { self.board.recipe = Some(Recipe { order: order.clone(), asked: 0, origin: origin.to_owned(), ended: None }); }
         self.poll_recipe(host);
-        Ok(json!({"recipe": name, "replaced": reply["replaced"], "nodes": order, "notes": notes,
+        Ok(json!({"recipe": name, "board": reply["board"], "replaced": reply["replaced"], "nodes": order, "notes": notes,
             "result_panels": recipe["result_panels"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|saved| renamed.get(saved)).collect::<Vec<_>>()}))
     }
 
@@ -630,17 +645,13 @@ impl Workbench {
     /// them may start (v2: validated first, then started in order: each once the one before it has, or none after it).
     /// One of them that is taken away, or was asked and does not start, ends it.
     pub(crate) fn poll_recipe(&mut self, host: &mut dyn Host) {
-        let Some((order, asked, origin)) = self.board.recipe_start.clone() else { return };
+        let Some(Recipe { order, asked, origin, .. }) = self.board.recipe.clone().filter(|recipe| recipe.ended.is_none() && recipe.asked < recipe.order.len()) else { return };
         let ended = order.iter().enumerate().find_map(|(index, id)| match self.node(id) {
             None => Some((id.as_str(), "it was removed")),
             Some(node) if index < asked && !node.starting() && node.follow.is_none() => Some((node.name.as_str(), node.error.as_deref().unwrap_or("it was stopped"))),
             Some(_) => None,
         }).map(|(name, why)| format!("recipe: {name} did not start: {why}"));
-        if let Some(note) = ended {
-            self.board.recipe_start = None;
-            self.notes.push(note);
-            return;
-        }
+        if let Some(why) = ended { return self.end_recipe(why); }
         let nodes: Vec<&Node> = order.iter().filter_map(|id| self.node(id)).collect();
         if nodes[..asked].iter().any(|node| node.starting()) { return; }
         if asked == 0 {
@@ -648,17 +659,15 @@ impl Workbench {
             let issues: Vec<(&str, Vec<String>)> = nodes.iter().map(|node| (node.name.as_str(), self.issues(node, &signals, host))).collect();
             if issues.iter().flat_map(|(_, issues)| issues).any(|issue| crate::logic::waiting(issue)) { return; }
             let invalid: Vec<String> = issues.iter().filter_map(|(name, issues)| issues.first().map(|issue| format!("{name}: {issue}"))).collect();
-            if !invalid.is_empty() {
-                self.board.recipe_start = None;
-                self.notes.push(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; ")));
-                return;
-            }
+            if !invalid.is_empty() { return self.end_recipe(format!("recipe: inputs are not valid, nothing started -- {}", invalid.join("; "))); }
         }
-        self.board.recipe_start = (asked + 1 < order.len()).then(|| (order.clone(), asked + 1, origin.clone()));
-        if let Err(error) = self.start_node(&order[asked], None, &origin, None, host) {
-            self.board.recipe_start = None;
-            self.notes.push(format!("recipe: {}: {error}", order[asked]));
-        }
+        if let Some(recipe) = &mut self.board.recipe { recipe.asked += 1; }
+        if let Err(error) = self.start_node(&order[asked], None, &origin, None, host) { self.end_recipe(format!("recipe: {}: {error}", order[asked])); }
+    }
+
+    fn end_recipe(&mut self, why: String) {
+        if let Some(recipe) = &mut self.board.recipe { recipe.ended = Some(why.clone()); }
+        self.notes.push(why);
     }
 }
 

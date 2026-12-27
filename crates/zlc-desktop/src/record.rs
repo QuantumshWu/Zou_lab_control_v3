@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use zlc_core::units::{DEFAULT_UNITS, Number, format_reading};
+use zlc_workbench::split_signal;
 
-const PREFIX: &str = "@logic/";
 const DEVICE_RECORD_FIELDS: [&str; 5] = ["named_devices", "device_snapshots", "actual_devices", "device_settings", "apparatus"];
 /// The scope a bench entry is listed under on the Devices tab.
 const BENCH: &str = "Before acquisition";
@@ -39,13 +39,6 @@ fn distinct_runs(nodes: &[Node]) -> impl Iterator<Item = &Node> {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("") }
-
-/// `split_signal_key`: (producer, output) of `@logic/<producer>/<output>`.
-fn split_signal(signal: &str) -> Option<(&str, &str)> {
-    let rest = signal.strip_prefix(PREFIX)?;
-    let (owner, output) = rest.rsplit_once('/')?;
-    (!owner.is_empty() && !output.is_empty()).then_some((owner, output))
-}
 
 fn signal_name(signal: &str) -> String { split_signal(signal).map_or(signal, |(_, output)| output).to_owned() }
 

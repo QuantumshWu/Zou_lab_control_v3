@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Point review window</title>
+<link rel="stylesheet" href="../style.css">
+<div id="stage"></div>
+<pre id="result">pending</pre>
+<script type="module">
+import { reviewWindow } from '../dist/views/point_review.js';
+const assert=(value,message)=>{if(!value)throw Error(message)};
+const equal=(actual,expected,message)=>assert(JSON.stringify(actual)===JSON.stringify(expected),`${message}: ${JSON.stringify(actual)}`);
+const checks=[], sent=[];
+const check=(name,test)=>{test();checks.push(name)};
+const request={request:'calibration#1:7',kind:'point-selection',title:'Review sites',message:'Exclude unwanted sites.',
+  payload:{output_name:'site_review',points:[['site_0','1',10.5,20.25],['site_1','2',30,40]],confirm_label:'Continue calibration'}};
+const row=asks=>({node_id:'calibration',name:'Calibration',run:{run:'calibration#1',state:'running',request:asks}});
+const ctx={transport:{send:command=>{sent.push(command);return sent.length}},latest:{},show(){}};
+try {
+  const view=reviewWindow({views:new Map()},'calibration')(ctx);
+  document.getElementById('stage').append(view.root);
+  const tell=asks=>{ctx.latest={logic:[row(asks)]};view.update(ctx.latest)};
+  const boxes=()=>[...view.root.querySelectorAll('.point-list > *')];
+  const press=words=>[...view.root.querySelectorAll('.point-review-actions button')].find(button=>button.textContent===words).click();
+  check('the points the run asks about are listed, each kept',()=>{
+    tell(request);
+    equal(boxes().map(box=>box.textContent),['1  ·  (10.50, 20.25)','2  ·  (30.00, 40.00)'],'the list');
+    equal(sent,[],'nothing is asked of the host: it opened the window');
+  });
+  check('Continue answers the run with the points taken out',()=>{
+    boxes()[0].click();
+    equal(sent.pop(),{action:'point_review_state',panel:'review-calibration',excluded:['site_0'],selected:[]},'the picture marks it');
+    press('Continue calibration');
+    equal(sent,[{action:'answer_request',node:'calibration',request:'calibration#1:7',response:{excluded_point_ids:['site_0']}}],'the answer');
+  });
+  check('answered, it asks for nothing more: the host closes it',()=>{
+    tell(null);
+    equal(sent.length,1,'no command to close it');
+  });
+  document.getElementById('result').textContent=`PASS ${checks.length}\n${checks.join('\n')}`;
+} catch(error) { document.getElementById('result').textContent=`FAIL ${error.message}\n${error.stack}`; }
+</script>

@@ -150,7 +150,7 @@ impl SlmHost {
         let panel = panel_of(device, "target");
         let editor = self.editors.get(device).ok_or_else(|| format!("{device} has no open SLM Editor"))?;
         let axis = editor.panels.iter().find(|row| row["id"] == panel.as_str())
-            .and_then(|row| row["axes"].as_array()?.iter().find(|axis| axis["role"] == "image").cloned())
+            .and_then(|row| row[zlc_core::rows::FORM]["axes"].as_array()?.iter().find(|axis| axis["role"] == "image").cloned())
             .ok_or("The target is not drawn yet")?;
         let axis = axis_from_wire(&axis).map_err(|error| error_text(&error))?;
         let mut points = Vec::new();
@@ -158,8 +158,8 @@ impl SlmHost {
             let (Some(x), Some(y)) = (point[0].as_f64(), point[1].as_f64()) else { continue };
             if let Ok(at) = axis.canonical_from_normalized(x, y) { points.push(json!({"x": at.x, "y": at.y})); }
         }
-        Ok(json!({"id": command["id"], "action": format!("{device}__editor_paint"), "mode": command["mode"], "stroke": command["stroke"],
-                  "intensity": command["intensity"], "points": points}))
+        Ok(json!({"id": command["id"], "action": "device_command", "device": device, "command": "editor_paint",
+                  "arguments": {"mode": command["mode"], "stroke": command["stroke"], "intensity": command["intensity"], "points": points}}))
     }
 
     /// What the window's file action asks (v2 _choose): save or open, the offered name, the filter.

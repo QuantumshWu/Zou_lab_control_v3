@@ -4,8 +4,9 @@
 // where the next run's value comes from -- the Pulse default, a Scan slot,
 // an API caller or the Config file -- and opens the choice.
 import { EditableCombo, Segmented, SpinBox, assign, checked, confirm, drawBadges, element, hidePopup, isShown, setChecked, setText, setTitle, showPopup, switchButton } from "../fluent/index.js";
-/** v2 confirm_pulse_discard: the one question Open, Clear all and a recorded pulse ask before the draft goes. */
-export const confirmPulseDiscard = () => confirm("Unsaved Pulse", "Discard unsaved Pulse edits?", { confirmText: "Discard" });
+/** v2 confirm_pulse_discard: the one question Open, Clear all and a recorded pulse ask before the draft goes; Sync's
+ * comes from the editor, with what else it had to say. */
+export const confirmPulseDiscard = (text = "Discard unsaved Pulse edits?") => confirm("Unsaved Pulse", text, { confirmText: "Discard" });
 /** What a page last drew from: a state keeps the identity of every part that
  * did not change (transport.ts), so a page whose parts are the same objects
  * has nothing to redraw (a page switch or a strip edit redrew all six). */

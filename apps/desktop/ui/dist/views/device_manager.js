@@ -5,7 +5,7 @@
 // the one lifecycle command.  Control and Log open the device's own windows
 // (v2's "<role> control" and "<role> log@Zou lab"; a sequencer's control is
 // the Pulse Editor's window).  Every edit is a §4.2 command.
-import { ComboBox, Field, GroupBox, Menu, StatusStrip, command, element, elided, fieldKind, form, nameWords, note, ruledList, TabWidget, setChecked, setState, shareLabelColumn, statusDot, switchButton, } from "../fluent/index.js";
+import { ComboBox, Field, GroupBox, Menu, StatusStrip, command, element, elided, fieldKind, form, nameWords, note, ruledList, TabWidget, setChecked, setElided, setState, shareLabelColumn, statusDot, switchButton, } from "../fluent/index.js";
 import { queueStatus } from "../shell.js";
 /** v2's Loaded session: the devices the session holds (a closing one until it is gone). */
 const LOADED = new Set(["open", "disconnected", "closing"]);
@@ -183,6 +183,9 @@ export class DeviceManagerView {
     loaded = new GroupBox("Loaded session");
     loadedList = ruledList();
     loadedEmpty = note("No active installation", true);
+    clients;
+    clientsOperate;
+    clientsLast = elided("", "note");
     sharing;
     shareButton;
     shareAddress = element("input");
@@ -206,6 +209,11 @@ export class DeviceManagerView {
         this.discovered = new GroupBox("Discovered hardware", [this.scan.root]);
         this.discovered.body.append(this.discoveredList, this.discoveredEmpty);
         this.loaded.body.append(this.loadedList, this.loadedEmpty);
+        // AI clients: the operator's switch, shown as the program has it, and who last changed something.
+        this.clientsOperate = switchButton(on => ctx.transport.send({ action: "let_clients_operate", operate: on }, on ? "Letting AI clients operate…" : "Letting AI clients look only…"), "May operate");
+        this.clientsOperate.title = "On: AI clients may change the instrument, as you do. Off: they may only look at it.";
+        this.clients = new GroupBox("AI clients", [this.clientsOperate]);
+        this.clients.body.append(this.clientsLast);
         // v2's Browser sharing card: Start/Stop, the address to open, and every browser to Allow or Reject.
         this.shareButton = command("Start sharing", () => {
             const active = this.ctx.latest.share?.active;
@@ -222,7 +230,7 @@ export class DeviceManagerView {
         this.shareAddressRow.append(this.shareAddress, this.shareCopy.root);
         this.sharing.body.append(this.shareAddressRow, this.shareStatus, this.shareClients, note("Trusted LAN only. Approve each browser here.", true));
         // v2's column, in v2's order.
-        this.right.append(this.discovered.root, this.loaded.root, note("Control opens each loaded device in its own window; this window authors the device graph.", true), this.sharing.root);
+        this.right.append(this.discovered.root, this.loaded.root, note("Control opens each loaded device in its own window; this window authors the device graph.", true), this.clients.root, this.sharing.root);
         const columns = element("div", "config-columns");
         columns.append(this.left, this.right);
         const actions = element("div", "config-actions");
@@ -280,6 +288,7 @@ export class DeviceManagerView {
         this.updateFamilies(apparatus, draft, state);
         this.updateDiscovered(apparatus, draft);
         this.updateLoaded(devices, busy);
+        this.updateClients(this.ctx.latest.clients);
         this.updateSharing(this.ctx.latest.share);
         // One primary at a time: Save while the draft is unsaved, else the lifecycle.
         const action = apparatus?.action ?? null;
@@ -432,6 +441,15 @@ export class DeviceManagerView {
             return line;
         }));
         this.loadedEmpty.hidden = loaded.length > 0;
+    }
+    updateClients(clients) {
+        this.clients.root.hidden = !clients;
+        if (!clients)
+            return;
+        setChecked(this.clientsOperate, clients.operate);
+        const last = clients.last;
+        setElided(this.clientsLast, last ? [last.client, nameWords(last.command), last.of, last.at.slice(5, 16)].filter(Boolean).join(" · ")
+            : "None has changed anything since the program started.");
     }
     /** v2 set_sharing: the button says what it would do, the status counts, a row per browser. */
     updateSharing(share) {

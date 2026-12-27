@@ -24,7 +24,6 @@ mod native_input;
 mod outgoing;
 mod process;
 pub mod services;
-pub mod schema;
 pub mod wire;
 pub mod workers;
 
@@ -38,9 +37,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
+use zlc_core::dataset::DataBlock;
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
-    ReadMode, RunRecord, Runtime, RuntimeError, Start, Storage, Subscription};
+    ReadMode, RunRecord, Runtime, RuntimeError, Start, Starting, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
+use zlc_core::store::Snapshot;
 
 pub use blocks::{Lend, Registry};
 pub use descriptor::{Catalog, CommandDescriptor, FileParam, TypeDescriptor};
@@ -223,8 +224,6 @@ pub enum HostEvent {
     /// `run.fit`, `run.acquire` or `core` (a catalogue command, under the run's origin). Answer with
     /// `respond(ticket, ..)`; `lent` holds the blocks the request's arrays are on.
     Request { instance: String, run: String, ticket: u64, op: String, params: Value, origin: Origin, lent: Lent },
-    /// Plugin commands appeared or disappeared (MCP `tools/list_changed`).
-    CatalogChanged,
     /// An open device told the core a fact of its own (`device.notice`, outside any
     /// request: an SLM Editor's draft solved); `lent` holds its arrays' blocks.
     Notice { instance: String, name: String, value: Value, lent: Lent },
@@ -319,19 +318,6 @@ impl Lent {
     pub fn dataset(&self, dataset: &Value) -> Result<wire::Dataset, String> { wire::decode_dataset(dataset, &self.0) }
 }
 
-/// A plugin command as a catalogue entry (§8).
-#[derive(Clone, Debug)]
-pub struct PluginCommand {
-    /// Its tool name, `<instance>__<command>` (`zlc_core::control::tool_name`).
-    pub name: String,
-    pub instance: String,
-    pub command: String,
-    pub summary: String,
-    /// Only reads (offered to a read-only MCP client).
-    pub read_only: bool,
-    pub input_schema: Value,
-}
-
 /// What a node run is given at Start.
 #[derive(Clone)]
 pub struct RunRequest {
@@ -357,7 +343,35 @@ pub struct RunRequest {
     pub record_devices: bool,
 }
 
-struct OutputState { signal: Arc<str>, schema: Arc<DatasetSchema>, finite: bool, chunk: Option<Arc<DatasetSchema>> }
+impl RunRequest {
+    /// The signals it is to publish.
+    fn signals(&self) -> impl Iterator<Item = Arc<str>> + '_ { self.outputs.values().map(|signal| signal.as_str().into()) }
+}
+
+#[derive(Clone)]
+struct OutputState { signal: Arc<str>, schema: Arc<DatasetSchema>, storage: Storage, chunk: Option<Arc<DatasetSchema>> }
+
+impl OutputState {
+    /// The schema of the events of `entry`: the one last sent, else the one declared.
+    fn event_schema(&mut self, name: &str, entry: &Value) -> Result<Arc<DatasetSchema>, String> {
+        if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
+            self.chunk = Some(wire::schema_from_tree(tree).map_err(|error| format!("{name}: {error}"))?);
+        }
+        if self.storage == Storage::Finite && self.chunk.is_none() { return Err(format!("{name}: a finite event needs its chunk schema")); }
+        Ok(self.chunk.as_ref().unwrap_or(&self.schema).clone())
+    }
+
+    /// One event, as the Runtime takes it: of what is published whole each time, all of it.
+    fn input(&self, name: &str, ordinal: u64, data: Arc<DataBlock>, origin: Option<[usize; 2]>, shot_time: Option<f64>) -> Result<Input, String> {
+        let signal = self.signal.clone();
+        if self.storage != Storage::Snapshot { return Ok(Input::Event { signal, ordinal, data, origin, shot_time }); }
+        let rows = |schema: &DatasetSchema| [DomainRole::Repeat, DomainRole::Point].map(|role| schema.domain(role).size());
+        if origin.is_some_and(|origin| origin != [0, 0]) || rows(data.schema()) != rows(&self.schema) {
+            return Err(format!("{name}: its source publishes all of its dataset anew each time, and a part of what is made of that is not taken"));
+        }
+        Ok(Input::Dataset { signal, ordinal: Some(ordinal), snapshot: Snapshot::whole(data)? })
+    }
+}
 
 struct RunState {
     id: String,
@@ -366,6 +380,8 @@ struct RunState {
     /// The arguments of `devices` it only reads.
     reads: std::collections::BTreeSet<String>,
     signals: BTreeMap<String, String>,
+    /// Until it has a generation: it was started, and is to have one.
+    starting: Option<Starting>,
     generation: Option<Generation>,
     fed: Fed,
     outputs: HashMap<String, OutputState>,
@@ -392,6 +408,9 @@ struct Fed {
     /// The follower that hands over that signal's runs, and says how much of them the run has taken:
     /// a processor's, a core input's (a plugin takes from its own queue what it has yet to work on).
     follower: Option<FollowerTicket>,
+    /// Each thing it is given is a whole dataset in place of the one before (`Subscription::whole`), and
+    /// so is what it makes of it.
+    whole: bool,
     /// An exact input consumed by a core service, never encoded for Python.
     core_input: Option<Arc<Mutex<ExactInput>>>,
 }
@@ -451,14 +470,18 @@ struct State {
     requests: HashMap<u64, Asked>,
     next_ticket: u64,
     closed: bool,
-    /// The processors that follow their source, each by the number of the order it was last given
-    /// ([`PluginHost::follow`]): that order's own thread carries it out (`rounds`) for as long as it stands here.
-    orders: HashMap<String, u64>,
+    /// The processors that follow their source, each by the order it was last given ([`PluginHost::follow`]): that
+    /// order's own thread carries it out (`rounds`) for as long as it stands here.
+    orders: HashMap<String, Order>,
     /// The run an instance was last in whose end the application has not been told yet (`Inner::told`).
     untold: HashMap<String, String>,
     /// What the operator calls each node, until it is closed.
     names: HashMap<String, String>,
 }
+
+/// A processor's order to follow its source: its number, and what hands it that one's runs, which ends with it.
+struct Order { number: u64, runs: Arc<Follower> }
+impl Drop for Order { fn drop(&mut self) { self.runs.end(); } }
 
 /// A plugin request the application has yet to answer: the process and request id the answer
 /// goes to, and the instance that asked (a run's, or a draft query's).
@@ -480,7 +503,7 @@ impl State {
     }
 
     /// Whether `instance` still follows its source by `order`.
-    fn follows(&self, instance: &str, order: u64) -> bool { self.orders.get(instance) == Some(&order) }
+    fn follows(&self, instance: &str, order: u64) -> bool { self.orders.get(instance).is_some_and(|held| held.number == order) }
 
     /// Take the run `instance` has built already for `order`, if it is still there.
     fn take_prepared(&mut self, instance: &str, order: u64) -> Option<String> { self.instances.get_mut(instance)?.prepared.remove(&order) }
@@ -490,7 +513,7 @@ impl State {
 struct InputSpec { name: String, bundle: bool }
 
 /// A dataset input's source signal, run after run, each from its first event (§5).
-struct Following { runs: Follower, standing: Option<Source>, input: Arc<InputSpec> }
+struct Following { runs: Arc<Follower>, standing: Option<Source>, input: Arc<InputSpec> }
 
 impl Following {
     /// Its source's next run, the one that stood first, as soon as it has begun; None at the timeout.
@@ -509,19 +532,20 @@ struct Source { feed: Feed, generation: GenerationId, follower: FollowerTicket, 
 
 /// Its events as they come, or the whole datasets of a finite run that had sealed
 /// when it was asked for (v2's frozen processor evaluated the dataset as it finished).
-enum Feed { Live(Subscription), Whole(Vec<Read>) }
+enum Feed { Live(Subscription), Sealed(Vec<Read>) }
 
 impl Source {
     /// How a processor's run over it is fed.
     fn fed(&self, signal: Option<&str>) -> Fed {
-        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))), follower: Some(self.follower), core_input: None }
+        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))), follower: Some(self.follower),
+            whole: matches!(&self.feed, Feed::Live(run) if run.whole()), core_input: None }
     }
 
     /// Whether it has anything to evaluate (None: not yet). A run that ended without an event has
     /// nothing; one that failed has its failure, which is its processor's to tell.
     fn begun(&self, timeout: Duration) -> Option<bool> {
         match &self.feed {
-            Feed::Whole(reads) => Some(!reads.is_empty()),
+            Feed::Sealed(reads) => Some(!reads.is_empty()),
             Feed::Live(run) => match run.ready(timeout) {
                 Ok(ready) => ready.then_some(true),
                 Err(RuntimeError::Sealed | RuntimeError::UnknownGeneration) => Some(false),
@@ -595,7 +619,7 @@ const OVERDUE_GRACE: Duration = Duration::from_secs(5);
 /// The key of the one plugin process every type shares unless it is `isolated`.
 const SHARED: &str = "plugins";
 
-/// An instance is named as its apparatus or board names it; only its commands' tool names are spelled for MCP.
+/// An instance is named as its apparatus or board names it.
 fn named(instance: &str) -> Result<(), CallError> {
     if instance.is_empty() { Err(CallError::new(ErrorKind::Invalid, "An instance needs a name")) } else { Ok(()) }
 }
@@ -973,7 +997,7 @@ impl PluginHost {
         self.inner.call(instance, "spi", json!({"method": method, "args": args, "kwargs": kwargs}), deadline)
     }
 
-    /// Any instance operation (`fields`, `tune`, `values`, `query`, `configure`, `reconnect`).
+    /// Any instance operation (`fields`, `tune`, `values`, `command`, `query`, `configure`, `reconnect`).
     pub fn call(&self, instance: &str, op: &str, params: Value, deadline: Duration) -> Result<Reply, CallError> {
         let _request = if op == "reconnect" { self.admit_reconnect(instance)? } else { self.admit_local(instance, false)? };
         // What the core asks of a plugin instance: the operation and, for a device method, which.
@@ -1007,24 +1031,6 @@ impl PluginHost {
         }
     }
 
-    /// The catalogue entries of every open instance's commands.
-    pub fn commands(&self) -> Vec<PluginCommand> {
-        let state = self.inner.state.lock().unwrap();
-        state.instances.iter().flat_map(|(instance, entry)| entry.descriptor.commands.iter().map(move |command| PluginCommand {
-            name: zlc_core::control::tool_name(instance, &command.name), instance: instance.clone(), command: command.name.clone(),
-            summary: command.summary.clone(), read_only: command.read_only,
-            input_schema: command.input_schema.clone() })).collect()
-    }
-
-    /// Run one plugin command: its schema first.
-    pub fn command(&self, name: &str, params: &Value) -> Result<Reply, CallError> {
-        let command = self.commands().into_iter().find(|command| command.name == name)
-            .ok_or_else(|| CallError::new(ErrorKind::UnknownOp, format!("No plugin command {name}")))?;
-        schema::validate(params, &command.input_schema).map_err(|error| CallError::new(ErrorKind::Invalid, error))?;
-        let _request = self.admit_local(&command.instance, false)?;
-        self.inner.call(&command.instance, "command", json!({"name": command.command, "params": params}), CALL_DEADLINE)
-    }
-
     /// A processor follows `request.source_signal` from now on: for every run of it that publishes, the
     /// one that stands now first, the host starts one of `instance` ([`HostEvent::Followed`], with the
     /// number answered here), which reads its source's from the first event however late it comes to it.
@@ -1036,36 +1042,40 @@ impl PluginHost {
         let descriptor = inner.node_type(instance)?;
         if !descriptor.is_processor() { return Err(CallError::new(ErrorKind::Invalid, format!("{instance} is not a processor, which alone follows a source"))); }
         let following = inner.follow_source(descriptor.active_input(&request.values), request.source_signal.as_deref(), Start::Replay)?;
+        following.runs.makes(request.signals());
+        // One of the run that stands is started with the order, where that has anything.
+        let starting = following.standing.as_ref().is_some_and(|source| source.begun(Duration::ZERO) == Some(true)).then(|| self.starting(&request));
         let order = inner.state.lock().unwrap().ticket();
-        self.redirect(instance, Some((order, request.prepared.take())))?;
+        self.redirect(instance, Some((Order { number: order, runs: following.runs.clone() }, request.prepared.take())))?;
         let (weak, name) = (Arc::downgrade(inner), instance.to_owned());
-        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following));
+        let spawned = std::thread::Builder::new().name(format!("zlc-follow-{instance}")).spawn(move || rounds(&weak, &name, order, request, following, starting));
         if let Err(error) = spawned { self.unfollow(instance); return Err(CallError::from(error.to_string())); }
         Ok(order)
     }
 
-    /// It no longer follows: the run it is in is asked to stop, and none begins after it.
+    /// It no longer follows: the run it is in is asked to stop, none begins after it, and none is owed.
     pub fn unfollow(&self, instance: &str) { let _ = self.redirect(instance, None); }
 
     /// Give `instance` this order in place of the one it had, with the run it has built already for it, and ask
     /// the run it is in to stop, in one step: no run of the old order begins after it. Told without waiting for
     /// the plugin's channel.
-    fn redirect(&self, instance: &str, order: Option<(u64, Option<String>)>) -> Result<(), CallError> {
-        let stopping = {
+    fn redirect(&self, instance: &str, order: Option<(Order, Option<String>)>) -> Result<(), CallError> {
+        let (gone, stopping) = {
             let mut state = self.inner.state.lock().unwrap();
-            match order {
+            let gone = match order {
                 Some(_) if state.closed => return Err(CallError::lost("the plugin host is closed")),
                 Some((order, prepared)) => {
-                    if let (Some(run), Some(entry)) = (prepared, state.instances.get_mut(instance)) { entry.prepared.insert(order, run); }
-                    state.orders.insert(instance.to_owned(), order);
+                    if let (Some(run), Some(entry)) = (prepared, state.instances.get_mut(instance)) { entry.prepared.insert(order.number, run); }
+                    state.orders.insert(instance.to_owned(), order)
                 }
-                None => { state.orders.remove(instance); }
-            }
-            state.instances.get_mut(instance).and_then(|entry| {
+                None => state.orders.remove(instance),
+            };
+            (gone, state.instances.get_mut(instance).and_then(|entry| {
                 let (process, run) = (entry.serving.process()?.clone(), entry.run.as_mut()?);
                 run.ask_stop().then(|| (process, run.id.clone()))
-            })
+            }))
         };
+        drop(gone);
         self.inner.settled.notify_all();
         if let Some((process, run)) = stopping { process.post(&stop_event(instance, &run), |_| {}); }
         Ok(())
@@ -1074,9 +1084,14 @@ impl PluginHost {
     /// The current operator name; run.begin freezes it into that run's record.
     pub fn set_node_name(&self, instance: &str, name: &str) { self.inner.state.lock().unwrap().names.insert(instance.to_owned(), name.to_owned()); }
 
+    /// A run of this request is started: from now on what stands of its signals is of the run before
+    /// (`Runtime::starting`). To be held until `start_run`, which says so itself, has returned.
+    pub fn starting(&self, request: &RunRequest) -> Starting { self.inner.runtime.starting(request.signals()) }
+
     /// Start one run of a node instance, claiming its devices; returns the run id.
     pub fn start_run(&self, instance: &str, request: RunRequest) -> Result<String, CallError> {
         let inner = &self.inner;
+        let starting = self.starting(&request);
         let descriptor = inner.node_type(instance)?;
         let input = descriptor.active_input(&request.values);
         let signal = request.source_signal.as_deref();
@@ -1102,7 +1117,7 @@ impl PluginHost {
             if core { fed.follower = Some(taken.ticket()); fed.core_input = Some(Arc::new(Mutex::new(taken))); } else { exact = Some(taken); }
         }
         let run = uuid::Uuid::new_v4().to_string();
-        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, fed, true)?;
+        let (process, devices) = Inner::enter(&mut inner.state.lock().unwrap(), instance, &run, &request, starting, fed, true)?;
         if let Err(error) = inner.start(instance, &run, &process, devices, &request) {
             // The refusal says its end.
             if let Some(ended) = inner.end_run(instance, &run, "failed", &json!({"error": error.message})) { inner.told(instance, &ended.run); }
@@ -1396,7 +1411,6 @@ impl Inner {
                     local_requests: Arc::default(), run: None, prepared: HashMap::new() });
         }
         self.settled.notify_all();
-        if !descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
         Ok(())
     }
 
@@ -1406,12 +1420,13 @@ impl Inner {
         if let Some(process) = process { process.post(&json!({"t": "evt", "op": "release", "p": {"blocks": names}}), |_| {}); }
     }
 
-    /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all and
-    /// its commands the catalogue with it; the run it was in has failed. That run is what this answers: its end is
-    /// told (`run_lost`) once its instance's own has been. None: the instance had left already, and who took it out
-    /// tells of it. `lets_go`: its process still holds it, and is to have let it go by then; no Open of it comes in between.
+    /// `instance`, as process `pid` serves it (0: another core), leaves the host for `why`, its outputs Stop all with it;
+    /// the run it was in has failed. That run is what this answers: its end is told (`run_lost`) once its instance's own
+    /// has been. None: the instance had left already, and who took it out tells of it. `lets_go`: its process still
+    /// holds it, and is to have let it go by then; no Open of it comes in between.
     fn forget(&self, instance: &str, pid: u32, why: &str, lets_go: Option<Instant>) -> Option<Option<Ended>> {
-        let (entry, run) = {
+        // What it held is let go with the state free again.
+        let (_entry, run) = {
             // A run its source began is told of first (`rounds`), then its end.
             let mut state = self.settled.wait_while(self.state.lock().unwrap(), |state| state.instances.get(instance)
                 .and_then(|entry| entry.run.as_ref()).is_some_and(|run| !run.announced)).unwrap();
@@ -1422,9 +1437,7 @@ impl Inner {
             for output in &entry.descriptor.physical_outputs { self.safe.unregister(&format!("{instance}/{}", output.name)); }
             (entry, run)
         };
-        let ended = run.map(|run| self.end(run, "failed", &json!({"error": why})));
-        if !entry.descriptor.commands.is_empty() { (self.events)(HostEvent::CatalogChanged); }
-        Some(ended)
+        Some(run.map(|run| self.end(run, "failed", &json!({"error": why}))))
     }
 
     /// Tell the end of the run an instance was in when it left for `why` (`forget`), if it was in one.
@@ -1757,28 +1770,30 @@ impl Inner {
         for output in params["outputs"].as_array().ok_or_else(|| CallError::new(ErrorKind::Invalid, "run.begin needs outputs"))? {
             let name = output["name"].as_str().ok_or_else(|| CallError::new(ErrorKind::Invalid, "an output needs a name"))?;
             let schema = wire::schema_from_tree(&output["schema"]).map_err(|error| CallError::new(ErrorKind::Invalid, format!("{name}: {error}")))?;
-            let finite = match output["storage"].as_str() {
-                Some("latest") => false, Some("finite") => true,
+            let storage = match output["storage"].as_str() {
+                Some("latest") => Storage::Latest, Some("finite") => Storage::Finite,
                 other => return Err(CallError::new(ErrorKind::Invalid, format!("{name}: unknown storage {other:?}"))),
             };
-            declarations.push((name.to_owned(), schema, finite));
+            declarations.push((name.to_owned(), schema, storage));
         }
         self.begin_outputs(params, declarations)
     }
 
     /// One declaration path for plugin-created and core-created schemas. Native
     /// services do not serialize a schema merely to decode it back in this process.
-    fn begin_outputs(&self, params: &Value, declarations: Vec<(String, Arc<DatasetSchema>, bool)>) -> Result<Value, CallError> {
+    fn begin_outputs(&self, params: &Value, declarations: Vec<(String, Arc<DatasetSchema>, Storage)>) -> Result<Value, CallError> {
         let instance = params["instance"].as_str().unwrap_or("").to_owned();
         let mut outputs = HashMap::new();
         let mut state = self.state.lock().unwrap();
         let display_name = state.names.get(&instance).cloned().unwrap_or_else(|| public_instance(&instance).to_owned());
         let run = Self::run_of(&mut state, params)?;
         if run.generation.is_some() { return Err(CallError::new(ErrorKind::Refused, "this run already declared its outputs")); }
-        let declarations = declarations.into_iter().map(|(name, schema, finite)| {
+        let whole = run.fed.whole;
+        let declarations = declarations.into_iter().map(|(name, schema, storage)| {
+            let storage = if whole { Storage::Snapshot } else { storage };
             let signal: Arc<str> = run.signals.get(&name).cloned().unwrap_or_else(|| format!("{}/{name}", public_instance(&instance))).into();
-            outputs.insert(name, OutputState { signal: signal.clone(), schema: schema.clone(), finite, chunk: None });
-            Declaration { signal, schema, storage: if finite { Storage::Finite } else { Storage::Latest } }
+            outputs.insert(name, OutputState { signal: signal.clone(), schema: schema.clone(), storage, chunk: None });
+            Declaration { signal, schema, storage }
         }).collect();
         // Scientific facts belong to the plugin; identity and the name at declaration belong to the host,
         // and the acquisition state to the core: plugin-authored `apparatus` is not authoritative.
@@ -1797,6 +1812,7 @@ impl Inner {
         }.map_err(|error| CallError::from(error.to_string()))?;
         let id = generation.id().as_uuid().to_string();
         run.generation = Some(generation);
+        run.starting = None;
         run.outputs = outputs;
         Ok(json!({"generation": id}))
     }
@@ -1816,12 +1832,7 @@ impl Inner {
             for entry in params["inputs"].as_array().ok_or_else(|| invalid("run.commit needs inputs".into()))? {
                 let name = entry["output"].as_str().unwrap_or("");
                 let output = run.outputs.get_mut(name).ok_or_else(|| invalid(format!("{name} was not declared at run.begin")))?;
-                if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
-                    output.chunk = Some(wire::schema_from_tree(tree).map_err(|error| invalid(format!("{name}: {error}")))?);
-                }
-                let schema = if output.finite {
-                    output.chunk.clone().ok_or_else(|| invalid(format!("{name}: a finite event needs its chunk schema")))?
-                } else { output.chunk.clone().unwrap_or_else(|| output.schema.clone()) };
+                let schema = output.event_schema(name, entry).map_err(invalid)?;
                 let data = wire::decode_block(&entry["data"], schema, lends).map_err(|error| invalid(format!("{name}: {error}")))?;
                 let ordinal = entry["ordinal"].as_u64().ok_or_else(|| invalid(format!("{name}: an event needs its ordinal")))?;
                 let origin = match &entry["origin"] {
@@ -1834,7 +1845,7 @@ impl Inner {
                     value => Some(value.as_f64().ok_or_else(|| invalid(format!("{name}: a shot time is a number of seconds")))?),
                 };
                 names.insert(output.signal.clone(), name.to_owned());
-                inputs.push(Input::Event { signal: output.signal.clone(), ordinal, data, origin, shot_time });
+                inputs.push(output.input(name, ordinal, data, origin, shot_time).map_err(invalid)?);
             }
             (generation, inputs, parents)
         };
@@ -1884,19 +1895,14 @@ impl Inner {
             for entry in entries {
                 let name = entry["output"].as_str().unwrap_or("");
                 let output = run.outputs.get_mut(name).ok_or_else(|| invalid(format!("{name} was not declared at run.begin")))?;
-                if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
-                    output.chunk = Some(wire::schema_from_tree(tree).map_err(|error| invalid(format!("{name}: {error}")))?);
-                }
-                let schema = if output.finite {
-                    output.chunk.clone().ok_or_else(|| invalid(format!("{name}: a finite event needs its chunk schema")))?
-                } else { output.chunk.clone().unwrap_or_else(|| output.schema.clone()) };
+                let schema = output.event_schema(name, entry).map_err(invalid)?;
                 let blocks = wire::decode_events(&entry["data"], &schema, count, lends).map_err(|error| invalid(format!("{name}: {error}")))?;
-                outputs.push((name.to_owned(), output.signal.clone(), blocks));
+                outputs.push((name.to_owned(), output.clone(), blocks));
             }
             (generation, outputs)
         };
         let mut blocks: Vec<_> = outputs.iter().map(|(.., blocks)| blocks.iter()).collect();
-        let bundles: Vec<Bundle> = (0..count).map(|index| {
+        let bundles = (0..count).map(|index| {
             let mut metadata = serde_json::Map::new();
             // An event with nothing to record has no record.
             if let Some(record) = records.map(|records| &records[index]).filter(|record| record.as_object().is_some_and(|fields| !fields.is_empty())) {
@@ -1906,13 +1912,11 @@ impl Inner {
             if let Some(time) = time {
                 metadata.insert("shot_time_seconds".into(), Value::Object(outputs.iter().map(|(name, ..)| (name.clone(), json!(time))).collect()));
             }
-            let inputs = outputs.iter().zip(&mut blocks).map(|((_, signal, _), blocks)| Input::Event {
-                signal: signal.clone(), ordinal: ordinals.as_slice()[index], data: blocks.next().expect("one block per event").clone(),
-                origin: origins.as_ref().map(|origins| [origins.as_slice()[2 * index] as usize, origins.as_slice()[2 * index + 1] as usize]),
-                shot_time: time,
-            }).collect();
-            Bundle { inputs, metadata: Value::Object(metadata), parents: Vec::new() }
-        }).collect();
+            let origin = origins.as_ref().map(|origins| [origins.as_slice()[2 * index] as usize, origins.as_slice()[2 * index + 1] as usize]);
+            let inputs = outputs.iter().zip(&mut blocks).map(|((name, output, _), blocks)|
+                output.input(name, ordinals.as_slice()[index], blocks.next().expect("one block per event").clone(), origin, time)).collect::<Result<_, _>>()?;
+            Ok(Bundle { inputs, metadata: Value::Object(metadata), parents: Vec::new() })
+        }).collect::<Result<Vec<_>, String>>().map_err(invalid)?;
         let producer = format!("run.commit_events of {}", generation.owner());
         for bundle in &bundles { zlc_core::record_fields::admit(&producer, &bundle.metadata).map_err(invalid)?; }
         self.runtime.commit_events(&generation, &bundles)
@@ -1935,9 +1939,7 @@ impl Inner {
             .ok_or_else(|| invalid(format!("{signal} is not a Runtime signal")))?;
         let generation = description.generation.clone();
         let read = match params["mode"].as_str().unwrap_or("event") {
-            // A dataset publication (a Fit or ROI over a finite run) is its own event.
-            "event" => self.runtime.read_latest(&generation, signal).and_then(|event|
-                if event.data().is_none() && event.canonical().is_some() { Ok(Read::from_canonical(event)) } else { Read::from_event(event) }),
+            "event" => self.runtime.read_latest(&generation, signal).map(Read::from_event),
             "dataset" => self.runtime.read_views(&[(generation, signal.into(), None)]).remove(0),
             "window" => {
                 let width = params["width"].as_u64().filter(|width| *width > 0).ok_or_else(|| invalid("a window read needs a width".into()))? as usize;
@@ -2096,18 +2098,18 @@ impl Inner {
         let failed = |error: RuntimeError| CallError::from(format!("{signal}: {error}"));
         let bundle = input["select_bundle"] == true;
         let (policy, start) = if input["delivery"] == "latest" { (DeliveryPolicy::Latest, Start::Current) } else { (DeliveryPolicy::Follow, start) };
-        let runs = self.runtime.follow(signal, bundle, ReadMode::Event, policy, start).map_err(failed)?;
+        let runs = Arc::new(self.runtime.follow(signal, bundle, ReadMode::Event, policy, start).map_err(failed)?);
         let input = Arc::new(InputSpec { name: input["name"].as_str().unwrap_or("source").to_owned(), bundle });
         let mut following = Following { runs, standing: None, input };
         following.standing = following.next(Duration::ZERO).map_err(failed)?;
-        // Sealed, a finite run and a Snapshot (a saved Figure's dataset, one complete state) are one whole dataset.
+        // Sealed, a finite run is one whole dataset.
         if let Some(standing) = &mut following.standing {
             let members: Vec<_> = self.runtime.signals().into_iter()
                 .filter(|item| item.generation.id() == standing.generation && (bundle || item.signal.as_ref() == signal)).collect();
-            if members.iter().any(|item| item.signal.as_ref() == signal && item.sealed && (item.finite || !item.history_capable)) {
+            if members.iter().any(|item| item.signal.as_ref() == signal && item.sealed && item.finite) {
                 let views: Vec<_> = members.into_iter().filter(|item| item.published).map(|item| (item.generation, item.signal, None)).collect();
                 match self.runtime.read_views(&views).into_iter().collect() {
-                    Ok(reads) => standing.feed = Feed::Whole(reads),
+                    Ok(reads) => standing.feed = Feed::Sealed(reads),
                     // Gone this moment: what was kept of it says so after its events.
                     Err(RuntimeError::UnknownGeneration) => {}
                     Err(error) => return Err(failed(error)),
@@ -2127,7 +2129,7 @@ impl Inner {
 
     /// Admit `run` as the one `instance` is in, with the devices it claims, all under one lock: the process to
     /// start it in (`start`) and what that is told of its devices. `announced`: the application knows of it.
-    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, fed: Fed, announced: bool) -> Result<(Arc<PluginProcess>, Value), CallError> {
+    fn enter(state: &mut State, instance: &str, run: &str, request: &RunRequest, starting: Starting, fed: Fed, announced: bool) -> Result<(Arc<PluginProcess>, Value), CallError> {
         let entry = state.instances.get(instance).ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not open")))?;
         if entry.run.is_some() { return Err(CallError::new(ErrorKind::Refused, format!("{instance} is already running"))); }
         let process = entry.serving.process().cloned().ok_or_else(|| CallError::new(ErrorKind::Invalid, format!("{instance} is not a node of this core")))?;
@@ -2148,7 +2150,7 @@ impl Inner {
             state.instances.get_mut(device).unwrap().claims.push((run.to_owned(), !request.shared.contains(argument)));
         }
         state.instances.get_mut(instance).unwrap().run = Some(RunState { id: run.to_owned(), origin: request.origin.clone(),
-            devices: request.devices.clone(), reads: request.reads.clone(), signals: request.outputs.clone(), generation: None, fed, outputs: HashMap::new(),
+            devices: request.devices.clone(), reads: request.reads.clone(), signals: request.outputs.clone(), starting: Some(starting), generation: None, fed, outputs: HashMap::new(),
             histories: Vec::new(), apparatus: None, stop: RunStop(Arc::default()), lifecycle: lifecycle::RunLifecycle::default(), resources: Default::default(), announced });
         state.untold.insert(instance.to_owned(), run.to_owned());
         Ok((process, Value::Object(devices)))
@@ -2206,8 +2208,8 @@ const FEED_SLICE: Duration = Duration::from_millis(250);
 /// A following processor's runs ([`PluginHost::follow`]), one for each run of its source that has anything to
 /// evaluate, in the order those began, for as long as its order stands. The core keeps each of its source's
 /// from the first event (`Runtime::follow`), so none is short however late the processor comes to it. What a
-/// run that failed left of its source's goes with it.
-fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following) {
+/// run that failed left of its source's goes with it. `first`: the one started with the order.
+fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunRequest, mut following: Following, mut first: Option<Starting>) {
     let mut next: Option<Source> = None;
     while let Some(inner) = weak.upgrade() {
         if !inner.state.lock().unwrap().follows(instance, order) { break; }
@@ -2226,7 +2228,8 @@ fn rounds(weak: &Weak<Inner>, instance: &str, order: u64, mut request: RunReques
                 && (state.untold.contains_key(instance) || state.instances.get(instance).is_none_or(|entry| entry.serving.gone()))).unwrap();
             if waited.timed_out() || !state.follows(instance, order) { continue; }
             request.prepared = state.take_prepared(instance, order);
-            Inner::enter(&mut state, instance, &run, &request, source.fed(request.source_signal.as_deref()), false)
+            let starting = first.take().unwrap_or_else(|| inner.runtime.starting(request.signals()));
+            Inner::enter(&mut state, instance, &run, &request, starting, source.fed(request.source_signal.as_deref()), false)
         };
         (inner.events)(HostEvent::Followed { instance: instance.to_owned(), order, run: run.clone() });
         if let Ok(run) = Inner::run_named(&mut inner.state.lock().unwrap(), instance, &run) { run.announced = true; }
@@ -2296,7 +2299,7 @@ fn deliver(weak: &Weak<Inner>, instance: &str, run: &str, process: &PluginProces
     let mut to = Feeder { weak, process, instance, run, refs: RunRefs::default() };
     let events = match &source.feed {
         Feed::Live(events) => events,
-        Feed::Whole(reads) => { if reads.is_empty() || to.data(&source.input, reads) { to.send("sealed", json!({})); } return; }
+        Feed::Sealed(reads) => { if reads.is_empty() || to.data(&source.input, reads) { to.send("sealed", json!({})); } return; }
     };
     while to.host().is_some() {
         // A run ends after every event it had: with its seal, or with another in its place.
@@ -2509,6 +2512,25 @@ mod tests {
         assert!(!host.requests_pending("rf"));
         host.take_back("rf");
         host.shutdown();
+    }
+
+    #[test]
+    fn of_what_is_published_whole_each_time_no_part_is_taken() {
+        use zlc_core::schema::{Axis, Coordinates, Domain, ValidityContract, ValueSchema};
+        let one = Domain::new(vec![1], vec![], vec![]).unwrap();
+        let block = |points: usize| {
+            let axis = Axis::new("point".into(), "point".into(), "coordinate".into(), Coordinates::Index { origin: 0, len: points }, None, None, None, None).unwrap();
+            let schema = DatasetSchema::new(one.clone(), Domain::dense(vec![points], vec![axis]).unwrap(), one.clone(),
+                ValueSchema::new(zlc_core::DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+            DataBlock::new(schema, zlc_core::OwnedBuffer::from_vec(vec![0.0; points]).into(), zlc_core::dataset::Validity::Uniform(true), None).unwrap()
+        };
+        let output = OutputState { signal: "node/out".into(), schema: block(3).schema().clone(), storage: Storage::Snapshot, chunk: None };
+        for origin in [None, Some([0, 0])] {
+            assert!(matches!(output.input("out", 5, block(3), origin, None), Ok(Input::Dataset { ordinal: Some(5), snapshot, .. }) if snapshot.holes() == 0));
+        }
+        for (points, origin) in [(1, [0, 0]), (3, [0, 1])] {
+            assert!(output.input("out", 5, block(points), Some(origin), None).is_err_and(|error| error.contains("a part of")));
+        }
     }
 
     #[test]

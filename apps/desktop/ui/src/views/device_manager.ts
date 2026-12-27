@@ -7,11 +7,11 @@
 // the Pulse Editor's window).  Every edit is a §4.2 command.
 import {
   ComboBox, Field, GroupBox, Menu, StatusStrip, command, element, elided, fieldKind, form, nameWords, note, ruledList,
-  TabWidget, setChecked, setState, shareLabelColumn, statusDot, switchButton, type Command as Button, type PathAsk, type Value,
+  TabWidget, setChecked, setElided, setState, shareLabelColumn, statusDot, switchButton, type Command as Button, type PathAsk, type Value,
 } from "../fluent/index.js";
 import type { State } from "../protocol.js";
 import { queueStatus, type View, type ViewContext } from "../shell.js";
-import type { Apparatus, DeviceRow, DeviceType, Share, WorkbenchControl } from "../workbench.js";
+import type { Apparatus, Clients, DeviceRow, DeviceType, Share, WorkbenchControl } from "../workbench.js";
 
 /** v2's Loaded session: the devices the session holds (a closing one until it is gone). */
 const LOADED = new Set(["open", "disconnected", "closing"]);
@@ -168,6 +168,9 @@ export class DeviceManagerView implements View {
   private loaded = new GroupBox("Loaded session");
   private loadedList = ruledList();
   private loadedEmpty = note("No active installation", true);
+  private clients: GroupBox;
+  private clientsOperate: HTMLButtonElement;
+  private clientsLast = elided("", "note");
   private sharing: GroupBox;
   private shareButton: Button;
   private shareAddress = element("input");
@@ -191,6 +194,12 @@ export class DeviceManagerView implements View {
     this.discovered = new GroupBox("Discovered hardware", [this.scan.root]);
     this.discovered.body.append(this.discoveredList, this.discoveredEmpty);
     this.loaded.body.append(this.loadedList, this.loadedEmpty);
+    // AI clients: the operator's switch, shown as the program has it, and who last changed something.
+    this.clientsOperate = switchButton(on => ctx.transport.send({ action: "let_clients_operate", operate: on },
+      on ? "Letting AI clients operate…" : "Letting AI clients look only…"), "May operate");
+    this.clientsOperate.title = "On: AI clients may change the instrument, as you do. Off: they may only look at it.";
+    this.clients = new GroupBox("AI clients", [this.clientsOperate]);
+    this.clients.body.append(this.clientsLast);
     // v2's Browser sharing card: Start/Stop, the address to open, and every browser to Allow or Reject.
     this.shareButton = command("Start sharing", () => {
       const active = (this.ctx.latest.share as Share | undefined)?.active;
@@ -208,7 +217,7 @@ export class DeviceManagerView implements View {
     this.sharing.body.append(this.shareAddressRow, this.shareStatus, this.shareClients, note("Trusted LAN only. Approve each browser here.", true));
     // v2's column, in v2's order.
     this.right.append(this.discovered.root, this.loaded.root,
-      note("Control opens each loaded device in its own window; this window authors the device graph.", true), this.sharing.root);
+      note("Control opens each loaded device in its own window; this window authors the device graph.", true), this.clients.root, this.sharing.root);
     const columns = element("div", "config-columns");
     columns.append(this.left, this.right);
     const actions = element("div", "config-actions");
@@ -267,6 +276,7 @@ export class DeviceManagerView implements View {
     this.updateFamilies(apparatus, draft, state);
     this.updateDiscovered(apparatus, draft);
     this.updateLoaded(devices, busy);
+    this.updateClients(this.ctx.latest.clients as Clients | undefined);
     this.updateSharing(this.ctx.latest.share as Share | undefined);
     // One primary at a time: Save while the draft is unsaved, else the lifecycle.
     const action = apparatus?.action ?? null;
@@ -398,6 +408,15 @@ export class DeviceManagerView implements View {
       return line;
     }));
     this.loadedEmpty.hidden = loaded.length > 0;
+  }
+
+  private updateClients(clients: Clients | undefined): void {
+    this.clients.root.hidden = !clients;
+    if (!clients) return;
+    setChecked(this.clientsOperate, clients.operate);
+    const last = clients.last;
+    setElided(this.clientsLast, last ? [last.client, nameWords(last.command), last.of, last.at.slice(5, 16)].filter(Boolean).join(" · ")
+      : "None has changed anything since the program started.");
   }
 
   /** v2 set_sharing: the button says what it would do, the status counts, a row per browser. */

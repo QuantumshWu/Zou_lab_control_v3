@@ -157,7 +157,7 @@ mod tests {
         let run = runtime.begin("test", vec![Declaration {signal:"signal".into(), schema, storage:Storage::Latest}], record).unwrap();
         runtime.commit(&run, &Bundle {inputs:vec![Input::Event {signal:"signal".into(),ordinal:0,data:block,origin:None,shot_time:None}],
             metadata:json!({}),parents:vec![]}).unwrap();
-        Read::from_event(runtime.read_latest(&run, "signal").unwrap()).unwrap()
+        Read::from_event(runtime.read_latest(&run, "signal").unwrap())
     }
 
     fn project(read: &Read, reduction: Reduction) -> PointMapData {

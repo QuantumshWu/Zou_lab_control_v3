@@ -10,12 +10,6 @@ use wry::{WebView, WebViewExtWindows};
 /// One composed RGBA8 front, shared (never copied) up to the WebView slot.
 pub use zlc_plot::session::RgbaFront as Front;
 
-/// Who else is shown what this window is (the desktop's browser sharing): told every picture.
-pub trait Watcher {
-    fn publish_front(&self, panel: &str, sequence: u64, front: &Front);
-    fn retain(&self, panels: &[String]);
-}
-
 struct Slot { buffer: ICoreWebView2SharedBuffer, ready: bool, borrowed: Option<u64>, closed: bool }
 struct Mapping {
     id: u64, panel: String, width: u32, height: u32,
@@ -30,8 +24,6 @@ pub struct Pixels {
     replacement: BTreeMap<String, (u64, Front)>,
     next_mapping: u64,
     failed: Option<String>,
-    /// Browsers watching (share.rs): told every state and every picture the window is.
-    share: Option<Box<dyn Watcher>>,
     /// What the page holds of the state (delta.rs).
     sent: std::cell::RefCell<crate::delta::Sent>,
 }
@@ -42,10 +34,8 @@ impl Pixels {
         let core = unsafe { webview.controller().CoreWebView2() }.and_then(|x| x.cast())
             .map_err(|e| format!("Shared pixel presentation: {e}"))?;
         Ok(Self { environment, core, mappings: BTreeMap::new(), current: BTreeMap::new(),
-            replacement: BTreeMap::new(), next_mapping: 1, failed: None, share: None, sent: Default::default() })
+            replacement: BTreeMap::new(), next_mapping: 1, failed: None, sent: Default::default() })
     }
-
-    pub fn set_share(&mut self, share: impl Watcher + 'static) { self.share = Some(Box::new(share)); }
 
     /// A message that is not a state (frames, mappings, errors), as it is.
     pub fn send(&self, value: &Value) -> Result<(), String> {
@@ -84,7 +74,6 @@ impl Pixels {
     }
 
     pub fn submit(&mut self, panel: String, sequence: u64, front: Front) -> Result<(), String> {
-        if let Some(share) = &self.share { share.publish_front(&panel, sequence, &front); }
         if let Some(error) = &self.failed { return Err(error.clone()); }
         let result = self.submit_inner(panel, sequence, front);
         if let Err(error) = &result { self.fail(error.clone()); }
@@ -221,7 +210,6 @@ impl Pixels {
     }
 
     pub fn retain_panels(&mut self, panels: &[String]) -> Result<(), String> {
-        if let Some(share) = &self.share { share.retain(panels); }
         self.replacement.retain(|key, _| panels.contains(key));
         let obsolete: Vec<_> = self.current.iter().filter(|(key,_)| !panels.contains(key)).map(|(key,id)| (key.clone(),*id)).collect();
         for (_key,id) in obsolete { self.retire(id)?; }

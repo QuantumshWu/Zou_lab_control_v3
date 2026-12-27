@@ -272,13 +272,13 @@ try {
    const t=setup();const asked=[];let answer;
    t.ctx.transport.lastError='';
    t.ctx.transport.request=(cmd,feedback)=>{asked.push(cmd);return new Promise(resolve=>{answer=resolve})};
-   const device={instance_id:'audit',role:'audit',type_id:'test',state:'open',form:{policy:{owners:[],risk_enabled:false}},fields:[fieldOf({name:'frequency',label:'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:''})],commands:['audit__home','audit__stop']};
+   const device={instance_id:'audit',role:'audit',type_id:'test',state:'open',form:{policy:{owners:[],risk_enabled:false}},fields:[fieldOf({name:'frequency',label:'Frequency',kind:'number',allow_none:true,step:1,minimum:0,maximum:1000,current:1,desired:1,current_text:'1',limits_text:'0–1000',live_write:true,editable:true,status:'Ready',severity:'idle',unit:''})],commands:['home','stop']};
    t.view.update(device);
    const buttons=()=>[...t.view.root.querySelectorAll('.device-actions button')];
    equal(buttons().map(b=>b.textContent),['Home','Stop'],'command buttons');
    t.type('2');await wait();equal(t.writes().length,1,'the move');
    assert(!buttons()[1].disabled,'Stop disabled while a write is in flight');
-   buttons()[1].click();equal(asked,[{action:'audit__stop'}],'Stop sent');
+   buttons()[1].click();equal(asked,[{action:'device_command',device:'audit',command:'stop'}],'Stop sent');
    answer('stop sent: READY from MOVING');await wait();
    assert(t.view.root.textContent.includes('Stop: stop sent: READY from MOVING'),'the answer is not shown');
    assert(t.calls.some(c=>c.action==='read_device'&&!c.unasked),'a command did not read the device again');
@@ -318,7 +318,7 @@ try {
  await check('a disconnected device keeps its rows as they stood, locked, and says why; back, they are free again',async()=>{
    const t=setup({live:false,fields:[{},{}]});t.ctx.transport.lastError='';
    const open={instance_id:'audit',role:'audit',type_id:'test',state:'open',error:null,form:{policy:{owners:[],reason:'No active Logic uses this device',risk_enabled:false}},
-     commands:['audit__home'],fields:t.view.device.fields};
+     commands:['home'],fields:t.view.device.fields};
    const why='Disconnected: Reconnect it in the Device Manager';
    const away={...open,state:'disconnected',error:'OSError: no such device',form:{policy:{...open.form.policy,reason:why}},
      fields:open.fields.map(field=>({...field,editable:false,reason:why,form:{...field.form,status:'Disconnected',severity:'warning'}}))};

@@ -48,6 +48,8 @@ pub struct Node {
     pub rechecked: u64,
     /// The current, else the last, run.
     pub run: Option<String>,
+    /// Counts the Starts of it that came to a run, or to following its source.
+    pub begun: u64,
     /// A refused Start or a failed run; cleared by the next draft change.
     pub error: Option<String>,
     pub follow: Option<Following>,
@@ -119,7 +121,7 @@ impl Node {
     /// catalogue's) until its own process answers its draft.
     pub(crate) fn new(id: String, name: String, type_id: String, draft: Draft, auto_preview: bool, descriptor: Option<&TypeDescriptor>) -> Self {
         let answers = descriptor.map(|item| item.node().answers.iter().map(|(query, answer)| (query.clone(), ((0, 0), Ok(answer.clone())))).collect()).unwrap_or_default();
-        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, run: None, error: None, follow: None,
+        Node { id, name, type_id, draft, auto_preview, revision: 1, check: 0, rechecked: 0, run: None, begun: 0, error: None, follow: None,
                pending: None, preparing: None, removing: false, preview_panels: BTreeMap::new(), instance: Instance::Opening, answers, asks: BTreeMap::new(), resources: Map::new(), resource_issues: Vec::new(),
                missing_artifacts: Vec::new(), reading: None, start_reading: None, start_read: None, start_after_check: None }
     }
@@ -307,9 +309,12 @@ pub(crate) const DEVICE_OPENING: &str = " is still opening";
 /// The files the draft names are being read (off the owner turn): a Start waits for them.
 pub(crate) const READING: &str = "Reading the files the draft names…";
 
+/// Whether an admission issue only says that the draft is still being checked.
+pub(crate) fn being_checked(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) }
+
 /// Whether an admission issue only means "not yet": Start waits it out (v2's start_camera
 /// opened the camera, then started).
-pub(crate) fn waiting(issue: &str) -> bool { issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN) || issue.ends_with(DEVICE_OPENING) }
+pub(crate) fn waiting(issue: &str) -> bool { being_checked(issue) || issue.ends_with(DEVICE_OPENING) }
 
 /// The paths an artifact input names, as written (a path, or claims of `{path, frames}`; a
 /// claim's empty path is one not chosen yet).
@@ -339,7 +344,8 @@ impl Workbench {
     fn node_mut(&mut self, id: &str) -> Result<&mut Node, String> { self.nodes.iter_mut().find(|node| node.id == id).ok_or_else(|| format!("No logic node {id:?}")) }
     pub(crate) fn run(&self, id: &str) -> Option<&Run> { self.runs.iter().find(|run| run.id == id) }
     pub(crate) fn run_mut(&mut self, id: &str) -> Option<&mut Run> { self.runs.iter_mut().find(|run| run.id == id) }
-    fn node_type(&self, type_id: &str) -> Result<TypeDescriptor, String> {
+    /// The type a node is made of, or why there is none.
+    pub fn node_type(&self, type_id: &str) -> Result<TypeDescriptor, String> {
         self.catalog.get(type_id).filter(|item| !item.is_device()).cloned().ok_or_else(|| format!("No logic node type {type_id:?} is installed"))
     }
 
@@ -365,18 +371,30 @@ impl Workbench {
         let (mut allowed, mut pending) = (BTreeSet::new(), vec![task.id.clone()]);
         while let Some(id) = pending.pop() {
             let Some(node) = self.node(&id).filter(|_| allowed.insert(id.clone())) else { continue };
-            let Some(descriptor) = self.catalog.get(&node.type_id) else { continue };
             let draft = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
-            let effective = fields::effective(&descriptor.parameters, &draft.values);
-            let acquisition = descriptor.node().acquisition_input.as_ref().filter(|field| descriptor.parameters.iter()
-                .find(|item| &item.name == *field).is_none_or(|item| fields::enabled(item, &effective)));
-            if let Some(chosen) = acquisition.and_then(|field| draft.values.get(field)).and_then(Value::as_str).filter(|chosen| !chosen.trim().is_empty()) {
-                pending.push(chosen.to_owned());
-            }
+            pending.extend(self.acquisition(node, draft).map(|(_, chosen)| chosen).filter(|chosen| !chosen.is_empty()).map(str::to_owned));
             pending.extend(self.producer(&draft.source_signal, host).filter(|other| self.is_processor(other)).map(|other| other.id.clone()));
         }
         allowed.remove(&task.id);
         allowed
+    }
+
+    /// The field by which a node of this type names the one that takes its shots, and the one `draft` names (none: "").
+    fn acquisition<'a>(&'a self, node: &Node, draft: &'a Draft) -> Option<(&'a fields::Field, &'a str)> {
+        let descriptor = self.catalog.get(&node.type_id)?;
+        let named = descriptor.node().acquisition_input.as_ref()?;
+        let field = descriptor.parameters.iter().find(|field| field.name == *named).filter(|field| fields::enabled(field, &fields::effective(&descriptor.parameters, &draft.values)))?;
+        Some((field, draft.values.get(named).and_then(Value::as_str).unwrap_or_default().trim()))
+    }
+
+    /// Why a node that plays for its shots would get none of its source, started by this draft: what it comes through
+    /// does not run, and is not the one the run starts itself.
+    fn sourceless(&self, node: &Node, draft: &Draft, host: &dyn Host) -> Option<String> {
+        let (field, chosen) = self.acquisition(node, draft)?;
+        let rests = |other: &&Node| other.follow.is_none() && !other.starting() && self.active_run(other).is_none_or(|run| run.state == "stopping");
+        let idle: Vec<String> = self.chain(self.producer(&draft.source_signal, host), host).filter(|other| other.id != chosen).filter(rests)
+            .map(|other| format!("{} does not run: {}start it first", other.name, if self.is_processor(other) { String::new() } else { format!("choose it as {}, or ", field.label) })).collect();
+        (!idle.is_empty()).then(|| idle.join("; "))
     }
 
     /// What the strip is told outside a command (v2 ConsolePresenter._report): new notes,
@@ -1123,17 +1141,21 @@ impl Workbench {
     /// Admission: every reason the draft cannot start now, in v2's order (`signals`: the host's).
     pub(crate) fn issues(&self, node: &Node, signals: &[SignalInfo], host: &dyn Host) -> Vec<String> { self.issues_from(node, signals, None, host) }
 
+    /// Why the node's plugin answers nothing yet, or never will.
+    fn unopened(node: &Node) -> Option<String> {
+        match &node.instance {
+            Instance::Failed(error) => Some(format!("{} could not start its plugin: {error}", node.name)),
+            Instance::Opening => Some(format!("{}{STARTING_PLUGIN}", node.name)),
+            Instance::Open => None,
+        }
+    }
+
     /// The issues of the draft as the page reads them (the newest answers, checked at this check),
     /// or as a Start does (`start`: its click's check; the answers `standing` since).
-    fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
+    pub(crate) fn issues_from(&self, node: &Node, signals: &[SignalInfo], start: Option<u64>, host: &dyn Host) -> Vec<String> {
         let Some(descriptor) = self.catalog.get(&node.type_id) else { return vec![format!("{} is not installed", node.type_id)] };
         let spec = descriptor.node();
-        let mut issues = Vec::new();
-        match &node.instance {
-            Instance::Failed(error) => issues.push(format!("{} could not start its plugin: {error}", node.name)),
-            Instance::Opening => issues.push(format!("{}{STARTING_PLUGIN}", node.name)),
-            Instance::Open => {}
-        }
+        let mut issues: Vec<String> = Self::unopened(node).into_iter().collect();
         if node.reading.is_some() || node.start_reading.is_some() { issues.push(READING.into()); }
         issues.extend(node.resource_issues.iter().cloned());
         issues.extend(fields::completeness_issue(&descriptor.parameters, &self.draft_values(node)));
@@ -1305,6 +1327,8 @@ impl Workbench {
             return Err(format!("{} changed (draft revision {} is not {expected}); read it again", node.name, node.revision));
         }
         let reopened = self.reopen_failed(id);
+        // Why the last Start was refused says nothing of this one.
+        self.node_mut(id)?.error = None;
         let node = self.node(id).unwrap();
         let signals = host.signals();
         let running = acquisition.as_ref().and(self.configured(node)).cloned();
@@ -1326,6 +1350,7 @@ impl Workbench {
             }
         }
         let node = self.node(id).unwrap();
+        if let Some(error) = self.sourceless(node, running.as_ref().map_or(&node.draft, |frozen| &frozen.draft), host) { self.node_mut(id)?.error = Some(error.clone()); return Err(error); }
         let frozen = if let Some(running) = running { running } else {
             let values = self.draft_values(node);
             // Start is a boundary at which named files are read again: off the turn, the Start
@@ -1532,10 +1557,13 @@ impl Workbench {
         let parent = pending.acquisition.clone();
         let token = pending.prepared.clone();
         let started = if follows { self.follow_source(id, pending) } else { self.launch(id, claims, pending, host) };
-        if let Err(error) = started {
-            if let Some(token) = token { self.discard_prepared(id, &token); }
-            if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
-            self.node_mut(id).unwrap().error = Some(error);
+        match started {
+            Ok(()) => self.node_mut(id).unwrap().begun += 1,
+            Err(error) => {
+                if let Some(token) = token { self.discard_prepared(id, &token); }
+                if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
+                self.node_mut(id).unwrap().error = Some(error);
+            }
         }
         true
     }
@@ -1774,8 +1802,8 @@ impl Workbench {
     pub(crate) fn estimate_node(&mut self, id: &str, request: u64) -> Result<(), String> {
         let node = self.node(id).ok_or_else(|| format!("No logic node {id:?}"))?;
         let answers = self.catalog.get(&node.type_id).is_some_and(|item| item.node().queries.iter().any(|name| name == "estimate_run"));
-        if !answers || node.instance != Instance::Open {
-            self.replies.push((request, Ok(json!({"status": "unknown", "reason": format!("{} gives no estimate", node.name)}))));
+        if let Some(reason) = if answers { Self::unopened(node) } else { Some(format!("{} gives no estimate", node.name)) } {
+            self.replies.push((request, Ok(json!({"status": "unknown", "reason": reason}))));
             return Ok(());
         }
         let args = json!({"values": self.draft_values(node), "devices": self.device_infos(&node.draft.device_keys), "resources": node.resources});
@@ -2109,7 +2137,7 @@ impl Workbench {
         // own (v2 answered at once).
         let known = descriptor.is_some_and(|item| item.node().queries.iter()
             .filter(|name| DRAFT_QUERIES.contains(&name.as_str()) && ![ADMIT_SOURCE, ADMIT].contains(&name.as_str())).all(|name| node.answers.contains_key(name)));
-        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && (issue == CHECKING || issue == READING || issue.ends_with(STARTING_PLUGIN)))).collect();
+        let issues: Vec<String> = self.issues(node, signals, host).into_iter().filter(|issue| !(known && being_checked(issue))).collect();
         let run = node.run.as_deref().and_then(|id| self.run(id));
         let active = run.filter(|run| !run.terminal());
         let running = self.configured(node).map_or(&node.draft, |frozen| &frozen.draft);
@@ -2315,21 +2343,26 @@ impl Workbench {
         }).collect()
     }
 
-    pub(crate) fn list_runs(&self, node: Option<&str>, limit: usize) -> Value {
-        Value::Array(self.runs.iter().rev().filter(|run| node.is_none_or(|node| run.node == node)).take(limit).map(Run::row).collect())
+    /// This session's runs, or one node's, the newest first: those going on and the last 50 that ended (`trim_runs`).
+    pub fn list_runs(&self, node: Option<&str>) -> impl Iterator<Item = Value> {
+        self.runs.iter().rev().filter(move |run| node.is_none_or(|node| run.node == node)).map(Run::row)
     }
 
-    pub(crate) fn get_run(&self, id: &str) -> Result<Value, String> {
-        let run = self.run(id).ok_or_else(|| format!("No run {id:?} in this session"))?;
+    /// One run whole, with the record in its folder: run.json once it has ended, until then what that begins with, start.json.
+    pub fn get_run(&self, id: &str) -> Option<Value> {
+        let run = self.run(id)?;
         let mut row = run.row();
-        row["start"] = run.start_record.clone().unwrap_or(Value::Null);
-        row["record"] = run.record.clone().unwrap_or(Value::Null);
-        Ok(row)
+        row["record"] = run.record.as_ref().or(run.start_record.as_ref()).cloned().unwrap_or(Value::Null);
+        Some(row)
     }
 
-    pub(crate) fn list_plugins(&self, type_id: Option<&str>) -> Value {
-        let types: Vec<Value> = self.catalog.types.iter().filter(|item| type_id.is_none_or(|wanted| item.type_id == wanted))
-            .map(|item| {
+    /// Every type in its short row, or the one named whole. All of them whole is more than a client's model is ever
+    /// shown of one reply.
+    pub(crate) fn list_plugins(&self, type_id: Option<&str>) -> Result<Value, String> {
+        let types: Vec<Value> = match type_id {
+            None => self.catalog.types.iter().map(crate::TypeDescriptor::summary).collect(),
+            Some(named) => {
+                let item = self.catalog.get(named).ok_or_else(|| format!("No plugin type {named:?} (list_plugins names them)"))?;
                 let mut row = item.summary();
                 row["parameters"] = Value::Array(fields::controls(&item.parameters, &fields::defaults(&item.parameters), "field", &[]));
                 if let Some(node) = &item.node {
@@ -2339,10 +2372,11 @@ impl Workbench {
                         "artifact_inputs": node.artifact_inputs.iter().map(|spec| json!({"name": spec.name, "label": spec.label, "frame_claims": spec.frame_claims})).collect::<Vec<_>>(),
                         "reports_ready": node.reports_ready, "acquisition_input": node.acquisition_input});
                 }
-                row["commands"] = Value::Array(item.commands.clone());
-                row
-            }).collect();
-        json!({"types": types, "errors": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>()})
+                row["commands"] = crate::apparatus::command_rows(&item.commands);
+                vec![row]
+            }
+        };
+        Ok(json!({"types": types, "errors": self.catalog.errors.iter().map(|(module, reason)| json!({"module": module, "reason": reason})).collect::<Vec<_>>()}))
     }
 }
 

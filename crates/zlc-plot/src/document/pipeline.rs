@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use serde_json::{Map, Value as Json};
 
 use crate::configuration::error::{PlotError, Result};
-use crate::configuration::handlers::HANDLERS;
+use crate::configuration::handlers::handler;
+use crate::configuration::kinds::parse_kind;
 use crate::configuration::value::Value;
 use crate::session::gesture::monotonic;
 use crate::session::RgbaFront;
@@ -84,8 +85,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
                                     publisher: Option<&dyn FitPublisher<R>>, live_data: bool) {
     let outcome = (|| -> Result<()> {
         if let Some(publisher) = publisher.filter(|_| !binding.signal.is_empty() && !job.held) {
-            let records = HANDLERS.iter().find(|handler| Some(handler.kind.value()) == binding.kind()).map(|handler| handler.record_input)
-                .ok_or_else(|| PlotError::runtime(""))?;
+            let records = handler(parse_kind(binding.kind().unwrap_or_default())?).record_input;
             if let Some(fresh) = publisher.read(&binding.signal, binding.window as usize, records).map_err(PlotError::runtime)? { job.read = Some(fresh); }
         }
         let Some(read) = job.read.clone() else {
@@ -97,8 +97,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
                 status.error = None;
                 status.message = Some(binding.reason().unwrap_or("Waiting for data").to_owned());
             } else {
-                status.error = Some(binding.reason().unwrap_or("No source read is available").to_owned());
-                status.message = None;
+                status.failed(binding.reason().unwrap_or("No source read is available").to_owned());
             }
             return Ok(());
         };
@@ -114,7 +113,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
     if let Err(error) = outcome {
         if let (Some(publisher), Some(read)) = (publisher.filter(|_| live_data), &job.read) { publisher.unfitted(&binding.panel, read); }
         let status = job.panel.status_mut();
-        status.error = Some(error.message);
+        status.failed(error.message);
         status.authoring_pending = Some(false);
     }
 }
@@ -171,8 +170,9 @@ impl<R: DocumentRead> FigureDocument<R> {
         let mut jobs: Vec<Job<R>> = schedule.jobs.into_iter().map(|job| job.into_inner().expect("panel job")).collect();
         for index in order {
             let job = &mut jobs[index];
-            if let Some(read) = job.read.clone() { reads.insert(job.panel.key.clone(), read); }
-            if let Some(target) = job.target.clone() { targets.insert(job.panel.key.clone(), target); }
+            let key = job.panel.key.clone();
+            if job.held { reads.remove(&key); } else if let Some(read) = job.read.clone() { reads.insert(key.clone(), read); }
+            if let Some(target) = job.target.clone() { targets.insert(key, target); }
             self.store_prepared(&mut job.panel);
         }
         let mut results = Vec::with_capacity(jobs.len());

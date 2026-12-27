@@ -325,9 +325,6 @@ body.carrying, body.carrying * { cursor: grabbing !important; }
 /* "1  ·  (63.37, 29.59)": the spaces as v2 wrote them (the words, whose own nowrap collapsed them). */
 .point-review .point-list .check .words { white-space: pre; }
 .point-review .point-list { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; contain: size; }
-/* A request that names no points: the list alone. */
-.point-review.listed .point-review-plot { display: none; }
-.point-review.listed .point-review-side { flex: 1; width: auto; }
 .point-review .strip.flush { padding-left: 0; padding-right: 0; }
 .point-review-actions { display: flex; gap: calc(0.5 * var(--window-pad)); }
 

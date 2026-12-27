@@ -68,7 +68,7 @@ impl RunContext {
     pub fn begin_consuming_finite_output(&self,name:&str,schema:Arc<DatasetSchema>,record:Value)->Result<(Generation,Arc<str>),CallError>{
         self.check_running()?;self.input()?;let host=self.host()?;
         let mut params=self.params();params["record"]=record;
-        host.begin_outputs(&params,vec![(name.to_owned(),schema,true)])?;
+        host.begin_outputs(&params,vec![(name.to_owned(),schema,zlc_core::runtime::Storage::Finite)])?;
         let mut state=host.state.lock().unwrap();let run=Inner::run_named(&mut state,&self.instance,&self.run)?;
         Ok((run.generation.clone().ok_or_else(||CallError::new(ErrorKind::Failed,"the output did not begin"))?,run.outputs[name].signal.clone()))
     }

@@ -81,48 +81,63 @@ failure stops native writes rather than reusing a slot whose consumption is
 uncertain. Closing is idempotent.
 
 
-## AI clients (MCP)
+## AI clients
 
-The window and AI clients share one command catalogue (`crates/zlc-bus`): the
-same names, the same JSON-schema-checked parameters and the same queue. Whatever an AI does appears in the window as an ordinary state
-update; whatever the operator does appears in the AI's `get_state`.
+The windows and AI clients share one command catalogue (`crates/zlc-bus`): the
+same names, the same checked parameters and the same queue. Whatever an AI does
+appears in the windows as an ordinary state update; whatever the operator does
+appears in the AI's `get_state`.
 
-At start the app serves the Model Context Protocol (Streamable HTTP) on the
-loopback interface only, at `http://127.0.0.1:8767/mcp` (`ZLC_V3_MCP_PORT`
-overrides; a busy port falls back to a free one). It writes the address and a
-bearer token to the checkout's `.local\mcp\mcp.json`, including the exact
-registration command, for example:
+A client starts `bin\ai\zlc-mcp.exe` and speaks the Model Context Protocol with it on
+its standard input and output; `zlc-mcp --client-config claude` (or `codex`) prints how it
+is told to. That is done once: zlc-mcp needs no experiment running, offers the same tools
+whichever runs, and keeps nothing from one call to the next.
 
-```powershell
-claude mcp add --transport http zlc http://127.0.0.1:8767/mcp --header "Authorization: Bearer <token from mcp.json>"
-```
+A call reaches the program through its door (`crates/zlc-bus/src/door.rs`), the named pipe
+`\\.\pipe\zou-lab-control.<folder>.<kind>.<process number>`. It is there while the program is, for this
+Windows user on this computer alone; there is no port, no token and no file about what runs.
+`<folder>` stands for the runtime folder, the checkout's `.local` or the one `ZLC_V3_LOCAL` names. A zlc-mcp comes to
+the programs that have the same one: another checkout's, or an instrument that a test has started with a folder of its
+own, is never taken for the one on the bench. So whoever starts an instrument with `ZLC_V3_LOCAL` starts the zlc-mcp of
+its clients with the same (`--client-config` prints it along, asked with it). With none running, a client is told which
+folder was looked for.
+`list_experiments` names what runs: `experiment` (the number), `kind`, `workspace`, what
+clients may do, and whether it answers its callers. Every other call but `guide` says which
+program it is for, `experiment`; one that says none, or one no longer running, is refused with
+what runs now. So a call never reaches a program its caller did not mean: another workspace's,
+or one started since. A program that ends over a call is told to the client as that: what became
+of the call is not known, and the state is to be read before it is made again.
 
-Deleting `mcp.json` revokes every registered client (a new token is made at the
-next start). Browsers are refused (Origin check), and requests without the
-token are refused. One entry point for every experiment running on the computer
-is `bin\ai\zlc-mcp.exe` (`zlc-mcp --client-config claude`): each
-instrument leaves a connection record in its checkout's `.local\mcp`, and
-zlc-mcp reads those of every checkout a zlc-desktop.exe runs from.
+A client keeps the zlc-mcp, and with it the tools and the guide, it began with. One that was open over an
+update of ZLC is told so by the new program, in `list_experiments` and when it is refused a tool or an
+argument the program does not know: it is to be restarted. The update itself does not wait for it.
 
-What a client gets: `initialize` instructions (a short capability map), every
-catalogue command as a tool (`get_state`, `list_signals`, `get_panel_image`
-(PNG of exactly the shown pixels), `get_fit` (parameter table with standard
-errors), `wait`, `start_camera`, `stop_camera`, `stop_all`, `add_panel`,
-`configure` (semantic roles, display parameters, fit, size, binding,
-selectors, viewport, facet focus, thresholds), `focus`, `reset_view`, `fit`,
-`scope_step`, `pointer`, `close_panel`, `open`, `save`, and
-the workbench's apparatus/logic/board commands), each open device's own commands
-(`<instance>__<command>`, announced on the `GET /mcp` event stream), and recipes
-as prompts (`camera_roi_profile_fit`, `shot_history_facets`). A client's program
-reads a signal's data whole as a resource, `zlc://signal/<signal>?dataset=true`: the
-bytes of a NumPy archive like a saved Figure's, no file written and nothing in the
+Every catalogue command is a tool. What a client needs to know is said in the replies, as
+text, a picture beside it (`get_panel_image`: exactly the shown pixels), for that is what every
+client hands on to its model: `guide` for how things are done and what a tool takes,
+`get_state` for what is, and what is refused says why. For a client's program, `read_signal {signal, path}` writes a signal's
+data whole to a file, a NumPy archive like a saved Figure's; nothing of it goes into the
 conversation.
 
-Control (v2 `allow_control`): a client may drive the instrument as the operator
-does, with no arming step. Started with `--mcp-read-only`, the app offers only the
-tools that read (`readOnlyHint`) and refuses the rest; `mcp.json` says
-`control_enabled`. `stop_all` stops every run and drives every registered output
-(the pulse board, device outputs) safe; it is never refused.
+An AI client may drive the instrument as the operator does, with no arming step. The operator can end
+that at any time: with **May operate** off (the Device Manager's AI clients card) the program carries out
+only the tools that read (`readOnlyHint`) and refuses the rest, saying so; what runs goes on. The card also
+says which client last changed something, and what. The switch is on when the program starts, off with
+`--mcp-read-only`. `stop_all` stops every run and drives every registered output (the pulse board, device
+outputs) safe; a client that may operate is never refused it.
+
+## Without windows
+
+`bin\engine\zlc-desktop.exe --headless [--workspace <folder>]` runs the same instrument with nothing on the
+screen, for AI clients and programs alone: a robot's bench, a test. Its commands, states and pictures are the ones
+the windows have; no page is loaded, so pictures are drawn at a device ratio of 1, and `show_window`,
+`get_window_image` and `save_image` say there is no window. `{"type":"started","pid":N}` on its standard output says
+it is up.
+
+It ends by `close_experiment`, or with the program that started it: a pipe given to it as standard input closes when
+that program ends (or closes it), and the instrument then closes as by the window's ×. With no such pipe (a console,
+`NUL`) it runs until `close_experiment`. Beside another instrument give it folders of its own: `--workspace`, and
+`ZLC_V3_LOCAL` for its logs and local data, by which its clients also come to it.
 
 ## Other computers of the lab (v2's Remote and Browser sharing)
 

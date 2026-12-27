@@ -166,12 +166,13 @@ acknowledgement fails remains named as published-but-not-durable.
 
 Every window action is a schema-described command on one bus (`crates/zlc-bus`),
 executed by the workbench (`crates/zlc-workbench`) or the pulse stack
-(`crates/zlc-pulse`, `crates/zlc-pulse-editor`). The windows and MCP clients are
+(`crates/zlc-pulse`, `crates/zlc-pulse-editor`). The windows and AI clients are
 equal clients of the same catalogue ([workbench commands](docs/WORKBENCH_COMMANDS.md),
 [pulse](docs/PULSE_V3.md), [MCP](docs/MCP_V2_PARITY.md)). A run claims the devices
 it uses; claimed fields are protected, and Stop drives outputs to their safe state.
-MCP clients connect on loopback with a token; a read-only start offers only reading
-commands.
+An AI client's come through the program's door, a named pipe open to this Windows user
+on this computer (`crates/zlc-bus/src/door.rs`); while the operator lets AI clients only
+look, the program carries out only the reading ones.
 
 ## Devices across computers
 

@@ -397,7 +397,7 @@ mod tests {
         let second = begin(&rt,"second",1,Storage::Latest,json!({RECORDED:geometry(18.0)}));
         let b = publish(&rt,&second,"second",0,vec![],false);
         let p2 = publish(&rt,&run,"parameter",1,vec![b],true);
-        let latest = SiteGeometries::from_read(&Read::from_event(p2.clone()).unwrap()).cached(&cache);
+        let latest = SiteGeometries::from_read(&Read::from_event(p2.clone())).cached(&cache);
         assert_eq!(latest.resolve(SITE).unwrap().points[0].xy,[18.0,11.0]);
         let complete = SiteGeometries::from_read(&Read::from_canonical(p2)).cached(&cache);
         assert!(complete.resolve(SITE).unwrap_err().message.contains("Conflicting"));

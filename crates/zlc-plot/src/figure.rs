@@ -17,7 +17,7 @@ use zlc_archive::manifest::{dataset_manifest, snapshot_from_manifest, ArchiveDat
 use zlc_archive::npdtype::Kind;
 use zlc_archive::npy::{NpyArray, NpyData};
 use zlc_archive::provenance::capture_figure_provenance;
-use zlc_archive::{open_archive, write_figure_archive, write_figure_file, ArchiveError, Entry, FigureArchive, SavedLineage};
+use zlc_archive::{open_archive, write_figure_file, write_new_figure_file, ArchiveError, Entry, FigureArchive, SavedLineage};
 use zlc_core::runtime::Read;
 use zlc_core::store::Snapshot;
 use zlc_core::AnyBuffer;
@@ -427,15 +427,15 @@ fn saved_geometries(axes: &[String], geometry: &SiteGeometries, drawn: Option<&s
     Ok((!known.is_empty()).then(|| Json::object([("data", Json::Object(known))])))
 }
 
-/// A read's data as a saved Figure's archive holds it -- the dataset `data`, how it was taken (`lineage`, `source`),
-/// where its sites are -- without a plot of it. `name`: the archive's own.
-pub fn data_archive(read: &Read, name: &str) -> Result<Vec<u8>> {
+/// A read's data in the new file `path` as a saved Figure's archive holds it -- the dataset `data`, how it was taken
+/// (`lineage`, `source`), where its sites are -- without a plot of it. `name`: the archive's own. The file's path.
+pub fn write_data_file(read: &Read, name: &str, path: &Path) -> Result<PathBuf> {
     let data = Source::from_read(read).map_err(|error| PlotError::value(error.to_string()))?;
     let (lineage, source) = capture_figure_provenance(Some(&Json::from_serde(&read.provenance())))?;
     let mut sections = Json::object([("lineage", lineage), ("source", source)]);
     if let Some(geometries) = saved_geometries(&site_axes(&data), &data.site_geometry, None)? { sections.insert(SAVED_GEOMETRIES, geometries); }
-    let written = write_figure_archive(std::io::Cursor::new(Vec::new()), name, &[("data".to_owned(), Entry::Dataset(archive_dataset(&data)))], &sections)?;
-    Ok(written.into_inner())
+    durable_makedirs(resolve(path)?.parent().unwrap_or(path))?;
+    Ok(write_new_figure_file(path, name, &[("data".to_owned(), Entry::Dataset(archive_dataset(&data)))], &sections)?)
 }
 
 impl FigureWrite for PreparedFigure {

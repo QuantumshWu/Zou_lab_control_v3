@@ -2,9 +2,9 @@
 //! the Figure Viewer's (v2's two windows, each its own document). Their panels
 //! prepare and present on the process's one bounded worker pool; no
 //! interpreter is involved.
-use std::{collections::{BTreeMap,BTreeSet,HashSet}, sync::{Arc,mpsc}};
+use std::{collections::{BTreeMap,BTreeSet,HashSet}, sync::{Arc,Mutex,mpsc}};
 use serde_json::{Value,json};
-use zlc_core::runtime::{EventIdentity,Read,ReadKind,PublicationKey,Runtime};
+use zlc_core::runtime::{EventIdentity,Read,ReadKind,Runtime,Seen};
 use zlc_plot::configuration::resolve::Defaults;
 use zlc_plot::document::{error_text,FigureDocument};
 use zlc_plot::figure::{read_document,ArchiveSaver};
@@ -24,9 +24,20 @@ pub struct Job { pub ticket:u64, pub command: Value, pub inputs: Vec<PanelInput>
     pub document: u32,
     pub drawing:Option<Drawing> }
 
-/// Held by a job until it is done, and by each region it changes until that has answered the picture it was drawn on:
-/// whoever gave it is told by its drop.
-pub type Drawing = Arc<dyn std::any::Any + Send + Sync>;
+/// Held by a job until it is done, and by each region it changes until that has answered the picture it was drawn on.
+pub type Drawing = Arc<Making>;
+
+/// By its drop, tells whoever gave it that all its job makes is made, and why something of that is not.
+pub struct Making { failed: Mutex<Option<String>>, made: Box<dyn Fn(Option<String>)+Send+Sync> }
+
+impl Making {
+    pub fn new(made: impl Fn(Option<String>)+Send+Sync+'static) -> Drawing { Arc::new(Self { failed: Mutex::default(), made: Box::new(made) }) }
+    pub fn failed(&self, why: String) { self.failed.lock().unwrap_or_else(|error| error.into_inner()).get_or_insert(why); }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) { (self.made)(self.failed.get_mut().unwrap_or_else(|error| error.into_inner()).take()); }
+}
 
 pub use zlc_plot::session::RgbaFront as Front;
 
@@ -41,7 +52,9 @@ pub struct Completion {
     pub intents:BTreeMap<String,BindingAuthority>,
     pub action:String,
     pub decision:Option<mpsc::Sender<PresentationDecision>>,
-    pub publications: Vec<(String,PublicationKey)>,
+    /// The publication each panel now shows, and the one it was given to show by this job.
+    pub shown: Vec<(String,Seen)>,
+    pub given: Vec<(String,Seen)>,
     pub cohorts:Vec<Vec<String>>,
     pub imported:Option<DecodedArchive>,
     pub result: Result<(Value, BTreeMap<String, Front>), String>,
@@ -74,6 +87,10 @@ fn selection_context(read: &Read) -> Value {
 }
 
 pub use zlc_plot::host::panels::split_form;
+
+/// What a job comes to beside its answer: what Completion says of it, and what is to be made of it.
+#[derive(Default)]
+struct Outcome { shown: Vec<(String,Seen)>, given: Vec<(String,Seen)>, cohorts: Vec<Vec<String>>, effects: Vec<Effect> }
 
 struct PendingEffects {effects:Vec<Effect>,intents:BTreeMap<String,BindingAuthority>,authorities:BTreeMap<String,BindingAuthority>,drawing:Option<Drawing>}
 
@@ -113,7 +130,7 @@ impl Science {
             let (imported,result)=match self.open(job.command["path"].as_str().unwrap_or("")) {
                 Ok(value)=>(Some(value),Ok((Value::Null,BTreeMap::new()))),Err(error)=>(None,Err(error))};
             return Completion {ticket:job.ticket,document:job.document,request,target:None,authorities:job.authorities.clone(),intents:job.intents.clone(),
-                action:"open".into(),decision:None,publications:Vec::new(),cohorts:Vec::new(),imported,result};
+                action:"open".into(),decision:None,shown:Vec::new(),given:Vec::new(),cohorts:Vec::new(),imported,result};
         }
         if job.command["action"]=="drop_document" {
             // A closed Figure Viewer's document goes, with its sessions and reads.
@@ -121,15 +138,14 @@ impl Science {
             self.documents.remove(&job.document);
             self.current = job.document;
             return Completion {ticket:job.ticket,document:job.document,request,target:None,authorities:BTreeMap::new(),intents:BTreeMap::new(),
-                action:"drop_document".into(),decision:None,publications:Vec::new(),cohorts:Vec::new(),imported:None,result:Ok((Value::Null,BTreeMap::new()))};
+                action:"drop_document".into(),decision:None,shown:Vec::new(),given:Vec::new(),cohorts:Vec::new(),imported:None,result:Ok((Value::Null,BTreeMap::new()))};
         }
         self.derivatives.set_published(&job.command["published_outputs"]);
         let action = job.command["action"].as_str().unwrap_or("").to_owned();
         let _whole = crate::trace::span("job.execute",||json!({"job":job.ticket,"action":action}));
-        let mut publications=Vec::new();
-        let mut cohorts=Vec::new();
-        let mut effects=Vec::new();
-        let result = self.run(job, &mut publications, &mut cohorts, &mut effects);
+        let mut outcome=Outcome::default();
+        let result = self.run(job, &mut outcome);
+        let Outcome {shown,given,cohorts,effects}=outcome;
         // v2 panel_selection_output_catalog: what a region on each panel's surface would publish.
         let document = self.documents.get(&self.current);
         let catalog = |id: &str| document.and_then(|document| document.figure.session(id))
@@ -148,11 +164,10 @@ impl Science {
         if matches!(action.as_str(),"close"|"close_panel") && result.is_ok() { if let Some(document) = self.documents.get_mut(&self.current) { document.reads.clear(); } }
         Completion { ticket:job.ticket, document:job.document, request, target:job.command["panel"].as_str().map(str::to_owned),
             authorities:job.authorities.clone(), intents:job.intents.clone(),action,decision:None,
-            publications, cohorts, imported:None, result }
+            shown, given, cohorts, imported:None, result }
     }
 
-    fn run(&mut self, job: &Job, publications: &mut Vec<(String,PublicationKey)>, cohorts: &mut Vec<Vec<String>>,
-           effects: &mut Vec<Effect>) -> Result<(Value, BTreeMap<String, Front>), String> {
+    fn run(&mut self, job: &Job, outcome: &mut Outcome) -> Result<(Value, BTreeMap<String, Front>), String> {
         self.current = job.document;
         let at = self.current;
         let services = self.services.clone();
@@ -239,7 +254,7 @@ impl Science {
                 if let Some((_,members))=groups.iter_mut().find(|(candidate,_)|*candidate==roots) {members.push(panel.clone());}
                 else {groups.push((roots,vec![panel.clone()]));}
             }
-            *cohorts=groups.into_iter().map(|(_,members)|members).collect();
+            outcome.cohorts=groups.into_iter().map(|(_,members)|members).collect();
         }
         for item in execution.state["panels"].as_array_mut().into_iter().flatten() {
             let Some(count) = item["id"].as_str().and_then(|id| self.held.get(id)) else { continue };
@@ -249,15 +264,16 @@ impl Science {
         }
         for (panel,read) in &execution.presented {
             crate::trace::point("job.presented_source",||json!({"job":job.ticket,"panel":panel,"source":crate::trace::key(read.read.key())}));
-            publications.push((panel.clone(),read.read.key().clone()));
+            outcome.shown.push((panel.clone(),read.read.anchor().seen()));
         }
+        outcome.given.extend(execution.given.iter().map(|(panel,read)|(panel.clone(),read.read.anchor().seen())));
         for effect in execution.effects {
             if let Effect::Roi{panel,source,..}|Effect::Fit{panel,source,..}=&effect {
                 if job.inputs.iter().find(|input|input.panel==*panel).is_some_and(|input|input.signal!=source.read.key().signal) {
                     return Err("ValueError: Scientific plan input differs from its authored signal binding".into());
                 }
             }
-            effects.push(effect);
+            outcome.effects.push(effect);
         }
         Ok((execution.state, execution.fronts))
     }
@@ -286,7 +302,12 @@ impl Science {
             }else{pending.intents.get(&panel).cloned()};
             match self.derivatives.apply(effect,authority,pending.drawing.clone()) {
                 Ok(())=>{self.derivative_errors.remove(&panel);},
-                Err(error)=>{(self.report)(format!("{panel}: {error}"));self.derivative_errors.insert(panel,error);},
+                Err(error)=>{
+                    let said=format!("{panel}: {error}");
+                    if let Some(drawing)=&pending.drawing {drawing.failed(said.clone());}
+                    (self.report)(said);
+                    self.derivative_errors.insert(panel,error);
+                },
             }
         }
     }

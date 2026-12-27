@@ -243,18 +243,18 @@ export class DeviceControlView {
     if (this.wholeNext && this.complete()) { this.wholeNext = false; if (device.state === "open") this.ask(true); }
   }
 
-  /** One button per command the device declares (its catalogue names, `<id>__<command>`); never disabled while
-   * another is in flight, so a Stop reaches a stage whose move is still running.  Its answer is the page's note;
-   * the reading is then taken again, since a command moves what the rows show. */
+  /** One button per command the device declares; never disabled while another is in flight, so a Stop reaches a
+   * stage whose move is still running.  Its answer is the page's note; the reading is then taken again, since a
+   * command moves what the rows show. */
   private showActions(names: readonly string[]): void {
     const key = names.join("\n");
     if (key === this.actionNames) return;
     this.actionNames = key;
     this.actions.replaceChildren(...names.map(name => {
-      const word = name.slice(name.lastIndexOf("__") + 2).replace(/_/g, " ");
+      const word = name.replace(/_/g, " ");
       const label = word.charAt(0).toUpperCase() + word.slice(1);
       return command(label, () => {
-        this.ctx.transport.request({ action: name }, `${label}…`).then(answer => {
+        this.ctx.transport.request({ action: "device_command", device: this.device?.instance_id, command: name }, `${label}…`).then(answer => {
           this.read(true);
           this.note = typeof answer === "string" && answer ? `${label}: ${answer}` : `${label} done`;
           this.status();

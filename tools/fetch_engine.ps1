@@ -29,8 +29,9 @@ param(
 # release (ZLC_RELEASES names another server with the same paths), checks its size and sha256,
 # unpacks the .tar.xz (tools\tar_xz.cs: Windows' own tar.exe and .NET have no xz decoder on every
 # lab PC) beside the live engine (bin\engine.next, renamed in only once whole) and swaps it in
-# by renaming: the live folder aside, the new one in. A folder a program runs from is never
-# replaced; the download waits in bin\engine.next until the four programs next start.
+# by renaming: the live folders aside, the new ones in. While a program runs from bin\engine
+# nothing is replaced: the download waits in bin\engine.next until the four programs next start.
+# What an AI client runs from bin\ai holds nothing up.
 $ErrorActionPreference = 'Stop'
 trap { Write-Host (Protect-ZlcNetworkText "ERROR: $($_.Exception.Message)"); if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }; exit 1 }
 . (Join-Path $PSScriptRoot 'tools_root.ps1')
@@ -59,6 +60,12 @@ function Test-InUse([string]$Folder) {
     $false
 }
 function Remove-Folder([string]$Folder) { if (Test-Path -LiteralPath $Folder) { [IO.Directory]::Delete($Folder, $true) } }
+# The folders put aside by a swap (<part>.old-<n>): one a program still runs from stays until a later swap.
+function Remove-Aside {
+    foreach ($part in $parts) {
+        foreach ($old in @(Get-ChildItem -LiteralPath $bin -Directory -Filter "$part.old*")) { try { Remove-Folder $old.FullName } catch {} }
+    }
+}
 
 $expected = if (Test-Path -LiteralPath $record) { Get-Content -LiteralPath $record -Raw | ConvertFrom-Json } else { $null }
 $installed = if (Test-ZlcProducts $engine) { Read-Source (Join-Path $engine 'SOURCE') } else { $null }
@@ -103,27 +110,34 @@ function Test-AtomWorkbenchCurrent {
 }
 
 # Put bin\engine.next in place, folder by folder: the live one renamed aside, the new one renamed
-# in, so each folder is always whole. A folder in use waits up to $Seconds, then stays as it is
-# with its replacement left in bin\engine.next; one downloaded for another release is dropped.
-# True when nothing is left to put in place.
+# in, so each folder is always whole. A program that runs from bin\engine reads more from it as it
+# goes on: it is given up to $Seconds to end, else both folders stay as they are, of one release,
+# and their replacements in bin\engine.next. bin\ai is one file, read whole when an AI client starts
+# it: it goes aside while it runs, and the client's next start is the new one. A download for
+# another release is dropped. True when nothing is left to put in place; else it has said what holds it up.
 function Invoke-Swap([int]$Seconds) {
     if (-not (Test-Path -LiteralPath $next)) { return (Sync-AtomWorkbench) }
     if (-not (& $current $staged)) { Remove-Folder $next; return $true }
+    if (Test-Path -LiteralPath (Join-Path $next 'engine')) {
+        $deadline = (Get-Date).AddSeconds($Seconds)
+        while (Test-InUse $engine) {
+            if ((Get-Date) -ge $deadline) {
+                Write-Host 'A program still runs from bin\engine: the downloaded one goes in place when the four programs next start (close them, then start installation.exe).'
+                return $false
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
     foreach ($part in $parts) {
         $new = Join-Path $next $part
         if (-not (Test-Path -LiteralPath $new)) { continue }
         $live = Join-Path $bin $part
-        $deadline = (Get-Date).AddSeconds($Seconds)
-        while ((Test-InUse $live) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
-        if (Test-InUse $live) { continue }
-        $old = "$live.old"
-        Remove-Folder $old
+        $old = "$live.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
         if (Test-Path -LiteralPath $live) { [IO.Directory]::Move($live, $old) }
         try { [IO.Directory]::Move($new, $live) }
         catch { if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $live) }; throw }
-        Remove-Folder $old
     }
-    if (@(Get-ChildItem -LiteralPath $next -Directory).Count) { return $false }
+    Remove-Aside
     if (-not (Sync-AtomWorkbench)) { return $false }
     Remove-Folder $next
     $true
@@ -215,7 +229,7 @@ function Get-PullState([int]$Seconds, [switch]$Say) {
 }
 
 if ($Swap -ge 0) {
-    if (Invoke-Swap $Swap) { Write-Host 'Nothing waits to be put in place.' } else { Write-Host 'The downloaded program waits: a program still runs from bin.' }
+    if (Invoke-Swap $Swap) { Write-Host 'Nothing waits to be put in place.' }
     return
 }
 
@@ -301,13 +315,12 @@ if ($DryRun) {
     Write-Host ''
     Write-Host 'Dry run -- these steps would run:'
     if ($download) { Write-Host (Protect-ZlcNetworkText "  download $url ($([math]::Round($asset.size / 1MB, 1)) MB), check its size and sha256 $($asset.sha256), and extract it to $next") }
-    if ((Test-Path -LiteralPath $next) -or $download) { Write-Host '  put bin\engine.next in place of bin\engine and bin\ai (now, or when the four programs next start if one runs from bin)' }
+    if ((Test-Path -LiteralPath $next) -or $download) { Write-Host '  put bin\engine.next in place of bin\engine and bin\ai (now, or when the four programs next start if one runs from bin\engine)' }
     else { Write-Host '  nothing: the release is in place' }
     return
 }
 if ($download) {
-    $local = if ($env:ZLC_V3_LOCAL) { $env:ZLC_V3_LOCAL } else { Join-Path $root '.local' }
-    $downloads = Join-Path $local 'downloads'
+    $downloads = Get-ZlcDownloads
     New-Item -ItemType Directory -Force -Path $downloads | Out-Null
     $archive = Join-Path $downloads $asset.name
     if (-not (Test-ZlcArchive $archive $asset)) {
@@ -348,4 +361,3 @@ if ($download) {
     $staged = Read-Source (Join-Path $next 'SOURCE')
 }
 if (Invoke-Swap 0) { Write-Host "In place: v$($expected.version)." }
-else { Write-Host "Downloaded v$($expected.version): a program still runs from bin, so it goes in place when the four programs next start (close them, then start installation.exe)." }

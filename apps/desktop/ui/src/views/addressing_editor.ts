@@ -383,7 +383,7 @@ class AddressingEditorWindow implements View {
     // The strip: what the editor says, and its commands.
     this.strip.trailing.append(this.revert.root, this.safe.root, this.trigger.root, this.triggerBoth.root, this.write.root);
     this.root.append(header, this.tabs.root, this.strip.root);
-    ctx.transport.send({ action: `${device}__editor_open` }, "Opening the Addressing Editor…");
+    ctx.transport.send({ action: "device_command", device, command: "editor_open" }, "Opening the Addressing Editor…");
   }
 
   private boardForm(): HTMLElement {
@@ -403,7 +403,7 @@ class AddressingEditorWindow implements View {
 
   private send(name: string, params: Record<string, unknown>, feedback?: string): number {
     this.refusal = "";
-    return this.ctx.transport.send({ action: `${this.device}__editor_${name}`, ...params }, feedback);
+    return this.ctx.transport.send({ action: "device_command", device: this.device, command: `editor_${name}`, arguments: params }, feedback);
   }
 
   private output(): Output | undefined { return this.state?.awgs.find(output => output.awg === this.awg) ?? this.state?.awgs[0]; }

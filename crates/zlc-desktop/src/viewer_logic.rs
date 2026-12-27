@@ -9,16 +9,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use zlc_core::control::{NODE_INSTANCE, Origin};
-use zlc_core::runtime::Runtime;
+use zlc_core::runtime::{Runtime, Standing};
 use zlc_plugin_host::{HostEvent, PluginHost};
 use zlc_workbench::{Event, Host, PanelContent, SignalInfo, Workbench};
 
 use crate::derivation::output_prefix;
 use crate::remote::RemoteCall;
 use crate::workbench_host::{self, Builtin};
-
-/// The catalogue commands a Viewer's page and its nodes answer.
-pub const COMMANDS: &[&str] = &["add_node", "rename_node", "edit_node", "check_node", "revert_node", "start_node", "stop_node", "remove_node"];
 
 /// The Viewer a node's plugin instance belongs to, if it is a Viewer's.
 fn viewer_of_instance(instance: &str) -> Option<u32> {
@@ -47,7 +44,7 @@ impl Host for Scope<'_> {
     fn add_panel(&mut self, _: &str, _: &str, _: &str, _: u64, _: Value) -> Result<String, String> { Err("A Figure Viewer's node opens no panel of its own".into()) }
     fn close_panel(&mut self, _: &str) {}
     fn settled(&self, signal: &str) -> bool {
-        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.settled(signal)
+        (self.drawn || !self.panels().iter().any(|panel| signal.starts_with(&output_prefix(&panel.panel)))) && self.runtime.standing(signal) == Standing::Settled
     }
     fn schemas(&self, signal: &str) -> Option<(Value, Value)> { workbench_host::schemas(self.runtime, signal) }
 }
@@ -55,26 +52,28 @@ impl Host for Scope<'_> {
 pub struct Logic { workbench: Workbench, builtin: Builtin, refused: Vec<(u64, Result<Value, String>)> }
 
 impl Logic {
-    pub fn new(runtime: Runtime, host: PluginHost, root: &Path, reply: Arc<dyn Fn(Event) + Send + Sync>,
+    pub fn new(host: PluginHost, root: &Path, reply: Arc<dyn Fn(Event) + Send + Sync>,
                core: Arc<dyn Fn(RemoteCall) -> Result<(), String> + Send + Sync>) -> Result<Self, String> {
-        let builtin = Builtin::new(runtime, Some(host), reply, core);
+        let builtin = Builtin::new(Some(host), reply, core);
         builtin.catalog_ready();
         let workbench = Workbench::document(root, Box::new(builtin.clone()))?;
         Ok(Self { workbench, builtin, refused: Vec::new() })
     }
 
+    pub fn workbench(&self) -> &Workbench { &self.workbench }
+
     /// A processor of `type_id` on `viewer`: refused unless its declaration says it can run on saved data.
     fn added(&self, viewer: u32, params: &Value) -> Result<Value, String> {
         let type_id = params["type_id"].as_str().ok_or("type_id is required")?;
-        let kind = self.workbench.catalog().get(type_id).filter(|item| item.pure_processor())
-            .ok_or_else(|| format!("{type_id} needs more than a dataset: a Figure Viewer runs only processors with no devices, files or resources"))?;
+        let kind = self.workbench.node_type(type_id)?;
+        if !kind.pure_processor() { return Err(format!("{type_id} needs more than a dataset: a Figure Viewer runs only processors with no devices, files or resources")); }
         let number = (1..).find(|number| !self.workbench.has_node(&node_id(viewer, type_id, *number))).expect("a free id");
-        let name = if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) };
+        let name = params["name"].as_str().map(str::to_owned).unwrap_or_else(|| if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) });
         Ok(json!({"type_id": type_id, "node_id": node_id(viewer, type_id, number), "name": name, "source_signal": params["source_signal"],
                   "values": params.get("values").cloned().unwrap_or_else(|| json!({})), "auto_preview": false}))
     }
 
-    /// One catalogue command from the Viewer's page; its answer is in `take_replies`, now or later.
+    /// One catalogue command from the Viewer's page or a client; its answer is in `take_replies`, now or later.
     pub fn command(&mut self, viewer: u32, name: &str, params: &Value, origin: &Origin, request: u64, scope: &mut Scope) {
         let params = if name == "add_node" {
             match self.added(viewer, params) { Ok(params) => params, Err(error) => { self.refused.push((request, Err(error))); return; } }
@@ -104,6 +103,10 @@ impl Logic {
 
     /// The Runtime's signals changed.
     pub fn runtime_changed(&mut self, scope: &mut Scope) { self.settle(scope); }
+
+    /// Whether a client waits for how its command comes out, and what is due by now (`Workbench::poll`).
+    pub fn owes(&self) -> bool { self.workbench.owes() }
+    pub fn poll(&mut self, scope: &mut Scope) { self.workbench.poll(std::time::Instant::now(), scope); }
 
     pub fn take_replies(&mut self) -> Vec<(u64, Result<Value, String>)> {
         let mut replies = std::mem::take(&mut self.refused);
