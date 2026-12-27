@@ -211,9 +211,13 @@ fn a_remote_client_owns_the_board_until_a_newcomer_takes_it_safe() {
     newcomer.open().unwrap();
     assert!(newcomer.safe().unwrap().stable());
     assert!(client.snapshot().is_err(), "the replaced client no longer owns the board");
+    // Whoever still waits for its pulse is told that it was stopped: an error, as every client takes it.
+    let stopped = client.wait_done(Some(Duration::ZERO), None).unwrap_err();
+    assert_eq!((stopped.kind, stopped.message.as_str()), (zlc_pulse::Kind::Interrupted, "InterruptedError: the board was made safe when this client's ownership ended"));
     newcomer.load(program.clone(), None, Vec::new()).unwrap();
     newcomer.fire(0, 1).unwrap();
     assert_eq!(board.status(), STATUS_RUNNING);
+    assert!(newcomer.wait_done(Some(Duration::from_millis(20)), None).unwrap().is_none(), "it plays on");
     newcomer.disconnect();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(board.status(), 0, "a lost owner leaves the board SAFE");

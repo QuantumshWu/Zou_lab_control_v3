@@ -345,7 +345,7 @@ pub struct RemoteError { pub remote_type: String, pub message: String }
 fn remote_error(remote_type: &str, message: &str) -> Error {
     let kind = match remote_type {
         "ValueError" => Kind::Value, "TypeError" => Kind::Type, "KeyError" => Kind::Key, "TimeoutError" => Kind::Timeout,
-        "ConnectionError" | "ConnectionResetError" => Kind::Connection, _ => Kind::Runtime,
+        "ConnectionError" | "ConnectionResetError" => Kind::Connection, "InterruptedError" => Kind::Interrupted, _ => Kind::Runtime,
     };
     Error::new(kind, format!("{remote_type}: {message}"))
 }
@@ -589,39 +589,38 @@ impl ServerShared {
         owner.fault.is_none() && owner.client.as_deref() == Some(client) && owner.connection == Some(connection)
     }
 
-    /// `wait_done`: the report of the owner's FIRE, waited for at most `timeout`; `pending`: it plays on. Whose token owns
-    /// the board no longer is told what became of it all the same: it was stopped, once the SAFE that ended that ownership has
-    /// succeeded, or why that failed.
+    /// `wait_done`: the report of the owner's FIRE `command_id` (null: the one sent last), waited for at most `timeout`;
+    /// `pending`: it plays on. The device gives a report once, so that whoever is given it here is told it, whatever has
+    /// come since. Whose token owns the board no longer is told what became of the FIRE all the same: an `InterruptedError`
+    /// once the SAFE that ended that ownership has succeeded, or why that failed.
     fn wait_owner_done(&self, params: &Json) -> Result<Json> {
-        let (Some(token), Some(command_id), Some(timeout)) = (params.get("token").and_then(Json::as_str), params.get("command_id").and_then(Json::as_int),
-                                                              params.get("timeout").and_then(Json::as_f64)) else {
-            return value_error("wait_done requires token, positive command_id and timeout in [0, 1]");
+        let asked = || {
+            let command_id = match params.get("command_id")? { Json::Null => None, id => Some(u32::try_from(id.as_int()?).ok().filter(|id| *id > 0)?) };
+            let timeout = params.get("timeout")?.as_f64().filter(|timeout| (0.0..=WAIT_SLICE.as_secs_f64()).contains(timeout))?;
+            (params.as_object()?.len() == 3).then_some((params.get("token")?.as_str()?, command_id, Duration::from_secs_f64(timeout)))
         };
-        if params.as_object().is_some_and(|items| items.len() != 3) || command_id <= 0 || !(0.0..=WAIT_SLICE.as_secs_f64()).contains(&timeout) {
-            return value_error("wait_done requires token, positive command_id and timeout in [0, 1]");
-        }
-        let (command_id, timeout) = (command_id as u32, Duration::from_secs_f64(timeout));
+        let Some((token, command_id, timeout)) = asked() else {
+            return value_error("wait_done requires token, positive command_id (null: the FIRE sent last) and timeout in [0, 1]");
+        };
         let until = Instant::now() + timeout;
         let answer = |report: Option<&DoneReport>, pending: bool| Ok(Json::object(vec![("report", report.map_or(Json::Null, report_tree)), ("pending", Json::Bool(pending))]));
-        if self.named(token).is_some() {
-            let report = self.streamer.wait_done(Some(timeout), Some(command_id))?;
+        if let Some(owner) = self.named(token) {
+            let command_id = command_id.unwrap_or_else(|| self.streamer.fire_command_id());
+            if let Some(report) = self.streamer.wait_done(Some(timeout), Some(command_id))? {
+                let event = if report.fault().is_empty() { "DONE" } else { "ERROR" };
+                server_log(event, Some(&owner), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}",
+                    report.status, report.cursor, report.underflow, report.elapsed_seconds * 1e3, report.command_id));
+                return answer(Some(&report), false);
+            }
             let current = !self.streamer.stop_requested() && command_id == self.streamer.fire_command_id() && Some(command_id) == self.streamer.command_id();
             let pending = self.streamer.is_firing() && current;
-            let report = report.filter(|_| current);
-            if let Some(owner) = self.named(token) {
-                if let Some(report) = &report {
-                    let event = if report.fault().is_empty() { "DONE" } else { "ERROR" };
-                    server_log(event, Some(&owner), &format!("status=0x{:02X} cursor={:?} underflow={} elapsed_ms={:.3} command_id={}",
-                        report.status, report.cursor, report.underflow, report.elapsed_seconds * 1e3, report.command_id));
-                }
-                return answer(report.as_ref(), pending);
-            }
+            if self.named(token).is_some() { return answer(None, pending); }
         }
         // No ownership ends, and no server begins to serve, but by a SAFE that succeeded.
         let owner = self.settled.wait_timeout_while(self.ownership(), until.saturating_duration_since(Instant::now()), |owner| matches!(owner.fault, Some(Fault::Pending)))
             .unwrap_or_else(|p| p.into_inner()).0;
         match &owner.fault {
-            None => answer(None, false),
+            None => Err(Error::new(Kind::Interrupted, "the board was made safe when this client's ownership ended")),
             Some(Fault::Pending) => answer(None, true),
             Some(Fault::Failed(why)) => Err(Error::new(Kind::Runtime, why.clone())),
         }
@@ -825,8 +824,8 @@ impl Drop for PulseRemoteServer {
 
 // ------------------------------------------------------------------ client
 /// The command lane: its connection while open, and why the last one ended (`ended`) once it has. `fired`: the FIRE sent
-/// last, by the token it was sent under and its command id.
-struct ClientLane { stream: Option<TcpStream>, request_id: u64, fired: Option<(String, u32)>,
+/// last, by the token it was sent under and, once it has been answered, its command id.
+struct ClientLane { stream: Option<TcpStream>, request_id: u64, fired: Option<(String, Option<u32>)>,
                     description: Option<BoardDescription>, loaded: Option<AppliedState>, ended: Option<String> }
 
 /// The device surface of a board served by another process, plus its TCP
@@ -919,9 +918,16 @@ impl RemotePulseStreamer {
         error
     }
 
-    fn call_locked(&self, lane: &mut ClientLane, method: &str, params: Json) -> Result<Json> {
+    /// Whether anything can be sent: this client is not refused its server, and its lane is open.
+    fn ready(&self, lane: &ClientLane) -> Result<()> {
         self.refused()?;
-        let Some(stream) = lane.stream.as_mut() else { return Err(Self::not_open(lane)) };
+        if lane.stream.is_none() { return Err(Self::not_open(lane)); }
+        Ok(())
+    }
+
+    fn call_locked(&self, lane: &mut ClientLane, method: &str, params: Json) -> Result<Json> {
+        self.ready(lane)?;
+        let stream = lane.stream.as_mut().expect("open");
         lane.request_id += 1;
         let id = lane.request_id;
         let request = Json::object(vec![("id", Json::Int(id.into())), ("method", Json::str(method)), ("params", params)]);
@@ -1062,6 +1068,8 @@ impl RemotePulseStreamer {
         if !self.stopping.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             return Err(Error::new(Kind::Runtime, "a Stop arrived while this FIRE was being prepared; it was not sent"));
         }
+        self.ready(&lane)?;
+        lane.fired = self.token().clone().map(|token| (token, None));
         let receipt = match self.call_locked(&mut lane, "fire", Json::object(vec![("run_repeats", Json::Int(run_repeats.into())),
                                                                                ("scan_repeats", Json::Int(scan_repeats.into()))])) {
             Ok(receipt) => receipt,
@@ -1071,26 +1079,26 @@ impl RemotePulseStreamer {
             .filter(|_| receipt.as_object().is_some_and(|items| items.len() == 1)) else {
             return Err(Error::new(Kind::Connection, "Pulse server did not return the FIRE command identity"));
         };
-        lane.fired = self.token().clone().map(|token| (token, command_id as u32));
+        if let Some((_, answered)) = &mut lane.fired { *answered = Some(command_id as u32); }
         let applied = lane.loaded.as_ref().ok_or_else(|| Error::new(Kind::Runtime, "no application is loaded"))?.with_repeats(run_repeats, scan_repeats)?;
         lane.loaded = Some(applied.clone());
         Ok(applied)
     }
 
-    /// Await the end of the FIRE this client sent last (`command_id`: if that is the one), on connections of its own, in
-    /// slices: its report, or None: it plays on at `timeout`, or it was stopped. Its server says which, also once this
-    /// client owns the board no longer.
+    /// Await the end of the FIRE this client sent last (`command_id`: if that is the one), answered or not, on connections
+    /// of its own, in slices: its report, or None: it plays on at `timeout`, or this client stopped it. Its server says what
+    /// became of it also once this client owns the board no longer: `Interrupted`, when it has made the board safe.
     pub fn wait_done(&self, timeout: Option<Duration>, command_id: Option<u32>) -> Result<Option<DoneReport>> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         self.refused()?;
-        let Some((token, command_id)) = self.lane().fired.clone().filter(|(_, fired)| command_id.is_none_or(|asked| asked == *fired)) else { return Ok(None) };
+        let Some((token, command_id)) = self.lane().fired.clone().filter(|(_, fired)| command_id.is_none_or(|asked| *fired == Some(asked))) else { return Ok(None) };
         loop {
             self.refused()?;
             let mut slice = WAIT_SLICE.min(self.request_timeout / 2);
             if let Some(deadline) = deadline { slice = slice.min(deadline.saturating_duration_since(Instant::now())); }
             let mut lane = self.connect().map_err(|error| Error::new(Kind::Connection, format!("{CONNECTION_ENDED} ({})", error.message)))?;
             let request = Json::object(vec![("id", Json::Int(1)), ("method", Json::str("wait_done")), ("params", Json::object(vec![
-                ("token", Json::str(&token)), ("command_id", Json::Int(command_id.into())), ("timeout", Json::Float(slice.as_secs_f64())),
+                ("token", Json::str(&token)), ("command_id", command_id.map_or(Json::Null, |id| Json::Int(id.into()))), ("timeout", Json::Float(slice.as_secs_f64())),
             ]))]);
             let answer = send_frame(&mut lane, &request, Some(Instant::now() + self.request_timeout))
                 .and_then(|()| recv_frame(&mut lane, Some(Instant::now() + self.request_timeout)));
@@ -1113,7 +1121,7 @@ impl RemotePulseStreamer {
             let result = answer.get("result").cloned().unwrap_or(Json::Null);
             let report = match result.get("report") { None | Some(Json::Null) => None, Some(report) => Some(report_from_remote(report)?) };
             let Some(pending) = result.get("pending").and_then(Json::as_bool) else { return Err(Error::new(Kind::Connection, "invalid Pulse completion result")) };
-            if report.as_ref().is_some_and(|report| report.command_id != command_id) {
+            if report.as_ref().is_some_and(|report| command_id.is_some_and(|id| report.command_id != id)) {
                 return Err(Error::new(Kind::Connection, "Pulse completion belongs to another FIRE"));
             }
             if report.is_some() || !pending { return Ok(report); }
@@ -1121,8 +1129,8 @@ impl RemotePulseStreamer {
         }
     }
 
-    /// The command id of the FIRE this client sent last.
-    pub fn fire_command_id(&self) -> Option<u32> { self.lane().fired.as_ref().map(|(_, command_id)| *command_id) }
+    /// The command id of the FIRE this client sent last, once it has been answered.
+    pub fn fire_command_id(&self) -> Option<u32> { self.lane().fired.as_ref().and_then(|(_, command_id)| *command_id) }
 
     pub fn cursor(&self) -> Result<Option<u32>> {
         let mut lane = self.lane();

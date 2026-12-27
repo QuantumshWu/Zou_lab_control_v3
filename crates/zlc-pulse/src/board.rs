@@ -572,7 +572,13 @@ impl Board {
     fn follow(&self, command_id: u32) {
         let fate = loop {
             let waited = match &self.link { Link::Virtual(board) => board.wait_done(command_id), Link::Remote(client) => client.wait_done(None, Some(command_id)) };
-            let lost = match waited { Ok(Some(report)) => break Fate::Reported(report), Ok(None) => None, Err(error) => Some(error) };
+            let lost = match waited {
+                Ok(Some(report)) => break Fate::Reported(report),
+                // The board is no longer this application's, and its server has made it safe.
+                Err(error) if error.kind == Kind::Interrupted => break Fate::Safed,
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
             // Whoever makes the board safe says what became of it.
             let play = self.changed.wait_while(guard(&self.kept), |kept| kept.stopping > 0).unwrap_or_else(|poisoned| poisoned.into_inner()).play.clone();
             if play.last != Some((Some(command_id), Fate::Playing)) { return; }
@@ -581,9 +587,7 @@ impl Board {
                 (Ok(said), _) if said.get("firing").and_then(Json::as_bool) == Some(true) => std::thread::sleep(AGAIN),
                 // It plays no more: the board still knows how it ended, though its report was lost on the way here.
                 (Ok(said), lost) => break play.without_report(Some(command_id), &said, lost.map_or_else(|| "it plays no more and gave no report".into(), |error| error.message)),
-                // It plays no more, says its server, which is no longer this application's: it has made the board safe.
-                (Err(_), None) => break Fate::Safed,
-                (Err(_), Some(error)) => break play.without_report(Some(command_id), &Json::Null, error.message),
+                (Err(unsaid), lost) => break play.without_report(Some(command_id), &Json::Null, lost.unwrap_or(unsaid).message),
             }
         };
         if let Fate::Reported(report) = &fate {

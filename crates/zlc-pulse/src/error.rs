@@ -18,6 +18,8 @@ pub enum Kind {
     Timeout,
     /// `ConnectionError` and its subclasses: the channel to a board is gone.
     Connection,
+    /// `InterruptedError`: what was waited for was stopped before it had ended.
+    Interrupted,
     /// `OSError`: a file or port operation failed.
     Io,
 }
@@ -27,7 +29,7 @@ impl Kind {
         match self {
             Kind::Type => "TypeError", Kind::Value => "ValueError", Kind::Key => "KeyError",
             Kind::Runtime => "RuntimeError", Kind::Timeout => "TimeoutError", Kind::Connection => "ConnectionError",
-            Kind::Io => "OSError",
+            Kind::Interrupted => "InterruptedError", Kind::Io => "OSError",
         }
     }
 }
