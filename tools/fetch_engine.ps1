@@ -314,8 +314,7 @@ if ($DryRun) {
     return
 }
 if ($download) {
-    $local = if ($env:ZLC_V3_LOCAL) { $env:ZLC_V3_LOCAL } else { Join-Path $root '.local' }
-    $downloads = Join-Path $local 'downloads'
+    $downloads = Get-ZlcDownloads
     New-Item -ItemType Directory -Force -Path $downloads | Out-Null
     $archive = Join-Path $downloads $asset.name
     if (-not (Test-ZlcArchive $archive $asset)) {

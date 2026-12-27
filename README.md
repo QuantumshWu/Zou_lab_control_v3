@@ -89,9 +89,10 @@ Node/TypeScript). `tools\desktop.ps1` and `bin\scripts\experiment.bat`,
 available and build `target\` when Rust sources or build dependencies changed.
 The four root programs run the engine release in `bin\engine`, with the interface
 in `apps\desktop\ui`. Python and interface edits need no engine release.
-`bin\scripts\build_release.bat` builds the release into `bin\engine` and `bin\ai`
-and its archive, and commits `bin\release.json` (which names it) with the four
-programs; `build_release.bat --publish`, once that commit is pushed, makes the
+`bin\scripts\build_release.bat` builds the release's archive, puts it in place on
+this computer as on any lab PC (`bin\engine` and `bin\ai`; while a program runs, when
+the programs next start), and commits `bin\release.json`, which names it;
+`build_release.bat --publish`, once that commit is pushed, makes the
 GitHub release lab PCs download. The engine itself is never in git.
 
 | Folder | Contents |
