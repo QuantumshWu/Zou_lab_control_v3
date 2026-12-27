@@ -466,6 +466,33 @@ fn a_fire_is_known_by_its_sending_and_not_by_its_answer() {
     server.close();
 }
 
+/// What a pulse that failed puts out stands until its board is safe: the board sees to that, whoever fired it, and then
+/// the pulse is over, by its own report. That is no Stop: what was asked for before it plays. Where the board does not go
+/// safe the pulse may still play, and it is tried until it does.
+#[test]
+fn a_pulse_that_failed_is_over_once_its_board_is_safe() {
+    let (line, mut server, port, _cut) = served(false, Way::Clear);
+    let board = Board::remote("127.0.0.1", port).unwrap();
+    let document = pulses().join("imaging_template.json");
+    let fails = || line.board.publish_execution_readback(STATUS_ERROR, 0).unwrap();
+    let first = command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
+    let leave = board.leave();
+    fails();
+    let report = board.wait_report(first, Some(Duration::from_secs(10))).unwrap().expect("how it ended");
+    assert_eq!((report.outcome(), board.playing(), line.board.status()), ("error", Some(false), 0));
+    let second = command_id(&zlc_pulse::run::run_document(&board, &leave, &document, &[], None, 0, 1).expect("asked for before that"));
+    line.safe_lost.store(true, Ordering::SeqCst);
+    fails();
+    let left = board.wait_report(second, Some(Duration::from_secs(20))).unwrap().expect("what is known of it").failure().unwrap();
+    assert!(left.starts_with("could not be followed to its end and may still play: ") && left.contains("the board reported an error; the board did not go safe: "), "{left}");
+    assert_eq!((board.playing(), line.board.status()), (Some(true), STATUS_ERROR));
+    line.safe_lost.store(false, Ordering::SeqCst);
+    assert!(matches!(over(&board), Fate::Reported(report) if report.outcome() == "error" && report.command_id == second));
+    assert_eq!(line.board.status(), 0);
+    board.close().unwrap();
+    server.close();
+}
+
 /// A world that fails a pulse ends it, with what failed it; the board then plays the next.
 #[test]
 fn a_pulse_its_world_fails_reports_why() {
@@ -477,6 +504,7 @@ fn a_pulse_its_world_fails_reports_why() {
     let id = command_id(&run_document(&board, &document, &[], None, 1, 1).unwrap());
     let report = board.wait_report(id, Some(Duration::from_secs(5))).unwrap().expect("its report");
     assert_eq!(done_json(Some(&report)).get("status").and_then(Json::as_str), Some("error"));
+    assert_eq!(board.snapshot().unwrap().get("status").and_then(Json::as_int), Some(0), "the board is safe by then");
     assert!(report.fault().contains("virtual world playback failed: the simulation is gone"), "{}", report.fault());
     board.set_world(None);
     let id = command_id(&run_document(&board, &document, &[], None, 1, 1).unwrap());

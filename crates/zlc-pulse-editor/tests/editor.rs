@@ -227,8 +227,8 @@ fn a_stop_ends_an_on_pulse_still_on_its_way() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// How its pulse ended the board tells the editor, whether it was to end or not: a failure is said, and the board made
-/// safe. A pulse that can no longer be followed is said, still taken to play, and holds nobody off the board.
+/// How its pulse ended the board tells the editor, whether it was to end or not: a failure is said. A pulse that can no
+/// longer be followed is said, still taken to play, and holds nobody off the board.
 #[test]
 fn a_pulse_that_fails_or_is_lost_is_told() {
     struct Broken;
@@ -247,7 +247,7 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
         let (kind, text) = said(&mut editor);
         assert!(kind == "warning" && text.starts_with("The pulse failed: ") && text.contains("the simulation is gone"), "{repeats}: {kind} {text}");
         let state = editor.state();
-        assert_eq!((&state["board"]["firing"], &state["summary"], editor.drives()), (&json!(false), &json!("Stopped"), false), "{repeats}");
+        assert_eq!((&state["board"]["firing"], state["summary"].as_str(), &state["stopping"], editor.drives()), (&json!(false), Some(text.trim_end_matches('.')), &json!(false), false), "{repeats}");
     }
     let board = Board::virtual_board(None).unwrap();
     let geometry = board.description().geometry;

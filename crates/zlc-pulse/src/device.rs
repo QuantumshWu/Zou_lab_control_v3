@@ -77,8 +77,12 @@ impl DoneReport {
         else if self.status & STATUS_DONE != 0 { "done" } else { "unread" }
     }
 
-    /// Whether the board itself said that it is over.
+    /// Whether the board itself said how it ended.
     pub fn ended(&self) -> bool { self.outcome() != "unread" }
+
+    /// Whether it ended otherwise than it should. What it puts out then stands, a sequence cut short, until the board is made
+    /// safe: an engine that underruns stalls where it is.
+    pub fn failed(&self) -> bool { self.ended() && self.outcome() != "done" }
 
     /// What there is to say of it, after its name, unless it played as it should.
     pub fn failure(&self) -> Option<String> {

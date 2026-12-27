@@ -207,13 +207,18 @@ fn play(program: &CompiledProgram, rows: &[Vec<u64>], run_repeats: u64, scan_rep
 
 enum Link { Virtual(VirtualBoard), Remote(RemotePulseStreamer) }
 
+impl Link {
+    fn safe(&self) -> Result<SafeReadback> { match self { Link::Virtual(board) => board.safe(), Link::Remote(client) => client.safe() } }
+}
+
 /// What became of a FIRE. The board follows each it sends to its end and keeps its last one's: a FIRE is over when
 /// it has ended, whether or not anybody asked, and whoever asks is told, as often as it asks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fate {
     /// The board plays it.
     Playing,
-    /// Its report. One that could not be followed to its end ([`DoneReport::ended`]) may still play, until more is known.
+    /// Its report: one that failed has been made safe since. One that could not be followed to its end
+    /// ([`DoneReport::ended`]), or did not go safe, may still play, until more is known.
     Reported(DoneReport),
     /// The board was made safe, here or for another client of its server, before it ended: it reports nothing.
     Safed,
@@ -408,7 +413,7 @@ impl Board {
     /// board holds what it now says it holds.
     pub fn rejoin(&self) -> Result<()> {
         let Link::Remote(client) = &self.link else { return Ok(()) };
-        self.ending(|| {
+        self.ending(Fate::Safed, || {
             client.refuse(None);
             client.disconnect();
             client.open()
@@ -426,7 +431,7 @@ impl Board {
     pub fn hold_elsewhere(&self, reason: Option<String>) {
         let Link::Remote(client) = &self.link else { return };
         if reason.is_none() || client.refusal().is_some() { return client.refuse(reason); }
-        let _ = self.ending(|| { client.refuse(reason); Ok(()) });
+        let _ = self.ending(Fate::Safed, || { client.refuse(reason); Ok(()) });
         self.change(|Kept { play, .. }| { play.held = None; true });
     }
 
@@ -441,18 +446,19 @@ impl Board {
         match &self.link { Link::Virtual(_) => None, Link::Remote(client) => client.local_address() }
     }
 
-    /// Do what makes the board safe. Then what this application played has stopped, and a FIRE that had not ended
-    /// will not report; when it could not be done, that FIRE may still play. Until then nobody else says what
+    /// Do what makes the board safe. Then what this application played has stopped, and of a FIRE that was not over `then` is
+    /// what became; when it could not be done, that FIRE may still play. Until then nobody else says what
     /// became of it, and nothing is fired: the last FIRE is the one that this has ended.
-    fn ending<T>(&self, make_safe: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn ending<T>(&self, then: Fate, make_safe: impl FnOnce() -> Result<T>) -> Result<T> {
         guard(&self.kept).stopping += 1;
         let _safing = Safing(self);
         let made = make_safe();
         self.change(|Kept { play, .. }| {
             let Some(number) = play.last.as_ref().map(|last| last.number) else { return false };
-            let now = match &made {
-                Ok(_) => Fate::Safed,
-                Err(error) => play.without_report(None, format!("the board did not go safe: {}", error.message)),
+            let now = match (&made, then) {
+                (Ok(_), then) => then,
+                (Err(error), Fate::Reported(failed)) => play.without_report(None, format!("{}; the board did not go safe: {}", failed.fault(), error.message)),
+                (Err(error), _) => play.without_report(None, format!("the board did not go safe: {}", error.message)),
             };
             play.told(number, now)
         });
@@ -673,10 +679,42 @@ impl Board {
         }
     }
 
-    /// Follow FIRE `number` to its end, and keep what became of it. The board gives a report once: here alone it is asked,
-    /// and asked again for as long as the FIRE is not known to be over, unless whoever serves it will not say. That ends
-    /// with the next FIRE too.
+    /// FIRE `number` has failed, as `report` says: the board is made safe, whoever fired it, and it is over then. Whether it
+    /// is. `tried`: how that went the last time, as the journal has it.
+    fn failed(&self, number: u64, report: DoneReport, tried: &mut Option<Option<Error>>) -> bool {
+        let _safing = {
+            let mut kept = self.settled();
+            // Made safe by another hand meanwhile: the board may play the next one.
+            if kept.play.last.as_ref().is_none_or(|last| last.number != number || last.fate.over()) { return true; }
+            kept.stopping += 1;
+            Safing(self)
+        };
+        if tried.is_none() { self.reported(&report); }
+        let began = Instant::now();
+        let left = self.ending(Fate::Reported(report), || self.link.safe()).err();
+        let over = left.is_none();
+        if tried.as_ref() != Some(&left) { self.made_safe(began, left.as_ref()); }
+        *tried = Some(left);
+        over
+    }
+
+    /// The journal's line of a report, when it is read: `elapsed_seconds` after its FIRE is when the board itself was done,
+    /// or was found to be.
+    fn reported(&self, report: &DoneReport) {
+        self.say("report", json!({"command_id": report.command_id, "status": report.status, "elapsed_seconds": report.elapsed_seconds,
+            "cursor": report.cursor, "underflow": report.underflow, "observer_error": report.observer_error}));
+    }
+
+    /// The journal's line of a SAFE.
+    fn made_safe(&self, began: Instant, error: Option<&Error>) {
+        self.say("safe", json!({"ms": began.elapsed().as_secs_f64() * 1e3, "error": error.map(|error| error.message.clone())}));
+    }
+
+    /// Follow FIRE `number` to its end, and keep what became of it; one that has failed is over once the board has been made
+    /// safe ([`Board::failed`]). The board gives a report once: here alone it is asked, and asked again for as long as the
+    /// FIRE is not known to be over, unless whoever serves it will not say. That ends with the next FIRE too.
     fn follow(board: &Weak<Board>, number: u64) {
+        let mut tried = None;
         while let Some(board) = board.upgrade() {
             let Some(fired) = board.unended(number) else { return };
             let waited = match &board.link { Link::Virtual(board) => board.wait_done(fired.command_id), Link::Remote(client) => client.wait_done(None, fired.command_id) };
@@ -690,13 +728,15 @@ impl Board {
                     board.unreported(&fired, unsaid.err())
                 }
             };
-            let news = board.change(|Kept { play, .. }| play.told(number, now.clone()));
-            if let (true, Fate::Reported(report)) = (news, &now) {
-                // `elapsed_seconds` after its FIRE is when the board itself was done, or was found to be; this line is when that was read.
-                board.say("report", json!({"command_id": report.command_id, "status": report.status, "elapsed_seconds": report.elapsed_seconds,
-                    "cursor": report.cursor, "underflow": report.underflow, "observer_error": report.observer_error}));
-            }
-            if now.over() || refused { return; }
+            let over = match now {
+                Fate::Reported(report) if report.failed() => board.failed(number, report, &mut tried),
+                now => {
+                    let news = board.change(|Kept { play, .. }| play.told(number, now.clone()));
+                    if let (true, Fate::Reported(report)) = (news, &now) { board.reported(report); }
+                    now.over()
+                }
+            };
+            if over || refused { return; }
             drop(board);
             std::thread::sleep(AGAIN);
         }
@@ -754,8 +794,8 @@ impl Board {
     /// to play begins after it all the same: that is the board's Stop to take back.
     pub fn safe(&self) -> Result<SafeReadback> {
         let began = Instant::now();
-        let readback = self.ending(|| match &self.link { Link::Virtual(board) => board.safe(), Link::Remote(client) => client.safe() });
-        self.say("safe", json!({"ms": began.elapsed().as_secs_f64() * 1e3, "error": readback.as_ref().err().map(|error| error.message.clone())}));
+        let readback = self.ending(Fate::Safed, || self.link.safe());
+        self.made_safe(began, readback.as_ref().err());
         readback
     }
 
@@ -772,7 +812,7 @@ impl Board {
     /// safe, or (a `ConnectionError`) the connection had gone before, so that nobody could be told to make it so.
     pub fn close(&self) -> Result<()> {
         self.let_go();
-        let closed = self.ending(|| match &self.link {
+        let closed = self.ending(Fate::Safed, || match &self.link {
             Link::Virtual(board) => { let _ = board.safe(); board.streamer.close() }
             Link::Remote(client) => client.close(),
         });

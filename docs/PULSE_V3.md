@@ -195,7 +195,13 @@ board cannot be read now.)
 A FIRE is over when it has ended, whether or not anybody asked. Each change is told
 (`Board::on_change`), and whoever asks (`pulse_wait_done`, a run's watch of it) is
 told the same, as often as it asks. The editor hears so how its own pulse ended, one
-without end too: it says a failure and makes the board safe.
+without end too, and says a failure.
+
+What a pulse that failed puts out stands: an engine that underruns stalls at the row it
+is at, its outputs held. So the board itself makes it safe, whoever fired it
+(`Board::failed`), and the FIRE is over then, by its own report. Where the board does not
+go safe it may still play, which is said with what failed, and it is tried again each
+second until it does.
 
 Refused, never waited on: a FIRE that was made safe (Stop, stop_all, a SAFE
 elsewhere on a remote board), one that is not the board's last, one this board

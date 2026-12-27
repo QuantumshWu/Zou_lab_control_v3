@@ -560,18 +560,17 @@ impl Editor {
         (last.command_id? == self.link.fired?).then_some(last.fate)
     }
 
-    /// What the board does now; whether that changes what the window shows. A pulse of this editor's that failed is
-    /// told, once, and the board made safe; one that could not be followed to its end may still play, and is only told.
+    /// What the board does now; whether that changes what the window shows. That a pulse of this editor's failed, or could
+    /// not be followed to its end, is told once.
     fn adopt_board_state(&mut self, state: BoardState) -> bool {
         let changed = state != self.link.state;
         self.link.state = state;
         let Some(Fate::Reported(report)) = self.own() else { return changed };
         self.link.fired = None;
         let Some(failure) = report.failure() else { return changed };
-        self.unasked(|editor| {
-            if report.ended() { let _ = editor.stop(); }
-            editor.warn(format!("The pulse {failure}"));
-        });
+        let said = format!("The pulse {failure}");
+        self.summary_note = Some(said.clone());
+        self.unasked(|editor| editor.warn(said));
         true
     }
 
@@ -626,7 +625,10 @@ impl Editor {
             }
             Came::Drove { operation, drive, revision, result, state, source, rows, finite } => {
                 if !self.command_delivered(operation) { return false; }
-                if let Ok(command_id) = result { self.link.fired = Some(command_id); }
+                if let Ok(command_id) = result {
+                    self.link.fired = Some(command_id);
+                    if drive == Drive::Fire { self.summary_note = Some("Started".into()); }
+                }
                 self.adopt_board_state(state.clone());
                 // v2: what the board reports holding IS what this revision plays -- its Config
                 // filled in -- not the digest of the editor's own compile.
@@ -637,7 +639,6 @@ impl Editor {
                         let geometry = self.compiler_target().map(|(g, _)| g).ok();
                         self.link.applied_scan = geometry.and_then(|geometry| applied_scan_text(&source, &rows, &digest, &geometry));
                         if revision == self.revision { *self.link.digest.borrow_mut() = (revision + 1, digest); }
-                        self.summary_note = Some("Started".into());
                         Ok(json!({"command_id": fired, "until_stop": !finite}))
                     }
                     (Ok(_), Drive::Hold(held)) => {
