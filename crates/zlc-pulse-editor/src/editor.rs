@@ -401,7 +401,7 @@ impl Editor {
     }
 
     // ------------------------------------------------------------- documents
-    /// `start_new_pulse`: on the board this bench has.
+    /// `start_new_pulse`: on the board this bench has. Nothing in it is anybody's work yet: it is unsaved once it is edited.
     pub fn start_new_pulse(&mut self) -> bool {
         let target = self.link.board_target.clone().or_else(|| self.deployed.as_ref().map(|d| d.target.clone()));
         let step = self.link.board_step_ns.or_else(|| self.compiler_target().ok().map(|(_, clock)| 1e9 / clock));
@@ -412,6 +412,7 @@ impl Editor {
         match candidate {
             Ok(sequence) => {
                 self.accept_state(EditorState { sequence: Some(Arc::new(sequence)), section: EditorSection::default() });
+                self.saved = self.state.clone();
                 self.path.clear();
                 self.component_context.clear();
                 self.selected_subpulse.clear();

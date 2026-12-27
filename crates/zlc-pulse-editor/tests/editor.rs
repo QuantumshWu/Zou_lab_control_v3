@@ -52,6 +52,7 @@ fn author_save_reopen_connect_fire_and_stop() {
     let state = editor.state();
     assert_eq!(state["schedule"]["periods"].as_array().unwrap().len(), 2);
     assert_eq!(state["title"], "PulseGUI · untitled");
+    assert_eq!(state["dirty"], false, "nothing of anybody's is lost with it");
     assert_eq!(state["preview"]["selectors"], true, "selectors default on");
     assert_eq!(state["status"], "idle", "no board: nothing runs yet");
     command(&mut editor, "pulse_edit", json!({"edit": "duration", "period_id": "period1", "value": "2.5", "unit": "µs"}));
