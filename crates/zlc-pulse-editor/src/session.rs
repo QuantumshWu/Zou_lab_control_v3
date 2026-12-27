@@ -451,8 +451,9 @@ impl Editor {
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
         let revision = self.revision;
         self.submit_device(Doing::Holding, move |operation| {
-            let held = point.unwrap_or_else(|| board.cursor().ok().flatten().map_or(0, |cursor| cursor as usize % count.max(1)));
-            let resolved = resolve_scan_point(&source, Some(&effective[held])).map(Arc::new);
+            let at = point.map_or_else(|| board.cursor().map(|cursor| cursor.map_or(0, |cursor| cursor as usize % count.max(1))), Ok);
+            let held = at.as_ref().copied().unwrap_or(0);
+            let resolved = at.and_then(|held| resolve_scan_point(&source, Some(&effective[held]))).map(Arc::new);
             let result = resolved.and_then(|resolved| compile_sequence(&resolved, &geometry, clock).map(|program| (resolved, Arc::new(program))));
             let (result, source) = match result {
                 Ok((resolved, program)) => (drive(&board, &leave, program, resolved.clone(), Vec::new(), 0, 1, true), resolved),
