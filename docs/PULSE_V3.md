@@ -131,9 +131,11 @@ came out (`Editor::take_settled`): `pulse_fire` `{command_id, until_stop}`,
 Every answer carries what the editor warned of in carrying its command out, and
 nothing of another's (`last_warning`; in a refusal, before its reason): that the
 board a `pulse_connect` let go may still play, that an edit unbound a field. The
-window tells the operator the same in a dialog, but for what a client's command
-says at once. What is said stands until the window's page has it, and what is said
-meanwhile is said with it, each thing once.
+window tells the operator in a dialog what came of the operator's own commands, and,
+whoever asked, of the board itself: that a pulse failed, that a board let go may
+still play, a play or a Stop that came to nothing while the board plays, or may; the
+rest of a client's is in the summary line. What is said stands until the window's
+page has it, and what is said meanwhile is said with it, each thing once.
 
 | Command | Access | Meaning |
 |---|---|---|

@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 use zlc_pulse_editor::editor::{Deployed, Editor};
 use zlc_pulse::board::{Board, Fate, Fired};
-use zlc_pulse_editor::session::{Job, Outcome};
+use zlc_pulse_editor::session::Job;
 
 #[path = "../../zlc-pulse/tests/line/mod.rs"]
 mod line;
@@ -20,7 +20,7 @@ fn settle(editor: &mut Editor) {
         for job in jobs {
             let outcome = match job {
                 Job::Device { work } | Job::Safe { work } => work(),
-                Job::Program { source, fields } => Outcome::Program { source, fields, table: Err("no interpreter in this test".into()) },
+                Job::Program { then, .. } => then(Err("no interpreter in this test".into())),
             };
             editor.deliver(outcome);
         }
@@ -268,7 +268,7 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     let (kind, text) = said(&mut editor);
     assert!(kind == "warning" && text.starts_with("The previous board was let go, but FIRE ") && text.contains(" may still play: ")
             && text.contains("the board did not go safe: ") && text.contains("STILL PLAYING"), "{kind} {text}");
-    // Whatever became of the connection asked for, and whoever asked: that is said after it.
+    // Said whoever asked for another connection; what became of that is said after it to the operator who did.
     let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     for (elsewhere, then) in [(json!({"mode": "offline"}), "Disconnected; this editor is now edit only"),
                               (json!({"mode": "remote", "endpoint": nobody}), "Cannot connect to remote ")] {
@@ -281,8 +281,8 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
             editor.command("pulse_connect", &args(elsewhere.clone()), operator).unwrap();
             settle(&mut editor);
             let (kind, text) = said(&mut editor);
-            let whole = |text: &str| text.starts_with("The previous board was let go, but FIRE ") && text.contains("STILL PLAYING and the board must be stopped another way. ");
-            assert!(kind == "warning" && whole(&text) && text.contains(then), "{elsewhere}: {kind} {text}");
+            let whole = |text: &str| text.starts_with("The previous board was let go, but FIRE ") && text.contains("STILL PLAYING and the board must be stopped another way.");
+            assert!(kind == "warning" && whole(&text) && text.contains(then) == operator, "{elsewhere}: {kind} {text}");
             let (_, answer) = editor.take_settled().pop().unwrap();
             let warned = editor.facts()["last_warning"].as_str().unwrap().to_owned();
             match answer {
@@ -290,6 +290,17 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
                 Err(why) => assert!(whole(&why) && why.contains(then) && why == warned, "{why}"),
             }
         }
+    }
+    line.safe_lost.store(false, std::sync::atomic::Ordering::SeqCst);
+    // A play and a Stop of a client's that the board does not take while it plays.
+    playing(&mut editor);
+    line.safe_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (action, failed) in [("pulse_fire", "SAFE was not answered. Firing stopped: "), ("pulse_stop", "Stop failed: ")] {
+        shown(&mut editor);
+        editor.command(action, &Map::new(), false).unwrap();
+        settle(&mut editor);
+        let (kind, text) = said(&mut editor);
+        assert!(kind == "warning" && text.contains(failed), "{action}: {kind} {text}");
     }
     line.safe_lost.store(false, std::sync::atomic::Ordering::SeqCst);
     // The board of a server that goes away while it plays.
@@ -369,6 +380,33 @@ fn an_answer_has_only_what_its_own_command_warned_of() {
         assert_eq!(opened, json!({"path": null, "last_warning": said}));
         assert_eq!(editor.state()["message"]["text"], if operator { json!(format!("{said}.")) } else { Value::Null });
     }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Whoever asked is told what came of it, at once or once the board is through with it: of a client's command the window
+/// has the summary line and no dialog. What the board still plays against what was asked, or may, the operator is told of.
+#[test]
+fn a_clients_board_command_is_answered_and_leaves_the_operator_alone() {
+    let (folder, mut editor) = connected("asked");
+    fn ask(editor: &mut Editor, action: &str, value: Value) -> (std::result::Result<Value, String>, Value, Value) {
+        shown(editor);
+        editor.take_settled();
+        editor.command(action, &args(value), false).unwrap();
+        settle(editor);
+        let state = editor.state();
+        (editor.take_settled().pop().unwrap().1, state["summary"].clone(), state["message"]["text"].clone())
+    }
+    let nothing = "The board has no pulse applied yet; there is nothing to sync";
+    assert_eq!(ask(&mut editor, "pulse_sync", json!({})).0, Err(nothing.into()));
+    command(&mut editor, "pulse_fire", json!({}));
+    let (came, summary, said) = ask(&mut editor, "pulse_sync", json!({}));
+    let report = came.unwrap()["report"].as_str().unwrap().to_owned();
+    assert!(report.starts_with("Synced from the board"), "{report}");
+    assert_eq!((summary, said), (json!(report), Value::Null));
+    command(&mut editor, "pulse_edit", json!({"edit": "duration", "period_id": "period1", "value": "2.5", "unit": "µs"}));
+    let (came, _, said) = ask(&mut editor, "pulse_sync", json!({}));
+    assert!(came.unwrap_err().contains("pass discard_changes=true"), "what the client can do");
+    assert_eq!(said, Value::Null);
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -544,9 +582,7 @@ fn a_status_answer_that_finds_the_board_as_it_was_changes_nothing_shown() {
         let mut jobs = editor.take_jobs();
         assert_eq!(jobs.len(), 1, "one status question");
         let Job::Device { work } = jobs.remove(0) else { panic!("the status question is a device job") };
-        let outcome = work();
-        assert!(matches!(outcome, Outcome::Polled { .. }));
-        editor.deliver(outcome)
+        editor.deliver(work())
     };
     let poll = |editor: &mut Editor| { editor.poll(); answer(editor) };
     assert!(!poll(&mut editor), "idle and idle again");
@@ -616,10 +652,10 @@ fn infinite_scan_cycles_advance_after_program_generation_and_from_held_point() {
     command(&mut editor, "pulse_scan", json!({"op":"edit_source", "source":"a = [1000, 2000, 3000]\nb = [5000 - x for x in a]\nscan_table = {'duration:period1': a, 'duration:period2': b}"}));
     editor.command("pulse_scan", &args(json!({"op":"run"})), true).unwrap();
     for job in editor.take_jobs() {
-        if let Job::Program { source, fields } = job {
-            editor.deliver(Outcome::Program {source, fields, table:Ok(Some(ScanTable::Columns(vec![
+        if let Job::Program { then, .. } = job {
+            editor.deliver(then(Ok(Some(ScanTable::Columns(vec![
                 ("duration:period1".into(), vec![1000.,2000.,3000.]),
-                ("duration:period2".into(), vec![4000.,3000.,2000.])])))});
+                ("duration:period2".into(), vec![4000.,3000.,2000.])])))));
         } else { panic!("expected scan program"); }
     }
     assert_eq!(editor.state()["scan"]["points"], 3);

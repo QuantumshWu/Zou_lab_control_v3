@@ -924,12 +924,9 @@ impl PulseHost {
             match job {
                 Job::Device { work } => self.desk.device_lane().run(move || post(PulseEvent::Outcome(work()))),
                 Job::Safe { work } => self.desk.safe_lane().run(move || post(PulseEvent::Outcome(work()))),
-                Job::Program { source, fields } => {
+                Job::Program { source, then } => {
                     let python = self.python.clone();
-                    self.program.run(move || {
-                        let table = run_scan_program(python.as_deref(), &source);
-                        post(PulseEvent::Outcome(Outcome::Program { source, fields, table }));
-                    });
+                    self.program.run(move || post(PulseEvent::Outcome(then(run_scan_program(python.as_deref(), &source)))));
                 }
             }
         }

@@ -243,22 +243,20 @@ impl Editor {
         json!({"accepted": true})
     }
 
-    /// v2 save_pulse: a document saved is said to the operator (a dialog), else left in the summary.
-    fn say_saved(&mut self, said: String) { if self.client { self.summary_note = Some(said) } else { self.done(said) } }
-
     /// The file the last command writes, if it writes one.
     pub fn take_write(&mut self) -> Option<Write> { self.file.take() }
 
     /// The host wrote that file, or could not: what the command answers. One that could not be written changes nothing.
     pub fn written(&mut self, write: Write, result: std::result::Result<(), String>) -> Answer {
         let Write { path, client, then, .. } = write;
-        self.carry_out(client, |editor| {
+        let came = self.carry_out(client, |editor| {
             if let Err(error) = result { return editor.refuse(format!("Cannot save: {error}")); }
             // Whatever the pages showed of that file is worked out again.
             editor.revision += 1;
             then(editor);
             Ok(json!({"path": path.display().to_string()}))
-        })
+        });
+        self.told(came)
     }
 
     /// Subpulse files changed on the disk: what the pages show of them is worked out again.
@@ -290,10 +288,8 @@ impl Editor {
     pub fn state_folder(&self) -> String { self.save_folder().display().to_string() }
 
     // ------------------------------------------------------------- words
-    /// Say `text` to the operator, but for what a client's command says. What the window's page does not have yet
-    /// (`recycle`) is said with it, never lost by it.
+    /// Say `text` to the operator. What the window's page does not have yet (`recycle`) is said with it, never lost by it.
     fn say(&mut self, kind: Saying, text: &str) {
-        if self.client { return; }
         self.messages += 1;
         let message = self.message.get_or_insert_with(|| Message { id: 0, kind, words: Words::default() });
         message.id = self.messages;
@@ -301,19 +297,28 @@ impl Editor {
         message.words.add(text);
     }
 
-    /// Something was let go, went wrong or was refused: the operator is told in the window, and whoever asked for what is
-    /// being carried out by its answer.
+    /// Something was let go, went wrong or was refused in what is being carried out: whoever asked for that is told, the
+    /// operator in the window, a client by its answer.
     pub fn warn(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.warned.add(&text);
         self.own.add(&text);
-        self.say(Saying::Warning, &text);
+        if !self.client { self.say(Saying::Warning, &text); }
+    }
+
+    /// `work` that no command asked for, or of the board itself, in whatever is being carried out: the operator is told.
+    pub(crate) fn unasked<T>(&mut self, work: impl FnOnce(&mut Editor) -> T) -> T {
+        let client = std::mem::take(&mut self.client);
+        let came = work(self);
+        self.client = client;
+        came
     }
 
     /// Sync's question, for the window to ask.
     pub(crate) fn ask_sync_discard(&mut self) { self.say(Saying::SyncDiscard, "Discard unsaved Pulse edits?"); }
 
-    pub(crate) fn done(&mut self, text: impl Into<String>) { self.say(Saying::Info, &text.into()); }
+    /// What came about, in a sentence (v2 save_pulse): a dialog for the operator who asked for it, else left in the summary.
+    fn done(&mut self, said: String) { if self.client { self.summary_note = Some(said) } else { self.say(Saying::Info, &said) } }
 
     /// What was asked for did not come about: why, after what else it warned of.
     pub(crate) fn refuse(&mut self, why: String) -> Answer { self.warn(why); Err(self.own.text()) }
@@ -321,28 +326,27 @@ impl Editor {
     /// It came about, in a sentence.
     pub(crate) fn report(&mut self, said: String) -> Answer { self.done(said.clone()); Ok(json!({"report": said})) }
 
-    /// `answer`, with what was warned of in carrying it out.
-    fn told(&self, mut answer: Value) -> Value {
-        if let (Some(told), false) = (answer.as_object_mut(), self.own == Words::default()) { told.insert("last_warning".into(), json!(self.own.text())); }
-        answer
+    /// What was carried out last, as whoever asked for it is answered: with what was warned of in that.
+    fn told(&self, came: Answer) -> Answer {
+        came.map(|mut answer| {
+            if let (Some(told), false) = (answer.as_object_mut(), self.own == Words::default()) { told.insert("last_warning".into(), json!(self.own.text())); }
+            answer
+        })
     }
 
     /// What a command set going came out: its answer.
     pub(crate) fn settle(&mut self, going: Going, came: Answer) {
-        let came = came.map(|answer| self.told(answer));
+        let came = self.told(came);
         self.settled.push((going, came));
     }
 
-    /// What comes from here on is said in the window, whoever asked for it: `own` is of it alone.
-    pub(crate) fn begin(&mut self) { self.own = Words::default(); }
-
-    /// `work` carried out for whoever asked: a client is told by its answer, the operator in the window.
-    fn carry_out(&mut self, client: bool, work: impl FnOnce(&mut Editor) -> Answer) -> Answer {
-        self.begin();
+    /// `work` carried out for whoever asked for it: a client is told by its answer, the operator in the window.
+    pub(crate) fn carry_out<T>(&mut self, client: bool, work: impl FnOnce(&mut Editor) -> T) -> T {
+        self.own = Words::default();
         self.client = client;
-        let answer = work(self).map(|answer| self.told(answer));
+        let came = work(self);
         self.client = false;
-        answer
+        came
     }
 
     /// [`Editor::carry_out`] of a new command.
@@ -350,7 +354,8 @@ impl Editor {
         self.begun = None;
         self.summary_note = None;
         self.warned = Words::default();
-        self.carry_out(!operator, work)
+        let came = self.carry_out(!operator, work);
+        self.told(came)
     }
 
     // ------------------------------------------------------------- state
@@ -545,7 +550,7 @@ impl Editor {
             // The file names its pulse; a draft that has become another meanwhile (a Sync) stays as it is, unsaved.
             if editor.state == draft { editor.accept_state(saved.clone()); }
             (editor.path, editor.saved) = (path, saved);
-            editor.say_saved(said);
+            editor.done(said);
         }))
     }
 
@@ -1116,7 +1121,7 @@ impl Editor {
                     }
                     if context.is_empty() { (editor.subpulse_path, editor.subpulse_saved) = (path, Some(fragment)); }
                     else if kept.is_some() { editor.instance_saved.insert(context, fragment); }
-                    editor.say_saved(said);
+                    editor.done(said);
                 }));
             }
             "insert" | "insert_file" => {
@@ -1374,9 +1379,8 @@ impl Editor {
         if self.scan_running { return Err("The scan program is still running".into()); }
         self.scan_running = true;
         self.say_scan("Running the scan program…", "task");
-        let source = self.state.section.scan_source.clone();
-        let fields = self.scan_fields();
-        self.jobs.push(Job::program(source, fields));
+        let (source, fields) = (self.state.section.scan_source.clone(), self.scan_fields());
+        self.jobs.push(Job::program(self.client, source, fields));
         self.begun = Some(Going::Program);
         Ok(json!({"accepted": true}))
     }

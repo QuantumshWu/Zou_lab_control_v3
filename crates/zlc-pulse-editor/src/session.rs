@@ -78,12 +78,15 @@ pub enum Job {
     Device { work: Work },
     /// SAFE, beside whatever the device lane is doing.
     Safe { work: Work },
-    /// The operator's scan program (Python), run by the host's interpreter.
-    Program { source: String, fields: Vec<(String, String)> },
+    /// The scan program (Python), run by the host's interpreter: `then` is given its table, or why there is none.
+    Program { source: String, then: Box<dyn FnOnce(Result<Option<ScanTable>, String>) -> Outcome + Send> },
 }
 
 impl Job {
-    pub(crate) fn program(source: String, fields: Vec<(String, String)>) -> Job { Job::Program { source, fields } }
+    pub(crate) fn program(client: bool, source: String, fields: Vec<(String, String)>) -> Job {
+        let run = source.clone();
+        Job::Program { source, then: Box::new(move |table| Outcome { client, came: Came::Program { source: run, fields, table } }) }
+    }
 }
 
 /// What a command set going on a lane, over with that lane's answer: a board command, by its number, or the scan program.
@@ -107,15 +110,17 @@ impl Doing {
     }
 }
 
-/// One lane's answer.
-pub enum Outcome {
+/// One lane's answer, and whether a client asked for it: who is told what came of it.
+pub struct Outcome { client: bool, came: Came }
+
+enum Came {
     Connected { operation: u64, mode: String, endpoint: String, released: Option<String>, result: Result<Option<(Arc<Board>, BoardState)>, String> },
     /// `result`: the FIRE's command id.
     Drove { operation: u64, drive: Drive, revision: u64, result: Result<u32, String>, state: BoardState,
             source: Arc<Sequence>, rows: Vec<Vec<u64>>, finite: bool },
     /// `board`: the board this Stop made safe (a Connect may have replaced it since).
     Stopped { operation: u64, result: Result<(), String>, state: BoardState, board: Arc<Board> },
-    Synced { operation: u64, discard: bool, operator: bool, result: Result<(Option<AppliedState>, BoardState), String> },
+    Synced { operation: u64, discard: bool, result: Result<(Option<AppliedState>, BoardState), String> },
     Polled { operation: u64, epoch: u64, state: BoardState },
     Program { source: String, fields: Vec<(String, String)>, table: Result<Option<ScanTable>, String> },
 }
@@ -266,11 +271,11 @@ impl Editor {
     }
 
     /// Put a command on the device lane: `work` makes its outcome, under its number.
-    fn submit_device(&mut self, doing: Doing, work: impl FnOnce(u64) -> Outcome + Send + 'static) {
-        let operation = self.begin_board();
+    fn submit_device(&mut self, doing: Doing, work: impl FnOnce(u64) -> Came + Send + 'static) {
+        let (operation, client) = (self.begin_board(), self.client);
         self.link.busy = Some((operation, doing));
         self.summary_note = None;
-        self.jobs.push(Job::Device { work: Box::new(move || work(operation)) });
+        self.jobs.push(Job::Device { work: Box::new(move || Outcome { client, came: work(operation) }) });
     }
 
     /// The jobs the last commands produced, for the host's lanes.
@@ -374,7 +379,7 @@ impl Editor {
                 _ => Board::virtual_board(None).map(Some),
             }.map(|board| board.map(|board| { let state = BoardState::of(&board); (board, state) }))
              .map_err(|error| error.message);
-            Outcome::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
+            Came::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
         });
         Ok(json!({"accepted": true}))
     }
@@ -420,7 +425,7 @@ impl Editor {
         self.submit_device(Doing::Starting, move |operation| {
             let result = compile_sequence(&source, &geometry, clock)
                 .and_then(|program| drive(&board, &leave, Arc::new(program), source.clone(), rows.clone(), run_repeats, sweeps, false)).map_err(|error| error.message);
-            Outcome::Drove { operation, drive: Drive::Fire, revision, result, state: BoardState::of(&board), source, rows, finite }
+            Came::Drove { operation, drive: Drive::Fire, revision, result, state: BoardState::of(&board), source, rows, finite }
         });
         Ok(json!({"accepted": true}))
     }
@@ -452,7 +457,7 @@ impl Editor {
                 Ok((resolved, program)) => (drive(&board, &leave, program, resolved.clone(), Vec::new(), 0, 1, true), resolved),
                 Err(error) => (Err(error), Arc::new(source)),
             };
-            Outcome::Drove { operation, drive: Drive::Hold(held), revision, result: result.map_err(|error| error.message), state: BoardState::of(&board),
+            Came::Drove { operation, drive: Drive::Hold(held), revision, result: result.map_err(|error| error.message), state: BoardState::of(&board),
                              source, rows: Vec::new(), finite: false }
         });
         Ok(json!({"accepted": true}))
@@ -464,14 +469,14 @@ impl Editor {
     pub fn stop(&mut self) -> Result<Value, String> {
         let board = self.require_board()?;
         if let Some((ended, _)) = self.link.busy.take_if(|(_, doing)| *doing != Doing::Connecting) { self.settle(Going::Board(ended), Err(STOPPED.into())); }
-        let operation = self.begin_board();
+        let (operation, client) = (self.begin_board(), self.client);
         // Its answer says what became of the pulse.
         self.link.fired = None;
         self.link.stopping = true;
         let safe = board.stop();
         self.jobs.push(Job::Safe { work: Box::new(move || {
             let result = safe().map(|_| ()).map_err(|error| error.message);
-            Outcome::Stopped { operation, result, state: BoardState::of(&board), board }
+            Outcome { client, came: Came::Stopped { operation, result, state: BoardState::of(&board), board } }
         }) });
         Ok(json!({"accepted": true}))
     }
@@ -481,10 +486,9 @@ impl Editor {
     pub fn sync(&mut self, discard: bool) -> Result<Value, String> {
         self.device_available()?;
         let board = self.link.board.clone().ok_or(UNCONNECTED)?;
-        let operator = !self.client;
         self.submit_device(Doing::Syncing, move |operation| {
             let result = board.applied().map(|applied| (applied, BoardState::of(&board))).map_err(|error| error.message);
-            Outcome::Synced { operation, discard, operator, result }
+            Came::Synced { operation, discard, result }
         });
         Ok(json!({"accepted": true}))
     }
@@ -495,7 +499,7 @@ impl Editor {
         let Some(board) = self.link.board.clone() else { return };
         self.link.poll_in_flight = true;
         let (operation, epoch) = (self.link.operation, self.link.poll_epoch);
-        self.jobs.push(Job::Device { work: Box::new(move || Outcome::Polled { operation, epoch, state: BoardState::of(&board) }) });
+        self.jobs.push(Job::Device { work: Box::new(move || Outcome { client: false, came: Came::Polled { operation, epoch, state: BoardState::of(&board) } }) });
     }
 
     /// What the board holds or plays changed, whoever changed it or by ending: whether it plays is known at once, and
@@ -563,8 +567,10 @@ impl Editor {
         let Some(Fate::Reported(report)) = self.own() else { return changed };
         self.link.fired = None;
         let Some(failure) = report.failure() else { return changed };
-        if report.ended() { let _ = self.stop(); }
-        self.warn(format!("The pulse {failure}"));
+        self.unasked(|editor| {
+            if report.ended() { let _ = editor.stop(); }
+            editor.warn(format!("The pulse {failure}"));
+        });
         true
     }
 
@@ -578,20 +584,21 @@ impl Editor {
     /// One lane's answer, applied if still current; whether what the window shows may have
     /// changed. A status answer that finds the board as it was changes nothing: the window's view
     /// is not made again for it (the status poll asks twice a second).
-    pub fn deliver(&mut self, outcome: Outcome) -> bool {
-        self.begin();
-        match outcome {
-            Outcome::Polled { operation, epoch, state } => {
+    pub fn deliver(&mut self, outcome: Outcome) -> bool { self.carry_out(outcome.client, |editor| editor.take_in(outcome.came)) }
+
+    fn take_in(&mut self, came: Came) -> bool {
+        match came {
+            Came::Polled { operation, epoch, state } => {
                 self.link.poll_in_flight = false;
                 // The board has changed since it was asked.
                 if epoch != self.link.poll_epoch { self.poll(); return false; }
                 return operation == self.link.operation && self.link.busy.is_none() && self.adopt_board_state(state);
             }
-            Outcome::Connected { operation, mode, endpoint, released, result } => {
+            Came::Connected { operation, mode, endpoint, released, result } => {
                 // Delivered whatever came since (v2 always_deliver): the old board is
                 // hung up and the new one dialled, and only this takes the one and drops the other.
                 self.command_delivered(operation);
-                if let Some(left) = released { self.warn(left); }
+                if let Some(left) = released { self.unasked(|editor| editor.warn(left)); }
                 self.forget();
                 let came = match result {
                     Ok(None) => {
@@ -616,7 +623,7 @@ impl Editor {
                 };
                 self.settle(Going::Board(operation), came);
             }
-            Outcome::Drove { operation, drive, revision, result, state, source, rows, finite } => {
+            Came::Drove { operation, drive, revision, result, state, source, rows, finite } => {
                 if !self.command_delivered(operation) { return false; }
                 if let Ok(command_id) = result { self.link.fired = Some(command_id); }
                 self.adopt_board_state(state.clone());
@@ -642,17 +649,17 @@ impl Editor {
                     (Err(error), Drive::Fire) => {
                         let message = format!("Firing stopped: {error}");
                         self.summary_note = Some(message.clone());
-                        self.refuse(message)
+                        self.failed(message)
                     }
                     (Err(error), Drive::Hold(held)) => {
                         self.link.held_point = Some(held);
                         self.say_scan(format!("Cannot hold that point: {error}"), "error");
-                        self.refuse(format!("Cannot hold scan point {}: {error}", held + 1))
+                        self.failed(format!("Cannot hold scan point {}: {error}", held + 1))
                     }
                 };
                 self.settle(Going::Board(operation), came);
             }
-            Outcome::Stopped { operation, result, state, board } => {
+            Came::Stopped { operation, result, state, board } => {
                 // No command but another Stop is taken while a Stop goes on: the latest is the last one.
                 if operation == self.link.operation { self.link.stopping = false; }
                 // Where a Connect goes on, or has come meanwhile, the board this Stop made safe is
@@ -663,21 +670,26 @@ impl Editor {
                 let came = if worked { if here { self.summary_note = Some("Stopped".into()); } Ok(json!({"stopped": true})) }
                 else {
                     let message = match result { Err(error) => format!("Stop failed: {error}"), Ok(()) => "The board did not confirm SAFE".into() };
-                    if here { self.summary_note = Some(message.clone()); self.refuse(message) } else { Err(message) }
+                    if here { self.summary_note = Some(message.clone()); self.failed(message) } else { Err(message) }
                 };
                 self.settle(Going::Board(operation), came);
             }
-            Outcome::Synced { operation, discard, operator, result } => {
+            Came::Synced { operation, discard, result } => {
                 if !self.command_delivered(operation) { return false; }
                 let came = match result {
                     Err(error) => self.refuse(format!("Cannot sync from the board: {error}")),
-                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator) }
+                    Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard) }
                 };
                 self.settle(Going::Board(operation), came);
             }
-            Outcome::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
+            Came::Program { source, fields, table } => self.scan_program_finished(&source, &fields, table),
         }
         true
+    }
+
+    /// What was asked of the board did not come about: where that still plays, or may, the operator is told whoever asked.
+    fn failed(&mut self, why: String) -> Answer {
+        if self.link.state.firing { self.unasked(|editor| editor.refuse(why)) } else { self.refuse(why) }
     }
 
     /// A device command is through its lane; false when a Stop has ended it before, and answered for it.
@@ -686,7 +698,7 @@ impl Editor {
     /// `_adopt_applied`: the board's pulse as the draft (asked first when it
     /// would replace unsaved work; a board playing this draft, or one row of
     /// its scan as Hold and Step resolved it, keeps the draft and its table).
-    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool, operator: bool) -> Answer {
+    fn adopt_applied(&mut self, applied: Option<AppliedState>, discard: bool) -> Answer {
         let Some(applied) = applied else { return self.refuse("The board has no pulse applied yet; there is nothing to sync".into()) };
         let Some(source) = applied.source.clone() else {
             return self.refuse("The board is holding a compiled program it was given without its pulse, so there is nothing an editor can show".into());
@@ -709,9 +721,10 @@ impl Editor {
             }
         }
         if self.dirty() && !discard {
+            if self.client { return self.refuse(UNSAVED.into()); }
             // v2 asked whether to discard (confirm_pulse_discard): the window asks, then syncs again.
-            if operator { self.ask_sync_discard(); return Err(UNSAVED.into()); }
-            return self.refuse(UNSAVED.into());
+            self.ask_sync_discard();
+            return Err(UNSAVED.into());
         }
         let geometry = self.compiler_target().map(|(g, _)| g).ok();
         let rows: Vec<Vec<f64>> = match (&geometry, applied.rows.is_empty()) {
