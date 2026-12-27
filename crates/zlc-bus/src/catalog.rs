@@ -1181,7 +1181,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("wait", Wait, read, true,
         "Block until a node's run is ready or terminal (or asks the operator), a signal has newer data, or a panel shows a newer frame, at most timeout_seconds."),
     command!("stop_all", Empty, control, false,
-        "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state. Never refused."),
+        "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Never refused."),
     command!("add_panel", AddPanel, control, false,
         "Add a plot panel of a live signal (a camera, or a panel-derived signal such as an ROI)."),
     command!("configure", Configure, control, false,

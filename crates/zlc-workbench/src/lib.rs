@@ -824,8 +824,13 @@ impl Workbench {
         self.devices.get(instance).map(|live| live.entry.units.clone()).unwrap_or_default()
     }
 
-    /// `stop_all`: every run is stopped (the desktop then drives the outputs safe).
-    pub fn stop_all(&mut self, host: &mut dyn Host) {
+    /// The command `stop_all`: every run is stopped; the desktop drives the outputs safe, and it is answered once it has (`made_safe`).
+    pub fn stop_everything(&mut self, origin: &Origin, request: u64, host: &mut dyn Host) {
+        if !origin.is_operator() { self.owe("stop_all", &Value::Null, request); }
+        self.stop_all(host);
+    }
+
+    pub(crate) fn stop_all(&mut self, host: &mut dyn Host) {
         let nodes: Vec<String> = self.nodes.iter().map(|node| node.id.clone()).collect();
         for node in nodes { let _ = self.stop_node(&node, host); }
     }

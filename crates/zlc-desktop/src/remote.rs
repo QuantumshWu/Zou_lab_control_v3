@@ -288,7 +288,8 @@ pub fn settle(accepted: &Value, asked: &mut Asked) {
                                              files.join(" and "), if one { "s" } else { "" }, if one { "it" } else { "them" })));
         return;
     }
-    if entry.workbench {
+    // A command about a panel answers with the panel's row, any other with its result.
+    if entry.workbench || !(entry.opens || entry.save || entry.panel.is_some()) {
         let _ = entry.reply.send(Ok(ToolOutput { json: accepted["result"].clone(), png: None }));
         return;
     }

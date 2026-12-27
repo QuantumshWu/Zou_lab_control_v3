@@ -1387,9 +1387,11 @@ impl Workbench {
         Ok(())
     }
 
-    /// Stop all has driven every output safe: a device whose fields were read is read again, so that
-    /// Device Control shows what is off now.
-    pub fn made_safe(&mut self) {
+    /// Stop all, asked as `request`, has driven the outputs safe but for `failures`: a device whose fields were read is read
+    /// again, so that Device Control shows what is off now.
+    pub fn made_safe(&mut self, request: u64, failures: &[String], host: &dyn Host) {
+        self.replies.push((request, if failures.is_empty() { Ok(json!({"outputs": "safe"})) } else { Err(format!("Not every output reported safe: {}", failures.join("; "))) }));
+        self.tell_outcomes(std::time::Instant::now(), host);
         let shown: Vec<String> = self.devices.iter().filter(|(_, live)| live.state == LiveState::Open && !live.lost && live.fields.is_some()
             && self.live_type(live).is_some_and(|item| !item.physical_outputs.is_empty())).map(|(id, _)| id.clone()).collect();
         for id in shown { let _ = self.read_device(&id, None, false, Reread::Unasked, None); }

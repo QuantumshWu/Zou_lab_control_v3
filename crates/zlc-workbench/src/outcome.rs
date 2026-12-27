@@ -14,6 +14,8 @@ pub(crate) enum Going {
     Start { begun: u64 },
     /// The end of a run.
     Stop { run: String },
+    /// The end of every run there was.
+    Everything { runs: Vec<String> },
     /// The end of a node.
     Removal,
     /// Devices opening and closing: all of them, or one.
@@ -50,6 +52,7 @@ impl Workbench {
             "add_node" | "edit_node" | "revert_node" | "check_node" => Going::Draft,
             "start_node" => Going::Start { begun: node.map_or(0, |node| node.begun) },
             "stop_node" => match node.and_then(|node| self.active_run(node)) { Some(run) => Going::Stop { run: run.id.clone() }, None => return },
+            "stop_all" => Going::Everything { runs: self.runs.iter().filter(|run| !run.terminal()).map(|run| run.id.clone()).collect() },
             "remove_node" => Going::Removal,
             "apply_devices" | "close_device" | "shut_down_devices" => Going::Devices { device: params["device"].as_str().map(str::to_owned) },
             "run_recipe" if params["start"] != false => Going::Recipe,
@@ -95,6 +98,10 @@ impl Workbench {
                 let ended = self.run(run)?;
                 let error = ended.error.as_ref().map_or_else(|| json!({}), |error| json!({"error": error}));
                 ended.terminal().then(|| Ok(with(&json!({"node": id, "run": run, "state": ended.state}), error)))
+            }
+            Going::Everything { runs } => {
+                let runs: Vec<_> = runs.iter().filter_map(|run| self.run(run)).collect();
+                runs.iter().all(|run| run.terminal()).then(|| Ok(with(said, json!({"runs": runs.iter().map(|run| (run.id.clone(), json!(run.state))).collect::<Map<_, _>>()}))))
             }
             Going::Removal => self.node(id).is_none().then(|| Ok(json!({"node": id, "removed": true}))),
             Going::Devices { device } => self.settling.is_none().then(|| {

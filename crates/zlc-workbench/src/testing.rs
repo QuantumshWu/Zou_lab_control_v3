@@ -2466,6 +2466,33 @@ mod tests {
         assert!(!wb.owes());
     }
 
+    /// Stop all is over for a client when every run has ended and every output is safe; for the window, which shows the
+    /// runs as they end, when the outputs are; and an output that is not is told at once.
+    #[test]
+    fn a_client_is_told_how_its_stop_of_everything_came_out() {
+        let (_root, mut wb, _calls, mut host) = rig("outcomes-stop", catalog());
+        add_open_node(&mut wb, &mut host, json!({"type_id": "camera_measurement"}));
+        let robot = Origin::Remote("ai".into());
+        let started = |wb: &mut Workbench, host: &mut FakeHost| {
+            apply(wb, host, "start_node", json!({"node": "camera_measurement"})).unwrap();
+            wb.take_replies();
+            wb.node("camera_measurement").unwrap().run.clone().unwrap()
+        };
+        let run = started(&mut wb, &mut host);
+        wb.stop_everything(&robot, 11, &mut host);
+        wb.stop_everything(&Origin::Operator, 1, &mut host);
+        wb.made_safe(11, &[], &host);
+        wb.made_safe(1, &[], &host);
+        assert_eq!(wb.take_replies(), [(1, Ok(json!({"outputs": "safe"})))]);
+        finished(&mut wb, &mut host, &run);
+        assert_eq!(told(&mut wb, 11), Some(Ok(json!({"outputs": "safe", "runs": {run: "stopped"}}))));
+        started(&mut wb, &mut host);
+        wb.stop_everything(&robot, 12, &mut host);
+        wb.made_safe(12, &["rf: no answer".to_owned()], &host);
+        assert_eq!(told(&mut wb, 12), Some(Err("Not every output reported safe: rf: no answer".into())));
+        assert!(!wb.owes());
+    }
+
     /// A Start refused is told as that, also when the source its node still follows begins its next run meanwhile.
     #[test]
     fn a_client_is_told_how_its_restart_of_a_follower_came_out() {

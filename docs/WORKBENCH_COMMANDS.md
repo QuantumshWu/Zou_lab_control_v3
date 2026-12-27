@@ -30,6 +30,7 @@ than the reply, so a client's is answered by how it came out (`outcome.rs`):
 | `add_node`, `edit_node`, `revert_node`, `check_node` | the draft has been checked | the window's, and `issues`: what keeps it from starting |
 | `start_node` | the run has begun | `{node, run}`; of a processor, `{node, phase: "following"}` |
 | `stop_node` | the run has ended | `{node, run, state}` |
+| `stop_all` | every run has ended and every output has reported safe | `{outputs: "safe", runs: {run: state}}`; an error at once when an output did not |
 | `remove_node` | the node is gone | `{node, removed}` |
 | `apply_devices`, `close_device`, `shut_down_devices` | none is opening or closing | `{report, devices: {instance_id: state}}`: the Device Manager's line, which is the error when one failed |
 | `load_layout`, `clear_board` | the board is there and its drafts are checked | `{notes, issues: {node_id: [...]}}` |
@@ -519,7 +520,7 @@ Viewer's, and is refused when none has them.
   operate.
   Every output is asked at once, off the window's turn; the state's `stop_all.state` is
   `making_safe` until each has answered, then `safe` or `not_safe` (with `failures`),
-  and the command is answered then.
+  and the command is answered then (a client's: once the runs have ended too, §1).
 
 ## 6. Plugin host interface (B ↔ A)
 

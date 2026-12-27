@@ -70,7 +70,7 @@ enum AppEvent { Command { window: Option<windows::Kind>, command: Value }, Compl
     /// Save image… finished: the window's request and where the picture went.
     ImageSaved { request: u64, result: Result<Value, String> },
     /// Stop all's outputs have each answered: the request, and those that did not report safe.
-    MadeSafe { request: Value, failures: Vec<String> },
+    MadeSafe { request: u64, failures: Vec<String> },
     /// A file dialog answered the command that asked it (dialog.rs).
     Answered { ask: dialog::Ask, answer: dialog::Answer },
     /// A browser asked to watch, or left (the Browser sharing card changes).
@@ -1126,12 +1126,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if action == "stop_all" {
                         let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                             queue: &mut queue, targets: &mut pending_targets };
-                        workbench.stop_all(&mut host);
+                        let request = command["id"].as_u64().unwrap_or(0);
+                        workbench.stop_everything(&origin, request, &mut host);
                         workbench_host::deliver(&mut workbench, &builtin, &mut host);
                         // Every output is asked at once, off this turn; the command is answered when each has answered.
                         accepted["stop_all"] = json!({"state": "making_safe"});
                         presentation.mark(present::Owner::Workbench);
-                        let (proxy, request) = (self_proxy.clone(), command["id"].clone());
+                        let proxy = self_proxy.clone();
                         safe_actions.make_safe_then(move |failures| { let _ = proxy.send_event(AppEvent::MadeSafe { request, failures }); });
                         return Ok(());
                     }
@@ -2070,8 +2071,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::UserEvent(AppEvent::MadeSafe { request, failures }) => {
                     accepted["stop_all"] = if failures.is_empty() { json!({"state": "safe"}) } else { json!({"state": "not_safe", "failures": failures}) };
-                    workbench.made_safe();
-                    presentation.reply(Reply::to(&request, if failures.is_empty() { Ok(Value::Null) } else { Err(format!("Not every output reported safe: {}", failures.join("; "))) }));
+                    let host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted, queue: &mut queue, targets: &mut pending_targets };
+                    workbench.made_safe(request, &failures, &host);
+                    tell_replies(&mut workbench, &mut presentation);
                 }
                 Event::UserEvent(AppEvent::ImageSaved { request, result }) => { if !closing { presentation.reply(Reply::to(&json!(request), result)); } }
                 // A dialog answered: its command runs with the chosen path, else its window is told nothing was chosen.
