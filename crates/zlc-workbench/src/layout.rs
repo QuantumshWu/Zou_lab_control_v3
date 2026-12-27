@@ -549,9 +549,14 @@ impl Workbench {
         None
     }
 
-    pub(crate) fn publish_panel_outputs(&mut self, panel: &str, outputs: &Value) -> Result<Value, String> {
+    pub(crate) fn publish_panel_outputs(&mut self, panel: &str, outputs: &Value, host: &dyn Host) -> Result<Value, String> {
         let outputs = outputs.as_object().ok_or("outputs is an object of output name -> true/false")?;
         if outputs.values().any(|value| !value.is_boolean()) { return Err("outputs is an object of output name -> true/false".into()); }
+        let makes = host.panels().into_iter().find(|content| content.panel == panel).map(|content| content.outputs).unwrap_or_default();
+        if let Some(unknown) = outputs.keys().find(|name| !makes.iter().any(|(made, _)| made == *name)) {
+            let makes: Vec<&str> = makes.iter().map(|(made, _)| made.as_str()).collect();
+            return Err(format!("{panel} makes no output {unknown:?}: it makes {}", if makes.is_empty() { "none yet".to_owned() } else { makes.join(", ") }));
+        }
         if let Some(task) = self.active_task() {
             let protected = self.task_protected_signals(task);
             if protected.iter().any(|signal| split_signal(signal).is_some_and(|(producer, _)| producer == panel)) {

@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use serde_json::{Map, Value as Json};
 
 use crate::configuration::error::{PlotError, Result};
-use crate::configuration::handlers::HANDLERS;
+use crate::configuration::handlers::handler;
+use crate::configuration::kinds::parse_kind;
 use crate::configuration::value::Value;
 use crate::session::gesture::monotonic;
 use crate::session::RgbaFront;
@@ -84,8 +85,7 @@ fn prepare_binding<R: DocumentRead>(job: &mut Job<R>, binding: &Binding, command
                                     publisher: Option<&dyn FitPublisher<R>>, live_data: bool) {
     let outcome = (|| -> Result<()> {
         if let Some(publisher) = publisher.filter(|_| !binding.signal.is_empty() && !job.held) {
-            let records = HANDLERS.iter().find(|handler| Some(handler.kind.value()) == binding.kind()).map(|handler| handler.record_input)
-                .ok_or_else(|| PlotError::runtime(""))?;
+            let records = handler(parse_kind(binding.kind().unwrap_or_default())?).record_input;
             if let Some(fresh) = publisher.read(&binding.signal, binding.window as usize, records).map_err(PlotError::runtime)? { job.read = Some(fresh); }
         }
         let Some(read) = job.read.clone() else {

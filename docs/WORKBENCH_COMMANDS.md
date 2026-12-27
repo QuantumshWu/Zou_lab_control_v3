@@ -457,7 +457,7 @@ PLUGIN_PROTOCOL §8).
 | `rename_panel` | `panel`, `title` (null = automatic) | control | Panel name. |
 | `set_panel_interval` | `panel`, `interval_ms` | control | Update interval (100/200/400/800). |
 | `set_panel_overlay` | `panel`, `signal` (one of its entry's `form.overlay_tree`; null/"" = none) | control | v2 Overlay; refused for a Task-frozen panel. |
-| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes; refused for a frozen panel, and for a Figure Viewer's, which publishes all it makes, to that window alone. |
+| `publish_panel_outputs` | `panel`, `outputs` ({name: bool}) | control | Panel publisher row: which ROI/fit outputs it publishes, of those it makes (its `form.outputs`); refused for a frozen panel, and for a Figure Viewer's, which publishes all it makes, to that window alone. |
 | `set_board` | `paused?`, `selectors?` | control | Pause live display; selectors (plot gestures) on/off. |
 | `save_layout` | `path?` | control | Save layout (`zlc.console-board`, §7.1). Only stopped drafts are written. |
 | `load_layout` | `path?`, `stop_running?` | control | Load: whole-board replace; refused while anything runs unless `stop_running`, which stops it and replaces the board once it has stopped (the window is told `replaced: false`, `waiting_for`; v2 _replace_board). |

@@ -630,7 +630,7 @@ impl Workbench {
             "rename_panel" => self.rename_panel(text(params, "panel")?, params["title"].as_str()).map(Some),
             "set_panel_interval" => self.set_panel_interval(text(params, "panel")?, params["interval_ms"].as_u64().ok_or("interval_ms is required")?).map(Some),
             "set_panel_overlay" => self.set_panel_overlay(text(params, "panel")?, params["signal"].as_str().unwrap_or(""), host).map(Some),
-            "publish_panel_outputs" => self.publish_panel_outputs(text(params, "panel")?, &params["outputs"]).map(Some),
+            "publish_panel_outputs" => self.publish_panel_outputs(text(params, "panel")?, &params["outputs"], host).map(Some),
             "set_board" => {
                 if let Some(paused) = params["paused"].as_bool() { self.board.paused = paused; }
                 if let Some(selectors) = params["selectors"].as_bool() { self.board.selectors = selectors; }

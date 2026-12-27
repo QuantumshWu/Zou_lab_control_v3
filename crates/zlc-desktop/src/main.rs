@@ -1462,6 +1462,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let signal = bindings.describe().into_iter().find(|(id, ..)| id == subject).map(|(_, signal, ..)| signal).unwrap_or_default();
                             if let Some(reason) = workbench.panel_frozen(&panel, &signal) { return Err(reason); }
                         }
+                        // Its kind says what is read of the signal: one there is none of is refused with nothing changed.
+                        if let Some(kind) = command["semantic"].get("kind").filter(|kind| !kind.as_str().and_then(workbench_host::plot_kind).is_some_and(|facts| facts.board)) {
+                            return Err(format!("{kind} is no kind of panel (its form lists them)"));
+                        }
                         let (set, shown) = match viewers.get_mut(&document) { Some(viewer) => (&mut viewer.bindings, &viewer.state), None => (&mut bindings, &accepted) };
                         if let Some(patch) = command.get("binding") {
                             // Each document shows its own data: an archive's, or the apparatus's.

@@ -267,7 +267,7 @@ pub struct FitTarget {
     /// Custom model expression when the model accepts one; "" for none.
     pub expression: Option<String>,
     /// Which selector's data the fit reads, when the panel has several.
-    pub selector_kind: Option<String>,
+    pub selector_kind: Option<SelectorKind>,
     /// Parameters held fixed, by name: {"offset": 0.0}.
     pub fixed: Option<Map<String, Value>>,
     /// Starting values by parameter name.

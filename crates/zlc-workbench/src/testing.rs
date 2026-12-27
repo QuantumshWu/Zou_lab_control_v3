@@ -837,6 +837,13 @@ mod tests {
         assert!(workbench.panel_overlays().is_empty());
         apply(&mut workbench, &mut host, "set_panel_overlay", json!({"panel": "panel-11", "signal": "@logic/occupancy/occupied"})).unwrap();
         assert_eq!(workbench.panel_overlays()["panel-11"], "@logic/occupancy/occupied");
+        // It publishes of what it makes, and no other name is taken for one of those.
+        let mut publish = |outputs: Value| apply(&mut workbench, &mut host, "publish_panel_outputs", json!({"panel": "panel-11", "outputs": outputs}));
+        assert_eq!(publish(json!({"roi_mean": false})).unwrap_err(), r#"panel-11 makes no output "roi_mean": it makes none yet"#);
+        host.panels[0].outputs = [("roi_mean".into(), "mean".into()), ("roi_sum".into(), "sum".into())].into();
+        let mut publish = |outputs: Value| apply(&mut workbench, &mut host, "publish_panel_outputs", json!({"panel": "panel-11", "outputs": outputs}));
+        assert_eq!(publish(json!({"roi_mean": false, "gone": true})).unwrap_err(), r#"panel-11 makes no output "gone": it makes roi_mean, roi_sum"#);
+        assert_eq!(publish(json!({"roi_mean": false})).unwrap()["published_outputs"], json!({"roi_mean": false}));
         let saved = root.join("saved.json");
         apply(&mut workbench, &mut host, "save_layout", json!({"path": saved})).unwrap();
         let document = workspace::read_strict(&saved, "saved").unwrap();

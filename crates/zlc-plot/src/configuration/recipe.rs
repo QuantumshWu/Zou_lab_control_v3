@@ -263,7 +263,7 @@ pub fn decode_selectors(value: &Value) -> Result<Vec<SelectorState>> {
         let selected = match kind {
             SelectorKind::XRange => {
                 let items = py_iter(payload)?;
-                if items.len() != 2 { return Err(PlotError::value(format!("expected 2 values to unpack, got {}", items.len()))); }
+                if items.len() != 2 { return Err(PlotError::value("an x_range takes exactly a low and a high")); }
                 SelectorValue::XRange(NumericRange::from_values(&items[0], &items[1])?)
             }
             SelectorKind::Area => {
