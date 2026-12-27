@@ -163,7 +163,7 @@ class SerialOpenWording(unittest.TestCase):
         from zlc_plugin import host as plugin_host
         BEHAVIOUR['COM5'] = "could not open port 'COM5': OSError(22, 'Incorrect function.', None, 1)"
         kind = N100_TYPES[0]
-        instance = plugin_host.Instance(types.SimpleNamespace(instances={}), 'n100')
+        instance = plugin_host.Instance(types.SimpleNamespace(instances={}, device_log=types.SimpleNamespace(listen=lambda channels: None)), 'n100')
         self.addCleanup(instance.shutdown)
         with mock.patch.object(plugin_host, 'find', lambda type_id, module: kind), self.assertRaises(SerialPortUnusable) as raised:
             plugin_host._open(instance, {'type_id': kind.type_id, 'module': 'n100', 'parameters': {'port': 'COM5'}})
