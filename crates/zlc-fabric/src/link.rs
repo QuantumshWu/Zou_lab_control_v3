@@ -82,8 +82,8 @@ fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
     }
     Err(match last {
         Some(error) if error.kind() == std::io::ErrorKind::ConnectionRefused =>
-            format!("{host}:{port} is up but publishes nothing (no device there has Remote on)"),
-        Some(error) => format!("could not reach {host}:{port}: {error} (a firewall on that machine may hold the port)"),
+            format!("{host}:{port} publishes nothing (no device there has Remote on): {error}"),
+        Some(error) => format!("could not reach {host}:{port}: {error}"),
         None => format!("{host} has no address"),
     })
 }

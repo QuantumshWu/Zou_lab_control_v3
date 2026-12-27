@@ -877,11 +877,7 @@ impl RemotePulseStreamer {
                 Err(error) => last = Some(error),
             }
         }
-        let reason = match last.as_ref().map(std::io::Error::kind) {
-            Some(std::io::ErrorKind::ConnectionRefused) => "the machine is up but nothing is listening on that port",
-            _ => "the connection itself was never answered, which is what a firewall does to an inbound port -- on the server machine, \
-                  allow the pulse server on the private network",
-        };
+        let reason = last.map_or_else(|| "it has no address".to_owned(), |error| error.to_string());
         Err(Error::new(Kind::Connection, format!("could not reach a pulse server at {}:{} within {}s: {reason}", self.host, self.port,
                                                  self.connect_timeout.as_secs_f64())))
     }
