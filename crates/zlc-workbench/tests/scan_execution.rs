@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zlc_core::{DType, OwnedBuffer};
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, Input, Publication, Read, ReadMode, Runtime, RuntimeError, Start, Storage, Subscription};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Generation, GenerationId, Input, Publication, Read, ReadMode, Runtime, Start, Storage, Subscription};
 use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValueSchema, ValidityContract};
 use zlc_workbench::scan::execution::{self, Context, Resource};
 
@@ -39,18 +39,13 @@ impl Run {
 
 impl Context for Run {
     fn check_active(&self)->Result<(),String>{if self.active.load(Ordering::Acquire){Ok(())}else{Err("the scan run has ended".into())}}
-    fn input_next(&self,timeout:Duration,terminal_errors:bool)->Result<Option<Read>,String>{
+    fn input_next(&self,timeout:Duration)->Result<Option<Read>,String>{
         self.check_active()?;
-        match self.input.next(timeout) {
-            Ok(event)=>Ok(event.map(|event|event.reads[0].clone())),
-            Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration) if !terminal_errors=>Ok(None),
-            Err(RuntimeError::Sealed|RuntimeError::UnknownGeneration)=>Err("the source run ended during collection; a scan's source cannot change once collection began".into()),
-            Err(error)=>Err(error.to_string()),
-        }
+        self.input.next(timeout).map(|event|event.map(|event|event.reads[0].clone())).map_err(|error|error.to_string())
     }
     fn input_drain(&self,quiet:Duration)->Result<usize,String>{
         let mut count=0;
-        while self.input_next(quiet,false)?.is_some(){count+=1;}
+        while self.input_next(quiet)?.is_some(){count+=1;}
         Ok(count)
     }
     fn input_await_new_source(&self)->Result<(),String>{Ok(())}

@@ -2868,6 +2868,8 @@ mod tests {
         let (mut wb,calls,mut host)=acquisition_pair(true);
         apply(&mut wb,&mut host,"stop_node",json!({"node":"camera_measurement"})).unwrap();
         assert_eq!(count(&calls,"acquired seamless_scan#1 55 false"),1);
+        let name=&wb.node("camera_measurement").unwrap().name;
+        assert_eq!(snapshot_reply(&calls,"seamless_scan#1",55),Some(Err(format!("{name} did not start: the operator pressed Stop"))),"the scan is told whose start came to nothing");
     }
     #[test]
     fn ready_is_not_terminal() {
@@ -3739,7 +3741,7 @@ mod tests {
         event(&mut wb,Event::RunFinished{run:"occupancy#1".into(),outcome:"stopped".into(),error:None,generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"survival#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"reader#1".into(),outcome:"failed".into(),
-            error:Some(json!({"message":"the source run ended during collection; a scan's source cannot change once collection began"})),generation:None},&mut host);
+            error:Some(json!({"message":"nothing more comes of @logic/survival/survival, after 3 of the scan's 12 shots"})),generation:None},&mut host);
         event(&mut wb,Event::RunFinished{run:"beside#1".into(),outcome:"failed".into(),error:Some(json!({"message":"the source run was replaced"})),generation:None},&mut host);
         let error=|wb:&Workbench,node:&str|wb.node(node).unwrap().error.clone().unwrap();
         // The run's row says why it failed in the node's words.
@@ -3747,12 +3749,19 @@ mod tests {
             let (told,said)=(wb.get_run(run).unwrap(),error(&wb,node)); assert!(said.ends_with(told["error"].as_str().unwrap()),"{run}: {told}; {said}");
         }
         assert!(error(&wb,"survival").ends_with("the source run was replaced (occupancy was stopped because it was restarted)"),"{}",error(&wb,"survival"));
-        assert!(error(&wb,"reader").ends_with("a scan's source cannot change once collection began (occupancy was stopped because it was restarted)"),"{}",error(&wb,"reader"));
+        assert!(error(&wb,"reader").ends_with("after 3 of the scan's 12 shots (occupancy was stopped because it was restarted)"),"{}",error(&wb,"reader"));
         // A failure no upstream end explains says only what it says.
         apply(&mut wb,&mut host,"start_node",json!({"node":"reader"})).unwrap();
         let again=round(&mut wb,"reader",&mut host);
         event(&mut wb,Event::RunFinished{run:again.clone(),outcome:"failed".into(),error:Some(json!({"message":"bad input"})),generation:None},&mut host);
         assert!(error(&wb,"reader").ends_with("bad input"),"{}",error(&wb,"reader"));
+        // One that fails by itself says why to those it takes with it, and to who asks for what it publishes.
+        let fails=|wb:&mut Workbench,run:String,message:&str,host:&mut _|event(wb,Event::RunFinished{run,outcome:"failed".into(),error:Some(json!({"message":message})),generation:None},host);
+        let (occupancy,survival)=(round(&mut wb,"occupancy",&mut host),round(&mut wb,"survival",&mut host));
+        fails(&mut wb,occupancy,"no such mask",&mut host);
+        fails(&mut wb,survival,"its source is gone",&mut host);
+        assert!(error(&wb,"survival").ends_with("its source is gone (occupancy failed: no such mask)"),"{}",error(&wb,"survival"));
+        assert!(wb.failed("@logic/occupancy/occupied").unwrap().ends_with("no such mask") && wb.failed("@logic/camera_measurement/frames").is_none());
     }
 
     /// A following processor's runs are the plugin host's, begun by the order that stands: a restart stops the

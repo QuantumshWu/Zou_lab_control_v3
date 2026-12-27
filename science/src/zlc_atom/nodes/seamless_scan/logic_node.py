@@ -63,7 +63,7 @@ SEAMLESS_SCAN_SCHEMA = AuthoringSchema(
             "Pulse template",
             "",
             required=True,
-            description="Pulse filename relative to workspace/pulses (for example imaging.json), or an absolute path.",
+            description="A Pulse file of the workspace's pulses folder, by its name (imaging.json).",
         ),
         AuthoringField(
             "plan",
@@ -87,7 +87,7 @@ SEAMLESS_SCAN_SCHEMA = AuthoringSchema(
             "str",
             "Acquisition logic",
             "",
-            description="The Logic that takes the shots: the scan restarts it and waits until it is ready. Blank: one you have started.",
+            description="The Logic that takes the shots, set to go on until the scan has them all (a camera's Repeat 0): the scan restarts it and waits until it is ready. Blank: one you have started.",
         ),
         # The pulse's API slots, set once for this run.  Only what differs
         # from the pulse is written here, so a recalibration that lands in

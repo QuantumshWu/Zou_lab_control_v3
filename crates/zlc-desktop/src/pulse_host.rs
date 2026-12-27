@@ -428,7 +428,7 @@ impl PulseDesk {
                 let spec = zlc_bus::catalog::find(&action).expect("the run commands are catalogue commands");
                 if let Err(error) = spec.validate(&crate::remote::parameters(&command)) { reply(Err(format!("Invalid {action}: {error}"))); return None; }
                 if !spec.read_only { zlc_core::journal::note_with("app", "action", || json!({"action": action, "run": run, "command": command})); }
-                crate::remote::workspace_paths(&mut command, &lock(&self.0.root));
+                crate::remote::workspace_paths(&action, &mut command, &lock(&self.0.root));
                 self.ask(Who::Run { hosted: run, instance }, &action, command, reply);
                 None
             }

@@ -18,7 +18,8 @@ const RESOURCE: &str = "zlc.workbench.scan";
 /// begin_output binds the currently consumed exact-input subscription.
 pub trait Context {
     fn check_active(&self) -> Result<(), String>;
-    fn input_next(&self, timeout: Duration, terminal_errors: bool) -> Result<Option<Read>, String>;
+    /// The next of the source's shots; None at the timeout. An error once nothing more comes of it, as `input_drain`'s is.
+    fn input_next(&self, timeout: Duration) -> Result<Option<Read>, String>;
     fn input_drain(&self, quiet: Duration) -> Result<usize, String>;
     fn input_await_new_source(&self) -> Result<(), String>;
     fn input_generation(&self) -> Result<Option<GenerationId>, String>;
@@ -39,7 +40,7 @@ fn seconds(params: &Value, name: &str, default: f64, maximum: f64) -> Result<Dur
 }
 
 struct Configuration { output: String, record: Value }
-struct Publication { generation: Generation, signal: Arc<str>, source_schema: Arc<DatasetSchema>, source_generation: GenerationId }
+struct Publication { generation: Generation, signal: Arc<str>, source_schema: Arc<DatasetSchema> }
 struct Segment {
     row_offset: usize,
     scan_repeat_base: usize,
@@ -62,9 +63,15 @@ struct Facts {
 /// The collection's own state, used by one scan operation at a time (they wait on the source).
 struct Work {
     configuration: Option<Configuration>,
+    /// The run of its source it collects: the first it saw.
+    source: Option<GenerationId>,
     publication: Option<Publication>,
     segment: Option<Segment>,
     written: usize,
+}
+impl Work {
+    /// What became of the source, and how far the scan had come.
+    fn short(&self, plan: &Plan, error: String) -> String { format!("{error}, after {} of the scan's {} shots", self.written, plan.total_shots()) }
 }
 
 struct Scan { facts: Mutex<Facts>, work: Mutex<Work> }
@@ -127,7 +134,7 @@ pub fn dispatch(op: &str, params: &Value, context: &dyn Context) -> Result<Value
             "ports":plan.axes().iter().map(|axis|axis.port.as_str()).collect::<Vec<_>>()});
         let proposed: Resource = Arc::new(Scan {
             facts: Mutex::new(Facts { handle, plan: Arc::new(plan), configured: false, failure: None, pulse_applied: None }),
-            work: Mutex::new(Work { configuration: None, publication: None, segment: None, written: 0 }) });
+            work: Mutex::new(Work { configuration: None, source: None, publication: None, segment: None, written: 0 }) });
         let installed = context.install_resource(RESOURCE, proposed.clone())?;
         if !Arc::ptr_eq(&installed,&proposed) { return Err("this run already prepared its scan or outputs".into()); }
         return Ok(answer);
@@ -195,9 +202,9 @@ pub fn dispatch(op: &str, params: &Value, context: &dyn Context) -> Result<Value
             if new_source && work.publication.is_some() { return Err(invalid("a scan cannot replace its source after collection began")); }
             let actual_devices = params.get("actual_devices").cloned().unwrap_or_else(|| json!({}));
             if !actual_devices.is_object() { return Err(invalid("actual_devices must be an object")); }
-            let dropped = context.input_drain(quiet)?;
-            if new_source { context.input_await_new_source()?; }
             // `dropped`: source events that had arrived before this segment was armed and belong to no shot of it.
+            let dropped = if new_source { context.input_await_new_source()?; 0 }
+                else { context.input_drain(quiet).map_err(|error| work.short(&plan, error))? };
             zlc_core::journal::note("scan", "segment_armed", json!({"row_offset": actual.0, "scan_repeat_base": actual.1, "sweeps": actual.2,
                 "shots": inner * shots * actual.2, "written_before": work.written, "dropped": dropped, "new_source": new_source,
                 "actual_devices": actual_devices}));
@@ -228,11 +235,9 @@ fn collect(params: &Value, plan: &Plan, work: &mut Work, context: &dyn Context) 
         // Wait only for the first event; drain already available events as a
         // batch. A busy source cannot hold the caller past its control slice.
         let wait = if collected == 0 { deadline.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
-        let next = context.input_next(wait, true)?;
-        if let Some(publication) = &work.publication {
-            if context.input_generation()?.is_some_and(|generation| generation != publication.source_generation) {
-                return Err(invalid("the source run changed during the scan"));
-            }
+        let next = context.input_next(wait).map_err(|error| work.short(plan, error))?;
+        if let Some(generation) = context.input_generation()? {
+            if *work.source.get_or_insert(generation) != generation { return Err(work.short(plan, "the source run changed".into())); }
         }
         let Some(read) = next else { break; };
         let ReadKind::Event(parent) = read.kind() else {
@@ -244,14 +249,13 @@ fn collect(params: &Value, plan: &Plan, work: &mut Work, context: &dyn Context) 
             return Err(invalid(format!("scan source ordinal jumped from {:?} to {source_ordinal}; shots cannot be reassigned by arrival", segment.previous_ordinal)));
         }
         if let Some(publication) = &work.publication {
-            if publication.source_generation != read.key().generation { return Err(invalid("the source run changed during the scan")); }
             if *publication.source_schema != **data.schema() { return Err(invalid("the source dataset schema changed during the scan")); }
         } else {
             let schema = plan.dataset_schema(data.schema()).map_err(invalid)?;
             let configuration = work.configuration.as_ref().unwrap();
             let (generation, signal) = context.begin_output(&configuration.output, schema, configuration.record.clone())?;
             work.publication = Some(Publication { generation, signal,
-                source_schema: data.schema().clone(), source_generation: read.key().generation });
+                source_schema: data.schema().clone() });
         }
         let publication = work.publication.as_ref().unwrap();
         let segment = work.segment.as_mut().unwrap();

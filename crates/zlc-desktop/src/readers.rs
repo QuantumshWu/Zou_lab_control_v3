@@ -250,14 +250,15 @@ pub fn asked(params: &Value) -> Result<ReadSignal, String> {
     Ok(asked)
 }
 
-/// The run that publishes the signal, only `generation` where that is named, and its latest publication.
-pub fn latest(runtime: &Runtime, asked: &ReadSignal) -> Result<(SignalDescription, Arc<Publication>), String> {
+/// The run that publishes the signal, only `generation` where that is named, and its latest publication. `failed`: why who
+/// is to publish it does not, where that says so.
+pub fn latest(runtime: &Runtime, asked: &ReadSignal, failed: &dyn Fn(&str) -> Option<String>) -> Result<(SignalDescription, Arc<Publication>), String> {
     let name = asked.signal.as_str();
     let held = runtime.signals().into_iter().find(|held| *held.signal == *name && held.published);
     if asked.generation.as_ref().is_some_and(|named| held.as_ref().is_none_or(|held| held.generation.id().as_uuid().to_string() != *named)) {
         return Err("This signal's run is no longer that generation; read the current one before using this result".into());
     }
-    let held = held.ok_or_else(|| format!("{name} has not published (list_signals names the signals)"))?;
+    let held = held.ok_or_else(|| format!("{name} has not published{}", failed(name).map_or_else(|| " (list_signals names the signals)".into(), |why| format!(": {why}"))))?;
     let latest = runtime.read_latest(&held.generation, name).map_err(|error| format!("{name}: {error}"))?;
     Ok((held, latest))
 }
@@ -273,8 +274,8 @@ impl Taken {
         let name = asked.signal.as_str();
         let read = if asked.dataset != Some(true) { Read::from_event(latest) }
             else if latest.canonical().is_some() { Read::from_canonical(latest) }
-            else if run.retained_events > 1 {
-                Read::from_window(runtime.read_window(&run.generation, name, run.retained_events).map_err(|error| format!("{name}: {error}"))?)
+            else if run.history_capacity > 1 {
+                Read::from_window(runtime.read_retained(&run.generation, name).map_err(|error| format!("{name}: {error}"))?)
             } else if latest.storage() == Storage::Latest {
                 return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
             } else { Read::from_event(latest) };
@@ -412,7 +413,7 @@ pub fn plot_catalog(params: &Value) -> Result<ToolOutput, String> {
 #[cfg(test)]
 pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<ToolOutput, String> {
     use crate::remote::Turn;
-    crate::remote::taken(runtime, params, &runtime.moment(params["signal"].as_str().unwrap()), &|_| None)
+    crate::remote::taken(runtime, params, &runtime.moment(params["signal"].as_str().unwrap()), &|_| None, &|_| None)
         .map_err(|turn| match turn { Turn::Later(why) | Turn::Never(why) => why, Turn::Now => unreachable!() })?.told(root)
 }
 
@@ -486,6 +487,24 @@ mod tests {
         // The third shot was not taken: one flag for all of its pixels.
         assert_eq!(shown["rows"].as_array().unwrap().iter().map(|row| row["values"].clone()).collect::<Vec<_>>(),
                    [json!([1, 1]), json!([1, 1]), json!([2, 2]), json!([2, 2]), json!([null, null]), json!([null, null])]);
+    }
+
+    /// What is kept of a node that runs until stopped is read as it stands, however long the window it is kept for.
+    #[test]
+    fn the_shots_kept_of_a_monitor_are_read_before_its_window_is_full() {
+        let runtime = Runtime::new();
+        let run = runtime.begin("camera", vec![Declaration { signal: FRAMES.into(), schema: schema(1, 1), storage: Storage::Latest }], json!({})).unwrap();
+        let shot = |ordinal: u64| {
+            let data = DataBlock::new(schema(1, 1), OwnedBuffer::from_vec(vec![ordinal as u16]).into(), Validity::Uniform(true), None).unwrap();
+            runtime.commit(&run, &Bundle { inputs: vec![Input::Event { signal: FRAMES.into(), ordinal, data, origin: None, shot_time: None }], metadata: json!({}), parents: vec![] }).unwrap();
+        };
+        let read = || read_signal(&runtime, Path::new("."), &json!({"signal": FRAMES, "dataset": true})).map(|said| said.json);
+        shot(7);
+        assert!(read().unwrap_err().contains("keeps no history"));
+        let _window = runtime.retain_history(&run, FRAMES, 4096).unwrap();
+        for ordinal in [8, 10] { shot(ordinal); }
+        let said = read().unwrap();
+        assert_eq!((said["scope"].clone(), said["total"].clone(), said["rows"][0]["values"].clone()), (json!("dataset"), json!(4), json!([7, 8, null, 10])), "{said}");
     }
 
     fn table(runtime: &Runtime, params: Value) -> [Value; 5] {

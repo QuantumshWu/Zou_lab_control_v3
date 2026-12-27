@@ -411,8 +411,8 @@ class SeamlessScanMeasurement:
                                  board_elapsed_seconds=float(report["elapsed_seconds"]))
                     raise RuntimeError(
                         f"the board played {readouts} shots and the source "
-                        f"delivered {delivered}: a missed camera trigger "
-                        "leaves every later frame without its shot"
+                        f"delivered {delivered}: after one that is missing "
+                        "no shot can be given its point"
                     )
             if report is None:
                 report = board.wait_report(done, context.cancel_requested)

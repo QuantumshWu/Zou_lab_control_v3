@@ -172,8 +172,8 @@ impl SourceBundle {
 }
 
 /// Why a run's source run ended while it ran, when an upstream node's end explains it: the
-/// words (`occupancy was stopped because it was restarted`), and the run that asked for that end (a run's own
-/// acquisition restarts are no cause of its failure).
+/// words (`occupancy was stopped because it was restarted`, `occupancy failed: <its error>`), and the run
+/// that asked for that end (a run's own acquisition restarts are no cause of its failure).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLost { pub cause: String, pub by: Option<String> }
 
@@ -910,8 +910,15 @@ impl Workbench {
         let parent = acquisition.clone();
         if let Err(error) = self.start_from(id, None, &origin, acquisition, (from, true), host) {
             if let Ok(node) = self.node_mut(id) { node.error.get_or_insert_with(|| error.clone()); }
-            if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error)); }
+            self.not_started(id, parent, &error);
         }
+    }
+
+    /// The start of `id` came to nothing: the run that asked for it, if one did, is told which node did not start, and why.
+    fn not_started(&mut self, id: &str, acquisition: Option<(String, u64, String)>, why: &str) {
+        let Some((parent, ticket, _)) = acquisition else { return };
+        let error = format!("{} did not start: {why}", self.node(id).map_or(id, |node| &node.name));
+        self.plugins.acquired(&parent, ticket, Err(error));
     }
 
     pub(crate) fn add_node(&mut self, params: &Value, host: &mut dyn Host) -> Result<Value, String> {
@@ -1416,18 +1423,18 @@ impl Workbench {
         if !current || !owner_active {
             if let Some(token) = token { self.discard_prepared(id, &token); }
             if current { self.node_mut(id).unwrap().preparing = None; }
-            if let Some((parent, reply, _)) = acquisition { self.plugins.acquired(&parent, reply, Err("the acquisition start was cancelled".into())); }
+            self.not_started(id, acquisition, "its start was cancelled");
             return;
         }
         self.node_mut(id).unwrap().preparing = None;
         let token = match result.and_then(|_| token.ok_or_else(|| "the plugin did not return a prepared run".into())) {
             Ok(token) => token,
-            Err(error) => { self.node_mut(id).unwrap().error = Some(error.clone()); if let Some((parent, reply, _)) = acquisition { self.plugins.acquired(&parent, reply, Err(error)); } return; }
+            Err(error) => { self.not_started(id, acquisition, &error); self.node_mut(id).unwrap().error = Some(error); return; }
         };
         let claims = self.frozen_claims(&self.node(id).unwrap().type_id, &frozen);
         if let Some(error) = self.outside_use(&claims) {
-            self.discard_prepared(id, &token); self.node_mut(id).unwrap().error = Some(error.clone());
-            if let Some((parent, reply, _)) = acquisition { self.plugins.acquired(&parent, reply, Err(error)); } return;
+            self.discard_prepared(id, &token); self.not_started(id, acquisition, &error);
+            self.node_mut(id).unwrap().error = Some(error); return;
         }
         self.cancel_start(id, "superseded by another Start");
         let by = acquisition.as_ref().map(|(parent, ..)| parent.clone());
@@ -1508,14 +1515,15 @@ impl Workbench {
         for node in candidates { self.cancel_start(&node, reason); }
     }
 
+    /// The node's start that is still waiting is over, for `reason`; the run that asked for it is told which did not start.
     pub(crate) fn cancel_start(&mut self, id: &str, reason: &str) {
         let Ok(node) = self.node_mut(id) else { return };
         (node.start_reading, node.start_read) = (None, None);
         let checking = node.start_after_check.take().and_then(|(_, acquisition, _)| acquisition);
         let preparing = node.preparing.take(); let pending = node.pending.take();
         let preparing = preparing.and_then(|ticket| match self.tickets.get_mut(&ticket) { Some(Ticket::Prepare { acquisition, .. }) => acquisition.take(), _ => None });
-        for (parent, ticket, _) in checking.into_iter().chain(preparing).chain(pending.as_ref().and_then(|pending| pending.acquisition.clone())) {
-            self.plugins.acquired(&parent, ticket, Err(reason.to_owned()));
+        for acquisition in checking.into_iter().chain(preparing).chain(pending.as_ref().and_then(|pending| pending.acquisition.clone())) {
+            self.not_started(id, Some(acquisition), reason);
         }
         if let Some(token) = pending.and_then(|pending| pending.prepared) { self.discard_prepared(id, &token); }
     }
@@ -1574,7 +1582,7 @@ impl Workbench {
             Ok(()) => self.node_mut(id).unwrap().begun += 1,
             Err(error) => {
                 if let Some(token) = token { self.discard_prepared(id, &token); }
-                if let Some((parent, ticket, _)) = parent { self.plugins.acquired(&parent, ticket, Err(error.clone())); }
+                self.not_started(id, parent, &error);
                 self.node_mut(id).unwrap().error = Some(error);
             }
         }
@@ -1988,10 +1996,7 @@ impl Workbench {
         let Some(node) = self.node(child) else { return refuse(self, format!("No logic node {child:?}")) };
         if node.id == parent_node { return refuse(self, "A run cannot acquire itself".into()); }
         let request = Some((parent.to_owned(), ticket, completion.to_owned()));
-        match self.start_node(child, None, parent, request, host) {
-            Ok(_) => {}
-            Err(error) => refuse(self, error),
-        }
+        if let Err(error) = self.start_node(child, None, parent, request.clone(), host) { self.not_started(child, request, &error); }
     }
 
     pub(crate) fn run_finished(&mut self, id: &str, outcome: &str, error: Option<Value>, generation: Option<String>, host: &mut dyn Host) {
@@ -2035,7 +2040,8 @@ impl Workbench {
         for panel in preview_panels { host.close_panel(&panel); self.board.remove(&panel); }
         // Its consumers lose their source run with it: for the upstream end that ended it, else for its own failure.
         let name = self.node(&node_id).map_or_else(|| node_id.clone(), |node| node.name.clone());
-        if let Some(passed) = lost.or_else(|| failed.then(|| SourceLost { cause: format!("{name} failed"), by: None })) { self.sources_lost(&node_id, &passed, host); }
+        let own = said.as_ref().filter(|_| failed).map(|said| SourceLost { cause: format!("{name} failed: {said}"), by: None });
+        if let Some(passed) = lost.or(own) { self.sources_lost(&node_id, &passed, host); }
         // How it ended, in its line's place (a removed node's "removed" then follows).
         // A stopped run says how it ended only when it did not end as asked: the plugin host had to
         // stop it (zlc_plugin.host._Stopper), or something went wrong as it left.

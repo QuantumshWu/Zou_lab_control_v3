@@ -492,15 +492,14 @@ impl State {
     /// A number nothing else of this host has: a request's to the application, a processor's order's.
     fn ticket(&mut self) -> u64 { self.next_ticket += 1; self.next_ticket }
 
-    /// Take the run `instance` is in out of it, its claims on devices with it, and say whether it is a processor's.
-    /// Who takes it ends it ([`Inner::end`]) and tells its end.
-    fn leave(&mut self, instance: &str) -> Option<(RunState, bool)> {
-        let entry = self.instances.get_mut(instance)?;
-        let (run, processor) = (entry.run.take()?, entry.descriptor.is_processor());
+    /// Take the run `instance` is in out of it, its claims on devices with it. Who takes it ends it ([`Inner::end`])
+    /// and tells its end.
+    fn leave(&mut self, instance: &str) -> Option<RunState> {
+        let run = self.instances.get_mut(instance)?.run.take()?;
         for device in run.devices.values() {
             if let Some(target) = self.instances.get_mut(device) { target.claims.retain(|(owner, _)| *owner != run.id); }
         }
-        Some((run, processor))
+        Some(run)
     }
 
     /// Whether `instance` still follows its source by `order`.
@@ -1557,16 +1556,15 @@ impl Inner {
         Some(self.end(left, outcome, detail))
     }
 
-    /// End a run taken out of its instance ([`State::leave`]): its generation is sealed. A processor's that did not
-    /// finish with its source is withdrawn, its signals with it (v2).
-    fn end(&self, (run, processor): (RunState, bool), outcome: &str, detail: &Value) -> Ended {
+    /// End a run taken out of its instance ([`State::leave`]): its generation is sealed, and what it published stands
+    /// until its node runs again or is closed.
+    fn end(&self, run: RunState, outcome: &str, detail: &Value) -> Ended {
         let generation = run.generation.as_ref().map(|generation| {
             let mut sealed = detail.clone();
             sealed["status"] = json!(outcome);
             sealed["run"] = json!(run.id);
             sealed["origin"] = json!(run.origin.to_string());
-            let result = if processor && outcome != "completed" { self.runtime.retire(generation) } else { self.runtime.seal(generation, sealed) };
-            if let Err(error) = result { eprintln!("Plugin run {} end: {error}", run.id); }
+            if let Err(error) = self.runtime.seal(generation, sealed) { eprintln!("Plugin run {} end: {error}", run.id); }
             generation.id().as_uuid().to_string()
         });
         Ended { run: run.id.clone(), generation }
@@ -2353,7 +2351,7 @@ fn feed(weak: &Weak<Inner>, instance: &str, run: &str, process: &PluginProcess, 
                 if last.replace(delivery.generation).is_some_and(|last| last != delivery.generation) { to.refs.reset(); }
                 if !to.data(input.spec(), &delivery.reads) { return; }
             }
-            Ok(Step::Nothing | Step::Over(_)) => {}
+            Ok(Step::Nothing | Step::Over) => {}
             Err(error) => { to.send("failed", json!({"error": format!("input: {error}")})); return; }
         }
     }

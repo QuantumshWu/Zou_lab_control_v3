@@ -100,12 +100,12 @@ drives the device is refused while a run holds it. `get_device_log {device}` is 
 
 ## acquisition
 
-`camera_measurement` publishes `@logic/<node>/frames`: whole cycles of `frames_per_cycle` frames, `repeat`
-cycles (0 = until stopped). A blank exposure or ROI field keeps the camera's current value for that field.
-It arms the camera and reports `ready`; the triggers come from the Pulse: a run that goes on while its output has no
-`shape` gets none. For a finite manual capture, open
-the pulse in the Pulse Editor first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`,
-`pulse_fire`. Then `wait {node}`, and `pulse_stop` if the pulse repeats forever.
+`camera_measurement` publishes `@logic/<node>/frames` (axes `repeat`, `frame`, `spatial-y`, `spatial-x`): whole
+cycles of `frames_per_cycle` frames, `repeat` cycles (0 = until stopped). A blank exposure or ROI field keeps the
+camera's current value for that field. It arms the camera and reports `ready`; the triggers come from the Pulse: a run
+that goes on while its output has no `shape` gets none. For a finite manual capture, open the pulse in the Pulse Editor
+first, then in one batch: `start_node {node}`, `wait {node, until: "ready"}`, `pulse_fire`. Then `wait {node}`, and
+`pulse_stop` if the pulse repeats forever.
 
 Calibration and Seamless Scan run their own acquisition and Pulse: start them once, not the camera by hand.
 Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
@@ -177,19 +177,21 @@ statistic?, over?, publish?}`; a term is `{of}` (a member or another variable), 
 optionally with a pick `at` (an axis or a domain) and `labels` (a list; `first`/`last` follow the axis);
 every term after the first has `op` (`+ - * /`, comparisons, `and`, `or`, `and not`, `where`, `where not`).
 Example: `{"name": "survived", "terms": [{"of": "occupied", "at": "frame", "labels": ["last"]},
-{"op": "where", "of": "occupied", "at": "frame", "labels": ["0"]}], "statistic": "mean", "over": ["Site"]}`.
-Its `form.editor_facts` list the members, axes and labels; issues read `<name> · term k: <reason>`.
+{"op": "where", "of": "occupied", "at": "frame", "labels": ["0"]}], "statistic": "mean", "over": ["Site"]}`;
+the mean brightness of each camera frame: `{"name": "brightness", "terms": [{"of": "frames"}], "statistic": "mean",
+"over": ["spatial-y", "spatial-x"]}`. Its `form.editor_facts` list the members, axes and labels once the source has
+published; issues read `<name> · term k: <reason>`.
 
 ## scan
 
 Seamless Scan (`seamless_scan`) plays a pulse over a scan plan and publishes `@logic/<node>/scan` from its source
 signal. `acquisition_logic` names the node that takes the shots, the camera's: the scan restarts it and waits until it
-is ready. Left blank, that node must run already; the processors between it and the scan are started once, by you.
-`plan` is JSON text `{"axes": [{"port": ...,
-"values": [...], "unit": ...}]}`; the ports (`pulse:param:<field_id>`, `api:<field_id>`, device fields) are
-in its `form.editor_facts`. Every listed axis is scanned. `repeats` are complete sweeps;
-`shots_per_point` repeat one point before the next. `estimate_node {node}` gives the plan's Pulse time
-before Start. Configure the result panel and its fit before Start: the first sweep already gives a curve.
+is ready; it is to go on until the scan has all its shots (a camera's `repeat: 0`). Left blank, that node must run
+already; the processors between it and the scan are started once, by you. `plan` is JSON text `{"axes": [{"port": ...,
+"values": [...], "unit": ...}]}`; the ports (`pulse:param:<field_id>`, `api:<field_id>`, device fields) are in its
+`form.editor_facts`. Every listed axis is scanned. `repeats` are complete sweeps; `shots_per_point` repeat one point
+before the next. `estimate_node {node}` gives the plan's Pulse time before Start. Configure the result panel and its
+fit before Start: the first sweep already gives a curve.
 
 ## plot
 
@@ -247,8 +249,8 @@ profiles, and `fit: {model, fit_all_facets: true}` fits each. `focus {panel, ind
 `list_files {directory}` and `read_file {path}` read the workspace (relative paths are from its root): text
 a page of bytes at a time (`offset`, `next_offset`), PNG/JPEG as an image, a Figure archive (`.npz`) as its
 datasets and sections (`dataset`, `plot` with the recipe and fit, `source`, `lineage`; `section` picks one).
-Relative paths in other commands are from the workspace root too, except resource fields (a pulse), which name a file
-in their folder (`pulses/`).
+Relative paths in other commands are from the workspace root too; a pulse or a layout named without a folder is the one
+in `pulses/` or `layouts/`, which is how a node's pulse field names it.
 
 `save {panel, path: "data/.../result.png"}` writes the panel's picture (a PNG, or a PDF/SVG by the suffix) and its
 Figure archive (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is
@@ -259,13 +261,15 @@ panels and nodes; `list_signals`: its datasets, `@figure/...`; how the data was 
 
 `read_signal {signal}` reads a published signal's numbers as a table, a page at a time: each of `rows` has its
 `coordinates` on the `row_axes`, and its `values` (and their `sigma`, where there is one) run along `columns`. A null is
-no number to use: not taken yet, not valid or not finite. `dataset: true` reads a finite run's dataset so far or a
-monitor's retained history. That is for looking. For a program that computes, `read_signal {signal, dataset, path:
-"data/counts.npz"}` writes all of it to a new file (any folder; never over a file that is there) and answers what it
-is, `saved` and `bytes`, without the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat,
-point, then the value's own axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it
-for the numbers; `zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it
-was taken as well.
+no number to use: not taken yet, not valid or not finite. `dataset: true` reads a finite run's dataset so far; of a
+node that runs until stopped, the last N shots, which a `rolling` panel of the signal keeps from when it is given its
+window (`configure {panel, binding: {window: N}}`). To have every shot, give the acquisition a `repeat`.
+
+That is for looking. For a program that computes, `read_signal {signal, dataset, path: "data/counts.npz"}` writes all
+of it to a new file (any folder; never over a file that is there) and answers what it is, `saved` and `bytes`, without
+the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat, point, then the value's own
+axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it for the numbers;
+`zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it was taken as well.
 
 ## recipes
 

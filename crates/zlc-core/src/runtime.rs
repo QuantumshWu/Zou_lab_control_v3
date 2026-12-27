@@ -432,6 +432,10 @@ impl Signal {
         if self.store.is_some() { Storage::Finite } else if self.history_capable { Storage::Latest } else { Storage::Snapshot }
     }
     fn capacity(&self) -> usize { self.demands.values().copied().max().unwrap_or(0) }
+    /// Whether a window of `width` shots is kept: the longest that was asked for holds every shorter one.
+    fn keeps(&self, width: usize) -> Result<()> {
+        if width > self.capacity().max(1) { Err(RuntimeError::HistoryNotRetained) } else { Ok(()) }
+    }
     /// The finite run's committed events from its store, each with its own block and
     /// record (v2 replayed its commit chunks); the canonical layout is the run's now.
     fn replay(&self, generation: GenerationId, name: &Arc<str>, run: &Arc<RunRecord>) -> Vec<Arc<Publication>> {
@@ -588,7 +592,7 @@ fn validate_retention(signal: &Signal, width: usize) -> Result<()> {
 fn window_read(signal: &mut Signal, width: usize) -> Result<Arc<WindowRead>> {
     validate_window(width)?;
     validate_retention(signal,width)?;
-    if width > 1 && !signal.demands.values().any(|requested| *requested == width) { return Err(RuntimeError::HistoryNotRetained); }
+    signal.keeps(width)?;
     if let Some(view) = signal.views.get(&width).and_then(Weak::upgrade) { return Ok(view); }
     let latest = signal.latest.as_ref().ok_or(RuntimeError::NoData)?.key.clone();
     let start = Some(latest.ordinal.ok_or(RuntimeError::NoData)?.saturating_sub(width as u64 - 1));
@@ -604,7 +608,7 @@ fn window_read_at(signal:&mut Signal,width:usize,anchor:&Arc<Publication>) -> Re
     if signal.latest.as_ref().is_some_and(|latest|latest.key==anchor.key) {return window_read(signal,width);}
     validate_window(width)?;
     validate_retention(signal,width)?;
-    if width>1 && !signal.demands.values().any(|requested|*requested==width) {return Err(RuntimeError::HistoryNotRetained);}
+    signal.keeps(width)?;
     let start=Some(anchor.key.ordinal.ok_or(RuntimeError::NoData)?.saturating_sub(width as u64-1));
     // The historical anchor itself must still be materializable. A retained
     // display picture is not permission to silently substitute a newer shot.
@@ -1799,13 +1803,14 @@ impl Runtime {
         let (state, outlook) = (self.inner.state.lock().unwrap(), Outlook { held: &[], ..outlook });
         let of: Vec<&str> = made_of(&state, signal, outlook.made).collect();
         let runs: Vec<(usize, &RunRecord)> = of.iter().enumerate().filter_map(|(step, signal)| Some((step, &*holds(&state, signal)?.record))).collect();
-        let starting = state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| of.contains(&&**name))).map(|(ticket, _)| *ticket)
+        let starting = |signal: &str| state.starting.iter().filter(|(_, signals)| signals.iter().any(|name| **name == *signal)).map(|(ticket, _)| *ticket)
             // One yet to be started begins after every number given so far.
-            .chain(outlook.asked.iter().any(|name| of.contains(&&**name)).then(|| state.next_ticket - 1));
+            .chain(outlook.asked.iter().any(|name| **name == *signal).then(|| state.next_ticket - 1)).max().unwrap_or(0);
         Moment {
             stood: newest(&state, signal).filter(|_| standing(&state, signal, outlook) != Standing::Owed).cloned(),
-            acquired: runs.iter().map(|(_, run)| run.acquired).max().unwrap_or(0),
-            started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(starting).max().unwrap_or(0),
+            // An acquisition counts from its start on: what is made of the one before meanwhile is no newer than that.
+            acquired: runs.iter().map(|(step, run)| run.acquired.max(if run.acquired == run.begun { starting(of[*step]) } else { 0 })).max().unwrap_or(0),
+            started: runs.iter().filter(|(step, _)| *step > 0).map(|(_, run)| run.begun).chain(of.iter().map(|signal| starting(signal))).max().unwrap_or(0),
         }
     }
 
@@ -1904,7 +1909,7 @@ impl Runtime {
         validate_window(width)?;
         let mut state = self.inner.state.lock().unwrap();
         let signal = signal_mut(&mut state,generation.id,signal)?;
-        if width > 1 && !signal.demands.values().any(|value| *value == width) { return Err(RuntimeError::HistoryNotRetained); }
+        signal.keeps(width)?;
         validate_retention(signal,width)?;
         // A stamped window's axes are its shots' times: the current window's.
         if signal.stamped == Some(true) && signal.latest.is_some() { return Ok(window_read(signal,width)?.schema.clone()); }
@@ -1936,6 +1941,15 @@ impl Runtime {
     pub fn read_window(&self, generation: &Generation, signal: &str, width: usize) -> Result<Arc<WindowRead>> {
         let mut state = self.inner.state.lock().unwrap();
         window_read(signal_mut(&mut state, generation.id, signal)?,width)
+    }
+
+    /// All that is kept of a signal's shots as one window, however full it is: from the oldest of them to the newest.
+    pub fn read_retained(&self, generation: &Generation, signal: &str) -> Result<Arc<WindowRead>> {
+        let mut state = self.inner.state.lock().unwrap();
+        let signal = signal_mut(&mut state, generation.id, signal)?;
+        let shot = |kept: Option<&Arc<Publication>>| kept.and_then(|kept| kept.key.ordinal).ok_or(RuntimeError::HistoryNotRetained);
+        let width = shot(signal.history.back())? - shot(signal.history.front())? + 1;
+        window_read(signal,width as usize)
     }
 
     pub fn subscribe(&self, generation: &Generation, signals: Vec<Arc<str>>, policy: DeliveryPolicy, start: Start) -> Result<Subscription> {
@@ -2332,6 +2346,16 @@ impl Follower {
         Ok(())
     }
 
+    /// Its signal, once nothing more comes of that until something is started ([`Runtime::standing`]). Not of one that is
+    /// made of what nobody has published yet: the Runtime does not know of that.
+    pub fn at_rest(&self) -> Option<Arc<str>> {
+        let inner = self.inner.upgrade()?;
+        let state = inner.state.lock().unwrap();
+        let signal = &state.followers.get(&self.ticket)?.signal;
+        let from = made_of(&state, signal, &[]).last()?;
+        (holds(&state, from).is_some() && standing(&state, signal, Outlook::default()) == Standing::Settled).then(|| signal.clone())
+    }
+
     /// Interrupt one wait, for the next run or on the run taken, for control work: nothing is consumed.
     pub fn wake(&self) -> Result<()> {
         let inner = self.inner.upgrade().ok_or(RuntimeError::Closed)?;
@@ -2549,6 +2573,25 @@ mod tests {
         plane.keep_recent(0);
         assert!(oldest.upgrade().is_none() && plane.recent().publications.is_empty());
         assert_eq!(plane.recent_held(), (0, 0, None));
+    }
+
+    /// What is kept of a signal is read whole however full it is, and at any width up to the longest it is kept for.
+    #[test]
+    fn what_is_kept_of_a_signal_is_read_before_it_is_full() {
+        let plane = Runtime::new();
+        let schema = schema();
+        let run = plane.begin("camera", vec![Declaration { signal: "image".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
+        assert!(plane.read_retained(&run, "image").is_err(), "nothing was published");
+        plane.commit(&run, &bundle(&schema, &["image"], 0)).unwrap();
+        assert!(matches!(plane.read_retained(&run, "image"), Err(RuntimeError::HistoryNotRetained)), "nobody has any of it kept");
+        let _kept = plane.retain_history(&run, "image", 8).unwrap();
+        for ordinal in [1, 2, 4] { plane.commit(&run, &bundle(&schema, &["image"], ordinal)).unwrap(); }
+        let shots = |read: Arc<WindowRead>| (read.schema.physical_shape()[1], read.entries().iter().map(|shot| shot.key.ordinal.unwrap()).collect::<Vec<_>>());
+        assert_eq!(shots(plane.read_retained(&run, "image").unwrap()), (5, vec![0, 1, 2, 4]), "the shot that is missing has its place");
+        assert_eq!(shots(plane.read_window(&run, "image", 2).unwrap()), (2, vec![4]));
+        assert!(matches!(plane.read_window(&run, "image", 9), Err(RuntimeError::HistoryNotRetained)));
+        for ordinal in 5..14 { plane.commit(&run, &bundle(&schema, &["image"], ordinal)).unwrap(); }
+        assert_eq!(shots(plane.read_retained(&run, "image").unwrap()), (8, (6..14).collect()));
     }
 
     #[test]
@@ -3719,6 +3762,40 @@ mod tests {
         assert!(!plane.behind("roi",seen(&plane,"roi").as_ref(),&other));
     }
 
+    /// While the camera is started and has given nothing, what a processor started meanwhile makes of the run before is of
+    /// before: who asks is behind until the camera's next is made something of, or is over with nothing.
+    #[test]
+    fn what_is_made_of_the_run_before_the_one_starting_is_of_before() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let make=|follower:&Follower,of:&Generation| {
+            let hand=taken(follower);
+            let run=plane.begin_consuming("occupancy",vec![Declaration {signal:"occupied".into(),schema:schema.clone(),storage:Storage::Latest}],
+                json!({}),"image".into(),Some(of.id()),Some(follower.ticket())).unwrap();
+            plane.commit(&run,&bundle(&schema,&["occupied"],0)).unwrap();
+            plane.seal(&run,json!({})).unwrap();
+            drop(hand);
+        };
+        let behind=|then:&Moment|plane.behind("occupied",seen(&plane,"occupied").as_ref(),then);
+        let expose=||run_of(&plane,&schema,"camera",&["image"],0..1,true);
+        let before=expose();
+        let started=plane.starting(["image".into()]);
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Current).unwrap();
+        follower.makes(["occupied".into()]);
+        make(&follower,&before);
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        let next=expose();
+        drop(started);
+        assert!(behind(&then));
+        make(&follower,&next);
+        assert!(!behind(&then));
+        let started=plane.starting(["image".into()]);
+        let then=plane.moment("occupied");
+        assert!(behind(&then));
+        drop(started);
+        assert!(!behind(&then));
+    }
+
     /// What is made only as its panel draws is told, by whatever steps something is made of it; while that draws nothing,
     /// what is made of what stands of it is the last.
     #[test]
@@ -3858,8 +3935,8 @@ mod tests {
         // whatever its own or its source's run state: while it has no result of the
         // source's newest shots -- not begun on the new run, not published, still taking a
         // replaced run's queue -- the board keeps the last shot both have; all flip together.
-        // It leaves when it ends before its source (v2: failed, stopped), its signals with it,
-        // or when nobody follows its source for it any more (its completed run keeps its signals).
+        // It leaves when nobody follows its source for it any more, or has that run of the source in
+        // hand (it failed, it was stopped); its signals stay.
         let plane=Runtime::new();let schema=schema();
         let declaration=|name:&str|vec![Declaration {signal:name.into(),schema:schema.clone(),storage:Storage::Latest}];
         let of=|source:&Arc<Publication>,ordinal|Bundle {parents:vec![source.clone()],..bundle(&schema,&["occupied"],ordinal)};
@@ -3872,17 +3949,19 @@ mod tests {
         let judge=|camera:&Generation|plane.begin_consuming("occupancy",declaration("occupied"),json!({}),"frames".into(),Some(camera.id()),Some(follower.ticket())).unwrap();
         let camera=plane.begin("camera",declaration("frames"),json!({})).unwrap();
         let shot0=frame(&camera,0);
+        let in_hand=follower.next(Duration::ZERO).unwrap().unwrap();
         let occupancy=judge(&camera);
         plane.commit(&occupancy,&of(&shot0,0)).unwrap();
         let shot1=frame(&camera,1);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,0)),Ok((true,0))]);
-        // Failed while its source runs: its host withdraws it, and the picture goes on.
-        plane.retire(&occupancy).unwrap();
-        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
+        // Failed while its source runs: its host lets go of that run, and the picture goes on.
+        plane.seal(&occupancy,json!({"status":"failed"})).unwrap();
+        drop(in_hand);
+        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,0))]);
         // Begun again: no result yet, the picture keeps what it shows.
         let occupancy=judge(&camera);
         frame(&camera,2);
-        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Err(RuntimeError::NoData)]);
+        assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,0))]);
         plane.commit(&occupancy,&of(&shot1,1)).unwrap();
         assert_eq!(shown(&camera,&occupancy),[Ok((true,1)),Ok((true,1))]);
         // The camera starts again while the processor still takes the replaced run's queue,
@@ -3905,7 +3984,7 @@ mod tests {
         drop(follower);
         frame(&camera,2);
         assert_eq!(shown(&camera,&occupancy),[Ok((true,2)),Ok((true,0))]);
-        // Withdrawn (a stopped processor, a removed node): its signals leave.
+        // Withdrawn (a removed node): its signals leave.
         plane.withdraw("occupancy").unwrap();
         assert!(plane.signals().iter().all(|signal|signal.signal.as_ref()!="occupied"));
         assert!(matches!(plane.withdraw("occupancy"),Err(RuntimeError::UnknownGeneration)));

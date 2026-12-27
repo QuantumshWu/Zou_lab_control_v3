@@ -646,10 +646,9 @@ delivered and the run is no route of that signal (v2: `source_name` only for exa
 
 A delivery waits as long as its run: answered when the run takes it, refused
 (`stale_run`, its leases let go) when the run ends first, lost with the process; how
-long a run leaves its input waiting is not a health fact (an untracked request). A
-processor that ends before its source (stopped, failed, its source run replaced) is
-withdrawn with its signals (v2); one completed with its source is sealed. Closing a
-node instance withdraws its last run.
+long a run leaves its input waiting is not a health fact (an untracked request).
+However a run ends, a processor's like any other, it is sealed, and what it published
+stands until the node runs again. Closing a node instance withdraws its last run.
 
 A processor is a member of its source signal's same-shot group while it has answered the
 source's newest shot or is to: its run while that consumes its source and keeps up with it,
@@ -696,7 +695,7 @@ opaque handle:
 |---|---|
 | `run.scan.prepare` | `spec: {axes, scan_repeats, run_repeats}`; returns handle, ordered ports, outer/inner/point/shot counts, outer/inner widths and maximum row-page values |
 | `run.scan.rows` | `scope: outer/inner/all`, `start`, `count`; returns a bounded page `{rows}` |
-| `run.scan.arm` | `row_offset`, `scan_repeat_base`, `sweeps`, `actual_devices`, `quiet_seconds`, optional `new_source`; checks segment order and drains pre-segment input |
+| `run.scan.arm` | `row_offset`, `scan_repeat_base`, `sweeps`, `actual_devices`, `quiet_seconds`, optional `new_source`; checks segment order and lets go of what the source gave before the segment |
 | `run.scan.configure` | `output`, `record`, optional `effective_inner` receipt in plan units/order; freezes effective geometry and run record once, returning effective axes |
 | `run.scan.collect` | `timeout_seconds` (0..1), `max_events` (1..4096); returns collected count, segment written/total, run written/total and `complete` |
 
@@ -733,8 +732,11 @@ device readbacks into `actual_devices`. The output keeps the prior scan's
 unstamped-shot-time contract; the parent's timing remains in its provenance.
 
 Within a segment, source ordinals must be consecutive. Source generation or
-schema changes, source termination, queue overflow and malformed placement
-fail collection; collection failures remain latched. Cancellation is checked
+schema changes, queue overflow and malformed placement fail collection, and so
+does a source of which nothing more comes: its run is over and nothing that
+follows is to begin another, which the core knows of the whole chain it is made of.
+The failure is said at once, with the shots collected by then, and not waited out;
+collection failures remain latched. Cancellation is checked
 between events and during sliced native waits. Ending the run drops its input
 and plan, and old run IDs or handles cannot be reused. Completion/Stop retains
 committed finite data under the existing Runtime seal rules.

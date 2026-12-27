@@ -85,7 +85,7 @@ impl Workbench {
             Reach::Behind => none(node.unbegun()),
             // Said once the run of its source that came to nothing is known to be over, with why it did.
             Reach::Nothing => known.over(runtime, source).and_then(|why| {
-                let why = why.or_else(|| self.node(split_signal(source)?.0)?.error.clone());
+                let why = why.or_else(|| self.failed(source).map(str::to_owned));
                 none(format!("nothing newer came of {source}{}", why.map(|why| format!(": {why}")).unwrap_or_default()))
             }),
         }
@@ -111,4 +111,7 @@ impl Workbench {
         let node = self.nodes.iter().find(|node| self.node_outputs(node).iter().any(|(output, _)| output == signal))?;
         Some((&node.id, node.run.as_deref().and_then(|run| self.run(run))))
     }
+
+    /// What went wrong last with the node here that publishes `signal`, if anything did.
+    pub fn failed(&self, signal: &str) -> Option<&str> { self.node(self.publisher(signal)?.0)?.error.as_deref() }
 }
