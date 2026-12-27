@@ -126,6 +126,9 @@ class ScanPort:
     #: ``hi``.  The native compiler plays every axis value on it
     #: (:func:`port_domains`); a whole-number knob is one whose grid is whole.
     grid: PortGrid | None = None
+    #: What a device's port hangs under where ports are chosen: the name
+    #: Device Manager gives the device.  None: :func:`port_group` says.
+    group: str | None = None
 
     def __post_init__(self) -> None:
         if not str(self.port):
@@ -310,17 +313,13 @@ def unscannable_api_ports(description: Mapping[str, object]) -> dict[str, str]:
             for field, reason in dict(pulse_description(description).get("unscannable") or {}).items()}
 
 
-#: Between a device's name and its field's in a device port's label ("Trap RF · CH1 Power").
-DEVICE_LABEL_SEPARATOR = " · "
-
-
 def device_port_label(device: str, field: str) -> str:
-    """What a device port is called wherever it is shown: the name Device
+    """What a device port is called wherever it is shown ("Trap RF · CH1 Power"): the name Device
     Manager gives the device, then its field's label.  Its axis identity
     stays ``<key>.<field>`` (:func:`port_label`), so renaming a device never
     renames an axis a selection or a saved panel names."""
 
-    return f"{device}{DEVICE_LABEL_SEPARATOR}{field}"
+    return f"{device} · {field}"
 
 
 def scan_ports_for_devices(
@@ -390,10 +389,11 @@ def scan_ports_for_devices(
                 continue
             reading = tunable.current
             step = convert_step(1.0, own_unit, field.unit or "") if whole else None
+            role = getattr(device, "role", "") or key
             ports.append(
                 ScanPort(
                     port,
-                    device_port_label(getattr(device, "role", "") or key, field.label or field.name),
+                    device_port_label(role, field.label or field.name),
                     field.unit or "",
                     float(field.minimum),
                     float(field.maximum),
@@ -401,6 +401,7 @@ def scan_ports_for_devices(
                     and math.isfinite(reading) else None,
                     display_unit=field.display_unit,
                     grid=None if step is None else PortGrid(step, whole=own_unit == (field.unit or "")),
+                    group=role,
                 )
             )
     return tuple(ports)
@@ -854,7 +855,6 @@ SCAN_PLAN_SELECTIONS = (
 
 
 __all__ = [
-    "DEVICE_LABEL_SEPARATOR",
     "DEVICE_PARAM_FAMILY",
     "SCAN_PLAN_SELECTIONS",
     "PULSE_PARAM_FAMILY",
