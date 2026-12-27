@@ -104,9 +104,13 @@ impl Publication {
     pub fn data(&self) -> Option<&Arc<DataBlock>> { self.data.as_ref() }
     pub fn run(&self) -> &Arc<RunRecord> { &self.run }
     pub fn event(&self) -> &Arc<EventRecord> { &self.event }
-    /// Finite display reads use the complete authored layout at this exact
-    /// publication. Scientific event consumers still use data().
+    /// The dataset at this exact publication: a finite run's so far, of which data() is
+    /// the part it added, or one published whole, which is all it says.
     pub fn canonical(&self) -> Option<&Snapshot> { self.canonical.as_ref() }
+    /// What it says: its data, or its whole dataset.
+    fn payload_bytes(&self) -> usize {
+        self.data.as_ref().map_or_else(|| self.canonical.as_ref().map_or(0, Snapshot::payload_bytes), |data| data.payload_bytes())
+    }
     pub fn storage(&self) -> Storage { self.storage }
     pub fn shot_time(&self) -> Option<f64> { self.shot_time }
 }
@@ -436,8 +440,8 @@ impl Signal {
         let Some(recent) = &mut self.recent else { return };
         recent.push_back(publication.clone());
         let mut bytes = 0;
-        let kept = recent.iter().rev().take(GROUP_SHOTS).take_while(|p| {
-            bytes += p.data.as_ref().map_or(0, |data| data.payload_bytes());
+        let kept = recent.iter().rev().take(GROUP_SHOTS).take_while(|publication| {
+            bytes += publication.payload_bytes();
             bytes <= GROUP_BYTES
         }).count();
         while recent.len() > kept.max(1) { garbage.push(recent.pop_front().unwrap()); }
@@ -2816,6 +2820,29 @@ mod tests {
             taken.push((run.whole(),of_it));
         }
         assert_eq!(taken,[(false,vec![3,4]),(true,vec![10]),(true,vec![])]);
+    }
+
+    /// The shots a derived signal keeps for its group are bounded by what they hold, whole datasets too.
+    #[test]
+    fn the_shots_kept_for_a_group_are_bounded_by_what_they_hold() {
+        let half=GROUP_BYTES/2;
+        let sample=schema();
+        let axis=Axis::new("x".into(),"x".into(),"coordinate".into(),Coordinates::Index {origin:0,len:half/2},None,None,None,None).unwrap();
+        let large=DatasetSchema::new(sample.domain(DomainRole::Repeat).clone(),sample.domain(DomainRole::Point).clone(),
+            Domain::dense(vec![half/2],vec![axis]).unwrap(),sample.value().clone()).unwrap();
+        for storage in [Storage::Latest,Storage::Snapshot] {
+            let plane=Runtime::new();
+            let source=plane.begin("source",vec![Declaration {signal:"image".into(),schema:sample.clone(),storage:Storage::Latest}],json!({})).unwrap();
+            let made=plane.begin_consuming("made",vec![Declaration {signal:"made".into(),schema:large.clone(),storage}],json!({}),"image".into(),Some(source.id()),None).unwrap();
+            let events:Vec<_>=(0..3).map(|ordinal| {
+                let parent=plane.commit(&source,&bundle(&sample,&["image"],ordinal)).unwrap().publications[0].clone();
+                let data=DataBlock::new(large.clone(),OwnedBuffer::from_vec(vec![0u16;half/2]).into(),Validity::Uniform(true),None).unwrap();
+                let input=if storage==Storage::Snapshot {Input::Dataset {signal:"made".into(),ordinal:Some(ordinal),snapshot:Snapshot::whole(data).unwrap()}}
+                    else {Input::Event {signal:"made".into(),ordinal,data,origin:None,shot_time:None}};
+                Arc::downgrade(&plane.commit(&made,&Bundle {inputs:vec![input],metadata:json!({}),parents:vec![parent]}).unwrap().publications[0])
+            }).collect();
+            assert_eq!(events.iter().map(|event|event.upgrade().is_some()).collect::<Vec<_>>(),[false,true,true],"{storage:?}");
+        }
     }
 
     /// Who takes only the newest has the newest of each signal, though its run commits them apart.
