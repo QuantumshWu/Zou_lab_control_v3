@@ -1910,7 +1910,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 _ => None,
                             }).map(|json| zlc_bus::door::ToolOutput { json, png: None }));
                         }
-                        "list_signals" => answer(Ok(zlc_bus::door::ToolOutput { json: json!({"signals": remote::signals(&runtime)}), png: None })),
+                        "list_signals" => answer(remote::list_signals(&runtime, &call.params).map(|json| zlc_bus::door::ToolOutput { json, png: None })),
                         "fit_models" => answer(Ok(zlc_bus::door::ToolOutput { json: run_fit::fit_models(), png: None })),
                         "save_image" | "get_window_image" => {
                             // The same picture the window's Save image… writes; the reply carries it too
@@ -1970,7 +1970,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             next_remote += 1;
                             match remote::command_for(&call, next_remote, &accepted, &root) {
                                 Ok(command) => {
-                                    remote_pending.insert(next_remote, remote::pending(&call, &accepted));
+                                    remote_pending.insert(next_remote, remote::pending(&call, &accepted, &viewer_states(&viewers)));
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
                                 }
                                 Err(error) => answer(Err(error)),

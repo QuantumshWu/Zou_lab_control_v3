@@ -11,10 +11,11 @@ one's fields with choices and units, inputs, outputs and device needs), `plot_ca
 reductions, fit models), `list_recipes`, and the workspace's `EXPERIMENT_CONTEXT.md` (`read_file`) when it
 exists.
 
-State. `get_state` is what the instrument is and does now: what each device field reads, what each node is set
-to and how its latest run stands, what each panel shows; `{sections: [...]}` keeps it small. What a setting may
-be is not in it: name the row, `{node}`, `{device}` or `{panel}`, and it comes whole, with its `form`: every
-setting it takes, with its choices, units, limits and problems. Earlier runs are in `list_runs`.
+State. `get_state` is what the instrument is and does now, and the nearer you ask, the more it tells. With no
+arguments: a line for each device, logic node and panel, what it is and how it stands (what is not said is none or
+no). `{sections: ["devices"]}`: all their rows say, what each field reads, what each node or panel is set to.
+`{node}`, `{device}` or `{panel}`: that row whole, with its `form`: every setting it takes, with its choices,
+units, limits and problems. `list_signals` does the same for signals, and earlier runs are in `list_runs`.
 
 Names. A device has an `instance_id` (its key everywhere) and a `role` (its label). A logic node has a
 `node_id` that never changes and a `name` the operator may change at any time: address nodes by `node_id`;
@@ -43,8 +44,8 @@ layouts), `data/<YYYY_MM_DD>/` (runs, saved figures, screenshots), `recipes/`. `
 
 1. Devices: `load_apparatus {path}` or `add_device`, then `apply_devices` (Init). See devices.
 2. Nodes: `add_node {type_id, values, source_signal, device_keys, artifact_inputs}` adds a stopped draft.
-   Its row in `get_state` `logic` says what it is set to, its `issues` and `can_start`; `get_state {node}`
-   adds its `form`: `controls` (each field with its choices, unit and problem), `source_choices`,
+   `get_state {node}` says what it is set to, its `issues` and `can_start`, and in its
+   `form` what it can be: `controls` (each field with its choices, unit and problem), `source_choices`,
    `device_choices`. `edit_node` changes the draft; `start_node` starts it once `issues` is empty.
 3. Panels: `add_panel {signal, kind}` and `configure`. See plot and fit.
 
@@ -102,7 +103,7 @@ Calibration and Seamless Scan run their own acquisition and Pulse: start them on
 Processors (Occupancy, Frame Survival, Derive, ...) need one `start_node` each, before or after their source
 publishes: until stopped they follow it (`phase: following`) and evaluate every acquisition from its first
 shot, a new run each time. `waveform_measurement` is to waveform devices what `camera_measurement` is to
-cameras; read the source's actual axes in `list_signals`. Its `trigger_slope` (`rising`/`falling`,
+cameras; read the source's actual axes in `list_signals {signal}`. Its `trigger_slope` (`rising`/`falling`,
 default `off`) with `trigger_channel`, `trigger_level` and `trigger_samples` locks a slow free-running source in
 software: each crossing gives one record of that many samples with the crossing in its middle, on a record time
 axis that is zero there. With `repeat` N it keeps the records of N crossings; with 0 each record is the latest.
@@ -207,8 +208,7 @@ value is not optimised. In a facet grid, `fit_all_facets: true` fits every cell.
 a time (`offset`/`limit`, `next_offset`): `coordinates`, `values` and `standard_errors` in the parameters' order,
 `reduced_chi_square`. A number there is a result; null is none (the fit failed, and `message` says why; the
 parameter was fixed; no error could be had). The fit's parameters are published as signals, each with its uncertainty, so another panel can plot e.g.
-`@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them (`get_state {panel}`: the board row's
-`form.outputs`).
+`@logic/<panel>/decay_time` per site; `publish_panel_outputs` switches them (`get_state {panel}`: `form.outputs`).
 
 A cloud's size and place: draw an area around it on its image panel (see plot); `add_panel {signal:
 "@logic/<panel>/roi_frame", kind: "curve"}` is the area's profile along x, averaged over its other axes; then
@@ -229,8 +229,8 @@ the workspace root too, except resource fields (a pulse), which name a file in t
 `save {panel, path: "data/.../result.png"}` writes the panel as shown (a PNG, or a PDF/SVG by the suffix) and its Figure archive
 (`.npz`); the reply's `saved` lists both. When either file is already there it writes nothing and is refused, naming
 it; `overwrite: true` writes over them. `save` on `edit-<panel>` (`edit_panel`, `refresh_panel_edit`) writes its held
-snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document, panels and
-signals; how the data was taken is in the file, `read_file`).
+snapshot. `open {path}` shows an archive in a Figure Viewer (`get_state` `viewers`: its document and panels;
+`list_signals`: its datasets, `@figure/...`; how the data was taken is in the file, `read_file`).
 
 `read_signal {signal}` reads a published signal's numbers with validity and axes, a page at a time;
 `dataset: true` reads a finite run's dataset so far or a monitor's retained history. That is for looking. For a

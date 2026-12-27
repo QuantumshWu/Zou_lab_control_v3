@@ -385,31 +385,39 @@ pub struct Pointer {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StateSection {
-    Workspace, Apparatus, Devices, Logic, Board, Panels, Signals, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
+    Workspace, Apparatus, Devices, Logic, Board, Panels, Pulse, Viewers, Windows, Share, StopAll, Diagnostics,
 }
 
 impl StateSection {
-    pub const ALL: [StateSection; 13] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
-        StateSection::Board, StateSection::Panels, StateSection::Signals, StateSection::Pulse, StateSection::Viewers,
+    pub const ALL: [StateSection; 12] = [StateSection::Workspace, StateSection::Apparatus, StateSection::Devices, StateSection::Logic,
+        StateSection::Board, StateSection::Panels, StateSection::Pulse, StateSection::Viewers,
         StateSection::Windows, StateSection::Share, StateSection::StopAll, StateSection::Diagnostics];
 
     /// Its key in the state.
     pub fn key(self) -> String { serde_json::to_value(self).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default() }
 }
 
-/// Read the instrument's state: what each thing is and does now. A row named here (node, device, panel) also has
-/// its `form`: every setting it takes, with the choices, units and limits.
+/// Read the instrument's state: of everything a line each, of the sections named all their rows say, of a thing named
+/// its row whole.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetState {
-    /// This panel's row (the board's or an open Figure Viewer's), with its form.
+    /// This panel's row whole (the board's or an open Figure Viewer's), with its form.
     pub panel: Option<String>,
-    /// This logic node's row, with its form.
+    /// This logic node's row whole, with its form.
     pub node: Option<String>,
-    /// This device's row, with its form and its fields'.
+    /// This device's row whole, with its form and its fields'.
     pub device: Option<String>,
-    /// These sections, beside the rows named. Omitted: the rows named alone, or with none named every section.
+    /// These sections, each with all its rows say but their forms: what every device reads, what every node is set to.
     pub sections: Option<Vec<StateSection>>,
+}
+
+/// The signals there are, or one of them.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListSignals {
+    /// This one alone, whole: its axes too, its newest publication, how many it keeps.
+    pub signal: Option<String>,
 }
 
 /// Read the accepted fit results of a panel, a page at a time.
@@ -744,7 +752,7 @@ pub struct PanelInterval {
 #[serde(deny_unknown_fields)]
 pub struct PanelOverlay {
     pub panel: String,
-    /// A judgement of the panel's overlay_tree (get_state {panel}: the form of its board entry), e.g.
+    /// A judgement of the panel's form.overlay_tree (get_state {panel}), e.g.
     /// "@logic/occupancy/occupied"; null or "" draws no rings.
     pub signal: Option<String>,
 }
@@ -1153,7 +1161,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "The ZLC programs running on this computer: `experiment` (its number), kind, workspace, whether clients may operate it or only look, calls in flight, seconds since it last answered one. \
         Starts nothing. Every other tool but guide takes that number as `experiment`: the program the call is for."),
     command!("get_state", GetState, read, true,
-        "What the instrument is and does now: devices and what each field reads, logic nodes with their latest run, the board and its panels (what each shows, its settings and fit), the pulse board, Figure Viewers, windows. \
+        "What the instrument is and does now. Without arguments a line for each device, logic node (with its latest run) and panel: what it is and how it stands, what is not said being none or no; and the board, the pulse board, Figure Viewers, windows. \
+        Name sections for all their rows say: what each device field reads, each node's and panel's settings. \
         Name a node, device or panel for its whole row with its form: every setting it takes, with the choices, units and limits."),
     command!("get_panel_image", PanelRef, read, true,
         "The panel's current picture as a PNG, exactly the pixels the window shows."),
@@ -1179,8 +1188,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Show a window in front by the name get_state windows lists it under (devices, task-console, figure-viewer-<n>, control:<device>, review:<node>, ...); answers once it is on screen -- a window just made once its page has drawn its first whole state (a control: its device read) -- or with an error if it closes or is hidden first."),
     command!("open_recorded_pulse", OpenRecordedPulse, control, false,
         "Open the pulse a run of the opened Figure played (open {path} opens one) in the Pulse Editor as an unsaved draft."),
-    command!("list_signals", Empty, read, true,
-        "Live signals that panels can plot: name, shape (axes and sizes), newest publication."),
+    command!("list_signals", ListSignals, read, true,
+        "The signals there are to plot, read or wait for: each one's name, shape (repeat × point × cell), unit, whether it has data (published) and whether its run is over (sealed). Name one for its axes and its newest publication."),
     command!("get_fit", GetFit, read, false,
         "The panel's accepted fit as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
     command!("wait", Wait, read, true,

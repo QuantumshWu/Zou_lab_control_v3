@@ -54,22 +54,31 @@ and keeps what only its window needs to draw it under one key, `form`: controls 
 their choices, units and limits, a picker's tree, an editor's model
 (`zlc_core::rows::FORM`). Each fact stands in one of the two. Pages are sent both.
 
-`get_state` tells the rows without their forms. A row named in the request (`node`,
-`device`, `panel`) is told whole, alone or beside the `sections` named with it; a panel a
-layout or a recipe has just loaded is its `board` entry alone until it is first drawn. Its
-sections (`zlc_bus::catalog::StateSection`; another name is refused with their list), all
-of them told when nothing is named: `workspace`, `apparatus`, `devices`, `logic`, `board`,
-`panels`, `signals`, `pulse` (the board and what of it is the Pulse Editor's draft; the draft
-itself is `pulse_state`'s), `viewers`, `windows`, `share`, `stop_all`, `diagnostics`. What could
-be added to the instrument (`device_types`, `node_types` and `plot_kinds`, which the pages'
-choosers list) is no state of it: `list_plugins` and `plot_catalog` tell it.
+`get_state` tells the more, the nearer it is asked, so that no reply is longer than a client
+shows its model:
+
+- nothing named: every section, and in it a line for each device, logic node and panel, what
+  it is and how it stands (`remote.rs` `Things::line`; a value that says nothing -- none, no,
+  an empty list -- is left out);
+- `sections` named: those, with all their rows say but their forms;
+- a row named (`node`, `device`, `panel`): that row whole, alone or beside the sections.
+
+To a client a panel is one row, what the board says of it and what its drawing says, in the
+board's order; until it is first drawn it has what the board says, and `board` is what is not
+one panel's. The sections (`zlc_bus::catalog::StateSection`; another name is refused with their
+list): `workspace`, `apparatus`, `devices`, `logic`, `board`, `panels`, `pulse` (the board and
+what of it is the Pulse Editor's draft; the draft itself is `pulse_state`'s), `viewers` (`[{window,
+document, panels, logic}]`), `windows`, `share`, `stop_all`, `diagnostics`. Signals are
+`list_signals`', a line each or the one named whole. What could be added to the instrument
+(`device_types`, `node_types` and `plot_kinds`, which the pages' choosers list) is no state of it:
+`list_plugins` and `plot_catalog` tell it.
 
 Runs are no section: a node's row has its latest, `list_runs` and `get_run` the rest (§3.6).
 
 Documents, as v2 had windows: `document`/`panels`/`signals` are the live board's
 (panel ids `panel-<n>`; signals of the apparatus only), and each opened Figure is a
 document of its own in its own Figure Viewer window (v2 opened one per Figure):
-`viewers: [{window, document {path, title, record}, panels, board, signals, logic, data}]`,
+`viewer: {document {path, title, record}, panels, board, signals, logic, data}`,
 window `figure-viewer-<n>`, panel ids `figure-<n>-<k>`, and as `signals` the opened
 archive's datasets (`@figure/<k>/<dataset name>`) and its panels' outputs (the record is the
 page's: a client reads the file's with `read_file`, and `open_recorded_pulse` reads what it needs
@@ -371,7 +380,8 @@ PLUGIN_PROTOCOL §8).
 ### 4.1 Queries (`read`, answered without the work queue)
 | Command | Parameters | Result |
 |---|---|---|
-| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, what the instrument is and does |
+| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, a line for each thing |
+| `list_signals` | `signal?` | `{signals}`: each one's name, shape, unit, whether it has data and whether its run is over; the one named, whole (its axes, its newest publication, how many are kept) |
 | `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |
 | `estimate_node` | `node` | the type's `estimate_run` answer, or `{status: "unknown", reason}` |
