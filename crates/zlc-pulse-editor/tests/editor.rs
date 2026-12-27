@@ -434,7 +434,8 @@ fn the_scan_page_says_where_the_board_is() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// What a command set going is told for by its number, once: a play that a Stop came before did not come about.
+/// What a command set going is told for by its number, once: a play that a Stop came before did not come about, and each
+/// Stop is a SAFE of its own.
 #[test]
 fn how_a_board_command_came_out_is_told_once() {
     use zlc_pulse_editor::session::Going;
@@ -442,11 +443,9 @@ fn how_a_board_command_came_out_is_told_once() {
     editor.take_settled();
     let mut ask = |action: &str| { let taken = editor.command(action, &Map::new(), false); assert!(taken.is_ok(), "{action}: {taken:?}"); editor.begun().unwrap() };
     let (play, stop, again) = (ask("pulse_fire"), ask("pulse_stop"), ask("pulse_stop"));
-    assert_eq!(stop, again, "one Stop");
     settle(&mut editor);
-    let came = editor.take_settled();
-    assert_eq!((came.len(), came[0].0, came[1].clone()), (2, play, (stop, Ok(json!({"stopped": true})))));
-    assert!(came[0].1.as_ref().unwrap_err().contains("took its place"), "{came:?}");
+    let stopped = Ok(json!({"stopped": true}));
+    assert_eq!(editor.take_settled(), [(play, Err(zlc_pulse::board::STOPPED.into())), (stop, stopped.clone()), (again, stopped)]);
     assert!(editor.take_settled().is_empty());
     assert_eq!((editor.command("pulse_validate", &Map::new(), false).is_ok(), editor.begun()), (true, None::<Going>));
     let _ = std::fs::remove_dir_all(&folder);
