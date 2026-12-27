@@ -594,7 +594,8 @@ latest as declared.
   run before, and is told apart (`Standing::Owed`). So is what a processor is to make
   while its source is still to have it (`Follower::makes`). A run that is over with
   nothing published leaves the one before standing, and known as that
-  (`Runtime::passed_over`) until the next.
+  (`Runtime::stale`) until the next. What a processor at rest has made is known as
+  that once its source is started again.
 
 Each delivery is the request `run.deliver {run, kind: "data", inputs:
 {member: read}, anchor, schemas?, run_records?, refs_reset?}`. A delivery's read is a `runtime.read` answer

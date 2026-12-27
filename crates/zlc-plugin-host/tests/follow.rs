@@ -280,9 +280,9 @@ fn a_run_that_fails_at_once_holds_no_picture_of_its_source_back() {
 /// source run it makes nothing of leaves what it made before standing, and that is known not to be of the last.
 #[test]
 fn what_it_is_to_make_is_owed_from_its_order_on() {
-    use zlc_core::runtime::Standing::{Owed, Settled};
+    use zlc_core::runtime::{Stale, Standing::{Owed, Settled}};
     let Some(bench) = bench(|_| {}) else { return };
-    let standing = || (bench.runtime.standing(DOUBLED), bench.runtime.passed_over(DOUBLED).is_some());
+    let standing = || (bench.runtime.standing(DOUBLED), bench.runtime.stale(DOUBLED).is_some());
     let settled = || {
         let until = Instant::now() + LONG;
         while standing().0 != Settled {
@@ -291,7 +291,7 @@ fn what_it_is_to_make_is_owed_from_its_order_on() {
         }
         let made = bench.runtime.signals().into_iter().find(|item| &*item.signal == DOUBLED).unwrap().generation;
         let last = bench.runtime.read_latest(&made, DOUBLED).unwrap();
-        (last.event().parents[0].key.generation, bench.runtime.passed_over(DOUBLED).as_deref() == Some(DOUBLED))
+        (last.event().parents[0].key.generation, bench.runtime.stale(DOUBLED) == Some(Stale::Unpublished(DOUBLED.into())))
     };
     let first = bench.end(bench.camera(1));
     assert_eq!(standing(), (Settled, false), "nobody has been asked for it");
@@ -314,6 +314,12 @@ fn what_it_is_to_make_is_owed_from_its_order_on() {
     let refused = bench.host.start_run("doubler", RunRequest { prepared: Some("gone".into()), ..doubling() }).unwrap_err();
     assert!(refused.message.contains("discarded"), "{refused}");
     assert_eq!(settled(), (next.id(), true));
+    // At rest it makes nothing of what its source publishes from then on, and what it made is known to be of before.
+    bench.host.follow("doubler", doubling()).unwrap();
+    assert_eq!(settled(), (next.id(), false));
+    bench.host.unfollow("doubler");
+    bench.end(bench.camera(1));
+    assert_eq!((standing(), bench.runtime.stale(DOUBLED)), ((Settled, true), Some(Stale::Left { signal: DOUBLED.into(), source: FRAMES.into() })));
 }
 
 /// Another order takes the place of the one before it, whose run is stopped; a Stop that comes

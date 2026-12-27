@@ -16,7 +16,7 @@ use zlc_bus::catalog::{GetState, ListRuns, ListSignals, RunMilestone, RunRef, St
 use zlc_bus::door::{self, Host, ToolOutput};
 use zlc_core::control::Origin;
 use zlc_core::rows::{self, line};
-use zlc_core::runtime::{Moment, PublicationKey, Runtime, Seen, SignalDescription, Standing};
+use zlc_core::runtime::{Moment, PublicationKey, Runtime, Seen, SignalDescription, Stale, Standing};
 use zlc_core::schema::{DatasetSchema, DomainRole};
 use zlc_workbench::{Workbench, split_signal};
 
@@ -104,7 +104,13 @@ fn undrawn(runtime: &Runtime, signal: &str, rests: &Rests) -> Vec<(Arc<str>, Str
 
 /// What is said beside the data of `signal` when they are not of the run started last.
 pub fn of_a_run_before(runtime: &Runtime, signal: &str) -> Option<String> {
-    runtime.passed_over(signal).map(|of| format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."))
+    Some(match runtime.stale(signal)? {
+        Stale::Unpublished(of) => format!("The run started last of what publishes {of} has published nothing of it: this is of the run before."),
+        Stale::Left { signal, source } => {
+            let node = split_signal(&signal).map_or("its node", |(node, _)| node);
+            format!("{signal} was made of an earlier run of {source} than the last: start {node} to have it made of that.")
+        }
+    })
 }
 
 /// What the application answers the call `name`, however long that takes: whoever asked decides how long to wait.
@@ -894,6 +900,14 @@ mod tests {
         commit(&runtime, &next, FRAMES, &schema, 0);
         assert!(matches!(shows(&then), Later(_)));
         assert_eq!(of_a_run_before(&runtime, FRAMES), None);
+        // What a processor at rest made of that run stays of it.
+        const LEVEL: &str = "@logic/derive/level";
+        let made = runtime.begin_consuming("derive", vec![Declaration { signal: LEVEL.into(), schema: schema.clone(), storage: Storage::Latest }], json!({}), FRAMES.into(), Some(next.id()), None).unwrap();
+        commit(&runtime, &made, LEVEL, &schema, 0);
+        for run in [&made, &next] { runtime.seal(run, json!({})).unwrap(); }
+        assert_eq!(of_a_run_before(&runtime, LEVEL), None);
+        begin(FRAMES);
+        assert_eq!(of_a_run_before(&runtime, LEVEL).as_deref(), Some("@logic/derive/level was made of an earlier run of @logic/camera/frames than the last: start derive to have it made of that."));
     }
 
     /// A signal is read once there is all of it there was when it was asked, held as it then is; of a run that is named,

@@ -30,8 +30,9 @@ goes on after its Start: `wait {node, until}`. When a reply is lost, read the st
 never repeat a Start, Fire or Apply on a guess. `batch` runs steps you have already decided, in order, and stops at
 the first that did not come about.
 
-What you read is of the run started last. Asked before that has published anything, a read is answered once it has;
-when it ended without any, the reply's `note` says that what it gives is of the run before.
+What you read is of the run started last. Asked before that has published anything, a read is answered once it has.
+When what it gives is of a run before all the same, the reply's `note` says so: the last ended without any, or a
+processor at rest made it of an earlier run of its source.
 
 Which experiment. `list_experiments` names the programs that run on this computer of the ZLC your zlc-mcp belongs to:
 `experiment` (its number), `kind` (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`,
