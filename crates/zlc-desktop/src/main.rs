@@ -650,9 +650,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     rayon::ThreadPoolBuilder::new().thread_name(|index| format!("zlc-pool-{index}")).build_global()?;
     let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--headless] [--mcp-read-only]";
     let (mut initial_path, mut workspace_root) = (None, std::env::var_os("ZLC_WORKSPACE").map(PathBuf::from));
-    // AI clients may drive the instrument as the operator does, unless it starts
-    // with --mcp-read-only (then they only read).
-    let mut mcp_control = true;
+    // Whether AI clients may drive the instrument as its operator does, or only look: the operator's switch
+    // (the Devices window's AI clients), which --mcp-read-only starts off.
+    let clients_operate = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut mode = Mode::Experiment;
     // Without windows: the whole experiment, driven by AI clients alone; nothing of it comes on screen.
     let mut headless = false;
@@ -667,7 +667,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--installer" => installing = true,
             "--headless" => headless = true,
             "--workspace" => workspace_root = Some(PathBuf::from(args.next().ok_or(usage)?)),
-            "--mcp-read-only" => mcp_control = false,
+            "--mcp-read-only" => clients_operate.store(false, Ordering::Release),
             _ => return Err(usage.into()),
         }
     }
@@ -786,6 +786,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // What Stop all drives safe: the pulse board and every open device's outputs.
     let safe_actions = zlc_core::control::SafeActions::new();
     accepted["share"] = share.state();
+    // What AI clients may do, and what one last changed: for the operator (Devices window).
+    accepted["clients"] = json!({"operate": clients_operate.load(Ordering::Acquire), "last": null});
     // Device plugins run in their own processes; the core holds no interpreter.
     // Their Python is the checkout's science environment (ZLC_PLUGIN_PYTHON overrides),
     // its environment set by the host: started from Explorer, nothing else is needed.
@@ -876,7 +878,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let root = workbench.workspace().root.clone();
     let kind = match mode { Mode::Experiment => zlc_bus::door::Kind::Experiment, Mode::FigureViewer(_) => zlc_bus::door::Kind::FigureViewer, Mode::PulseEditor(_) => zlc_bus::door::Kind::PulseEditor };
     remote::open_door(kind, move |call| remote_proxy.lock().map_err(|_| "instrument closing".to_owned())?
-        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), mcp_control, ending.clone(), root.clone(), runtime.clone())?;
+        .send_event(AppEvent::Remote(call)).map_err(|_| "the instrument window has closed".to_owned()), clients_operate.clone(), ending.clone(), root.clone(), runtime.clone())?;
     let self_proxy = event_loop.create_proxy();
     // The operator's file dialogs, each on its own thread; their answers come back as events.
     let mut dialogs = { let proxy = event_loop.create_proxy(); dialog::Dialogs::new(move |ask, answer| { let _ = proxy.send_event(AppEvent::Answered { ask, answer }); }) };
@@ -1007,6 +1009,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                     let read = zlc_bus::catalog::find(&action).is_some_and(|spec| spec.read_only);
                     if !read && !matches!(action.as_str(), "sync_panels"|"pointer"|"map_ready"|"frame_consumed"|"mappings_released"|"describe"|"ready") {
                         zlc_core::journal::note_with("app", "action", || json!({"action": action, "window": from.as_ref().map(|kind| format!("{kind:?}")), "command": command}));
+                        if let Some(client) = command["_origin"].as_str().filter(|origin| *origin != "operator") {
+                            let of = ["node", "device", "panel", "document", "path"].iter().find_map(|key| command[*key].as_str());
+                            accepted["clients"]["last"] = json!({"client": client, "command": action, "of": of, "at": zlc_core::process::local_time(zlc_core::journal::now_us())});
+                        }
                     }
                     if matches!(action.as_str(), "map_ready"|"frame_consumed"|"mappings_released") {
                         // A page's own mappings: they are its window's.
@@ -1089,6 +1095,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         presentation.mark(present::Owner::Workbench);
                         let (proxy, request) = (self_proxy.clone(), command["id"].clone());
                         safe_actions.make_safe_then(move |failures| { let _ = proxy.send_event(AppEvent::MadeSafe { request, failures }); });
+                        return Ok(());
+                    }
+                    if action == "let_clients_operate" {
+                        // The operator's alone: no client is offered it (the catalogue has none).
+                        let operate = command["operate"] == true;
+                        clients_operate.store(operate, Ordering::Release);
+                        accepted["clients"]["operate"] = json!(operate);
+                        presentation.reply(Reply::to(&command["id"], Ok(Value::Null)));
                         return Ok(());
                     }
                     if matches!(action.as_str(), "share_start" | "share_stop" | "share_decide") {

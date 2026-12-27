@@ -504,8 +504,8 @@ Viewer's, and is refused when none has them.
 - The operator at the window: everything, with no arming step (Init/Apply, tune,
   On Pulse, pulse play work as in v2).
 - AI clients of this Windows user on this computer (the program's door, `zlc_bus::door`):
-  what the operator may do, or, when the instrument starts with `--mcp-read-only`, only the
-  `read` commands.
+  what the operator may do, or only the `read` commands, as the operator has it now (the Devices
+  window's `let_clients_operate {operate}`, no client's command; `--mcp-read-only` starts it off).
 - What protects a running experiment is the run's claims: owners and protected fields
   (`tune_device`, Device Control's Accept risk), and the claims check on a run's
   `pulse_*` commands.

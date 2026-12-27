@@ -103,6 +103,23 @@ try {
     assert(JSON.stringify(boxes())===stood,'the buttons moved');
     show(devices);await frame();
   });
+  await check('AI clients: the switch shows what the program says, never the click; who last changed what stands on one line',async()=>{
+    const card=[...view.root.querySelectorAll('.config-column.right .group')].find(card=>card.querySelector('.heading').textContent==='AI clients');
+    const show=clients=>{ctx.latest={...ctx.latest,clients};view.update(ctx.latest);};
+    assert(card.hidden,'shown where the program says nothing of clients');
+    show({operate:true,last:null});await frame();
+    const [control,line]=[card.querySelector('[role=switch]'),card.querySelector('.note')];
+    const height=card.getBoundingClientRect().height,on=()=>control.getAttribute('aria-checked');
+    assert(!card.hidden&&on()==='true','not on');
+    assert(line.textContent==='None has changed anything since the program started.',line.textContent);
+    control.click();
+    same(calls.at(-1),{action:'let_clients_operate',operate:false},'sent');
+    assert(on()==='true','it follows the click');
+    show({operate:false,last:{client:'codex-mcp-client',command:'start_node',of:'camera_measurement_of_the_second_chamber',at:'2026-12-26 14:05:12.250'}});await frame();
+    assert(on()==='false','not off');
+    assert(line.textContent==='codex-mcp-client · Start node · camera_measurement_of_the_second_chamber · 12-26 14:05',line.textContent);
+    assert(card.getBoundingClientRect().height===height,'the card changes its height');
+  });
   await check('what looks right is checked: no texts overlap, every control\'s text centred, every control centred in its row (visual_invariants.js)',async()=>{
     await frame();await frame();
     const failures=window.visualInvariants.check(view.root);

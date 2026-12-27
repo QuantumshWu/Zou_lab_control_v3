@@ -58,10 +58,10 @@ impl Host for DesktopHost {
     }
 }
 
-/// Open this program's door to AI clients; `control`: whether they may change anything.
-pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, control: bool, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
+/// Open this program's door to AI clients; `operate`: whether they may change anything, as its operator has it.
+pub fn open_door(kind: door::Kind, send: impl Fn(RemoteCall) -> Result<(), String> + Send + 'static, operate: Arc<AtomicBool>, ending: Arc<AtomicBool>, root: PathBuf, runtime: Runtime)
                  -> Result<(), String> {
-    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime }), control)
+    door::open(door::DOORS, kind, std::process::id(), Arc::new(DesktopHost { send: Mutex::new(Box::new(send)), ending, root, runtime }), operate)
         .map_err(|error| format!("The door for AI clients: {error}"))
 }
 

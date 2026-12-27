@@ -205,7 +205,7 @@ mod tests {
     use zlc_core::control::Origin;
 
     use super::*;
-    use crate::door::{Host, Kind, ToolOutput, open, tests::doors};
+    use crate::door::{Host, Kind, ToolOutput, open, tests::{doors, may}};
 
     /// A program that names its workspace in every reply, and whose run takes its time.
     struct Bench(&'static str);
@@ -232,14 +232,14 @@ mod tests {
         assert!(reply(&call(&entry, "guide", json!({})))["content"].as_str().unwrap().contains("node_id"), "the guide needs no program");
         assert_eq!(refusal(&call(&entry, "get_state", json!({}))), "Say which experiment this is for: `experiment`, its number. Nothing was done. Running now: none (its operator starts ZLC).");
         // With one running too: it need not be the one the caller has in mind.
-        open(&doors, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), true).unwrap();
+        open(&doors, Kind::Experiment, 7, Arc::new(Bench("C:/lab")), may(true)).unwrap();
         assert!(refusal(&call(&entry, "stop_all", json!({}))).ends_with("Nothing was done. Running now: 7 (experiment, C:/lab)."));
         assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 7, "node": "scan"}))), json!({"bench": "C:/lab", "tool": "get_state", "params": {"node": "scan"}, "origin": "remote client 'mcp-client'"}));
-        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), true).unwrap();
-        open(&doors, Kind::Experiment, 9, Arc::new(Bench("C:/other")), false).unwrap();
+        open(&doors, Kind::FigureViewer, 5, Arc::new(Bench("C:/figures")), may(true)).unwrap();
+        open(&doors, Kind::Experiment, 9, Arc::new(Bench("C:/other")), may(false)).unwrap();
         assert_eq!(reply(&call(&entry, "get_state", json!({"experiment": 5})))["bench"], "C:/figures");
         assert_eq!(refusal(&call(&entry, "stop_all", json!({"experiment": 8}))), "No experiment 8 is running. Nothing was done. Running now: 5 (figure-viewer, C:/figures), 7 (experiment, C:/lab), 9 (experiment, C:/other).");
-        assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("--mcp-read-only"));
+        assert!(refusal(&call(&entry, "stop_all", json!({"experiment": 9}))).contains("may only look"));
         let steps = reply(&call(&entry, "batch", json!({"experiment": 9, "calls": [{"tool": "get_state"}, {"tool": "wait_for", "arguments": {"tool": "get_state", "path": ["bench"], "equals": "C:/other"}}, {"tool": "stop_all"}]})));
         assert_eq!((steps["stopped_at"].clone(), steps["results"][1]["result"]["matched"].clone()), (json!(2), json!(true)), "{steps}");
         let listed = reply(&call(&entry, "list_experiments", json!({})))["experiments"].clone();
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn each_revision_of_the_protocol_is_answered() {
         let doors = doors("revisions");
-        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), true).unwrap();
+        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
         let entry = Entry::new(&doors);
         let ask = |method: &str, params: Value| entry.answer(method, &params, &|| true);
         // Before 2026-07-28: `initialize`, whose client is every later call's.
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn requests_are_answered_as_they_are_done_and_one_taken_back_is_not() {
         let doors = doors("stdio");
-        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), true).unwrap();
+        open(&doors, Kind::Experiment, 3, Arc::new(Bench("C:/lab")), may(true)).unwrap();
         let ((ask, asked), (tell, told)) = (mpsc::channel(), mpsc::channel());
         let server = std::thread::spawn(move || serve(&doors, BufReader::new(Lines(asked)), Said(tell)));
         let send = |line: &str| ask.send(format!("{line}\r\n").into_bytes()).unwrap();

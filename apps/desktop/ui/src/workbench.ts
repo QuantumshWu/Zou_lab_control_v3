@@ -113,6 +113,9 @@ export type DeviceRow = {
   };
 };
 
+/** AI clients (the `clients` section): whether they may operate or only look, and what one last changed. */
+export type Clients = { operate: boolean; last: { client: string; command: string; of: string | null; at: string } | null };
+
 /** Browser sharing (the `share` section): where browsers watch, and who asks or watches. */
 export type Share = {
   active: boolean; urls: string[]; port: number | null; error: string | null;

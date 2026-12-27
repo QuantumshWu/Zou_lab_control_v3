@@ -15,7 +15,7 @@
 //! `zlc-mcp` (mcp.rs) is the caller: it speaks the AI clients' protocol, and
 //! this is all it needs of the program.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -83,22 +83,23 @@ pub fn found(doors: &str) -> Vec<Found> {
     found
 }
 
-/// Open the door of program `number` to `host`, for as long as the process runs; `control`: whether callers may
-/// change anything.
-pub fn open(doors: &str, kind: Kind, number: u32, host: Arc<dyn Host>, control: bool) -> std::io::Result<()> {
-    let desk = Desk { kind, number, host, control, in_flight: AtomicU64::new(0), answered: Mutex::new(None) };
+/// Open the door of program `number` to `host`, for as long as the process runs; `operate`: whether callers may
+/// change anything, as the program has it when they call.
+pub fn open(doors: &str, kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicBool>) -> std::io::Result<()> {
+    let desk = Desk { kind, number, host, operate, in_flight: AtomicU64::new(0), answered: Mutex::new(None) };
     pipe::serve(&Found::new(doors, kind, number).pipe, move |line| desk.answer(line))
 }
 
 /// What is behind a door: whom it lets do what, and how its calls stand.
-struct Desk { kind: Kind, number: u32, host: Arc<dyn Host>, control: bool, in_flight: AtomicU64, answered: Mutex<Option<Instant>> }
+struct Desk { kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicBool>, in_flight: AtomicU64, answered: Mutex<Option<Instant>> }
 
 /// One call as it comes in. What a newer caller adds to it is not read.
 #[derive(Deserialize)]
 struct Call { #[serde(default)] client: String, tool: Option<String>, #[serde(default)] arguments: Map<String, Value> }
 
-/// What a program started with --mcp-read-only tells its callers.
-const READ_ONLY: &str = "this ZLC was started with --mcp-read-only, so AI clients may only read it.";
+/// What a caller that may only look is told when it asks for more.
+const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator decides that: in its Devices window under AI clients, \
+    or by --mcp-read-only when it is started.";
 
 impl Desk {
     fn answer(&self, line: &str) -> Value {
@@ -122,7 +123,7 @@ impl Desk {
     fn run(&self, client: String, tool: &str, arguments: Value) -> Result<ToolOutput, String> {
         let spec = catalog::find(tool).filter(|spec| spec.answered == Answered::Program).ok_or_else(|| format!("unknown tool {tool:?}"))?;
         spec.validate(&arguments).map_err(|error| spec.refused(error))?;
-        if !self.control && !spec.read_only { return Err(format!("{tool} changes the instrument: {READ_ONLY}")); }
+        if !spec.read_only && !self.operate.load(Ordering::Acquire) { return Err(format!("{tool} changes the instrument. {LOOK_ONLY}")); }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let answer = self.host.call(Origin::Remote(client), tool, arguments);
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -133,7 +134,7 @@ impl Desk {
     /// Whether the program answers its callers can be told from these: calls in flight, and how long ago it answered one.
     fn facts(&self) -> Value {
         let mut facts = Map::from_iter([("experiment".to_owned(), json!(self.number)), ("kind".to_owned(), json!(self.kind.word())),
-            ("clients_may".to_owned(), json!(if self.control { "operate" } else { "look" })), ("calls_in_flight".to_owned(), json!(self.in_flight.load(Ordering::Acquire))),
+            ("clients_may".to_owned(), json!(if self.operate.load(Ordering::Acquire) { "operate" } else { "look" })), ("calls_in_flight".to_owned(), json!(self.in_flight.load(Ordering::Acquire))),
             ("seconds_since_answer".to_owned(), json!(self.answered.lock().unwrap().map(|at| at.elapsed().as_secs_f64())))]);
         facts.extend(self.host.identity());
         Value::Object(facts)
@@ -306,6 +307,8 @@ pub(crate) mod tests {
     /// Doors of one test alone.
     pub fn doors(test: &str) -> String { format!("zlc-test-{}-{test}", std::process::id()) }
 
+    pub fn may(operate: bool) -> Arc<AtomicBool> { Arc::new(AtomicBool::new(operate)) }
+
     /// A program that answers with what it was asked, a picture of the bytes asked for, or not at all.
     struct Echo(&'static str);
     impl Host for Echo {
@@ -327,9 +330,10 @@ pub(crate) mod tests {
     fn a_door_is_found_by_its_name_and_answers_each_call_by_itself() {
         let doors = doors("one");
         assert!(found(&doors).is_empty());
-        open(&doors, Kind::Experiment, 7001, Arc::new(Echo("C:/lab")), true).unwrap();
-        open(&doors, Kind::FigureViewer, 42, Arc::new(Echo("C:/lab")), false).unwrap();
-        assert!(open(&doors, Kind::Experiment, 7001, Arc::new(Echo("another")), true).is_err(), "its name is taken");
+        open(&doors, Kind::Experiment, 7001, Arc::new(Echo("C:/lab")), may(true)).unwrap();
+        let operate = may(false);
+        open(&doors, Kind::FigureViewer, 42, Arc::new(Echo("C:/lab")), operate.clone()).unwrap();
+        assert!(open(&doors, Kind::Experiment, 7001, Arc::new(Echo("another")), may(true)).is_err(), "its name is taken");
         let [figure, lab] = <[Found; 2]>::try_from(found(&doors)).unwrap();
         assert_eq!([(figure.kind, figure.number), (lab.kind, lab.number)], [(Kind::FigureViewer, 42), (Kind::Experiment, 7001)]);
         // Its facts, and a call: checked, run for the client that made it, its answer an object.
@@ -345,8 +349,12 @@ pub(crate) mod tests {
         assert!(refused(&lab, call("stop_node", json!({"nodes": 1}))).starts_with("invalid arguments for stop_node: unknown field `nodes`"));
         for name in ["stop_everything", "batch", "guide"] { assert!(refused(&lab, call(name, json!({}))).contains("unknown tool"), "{name}"); }
         assert!(refused(&lab, json!([1])).starts_with("Not a call"));
-        assert!(refused(&figure, call("stop_all", json!({}))).contains("--mcp-read-only"));
-        assert!(figure.ask(&call("get_state", json!({}))).is_ok());
+        // Whom it lets do what is as it stands at the call.
+        assert!(refused(&figure, call("stop_all", json!({}))).starts_with("stop_all changes the instrument. AI clients may only look"));
+        assert_eq!(figure.ask(&call("get_state", json!({}))).unwrap()["reply"]["tool"], "get_state");
+        operate.store(true, Ordering::Release);
+        assert_eq!(figure.ask(&call("stop_all", json!({}))).unwrap()["reply"]["tool"], "stop_all");
+        assert_eq!(figure.ask(&json!({})).unwrap()["reply"]["clients_may"], "operate");
         // One that ends over a call was asked; one that had ended before was not.
         assert_eq!(lab.ask(&call("get_fit", json!({"panel": "p"}))), Err(Lost::Unanswered));
         assert_eq!(Found::new(&doors, Kind::Experiment, 7002).ask(&json!({})), Err(Lost::Gone));
@@ -355,7 +363,7 @@ pub(crate) mod tests {
     #[test]
     fn calls_run_side_by_side_and_a_large_answer_comes_whole() {
         let doors = doors("many");
-        open(&doors, Kind::Experiment, 1, Arc::new(Echo("")), true).unwrap();
+        open(&doors, Kind::Experiment, 1, Arc::new(Echo("")), may(true)).unwrap();
         let door = found(&doors).pop().unwrap();
         // One asks for 5 MiB and comes to read them only when forty others have been answered.
         let mut slow = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\{}", door.pipe)).unwrap();

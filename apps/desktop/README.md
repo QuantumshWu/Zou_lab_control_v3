@@ -110,10 +110,12 @@ client hands on to its model: `guide` for how things are done and what a tool ta
 data whole to a file, a NumPy archive like a saved Figure's; nothing of it goes into the
 conversation.
 
-An AI client may drive the instrument as the operator does, with no arming step. Started with
-`--mcp-read-only`, the program carries out only the tools that read (`readOnlyHint`) and refuses
-the rest. `stop_all` stops every run and drives every registered output (the pulse board, device
-outputs) safe; it is never refused.
+An AI client may drive the instrument as the operator does, with no arming step. The operator can end
+that at any time: with **May operate** off (the Device Manager's AI clients card) the program carries out
+only the tools that read (`readOnlyHint`) and refuses the rest, saying so; what runs goes on. The card also
+says which client last changed something, and what. The switch is on when the program starts, off with
+`--mcp-read-only`. `stop_all` stops every run and drives every registered output (the pulse board, device
+outputs) safe; a client that may operate is never refused it.
 
 ## Without windows
 

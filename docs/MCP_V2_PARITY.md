@@ -2,7 +2,7 @@
 
 v2 reference: `packages/zlc_workbench/src/zlc_workbench/apps/mcp.py` (the endpoint and the stdio proxy) and
 `guides/mcp.md` (the `lab_guide` topics). v3: every tool is a catalogue command (`crates/zlc-bus/src/catalog.rs`)
-with a JSON Schema, a read/control class (`--mcp-read-only` carries out only the read class) and a one-line purpose.
+with a JSON Schema, a read/control class (a client that may only look has the read class) and a one-line purpose.
 The windows and AI clients send the same commands; how a client's reach the program is in
 [the desktop's README](../apps/desktop/README.md#ai-clients). `zlc-mcp` answers four of them itself: `guide` and
 `list_experiments`, and `wait_for` and `batch` by calls of the program. `list_files`, `read_file`, `read_signal` and
@@ -63,7 +63,7 @@ v2, with the reason).
 | v2 | v3 | Status |
 |---|---|---|
 | Loopback only, bearer token, any `Origin` refused. | A named pipe for this Windows user on this computer: no port, no token, and no browser reaches it. | different |
-| `allow_control` (default on): off offers only read tools. | `--mcp-read-only`: the tools that change something are listed and refused, saying why; `list_experiments` says what clients may do. | different: the list of tools is the same whichever program runs |
+| `allow_control` (default on): off offers only read tools. | The operator's switch at the running window (Devices, AI clients; `--mcp-read-only` starts it off): the tools that change something are listed and refused, saying why; `list_experiments` says what clients may do. | different: the list of tools is the same whichever program runs |
 | Remote file access confined to the workspace, `.mcp` excluded. | `list_files`/`read_file` confined to the workspace; relative paths of every remote command resolve against the workspace root; absolute command paths are accepted as the window's file dialogs accept them. | different for command paths (typed readers only; nothing returns arbitrary file content) |
 | GUI owner 5 s answer limit. | A call is answered when it has settled, however long that takes: how long to wait is the client's. `list_experiments` answers meanwhile. | different: v3's turn does not block on device work |
 

@@ -73,7 +73,7 @@ generated EXE is not tracked in Git. See [its source and build guide](apps/atom-
 - **AI clients.** Every window action is a command on one bus, and an AI client on this
   computer sends the same ones. It starts `bin\ai\zlc-mcp.exe` (`--client-config claude` or
   `codex` prints its registration), which finds the experiment that runs by itself: no port,
-  no token. `--mcp-read-only` limits AI clients to reading. See
+  no token. Whether AI clients may operate or only look is a switch in the Devices window. See
   [AI clients](apps/desktop/README.md#ai-clients), [the tools](docs/MCP_V2_PARITY.md) and
   [the workbench commands](docs/WORKBENCH_COMMANDS.md).
 - **Other computers.** With Remote on, a device can be published to another
