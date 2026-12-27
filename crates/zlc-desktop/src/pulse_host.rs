@@ -896,8 +896,8 @@ impl PulseHost {
     /// reply alone.
     pub fn view(&mut self) -> Option<Value> { std::mem::take(&mut self.dirty).then(|| self.state()) }
 
-    /// A pulse section once it is sent: the editor takes its unchanged schedule cards back for the next one.
-    pub fn recycle(&mut self, pulse: &mut Value) { self.editor.recycle(pulse); }
+    /// A pulse section once it is handed on, to a page that has it now or to none (`told`): [`Editor::recycle`].
+    pub fn recycle(&mut self, pulse: &mut Value, told: bool) { self.editor.recycle(pulse, told); }
 
     /// The apparatus' sequencer device instance, when the board is one.
     pub fn apparatus_device(&self) -> Option<String> { self.given.as_ref().map(|given| given.instance.clone()) }

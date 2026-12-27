@@ -332,6 +332,8 @@ impl Windows {
         drop(closed);
     }
     pub fn get(&self, kind: &Kind) -> Option<&AppWindow> { self.open.iter().find(|window| window.kind == *kind) }
+    /// Whether what is said to `kind`'s page now is said: the page is up and has it, or it is said to nobody, without windows.
+    pub fn hears(&self, kind: &Kind) -> bool { self.headless() || self.get(kind).is_some_and(|window| window.ready) }
     fn get_mut(&mut self, kind: &Kind) -> Option<&mut AppWindow> { self.open.iter_mut().find(|window| window.kind == *kind) }
     fn window(&self, kind: &Kind) -> Option<&Window> { Some(&self.get(kind)?.screen.as_ref()?.window) }
     fn screens(&self) -> impl Iterator<Item = (&Kind, &Screen)> { self.open.iter().filter_map(|window| Some((&window.kind, window.screen.as_ref()?))) }

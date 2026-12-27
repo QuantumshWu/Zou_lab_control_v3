@@ -132,8 +132,8 @@ Every answer carries what the editor warned of in carrying its command out, and
 nothing of another's (`last_warning`; in a refusal, before its reason): that the
 board a `pulse_connect` let go may still play, that an edit unbound a field. The
 window tells the operator the same in a dialog, but for what a client's command
-says at once; what is said before it was sent the last message is said in one with
-that, each thing once.
+says at once. What is said stands until the window's page has it, and what is said
+meanwhile is said with it, each thing once.
 
 | Command | Access | Meaning |
 |---|---|---|

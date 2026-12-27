@@ -42,11 +42,14 @@ fn written(editor: &mut Editor, answer: zlc_pulse_editor::editor::Answer) -> zlc
     editor.written(write, result)
 }
 
-/// As the host does once a beat: the window is sent what there is to show.
-fn shown(editor: &mut Editor) -> Value {
+/// As the host does once a beat: the window is sent what there is to show, and its page has it.
+fn shown(editor: &mut Editor) -> Value { handed_on(editor, true) }
+
+/// What there is to show, handed on to a page that has it (`told`) or to none.
+fn handed_on(editor: &mut Editor, told: bool) -> Value {
     let mut state = editor.state();
     let sent = state.clone();
-    editor.recycle(&mut state);
+    editor.recycle(&mut state, told);
     sent
 }
 
@@ -305,7 +308,7 @@ fn a_pulse_that_fails_or_is_lost_is_told() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// What the editor says stands until the window has been sent it, whatever is said next; a client's command leaves it as it is.
+/// What the editor says stands until the window's page has it, whatever is said next; a client's command leaves it as it is.
 #[test]
 fn nothing_said_is_lost_by_what_is_said_next() {
     let folder = temp("said");
@@ -317,13 +320,15 @@ fn nothing_said_is_lost_by_what_is_said_next() {
     assert_eq!(editor.command("pulse_edit", &wrong, false).unwrap_err(), "this pulse has no period 'none'");
     for _ in 0..2 { editor.command("pulse_edit", &wrong, true).unwrap_err(); }
     editor.warn("The board was let go");
-    assert_eq!(message(&mut editor), json!({"id": 4, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."}));
+    let said = json!({"id": 4, "kind": "warning", "text": "The board was let go. this pulse has no period 'none'."});
+    assert_eq!(handed_on(&mut editor, false)["message"], said, "no page is up");
+    assert_eq!((message(&mut editor), message(&mut editor)), (said, Value::Null));
     // Shown: a new one stands alone, a confirmation as what it is.
     command(&mut editor, "pulse_save", json!({"path": folder.join("one.json").display().to_string()}));
     assert_eq!(message(&mut editor), json!({"id": 5, "kind": "info", "text": "Saved one.json."}));
     // It is saved once its file is written; one that cannot be is not said to be.
     editor.command("pulse_save", &args(json!({"path": folder.join("two.json").display().to_string()})), true).unwrap();
-    assert_eq!(message(&mut editor)["id"], 5, "nothing yet");
+    assert_eq!(message(&mut editor), Value::Null, "nothing yet");
     let write = editor.take_write().unwrap();
     assert_eq!(editor.written(write, Err("the disk is full".into())).unwrap_err(), "Cannot save: the disk is full");
     assert_eq!(message(&mut editor), json!({"id": 6, "kind": "warning", "text": "Cannot save: the disk is full."}));
@@ -358,12 +363,11 @@ fn an_answer_has_only_what_its_own_command_warned_of() {
     command(&mut editor, "pulse_save", json!({"path": file}));
     let recorded = std::fs::read_to_string(&file).unwrap().replace("\"cooling\"", "\"gone\"");
     for operator in [true, false] {
-        let shown = shown(&mut editor)["message"]["id"].clone();
+        shown(&mut editor);
         let opened = editor.open_recorded(&recorded, true, operator).unwrap();
         let said = "This board has no matching gone; those outputs or bindings were dropped from the pulse rather than driven blind";
         assert_eq!(opened, json!({"path": null, "last_warning": said}));
-        let message = editor.state()["message"].clone();
-        assert_eq!((message["id"] != shown, message["text"] == format!("{said}.")), (operator, true), "{message}");
+        assert_eq!(editor.state()["message"]["text"], if operator { json!(format!("{said}.")) } else { Value::Null });
     }
     let _ = std::fs::remove_dir_all(&folder);
 }

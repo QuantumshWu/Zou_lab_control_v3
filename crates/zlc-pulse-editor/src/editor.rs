@@ -92,7 +92,7 @@ impl Words {
     }
 }
 
-/// What the window shows the operator in a dialog, once (by its `id`): all that was said before it was sent.
+/// What the window shows the operator in a dialog, once (by its `id`): all that was said since its page had the last one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message { id: u64, kind: Saying, words: Words }
 
@@ -140,8 +140,6 @@ pub struct Editor {
     // ---- words
     pub(crate) message: Option<Message>,
     pub(crate) messages: u64,
-    /// The last message a window was sent (`recycle`).
-    sent: u64,
     /// What was warned of since the last command, and what of it in what is being carried out: its answer has that and no other's.
     warned: Words,
     own: Words,
@@ -207,7 +205,7 @@ impl Editor {
             component_context: String::new(), selected_subpulse: String::new(), subpulse_draft: None, subpulse_saved: None, instance_saved: BTreeMap::new(),
             subpulse_path: String::new(), subpulse_visible: None, scan_progress: (String::new(), "task"), scan_running: false,
             target_feedback: (String::new(), "idle"), target_feedback_at: 0, include_off: false, pinned_size: None, selectors: true, page: "Edit".into(),
-            preview_status: (String::new(), "task"), message: None, messages: 0, sent: 0, warned: Words::default(), own: Words::default(), summary_note: None,
+            preview_status: (String::new(), "task"), message: None, messages: 0, warned: Words::default(), own: Words::default(), summary_note: None,
             jobs: Vec::new(), begun: None, settled: Vec::new(), client: false, cards: Default::default(), resolution: Default::default(), file: None,
         }
     }
@@ -292,15 +290,15 @@ impl Editor {
     pub fn state_folder(&self) -> String { self.save_folder().display().to_string() }
 
     // ------------------------------------------------------------- words
-    /// Say `text` to the operator, but for what a client's command says. The window takes what there is once a beat: what it
-    /// has not been sent is said with this, never lost by it.
+    /// Say `text` to the operator, but for what a client's command says. What the window's page does not have yet
+    /// (`recycle`) is said with it, never lost by it.
     fn say(&mut self, kind: Saying, text: &str) {
         if self.client { return; }
         self.messages += 1;
-        let unsent = self.message.take().filter(|message| message.id > self.sent);
-        let (kind, mut words) = unsent.map_or_else(|| (kind, Words::default()), |unsent| (unsent.kind.max(kind), unsent.words));
-        words.add(text);
-        self.message = Some(Message { id: self.messages, kind, words });
+        let message = self.message.get_or_insert_with(|| Message { id: 0, kind, words: Words::default() });
+        message.id = self.messages;
+        message.kind = message.kind.max(kind);
+        message.words.add(text);
     }
 
     /// Something was let go, went wrong or was refused: the operator is told in the window, and whoever asked for what is
@@ -1673,10 +1671,10 @@ impl Editor {
             ("subpulse", self.subpulse_page()), ("target", self.target_page()), ("board", self.link.state.to_json())])
     }
 
-    /// A state made is sent: its message is told, and its schedule cards come
-    /// back for the next state, which takes each one that is unchanged.
-    pub fn recycle(&mut self, state: &mut Value) {
-        if let Some(told) = state.pointer("/message/id").and_then(Value::as_u64) { self.sent = told; }
+    /// A state made has been handed on: what it says to the operator is said once the window's page has it (`told`), and
+    /// its schedule cards come back for the next state, which takes each one that is unchanged.
+    pub fn recycle(&mut self, state: &mut Value, told: bool) {
+        self.message.take_if(|message| told && state["message"]["id"] == message.id);
         let cards = state.get_mut("schedule").and_then(|schedule| schedule.get_mut("periods")).map(Value::take);
         if let Some(Value::Array(cards)) = cards { self.cards.get_mut().recycle(cards); }
     }

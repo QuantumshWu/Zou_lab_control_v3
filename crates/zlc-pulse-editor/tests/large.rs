@@ -21,14 +21,14 @@ fn edit_and_state_of_a_large_pulse() {
     println!("state {:.1} ms ({} chars)", started.elapsed().as_secs_f64() * 1e3, state.to_string().len());
     let first = state["schedule"]["periods"][0]["period_id"].as_str().unwrap().to_owned();
     // Sent: its cards come back (the host does this once a state is told to the window).
-    editor.recycle(&mut state);
+    editor.recycle(&mut state, true);
     for round in 0..4 {
         let started = Instant::now();
         editor.command("pulse_edit", &args(json!({"edit": "digital", "period_id": first, "port_key": "repump", "high": round % 2 == 0})), true).unwrap();
         let edited = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
         let mut state = editor.state();
-        editor.recycle(&mut state);
+        editor.recycle(&mut state, true);
         drop(state);
         println!("digital edit {edited:.1} ms, state {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
     }
@@ -38,7 +38,7 @@ fn edit_and_state_of_a_large_pulse() {
         let edited = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
         let mut state = editor.state();
-        editor.recycle(&mut state);
+        editor.recycle(&mut state, true);
         drop(state);
         println!("duration edit {edited:.1} ms, state {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
     }

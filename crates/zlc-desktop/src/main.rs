@@ -410,7 +410,7 @@ fn present(mut due: present::Due, accepted: &mut Value, windows: &mut windows::W
     if let Some(view) = due.pulse.then(|| pulse.view()).flatten() {
         let mut state = json!({"type": "state", "pulse": view});
         let sent = windows.send(&state);
-        pulse.recycle(&mut state["pulse"]);
+        pulse.recycle(&mut state["pulse"], sent.is_ok() && windows.hears(&windows::Kind::PulseEditor));
         sent?;
     }
     told
@@ -1644,7 +1644,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             let mut state = json!({"type": "state"});
                             state["pulse"] = pulse.state();
                             windows.send_to(&kind, &state)?;
-                            pulse.recycle(&mut state["pulse"]);
+                            pulse.recycle(&mut state["pulse"], true);
                         }
                         // Its panels' last pictures, so a window shown again is whole at once: a Figure's after its
                         // document (sent above), the live board's after the live document (present.rs).
