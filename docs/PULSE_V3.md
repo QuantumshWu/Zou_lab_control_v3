@@ -155,7 +155,7 @@ one with that.
 | `pulse_wait_done` | read | `{command_id, timeout_seconds?}` → `{command_id, elapsed_seconds, cursor}` once that FIRE has played, `{timed_out: true}` while it plays, or an error with why it did not play to its end; waits off the command lane. A run watches it (`ctx.watch`, `PulseBoard.watch_done`): answered at once and told once, as `run.watched`, when it is over -- nothing polls -- with `{done, status: done\|error\|underflow\|unread, cursor, elapsed_seconds, command_id, fault}`, `{done: false}` while it plays. See "What became of a FIRE". |
 | `pulse_schedule` | read | `{lane}` (a raw lane or its port key) → `{revision, state: none\|loaded\|playing\|stopped\|done, command_id, run_repeats, scan_repeats, sent_us, answered_us, lane, points: [{rising: [s], duration: s}]}`: when that lane rises in every shot the board holds or plays. A run watches it (`ctx.watch`): told each change as the board makes it, never asking again. |
 | `pulse_estimate` | read | `{document, api_points?:[{field_id:[number, unit]}] (≤ 256), scan?:{fields, columns}}` → `{clock_hz, table_ticks, delay_ticks, points:[{api_values, board_rows, first_row_ticks, table_ticks, delay_ticks}]}`: v2 `estimate_scan_time`'s compile loop, on the attached board's geometry with the Config it holds; the node multiplies by its host points, shots per point and sweeps. |
-| `pulse_stop` | control | SAFE now, never queued behind a pending LOAD/FIRE (a superseded On Pulse / Hold goes no further and leaves the board SAFE); refused while a run holds the board. |
+| `pulse_stop` | control | SAFE now, never queued behind a pending LOAD/FIRE; what was asked for before it plays no more (see "SAFE"); refused while a run holds the board. |
 
 ## What became of a FIRE
 
@@ -217,8 +217,14 @@ connection had gone and nothing is held any more.
   output `pulse-streamer`; disconnect unregisters it. `pulse_stop` and `stop_all`
   run `PulseStreamer::safe` (stop observer, `CMD_SAFE`, verified readback; the board is
   looked at again where that fails) before the result is reported; no run in the way refuses `stop_all`, which stops the runs too.
-- Stop is sticky exactly as in v2: a FIRE still being prepared (Config reread,
-  compile, reload) when a Stop arrives is refused instead of being sent after it.
+- A Stop (`Board::stop`: the editor's, `pulse_stop`, `stop_all`) ends all that was asked
+  for before it, whoever asked and however far it had come. A play takes the board's leave
+  when it is asked for (`Board::leave`) and shows it at its LOAD and at its FIRE; a Stop takes
+  back all that was given, from when it is pressed. So nothing waits for a play to have come
+  through: what had not begun is refused ("a Stop came after this was asked for and ended
+  it"), and what is asked for after the Stop plays after it. A SAFE that is no Stop (before a
+  LOAD, after a failure, at a run's end) takes nobody's leave.
+- A run that was told to stop plays no more: its `pulse_run` is refused, and it ends as stopped.
 - Editing, validating, saving and previewing are never blocked: they cannot move
   atoms. The board digest comparison ("is the board playing what I see?") is a
   read.

@@ -2,24 +2,22 @@
 //! board's own answers (v2 `PulseEditorPresenter`'s hardware half). Nothing
 //! here blocks the window: device work leaves as a [`Job`] the host runs on
 //! its device lane (one at a time, in order), SAFE on a lane of its own; each
-//! comes back as an [`Outcome`] for [`Editor::deliver`], applied only if no
-//! later command superseded it. How a pulse ended the board knows, and tells
+//! comes back as an [`Outcome`] for [`Editor::deliver`]. A Stop ends the play or
+//! the Sync before it: that is answered at once, and what its lane still makes
+//! of it is not heard. How a pulse ended the board knows, and tells
 //! ([`Editor::board_touched`]).
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use zlc_pulse::binding::{apply_config_values, resolve_subpulse_sources};
-use zlc_pulse::board::{Board, Fate};
+use zlc_pulse::board::{Board, Fate, Leave, STOPPED};
 use zlc_pulse::compile::{CompiledProgram, compile_sequence};
 use zlc_pulse::device::{AppliedState, BoardDescription};
 use zlc_pulse::json::Json;
 use zlc_pulse::model::{Sequence, Target};
 use zlc_pulse::remote::DEFAULT_PORT;
 use zlc_pulse::scan::{ScanTable, prepare_scan_application, resolve_scan_point, scan_columns_for, scan_rows_from_wire, wire_rows};
-use zlc_pulse::transport::Event;
 use zlc_pulse::{Error, Kind};
 
 use crate::editor::{Answer, CONNECTION_GIVEN, CONNECTION_OFFLINE, CONNECTION_REMOTE, CONNECTION_VIRTUAL, Editor, EditorState};
@@ -76,8 +74,8 @@ type Work = Box<dyn FnOnce() -> Outcome + Send>;
 
 /// Work for one of the host's lanes.
 pub enum Job {
-    /// The device lane: one at a time, in order; `done` is set when it ends.
-    Device { work: Work, done: Arc<Event> },
+    /// The device lane: one at a time, in order.
+    Device { work: Work },
     /// SAFE, beside whatever the device lane is doing.
     Safe { work: Work },
     /// The operator's scan program (Python), run by the host's interpreter.
@@ -92,21 +90,30 @@ impl Job {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Going { Board(u64), Program }
 
-const SUPERSEDED: &str = "Another pulse command took its place before it was done; the board was made safe";
 const UNSAVED: &str = "This editor has unsaved changes; save them, or pass discard_changes=true to replace them with the board's pulse";
 
 /// What a play gesture was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drive { Fire, Hold(usize) }
 
+/// What the editor's command on the device lane does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Doing { Connecting, Starting, Holding, Syncing }
+
+impl Doing {
+    pub(crate) fn words(self) -> &'static str {
+        match self { Doing::Connecting => "Connecting...", Doing::Starting => "Starting...", Doing::Holding => "Holding...", Doing::Syncing => "Syncing..." }
+    }
+}
+
 /// One lane's answer.
 pub enum Outcome {
     Connected { operation: u64, mode: String, endpoint: String, released: Option<String>, result: Result<Option<(Arc<Board>, BoardState)>, String> },
-    /// `result`: the FIRE's command id, or None when a later command superseded the gesture before it fired.
-    Drove { operation: u64, drive: Drive, revision: u64, result: Result<Option<u32>, String>, state: BoardState,
+    /// `result`: the FIRE's command id.
+    Drove { operation: u64, drive: Drive, revision: u64, result: Result<u32, String>, state: BoardState,
             source: Arc<Sequence>, rows: Vec<Vec<u64>>, finite: bool },
     /// `board`: the board this Stop made safe (a Connect may have replaced it since).
-    Stopped { result: Result<(), String>, state: BoardState, board: Arc<Board> },
+    Stopped { operation: u64, result: Result<(), String>, state: BoardState, board: Arc<Board> },
     Synced { operation: u64, discard: bool, operator: bool, result: Result<(Option<AppliedState>, BoardState), String> },
     Polled { operation: u64, epoch: u64, state: BoardState },
     Program { source: String, fields: Vec<(String, String)>, table: Result<Option<ScanTable>, String> },
@@ -128,15 +135,12 @@ pub struct BoardLink {
     /// The apparatus device the board belongs to, when it is one: the
     /// connection is the session's, not this editor's.
     pub locked: Option<String>,
-    pub busy: Option<String>,
+    /// The command on the device lane, by its number, and what it does: until it is delivered, or a Stop ends it.
+    pub(crate) busy: Option<(u64, Doing)>,
+    /// A Stop has not been answered yet.
     pub stopping: bool,
-    /// The latest board command (a later one supersedes it); `current` is it, for the lanes.
-    pub operation: u64,
-    pub(crate) current: Arc<AtomicU64>,
-    /// The command that set `busy`: its delivery ends it, whatever superseded it (v2 `_run_device_command`).
-    pub(crate) busy_operation: u64,
-    /// A Stop's answer held until the command it superseded has delivered (v2 `_status_followups`).
-    pub(crate) deferred_stop: Option<Outcome>,
+    /// The number of the latest board command.
+    pub(crate) operation: u64,
     /// Bumped when the board changed: a status answer asked before it is stale.
     pub(crate) poll_epoch: u64,
     /// The FIRE this editor sent last, by its command id, until its end is heard: what became of it the board says.
@@ -148,7 +152,6 @@ pub struct BoardLink {
     /// The table text of what was loaded: digest, column names, each row's words.
     pub applied_scan: Option<(String, Vec<String>, Vec<Vec<String>>)>,
     pub(crate) digest: RefCell<(u64, String)>,
-    pub(crate) device_done: Option<Arc<Event>>,
     pub(crate) poll_in_flight: bool,
     pub(crate) changed: bool,
 }
@@ -204,18 +207,13 @@ fn parse_endpoint(endpoint: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// `_drive_program`: stop what plays (when it plays, or always for Hold),
-/// load, fire. `current` says whether the gesture is still the latest command:
-/// a superseded one (a Stop, another command) touches the board no further and
-/// leaves it SAFE. The FIRE's command id, or None when it was not fired.
-fn drive(board: &Arc<Board>, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64, scan_repeats: u64,
-         halt_first: bool, current: &dyn Fn() -> bool) -> zlc_pulse::Result<Option<u32>> {
-    if current() && (halt_first || BoardState::of(board).firing) { board.safe()?; }
-    if !current() { return Ok(None); }
-    board.load(program, Some(source), rows)?;
-    let fired = if current() { Some(board.fire(run_repeats, scan_repeats)?.1) } else { None };
-    if !current() { board.safe()?; }
-    Ok(fired)
+/// `_drive_program`: stop what plays (when it plays, or always for Hold), load, fire; the FIRE's command id. With the
+/// board's `leave` of when the gesture was made: a Stop since then ends it.
+fn drive(board: &Arc<Board>, leave: &Leave, program: Arc<CompiledProgram>, source: Arc<Sequence>, rows: Vec<Vec<u64>>, run_repeats: u64,
+         scan_repeats: u64, halt_first: bool) -> zlc_pulse::Result<u32> {
+    if halt_first || BoardState::of(board).firing { board.safe()?; }
+    board.load(leave, program, Some(source), rows)?;
+    Ok(board.fire(leave, run_repeats, scan_repeats)?.1)
 }
 
 /// Let `board` go: what went wrong with that, and what may still play there.
@@ -259,27 +257,19 @@ impl Editor {
         Ok(())
     }
 
-    /// A new latest command: the one before it is superseded.
-    fn supersede(&mut self) {
+    /// The number of a board command begun now: it is answered by how that comes out.
+    fn begin_board(&mut self) -> u64 {
         self.link.operation += 1;
-        self.link.current.store(self.link.operation, Ordering::SeqCst);
-    }
-
-    /// Whether `operation` is still the latest command, asked on a lane.
-    fn current(&self, operation: u64) -> impl Fn() -> bool + Send + 'static {
-        let current = self.link.current.clone();
-        move || current.load(Ordering::SeqCst) == operation
-    }
-
-    fn submit_device(&mut self, summary: &str, work: Work) {
-        self.supersede();
         self.begun = Some(Going::Board(self.link.operation));
-        self.link.busy_operation = self.link.operation;
-        self.link.busy = Some(summary.to_owned());
+        self.link.operation
+    }
+
+    /// Put a command on the device lane: `work` makes its outcome, under its number.
+    fn submit_device(&mut self, doing: Doing, work: impl FnOnce(u64) -> Outcome + Send + 'static) {
+        let operation = self.begin_board();
+        self.link.busy = Some((operation, doing));
         self.summary_note = None;
-        let done = Arc::new(Event::default());
-        self.link.device_done = Some(done.clone());
-        self.jobs.push(Job::Device { work, done });
+        self.jobs.push(Job::Device { work: Box::new(move || work(operation)) });
     }
 
     /// The jobs the last commands produced, for the host's lanes.
@@ -375,8 +365,7 @@ impl Editor {
         let target = if mode == CONNECTION_REMOTE { Some(parse_endpoint(endpoint)?) } else { None };
         let previous = self.link.board.clone();
         let (mode_owned, endpoint_owned) = (mode.to_owned(), endpoint.to_owned());
-        let operation = self.link.operation + 1;
-        self.submit_device("Connecting...", Box::new(move || {
+        self.submit_device(Doing::Connecting, move |operation| {
             let released = previous.and_then(|previous| let_go(&previous));
             let result = match (mode_owned.as_str(), target) {
                 (CONNECTION_OFFLINE, _) => Ok(None),
@@ -385,7 +374,7 @@ impl Editor {
             }.map(|board| board.map(|board| { let state = BoardState::of(&board); (board, state) }))
              .map_err(|error| error.message);
             Outcome::Connected { operation, mode: mode_owned, endpoint: endpoint_owned, released, result }
-        }));
+        });
         Ok(json!({"accepted": true}))
     }
 
@@ -423,13 +412,12 @@ impl Editor {
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
         let run_repeats = source.run_repeats;
         let finite = run_repeats > 0 && sweeps > 0;
-        let (operation, revision) = (self.link.operation + 1, self.revision);
-        let current = self.current(operation);
-        self.submit_device("Starting...", Box::new(move || {
+        let (leave, revision) = (board.leave(), self.revision);
+        self.submit_device(Doing::Starting, move |operation| {
             let result = compile_sequence(&source, &geometry, clock)
-                .and_then(|program| drive(&board, Arc::new(program), source.clone(), rows.clone(), run_repeats, sweeps, false, &current)).map_err(|error| error.message);
+                .and_then(|program| drive(&board, &leave, Arc::new(program), source.clone(), rows.clone(), run_repeats, sweeps, false)).map_err(|error| error.message);
             Outcome::Drove { operation, drive: Drive::Fire, revision, result, state: BoardState::of(&board), source, rows, finite }
-        }));
+        });
         Ok(json!({"accepted": true}))
     }
 
@@ -451,44 +439,35 @@ impl Editor {
             }
         };
         let (geometry, clock) = self.compiler_target().map_err(|e| e.message)?;
-        let (operation, revision) = (self.link.operation + 1, self.revision);
-        let current = self.current(operation);
-        self.submit_device("Holding...", Box::new(move || {
+        let (leave, revision) = (board.leave(), self.revision);
+        self.submit_device(Doing::Holding, move |operation| {
             let held = point.unwrap_or_else(|| board.cursor().ok().flatten().map_or(0, |cursor| cursor as usize % count.max(1)));
             let resolved = resolve_scan_point(&source, Some(&effective[held])).map(Arc::new);
             let result = resolved.and_then(|resolved| compile_sequence(&resolved, &geometry, clock).map(|program| (resolved, Arc::new(program))));
             let (result, source) = match result {
-                Ok((resolved, program)) => (drive(&board, program, resolved.clone(), Vec::new(), 0, 1, true, &current), resolved),
+                Ok((resolved, program)) => (drive(&board, &leave, program, resolved.clone(), Vec::new(), 0, 1, true), resolved),
                 Err(error) => (Err(error), Arc::new(source)),
             };
             Outcome::Drove { operation, drive: Drive::Hold(held), revision, result: result.map_err(|error| error.message), state: BoardState::of(&board),
                              source, rows: Vec::new(), finite: false }
-        }));
+        });
         Ok(json!({"accepted": true}))
     }
 
-    /// `stop`: SAFE now, whatever the board is doing; never queued behind a
-    /// command. A run holding the board refuses it, as v2's device use did:
-    /// its node is stopped instead, and its own Stop makes the board safe.
+    /// `stop`: the board's Stop ([`Board::stop`]): SAFE now, whatever the board is doing, never queued behind a command. A
+    /// run holding the board refuses it, as v2's device use did: its node is stopped instead, and its own Stop makes the
+    /// board safe. The play or the Sync before it is over; a Connect goes on, as only that takes the old board away.
     pub fn stop(&mut self) -> Result<Value, String> {
-        if self.link.stopping { self.begun = Some(Going::Board(self.link.operation)); return Ok(json!({"accepted": true})); }
         let board = self.require_board()?;
-        self.supersede();
-        self.begun = Some(Going::Board(self.link.operation));
+        if let Some((ended, _)) = self.link.busy.take_if(|(_, doing)| *doing != Doing::Connecting) { self.settle(Going::Board(ended), Err(STOPPED.into())); }
+        let operation = self.begin_board();
         // Its answer says what became of the pulse.
         self.link.fired = None;
         self.link.stopping = true;
-        self.summary_note = Some("Stopping...".into());
-        let pending = self.link.device_done.clone().filter(|done| !done.is_set());
+        let safe = board.stop();
         self.jobs.push(Job::Safe { work: Box::new(move || {
-            let mut result = board.safe().map(|_| ()).map_err(|error| error.message);
-            if let Some(pending) = pending {
-                // A command already on the lane may still load and fire: wait
-                // for it, then SAFE again.
-                pending.wait(Some(Duration::from_secs(5)));
-                result = board.safe().map(|_| ()).map_err(|error| error.message);
-            }
-            Outcome::Stopped { result, state: BoardState::of(&board), board }
+            let result = safe().map(|_| ()).map_err(|error| error.message);
+            Outcome::Stopped { operation, result, state: BoardState::of(&board), board }
         }) });
         Ok(json!({"accepted": true}))
     }
@@ -498,11 +477,11 @@ impl Editor {
     pub fn sync(&mut self, discard: bool) -> Result<Value, String> {
         self.device_available()?;
         let board = self.link.board.clone().ok_or("This editor is not connected to a sequencer")?;
-        let (operation, operator) = (self.link.operation + 1, self.operator);
-        self.submit_device("Syncing...", Box::new(move || {
+        let operator = self.operator;
+        self.submit_device(Doing::Syncing, move |operation| {
             let result = board.applied().map(|applied| (applied, BoardState::of(&board))).map_err(|error| error.message);
             Outcome::Synced { operation, discard, operator, result }
-        }));
+        });
         Ok(json!({"accepted": true}))
     }
 
@@ -512,12 +491,11 @@ impl Editor {
         let Some(board) = self.link.board.clone() else { return };
         self.link.poll_in_flight = true;
         let (operation, epoch) = (self.link.operation, self.link.poll_epoch);
-        self.jobs.push(Job::Device { work: Box::new(move || Outcome::Polled { operation, epoch, state: BoardState::of(&board) }), done: Arc::new(Event::default()) });
+        self.jobs.push(Job::Device { work: Box::new(move || Outcome::Polled { operation, epoch, state: BoardState::of(&board) }) });
     }
 
     /// What the board holds or plays changed, whoever changed it or by ending: whether it plays is known at once, and
-    /// a status answer asked before it is stale, so ask again. The editor's own command in flight is not
-    /// superseded by it, and brings its own state.
+    /// a status answer asked before it is stale, so ask again. The editor's own command in flight brings its own state.
     pub fn board_touched(&mut self) {
         self.link.poll_epoch += 1;
         if let (None, Some(firing)) = (&self.link.busy, self.link.board.as_ref().and_then(|board| board.playing())) {
@@ -605,7 +583,7 @@ impl Editor {
                 return operation == self.link.operation && self.link.busy.is_none() && self.adopt_board_state(state);
             }
             Outcome::Connected { operation, mode, endpoint, released, result } => {
-                // Delivered whatever superseded it (v2 always_deliver): the old board is
+                // Delivered whatever came since (v2 always_deliver): the old board is
                 // hung up and the new one dialled, and only this takes the one and drops the other.
                 self.command_delivered(operation);
                 if let Some(left) = released { self.warn(left); }
@@ -632,13 +610,10 @@ impl Editor {
                     }
                 };
                 self.settle(Going::Board(operation), came);
-                self.deliver_deferred_stop();
             }
             Outcome::Drove { operation, drive, revision, result, state, source, rows, finite } => {
-                self.command_delivered(operation);
-                // A superseded gesture left the board SAFE; what superseded it reports the board.
-                if operation != self.link.operation { self.settle(Going::Board(operation), Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
-                if let Ok(Some(command_id)) = result { self.link.fired = Some(command_id); }
+                if !self.command_delivered(operation) { return false; }
+                if let Ok(command_id) = result { self.link.fired = Some(command_id); }
                 self.adopt_board_state(state.clone());
                 // v2: what the board reports holding IS what this revision plays -- its Config
                 // filled in -- not the digest of the editor's own compile.
@@ -672,16 +647,12 @@ impl Editor {
                 };
                 self.settle(Going::Board(operation), came);
             }
-            Outcome::Stopped { result, state, board } => {
-                // Heard after the command it superseded, which may yet change the board (v2).
-                if self.link.busy.is_some() {
-                    self.link.deferred_stop = Some(Outcome::Stopped { result, state, board });
-                    return true;
-                }
-                self.link.stopping = false;
-                // A Connect delivered meanwhile: the board this Stop made safe is no longer
-                // this editor's, and the Connect said what became of it.
-                let here = self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board));
+            Outcome::Stopped { operation, result, state, board } => {
+                // No command but another Stop is taken while a Stop goes on: the latest is the last one.
+                if operation == self.link.operation { self.link.stopping = false; }
+                // Where a Connect goes on, or has come meanwhile, the board this Stop made safe is
+                // no longer this editor's, and the Connect says what became of it.
+                let here = self.link.busy.is_none() && self.link.board.as_ref().is_some_and(|current| Arc::ptr_eq(current, &board));
                 let worked = result.is_ok() && state.answering && !state.firing;
                 if here { self.adopt_board_state(state); }
                 let came = if worked { if here { self.summary_note = Some("Stopped".into()); } Ok(json!({"stopped": true})) }
@@ -689,13 +660,10 @@ impl Editor {
                     let message = match result { Err(error) => format!("Stop failed: {error}"), Ok(()) => "The board did not confirm SAFE".into() };
                     if here { self.summary_note = Some(message.clone()); self.refuse(message) } else { Err(message) }
                 };
-                // No command is taken while a Stop goes on: the latest is the Stop.
-                self.settle(Going::Board(self.link.operation), came);
+                self.settle(Going::Board(operation), came);
             }
             Outcome::Synced { operation, discard, operator, result } => {
-                self.command_delivered(operation);
-                // v2: a superseded Sync is not delivered; what superseded it reports the board.
-                if operation != self.link.operation { self.settle(Going::Board(operation), Err(SUPERSEDED.into())); self.deliver_deferred_stop(); return true; }
+                if !self.command_delivered(operation) { return false; }
                 let came = match result {
                     Err(error) => self.refuse(format!("Cannot sync from the board: {error}")),
                     Ok((applied, state)) => { self.adopt_board_state(state); self.adopt_applied(applied, discard, operator) }
@@ -707,16 +675,8 @@ impl Editor {
         true
     }
 
-    /// A device command's delivery: the busy it set is over, whatever
-    /// superseded it (v2 `_run_device_command.finished`).
-    fn command_delivered(&mut self, operation: u64) {
-        if self.link.busy_operation == operation { self.link.busy = None; }
-    }
-
-    /// A Stop held back for the command it superseded, now that it delivered.
-    fn deliver_deferred_stop(&mut self) {
-        if self.link.busy.is_none() { if let Some(stop) = self.link.deferred_stop.take() { self.deliver(stop); } }
-    }
+    /// A device command is through its lane; false when a Stop has ended it before, and answered for it.
+    fn command_delivered(&mut self, operation: u64) -> bool { self.link.busy.take_if(|(going, _)| *going == operation).is_some() }
 
     /// `_adopt_applied`: the board's pulse as the draft (asked first when it
     /// would replace unsaved work; a board playing this draft, or one row of

@@ -1238,7 +1238,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("wait", Wait, read, true,
         "Wait until a node's run has completed (or is ready, or asks the operator), or a signal has newer data: reached; or false at once when that can come no more; or timed_out."),
     command!("stop_all", Empty, control, false,
-        "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Never refused."),
+        "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Nothing asked of them before it is done after it. Never refused."),
     command!("add_panel", AddPanel, control, false,
         "Add a plot panel of a live signal (a camera, or a panel-derived signal such as an ROI)."),
     command!("configure", Configure, control, false,
@@ -1356,8 +1356,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "The Pulse ticks a scan plan schedules, compiled for the attached board with its Config: per API point the board table's \
          ticks, its first row's and the output-delay bound; sums over the points; clock_hz."),
     command!("pulse_stop", Empty, control, false,
-        "Drive the pulse board SAFE now: what plays on it stops. While a run holds the board it is refused (device is in use by \
-         <node>): stop that node, whose own Stop makes the board safe."),
+        "Drive the pulse board SAFE now: what plays on it stops, and no play asked for before begins after it. While a run holds the \
+         board it is refused (device is in use by <node>): stop that node, whose own Stop makes the board safe."),
     command!("pulse_state", Empty, read, false,
         "The Pulse Editor's facts: the open pulse (`authored`: all that pulse_edit writes, in its words, and the outputs), scan table, Config, \
          Subpulse draft, board, last warning."),

@@ -124,7 +124,7 @@ Two ways to play a pulse document (`zlc.pulse` JSON in `pulses/`):
   unit, value), scan fields and periods; `pulse_run {document, api_values: {field_id: [value, unit]},
   run_repeats}` compiles, loads and fires, answering `command_id`; `pulse_wait_done {command_id,
   timeout_seconds}` answers once it has played, or why it did not play to its end; `pulse_stop` makes the board
-  safe. While one plays, the next is refused. `pulse_estimate` times a scan plan. While a run holds the
+  safe, and no play asked for before it begins after it. While one plays, the next is refused. `pulse_estimate` times a scan plan. While a run holds the
   sequencer, only that run plays on it.
 - The Pulse Editor (what the operator sees): `pulse_open {path}`, `pulse_state` (the open pulse as
   `authored`, scan table, Config, board), `pulse_edit`, `pulse_scan`, `pulse_config`, `pulse_subpulse`,

@@ -19,8 +19,7 @@ fn settle(editor: &mut Editor) {
         if jobs.is_empty() { return; }
         for job in jobs {
             let outcome = match job {
-                Job::Device { work, done } => { let outcome = work(); done.set(); outcome }
-                Job::Safe { work } => work(),
+                Job::Device { work } | Job::Safe { work } => work(),
                 Job::Program { source, fields } => Outcome::Program { source, fields, table: Err("no interpreter in this test".into()) },
             };
             editor.deliver(outcome);
@@ -189,34 +188,37 @@ fn with_scan(editor: &mut Editor, folder: &std::path::Path) {
     command(editor, "pulse_scan", json!({"op": "load_array", "path": table.display().to_string()}));
 }
 
-/// v2 `_run_device_command` / `_drive_program`: a Stop superseding an On Pulse still on the
-/// device lane ends the busy that command set when it delivers, the command fires nothing, and
-/// the Stop is heard after it (its answer is held while the command is out).
+/// A Stop ends an On Pulse that is still on the device lane: that is over at once and fires nothing, and the Stop is
+/// answered as soon as the board is safe, whatever else that lane is at.
 #[test]
-fn a_stop_superseding_on_pulse_ends_its_busy_and_fires_nothing() {
+fn a_stop_ends_an_on_pulse_still_on_its_way() {
     let (folder, mut editor) = connected("supersede");
     command(&mut editor, "pulse_fire", json!({}));
     let board = editor.board().unwrap().clone();
     let first = board.last_fire().unwrap();
+    editor.take_settled();
     editor.command("pulse_fire", &args(json!({})), true).unwrap();
+    let ended = editor.begun().unwrap();
     editor.command("pulse_stop", &args(json!({})), true).unwrap();
-    let (mut drove, mut stopped) = (None, None);
+    assert_eq!(editor.state()["summary"], "Stopping...");
+    assert_eq!(editor.take_settled(), [(ended, Err(zlc_pulse::board::STOPPED.into()))]);
+    let (mut drive, mut stop) = (None, None);
     for job in editor.take_jobs() {
         match job {
-            Job::Device { work, done } => { drove = Some(work()); done.set(); }
-            Job::Safe { work } => stopped = Some(work),
+            Job::Device { work } => drive = Some(work),
+            Job::Safe { work } => stop = Some(work),
             _ => {}
         }
     }
-    editor.deliver(stopped.expect("the Stop's SAFE")());
-    assert_eq!(editor.state()["stopping"], true, "held until the superseded command delivers");
-    editor.deliver(drove.expect("the On Pulse"));
-    let state = editor.state();
-    assert!(state["busy"].is_null(), "{}", state["busy"]);
-    assert_eq!(state["stopping"], false);
-    assert_eq!(state["summary"], "Stopped");
-    assert_eq!(state["control"]["can_run"], true);
-    assert_eq!(board.last_fire(), Some(Fired { fate: Fate::Safed, ..first }), "the superseded On Pulse fired nothing");
+    editor.deliver(stop.expect("the Stop's SAFE")());
+    let stopped = |editor: &mut Editor| {
+        let state = editor.state();
+        assert_eq!((&state["busy"], &state["stopping"], &state["summary"], &state["control"]["can_run"]), (&json!(null), &json!(false), &json!("Stopped"), &json!(true)));
+    };
+    stopped(&mut editor);
+    assert!(!editor.deliver(drive.expect("the On Pulse")()), "nothing more is heard of it");
+    stopped(&mut editor);
+    assert_eq!(board.last_fire(), Some(Fired { fate: Fate::Safed, ..first }), "it has fired nothing");
     command(&mut editor, "pulse_sync", json!({}));
     assert!(editor.state()["busy"].is_null());
     let _ = std::fs::remove_dir_all(&folder);
@@ -445,8 +447,8 @@ fn a_status_answer_that_finds_the_board_as_it_was_changes_nothing_shown() {
     let answer = |editor: &mut Editor| {
         let mut jobs = editor.take_jobs();
         assert_eq!(jobs.len(), 1, "one status question");
-        let Job::Device { work, done } = jobs.remove(0) else { panic!("the status question is a device job") };
-        let outcome = work(); done.set();
+        let Job::Device { work } = jobs.remove(0) else { panic!("the status question is a device job") };
+        let outcome = work();
         assert!(matches!(outcome, Outcome::Polled { .. }));
         editor.deliver(outcome)
     };
@@ -456,7 +458,7 @@ fn a_status_answer_that_finds_the_board_as_it_was_changes_nothing_shown() {
     // Something else drove the board: the next answer finds it playing.
     let board = editor.board().unwrap().clone();
     let sequence = editor.sequence().unwrap().clone();
-    zlc_pulse::run::run_sequence(&board, &sequence, &[], None, 0, 1).unwrap();
+    zlc_pulse::run::run_sequence(&board, &board.leave(), &sequence, &[], None, 0, 1).unwrap();
     editor.board_touched();
     assert!(answer(&mut editor), "the board now plays");
     board.safe().unwrap();

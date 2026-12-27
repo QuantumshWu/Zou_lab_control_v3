@@ -1657,19 +1657,21 @@ impl Editor {
     pub fn state(&mut self) -> Value {
         let (status, word) = self.link.status_token(self);
         let control = self.link.control(self);
+        let busy = self.link.busy.map(|(_, doing)| doing.words());
         let config_mode = json!({"enabled": self.state.sequence.as_ref().is_some_and(|s| s.config_enabled),
                                  "busy": self.link.busy.is_some() || self.link.stopping || self.state.sequence.is_none(), "error": self.config_error});
         let mut config_error = String::new();
         if let Some(sequence) = &self.state.sequence { if let Err(error) = self.effective_sequence(sequence) { config_error = error.message; } }
         self.config_error = config_error;
         let summary = if !self.config_error.is_empty() { format!("Config error: {}", self.config_error) }
-                      else { self.link.busy.clone().or_else(|| self.summary_note.clone()).unwrap_or_else(|| self.document_summary()) };
+                      else if let Some(going) = busy.or(self.link.stopping.then_some("Stopping...")) { going.to_owned() }
+                      else { self.summary_note.clone().unwrap_or_else(|| self.document_summary()) };
         let schedule = self.schedule();
         let order: Vec<Value> = self.state.sequence.as_ref().map(|s| sequence_item_order(s).into_iter().map(|(k, v)| json!([k, v])).collect()).unwrap_or_default();
         let state = json!({
             "revision": self.revision, "path": self.path, "dirty": self.dirty(), "page": self.page,
             "title": format!("PulseGUI{SEPARATOR}{}", self.state.sequence.as_ref().map_or("no pulse", |s| s.name.as_str())),
-            "summary": summary, "status": status, "dot": word, "busy": self.link.busy, "stopping": self.link.stopping,
+            "summary": summary, "status": status, "dot": word, "busy": busy, "stopping": self.link.stopping,
             "message": self.message.as_ref().map(|m| json!({"id": m.id, "kind": m.kind.name(), "text": m.text})),
             "last_warning": self.last_warning,
             "has_pulse": self.state.sequence.is_some(),

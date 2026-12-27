@@ -9,7 +9,8 @@ are the same catalogue entries the UI and MCP use, so a run's claims apply
 to a node exactly as to any other client.
 
 A run's ``pulse_stop`` answers once the board is SAFE and raises when it would
-not go safe (v2 ``sequencer.safe()``). A run plays the pulse it began with: each
+not go safe (v2 ``sequencer.safe()``). A run told to stop plays no more: its
+``pulse_run`` raises. A run plays the pulse it began with: each
 document is read at the run's first play of it (its Subpulses resolved), and every
 later stage plays that pulse however the file changes meanwhile -- the change
 applies at the next Start, and the sequencer's log says so once -- so the run's

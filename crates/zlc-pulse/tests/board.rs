@@ -2,14 +2,14 @@
 //! a world) and the run surface nodes use. The deployed board's manifest
 //! ships with this crate (`fpga/`); no hardware.
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zlc_pulse::binding::resolve_api_parameters;
 use zlc_pulse::board::{Board, Fate, Fired, World, run_timeline};
-use zlc_pulse::run::{ScanRows, describe_document, describe_sequence, done_json, load_sequence, read_document, run_document};
+use zlc_pulse::run::{ApiValues, ScanRows, describe_document, describe_sequence, done_json, load_sequence, read_document};
 use zlc_pulse::compile::compile_sequence;
 use zlc_pulse::device::DoneReport;
 use zlc_pulse::json::Json;
@@ -18,6 +18,11 @@ use zlc_pulse::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, STATUS_UNDERFLO
 
 mod line;
 use line::Line;
+
+/// A play of `document`, asked for now.
+fn run_document(board: &Arc<Board>, document: &Path, values: &ApiValues, scan: Option<&ScanRows>, run_repeats: u64, scan_repeats: u64) -> zlc_pulse::Result<Json> {
+    zlc_pulse::run::run_document(board, &board.leave(), document, values, scan, run_repeats, scan_repeats)
+}
 
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
@@ -140,7 +145,7 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     assert_eq!(last(&board), Some((Some(second), Fate::Reported(reports[0].clone()))));
     // A LOAD leaves it.
     let held = board.applied().unwrap().unwrap();
-    board.load(held.program.clone(), held.source.clone(), Vec::new()).unwrap();
+    board.load(&board.leave(), held.program.clone(), held.source.clone(), Vec::new()).unwrap();
     assert_eq!(board.wait_report(second, None).unwrap(), Some(reports[0].clone()));
     // A board that could not be read to its end said nothing of a failure, and may still play; one that failed did, read to it or not.
     for (status, word) in [(STATUS_DONE, "done"), (STATUS_RUNNING, "unread"), (STATUS_RUNNING | STATUS_ERROR, "error"), (STATUS_UNDERFLOW, "underflow")] {
@@ -161,6 +166,46 @@ fn the_board_keeps_what_became_of_its_last_fire_for_whoever_asks() {
     // After SAFE the board fires again.
     let fourth = fire(1).unwrap();
     assert!(board.wait_report(fourth, Some(Duration::from_secs(5))).unwrap().is_some());
+    board.close().unwrap();
+}
+
+/// A Stop takes back the leave of all that was asked for before it, wherever that has come to: not begun, loaded, or
+/// playing. What the board does to make itself safe on the way of a play takes no one's leave.
+#[test]
+fn a_stop_ends_whatever_was_asked_for_before_it() {
+    let board = Board::virtual_board(None).unwrap();
+    let document = pulses().join("imaging_template.json");
+    let sequence = read_document(&document).unwrap().1;
+    let load = |leave| load_sequence(&board, leave, &sequence, &[], None);
+    let (first, second) = (board.leave(), board.leave());
+    load(&first).unwrap();
+    board.safe().unwrap();
+    load(&first).unwrap();
+    let playing = board.fire(&first, 0, 1).unwrap().1;
+    // From when it is asked for, before the board has been told.
+    let safe = board.stop();
+    let refused = zlc_pulse::run::run_document(&board, &second, &document, &[], None, 1, 1).unwrap_err();
+    assert_eq!((refused.kind, refused.message.as_str()), (zlc_pulse::Kind::Interrupted, zlc_pulse::board::STOPPED));
+    assert_eq!(last(&board), Some((Some(playing), Fate::Playing)), "what is refused reaches nothing");
+    safe().unwrap();
+    assert_eq!(last(&board), Some((Some(playing), Fate::Safed)));
+    // Between its LOAD and its FIRE.
+    let third = board.leave();
+    load(&third).unwrap();
+    board.stop()().unwrap();
+    assert_eq!(board.fire(&third, 0, 1).unwrap_err().message, zlc_pulse::board::STOPPED);
+    assert_eq!(last(&board), Some((Some(playing), Fate::Safed)), "nothing was fired");
+    // As it loads or fires: the Stop's answer is the end of it.
+    for wait in 0..20 {
+        let play = { let (board, leave, document) = (board.clone(), board.leave(), document.clone()); std::thread::spawn(move || zlc_pulse::run::run_document(&board, &leave, &document, &[], None, 0, 1)) };
+        std::thread::sleep(Duration::from_micros(500 * wait));
+        board.stop()().unwrap();
+        assert_ne!(board.playing(), Some(true), "stopped {wait} half milliseconds after it was asked for");
+        if let Err(why) = play.join().unwrap() { assert_eq!(why.message, zlc_pulse::board::STOPPED); }
+        assert_ne!(board.playing(), Some(true), "nor after its asker has been answered");
+    }
+    let next = command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());
+    assert_eq!(last(&board), Some((Some(next), Fate::Playing)), "asked for after it");
     board.close().unwrap();
 }
 
@@ -248,9 +293,9 @@ fn a_server_that_will_not_say_is_not_taken_to_have_stopped_the_pulse() {
     let (line, mut server, port, _cut) = served(false, Way::Older);
     let board = Board::remote("127.0.0.1", port).unwrap();
     let unanswered = |are: bool| { line.fire_lost.store(are, Ordering::SeqCst); line.safe_lost.store(are, Ordering::SeqCst); };
-    load_sequence(&board, &read_document(&pulses().join("imaging_template.json")).unwrap().1, &[], None).unwrap();
+    load_sequence(&board, &board.leave(), &read_document(&pulses().join("imaging_template.json")).unwrap().1, &[], None).unwrap();
     unanswered(true);
-    board.fire(0, 1).unwrap_err();
+    board.fire(&board.leave(), 0, 1).unwrap_err();
     assert_eq!(board.snapshot().unwrap().get("firing"), Some(&Json::Null), "it does not say that this plays");
     let until = Instant::now() + Duration::from_secs(10);
     while Arc::weak_count(&board) > 0 { assert!(Instant::now() < until, "it is asked still"); std::thread::sleep(Duration::from_millis(20)); }
@@ -384,15 +429,15 @@ fn a_fire_is_known_by_its_sending_and_not_by_its_answer() {
     let (line, mut server, port, _cut) = served(false, Way::Loses(r#""result":{"command_id""#));
     let board = Board::remote("127.0.0.1", port).unwrap();
     let document = pulses().join("imaging_template.json");
-    load_sequence(&board, &read_document(&document).unwrap().1, &[], None).unwrap();
+    load_sequence(&board, &board.leave(), &read_document(&document).unwrap().1, &[], None).unwrap();
     let turn = Event::new();
     *line.safe_waits.lock().unwrap() = Some(turn.clone());
-    board.fire(0, 1).unwrap_err();
+    board.fire(&board.leave(), 0, 1).unwrap_err();
     let sent = board.last_fire().unwrap();
     assert_eq!((sent.command_id, board.playing(), line.board.status()), (None, Some(true), STATUS_RUNNING), "the board plays it");
     turn.set();
     assert_eq!((over(&board), line.board.status()), (Fate::Safed, 0));
-    let unsent = board.fire(0, 1).unwrap_err().message;
+    let unsent = board.fire(&board.leave(), 0, 1).unwrap_err().message;
     assert_eq!(board.last_fire(), Some(Fired { fate: Fate::Safed, ..sent.clone() }), "{unsent}");
     board.rejoin().unwrap();
     let next = command_id(&run_document(&board, &document, &[], None, 0, 1).unwrap());

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::binding::{api_bindings_in_period_order, apply_config_values, bracket_label, convert_time, field_label, pulse_field_value,
                      resolve_api_parameters, resolve_subpulse_sources};
-use crate::board::{Board, archive_snapshot};
+use crate::board::{Board, Leave, archive_snapshot};
 use crate::codec::{ConfigValues, read_pulse_document};
 use crate::compile::{CompiledProgram, compile_sequence};
 use crate::device::{AppliedState, DoneReport};
@@ -207,21 +207,20 @@ fn played_json(table: &ScanRows) -> Json {
 }
 
 /// Plan, ABI check, compile and LOAD one read document.
-fn load_plan(board: &Board, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>) -> Result<RunPlan> {
+fn load_plan(board: &Board, leave: &Leave, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>) -> Result<RunPlan> {
     let description = board.description();
     let plan = plan_run(sequence, api_values, scan, &description.geometry)?;
-    load_prepared(board, &plan)?;
+    load_prepared(board, leave, &plan)?;
     Ok(plan)
 }
 
-fn load_prepared(board: &Board, plan: &RunPlan) -> Result<()> {
+fn load_prepared(board: &Board, leave: &Leave, plan: &RunPlan) -> Result<()> {
     let description = board.description();
     if plan.resolved.target.abi_fingerprint() != description.target.abi_fingerprint() {
         return value_error("pulse target ABI is incompatible with the connected board");
     }
     let program = Arc::new(compile_sequence(&plan.resolved, &description.geometry, description.clock_hz)?);
-    board.load(program, Some(plan.resolved.clone()), plan.rows.clone())?;
-    Ok(())
+    board.load(leave, program, Some(plan.resolved.clone()), plan.rows.clone())
 }
 
 /// What the board holds or plays as a receipt: the command id of a FIRE, the
@@ -242,8 +241,8 @@ fn receipt(board: &Board, applied: &AppliedState, command_id: Option<u32>, plan:
 }
 
 /// FIRE what the board holds, and its receipt: what comes to nothing plays nothing.
-fn fire(board: &Arc<Board>, run_repeats: u64, scan_repeats: u64, plan: Option<&RunPlan>) -> Result<Json> {
-    let (applied, command_id) = board.fire(run_repeats, scan_repeats)?;
+fn fire(board: &Arc<Board>, leave: &Leave, run_repeats: u64, scan_repeats: u64, plan: Option<&RunPlan>) -> Result<Json> {
+    let (applied, command_id) = board.fire(leave, run_repeats, scan_repeats)?;
     receipt(board, &applied, Some(command_id), plan).map_err(|error| board.cleared(error))
 }
 
@@ -255,41 +254,42 @@ fn loaded(board: &Board, plan: &RunPlan) -> Result<Json> {
 
 /// Apply an already validated native plan. The caller can check its effective
 /// scan geometry before any LOAD/FIRE, without compiling or quantizing twice.
-pub fn apply_run_plan(board: &Arc<Board>, plan: &RunPlan, repeats: Option<(u64, u64)>) -> Result<Json> {
-    load_prepared(board, plan)?;
-    match repeats { Some((runs, sweeps)) => fire(board, runs, sweeps, Some(plan)), None => loaded(board, plan) }
+pub fn apply_run_plan(board: &Arc<Board>, leave: &Leave, plan: &RunPlan, repeats: Option<(u64, u64)>) -> Result<Json> {
+    load_prepared(board, leave, plan)?;
+    match repeats { Some((runs, sweeps)) => fire(board, leave, runs, sweeps, Some(plan)), None => loaded(board, plan) }
 }
 
-/// `pulse_run`: plan, ABI check, compile, load and fire one document; the
-/// receipt is the FIRE's command id, the API values played (fields' units),
-/// the archive snapshot, `timing` of the program fired (Config filled) and,
-/// with a table, the rows as played.
-pub fn run_document(board: &Arc<Board>, path: &Path, api_values: &ApiValues, scan: Option<&ScanRows>, run_repeats: u64, scan_repeats: u64) -> Result<Json> {
+/// `pulse_run`: plan, ABI check, compile, load and fire one document, with the
+/// board's `leave` of when it was asked for; the receipt is the FIRE's command
+/// id, the API values played (fields' units), the archive snapshot, `timing` of
+/// the program fired (Config filled) and, with a table, the rows as played.
+pub fn run_document(board: &Arc<Board>, leave: &Leave, path: &Path, api_values: &ApiValues, scan: Option<&ScanRows>, run_repeats: u64, scan_repeats: u64)
+    -> Result<Json> {
     let (_path, sequence) = read_document(path)?;
-    run_sequence(board, &sequence, api_values, scan, run_repeats, scan_repeats)
+    run_sequence(board, leave, &sequence, api_values, scan, run_repeats, scan_repeats)
 }
 
 /// [`run_document`] of a document already read (a run's pinned pulse).
-pub fn run_sequence(board: &Arc<Board>, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>, run_repeats: u64, scan_repeats: u64)
-    -> Result<Json> {
-    let plan = load_plan(board, sequence, api_values, scan)?;
-    fire(board, run_repeats, scan_repeats, Some(&plan))
+pub fn run_sequence(board: &Arc<Board>, leave: &Leave, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>, run_repeats: u64,
+                    scan_repeats: u64) -> Result<Json> {
+    let plan = load_plan(board, leave, sequence, api_values, scan)?;
+    fire(board, leave, run_repeats, scan_repeats, Some(&plan))
 }
 
 /// `pulse_run` stage `load` (v2 `arm_sequencer`): the document LOADed and not
 /// fired; the receipt has no command id, `applied` is the LOAD's.
-pub fn load_sequence(board: &Board, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>) -> Result<Json> {
-    loaded(board, &load_plan(board, sequence, api_values, scan)?)
+pub fn load_sequence(board: &Board, leave: &Leave, sequence: &Sequence, api_values: &ApiValues, scan: Option<&ScanRows>) -> Result<Json> {
+    loaded(board, &load_plan(board, leave, sequence, api_values, scan)?)
 }
 
 /// `pulse_run` stage `fire`: FIRE what a LOAD put on the board, only while the
 /// board still holds that program (`digest`: the LOAD's).
-pub fn fire_loaded(board: &Arc<Board>, digest: &str, run_repeats: u64, scan_repeats: u64) -> Result<Json> {
+pub fn fire_loaded(board: &Arc<Board>, leave: &Leave, digest: &str, run_repeats: u64, scan_repeats: u64) -> Result<Json> {
     let held = board.applied()?.map(|applied| applied.program.digest());
     if held.as_deref() != Some(digest) {
         return Err(Error::new(Kind::Runtime, "the board no longer holds the pulse this run loaded; load it again"));
     }
-    fire(board, run_repeats, scan_repeats, None)
+    fire(board, leave, run_repeats, scan_repeats, None)
 }
 
 /// `pulse_wait_done`'s answer to a run: a report's words, or not done yet.
