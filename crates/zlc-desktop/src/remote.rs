@@ -151,6 +151,16 @@ pub fn workspace_paths(params: &mut Value, root: &std::path::Path) {
     }
 }
 
+/// Whether what a call names is there, whatever it is to do with it: a panel (one of an `order` too), a logic node or a
+/// device that somebody has. One that nobody has is refused here, in one way.
+pub fn named(params: &Value, panel: &dyn Fn(&str) -> bool, node: &dyn Fn(&str) -> bool, device: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for (things, field, has) in [(&PANELS, "panel", panel), (&PANELS, "order", panel), (&NODES, "node", node), (&DEVICES, "device", device)] {
+        let named = params[field].as_str().into_iter().chain(params[field].as_array().into_iter().flatten().filter_map(Value::as_str));
+        if let Some(gone) = named.into_iter().find(|named| !has(named)) { return Err(things.none(gone)); }
+    }
+    Ok(())
+}
+
 /// The command a tool call becomes.
 pub fn command_for(call: &RemoteCall, id: u64, accepted: &Value, root: &std::path::Path) -> Result<Value, String> {
     let mut command = call.params.clone();
@@ -291,6 +301,9 @@ const PANELS: Things = Things { what: "panel", section: "panels", key: "id", lin
     "/frozen", "/error", "/message"] };
 
 impl Things {
+    /// Nobody has one of this name.
+    fn none(&self, named: &str) -> String { format!("No {} {named:?} (get_state names the {}s)", self.what, self.what) }
+
     fn rows(&self, document: &Value) -> Vec<Value> {
         if self.section == "panels" { panels(document) } else { document[self.section].as_array().cloned().unwrap_or_default() }
     }
@@ -335,7 +348,7 @@ pub fn get_state(params: &Value, live: &Value, viewers: &[(String, &Value)], mad
         let Some(id) = id else { continue };
         let named = |document: &Value| things.rows(document).into_iter().find(|row| row[things.key] == id.as_str()).map(|row| (things.section.to_owned(), json!([row])));
         if let Some(told) = named(live) { state.extend([told]); continue; }
-        let (window, told) = viewers.iter().find_map(|(window, document)| Some((window.as_str(), named(document)?))).ok_or_else(|| format!("No {} {id:?}", things.what))?;
+        let (window, told) = viewers.iter().find_map(|(window, document)| Some((window.as_str(), named(document)?))).ok_or_else(|| things.none(id))?;
         match holding.iter_mut().find(|(held, _)| *held == window) { Some((_, held)) => held.extend([told]), None => holding.push((window, Map::from_iter([told]))) }
     }
     let in_window = |window: &str, mut told: Map<String, Value>| { told.insert("window".into(), json!(window)); Value::Object(told) };
@@ -594,7 +607,13 @@ pub fn list_signals(runtime: &Runtime, params: &Value) -> Result<Value, String> 
 /// `list_runs`: the runs of every workbench, the newest first, a line each.
 pub fn list_runs<'a>(workbenches: impl Iterator<Item = &'a Workbench>, params: &Value) -> Result<Value, String> {
     let asked: ListRuns = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
-    let mut runs: Vec<Value> = workbenches.flat_map(|workbench| workbench.list_runs(asked.node.as_deref())).collect();
+    let (mut runs, mut there) = (Vec::new(), false);
+    for workbench in workbenches {
+        there |= asked.node.as_deref().is_none_or(|node| workbench.has_node(node));
+        runs.extend(workbench.list_runs(asked.node.as_deref()));
+    }
+    // One taken away has its runs still.
+    if let Some(node) = asked.node.as_deref().filter(|_| !there && runs.is_empty()) { return Err(no_node(node)); }
     runs.sort_by(|one, other| other["started_at"].as_str().cmp(&one["started_at"].as_str()));
     runs.truncate(asked.limit.map_or(usize::MAX, |limit| limit as usize));
     Ok(json!({"runs": runs.iter().map(|run| line(run, &["/run", "/state", "/started_at", "/ended_at", "/error/message"])).collect::<Vec<_>>()}))
@@ -607,7 +626,8 @@ pub fn get_run<'a>(mut workbenches: impl Iterator<Item = &'a Workbench>, params:
 }
 
 fn no_signal(named: &str) -> String { format!("No signal {named:?} (list_signals names the signals)") }
-fn no_node(named: &str) -> String { format!("No logic node {named:?}") }
+fn no_node(named: &str) -> String { NODES.none(named) }
+pub fn no_panel(named: &str) -> String { PANELS.none(named) }
 
 pub use zlc_plot::host::png;
 
@@ -700,9 +720,21 @@ mod tests {
         // Beside it, the sections named: another's rows without their forms, its own section the row alone.
         let state = read(json!({"node": "camera", "sections": ["logic", "devices"]})).unwrap();
         assert_eq!((&state["logic"], state["devices"][0].get("form")), (&json!([live["logic"][0]]), None));
-        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({"device": "gone"}), "No device \"gone\""), (json!({"panel": "panel-9"}), "No panel \"panel-9\"")] {
+        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\" (get_state names the logic nodes)"),
+            (json!({"device": "gone"}), "No device \"gone\" (get_state names the devices)"), (json!({"panel": "panel-9"}), "No panel \"panel-9\" (get_state names the panels)")] {
             assert_eq!(read(params).unwrap_err(), refused);
         }
+    }
+
+    /// A call that names what nobody has is refused before anything is done, as a read of it is.
+    #[test]
+    fn a_call_names_what_is_there() {
+        let named = |params: Value| named(&params, &|panel| panel == "panel-1", &|node| node == "camera", &|device| device == "rf");
+        assert_eq!(named(json!({"panel": "panel-1", "node": "camera", "device": "rf", "order": ["panel-1"]})), Ok(()));
+        // An order of pairs is a pulse's, and what is no name of these is judged by whoever it is for.
+        assert_eq!(named(json!({"order": [["a", "b"]], "panel": null, "node_id": "gone", "signal": "gone"})), Ok(()));
+        for (params, refused) in [(json!({"panel": "gone"}), no_panel("gone")), (json!({"order": ["panel-1", "gone"]}), no_panel("gone")), (json!({"node": ""}), no_node("")),
+            (json!({"node": "camera", "device": "gone"}), DEVICES.none("gone"))] { assert_eq!(named(params), Err(refused)); }
     }
 
     fn ask(params: Value, live: &Value, viewers: &[(String, &Value)], runtime: &Runtime) -> (Result<Waiter, String>, mpsc::Receiver<Result<ToolOutput, String>>) {
@@ -741,7 +773,7 @@ mod tests {
         check(&live, &[], &runtime, &mut second, now);
         assert_eq!(closed.try_recv().unwrap().unwrap_err(), "The window figure-viewer-1 was closed");
         // What no board has is refused, as get_state refuses it; nor is there a wait for nothing.
-        for (params, refused) in [(json!({"node": "gone"}), "No logic node \"gone\""), (json!({}), "wait needs node and/or signal")] {
+        for (params, refused) in [(json!({"node": "gone"}), &*no_node("gone")), (json!({}), "wait needs node and/or signal")] {
             assert_eq!(ask(params, &live, &[(window.clone(), &figure)], &runtime).0.err().unwrap(), refused);
         }
         // Nor is a run waited for that nobody asked for; one that is stopping is ready no more, and ends the wait when it has ended.
@@ -1030,7 +1062,7 @@ mod tests {
         live["board"]["panels"] = json!([]);
         check(&live, &[], &runtime, &mut waits, now);
         assert_eq!(answers.map(|answer| answer.try_recv().unwrap().unwrap_err()),
-                   [r#"No logic node "camera""#, r#"No signal "@logic/panel-1/roi_frame" (list_signals names the signals)"#]);
+                   [no_node("camera"), no_signal(REGION)]);
         let schema = scalar();
         let figure = runtime.begin("figure", vec![Declaration { signal: "@figure/1/data".into(), schema: schema.clone(), storage: Storage::Latest }], json!({})).unwrap();
         commit(&runtime, &figure, "@figure/1/data", &schema, 0);

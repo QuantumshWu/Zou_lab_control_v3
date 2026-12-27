@@ -393,6 +393,8 @@ is off: kept, not validated); `"problem"` (this field's own admission note);
 ## 4. Commands (catalogue additions)
 
 Every command is a `zlc_bus::catalog` entry: same schema for the window and an AI client.
+A client's that names a `panel`, a `node` or a `device` nobody has is refused before it is
+queued, in one way whatever the command (`remote::named`).
 `Access` is `read` (all that a client that may only look can call, §5) or `control`. The result is the settled state's
 affected rows plus the named fields; `accepted` means the command was applied, a later
 plugin event changes `state` again (use `wait`). A result is an object (a device command's:

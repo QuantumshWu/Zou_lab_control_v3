@@ -1641,6 +1641,9 @@ impl Workbench {
     /// Device types for the Device Manager's Add and each row's Type.
     pub(crate) fn device_types(&self) -> Vec<Value> { self.catalog.devices().map(crate::TypeDescriptor::summary).collect() }
 
+    /// Whether there is such a device: one of the apparatus, or one taken out of it that is still open.
+    pub fn has_device(&self, id: &str) -> bool { self.devices.contains_key(id) || self.apparatus.draft.iter().any(|entry| entry.instance_id == id) }
+
     pub(crate) fn device_rows(&self) -> Vec<Value> {
         let mut ids: Vec<&str> = self.apparatus.draft.iter().map(|entry| entry.instance_id.as_str()).collect();
         ids.extend(self.devices.keys().map(String::as_str).filter(|id| !self.apparatus.draft.iter().any(|entry| entry.instance_id == *id)));

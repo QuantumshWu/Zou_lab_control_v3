@@ -2028,7 +2028,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 .find_map(|state| state["panels"].as_array()?.iter().find(|row| row["id"] == panel));
                             let shows = drawn.get(panel);
                             let picture = if panel == pulse_host::PREVIEW_PANEL { pulse.picture().map(|(_, front)| front) } else {
-                                shows.and_then(|shows| shows.front.as_ref()).ok_or_else(|| row.map_or_else(|| format!("No panel {panel:?}"), |row|
+                                shows.and_then(|shows| shows.front.as_ref()).ok_or_else(|| row.map_or_else(|| remote::no_panel(panel), |row|
                                     format!("{panel} has no picture: {}", row["error"].as_str().or(row["message"].as_str()).unwrap_or("it is not drawn yet"))))
                             };
                             match picture {
@@ -2054,8 +2054,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         _ => {
+                            let there = remote::named(&call.params,
+                                &|panel| std::iter::once(&bindings).chain(viewers.values().filter(|viewer| !viewer.closing).map(|viewer| &viewer.bindings)).any(|set| set.has(panel)),
+                                &|node| workbenches(&workbench, &viewers).any(|held| held.has_node(node)), &|device| workbench.has_device(device));
                             next_remote += 1;
-                            match remote::command_for(&call, next_remote, &accepted, &root) {
+                            match there.and_then(|()| remote::command_for(&call, next_remote, &accepted, &root)) {
                                 Ok(command) => {
                                     remote_pending.ask(next_remote, &call, note);
                                     self_proxy.send_event(AppEvent::Command { window: None, command }).map_err(|_| "event loop closed".to_owned())?;
