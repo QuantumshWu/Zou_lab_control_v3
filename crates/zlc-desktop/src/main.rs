@@ -1543,9 +1543,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         // v2 PointReviewView's plot: the image a run's point-selection request
                         // names, held on its read, every candidate drawn (review-<node>, the window's).
                         let node = command["node"].as_str().ok_or("Name the node")?;
-                        let request = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
+                        // Answered or over since it asked: there is nothing to open.
+                        let Some(request) = accepted["logic"].as_array().and_then(|rows| rows.iter().find(|row| row["node_id"] == node))
                             .map(|row| row["run"]["request"].clone()).filter(|request| request["kind"] == "point-selection" && request["request"] == command["request"])
-                            .ok_or_else(|| format!("{node} asks no such point review"))?;
+                            else { return Ok(()) };
                         // Its picture not drawn, it is reviewed by its list.
                         let (image, points) = (request["payload"]["output_name"].as_str().unwrap_or_default(), request["payload"]["points"].as_array());
                         let drawn = points.into_iter().flatten().map(|point| Some((point[0].as_str()?.to_owned(), point[1].as_str()?.to_owned(), point[2].as_f64()?, point[3].as_f64()?)))
@@ -1554,20 +1555,17 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                                 // v2's review plot: an Image panel at the 4x4 preset.
                                 pending_targets.insert(panel, json!({"semantic": {"kind": "image"}, "size": "4x4"}));
                             });
-                        // v2's review window: a screen fit titled with the request's words; the others wait for it.
+                        // v2's review window: a screen fit titled with the request's words.
                         let kind = windows::Kind::Review(node.to_owned());
                         windows.show(&kind, target)?;
                         windows.set_title(&kind, request["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Review"));
-                        windows.set_modal(&kind, true);
                         drawn?;
                         command = json!({"id": command["id"], "action": "sync_panels"});
                     }
                     if action == "close_point_review" {
                         // The review answered, or its request gone: its window and its panel go.
                         let node = command["node"].as_str().ok_or("Name the node")?.to_owned();
-                        let kind = windows::Kind::Review(node.clone());
-                        windows.set_modal(&kind, false);
-                        windows.close(&kind);
+                        windows.close(&windows::Kind::Review(node.clone()));
                         let panel = panels::review_of(&node);
                         if !bindings.remove(&panel) { return Ok(()); }
                         pending_targets.remove(&panel);

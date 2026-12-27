@@ -189,6 +189,7 @@ impl Windows {
             None
         } else { Some(self.screen(kind, target, first_request)?) };
         self.open.push(AppWindow { kind: kind.clone(), screen, ready: false, first_request, painted: false, wanted: visible, waiting: Default::default() });
+        self.admit();
         Ok(())
     }
 
@@ -299,12 +300,20 @@ impl Windows {
         if let Some(window) = self.get_mut(kind) { window.wanted = false; }
         if let Some(window) = self.window(kind) { chrome::set_visible(window, false); }
     }
-    /// v2's review dialog was application modal: while `modal` is open the other windows take no input.
-    pub fn set_modal(&self, modal: &Kind, on: bool) {
-        for (_, screen) in self.screens().filter(|(kind, _)| *kind != modal) { screen.window.set_enable(!on); }
+    /// v2's review dialog was application modal: while a point review is open, the windows that are none take no input.
+    fn admit(&self) {
+        let review = |kind: &Kind| matches!(kind, Kind::Review(_));
+        let asked = self.open.iter().any(|window| review(&window.kind));
+        for (kind, screen) in self.screens() { screen.window.set_enable(!asked || review(kind)); }
     }
     /// The window and its page are gone (v2: a closed log, a closed Figure).
-    pub fn close(&mut self, kind: &Kind) { self.open.retain(|window| window.kind != *kind); }
+    pub fn close(&mut self, kind: &Kind) {
+        let Some(at) = self.open.iter().position(|window| window.kind == *kind) else { return };
+        let closed = self.open.remove(at);
+        // Before a review itself goes: the window it came from is then the one in front.
+        self.admit();
+        drop(closed);
+    }
     pub fn get(&self, kind: &Kind) -> Option<&AppWindow> { self.open.iter().find(|window| window.kind == *kind) }
     fn get_mut(&mut self, kind: &Kind) -> Option<&mut AppWindow> { self.open.iter_mut().find(|window| window.kind == *kind) }
     fn window(&self, kind: &Kind) -> Option<&Window> { Some(&self.get(kind)?.screen.as_ref()?.window) }
