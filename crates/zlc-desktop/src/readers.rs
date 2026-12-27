@@ -217,23 +217,22 @@ fn place(axis: &Axis, code: Option<usize>) -> Value {
     axis.labels().map_or_else(|| coordinate(axis.coordinate(code)), |labels| json!(labels[code].as_ref()))
 }
 
-/// The validity of one value of `block` at its own flat index (`rp` its Repeat × Point row, `cell` its Cell index).
-fn valid_at(block: &DataBlock, local: usize, rp: usize, cell: usize) -> bool {
+/// The validity of the value of `block` in its Repeat × Point row `rp` and Cell `cell`: a flag is for one component of
+/// the row, or for all of it (no component is named).
+fn valid_at(block: &DataBlock, rp: usize, cell: usize) -> bool {
     match block.validity() {
         Validity::Uniform(flag) => *flag,
-        Validity::Mask(mask) => match block.schema().value().validity() {
-            ValidityContract::Value => mask.as_slice()[local],
-            ValidityContract::Components(ids) => {
-                let domain = block.schema().domain(DomainRole::Cell);
-                let (mut index, mut stride) = (0, 1);
-                for id in ids.iter().rev() {
-                    let length = domain.axis(id).map_or(1, |axis| axis.len());
-                    index += domain.mapping(id).and_then(|mapping| mapping.code(cell)).unwrap_or(0) * stride;
-                    stride *= length;
-                }
-                mask.as_slice()[rp * stride + index]
+        Validity::Mask(mask) => {
+            let ids: &[Arc<str>] = match block.schema().value().validity() { ValidityContract::Value => &[], ValidityContract::Components(ids) => ids };
+            let domain = block.schema().domain(DomainRole::Cell);
+            let (mut index, mut stride) = (0, 1);
+            for id in ids.iter().rev() {
+                let length = domain.axis(id).map_or(1, |axis| axis.len());
+                index += domain.mapping(id).and_then(|mapping| mapping.code(cell)).unwrap_or(0) * stride;
+                stride *= length;
             }
-        },
+            mask.as_slice()[rp * stride + index]
+        }
     }
 }
 
@@ -325,7 +324,7 @@ pub fn read_signal(runtime: &Runtime, root: &Path, params: &Value) -> Result<Too
         let (origin, block) = &segments[*stored.get(&row)?];
         let local_row = (row / points - origin[0]) * block.schema().domain(DomainRole::Point).size() + (row % points - origin[1]);
         let local = local_row * cells + cell;
-        valid_at(block, local, local_row, cell).then(|| (value_at(block.values(), local), block.sigma().map(|errors| errors.as_slice()[local])))
+        valid_at(block, local_row, cell).then(|| (value_at(block.values(), local), block.sigma().map(|errors| errors.as_slice()[local])))
     };
     let mut table: Vec<Value> = starts.iter().map(|start| {
         let held: Vec<_> = (*start..start + along).map(taken).collect();
