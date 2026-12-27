@@ -648,13 +648,14 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // One bounded pool for every panel, fit, projection and raster band:
     // panels run side by side and none waits on another's interpreter.
     rayon::ThreadPoolBuilder::new().thread_name(|index| format!("zlc-pool-{index}")).build_global()?;
-    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer] [--workspace directory] [--headless] [--mcp-read-only]";
+    let usage = "Usage: zlc-desktop [--open Figure.npz | --figure-viewer [Figure.npz] | --pulse-editor [pulse.json] | --installer | --headless] [--workspace directory] [--mcp-read-only]";
     let (mut initial_path, mut workspace_root) = (None, std::env::var_os("ZLC_WORKSPACE").map(PathBuf::from));
     // Whether AI clients may drive the instrument as its operator does, or only look: the operator's switch
     // (the Devices window's AI clients), which --mcp-read-only starts off.
     let clients_operate = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut mode = Mode::Experiment;
-    // Without windows: the whole experiment, driven by AI clients alone; nothing of it comes on screen.
+    // Without windows: the experiment, driven by AI clients alone, which open what files they want themselves; nothing
+    // of it comes on screen.
     let mut headless = false;
     let mut installing = false;
     let mut args = std::env::args().skip(1).peekable();
@@ -671,6 +672,7 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(usage.into()),
         }
     }
+    if headless && (installing || initial_path.is_some() || mode != Mode::Experiment) { return Err(usage.into()); }
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     // installation.exe: its window alone, no instrument behind it.
     if installing { let (context, setup) = window_setup(false)?; return installer::run(event_loop, context, setup, log); }
