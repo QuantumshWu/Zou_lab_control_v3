@@ -358,7 +358,6 @@ mod tests {
     use super::*;
     use zlc_core::dataset::DataBlock;
     use zlc_core::runtime::{SignalDescription,Standing};
-    use zlc_core::schema::DomainRole;
     use zlc_plot::configuration::{NumericRange,RectangleRange,SelectorState,SelectorValue};
     use zlc_plot::host::fixtures::{event,image_schema,latest};
     use zlc_plot::kinds::{AxisDomain,AxisRef,PlotKind};
@@ -614,8 +613,7 @@ mod tests {
         // One that did not converge: a NaN is the same answer too.
         let none=DataBlock::new(made["roi_mean"].schema().clone(),zlc_core::OwnedBuffer::from_vec(vec![f64::NAN;made["roi_mean"].schema().value_len()]).into(),
             zlc_core::dataset::Validity::Uniform(false),None).unwrap();
-        let extent=[none.schema().domain(DomainRole::Repeat).size(),none.schema().domain(DomainRole::Point).size()];
-        let none=zlc_core::store::DatasetStore::new(none.schema().clone()).commit(vec![zlc_core::store::Placement::new([0,0],extent,none).unwrap()]).unwrap();
+        let none=Snapshot::whole(none).unwrap();
         made.insert("roi_sum".into(),none.clone());
         let shot=(read,made);
         panel.fit(&shot);

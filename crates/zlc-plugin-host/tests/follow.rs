@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zlc_core::control::{Origin, SafeActions};
 use zlc_core::dataset::{DataBlock, Validity};
-use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Front, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage};
-use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
+use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, Front, Generation, GenerationId, Input, ReadMode, Runtime, RuntimeError, Start, Storage, Subscription};
+use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
+use zlc_core::store::{DatasetStore, Placement, Snapshot};
 use zlc_core::{AnyBuffer, DType, OwnedBuffer};
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
 
@@ -148,6 +149,55 @@ fn every_run_of_the_source_is_evaluated_from_its_first_event_however_busy_the_ap
     bench.end(last);
     bench.camera(1);
     bench.quiet();
+}
+
+/// A dataset of three points, of which this many have been acquired.
+fn dataset(acquired: u16) -> Snapshot {
+    let point = schema();
+    let axis = Axis::new("point".into(), "point".into(), "coordinate".into(), Coordinates::Index { origin: 0, len: 3 }, None, None, None, None).unwrap();
+    let all = DatasetSchema::new(point.domain(DomainRole::Repeat).clone(), Domain::dense(vec![3], vec![axis]).unwrap(), point.domain(DomainRole::Cell).clone(), point.value().clone()).unwrap();
+    DatasetStore::new(all).commit((0..acquired).map(|at| {
+        let data = DataBlock::new(point.clone(), OwnedBuffer::from_vec(vec![at + 1]).into(), Validity::Uniform(true), None).unwrap();
+        Placement::new([0, at.into()], [1, 1], data).unwrap()
+    }).collect()).unwrap()
+}
+
+/// What a panel makes of a run with a set number of shots is published whole each time. A processor of that is given
+/// each as it comes, and what it makes of it is such a dataset too. Of those it finds waiting it takes the newest.
+#[test]
+fn what_is_published_whole_each_time_is_followed_as_it_is_published() {
+    let Some(bench) = bench(|_| {}) else { return };
+    let output = bench.output();
+    let region = || bench.runtime.begin("panel", vec![Declaration { signal: FRAMES.into(), schema: dataset(0).schema().clone(), storage: Storage::Snapshot }], json!({})).unwrap();
+    let publish = |run: &Generation, acquired: u16| bench.runtime.commit(run, &Bundle { metadata: json!({}), parents: vec![],
+        inputs: vec![Input::Dataset { signal: FRAMES.into(), ordinal: Some(acquired.into()), snapshot: dataset(acquired) }] }).unwrap();
+    let made = |made: &Subscription, run: &Generation, acquired: u16| {
+        let delivery = made.next(LONG).unwrap().expect("what was made of it");
+        let [event] = &delivery.publications[..] else { panic!("one output") };
+        assert_eq!((event.storage(), event.key().ordinal, event.event().parents[0].key.generation), (Storage::Snapshot, Some(acquired.into()), run.id()));
+        let doubled = event.canonical().unwrap();
+        let AnyBuffer::U32(values) = doubled.segments().next().unwrap().data().values() else { panic!("dtype") };
+        assert_eq!(values.as_slice(), (0..3).map(|at| if at < acquired { 2 * u32::from(at + 1) } else { 0 }).collect::<Vec<_>>());
+    };
+    let first = region();
+    publish(&first, 1);
+    bench.host.follow("doubler", doubling()).unwrap();
+    let (_, round) = bench.followed();
+    let of_it = output.next(LONG).unwrap().unwrap();
+    made(&of_it, &first, 1);
+    for acquired in [2, 3] {
+        publish(&first, acquired);
+        made(&of_it, &first, acquired);
+    }
+    bench.end(first);
+    assert_eq!(bench.finished(&round), ("completed".into(), json!({"evaluated": 3}), String::new()));
+    bench.host.unfollow("doubler");
+    let next = region();
+    for acquired in [1, 2] { publish(&next, acquired); }
+    let next = bench.end(next);
+    let round = bench.host.start_run("doubler", doubling()).unwrap();
+    made(&output.next(LONG).unwrap().unwrap(), &next, 2);
+    assert_eq!(bench.finished(&round), ("completed".into(), json!({"evaluated": 1}), String::new()));
 }
 
 /// Lost with its process, it goes on once it is open again, by the same order and under its

@@ -258,13 +258,13 @@ fn reading(runtime: &Runtime, asked: &ReadSignal) -> Result<(Read, bool), String
     };
     let latest = runtime.read_latest(&chosen.generation, name).map_err(|error| format!("{name}: {error}"))?;
     let whole = asked.dataset == Some(true);
-    let read = if latest.canonical().is_some() && (whole || latest.data().is_none()) { Read::from_canonical(latest.clone()) }
-        else if !whole { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? }
+    let read = if !whole { Read::from_event(latest.clone()) }
+        else if latest.canonical().is_some() { Read::from_canonical(latest.clone()) }
         else if chosen.retained_events > 1 {
             Read::from_window(runtime.read_window(&chosen.generation, name, chosen.retained_events).map_err(|error| format!("{name}: {error}"))?)
         } else if latest.storage() == Storage::Latest {
             return Err(format!("{name} keeps no history: a panel reading a window of it retains one; read its latest publication without dataset"));
-        } else { Read::from_event(latest.clone()).map_err(|error| format!("{name}: {error}"))? };
+        } else { Read::from_event(latest.clone()) };
     Ok((read, chosen.sealed))
 }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{json, Value as Json};
 use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::schema::{Axis, CodeBase, CodeMapping, Coordinate, Coordinates, DatasetSchema, Domain, ValidityContract, ValueSchema};
-use zlc_core::store::{DatasetStore, Placement, Snapshot};
+use zlc_core::store::Snapshot;
 use zlc_core::{DType, OwnedBuffer};
 
 use crate::configuration::error::{PlotError, Result};
@@ -191,14 +191,10 @@ pub fn fit_parameter_data(evaluation: &FitEvaluation, source: &Source) -> Result
         let value = ValueSchema::new(DType::F64, (!unit.is_empty()).then(|| Arc::from(unit.as_str())), Some(Arc::from(name.as_str())), ValidityContract::Value)
             .map_err(failure)?;
         let schema = DatasetSchema::new(repeat_domain.clone(), point_domain.clone(), cell.clone(), value).map_err(failure)?;
-        let block = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(permutation.iter().map(|index| column[*index]).collect::<Vec<f64>>()).into(),
+        let block = DataBlock::new(schema, OwnedBuffer::from_vec(permutation.iter().map(|index| column[*index]).collect::<Vec<f64>>()).into(),
                                    Validity::Mask(OwnedBuffer::from_vec(validity.clone())),
                                    Some(OwnedBuffer::from_vec(permutation.iter().map(|index| sigma[*index]).collect::<Vec<f64>>()))).map_err(failure)?;
-        let extent = [repeat_domain.size(), point_domain.size()];
-        let mut store = DatasetStore::new(schema);
-        let snapshot = store.commit(vec![Placement::new([0, 0], extent, block).map_err(failure)?]).map_err(failure)?
-            .with_window(window).map_err(failure)?;
-        outputs.insert(name.clone(), snapshot);
+        outputs.insert(name.clone(), Snapshot::whole(block).and_then(|snapshot| snapshot.with_window(window)).map_err(failure)?);
     }
     Ok((outputs, record_axis))
 }

@@ -37,9 +37,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zlc_core::AnyBuffer;
 use zlc_core::control::{Origin, SafeActions, public_instance};
+use zlc_core::dataset::DataBlock;
 use zlc_core::runtime::{Bundle, Declaration, DeliveryPolicy, Follower, FollowerTicket, Generation, GenerationId, HistoryLease, Input, Read, ReadKind,
     ReadMode, RunRecord, Runtime, RuntimeError, Start, Starting, Storage, Subscription};
 use zlc_core::schema::{DatasetSchema, DomainRole};
+use zlc_core::store::Snapshot;
 
 pub use blocks::{Lend, Registry};
 pub use descriptor::{Catalog, CommandDescriptor, FileParam, TypeDescriptor};
@@ -346,7 +348,30 @@ impl RunRequest {
     fn signals(&self) -> impl Iterator<Item = Arc<str>> + '_ { self.outputs.values().map(|signal| signal.as_str().into()) }
 }
 
-struct OutputState { signal: Arc<str>, schema: Arc<DatasetSchema>, finite: bool, chunk: Option<Arc<DatasetSchema>> }
+#[derive(Clone)]
+struct OutputState { signal: Arc<str>, schema: Arc<DatasetSchema>, storage: Storage, chunk: Option<Arc<DatasetSchema>> }
+
+impl OutputState {
+    /// The schema of the events of `entry`: the one last sent, else the one declared.
+    fn event_schema(&mut self, name: &str, entry: &Value) -> Result<Arc<DatasetSchema>, String> {
+        if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
+            self.chunk = Some(wire::schema_from_tree(tree).map_err(|error| format!("{name}: {error}"))?);
+        }
+        if self.storage == Storage::Finite && self.chunk.is_none() { return Err(format!("{name}: a finite event needs its chunk schema")); }
+        Ok(self.chunk.as_ref().unwrap_or(&self.schema).clone())
+    }
+
+    /// One event, as the Runtime takes it: of what is published whole each time, all of it.
+    fn input(&self, name: &str, ordinal: u64, data: Arc<DataBlock>, origin: Option<[usize; 2]>, shot_time: Option<f64>) -> Result<Input, String> {
+        let signal = self.signal.clone();
+        if self.storage != Storage::Snapshot { return Ok(Input::Event { signal, ordinal, data, origin, shot_time }); }
+        let rows = |schema: &DatasetSchema| [DomainRole::Repeat, DomainRole::Point].map(|role| schema.domain(role).size());
+        if origin.is_some_and(|origin| origin != [0, 0]) || rows(data.schema()) != rows(&self.schema) {
+            return Err(format!("{name}: its source publishes all of its dataset anew each time, and a part of what is made of that is not taken"));
+        }
+        Ok(Input::Dataset { signal, ordinal: Some(ordinal), snapshot: Snapshot::whole(data)? })
+    }
+}
 
 struct RunState {
     id: String,
@@ -383,6 +408,9 @@ struct Fed {
     /// The follower that hands over that signal's runs, and says how much of them the run has taken:
     /// a processor's, a core input's (a plugin takes from its own queue what it has yet to work on).
     follower: Option<FollowerTicket>,
+    /// Each thing it is given is a whole dataset in place of the one before (`Subscription::whole`), and
+    /// so is what it makes of it.
+    whole: bool,
     /// An exact input consumed by a core service, never encoded for Python.
     core_input: Option<Arc<Mutex<ExactInput>>>,
 }
@@ -500,19 +528,20 @@ struct Source { feed: Feed, generation: GenerationId, follower: FollowerTicket, 
 
 /// Its events as they come, or the whole datasets of a finite run that had sealed
 /// when it was asked for (v2's frozen processor evaluated the dataset as it finished).
-enum Feed { Live(Subscription), Whole(Vec<Read>) }
+enum Feed { Live(Subscription), Sealed(Vec<Read>) }
 
 impl Source {
     /// How a processor's run over it is fed.
     fn fed(&self, signal: Option<&str>) -> Fed {
-        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))), follower: Some(self.follower), core_input: None }
+        Fed { route: signal.map(|signal| (Arc::from(signal), Some(self.generation))), follower: Some(self.follower),
+            whole: matches!(&self.feed, Feed::Live(run) if run.whole()), core_input: None }
     }
 
     /// Whether it has anything to evaluate (None: not yet). A run that ended without an event has
     /// nothing; one that failed has its failure, which is its processor's to tell.
     fn begun(&self, timeout: Duration) -> Option<bool> {
         match &self.feed {
-            Feed::Whole(reads) => Some(!reads.is_empty()),
+            Feed::Sealed(reads) => Some(!reads.is_empty()),
             Feed::Live(run) => match run.ready(timeout) {
                 Ok(ready) => ready.then_some(true),
                 Err(RuntimeError::Sealed | RuntimeError::UnknownGeneration) => Some(false),
@@ -1735,28 +1764,30 @@ impl Inner {
         for output in params["outputs"].as_array().ok_or_else(|| CallError::new(ErrorKind::Invalid, "run.begin needs outputs"))? {
             let name = output["name"].as_str().ok_or_else(|| CallError::new(ErrorKind::Invalid, "an output needs a name"))?;
             let schema = wire::schema_from_tree(&output["schema"]).map_err(|error| CallError::new(ErrorKind::Invalid, format!("{name}: {error}")))?;
-            let finite = match output["storage"].as_str() {
-                Some("latest") => false, Some("finite") => true,
+            let storage = match output["storage"].as_str() {
+                Some("latest") => Storage::Latest, Some("finite") => Storage::Finite,
                 other => return Err(CallError::new(ErrorKind::Invalid, format!("{name}: unknown storage {other:?}"))),
             };
-            declarations.push((name.to_owned(), schema, finite));
+            declarations.push((name.to_owned(), schema, storage));
         }
         self.begin_outputs(params, declarations)
     }
 
     /// One declaration path for plugin-created and core-created schemas. Native
     /// services do not serialize a schema merely to decode it back in this process.
-    fn begin_outputs(&self, params: &Value, declarations: Vec<(String, Arc<DatasetSchema>, bool)>) -> Result<Value, CallError> {
+    fn begin_outputs(&self, params: &Value, declarations: Vec<(String, Arc<DatasetSchema>, Storage)>) -> Result<Value, CallError> {
         let instance = params["instance"].as_str().unwrap_or("").to_owned();
         let mut outputs = HashMap::new();
         let mut state = self.state.lock().unwrap();
         let display_name = state.names.get(&instance).cloned().unwrap_or_else(|| public_instance(&instance).to_owned());
         let run = Self::run_of(&mut state, params)?;
         if run.generation.is_some() { return Err(CallError::new(ErrorKind::Refused, "this run already declared its outputs")); }
-        let declarations = declarations.into_iter().map(|(name, schema, finite)| {
+        let whole = run.fed.whole;
+        let declarations = declarations.into_iter().map(|(name, schema, storage)| {
+            let storage = if whole { Storage::Snapshot } else { storage };
             let signal: Arc<str> = run.signals.get(&name).cloned().unwrap_or_else(|| format!("{}/{name}", public_instance(&instance))).into();
-            outputs.insert(name, OutputState { signal: signal.clone(), schema: schema.clone(), finite, chunk: None });
-            Declaration { signal, schema, storage: if finite { Storage::Finite } else { Storage::Latest } }
+            outputs.insert(name, OutputState { signal: signal.clone(), schema: schema.clone(), storage, chunk: None });
+            Declaration { signal, schema, storage }
         }).collect();
         // Scientific facts belong to the plugin; identity and the name at declaration belong to the host,
         // and the acquisition state to the core: plugin-authored `apparatus` is not authoritative.
@@ -1795,12 +1826,7 @@ impl Inner {
             for entry in params["inputs"].as_array().ok_or_else(|| invalid("run.commit needs inputs".into()))? {
                 let name = entry["output"].as_str().unwrap_or("");
                 let output = run.outputs.get_mut(name).ok_or_else(|| invalid(format!("{name} was not declared at run.begin")))?;
-                if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
-                    output.chunk = Some(wire::schema_from_tree(tree).map_err(|error| invalid(format!("{name}: {error}")))?);
-                }
-                let schema = if output.finite {
-                    output.chunk.clone().ok_or_else(|| invalid(format!("{name}: a finite event needs its chunk schema")))?
-                } else { output.chunk.clone().unwrap_or_else(|| output.schema.clone()) };
+                let schema = output.event_schema(name, entry).map_err(invalid)?;
                 let data = wire::decode_block(&entry["data"], schema, lends).map_err(|error| invalid(format!("{name}: {error}")))?;
                 let ordinal = entry["ordinal"].as_u64().ok_or_else(|| invalid(format!("{name}: an event needs its ordinal")))?;
                 let origin = match &entry["origin"] {
@@ -1813,7 +1839,7 @@ impl Inner {
                     value => Some(value.as_f64().ok_or_else(|| invalid(format!("{name}: a shot time is a number of seconds")))?),
                 };
                 names.insert(output.signal.clone(), name.to_owned());
-                inputs.push(Input::Event { signal: output.signal.clone(), ordinal, data, origin, shot_time });
+                inputs.push(output.input(name, ordinal, data, origin, shot_time).map_err(invalid)?);
             }
             (generation, inputs, parents)
         };
@@ -1863,19 +1889,14 @@ impl Inner {
             for entry in entries {
                 let name = entry["output"].as_str().unwrap_or("");
                 let output = run.outputs.get_mut(name).ok_or_else(|| invalid(format!("{name} was not declared at run.begin")))?;
-                if let Some(tree) = entry.get("schema").filter(|tree| !tree.is_null()) {
-                    output.chunk = Some(wire::schema_from_tree(tree).map_err(|error| invalid(format!("{name}: {error}")))?);
-                }
-                let schema = if output.finite {
-                    output.chunk.clone().ok_or_else(|| invalid(format!("{name}: a finite event needs its chunk schema")))?
-                } else { output.chunk.clone().unwrap_or_else(|| output.schema.clone()) };
+                let schema = output.event_schema(name, entry).map_err(invalid)?;
                 let blocks = wire::decode_events(&entry["data"], &schema, count, lends).map_err(|error| invalid(format!("{name}: {error}")))?;
-                outputs.push((name.to_owned(), output.signal.clone(), blocks));
+                outputs.push((name.to_owned(), output.clone(), blocks));
             }
             (generation, outputs)
         };
         let mut blocks: Vec<_> = outputs.iter().map(|(.., blocks)| blocks.iter()).collect();
-        let bundles: Vec<Bundle> = (0..count).map(|index| {
+        let bundles = (0..count).map(|index| {
             let mut metadata = serde_json::Map::new();
             // An event with nothing to record has no record.
             if let Some(record) = records.map(|records| &records[index]).filter(|record| record.as_object().is_some_and(|fields| !fields.is_empty())) {
@@ -1885,13 +1906,11 @@ impl Inner {
             if let Some(time) = time {
                 metadata.insert("shot_time_seconds".into(), Value::Object(outputs.iter().map(|(name, ..)| (name.clone(), json!(time))).collect()));
             }
-            let inputs = outputs.iter().zip(&mut blocks).map(|((_, signal, _), blocks)| Input::Event {
-                signal: signal.clone(), ordinal: ordinals.as_slice()[index], data: blocks.next().expect("one block per event").clone(),
-                origin: origins.as_ref().map(|origins| [origins.as_slice()[2 * index] as usize, origins.as_slice()[2 * index + 1] as usize]),
-                shot_time: time,
-            }).collect();
-            Bundle { inputs, metadata: Value::Object(metadata), parents: Vec::new() }
-        }).collect();
+            let origin = origins.as_ref().map(|origins| [origins.as_slice()[2 * index] as usize, origins.as_slice()[2 * index + 1] as usize]);
+            let inputs = outputs.iter().zip(&mut blocks).map(|((name, output, _), blocks)|
+                output.input(name, ordinals.as_slice()[index], blocks.next().expect("one block per event").clone(), origin, time)).collect::<Result<_, _>>()?;
+            Ok(Bundle { inputs, metadata: Value::Object(metadata), parents: Vec::new() })
+        }).collect::<Result<Vec<_>, String>>().map_err(invalid)?;
         let producer = format!("run.commit_events of {}", generation.owner());
         for bundle in &bundles { zlc_core::record_fields::admit(&producer, &bundle.metadata).map_err(invalid)?; }
         self.runtime.commit_events(&generation, &bundles)
@@ -1914,9 +1933,7 @@ impl Inner {
             .ok_or_else(|| invalid(format!("{signal} is not a Runtime signal")))?;
         let generation = description.generation.clone();
         let read = match params["mode"].as_str().unwrap_or("event") {
-            // A dataset publication (a Fit or ROI over a finite run) is its own event.
-            "event" => self.runtime.read_latest(&generation, signal).and_then(|event|
-                if event.data().is_none() && event.canonical().is_some() { Ok(Read::from_canonical(event)) } else { Read::from_event(event) }),
+            "event" => self.runtime.read_latest(&generation, signal).map(Read::from_event),
             "dataset" => self.runtime.read_views(&[(generation, signal.into(), None)]).remove(0),
             "window" => {
                 let width = params["width"].as_u64().filter(|width| *width > 0).ok_or_else(|| invalid("a window read needs a width".into()))? as usize;
@@ -2079,14 +2096,14 @@ impl Inner {
         let input = Arc::new(InputSpec { name: input["name"].as_str().unwrap_or("source").to_owned(), bundle });
         let mut following = Following { runs, standing: None, input };
         following.standing = following.next(Duration::ZERO).map_err(failed)?;
-        // Sealed, a finite run and a Snapshot (a saved Figure's dataset, one complete state) are one whole dataset.
+        // Sealed, a finite run is one whole dataset.
         if let Some(standing) = &mut following.standing {
             let members: Vec<_> = self.runtime.signals().into_iter()
                 .filter(|item| item.generation.id() == standing.generation && (bundle || item.signal.as_ref() == signal)).collect();
-            if members.iter().any(|item| item.signal.as_ref() == signal && item.sealed && (item.finite || !item.history_capable)) {
+            if members.iter().any(|item| item.signal.as_ref() == signal && item.sealed && item.finite) {
                 let views: Vec<_> = members.into_iter().filter(|item| item.published).map(|item| (item.generation, item.signal, None)).collect();
                 match self.runtime.read_views(&views).into_iter().collect() {
-                    Ok(reads) => standing.feed = Feed::Whole(reads),
+                    Ok(reads) => standing.feed = Feed::Sealed(reads),
                     // Gone this moment: what was kept of it says so after its events.
                     Err(RuntimeError::UnknownGeneration) => {}
                     Err(error) => return Err(failed(error)),
@@ -2277,7 +2294,7 @@ fn deliver(weak: &Weak<Inner>, instance: &str, run: &str, process: &PluginProces
     let mut to = Feeder { weak, process, instance, run, refs: RunRefs::default() };
     let events = match &source.feed {
         Feed::Live(events) => events,
-        Feed::Whole(reads) => { if reads.is_empty() || to.data(&source.input, reads) { to.send("sealed", json!({})); } return; }
+        Feed::Sealed(reads) => { if reads.is_empty() || to.data(&source.input, reads) { to.send("sealed", json!({})); } return; }
     };
     while to.host().is_some() {
         // A run ends after every event it had: with its seal, or with another in its place.
@@ -2490,6 +2507,25 @@ mod tests {
         assert!(!host.requests_pending("rf"));
         host.take_back("rf");
         host.shutdown();
+    }
+
+    #[test]
+    fn of_what_is_published_whole_each_time_no_part_is_taken() {
+        use zlc_core::schema::{Axis, Coordinates, Domain, ValidityContract, ValueSchema};
+        let one = Domain::new(vec![1], vec![], vec![]).unwrap();
+        let block = |points: usize| {
+            let axis = Axis::new("point".into(), "point".into(), "coordinate".into(), Coordinates::Index { origin: 0, len: points }, None, None, None, None).unwrap();
+            let schema = DatasetSchema::new(one.clone(), Domain::dense(vec![points], vec![axis]).unwrap(), one.clone(),
+                ValueSchema::new(zlc_core::DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+            DataBlock::new(schema, zlc_core::OwnedBuffer::from_vec(vec![0.0; points]).into(), zlc_core::dataset::Validity::Uniform(true), None).unwrap()
+        };
+        let output = OutputState { signal: "node/out".into(), schema: block(3).schema().clone(), storage: Storage::Snapshot, chunk: None };
+        for origin in [None, Some([0, 0])] {
+            assert!(matches!(output.input("out", 5, block(3), origin, None), Ok(Input::Dataset { ordinal: Some(5), snapshot, .. }) if snapshot.holes() == 0));
+        }
+        for (points, origin) in [(1, [0, 0]), (3, [0, 1])] {
+            assert!(output.input("out", 5, block(points), Some(origin), None).is_err_and(|error| error.contains("a part of")));
+        }
     }
 
     #[test]

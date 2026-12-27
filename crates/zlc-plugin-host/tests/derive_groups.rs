@@ -7,10 +7,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zlc_core::AnyBuffer;
+use zlc_core::{AnyBuffer, DType, OwnedBuffer};
 use zlc_core::control::{Origin, SafeActions};
-use zlc_core::runtime::{Front, Publication, Runtime, SignalDescription};
-use zlc_core::schema::DomainRole;
+use zlc_core::dataset::{DataBlock, Validity};
+use zlc_core::runtime::{Bundle, Declaration, Front, Input, Publication, Runtime, SignalDescription, Storage};
+use zlc_core::schema::{Axis, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
+use zlc_core::store::{DatasetStore, Placement};
 use zlc_plugin_host::{HostConfig, HostEvent, PluginHost, RunRequest};
 
 type Host = (PluginHost, Runtime, mpsc::Receiver<HostEvent>);
@@ -256,6 +258,41 @@ fn a_repeat_group_beside_a_kept_repeat_axis_closes_by_its_own_axis() {
         let want: Vec<f64> = order.iter().flat_map(|(r, s)| [0.1, 1.1].map(|p| r + s + p)).collect();
         close(&values, &want);
         close(&plane(&runtime, &format!("@logic/{node}_sealed/a")).0, &want);
+    }
+    host.shutdown();
+}
+
+/// What a panel makes of a run with a set number of shots is published whole each time, and holds what it held before:
+/// its groups are answered from each publication alone, and published whole too.
+#[test]
+fn groups_of_a_dataset_published_whole_again_are_answered_anew() {
+    let Some((host, runtime, _events)) = host() else { return };
+    let (source, made) = ("@logic/panel-1/roi_sites", "@logic/groups/a");
+    let axis = |name: &str, len: usize| Axis::new(name.into(), name.into(), name.into(), Coordinates::Index { origin: 0, len }, None, None, None, None).unwrap();
+    let schema = |repeats: usize| DatasetSchema::new(Domain::dense(vec![repeats], vec![axis("repeat", repeats)]).unwrap(), Domain::new(vec![1], vec![], vec![]).unwrap(),
+        Domain::dense(vec![2], vec![axis("site", 2)]).unwrap(), ValueSchema::new(DType::F64, None, None, ValidityContract::Value).unwrap()).unwrap();
+    let region = runtime.begin("panel-1", vec![Declaration { signal: source.into(), schema: schema(4), storage: Storage::Snapshot }], json!({})).unwrap();
+    let publish = |repeats: usize| {
+        let values = (0..repeats).flat_map(|repeat| [0.0, 0.5].map(|site| repeat as f64 * 10.0 + site)).collect::<Vec<_>>();
+        let block = DataBlock::new(schema(repeats), OwnedBuffer::from_vec(values).into(), Validity::Uniform(true), None).unwrap();
+        let snapshot = DatasetStore::new(schema(4)).commit(vec![Placement::new([0, 0], [repeats, 1], block).unwrap()]).unwrap();
+        runtime.commit(&region, &Bundle { inputs: vec![Input::Dataset { signal: source.into(), ordinal: Some(repeats as u64), snapshot }], metadata: json!({}), parents: vec![] }).unwrap();
+    };
+    let variables = json!([{"name": "a", "terms": [{"of": "roi_sites"}], "statistic": "mean", "over": ["repeat"], "by": "repeat", "every": 2}]);
+    publish(1);
+    host.open("groups", "derive", json!({}), json!({})).unwrap();
+    host.start_run("groups", request(json!({"variables": variables}), Some(source), &[("a", made)])).unwrap();
+    for (repeats, want) in [(1, [Some(0.0), Some(0.5), None, None]), (3, [Some(5.0), Some(5.5), Some(20.0), Some(20.5)]), (4, [Some(5.0), Some(5.5), Some(25.0), Some(25.5)])] {
+        if repeats > 1 { publish(repeats); }
+        let changes = runtime.watch_changes().unwrap();
+        let answered = || runtime.newest(made).is_some_and(|key| key.ordinal == Some(repeats as u64));
+        assert!(changes.wait_until(Instant::now() + Duration::from_secs(30), answered).unwrap(), "{repeats} repeats were not answered");
+        let run = runtime.signals().into_iter().find(|item| &*item.signal == made).unwrap().generation;
+        let latest = runtime.read_latest(&run, made).unwrap();
+        assert_eq!((latest.storage(), latest.canonical().unwrap().segment_count(), latest.canonical().unwrap().holes()), (Storage::Snapshot, 1, 0));
+        let block = latest.canonical().unwrap().segments().next().unwrap().data().clone();
+        let valid = match block.validity() { Validity::Uniform(valid) => vec![*valid; 4], Validity::Mask(mask) => mask.as_slice().to_vec() };
+        assert_eq!(floats(block.values()).into_iter().zip(valid).map(|(value, valid)| valid.then_some(value)).collect::<Vec<_>>(), want);
     }
     host.shutdown();
 }

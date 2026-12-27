@@ -64,7 +64,7 @@ fn parameter(runtime: &Runtime) -> Read {
     let per_site = schema(&subset, "kHz");
     let run = runtime.begin("rabi", vec![Declaration{signal:PARAMETER.into(), schema:per_site.clone(), storage:Storage::Latest}],
         json!({})).unwrap();
-    Read::from_event(publish(runtime, &run, PARAMETER, per_site, &subset, vec![parent])).unwrap()
+    Read::from_event(publish(runtime, &run, PARAMETER, per_site, &subset, vec![parent]))
 }
 
 struct Panel { document: FigureDocument<HostRead>, read: HostRead, id: u64 }

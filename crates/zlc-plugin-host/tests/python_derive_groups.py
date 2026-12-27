@@ -423,6 +423,28 @@ class Fit(unittest.TestCase):
         # Arithmetic has no rule for a sigma.
         self.assertTrue(np.isnan(live.planes['twice']['sigma']).all())
 
+    def test_a_dataset_published_whole_again_is_answered_from_it_alone(self):
+        # A region over a running scan: each publication is its dataset so far, and holds what the one before held.
+        rows = (*self.rows, *rows_of({'name': 'all', 'terms': [{'of': 'counts'}], 'statistic': 'mean', 'over': ['repeat', 'duration', 'Site0']}))
+        begin = lambda: DeriveProcessor(variables=rows, primary_output='counts')
+        following = begin()
+        following.bind_run(Context())
+        for ordinal, repeats in enumerate((1, 4, 6)):
+            sofar = self.valid & (np.arange(6)[:, None, None] < repeats)
+            delivery = {'counts': Value(self.schema, self.values, sofar, self.schema, (0, 0), ordinal)}
+            fresh = begin()
+            fresh.bind_run(Context())
+            (got,), (want,) = following.evaluate_inputs(delivery), fresh.evaluate_inputs(delivery)
+            self.assertEqual(set(got), set(published(rows)))
+            for name, output in got.items():
+                self.assertIsNone(output.ordinal, 'the source event is the one it is of')
+                self.assertIn(output.cell_origin, (None, (0, 0)))
+                self.assertEqual(output.snapshot.block.schema, output.canonical_schema or output.snapshot.block.schema)
+                np.testing.assert_array_equal(output.snapshot.materialize().block.values, want[name].snapshot.materialize().block.values)
+                np.testing.assert_array_equal(output.snapshot.expanded_validity(), want[name].snapshot.expanded_validity())
+            self.assertEqual(got['twice'].snapshot.expanded_validity().any(axis=(1, 2)).tolist(), [repeats > 0, repeats > 2, repeats > 4])
+        self.assertEqual(following.finish_inputs(), ())
+
     def test_a_fit_weighs_a_means_sigma_by_its_samples(self):
         """n - 1 where n samples made the mean, infinite where one did, by either route; arithmetic drops it."""
         valid = np.ones(self.schema.physical_shape, bool)

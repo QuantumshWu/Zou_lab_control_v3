@@ -21,8 +21,8 @@ pub struct PublicationKey {
     pub generation: GenerationId,
     pub signal: Arc<str>,
     pub revision: u64,
-    /// A sample index exists only for an actual acquisition event. Publishing
-    /// a finite prefix (including the empty prefix) does not invent a shot.
+    /// A sample index exists only for an actual acquisition event: a dataset
+    /// published whole may be of none.
     pub ordinal: Option<u64>,
 }
 
@@ -121,16 +121,13 @@ pub enum Input {
         /// these as its shot-time coordinate of the source index.
         shot_time: Option<f64>,
     },
-    /// Publish the store as it stands, without writing data or sampling an
-    /// ordinal. Dataset readers observe it; raw event readers do not.
-    FiniteSnapshot { signal: Arc<str> },
     /// A complete immutable dataset replaces a Snapshot output while keeping
     /// its real acquired placements. It is not an acquisition delta.
     Dataset { signal:Arc<str>, ordinal:Option<u64>, snapshot:Snapshot },
 }
 impl Input {
-    fn signal(&self) -> &Arc<str> {match self {Self::Event{signal,..}|Self::FiniteSnapshot{signal}|Self::Dataset{signal,..}=>signal}}
-    fn ordinal(&self) -> Option<u64> {match self {Self::Event{ordinal,..}=>Some(*ordinal),Self::FiniteSnapshot{..}=>None,Self::Dataset{ordinal,..}=>*ordinal}}
+    fn signal(&self) -> &Arc<str> {match self {Self::Event{signal,..}|Self::Dataset{signal,..}=>signal}}
+    fn ordinal(&self) -> Option<u64> {match self {Self::Event{ordinal,..}=>Some(*ordinal),Self::Dataset{ordinal,..}=>*ordinal}}
 }
 pub struct Bundle {
     pub inputs: Vec<Input>,
@@ -264,9 +261,9 @@ impl Read {
             ReadKind::Window(window)=>window.entries.last().expect("window has an anchor")};
         Self {_lineage:anchor.lineage.upgrade(),kind}
     }
-    pub fn from_event(event:Arc<Publication>) -> Result<Self> {
-        if event.data.is_none() {return Err(RuntimeError::NoData);}
-        Ok(Self::new(ReadKind::Event(event)))
+    /// What one publication says: its data, or the whole dataset it puts in place of the one before.
+    pub fn from_event(event:Arc<Publication>) -> Self {
+        Self::new(if event.data.is_some() {ReadKind::Event(event)} else {ReadKind::Canonical(event)})
     }
     pub fn from_canonical(event:Arc<Publication>) -> Self {Self::new(ReadKind::Canonical(event))}
     pub fn from_window(window:Arc<WindowRead>) -> Self {Self::new(ReadKind::Window(window))}
@@ -422,6 +419,9 @@ struct Signal {
     events: Vec<Arc<FiniteEvent>>,
 }
 impl Signal {
+    fn storage(&self) -> Storage {
+        if self.store.is_some() { Storage::Finite } else if self.history_capable { Storage::Latest } else { Storage::Snapshot }
+    }
     fn capacity(&self) -> usize { self.demands.values().copied().max().unwrap_or(0) }
     /// The finite run's committed events from its store, each with its own block and
     /// record (v2 replayed its commit chunks); the canonical layout is the run's now.
@@ -608,7 +608,7 @@ fn window_read_at(signal:&mut Signal,width:usize,anchor:&Arc<Publication>) -> Re
 }
 
 fn dataset_read(event:Arc<Publication>) -> Read {
-    if event.canonical.is_some() {Read::from_canonical(event)} else {Read::from_event(event).expect("noncanonical publication has data")}
+    if event.canonical.is_some() {Read::from_canonical(event)} else {Read::from_event(event)}
 }
 
 pub type EventIdentity=(GenerationId,u64);
@@ -971,6 +971,8 @@ struct Subscriber {
     /// Whose standing order it serves, when it was not asked for this one run alone.
     follower: Option<u64>,
     requests: Vec<ReadRequest>, policy: DeliveryPolicy,
+    /// What it reads are whole datasets, each in place of the one before (`Storage::Snapshot`).
+    whole: bool,
     queue: VecDeque<Arc<Delivery>>, bytes: u128, terminal: Option<RuntimeError>,
     blocks: HashMap<usize, (Arc<DataBlock>, usize)>,
     /// A Follow queue's first event's payload, which sizes its byte bound.
@@ -983,9 +985,13 @@ struct Subscriber {
 }
 impl Subscriber {
     fn new(run: &Run, follower: Option<u64>, requests: Vec<ReadRequest>, policy: DeliveryPolicy, changed: Arc<Condvar>) -> Self {
-        Self { generation: run.token.id, acquired: run.acquired, follower, requests, policy, queue: VecDeque::new(), bytes: 0, terminal: None,
+        let whole = requests.iter().all(|request| run.signals.get(&request.signal).is_some_and(|signal| signal.storage() == Storage::Snapshot));
+        Self { generation: run.token.id, acquired: run.acquired, follower, requests, policy, whole, queue: VecDeque::new(), bytes: 0, terminal: None,
             blocks: HashMap::new(), first: None, replay: VecDeque::new(), changed, in_hand: false }
     }
+
+    /// Of what waits the newest is all it is to take: it asked for no more, or there is no more.
+    fn takes_newest(&self) -> bool { self.whole || matches!(self.policy, DeliveryPolicy::Latest) }
 
     /// The events it has not finished: the one in hand and those behind it.
     fn owed(&self) -> usize { usize::from(self.in_hand) + self.replay.len() + self.queue.len() }
@@ -1034,7 +1040,7 @@ impl Subscriber {
     }
 
     fn account(&mut self, delivery: &Delivery, add: bool) {
-        if matches!(self.policy, DeliveryPolicy::Latest) { return; }
+        if self.takes_newest() { return; }
         for read in delivery.reads.iter() {
             match read.kind() {
                 ReadKind::Event(event) | ReadKind::Canonical(event) => self.account_publication(event, add),
@@ -1051,15 +1057,29 @@ impl Subscriber {
         self.blocks.clear(); self.bytes = 0;
     }
 
+    /// Let go of what waits and is said again by what came after it, signal by signal: a run may commit
+    /// its signals apart.
+    fn keep_newest(&mut self, garbage: &mut Vec<Arc<Delivery>>) {
+        let mut said = HashSet::new();
+        for waiting in [&mut self.queue, &mut self.replay] {
+            let mut kept = VecDeque::new();
+            while let Some(delivery) = waiting.pop_back() {
+                let anew = delivery.publications.iter().fold(false, |anew, publication| said.insert(publication.key.signal.clone()) || anew);
+                if anew { kept.push_front(delivery); } else { garbage.push(delivery); }
+            }
+            *waiting = kept;
+        }
+    }
+
     /// `ahead`: the events and bytes its follower's earlier runs hold, waiting for their turn
     /// too (`ahead_of`): what waits shares one bound.
     fn enqueue(&mut self, delivery: Arc<Delivery>, ahead: (usize, u128), garbage: &mut Vec<Arc<Delivery>>) -> Result<()> {
-        if matches!(self.policy, DeliveryPolicy::Latest) { self.clear_queue(garbage); }
         let before = self.bytes;
         self.account(&delivery, true);
         self.first.get_or_insert(self.bytes - before);
         self.queue.push_back(delivery);
         let bound = match self.policy {
+            _ if self.takes_newest() => { self.keep_newest(garbage); None }
             DeliveryPolicy::Latest => None,
             DeliveryPolicy::Exact { max_events, max_referenced_bytes } => Some((max_events, max_referenced_bytes as u128)),
             DeliveryPolicy::Follow => Some((FOLLOW_EVENTS, FOLLOW_BYTES.max(FOLLOW_FIRST_EVENTS * self.first.unwrap_or(0)))),
@@ -1094,7 +1114,7 @@ impl Subscriber {
             if matches!(start,Start::Replay) && request.mode == ReadMode::Event && signal.store.is_some() {
                 for event in signal.replay(run.token.id,&request.signal,&run.record) { replayed.entry(event.key.revision).or_default().push(event); }
             } else if !matches!(start,Start::Next) {
-                current.extend(signal.latest.iter().filter(|event|!matches!(request.mode,ReadMode::Event) || event.data.is_some()).cloned());
+                current.extend(signal.latest.iter().cloned());
             }
         }
         let result = (|| {
@@ -1139,11 +1159,11 @@ fn admit(state: &mut State, follower: u64, ticket: u64, run: &mut Run, start: St
     let mut subscriber = Subscriber::new(run, Some(follower), requests, following.policy, following.changed.clone());
     let attached = subscriber.attach(run, ticket, start, garbage);
     if let Err(error) = &attached { subscriber.terminal = Some(error.clone()); }
-    // One that takes only the newest is owed, of the runs that went by, the last one's last event.
-    if matches!(following.policy, DeliveryPolicy::Latest) {
-        let owed = |id: &u64| state.subscribers.get(id).is_some_and(|earlier| earlier.owed() > 0);
-        let last = following.waiting.iter().rev().copied().find(owed);
-        let passed: Vec<u64> = following.waiting.iter().copied().filter(|id| Some(*id) != last).collect();
+    // Where only the newest is taken, what is owed of the runs that went by is the last one's last event.
+    if subscriber.takes_newest() {
+        let last = following.waiting.iter().rev().copied().find(|id| state.subscribers.get(id).is_some_and(|earlier| earlier.owed() > 0));
+        let passed: Vec<u64> = following.waiting.iter().copied()
+            .filter(|id| Some(*id) != last && state.subscribers.get(id).is_some_and(Subscriber::takes_newest)).collect();
         for id in passed { detach(state, id, garbage); }
     }
     state.subscribers.insert(ticket, subscriber);
@@ -1174,7 +1194,7 @@ fn capture_reads(run: &mut Run, requests: &[ReadRequest], publications: &[Arc<Pu
     publications.iter().map(|event| {
         let request = requests.iter().find(|request| request.signal == event.key.signal).unwrap();
         match request.mode {
-            ReadMode::Event => Read::from_event(event.clone()),
+            ReadMode::Event => Ok(Read::from_event(event.clone())),
             ReadMode::Dataset => Ok(dataset_read(event.clone())),
             ReadMode::Window(width) => window_read(run.signals.get_mut(&request.signal).unwrap(),width).map(Read::from_window),
         }
@@ -1325,12 +1345,8 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
                 }
                 _ => return Err(RuntimeError::InvalidLayout("Only finite outputs require a Repeat/Point placement".into())),
             }},
-            Input::FiniteSnapshot {..} => {
-                if signal.store.is_none() {return Err(RuntimeError::InvalidLayout("A prefix publication requires a finite dataset store".into()));}
-                (None,None,None)
-            }
             Input::Dataset {snapshot,..} => {
-                if signal.store.is_some() || signal.history_capable {
+                if signal.storage() != Storage::Snapshot {
                     return Err(RuntimeError::InvalidLayout("Complete datasets require a Snapshot declaration".into()));
                 }
                 (None,None,Some(snapshot.with_schema(signal.schema.clone()).ok()
@@ -1348,11 +1364,9 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
         let signal = run.signals.get_mut(input.signal()).unwrap();
         // The same lock still protects the prevalidated stores. No
         // fallible sibling installation remains after preflight.
-        let canonical = snapshot.or_else(||signal.store.as_mut().map(|store|match placement {
-            Some(placement)=>store.commit(vec![placement]).expect("finite store preflight under Runtime lock"),
-            None=>store.snapshot(),
-        }));
-        if signal.store.is_some() && data.is_some() {
+        let canonical = snapshot.or_else(||signal.store.as_mut().zip(placement)
+            .map(|(store,placement)|store.commit(vec![placement]).expect("finite store preflight under Runtime lock")));
+        if signal.store.is_some() {
             signal.events.push(Arc::new(FiniteEvent {previous:signal.events.last().cloned(),
                 revision,ordinal:input.ordinal(),event:event.clone()}));
         }
@@ -1362,8 +1376,7 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
             key: PublicationKey { generation: generation.id, signal: input.signal().clone(), revision, ordinal: input.ordinal() },
             data, run: run.record.clone(), event: event.clone(), canonical, shot_time,
             events: signal.events.last().cloned(),
-            storage: if signal.store.is_some() { Storage::Finite }
-                else if signal.history_capable { Storage::Latest } else { Storage::Snapshot },
+            storage: signal.storage(),
             lineage:Weak::new(),
         });
     }
@@ -1410,19 +1423,16 @@ fn commit_checked(state: &mut State, generation: &Generation, bundle: &Bundle, n
     let derived = run.source().is_some_and(|source| source.guarded);
     if derived { run.answered = bundle.parents.first().map(|parent| parent.key.clone()); }
     let subscriber_ids = run.subscribers.clone();
-    let reads = publications.iter().cloned().map(|event|if event.data.is_some() {
-        Read::from_event(event).expect("actual event")
-    } else {Read::from_canonical(event)}).collect();
+    let reads = publications.iter().cloned().map(Read::from_event).collect();
     let committed = Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads });
     let State { runs, subscribers, followers, .. } = &mut *state;
     let run = runs.get_mut(&generation.id).unwrap();
     for ticket in subscriber_ids.iter() {
         let ahead = ahead_of(followers, subscribers, *ticket);
         let Some(subscriber) = subscribers.get_mut(ticket).filter(|s| s.terminal.is_none()) else { continue; };
-        if !newest && matches!(subscriber.policy, DeliveryPolicy::Latest) { continue; }
+        if !newest && subscriber.takes_newest() { continue; }
         let publications: Arc<[_]> = committed.publications.iter().filter(|p|
-            subscriber.requests.iter().any(|request| request.signal == p.key.signal
-                && (!matches!(request.mode,ReadMode::Event) || p.data.is_some()))).cloned().collect();
+            subscriber.requests.iter().any(|request| request.signal == p.key.signal)).cloned().collect();
         if publications.is_empty() { continue; }
         let result = capture_reads(run,&subscriber.requests,&publications).and_then(|reads|
             subscriber.enqueue(Arc::new(Delivery { generation: generation.id, revision: Some(revision), publications, reads }), ahead, &mut garbage.deliveries));
@@ -1825,9 +1835,10 @@ impl Runtime {
             let mut subscriber = Subscriber::new(run,None,unique,policy,Arc::new(Condvar::new()));
             subscriber.attach(run,ticket,start,&mut garbage)?;
             let has_demand = subscriber.requests.iter().any(|request| matches!(request.mode,ReadMode::Window(_)));
+            let whole = subscriber.whole;
             state.subscribers.insert(ticket,subscriber);
             if has_demand { notify_changes(&state); }
-            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket, generation: generation.id })
+            Ok(Subscription { inner: Arc::downgrade(&self.inner), ticket, generation: generation.id, whole })
         })();
         drop(garbage);
         result
@@ -2109,10 +2120,14 @@ fn wait_changed<'a>(state: MutexGuard<'a, State>, changed: &Condvar, deadline: I
 
 /// What one run commits, in order, until it ends: `Sealed` (or `UnknownGeneration`, a run that
 /// left unsealed) once all of it is taken.
-pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId }
+pub struct Subscription { inner: Weak<Inner>, ticket: u64, generation: GenerationId, whole: bool }
 impl Subscription {
     /// The run it is of.
     pub fn generation(&self) -> GenerationId { self.generation }
+
+    /// Whether each thing it hands over is a whole dataset, in place of the one before (`Storage::Snapshot`): of
+    /// those that wait only the newest is left, whatever policy was asked for.
+    pub fn whole(&self) -> bool { self.whole }
 
     /// The next delivery; None at the timeout, or at a wake of the follower that handed it over.
     pub fn next(&self, timeout: Duration) -> Result<Option<Arc<Delivery>>> { self.wait(timeout, Subscriber::take) }
@@ -2146,7 +2161,8 @@ impl Subscription {
 /// A signal's runs, one after another (`Runtime::follow`), each as the [`Subscription`] it was
 /// given when it began. The runs that begin while another is being read wait for their turn:
 /// nothing of them is missed, and nobody has to notice them in time. A follower that takes only
-/// the newest is kept, of the runs that went by, the last that had anything.
+/// the newest is kept, of the runs that went by, the last that had anything; and so is any, of
+/// those that publish whole datasets (`Subscription::whole`).
 pub struct Follower { inner: Weak<Inner>, ticket: u64 }
 /// Which [`Follower`]'s runs something is made of (`Runtime::begin_consuming`, `Runtime::begin_derived`).
 #[derive(Clone, Copy, Debug)]
@@ -2173,7 +2189,8 @@ impl Follower {
             if std::mem::take(&mut following.interrupted) { return Ok(None); }
             if let Some(ticket) = following.waiting.pop_front() {
                 following.taken = Some(ticket);
-                return Ok(Some(Subscription { inner: self.inner.clone(), ticket, generation: subscribers[&ticket].generation }));
+                let run = &subscribers[&ticket];
+                return Ok(Some(Subscription { inner: self.inner.clone(), ticket, generation: run.generation, whole: run.whole }));
             }
             let changed = following.changed.clone();
             match wait_changed(state, &changed, deadline) { Some(woken) => state = woken, None => return Ok(None) }
@@ -2295,7 +2312,7 @@ mod tests {
         let publication = plane.commit(&figure,&bundle(&sample,&["data"],0)).unwrap().publications[0].clone();
         assert!(publication.run().metadata.get(IMPORTED_LINEAGE).is_none());
         assert_eq!(saved.0.load(Ordering::Relaxed),0,"nothing asked for it while publishing");
-        let provenance = Read::from_event(publication).unwrap().provenance();
+        let provenance = Read::from_event(publication).provenance();
         assert_eq!(provenance["run"][IMPORTED_LINEAGE]["lineage"]["root"],Value::Null);
         assert_eq!(provenance["run"]["operation"],"figure-import");
         assert_eq!(saved.0.load(Ordering::Relaxed),1);
@@ -2336,7 +2353,7 @@ mod tests {
                 metadata:json!({"records":{"scan":{"actual_devices":{"rf":{"values":{"frequency":point},"units":{"frequency":"Hz"}}}}}}),
                 parents}).unwrap();
             if point == 2 { later_facts = Some((Arc::downgrade(delivery.publications[0].event()),Arc::downgrade(parent.event()))); }
-            assert!(Read::from_event(delivery.publications[0].clone()).unwrap().provenance().get("acquisition").is_none());
+            assert!(Read::from_event(delivery.publications[0].clone()).provenance().get("acquisition").is_none());
             if point == 0 {
                 let read = Read::from_canonical(delivery.publications[0].clone());
                 let provenance = read.provenance();
@@ -2356,7 +2373,6 @@ mod tests {
         }
         assert!(matches!(plane.commit(&scan,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:3,
             data:block(&sample,9),origin:Some([0,0]),shot_time:None}],metadata:json!({"bad":true}),parents:vec![]}),Err(RuntimeError::InvalidLayout(_))));
-        plane.commit(&scan,&Bundle {inputs:vec![Input::FiniteSnapshot {signal:"scan".into()}],metadata:json!({}),parents:vec![]}).unwrap();
         let complete = plane.read_views(&[(scan.clone(),"scan".into(),None)]).pop().unwrap().unwrap();
         assert_eq!(complete.provenance()["acquisition"],before["acquisition"]);
         plane.retire(&scan).unwrap(); plane.retire(&camera).unwrap();
@@ -2739,48 +2755,24 @@ mod tests {
         assert!(matches!(first.next(Duration::ZERO),Err(RuntimeError::Sealed)));
         assert!(matches!(second.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:2,referenced_bytes:36})));
 
-        // Declared, zero-sample finite data is a real canonical prefix, not
-        // a dense invalid shot. Raw event consumers must not receive it.
+        // An invalid sample is an acquired one, and a read of its dataset outlives its run.
         let plane=Runtime::new();
-        let declared=plane.begin("empty",vec![Declaration {signal:"scan".into(),schema:full,storage:Storage::Finite}],json!({})).unwrap();
+        let declared=plane.begin("scan",vec![Declaration {signal:"scan".into(),schema:full,storage:Storage::Finite}],json!({})).unwrap();
         let declared_schema=plane.schema(&declared,"scan").unwrap();
-        let datasets=plane.subscribe_reads(&declared,vec![ReadRequest {signal:"scan".into(),mode:ReadMode::Dataset}],
-            DeliveryPolicy::Exact {max_events:8,max_referenced_bytes:128},Start::Next).unwrap();
-        let events=plane.subscribe(&declared,vec!["scan".into()],DeliveryPolicy::Exact {max_events:8,max_referenced_bytes:128},Start::Next).unwrap();
-        let prefix_bundle=Bundle {inputs:vec![Input::FiniteSnapshot {signal:"scan".into()}],metadata:json!({}),parents:vec![]};
-        let empty=plane.commit(&declared,&prefix_bundle).unwrap();
-        assert!(empty.publications[0].data().is_none());
-        assert_eq!(empty.publications[0].key.ordinal,None);
-        let prefix=empty.publications[0].canonical().unwrap();
-        assert_eq!((prefix.segment_count(),prefix.written_cells(),prefix.holes()),(0,0,3));
-        assert!(matches!(Read::from_event(empty.publications[0].clone()),Err(RuntimeError::NoData)));
-        assert!(events.next(Duration::ZERO).unwrap().is_none());
-        let late_raw=plane.subscribe(&declared,vec!["scan".into()],DeliveryPolicy::Latest,Start::Current).unwrap();
-        assert!(late_raw.next(Duration::ZERO).unwrap().is_none());
-        let frozen_empty=datasets.next(Duration::ZERO).unwrap().unwrap();
-        assert!(matches!(frozen_empty.reads[0].kind(),ReadKind::Canonical(_)));
         let invalid=DataBlock::new(schema.clone(),OwnedBuffer::from_vec(vec![1u16;6]).into(),Validity::Uniform(false),None).unwrap();
-        let actual=plane.commit(&declared,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:0,
+        plane.commit(&declared,&Bundle {inputs:vec![Input::Event {signal:"scan".into(),ordinal:0,
             data:invalid,origin:Some([0,0]),shot_time:None}],metadata:json!({}),parents:vec![]}).unwrap();
-        assert_eq!(actual.publications[0].key.ordinal,Some(0));
-        assert_eq!(actual.publications[0].canonical().unwrap().written_cells(),1);
-        assert_eq!(events.next(Duration::ZERO).unwrap().unwrap().publications[0].key.ordinal,Some(0));
-        plane.commit(&declared,&prefix_bundle).unwrap();
-        assert!(events.next(Duration::ZERO).unwrap().is_none());
-        plane.seal(&declared,json!({})).unwrap();
         let held=plane.read_views(&[(declared.clone(),"scan".into(),None)]).pop().unwrap().unwrap();
-        assert_eq!(held.anchor().canonical().unwrap().written_cells(),1);
         plane.retire(&declared).unwrap();
         assert_eq!(held.anchor().canonical().unwrap().written_cells(),1);
-        assert_eq!(frozen_empty.reads[0].anchor().canonical().unwrap().written_cells(),0);
 
         // The same complete-Dataset input atomically carries a partial image
         // and its empty companion without pretending either is a new shot.
         let replacement=plane.begin("snapshot",["image","status"].into_iter().map(|signal|Declaration {
             signal:signal.into(),schema:declared_schema.clone(),storage:Storage::Snapshot}).collect(),json!({})).unwrap();
-        let event_reader=plane.subscribe(&replacement,vec!["image".into(),"status".into()],DeliveryPolicy::Latest,Start::Next).unwrap();
+        let events=plane.subscribe(&replacement,vec!["image".into(),"status".into()],DeliveryPolicy::Exact {max_events:1,max_referenced_bytes:12},Start::Next).unwrap();
         let data=held.anchor().canonical().unwrap().clone().with_window(Some((-3,0))).unwrap();
-        let zero=frozen_empty.reads[0].anchor().canonical().unwrap().clone();
+        let zero=DatasetStore::new(declared_schema.clone()).snapshot();
         let publish=|image:Snapshot,status:Snapshot|plane.commit(&replacement,&Bundle {inputs:vec![
             Input::Dataset {signal:"image".into(),ordinal:None,snapshot:image},
             Input::Dataset {signal:"status".into(),ordinal:None,snapshot:status}],metadata:json!({}),parents:vec![]});
@@ -2788,21 +2780,54 @@ mod tests {
         assert!(replaced.publications.iter().all(|value|value.data().is_none() && value.key.ordinal.is_none()));
         assert!(Arc::ptr_eq(replaced.publications[0].event(),replaced.publications[1].event()));
         assert_eq!(replaced.publications[0].canonical().unwrap().window(),Some((-3,0)));
-        assert!(event_reader.next(Duration::ZERO).unwrap().is_none());
+        let event=events.next(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(event.reads.iter().map(|read|(read.key(),read.is_complete_dataset())).collect::<Vec<_>>(),
+            replaced.publications.iter().map(|value|(value.key(),true)).collect::<Vec<_>>());
         assert_eq!(plane.read_latest(&replacement,"image").unwrap().canonical().unwrap().written_cells(),1);
         publish(zero.clone(),data).unwrap();
         assert_eq!(plane.read_latest(&replacement,"image").unwrap().canonical().unwrap().written_cells(),0);
         let invalid=DatasetStore::new(schema.clone()).snapshot();
         assert!(matches!(publish(zero.clone(),invalid),Err(RuntimeError::SchemaChanged(_))));
         assert_eq!(plane.read_latest(&replacement,"status").unwrap().canonical().unwrap().written_cells(),1);
-        let bounded=plane.subscribe_reads(&replacement,vec![ReadRequest {signal:"image".into(),mode:ReadMode::Dataset}],
-            DeliveryPolicy::Exact {max_events:4,max_referenced_bytes:24},Start::Next).unwrap();
-        for value in 0..3 {
-            let mut store=DatasetStore::new(declared_schema.clone());
-            let data=store.commit(vec![Placement::new([0,0],[1,1],block(&schema,value)).unwrap()]).unwrap();
-            publish(data,zero.clone()).unwrap();
+    }
+
+    /// Of datasets published whole the newest is all there is to take, whatever was asked for: of those of one run, and
+    /// of the runs that wait for their turn. A run of events among them is kept as it was asked for.
+    #[test]
+    fn of_whole_datasets_only_the_newest_waits() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let follower=plane.follow("image",false,ReadMode::Event,DeliveryPolicy::Follow,Start::Next).unwrap();
+        for (storage,values) in [(Storage::Snapshot,1..3),(Storage::Latest,3..5),(Storage::Snapshot,5..7),(Storage::Snapshot,7..8),(Storage::Snapshot,8..11),(Storage::Snapshot,0..0)] {
+            let run=plane.begin("of",vec![Declaration {signal:"image".into(),schema:schema.clone(),storage}],json!({})).unwrap();
+            for value in values {
+                let mut said=bundle(&schema,&["image"],value);
+                if storage==Storage::Snapshot {
+                    let snapshot=Snapshot::whole(block(&schema,value as u16)).unwrap();
+                    said.inputs=vec![Input::Dataset {signal:"image".into(),ordinal:Some(value),snapshot}];
+                }
+                plane.commit(&run,&said).unwrap();
+            }
+            plane.seal(&run,json!({})).unwrap();
         }
-        assert!(matches!(bounded.next(Duration::ZERO),Err(RuntimeError::SubscriptionOverflow {events:3,referenced_bytes:36})));
+        let mut taken=vec![];
+        while let Some(run)=follower.next(Duration::ZERO).unwrap() {
+            let mut of_it=vec![];
+            while let Ok(Some(delivery))=run.next(Duration::ZERO) {of_it.push(delivery.reads[0].key().ordinal.unwrap());}
+            taken.push((run.whole(),of_it));
+        }
+        assert_eq!(taken,[(false,vec![3,4]),(true,vec![10]),(true,vec![])]);
+    }
+
+    /// Who takes only the newest has the newest of each signal, though its run commits them apart.
+    #[test]
+    fn the_newest_of_each_signal_waits_though_they_are_committed_apart() {
+        let (plane,schema)=(Runtime::new(),schema());
+        let run=plane.begin("of",["a","b"].map(|signal|Declaration {signal:signal.into(),schema:schema.clone(),storage:Storage::Latest}).into(),json!({})).unwrap();
+        let latest=plane.subscribe(&run,vec!["a".into(),"b".into()],DeliveryPolicy::Latest,Start::Next).unwrap();
+        for (ordinal,signals) in [&["a","b"][..],&["a"],&["b"],&["a"],&["a"]].into_iter().enumerate() {plane.commit(&run,&bundle(&schema,signals,ordinal as u64)).unwrap();}
+        let waiting:Vec<_>=std::iter::from_fn(||latest.next(Duration::ZERO).unwrap()).map(|delivery|
+            delivery.publications.iter().map(|event|(event.key().signal.to_string(),event.key().ordinal.unwrap())).collect::<Vec<_>>()).collect();
+        assert_eq!(waiting,[[("b".to_owned(),2)],[("a".to_owned(),4)]]);
     }
 
     #[test]

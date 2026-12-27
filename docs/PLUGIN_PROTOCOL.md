@@ -614,11 +614,17 @@ with the anchor as parent and its ordinal, and only then answers, so the next
 delivery waits (v2's follow processor). After the last event of its source's run,
 `kind: "sealed"` completes the run (it fails if nothing was delivered) and
 `"retired"` stops it (that run was taken away: replaced by another, or withdrawn);
-`"failed"` fails it with the core's reason. A finite source that has sealed, or a
-sealed Snapshot (a saved Figure's dataset in a Figure Viewer), is
+`"failed"` fails it with the core's reason. A finite source that has sealed is
 delivered whole, once, then `sealed` (v2's frozen processor): each member is its
 run's complete dataset (`segments` as placed), its own `canonical_schema` with
 `cell_origin` (0, 0); a sealed live source delivers its current event.
+
+A source may publish its whole dataset anew each time (`Storage::Snapshot`): what a
+panel's area or fit makes of a finite run does, and a saved Figure's data, once. Each
+publication is one delivery, in that same form, and of those that wait their turn the
+newest alone is left. What a run makes of such a source is published so too, whatever
+`storage` its outputs declare: each of its events is all of the output, and an event
+with a part of it is refused.
 
 A node of another kind started with a source signal over an exact dataset input
 with `consumer: "plugin"` follows it the same way for as long as it runs, from the

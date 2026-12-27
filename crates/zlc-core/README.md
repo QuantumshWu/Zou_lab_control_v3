@@ -94,6 +94,8 @@ control work without consuming or reordering one of those deliveries.
 `Storage::Snapshot` declares a replacement result whose input records are already
 inside its dataset (for example, a parameter table fitted over a retained window).
 It remains a latest immutable value but does not admit another indexed history.
+Each publication is an event like any other and holds all there is, so of those that
+wait for a subscriber, or for their run's turn with a follower, the newest alone is kept.
 `history_capable` exposes this producer contract; panels need not infer storage
 semantics from plot kinds or special axis names.
 

@@ -50,7 +50,7 @@ impl ExactInput {
         let over = match self.current.as_ref().map(|source| &source.feed) {
             None => return Ok(Step::Nothing),
             // It had ended before this run began: the world before it.
-            Some(Feed::Whole(_)) => "the source run had already ended",
+            Some(Feed::Sealed(_)) => "the source run had already ended",
             Some(Feed::Live(run)) => match run.next(wait) {
                 Ok(Some(delivery)) => return Ok(Step::Event(delivery)),
                 Ok(None) => return Ok(Step::Nothing),

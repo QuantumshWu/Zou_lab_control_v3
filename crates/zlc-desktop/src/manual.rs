@@ -13,7 +13,7 @@ use zlc_core::dataset::{DataBlock, Validity};
 use zlc_core::pyfmt;
 use zlc_core::restrict::Source;
 use zlc_core::schema::{Axis, CodeBase, CodeMapping, Coordinate, Coordinates, DatasetSchema, Domain, DomainRole, ValidityContract, ValueSchema};
-use zlc_core::store::{DatasetStore, Placement, Snapshot};
+use zlc_core::store::Snapshot;
 use zlc_core::{AnyBuffer, Complex128, Complex64, DType, F16, OwnedBuffer};
 
 type Result<T> = std::result::Result<T, String>;
@@ -593,8 +593,7 @@ impl Draft {
             Coordinates::Numeric(OwnedBuffer::from_vec((0..count as i64).collect::<Vec<i64>>()).into()), None, None, None, None)?;
         let schema = DatasetSchema::new(mapped_domain(&[repeat])?, mapped_domain(&[x])?, Domain::dense(vec![1], vec![scalar_axis()])?,
             ValueSchema::new(DType::F64, None, None, ValidityContract::Value)?)?;
-        let block = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![0.0_f64; count]).into(), Validity::Uniform(true), None)?;
-        let snapshot = DatasetStore::new(schema).commit(vec![Placement::new([0, 0], [1, count], block)?])?;
+        let snapshot = Snapshot::whole(DataBlock::new(schema, OwnedBuffer::from_vec(vec![0.0_f64; count]).into(), Validity::Uniform(true), None)?)?;
         let name = format!("Manual data {serial}");
         Self::from_snapshot(&snapshot, serial, &name, "New manual Dataset".into(), None, String::new(), None, None)
     }
@@ -1164,8 +1163,7 @@ impl Draft {
         };
         let validity = if mask.iter().all(|flag| *flag) { Validity::Uniform(true) } else if !mask.iter().any(|flag| *flag) { Validity::Uniform(false) }
             else { Validity::Mask(OwnedBuffer::from_vec(mask)) };
-        let block = DataBlock::new(schema.clone(), values.buffer(), validity, sigma.map(OwnedBuffer::from_vec))?;
-        Ok((DatasetStore::new(schema).commit(vec![Placement::new([0, 0], [repeats, points], block)?])?, zeroed))
+        Ok((Snapshot::whole(DataBlock::new(schema, values.buffer(), validity, sigma.map(OwnedBuffer::from_vec))?)?, zeroed))
     }
 
     /// `_apply_data_draft`, the part that is the copy's: what to publish and where it shows.
@@ -1433,8 +1431,7 @@ mod tests {
         let schema = DatasetSchema::new(mapped_domain(&[axis("repeat", "repeat", 1)]).unwrap(), Domain::new(vec![1], vec![], vec![]).unwrap(),
             Domain::dense(vec![2, 3], vec![axis("y", "spatial-y", 2), axis("x", "spatial-x", 3)]).unwrap(),
             ValueSchema::new(DType::F64, None, Some("site_map".into()), ValidityContract::Value).unwrap()).unwrap();
-        let block = DataBlock::new(schema.clone(), OwnedBuffer::from_vec(vec![1.5, 2.0, 3.0, 4.0, 5.0, 6.25]).into(), Validity::Uniform(true), None).unwrap();
-        DatasetStore::new(schema).commit(vec![Placement::new([0, 0], [1, 1], block).unwrap()]).unwrap()
+        Snapshot::whole(DataBlock::new(schema, OwnedBuffer::from_vec(vec![1.5, 2.0, 3.0, 4.0, 5.0, 6.25]).into(), Validity::Uniform(true), None).unwrap()).unwrap()
     }
 
     fn cells(projection: &Value) -> Vec<Vec<String>> {
