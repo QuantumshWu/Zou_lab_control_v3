@@ -408,7 +408,7 @@ PLUGIN_PROTOCOL §8).
 ### 4.1 Queries (`read`, answered without the work queue)
 | Command | Parameters | Result |
 |---|---|---|
-| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form`; the sections named; with neither, a line for each thing |
+| `get_state` | `node?`, `device?`, `panel?`, `sections?` | §3: the rows named, each whole with its `form` (a node's once its editor is made of its draft); the sections named; with neither, a line for each thing |
 | `list_signals` | `signal?` | `{signals}`: each one's name, shape, unit, whether it has data and whether its run is over; the one named, whole (its axes, its newest publication, how many are kept) |
 | `list_plugins` | `type_id?` | `{types, errors}`: every type and what it is for; the one named, whole (its settings, inputs, outputs, device needs, commands: PLUGIN_PROTOCOL §2) |
 | `get_device_log` | `device`, `lines?` (≤2000) | the instance's stderr ring |

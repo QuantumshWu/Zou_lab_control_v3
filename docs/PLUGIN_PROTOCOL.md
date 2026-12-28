@@ -139,10 +139,12 @@ Every node also answers `admit(values, resources, artifacts)` (the SDK, v2
 validator, the type's `admit_resources`, and each artifact file decoded; its answers,
 like any draft query whose own code fails, are the draft's issues and Start waits for it
 (a query its host did not get answered is asked again, section 7).
-`editor_facts(values, resources, devices, source)` answers the model of a node's own
+`editor_facts(values, resources, devices, source, bundle, artifacts)` answers the model of a node's own
 editor, `{editor: kind, manages: [field, ...], ...}`: the UI's editor of that kind
 draws it in place of the fields it manages and writes them back with `edit_node`; it
 holds no rule of the node's (the model says what is offered, derived, kept or wrong).
+It is only shown, so no check and no Start waits for it: one whose code fails is said
+where the editor stands (`editor_facts_error`) and is no issue of the draft.
 `source` is the node's source frames `[axis_name | null, [labels...]]` or null.
 Kinds: `scan_plan` (seamless scan, `scan/editor.py`: `ports [{port, label, unit, lo,
 hi, current, grid {step, ties, whole} | null, display_unit, group, leaf, units, families, limits, currents}]` --
@@ -174,7 +176,8 @@ A node's page draws the newest answers it has, never an empty draft: a node just
 added draws `node.answers` (the SDK answers each draft query for the type's default
 draft, no devices, files or source, while it describes the type; one that cannot is
 left out), and a draft just edited draws the answers of the one before it until its
-own land. Only a Start waits for the draft's own answers (`Checking the draft…`).
+own land. Only a Start waits for the draft's own answers (`Checking the draft…`), and
+`get_state {node}` for its editor's.
 
 **Physical resources.** A device type's `resources` are templates over a row's
 parameters, as `identity` is (`serial:{port}`, `visa:{resource}`; SDK
@@ -331,7 +334,9 @@ mismatch at `hello` fails the instance, a newer minor only adds fields/ops.
 Execution inside a plugin process: every request for one instance runs on that
 instance's **lane**, one thread, in arrival order (vendor SDK thread affinity,
 no reentrancy into a driver). `ping` and the events (`release`, `run.stop`) are
-handled by the reader thread and never wait for the lane. A node's `execute` runs on its own
+handled by the reader thread and never wait for the lane. What is only shown of a node
+(`editor_facts`, `estimate_run`) reads the devices, as slow as they are: each is answered on a
+thread of its own, and nothing else asked of the node waits for it. A node's `execute` runs on its own
 run thread, so `query`, `run.stop` and device-call replies stay responsive while
 a run is in progress. Long operations take bounded timeouts and check
 `ctx.cancel_requested()` (v2's rule: a blocking read is interrupted between reads).
