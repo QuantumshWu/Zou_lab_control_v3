@@ -150,6 +150,10 @@ else: raise AssertionError("conversion bypassed native service")
         self.assertTrue(np.isneginf(dbm[0])); self.assertEqual(dbm[1], 0.); self.assertTrue(np.isnan(dbm[2]))
         self.assertEqual(DEFAULT_UNITS.convert_decimal(Decimal("0.1799999999997"), "Vpp", "mVpp"), Decimal("179.9999999997"))
         self.assertEqual(DEFAULT_UNITS.convert_decimal(Decimal("0.1"), "ns", "s"), Decimal("1e-10"))
+        with mock.patch.object(DEFAULT_UNITS, "_call", side_effect=AssertionError("asked")):  # a unit into itself is no question
+            self.assertEqual(DEFAULT_UNITS.convert_decimal("0.1", "Vpp", "Vpp"), Decimal("0.1"))
+            with self.assertRaises(UnitError):
+                DEFAULT_UNITS.convert_decimal(float("nan"), "Vpp", "Vpp")
         self.assertEqual(parse_quantity("0.1 ns", "s"), 1e-10)
         self.assertEqual(parse_quantity("5m", "s"), .005)
         self.assertEqual(parse_quantity("2G", "Hz"), 2e9)

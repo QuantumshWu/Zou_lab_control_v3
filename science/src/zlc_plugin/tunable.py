@@ -155,9 +155,11 @@ def reports_settings(device: Any) -> bool:
 def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float | None = None) -> Any:
     """The device's settings at acquisition (PROTOCOL §5), never a device command.
 
-    A device whose state is more than its knobs answers for itself (its own
+    What a run records of a device is the device's to say (its own
     ``snapshot()``; one that takes ``within``, the seconds it may take, answers
-    from what it last read where reading takes longer); a tunable one answers what the ``values`` op does, its
+    from what it last read where reading takes longer): what matters of the
+    instrument, not every knob, least of all what this program holds beside it.
+    A tunable one that says nothing answers what the ``values`` op does, all of its
     quartet's reads, and the unit each is in (a number is never recorded
     without what it counts); any other does not report its settings (None).
     ``units`` (field -> spelling) are the ones the operator keeps for some

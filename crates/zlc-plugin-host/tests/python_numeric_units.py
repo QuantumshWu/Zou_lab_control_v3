@@ -55,6 +55,13 @@ class NumericUnits(unittest.TestCase):
         self.assertEqual(tune_in_unit(device, 'frequency', 180, 'MHz'), 179.9999999997)
         self.assertEqual(read_tunable_in_unit(device, 'frequency', 'MHz').metadata.step, 1.2345678901234566e-7)
 
+    def test_a_reading_is_a_finite_float_whatever_number_the_driver_gave(self):
+        self.assertIs(type(field(current=1000).current), float)
+        self.assertIsNone(field(current=None).current)
+        self.assertEqual(field(current=3e8).current, 3e8)  # past what may be commanded: shown as it is
+        with self.assertRaisesRegex(ValueError, 'Frequency must be finite'):
+            field(current=float('nan'))
+
     def test_nonlinear_display_has_no_constant_step_and_does_not_convert_zero(self):
         entry = TunableField(AuthoringField('power', 'float', 'Power', 1.0,
             minimum=0.1, maximum=100.0, step=0.1, unit='mW'), 1.0, True, ('power',))
@@ -212,7 +219,7 @@ class KeptUnits(unittest.TestCase):
         self.assertEqual((kept['values']['frequency'], kept['units']['frequency']), (3.0, 'dBm'), 'a reading the unit cannot say keeps its own')
 
     def test_a_device_port_is_named_by_the_device_and_offered_in_its_kept_unit(self):
-        from zlc_atom.nodes.scan.editor import _port, _Spellings
+        from zlc_atom.nodes.scan.editor import _port, _spelled
         from zlc_atom.nodes.scan.plan import scan_ports_for_devices
         device = self.Tunable()
         device.role, device.units = 'Trap RF', {'frequency': 'MHz'}
@@ -220,7 +227,7 @@ class KeptUnits(unittest.TestCase):
         self.assertEqual((port.port, port.label, port.unit, port.current), ('device:rf:frequency', 'Trap RF · Frequency', 'MHz', 1.001))
         (planned,) = scan_ports_for_devices({'rf': device}, units={'device:rf:frequency': 'kHz'})
         self.assertEqual(planned.unit, 'kHz', "the plan's own axis unit comes first")
-        shown = _port(port, _Spellings({'rf': device}))
+        shown = _port(port, _spelled([port], {'rf': device})[port.port])
         self.assertEqual((shown['group'], shown['leaf']), ('Trap RF', 'frequency'))
         device.units = {}
         (own,) = scan_ports_for_devices({'rf': device})

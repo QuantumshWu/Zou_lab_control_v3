@@ -581,8 +581,10 @@ class UnitRegistry:
         if number is None or not number.is_finite():
             raise UnitError("unit conversion requires a finite scalar")
         with self._lock:
-            return Decimal(self._call("units.decimal", value=str(number),
-                source=_unit_tree(self.resolve(source)), target=_unit_tree(self.resolve(target))))
+            source, target = self.resolve(source), self.resolve(target)
+            if source == target:
+                return number
+            return Decimal(self._call("units.decimal", value=str(number), source=_unit_tree(source), target=_unit_tree(target)))
 
     def inverse_for(self, unit: UnitLike) -> Unit | None:
         with self._lock:

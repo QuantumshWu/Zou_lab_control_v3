@@ -198,6 +198,12 @@ def _resolved(asked: float, unit: str) -> float:
     return 0.1 if unit == _DBM else max(1e-3, 0.01 * abs(asked))
 
 
+def _shifted(values: Sequence[float], source: str, target: str) -> list[float]:
+    """The numbers in another prefix of their unit."""
+
+    return [float(DEFAULT_UNITS.convert_decimal(value, source, target)) for value in values]
+
+
 class ScpiGeneratorRfSource(RfSourceBase):
     """One SCPI function generator; a concrete driver states what its series spells its own way."""
 
@@ -577,30 +583,31 @@ class ScpiGeneratorRfSource(RfSourceBase):
             )
 
     def _convert_amplitude(self, channel: str, value: float, source: str, target: str) -> float:
+        return self._convert_amplitudes(channel, (value,), source, target)[0]
+
+    def _convert_amplitudes(self, channel: str, values: Sequence[float], source: str, target: str) -> list[float]:
         """Convert with the channel's load/waveform; prefixes never visit dBm."""
         source_native, target_native = self._native_unit(source), self._native_unit(target)
         if source == target:
-            return float(value)
+            return [float(value) for value in values]
         source_family, _ = DEFAULT_UNITS.family_and_prefix(source)
         target_family, _ = DEFAULT_UNITS.family_and_prefix(target)
         if source_family == target_family:
-            return float(DEFAULT_UNITS.convert_decimal(value, source, target))
+            return _shifted(values, source, target)
         if source_native is None:
-            dbm = float(DEFAULT_UNITS.convert(value, source, "dBm"))
-            return self._convert_amplitude(channel, dbm, "dBm", target)
+            return self._convert_amplitudes(channel, DEFAULT_UNITS.convert(values, source, "dBm").tolist(), "dBm", target)
         if target_native is None:
-            dbm = self._convert_amplitude(channel, value, source, "dBm")
-            return float(DEFAULT_UNITS.convert(dbm, "dBm", target))
-        raw = float(DEFAULT_UNITS.convert_decimal(value, source, _SYMBOLS[source_native]))
+            return DEFAULT_UNITS.convert(self._convert_amplitudes(channel, values, source, "dBm"), "dBm", target).tolist()
+        raw = _shifted(values, source, _SYMBOLS[source_native])
         if source_native == _DBM:
-            raw = self._volts_from_dbm(channel, raw, target_native)
+            raw = [self._volts_from_dbm(channel, value, target_native) for value in raw]
         elif target_native == _DBM:
-            raw = self._dbm_from_volts(channel, raw, source_native)
+            raw = [self._dbm_from_volts(channel, value, source_native) for value in raw]
         elif source_native == _VPP:
-            raw /= self._vpp_per_vrms(channel)
+            raw = [value / self._vpp_per_vrms(channel) for value in raw]
         else:
-            raw *= self._vpp_per_vrms(channel)
-        return float(DEFAULT_UNITS.convert_decimal(raw, _SYMBOLS[target_native], target))
+            raw = [value * self._vpp_per_vrms(channel) for value in raw]
+        return _shifted(raw, _SYMBOLS[target_native], target)
 
     def convert_tunable_value(
         self, name: str, value: float | tuple | list, source_unit: str, target_unit: str
@@ -610,12 +617,14 @@ class ScpiGeneratorRfSource(RfSourceBase):
         if routed is None and str(name) not in {field[0] for field in WINDOW_FIELDS}:
             raise ValueError(f"device has no tunable field {name!r}")
         self._check_policy_units(str(name), source_unit, target_unit)
+        several = isinstance(value, (tuple, list))
+        values = value if several else (value,)
         with self._condition:
-            def converted(item):
-                if routed is not None and routed[1] == POWER_FIELD:
-                    return self._convert_amplitude(routed[0], float(item), source_unit, target_unit)
-                return float(DEFAULT_UNITS.convert_decimal(item, source_unit, target_unit))
-            return tuple(converted(item) for item in value) if isinstance(value, (tuple, list)) else converted(value)
+            if routed is not None and routed[1] == POWER_FIELD:
+                converted = self._convert_amplitudes(routed[0], values, source_unit, target_unit)
+            else:
+                converted = _shifted(values, source_unit, target_unit)
+        return tuple(converted) if several else converted[0]
 
     def read_tunable_in_unit(self, name: str, unit: str = "") -> TunableField:
         """Read a selected-unit view, retaining raw standing-unit readback."""
@@ -635,8 +644,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
             current = (raw if raw is None or target == standing_unit
                        else self._convert_amplitude(channel, raw, standing_unit, target))
             limits = None if any(edge not in held for edge in _AMPLITUDE_LIMITS) else self._instrument_limits(tuple(
-                self._convert_amplitude(channel, float(held[edge]), standing_unit, target)
-                for edge in _AMPLITUDE_LIMITS
+                self._convert_amplitudes(channel, [held[edge] for edge in _AMPLITUDE_LIMITS], standing_unit, target)
             ), name=str(name), unit=target)
             policy = tuple(None if edge is None else self._convert_amplitude(channel, edge, "dBm", target)
                            for edge in self._power_bounds)

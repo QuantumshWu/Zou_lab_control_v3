@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 import re
 from typing import Any, Callable, Mapping
@@ -283,16 +283,14 @@ class TunableField:
         # a device idling outside bench policy is exactly the state its
         # operator has to be shown.  Judging the reading by the window
         # made that state unreportable: the field refused its own device,
-        # so a driver's only way to open at all was to move the knob.  The
-        # reading is still projected for TYPE, which is what makes it the
-        # same kind of value the field speaks in.
-        reading = replace(
-            self.metadata, default=None, minimum=None, maximum=None
-        )
-        current = AuthoringSchema((reading,)).project_values(
-            {reading.name: self.current}
-        )[reading.name]
-        object.__setattr__(self, "current", current)
+        # so a driver's only way to open at all was to move the knob.  So
+        # no rule of an input is asked about it: it is the driver's own
+        # value, and a number is a finite float, as the limits above are.
+        if self.current is not None and self.metadata.value_type == "float":
+            current = float(self.current)
+            if not math.isfinite(current):
+                raise ValueError(f"{self.metadata.label} must be finite")
+            object.__setattr__(self, "current", current)
         object.__setattr__(self, "dependency_group", group)
 
 

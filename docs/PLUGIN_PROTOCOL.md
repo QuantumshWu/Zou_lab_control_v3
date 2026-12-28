@@ -456,8 +456,10 @@ Stop, failure and context completion release waiting requests. Processor runs
 inherit their sources' records and do not collect the bench themselves.
 
 The workbench asks every open device that advertises `snapshot: true` concurrently,
-including static devices that a node does not directly call. The SDK uses the
-adapter's own `snapshot()` when provided, otherwise the tunable quartet returns
+including static devices that a node does not directly call. What is recorded of a
+device is its own to say: the adapter's `snapshot()`, which names what matters of the
+instrument and leaves out what this program holds beside it (an RF source's bench
+window). Without one, every knob of the tunable quartet is recorded, as
 `{values, units, provenance}`; a field the apparatus keeps a unit for (`units`) is
 recorded in that unit only, converted by the device's own conversion when it has
 one (an RF level into its load). The native sequencer includes its loaded program
