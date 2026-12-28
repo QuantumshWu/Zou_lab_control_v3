@@ -536,9 +536,10 @@ class RfSourceBase:
             return self.tunable_fields()
 
     def snapshot(self, within: float | None = None) -> dict[str, Any]:
-        """The settings at an acquisition: read from the instrument, or, where that takes longer
-        than ``within`` seconds, as this session last read or set them, with the time of the last
-        reading of them all (``read_at``): none of them is older."""
+        """What a run records of the source: its channels' settings, and not the bench window, which
+        is this program's.  Read from the instrument, or, where that takes longer than ``within``
+        seconds, as this session last read or set them, with the time of the last reading of them
+        all (``read_at``): none of them is older."""
 
         record: dict[str, Any] = {}
         if within is None or self._reading_seconds < within:
@@ -549,7 +550,8 @@ class RfSourceBase:
                     self._fill(limits=False)
             values = self.known_settings()
             record["read_at"] = datetime.fromtimestamp(self._read_at, timezone.utc).isoformat(timespec="milliseconds")
-        return {"values": values, "units": {name: unit for name in values if (unit := self._unit_of(name))},
+        return {"values": {name: values[name] for name in self._routing},
+                "units": {name: unit for name in self._routing if (unit := self._unit_of(name))},
                 "provenance": {"device_session_id": self._device_session_id, "settings_epoch": self._settings_epoch},
                 **record}
 

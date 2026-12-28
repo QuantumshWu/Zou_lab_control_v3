@@ -243,6 +243,15 @@ class SuinTfg2934a(unittest.TestCase):
         self.assertEqual((len(generator.messages), source.known_settings()['ch1_power']), (2, None))
         self.assertAlmostEqual(source.snapshot(0.5)['values']['ch1_power'], 3.9794, places=4)
 
+    def test_a_run_records_the_instruments_settings_and_none_of_this_programs_limits(self):
+        source, _ = opened(power_high_dbm=5.0)
+        for within in (None, 0.0):  # read now, and as last read
+            record = source.snapshot(within)
+            self.assertEqual(set(record['values']), {f'ch{n}_{kind}' for n in '1234' for kind in
+                                                     ('frequency', 'fsk_hop_frequency', 'power', 'output_enabled')})
+            self.assertLessEqual(set(record['units']), set(record['values']))
+        self.assertEqual(source.tunable_values()['power_high'], 5.0)  # Device Control has it as before
+
     def shown(self, source):
         return [(field.metadata.name, field.metadata.minimum, field.metadata.maximum, field.current)
                 for field in source.tunable_fields()]
