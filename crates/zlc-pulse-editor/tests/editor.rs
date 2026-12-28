@@ -559,7 +559,7 @@ fn a_clients_edit_answers_with_what_it_changed() {
     assert_eq!((gone["authored"]["periods_gone"].clone(), gone["authored"]["bindings_gone"].clone()), (json!(["period3"]), json!(["duration:period3"])));
     for wrong in [
         json!({"edit": "period_name", "period_id": "none", "name": "x"}), json!({"edit": "period_remove", "period_id": "none"}),
-        json!({"edit": "remove_items", "items": [["period", "none"]]}), json!({"edit": "remove_items", "items": [["bracket", "none:start"]]}),
+        json!({"edit": "remove_items", "items": [["period", "none"]]}), json!({"edit": "remove_items", "items": [["bracket", "none:start"]]}), json!({"edit": "remove_items", "items": [["bracket", "none"]]}),
         json!({"edit": "period_add", "before_item": ["period", "none"]}), json!({"edit": "bracket", "bracket_id": "none", "start": "period1", "end": "period1", "count": 2}),
         json!({"edit": "bracket_name", "bracket_id": "none", "name": "x"}), json!({"edit": "bracket_remove", "bracket_id": "none"}),
         json!({"edit": "digital", "period_id": "period1", "port_key": "none", "high": true}), json!({"edit": "analog", "period_id": "period1", "port_key": "none", "mode": "hold"}),

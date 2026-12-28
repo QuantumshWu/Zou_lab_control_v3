@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 /// The plot kinds a live signal can be shown as.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum PlotKind { Image, Curve, Histogram, Rolling, FacetGrid, PointMap }
 
 /// Open a saved Figure archive in a Figure Viewer of its own (v2: one window per Figure).
@@ -51,6 +52,8 @@ pub struct AddPanel {
     /// A signal name from list_signals, e.g. "@logic/camera_measurement/frames" or "@logic/panel-1/roi_frame";
     /// omitted adds a blank panel whose signal is chosen later (configure binding).
     pub signal: Option<String>,
+    /// What it is drawn as: image, curve, histogram, rolling (a value per shot, of the last shots), facet_grid (a small curve,
+    /// image or histogram for each site or other cell) or point_map (every site coloured by its value, where it stands).
     pub kind: PlotKind,
 }
 
@@ -190,6 +193,7 @@ pub struct Batch {
 pub struct BatchCall {
     /// Any command but batch, guide and list_experiments.
     pub tool: String,
+    /// What it takes, as in a call of its own; `experiment` may be left out.
     pub arguments: Option<Map<String, Value>>,
     /// Top-level reply fields that must equal these values for the batch to go on. (A wait that timed out or cannot come to its end stops it without this.)
     pub expect: Option<Map<String, Value>>,
@@ -276,9 +280,9 @@ pub struct FitTarget {
     pub bounds: Option<Map<String, Value>>,
     /// Solver options as listed by the model.
     pub options: Option<Map<String, Value>>,
-    /// Facet grids: fit every cell instead of only the focused one.
+    /// Facet grids: fit every cell, not only the focused one.
     pub fit_all_facets: Option<bool>,
-    /// Two-component models: the evidence (BIC gain) required to prefer them.
+    /// Two-component models: the BIC gain they need to be preferred.
     pub min_bic_gain: Option<f64>,
 }
 
@@ -288,7 +292,7 @@ pub struct FitTarget {
 pub struct Binding {
     /// Signal to read from list_signals.
     pub signal: Option<String>,
-    /// How many recent shots the panel reads (>= 1); it also sets the scientific window.
+    /// How many recent shots it reads (>= 1).
     pub window: Option<u64>,
 }
 
@@ -297,26 +301,36 @@ pub struct Binding {
 #[schemars(inline)]
 #[serde(untagged)]
 #[expect(dead_code, reason = "the words of a schema; the plot reads the value itself")]
-enum SelectorValue { Threshold(f64), Pair([f64; 2]), Area { x: [f64; 2], y: [f64; 2] } }
+enum SelectorValue {
+    Threshold(f64),
+    Pair([f64; 2]),
+    Area {
+        /// [low, high]
+        x: [f64; 2],
+        /// [low, high]
+        y: [f64; 2],
+    },
+}
 
-/// One selector as a remote client sets it; the revision is assigned by the instrument.
+/// One selector.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
-    #[serde(rename = "kind")]
+    /// Says how `value` is written.
     pub kind: SelectorKind,
     /// x_range: [low, high]; area: {"x": [low, high], "y": [low, high]}; crosshair: [x, y];
     /// threshold: a number. Values are in the panel's data coordinates (its axis units).
     #[schemars(with = "SelectorValue")]
     pub value: Value,
-    /// Facet grids: the cell the selector belongs to; null otherwise.
+    /// Facet grids: the cell it is in.
     pub facet_index: Option<u64>,
-    /// Edit counter of this kind; the instrument assigns the next one when omitted.
+    /// Leave out: the instrument counts.
     pub revision: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum SelectorKind { XRange, Area, Crosshair, Threshold }
 
 impl SelectorKind {
@@ -326,11 +340,13 @@ impl SelectorKind {
     }
 }
 
-/// The visible data range of a panel; null axes are automatic.
+/// What is seen of each axis; null: automatic.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Viewport {
+    /// [low, high] or null
     pub x: Option<[f64; 2]>,
+    /// [low, high] or null
     pub y: Option<[f64; 2]>,
 }
 
@@ -340,18 +356,20 @@ pub struct Viewport {
 pub struct Configure {
     /// Panel id from get_state.
     pub panel: String,
-    /// Semantic edits, keyed by the controls of section "semantic" in the panel's form (get_state {panel}):
-    /// "kind", "cell_kind", "reduction", and one "fate:<domain>:<axis>" row per data axis whose
-    /// value is a role ("x", "y", "group", "facet"), "reduce", "pool" or a scope pin.
+    /// What each axis does, by the controls of section "semantic" in the panel's form (get_state {panel}): "kind",
+    /// "cell_kind", "reduction", and "fate:<domain>:<axis>" for each data axis: a role ("x", "y", "group", "facet"),
+    /// "reduce", "pool" or a scope pin.
     pub semantic: Option<Map<String, Value>>,
-    /// Display parameters, keyed by that form's controls of section "display" (e.g. "colormap",
-    /// "relim_mode", "color_min", "bin_count", "uncertainty"); choices and bounds are listed there.
+    /// How it is drawn, by that form's controls of section "display" (e.g. "colormap", "color_min", "bin_count"), which
+    /// lists the choices and bounds.
     pub parameters: Option<Map<String, Value>>,
+    /// Its fit; a null model removes it.
     pub fit: Option<FitTarget>,
     /// Panel size preset, one of the form's size_choices (e.g. "2x2").
     pub size: Option<String>,
+    /// The signal it shows, or how many shots of it.
     pub binding: Option<Binding>,
-    /// The complete selector set after the edit (replaces the panel's selectors); [] clears them.
+    /// All its selectors from now on (those it has are replaced); [] clears them.
     pub selectors: Option<Vec<Selector>>,
     /// The visible range; null resets to automatic limits.
     pub viewport: Option<Option<Viewport>>,
@@ -365,6 +383,7 @@ pub struct Configure {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Focus {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// Cell index, or null for the overview.
     pub index: Option<u64>,
@@ -374,6 +393,7 @@ pub struct Focus {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeStep {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// The semantic control name of the scoped fate row.
     pub name: String,
@@ -424,6 +444,7 @@ pub struct ListSignals {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetFit {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// First row (facet grids have one row per cell).
     pub offset: Option<u64>,
@@ -495,10 +516,12 @@ pub struct RunRef {
     pub run: String,
 }
 
-/// A file in the workspace (relative paths are read against its root).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PathRef { pub path: String }
+pub struct LayoutFile {
+    /// A zlc.console-board file; one named without a folder is in layouts/.
+    pub path: String,
+}
 
 /// A file; the window may omit it to ask with a file dialog.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -521,7 +544,10 @@ pub struct SaveApparatus {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RecipeName { pub name: Option<String> }
+pub struct RecipeName {
+    /// This recipe alone, with its parameters and their defaults; omitted, every recipe in short.
+    pub name: Option<String>,
+}
 
 /// Add a device to the apparatus draft (it opens at apply_devices).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -548,8 +574,11 @@ pub struct DeviceRef {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditDevice {
+    /// Device instance id from get_state devices.
     pub device: String,
+    /// The name it is shown by.
     pub role: Option<String>,
+    /// Another device type (list_plugins); its settings are then that type's defaults.
     pub type_id: Option<String>,
     /// Changed settings only.
     pub parameters: Option<Map<String, Value>>,
@@ -564,11 +593,15 @@ pub struct SimulationValues {
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum Template { Virtual, Hardware }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct UseTemplate { pub template: Template }
+pub struct UseTemplate {
+    /// virtual: every simulated device type; hardware: every real one.
+    pub template: Template,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -581,6 +614,7 @@ pub struct Discovered {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadDevice {
+    /// Device instance id from get_state devices.
     pub device: String,
     /// Read these fields in another spelling of their unit from now on (field -> unit,
     /// one of the field's `units`; "" = its own unit again).
@@ -600,6 +634,7 @@ pub struct ReadDevice {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TuneDevice {
+    /// Device instance id from get_state devices.
     pub device: String,
     /// A field name from the device's fields (read_device).
     pub field: String,
@@ -637,7 +672,12 @@ pub struct DeviceCommand {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DeviceRisk { pub device: String, pub accepted: bool }
+pub struct DeviceRisk {
+    /// Device instance id from get_state devices.
+    pub device: String,
+    /// true: its live-safe fields may be tuned while a run holds it; false: no longer.
+    pub accepted: bool,
+}
 
 /// A serial port a device's open or search could not open (get_state devices[].unopened_ports).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -694,12 +734,18 @@ pub struct AddNode {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RenameNode { pub node: String, pub name: String }
+pub struct RenameNode {
+    /// Logic node id from get_state logic.
+    pub node: String,
+    /// What the window calls it from now on.
+    pub name: String,
+}
 
 /// Change a node's draft; only given fields change. A running node keeps its configuration.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditNode {
+    /// Logic node id from get_state logic.
     pub node: String,
     /// Changed authoring values by field name (the controls of its form: get_state {node}).
     pub values: Option<Map<String, Value>>,
@@ -718,6 +764,7 @@ pub struct EditNode {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StartNode {
+    /// Logic node id from get_state logic.
     pub node: String,
     /// Refuse if the draft changed since this revision.
     pub expected_draft_revision: Option<u64>,
@@ -727,6 +774,7 @@ pub struct StartNode {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerRequest {
+    /// Logic node id from get_state logic.
     pub node: String,
     /// The request id from its run.request.
     pub request: String,
@@ -744,6 +792,7 @@ pub struct OrderPanels {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenamePanel {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// The panel name; null or "" returns to the automatic name.
     pub title: Option<String>,
@@ -752,6 +801,7 @@ pub struct RenamePanel {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PanelInterval {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// 100, 200, 400 or 800.
     pub interval_ms: u64,
@@ -760,6 +810,7 @@ pub struct PanelInterval {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PanelOverlay {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// A judgement of the panel's form.overlay_tree (get_state {panel}), e.g.
     /// "@logic/occupancy/occupied"; null or "" draws no rings.
@@ -769,6 +820,7 @@ pub struct PanelOverlay {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublishOutputs {
+    /// Panel id from get_state, e.g. "panel-2".
     pub panel: String,
     /// ROI/fit output name -> whether the panel publishes it as @logic/<panel>/<name>.
     pub outputs: BTreeMap<String, bool>,
@@ -794,7 +846,10 @@ pub struct LoadLayout {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ClearBoard { pub stop_running: Option<bool> }
+pub struct ClearBoard {
+    /// Stop running nodes first instead of refusing.
+    pub stop_running: Option<bool>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -812,7 +867,7 @@ pub struct RunRecipe {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseDocument {
-    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
+    /// A zlc.pulse document, with its .json; one named without a folder is in pulses/.
     pub document: String,
 }
 
@@ -820,7 +875,7 @@ pub struct PulseDocument {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseRun {
-    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
+    /// A zlc.pulse document, with its .json; one named without a folder is in pulses/.
     pub document: String,
     /// API field id (pulse_describe) -> [number, unit]; converted exactly into the field's own unit.
     pub api_values: Option<BTreeMap<String, Quantity>>,
@@ -860,7 +915,7 @@ pub struct PulseScanPlan {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseEstimate {
-    /// A zlc.pulse JSON document; one named without a folder is in pulses/.
+    /// A zlc.pulse document, with its .json; one named without a folder is in pulses/.
     pub document: String,
     /// One API timing combination per entry (field id -> [number, unit]); at most 256; none: the authored values.
     pub api_points: Option<Vec<BTreeMap<String, Quantity>>>,
@@ -913,7 +968,7 @@ pub struct PulseWait {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseOpen {
-    /// A zlc.pulse JSON document; one named without a folder is in pulses/. The window may omit it to ask with a file dialog.
+    /// A zlc.pulse document, with its .json; one named without a folder is in pulses/. The window may omit it to ask with a file dialog.
     pub path: Option<String>,
     /// Replace unsaved changes (otherwise refused).
     pub discard_changes: Option<bool>,
@@ -966,35 +1021,76 @@ names! { PulseEditName:
     port_label "port_key,label",
 }
 
+/// What the arguments of an edit are, in pulse_edit and wherever else one is made: a text for each.
+mod says {
+    pub const PERIOD: &str = "The period, by its id in pulse_state, e.g. \"period1\".";
+    pub const VALUE: &str = "duration, delay: in `unit`, a delay also below 0; analog: a whole-number code within the output's signed_range (pulse_state ports). A number, or its digits as text.";
+    pub const UNIT: &str = "Of `value`: ns, us, ms or s.";
+    pub const PORT: &str = "The output, by its key in pulse_state ports, e.g. \"probe\".";
+    pub const HIGH: &str = "The output's level in that period: true high, false low.";
+    pub const MODE: &str = "edge: at `value` from the period's start; ramp: in a straight line to `value` at its end; hold: as it was before (no value).";
+    pub const FIELD_KIND: &str = "Which field: a period's duration, an output's level in a period (analog), an output's delay, or how often a bracket repeats (bracket_count).";
+    pub const BRACKET: &str = "The bracket, by its id in pulse_state, e.g. \"bracket1\".";
+    pub const SCAN: &str = "Whether the scan table gives the field its values (a bracket_count takes none).";
+    pub const SOURCE: &str = "Where the field's value comes from: default (as set here), api (pulse_run's api_values) or config (the value file).";
+    pub const FIELD: &str = "The bound field, by its field_id in pulse_state bindings, e.g. \"duration:period1\".";
+    pub const KEY: &str = "The name in the value file (pulse_config) that the field takes; \"\" for none.";
+    pub const START: &str = "The first period it repeats, by its id; null: none yet, it stands after the pulse's last period, which `end` names.";
+    pub const END: &str = "The last period it repeats, by its id; null: none yet, it stands before the pulse's first period, which `start` names.";
+    pub const COUNT: &str = "How often it repeats, at least 1.";
+    pub const BEFORE: &str = "The item it goes before, as in pulse_state order: [\"period\", \"period2\"] or [\"bracket\", \"bracket1:start\"]; null: at the end.";
+    pub const ORDER: &str = "Every item of pulse_state order, in the new order.";
+    pub const PORTS: &str = "The outputs the editor shows, by their keys; null: all.";
+}
+
 /// One authoring edit.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseEdit {
     pub edit: PulseEditName,
+    #[schemars(description = says::PERIOD)]
     pub period_id: Option<String>,
+    /// The new name, of the period, the bracket or the pulse.
     pub name: Option<String>,
-    /// A number or the text typed in the field.
-    #[schemars(extend("type" = ["number", "string", "null"]))]
+    #[schemars(description = says::VALUE, extend("type" = ["number", "string", "null"]))]
     pub value: Option<Value>,
+    #[schemars(description = says::UNIT)]
     pub unit: Option<String>,
+    #[schemars(description = says::PORT)]
     pub port_key: Option<String>,
+    #[schemars(description = says::HIGH)]
     pub high: Option<bool>,
+    #[schemars(description = says::MODE)]
     pub mode: Option<String>,
+    #[schemars(description = says::FIELD_KIND)]
     pub field_kind: Option<String>,
+    #[schemars(description = says::BRACKET)]
     pub bracket_id: Option<String>,
+    #[schemars(description = says::SCAN)]
     pub scan: Option<bool>,
+    #[schemars(description = says::SOURCE)]
     pub source: Option<String>,
+    #[schemars(description = says::FIELD)]
     pub field_id: Option<String>,
+    #[schemars(description = says::KEY)]
     pub key: Option<String>,
-    /// Inclusive first period id, or null (an empty bracket at an edge).
+    #[schemars(description = says::START)]
     pub start: Option<String>,
+    #[schemars(description = says::END)]
     pub end: Option<String>,
+    #[schemars(description = says::COUNT)]
     pub count: Option<u64>,
+    #[schemars(description = says::BEFORE)]
     pub before_item: Option<[String; 2]>,
+    /// What to remove, as in pulse_state order; ["component", id] is a whole subpulse.
     pub items: Option<Vec<[String; 2]>>,
+    #[schemars(description = says::ORDER)]
     pub order: Option<Vec<[String; 2]>>,
+    /// run_repeats: how often a run plays the pulse; scan_repeats: how often it goes through the scan table; 0: until Stop.
     pub repeats: Option<u64>,
+    #[schemars(description = says::PORTS)]
     pub ports: Option<Vec<String>>,
+    /// The output's new name.
     pub label: Option<String>,
 }
 
@@ -1008,9 +1104,13 @@ names! { PulseScanName:
 #[serde(deny_unknown_fields)]
 pub struct PulseScan {
     pub op: PulseScanName,
+    /// columns: the fields go on together, a value each per point; grid: every combination of their values.
     pub kind: Option<String>,
+    /// The whole Python text that makes `scan_table`, {field_id: its values, in its own unit}; op template writes one to start from.
     pub source: Option<String>,
+    /// The file, from the workspace's root: a Python text to load, a table to load or, as .npy, to save.
     pub path: Option<String>,
+    /// How often a run goes through the table; 0: until Stop.
     pub repeats: Option<u64>,
 }
 
@@ -1023,12 +1123,18 @@ names! { PulseConfigName:
 #[serde(deny_unknown_fields)]
 pub struct PulseConfig {
     pub op: PulseConfigName,
+    /// Every value the file is to hold: [name, value, unit] each, the name an identifier, e.g. ["hold_time", 1.5, "ms"].
     #[schemars(extend("type" = ["array", "null"], "items" = {"type": "array", "items": {"type": ["string", "number"]}}))]
     pub rows: Option<Value>,
+    /// The value file (.json), from the workspace's root; save without it writes the one that is open.
     pub path: Option<String>,
+    /// true: the fields bound to config take the loaded file's values; false: what the pulse says.
     pub enabled: Option<bool>,
+    #[schemars(description = says::FIELD)]
     pub field_id: Option<String>,
+    #[schemars(description = says::KEY)]
     pub key: Option<String>,
+    /// Drop unsaved values (otherwise refused).
     pub discard_changes: Option<bool>,
     /// save: the window asks where, whatever the draft's path.
     pub save_as: Option<bool>,
@@ -1045,33 +1151,55 @@ names! { PulseSubpulseName:
 #[serde(deny_unknown_fields)]
 pub struct PulseSubpulse {
     pub op: PulseSubpulseName,
+    /// The subpulse, by its id in pulse_state components, e.g. "component1"; for edit and rename, omitted: the selected one.
     pub component_id: Option<String>,
+    /// op source: default (what the pulse holds of it) or config (its file, `path`); in an edit, binding's: default, api or config.
     pub source: Option<String>,
+    /// The subpulse's file (.json), from the workspace's root; save without it writes the one it has.
     pub path: Option<String>,
+    #[schemars(description = says::BEFORE)]
     pub before_item: Option<[String; 2]>,
+    /// Items as in pulse_state order. group: neighbours, a bracket with both its ends and all it holds; in an edit, what to remove.
     pub items: Option<Vec<[String; 2]>>,
+    /// The new name: the subpulse's, or in an edit the period's or bracket's.
     pub name: Option<String>,
+    /// Drop unsaved changes of the file that is open (otherwise refused).
     pub discard_changes: Option<bool>,
     /// source: the window asks for the file.
     pub browse: Option<bool>,
     /// edit: one of pulse_edit's.
     pub edit: Option<PulseEditName>,
+    #[schemars(description = says::PERIOD)]
     pub period_id: Option<String>,
-    #[schemars(extend("type" = ["number", "string", "null"]))]
+    #[schemars(description = says::VALUE, extend("type" = ["number", "string", "null"]))]
     pub value: Option<Value>,
+    #[schemars(description = says::UNIT)]
     pub unit: Option<String>,
+    #[schemars(description = says::PORT)]
     pub port_key: Option<String>,
+    #[schemars(description = says::HIGH)]
     pub high: Option<bool>,
+    #[schemars(description = says::MODE)]
     pub mode: Option<String>,
+    #[schemars(description = says::FIELD_KIND)]
     pub field_kind: Option<String>,
+    #[schemars(description = says::BRACKET)]
     pub bracket_id: Option<String>,
+    #[schemars(description = says::SCAN)]
     pub scan: Option<bool>,
+    #[schemars(description = says::FIELD)]
     pub field_id: Option<String>,
+    #[schemars(description = says::KEY)]
     pub key: Option<String>,
+    #[schemars(description = says::START)]
     pub start: Option<String>,
+    #[schemars(description = says::END)]
     pub end: Option<String>,
+    #[schemars(description = says::COUNT)]
     pub count: Option<u64>,
+    #[schemars(description = says::ORDER)]
     pub order: Option<Vec<[String; 2]>>,
+    #[schemars(description = says::PORTS)]
     pub ports: Option<Vec<String>>,
 }
 
@@ -1093,6 +1221,7 @@ pub struct PulsePreview {
     pub selectors: Option<bool>,
     /// Save the preview as PNG (beside the pulse when no path is given).
     pub save: Option<bool>,
+    /// The .png to save, from the workspace's root.
     pub path: Option<String>,
 }
 
@@ -1105,11 +1234,13 @@ pub struct PulsePage {
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum PulseConnection { Virtual, Remote, Offline }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PulseConnect {
+    /// virtual: the simulated board; remote: the pulse server at `endpoint`; offline: none.
     pub mode: PulseConnection,
     /// host:port of a pulse server (remote only).
     pub endpoint: Option<String>,
@@ -1155,7 +1286,7 @@ impl CommandSpec {
     pub fn tool(&self) -> Value {
         let mut schema = (self.schema)();
         if self.answered != Answered::Entry {
-            schema["properties"][EXPERIMENT] = json!({"type": "integer"});
+            schema["properties"][EXPERIMENT] = json!({"type": "integer", "description": "Which ZLC: its number in list_experiments. Needed even if only one runs."});
             if schema["required"].is_null() { schema["required"] = json!([]); }
             schema["required"].as_array_mut().expect("a list").push(json!(EXPERIMENT));
         }
@@ -1324,7 +1455,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("save_layout", OptionalPath, control, false, "Save the board (logic drafts and panels) as a zlc.console-board file."),
     command!("load_layout", LoadLayout, control, false,
         "Replace the board from a zlc.console-board file; refused while nodes run unless stop_running. notes say what could not be kept, issues what keeps each node from starting."),
-    command!("read_layout", PathRef, read, true, "What a layout file would load, without loading it."),
+    command!("read_layout", LayoutFile, read, true, "What a layout file would load, without loading it."),
     command!("set_diagnostics", SetDiagnostics, control, false,
         "Set how much memory the data of recent publications is kept within for a diagnostics archive (MiB; 0 keeps none). Every \
          signal is kept for the same length of time, the oldest going first; the state's diagnostics section says how far back it goes."),
@@ -1460,11 +1591,14 @@ mod tests {
     }
 
     /// A client that makes its model's words of a schema drops what names no type, with its description, and takes
-    /// "anything" for a text (Codex does both).
+    /// "anything" for a text (Codex does both); what stands beside a `$ref`, a reader of older schemas drops. And every
+    /// argument is explained.
     fn typed(at: &str, schema: &Value) {
         assert!(["type", "$ref", "anyOf"].iter().any(|word| !schema[word].is_null()) && schema["prefixItems"].is_null(), "{at} does not say what it is: {schema}");
+        assert!(schema["$ref"].is_null() || schema["description"].is_null(), "{at} is explained beside a $ref");
         let named = ["properties", "$defs"].iter().flat_map(|group| schema[group].as_object().into_iter().flatten());
         for (name, inner) in named { typed(&format!("{at}.{name}"), inner); }
+        for (name, inner) in schema["properties"].as_object().into_iter().flatten() { assert!(!inner["description"].is_null(), "{at}.{name} is not explained"); }
         for inner in schema["anyOf"].as_array().into_iter().flatten().chain(Some(&schema["additionalProperties"]).filter(|others| others.is_object())) { typed(at, inner); }
         if schema["type"] == "array" || schema["type"].as_array().is_some_and(|kinds| kinds.contains(&json!("array"))) { typed(&format!("{at}[]"), &schema["items"]); }
     }

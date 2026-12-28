@@ -144,7 +144,7 @@ pub fn workspace_paths(name: &str, params: &mut Value, root: &Path) {
         let folder = match (name, key) {
             _ if file.is_empty() => continue,
             (_, "document") | ("pulse_open" | "pulse_save", _) => PULSES,
-            ("load_layout" | "save_layout", _) => LAYOUTS,
+            ("read_layout" | "load_layout" | "save_layout", _) => LAYOUTS,
             _ => "",
         };
         *file = file_named(root, folder, file).display().to_string();
@@ -894,7 +894,7 @@ mod tests {
     fn a_pulse_named_without_a_folder_is_in_its_own() {
         let root = Path::new("C:/lab/workspace");
         for (command, field, named, meant) in [("pulse_run", "document", "mot.json", "C:/lab/workspace/pulses/mot.json"), ("pulse_run", "document", "pulses/mot.json", "C:/lab/workspace/pulses/mot.json"),
-            ("pulse_save", "path", "mot.json", "C:/lab/workspace/pulses/mot.json"), ("load_layout", "path", "day.json", "C:/lab/workspace/layouts/day.json"),
+            ("pulse_save", "path", "mot.json", "C:/lab/workspace/pulses/mot.json"), ("load_layout", "path", "day.json", "C:/lab/workspace/layouts/day.json"), ("read_layout", "path", "day.json", "C:/lab/workspace/layouts/day.json"),
             ("read_signal", "path", "all.npz", "C:/lab/workspace/all.npz"), ("pulse_open", "path", "D:/pulses/mot.json", "D:/pulses/mot.json")] {
             let mut params = json!({field: named});
             workspace_paths(command, &mut params, root);

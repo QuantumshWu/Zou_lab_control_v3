@@ -1314,7 +1314,7 @@ impl Editor {
             }
             "load_program" => {
                 let path = optional_text(args, "path").ok_or("load_scan_program requires an explicit path")?;
-                let source = zlc_pulse::codec::read_text(Path::new(&path)).map_err(|error| format!("Cannot read {path}: {}", error.message))?;
+                let source = zlc_pulse::codec::read_text(Path::new(&path)).map_err(|error| format!("Cannot read {}", error.message))?;
                 self.edit_state(None, |section| { section.scan_source = source; section.scan_source_dirty = true; });
                 self.say_scan(format!("Loaded scan source from {path}"), "task");
                 Ok(Value::Null)
